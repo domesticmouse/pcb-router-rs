@@ -8,13 +8,15 @@ use pcb_drc::DrcReport;
 /// Configuration options for SVG rendering.
 #[derive(Clone, Debug)]
 pub struct SvgOptions {
-    /// Scale factor in SVG user pixels per millimeter.
+    /// Target scale factor in SVG user pixels per millimeter.
     pub px_per_mm: f64,
+    /// Optional cap on rendered board width/height in pixels (auto-scales large boards).
+    pub max_board_px: Option<f64>,
     /// Padding around the board outline in millimeters.
     pub margin_mm: f64,
     /// Draw a subtle 1 mm reference grid inside the board outline.
     pub show_grid: bool,
-    /// Draw pad labels.
+    /// Draw pad labels (automatically hidden on very dense boards unless forced).
     pub show_pad_labels: bool,
     /// Optional header title shown in the top banner.
     pub title: Option<String>,
@@ -24,6 +26,7 @@ impl Default for SvgOptions {
     fn default() -> Self {
         Self {
             px_per_mm: 24.0,
+            max_board_px: Some(1200.0),
             margin_mm: 2.0,
             show_grid: true,
             show_pad_labels: true,
@@ -59,6 +62,21 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
+fn format_polygon_points<F>(vertices: &[Point], map_pt: &F) -> String
+where
+    F: Fn(Point) -> (f64, f64),
+{
+    let mut s = String::with_capacity(vertices.len() * 14);
+    for (i, &p) in vertices.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        let (x, y) = map_pt(p);
+        let _ = write!(s, "{x:.2},{y:.2}");
+    }
+    s
+}
+
 /// Render a `Board` along with optional `RoutingSolution`, `DrcReport`, and `DebugOverlay`
 /// into a self-contained SVG string.
 ///
@@ -75,12 +93,18 @@ pub fn render_svg(
     let h_mm = board.outline.height().as_mm().max(1.0);
     let margin = options.margin_mm;
     let header_px = 34.0;
-    let scale = options.px_per_mm;
+    let scale = match options.max_board_px {
+        Some(cap) if cap > 0.0 => {
+            let max_span = (w_mm + 2.0 * margin).max(h_mm + 2.0 * margin);
+            options.px_per_mm.min(cap / max_span)
+        }
+        _ => options.px_per_mm,
+    };
 
     let min_x_mm = board.outline.min.x.as_mm();
     let max_y_mm = board.outline.max.y.as_mm();
 
-    let svg_w = (w_mm + 2.0 * margin) * scale;
+    let svg_w = ((w_mm + 2.0 * margin) * scale).max(420.0);
     let svg_h = (h_mm + 2.0 * margin) * scale + header_px;
 
     let map_x = |x_mm: f64| -> f64 { (x_mm - min_x_mm + margin) * scale };
@@ -100,10 +124,7 @@ pub fn render_svg(
     );
 
     // Header banner
-    let title = options
-        .title
-        .as_deref()
-        .unwrap_or(&board.name);
+    let title = options.title.as_deref().unwrap_or(&board.name);
     let status_badge = match drc {
         Some(r) if r.is_clean() => format!(
             "PASS | nets {}/{} | len {:.2}mm | vias {}",
@@ -120,7 +141,12 @@ pub fn render_svg(
             r.metrics.total_wirelength_mm,
             r.metrics.via_count
         ),
-        None => format!("{} layers | {} nets | {} pads", board.layers.len(), board.nets.len(), board.pads.len()),
+        None => format!(
+            "{} layers | {} nets | {} pads",
+            board.layers.len(),
+            board.nets.len(),
+            board.pads.len()
+        ),
     };
     let badge_color = match drc {
         Some(r) if r.is_clean() => "#4ade80",
@@ -156,31 +182,46 @@ pub fn render_svg(
     let bh = h_mm * scale;
 
     let _ = writeln!(svg, r#"  <g id="board-substrate">"#);
-    let _ = writeln!(
-        svg,
-        r##"    <rect x="{bx:.2}" y="{by:.2}" width="{bw:.2}" height="{bh:.2}" fill="#0d2219" stroke="#facc15" stroke-width="1.5"/>"##
-    );
+    if let Some(poly) = &board.outline_polygon {
+        let pts = format_polygon_points(&poly.vertices, &map_pt);
+        let _ = writeln!(
+            svg,
+            r##"    <polygon points="{pts}" fill="#0d2219" stroke="#facc15" stroke-width="1.5"/>"##
+        );
+    } else {
+        let _ = writeln!(
+            svg,
+            r##"    <rect x="{bx:.2}" y="{by:.2}" width="{bw:.2}" height="{bh:.2}" fill="#0d2219" stroke="#facc15" stroke-width="1.5"/>"##
+        );
+    }
 
-    // Optional 1mm grid
+    // Optional reference grid (coarsen spacing on larger boards to keep SVG lean)
     if options.show_grid {
+        let step_mm = if w_mm.max(h_mm) > 80.0 {
+            10.0
+        } else if w_mm.max(h_mm) > 35.0 {
+            5.0
+        } else {
+            1.0
+        };
         let _ = writeln!(
             svg,
             r##"    <g id="grid-1mm" stroke="#1f3b2e" stroke-width="0.6">"##
         );
-        let x0 = board.outline.min.x.as_mm().ceil() as i64;
-        let x1 = board.outline.max.x.as_mm().floor() as i64;
+        let x0 = (board.outline.min.x.as_mm() / step_mm).ceil() as i64;
+        let x1 = (board.outline.max.x.as_mm() / step_mm).floor() as i64;
         for gx in x0..=x1 {
-            let x = map_x(gx as f64);
+            let x = map_x(gx as f64 * step_mm);
             let _ = writeln!(
                 svg,
                 r#"      <line x1="{x:.2}" y1="{by:.2}" x2="{x:.2}" y2="{:.2}"/>"#,
                 by + bh
             );
         }
-        let y0 = board.outline.min.y.as_mm().ceil() as i64;
-        let y1 = board.outline.max.y.as_mm().floor() as i64;
+        let y0 = (board.outline.min.y.as_mm() / step_mm).ceil() as i64;
+        let y1 = (board.outline.max.y.as_mm() / step_mm).floor() as i64;
         for gy in y0..=y1 {
-            let y = map_y(gy as f64);
+            let y = map_y(gy as f64 * step_mm);
             let _ = writeln!(
                 svg,
                 r#"      <line x1="{bx:.2}" y1="{y:.2}" x2="{:.2}" y2="{y:.2}"/>"#,
@@ -188,6 +229,15 @@ pub fn render_svg(
             );
         }
         let _ = writeln!(svg, "    </g>");
+    }
+
+    // Interior board cutouts
+    for cutout in &board.cutouts {
+        let pts = format_polygon_points(&cutout.vertices, &map_pt);
+        let _ = writeln!(
+            svg,
+            r##"    <polygon points="{pts}" fill="#0f172a" stroke="#facc15" stroke-width="1.3"/>"##
+        );
     }
     let _ = writeln!(svg, "  </g>");
 
@@ -273,11 +323,20 @@ pub fn render_svg(
             let ry = map_y(ko.rect.max.y.as_mm());
             let rw = ko.rect.width().as_mm() * scale;
             let rh = ko.rect.height().as_mm() * scale;
-            let _ = writeln!(
-                svg,
-                r##"    <rect x="{rx:.2}" y="{ry:.2}" width="{rw:.2}" height="{rh:.2}" fill="#f97316" fill-opacity="0.22" stroke="#fb923c" stroke-width="1.2" stroke-dasharray="4 3"><title>Keepout: {}</title></rect>"##,
-                escape_xml(&ko.name)
-            );
+            if let Some(poly) = &ko.polygon {
+                let pts = format_polygon_points(&poly.vertices, &map_pt);
+                let _ = writeln!(
+                    svg,
+                    r##"    <polygon points="{pts}" fill="#f97316" fill-opacity="0.22" stroke="#fb923c" stroke-width="1.2" stroke-dasharray="4 3"><title>Keepout: {}</title></polygon>"##,
+                    escape_xml(&ko.name)
+                );
+            } else {
+                let _ = writeln!(
+                    svg,
+                    r##"    <rect x="{rx:.2}" y="{ry:.2}" width="{rw:.2}" height="{rh:.2}" fill="#f97316" fill-opacity="0.22" stroke="#fb923c" stroke-width="1.2" stroke-dasharray="4 3"><title>Keepout: {}</title></rect>"##,
+                    escape_xml(&ko.name)
+                );
+            }
             let _ = writeln!(
                 svg,
                 r##"    <text x="{:.2}" y="{:.2}" fill="#fdba74" font-size="9" font-family="monospace" text-anchor="middle" dominant-baseline="middle">{}</text>"##,
@@ -287,6 +346,43 @@ pub fn render_svg(
             );
         }
         let _ = writeln!(svg, "  </g>");
+    }
+
+    // Filled copper zones (drawn bottom-to-top under tracks)
+    if let Some(sol) = solution
+        && !sol.zones.is_empty()
+    {
+        for layer in board.layers.iter().rev() {
+            let layer_zones: Vec<_> = sol.zones.iter().filter(|z| z.layer == layer.id).collect();
+            if layer_zones.is_empty() {
+                continue;
+            }
+            let color = layer_color(layer.id);
+            let _ = writeln!(
+                svg,
+                r#"  <g id="zones-{}" fill="{color}" fill-opacity="0.20" stroke="{color}" stroke-opacity="0.45" stroke-width="0.6">"#,
+                escape_xml(&layer.name)
+            );
+            for zone in layer_zones {
+                let net_name = board
+                    .net(zone.net)
+                    .map(|n| n.name.as_str())
+                    .unwrap_or("?");
+                for poly in &zone.polygons {
+                    if poly.vertices.len() < 3 {
+                        continue;
+                    }
+                    let pts = format_polygon_points(&poly.vertices, &map_pt);
+                    let _ = writeln!(
+                        svg,
+                        r#"    <polygon points="{pts}"><title>Zone {} on {}</title></polygon>"#,
+                        escape_xml(net_name),
+                        escape_xml(&layer.name)
+                    );
+                }
+            }
+            let _ = writeln!(svg, "  </g>");
+        }
     }
 
     // Tracks grouped by copper layer (bottom-to-top so Top layer draws last/on top)
@@ -301,7 +397,7 @@ pub fn render_svg(
             for track in sol.tracks.iter().filter(|t| t.layer == layer.id) {
                 let (x1, y1) = map_pt(track.start);
                 let (x2, y2) = map_pt(track.end);
-                let sw = (track.width.as_mm() * scale).max(1.2);
+                let sw = (track.width.as_mm() * scale).max(1.0);
                 let _ = writeln!(
                     svg,
                     r#"    <line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke-width="{sw:.2}"><title>{} on {} ({:.3}mm)</title></line>"#,
@@ -315,6 +411,7 @@ pub fn render_svg(
     }
 
     // Pads
+    let show_labels = options.show_pad_labels && board.pads.len() <= 64;
     let _ = writeln!(svg, r#"  <g id="pads">"#);
     for pad in &board.pads {
         let (cx, cy) = map_pt(pad.position);
@@ -328,12 +425,19 @@ pub fn render_svg(
             .map(|n| n.name.as_str())
             .unwrap_or("NC");
 
+        // Math CCW +deg corresponds to SVG CW -deg because SVG +Y points downward.
+        let rot_attr = if pad.rotation_mdeg % 360_000 != 0 {
+            format!(r#" transform="rotate({:.3} {cx:.2} {cy:.2})""#, -pad.rotation_deg())
+        } else {
+            String::new()
+        };
+
         match pad.shape {
             PadShape::Circle { diameter } => {
                 let r = (diameter.as_mm() * scale) / 2.0;
                 let _ = writeln!(
                     svg,
-                    r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}" fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.8"><title>{} ({})</title></circle>"##,
+                    r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}" fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></circle>"##,
                     escape_xml(&pad.name),
                     escape_xml(net_label)
                 );
@@ -343,7 +447,37 @@ pub fn render_svg(
                 let rh = height.as_mm() * scale;
                 let _ = writeln!(
                     svg,
-                    r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="1.2" fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.8"><title>{} ({})</title></rect>"##,
+                    r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="0.8"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
+                    cx - rw / 2.0,
+                    cy - rh / 2.0,
+                    escape_xml(&pad.name),
+                    escape_xml(net_label)
+                );
+            }
+            PadShape::Oval { width, height } => {
+                let rw = width.as_mm() * scale;
+                let rh = height.as_mm() * scale;
+                let rx = rw.min(rh) / 2.0;
+                let _ = writeln!(
+                    svg,
+                    r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" ry="{rx:.2}"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
+                    cx - rw / 2.0,
+                    cy - rh / 2.0,
+                    escape_xml(&pad.name),
+                    escape_xml(net_label)
+                );
+            }
+            PadShape::RoundRect {
+                width,
+                height,
+                corner_radius,
+            } => {
+                let rw = width.as_mm() * scale;
+                let rh = height.as_mm() * scale;
+                let rx = (corner_radius.as_mm() * scale).min(rw.min(rh) / 2.0);
+                let _ = writeln!(
+                    svg,
+                    r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" ry="{rx:.2}"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
                     cx - rw / 2.0,
                     cy - rh / 2.0,
                     escape_xml(&pad.name),
@@ -358,7 +492,7 @@ pub fn render_svg(
                 r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{dr:.2}" fill="#0f172a"/>"##
             );
         }
-        if options.show_pad_labels {
+        if show_labels {
             let _ = writeln!(
                 svg,
                 r##"    <text x="{cx:.2}" y="{:.2}" fill="#e2e8f0" font-size="8" font-family="monospace" text-anchor="middle">{}</text>"##,
@@ -477,6 +611,7 @@ mod tests {
                 },
             ],
             vias: vec![],
+            zones: vec![],
         };
         let report = check_drc(&board, &sol);
         let svg = render_svg(&board, Some(&sol), Some(&report), None, &SvgOptions::default());

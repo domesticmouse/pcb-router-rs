@@ -1,13 +1,13 @@
 pub mod connectivity;
 pub mod distance;
 
-use pcb_core::{Board, LayerId, NetId, Point, RoutingSolution};
+use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
 
 use crate::connectivity::check_connectivity;
 use crate::distance::{
-    half_nm, pad_to_point_distance_nm, pad_to_segment_distance_nm, point_to_outline_margin_nm,
-    point_to_rect_distance_nm, point_to_segment_distance_nm, segment_to_outline_margin_nm,
-    segment_to_rect_distance_nm, segment_to_segment_distance_nm,
+    half_nm, pad_to_point_distance_nm, pad_to_segment_distance_nm, point_to_board_margin_nm,
+    point_to_keepout_distance_nm, point_to_segment_distance_nm, segment_to_board_margin_nm,
+    segment_to_keepout_distance_nm, segment_to_segment_distance_nm,
 };
 
 /// 1 nm geometric rounding tolerance to prevent floating-point sqrt false positives.
@@ -114,6 +114,26 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
     let mut violations = Vec::new();
     let valid_layers: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
 
+    // Maximum clearance across global + per-net rules, used to inflate AABBs for fast pruning.
+    let max_clr_nm = board
+        .nets
+        .iter()
+        .filter_map(|n| n.clearance)
+        .fold(board.rules.clearance, Nm::max)
+        .0;
+
+    let pad_bboxes: Vec<Rect> = board.pads.iter().map(|p| p.bbox()).collect();
+    let track_bboxes: Vec<Rect> = solution
+        .tracks
+        .iter()
+        .map(|t| Rect::new(t.start, t.end).expand(Nm(t.width.half().0 + 1)))
+        .collect();
+    let via_bboxes: Vec<Rect> = solution
+        .vias
+        .iter()
+        .map(|v| Rect::from_center_size(v.position, v.diameter, v.diameter))
+        .collect();
+
     // 1. Validate tracks: layer existence, minimum width, board edge, keepouts.
     for (ti, track) in solution.tracks.iter().enumerate() {
         let label = format!("track#{ti}({})", track.net);
@@ -146,9 +166,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             });
         }
 
-        // Board edge clearance
-        let (center_margin, edge_pt) =
-            segment_to_outline_margin_nm(track.start, track.end, board.outline);
+        // Board edge & cutout clearance
+        let (center_margin, edge_pt) = segment_to_board_margin_nm(track.start, track.end, board);
         let copper_margin = center_margin - track.width.half().0;
         let req_edge = board.rules.edge_clearance.0;
         if (copper_margin as f64) + CLEARANCE_EPS_NM < req_edge as f64 {
@@ -168,12 +187,13 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             });
         }
 
-        // Keepout checks (copper must not enter keepout rectangle)
+        // Keepout checks (copper must not enter keepout region)
+        let tbb = track_bboxes[ti];
         for ko in &board.keepouts {
-            if !ko.layers.contains(track.layer) {
+            if !ko.layers.contains(track.layer) || !tbb.intersects(ko.rect) {
                 continue;
             }
-            let (d, pt) = segment_to_rect_distance_nm(track.start, track.end, ko.rect);
+            let (d, pt) = segment_to_keepout_distance_nm(track.start, track.end, ko);
             if d + CLEARANCE_EPS_NM < half_nm(track.width) {
                 violations.push(DrcViolation {
                     kind: ViolationKind::Keepout {
@@ -188,7 +208,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         }
     }
 
-    // 2. Validate vias: layers, board edge, keepouts.
+    // 2. Validate vias: layers, geometry, board edge, keepouts.
     for (vi, via) in solution.vias.iter().enumerate() {
         let label = format!("via#{vi}({})", via.net);
         if !valid_layers.contains(&via.start_layer) || !valid_layers.contains(&via.end_layer) {
@@ -231,7 +251,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             });
         }
 
-        let (center_margin, edge_pt) = point_to_outline_margin_nm(via.position, board.outline);
+        let (center_margin, edge_pt) = point_to_board_margin_nm(via.position, board);
         let copper_margin = center_margin - via.diameter.half().0;
         let req_edge = board.rules.edge_clearance.0;
         if (copper_margin as f64) + CLEARANCE_EPS_NM < req_edge as f64 {
@@ -251,12 +271,16 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             });
         }
 
+        let vbb = via_bboxes[vi];
         for ko in &board.keepouts {
+            if !vbb.intersects(ko.rect) {
+                continue;
+            }
             if let Some(&shared_layer) = valid_layers
                 .iter()
                 .find(|&&l| via.spans_layer(l) && ko.layers.contains(l))
             {
-                let (d, pt) = point_to_rect_distance_nm(via.position, ko.rect);
+                let (d, pt) = point_to_keepout_distance_nm(via.position, ko);
                 if d + CLEARANCE_EPS_NM < half_nm(via.diameter) {
                     violations.push(DrcViolation {
                         kind: ViolationKind::Keepout {
@@ -272,10 +296,13 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         }
     }
 
+    let clr_pad = Nm(max_clr_nm + 2);
+
     // 3. Track-to-Track clearances (different nets, same layer).
     for (i, ta) in solution.tracks.iter().enumerate() {
+        let ta_bb = track_bboxes[i].expand(clr_pad);
         for (j, tb) in solution.tracks.iter().enumerate().skip(i + 1) {
-            if ta.net == tb.net || ta.layer != tb.layer {
+            if ta.net == tb.net || ta.layer != tb.layer || !ta_bb.intersects(track_bboxes[j]) {
                 continue;
             }
             let req = board.effective_clearance(Some(ta.net), Some(tb.net)).0 as f64;
@@ -306,8 +333,12 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
 
     // 4. Track-to-Pad clearances (different nets or unconnected pads, shared layer).
     for (ti, track) in solution.tracks.iter().enumerate() {
-        for pad in &board.pads {
-            if pad.net == Some(track.net) || !pad.layers.contains(track.layer) {
+        let t_bb = track_bboxes[ti].expand(clr_pad);
+        for (pi, pad) in board.pads.iter().enumerate() {
+            if pad.net == Some(track.net)
+                || !pad.layers.contains(track.layer)
+                || !t_bb.intersects(pad_bboxes[pi])
+            {
                 continue;
             }
             let req = board.effective_clearance(Some(track.net), pad.net).0 as f64;
@@ -338,8 +369,12 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
 
     // 5. Track-to-Via clearances (different nets, shared layer).
     for (ti, track) in solution.tracks.iter().enumerate() {
+        let t_bb = track_bboxes[ti].expand(clr_pad);
         for (vi, via) in solution.vias.iter().enumerate() {
-            if track.net == via.net || !via.spans_layer(track.layer) {
+            if track.net == via.net
+                || !via.spans_layer(track.layer)
+                || !t_bb.intersects(via_bboxes[vi])
+            {
                 continue;
             }
             let req = board.effective_clearance(Some(track.net), Some(via.net)).0 as f64;
@@ -370,10 +405,17 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
 
     // 6. Via-to-Pad (foreign clearance + same-net via-in-pad) & Via-to-Via checks.
     for (vi, via) in solution.vias.iter().enumerate() {
-        for pad in &board.pads {
+        let v_bb = via_bboxes[vi];
+        let v_bb_clr = v_bb.expand(clr_pad);
+
+        for (pi, pad) in board.pads.iter().enumerate() {
+            if !v_bb_clr.intersects(pad_bboxes[pi]) {
+                continue;
+            }
             if pad.net == Some(via.net) {
                 if !board.rules.allow_via_in_pad
                     && pad.is_smd()
+                    && v_bb.intersects(pad_bboxes[pi])
                     && let Some(&shared_layer) = valid_layers
                         .iter()
                         .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
@@ -427,6 +469,9 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         }
 
         for (vj, other) in solution.vias.iter().enumerate().skip(vi + 1) {
+            if !v_bb_clr.intersects(via_bboxes[vj]) {
+                continue;
+            }
             if via.net == other.net {
                 let center_dist = via.position.distance_nm(other.position);
                 let min_drill_sep = half_nm(via.drill) + half_nm(other.drill);
@@ -541,7 +586,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcb_core::{LayerSet, Nm, Rect, Track, Via};
+    use pcb_core::{FilledZone, LayerSet, Nm, Polygon, Rect, Track, Via};
 
     fn simple_two_net_board() -> (Board, NetId, NetId) {
         let mut b = Board::builder("two_net", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
@@ -607,6 +652,7 @@ mod tests {
                     end_layer: LayerId::BOTTOM,
                 },
             ],
+            zones: vec![],
         };
 
         let report = check_drc(&board, &sol);
@@ -638,6 +684,7 @@ mod tests {
                 },
             ],
             vias: vec![],
+            zones: vec![],
         };
 
         let report = check_drc(&board, &sol);
@@ -675,6 +722,7 @@ mod tests {
                 width: board.rules.trace_width,
             }],
             vias: vec![],
+            zones: vec![],
         };
         let ko_report = check_drc(&board, &sol);
         assert!(ko_report
@@ -692,15 +740,13 @@ mod tests {
         let mut board = b.build();
 
         let sol = RoutingSolution {
-            tracks: vec![
-                Track {
-                    net: n1,
-                    layer: LayerId::BOTTOM,
-                    start: Point::mm(3.0, 5.0),
-                    end: Point::mm(17.0, 5.0),
-                    width: board.rules.trace_width,
-                },
-            ],
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId::BOTTOM,
+                start: Point::mm(3.0, 5.0),
+                end: Point::mm(17.0, 5.0),
+                width: board.rules.trace_width,
+            }],
             vias: vec![
                 Via {
                     net: n1,
@@ -719,6 +765,7 @@ mod tests {
                     end_layer: LayerId::BOTTOM,
                 },
             ],
+            zones: vec![],
         };
 
         // Default allow_via_in_pad = false -> should report 2 ViaInPad violations.
@@ -782,6 +829,7 @@ mod tests {
                     end_layer: LayerId::BOTTOM,
                 },
             ],
+            zones: vec![],
         };
 
         let report = check_drc(&board, &sol);
@@ -793,5 +841,28 @@ mod tests {
             .violations
             .iter()
             .any(|v| matches!(v.kind, ViolationKind::ViaDrillOverlap { .. })));
+    }
+
+    #[test]
+    fn filled_copper_zone_connects_pads_and_vias() {
+        let mut b = Board::builder("gnd_pour", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let gnd = b.add_net("GND");
+        b.add_smd_circle_pad("G1", Point::mm(3.0, 5.0), Nm::from_mm(1.0), LayerId::BOTTOM, Some(gnd));
+        b.add_tht_pad("G2", Point::mm(17.0, 5.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
+        let board = b.build();
+
+        let sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![FilledZone {
+                net: gnd,
+                layer: LayerId::BOTTOM,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 9.0))],
+            }],
+        };
+
+        let report = check_drc(&board, &sol);
+        assert!(report.is_clean(), "unexpected: {:?}", report.violations);
+        assert_eq!(report.metrics.routed_nets, 1);
     }
 }

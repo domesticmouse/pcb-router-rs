@@ -9,6 +9,7 @@ description = "Test-driven PCB routing scenario suite, DRC assertions, and SVG g
 [dependencies]
 pcb-core = { path = "../pcb-core" }
 pcb-drc = { path = "../pcb-drc" }
+pcb-io = { path = "../pcb-io" }
 pcb-svg = { path = "../pcb-svg" }
 
 [lints]

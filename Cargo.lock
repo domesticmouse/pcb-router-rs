@@ -29,7 +29,16 @@ version = "0.1.0"
 dependencies = [
  "pcb-core",
  "pcb-drc",
+ "pcb-io",
  "pcb-svg",
+]
+
+[[package]]
+name = "pcb-io"
+version = "0.1.0"
+dependencies = [
+ "pcb-core",
+ "pcb-drc",
 ]
 
 [[package]]

@@ -6,18 +6,19 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 
 | Crate | Purpose |
 | :--- | :--- |
-| `crates/pcb-core` | Canonical `i64` nanometer (`Nm`) geometry, `Board`/`BoardBuilder`, `RoutingSolution`, engine-agnostic `DebugOverlay`, and the pluggable `Router` trait (`Send + Sync`, FFI-friendly owned types). |
-| `crates/pcb-drc` | Independent continuous-geometry DRC checker (clearances, keepouts, board edges, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier, ratsnest generation, and routing metrics. |
-| `crates/pcb-svg` | Standalone dark-theme SVG renderer for boards, per-layer copper, pads, vias, ratsnest, engine debug overlays, and interactive DRC violation callouts. |
-| `crates/pcb-harness` | Reusable TDD scenario ladder (9 scenarios from `direct_two_pad` through `offgrid_smd_header`, `bga_escape_3x3`, and `four_layer_crossbar`), DRC assertion helpers, and SVG + HTML gallery emitter. |
+| `crates/pcb-core` | Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, and the pluggable `Router` trait (`Send + Sync`, FFI-friendly owned types). |
+| `crates/pcb-drc` | Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), ratsnest generation, and routing metrics. |
+| `crates/pcb-io` | Zero-dependency KiCad 6–9 `.kicad_pcb` and `.kicad_pro` importer (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours). |
+| `crates/pcb-svg` | Standalone dark-theme SVG renderer for boards, non-rectangular outlines/cutouts, filled copper pours, per-layer copper, pads, vias, ratsnest, engine debug overlays, and interactive DRC violation callouts. |
+| `crates/pcb-harness` | Reusable TDD scenario ladder (9 canonical scenarios), `.kicad_pcb` fixture loader & reference-comparison runner (`fixtures/kicad/`), DRC assertion helpers, and SVG + HTML gallery emitter. |
 | `crates/pcb-router-grid` | First routing engine: multi-layer octilinear (0°/45°/90°) A\* with PathFinder negotiated congestion, Euclidean clearance halos, MST multi-pin routing, and collinear track merging. |
-| `crates/pcb-bench` | Static evidence site generator CLI producing a side-by-side comparison dashboard (`index.html`), `metrics.json`, and per-router SVG galleries for GitHub Pages. |
+| `crates/pcb-bench` | Static evidence site generator CLI producing a side-by-side comparison dashboard (`index.html`), `metrics.json`, canonical scenario galleries, and KiCad fixture comparisons against existing routed copper for GitHub Pages. |
 
 ### Planned Crates
 
 - `crates/pcb-router-shape` — Shape-based / gridless router (visibility / push-and-shove).
 - `crates/pcb-router-topo` — Topological / rubber-band router over Constrained Delaunay Triangulation.
-- `crates/pcb-io` — Specctra `.dsn`/`.ses` and KiCad `.kicad_pcb` interchange.
+- Specctra `.dsn`/`.ses` interchange in `crates/pcb-io`.
 - `crates/pcb-py` — Python bindings via PyO3 + maturin.
 
 ## Running Tests & Generating the Evidence Site
@@ -28,6 +29,10 @@ cargo run --release -p pcb-bench -- --out target/pcb-pages
 ```
 
 Every harness test run emits standalone SVGs under `target/pcb-svg/<router-name>/index.html` (override with `PCB_SVG_DIR`). Running `pcb-bench` builds the full comparison dashboard at `target/pcb-pages/index.html` along with `metrics.json`.
+
+### Adding KiCad `.kicad_pcb` Fixtures
+
+Drop routed KiCad 6–9 `.kicad_pcb` files (and optional sibling `.kicad_pro` files) into [`fixtures/kicad/`](fixtures/kicad/README.md). They are automatically discovered by both `cargo test` and `pcb-bench`, which evaluate your existing routing as a `kicad-reference` baseline and compare every router on pass/fail, wirelength (`mm` / `%`), via delta, DRC count, solve time, and side-by-side SVGs.
 
 On every push to `main`, [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `cargo test`, `cargo clippy`, generates the evidence site with `pcb-bench`, and publishes it to GitHub Pages (`https://domesticmouse.github.io/pcb-router-rs/`). Pull requests also upload the rendered evidence site as a workflow artifact.
 

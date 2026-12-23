@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::geom::{Point, Rect};
+use crate::geom::{Point, Polygon, Rect};
 use crate::ids::{LayerId, NetId, PadId};
 use crate::units::Nm;
 
@@ -64,19 +64,59 @@ impl Net {
     }
 }
 
-/// Pad copper geometry (centered on `Pad::position`).
+/// Pad copper geometry (centered on `Pad::position`, in pad-local unrotated coordinates).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PadShape {
-    Circle { diameter: Nm },
-    Rect { width: Nm, height: Nm },
+    Circle {
+        diameter: Nm,
+    },
+    Rect {
+        width: Nm,
+        height: Nm,
+    },
+    /// Stadium / oblong / capsule shape inscribed in `width x height`.
+    Oval {
+        width: Nm,
+        height: Nm,
+    },
+    /// Rectangle with rounded corners of radius `corner_radius`.
+    RoundRect {
+        width: Nm,
+        height: Nm,
+        corner_radius: Nm,
+    },
 }
 
 impl PadShape {
-    /// Bounding rectangle centered on `pos`.
+    /// Unrotated bounding rectangle centered on `pos`.
     pub fn bbox(&self, pos: Point) -> Rect {
         match *self {
             Self::Circle { diameter } => Rect::from_center_size(pos, diameter, diameter),
-            Self::Rect { width, height } => Rect::from_center_size(pos, width, height),
+            Self::Rect { width, height }
+            | Self::Oval { width, height }
+            | Self::RoundRect { width, height, .. } => Rect::from_center_size(pos, width, height),
+        }
+    }
+
+    /// Rotated axis-aligned bounding rectangle centered on `pos` for CCW `rotation_mdeg`.
+    pub fn rotated_bbox(&self, pos: Point, rotation_mdeg: i32) -> Rect {
+        if rotation_mdeg % 360_000 == 0 {
+            return self.bbox(pos);
+        }
+        match *self {
+            Self::Circle { diameter } => Rect::from_center_size(pos, diameter, diameter),
+            Self::Rect { width, height }
+            | Self::Oval { width, height }
+            | Self::RoundRect { width, height, .. } => {
+                let rad = (rotation_mdeg as f64 / 1000.0).to_radians();
+                let c = rad.cos().abs();
+                let s = rad.sin().abs();
+                let w = width.0 as f64;
+                let h = height.0 as f64;
+                let rw = Nm((w * c + h * s).ceil() as i64);
+                let rh = Nm((w * s + h * c).ceil() as i64);
+                Rect::from_center_size(pos, rw, rh)
+            }
         }
     }
 
@@ -84,7 +124,9 @@ impl PadShape {
     pub fn bounding_radius_nm(&self) -> f64 {
         match *self {
             Self::Circle { diameter } => diameter.0 as f64 / 2.0,
-            Self::Rect { width, height } => {
+            Self::Rect { width, height }
+            | Self::Oval { width, height }
+            | Self::RoundRect { width, height, .. } => {
                 let hw = width.0 as f64 / 2.0;
                 let hh = height.0 as f64 / 2.0;
                 (hw * hw + hh * hh).sqrt()
@@ -100,6 +142,9 @@ pub struct Pad {
     pub name: String,
     pub position: Point,
     pub shape: PadShape,
+    /// Pad orientation in millidegrees CCW in mathematical (+Y up) coordinates,
+    /// normalized to `[0, 360_000)`.
+    pub rotation_mdeg: i32,
     pub layers: LayerSet,
     pub net: Option<NetId>,
     pub drill: Option<Nm>,
@@ -111,14 +156,44 @@ impl Pad {
     pub fn is_smd(&self) -> bool {
         self.drill.is_none()
     }
+
+    /// Pad orientation in degrees CCW (math +Y up).
+    #[inline]
+    pub fn rotation_deg(&self) -> f64 {
+        self.rotation_mdeg as f64 / 1000.0
+    }
+
+    /// Pad orientation in radians CCW (math +Y up).
+    #[inline]
+    pub fn rotation_rad(&self) -> f64 {
+        self.rotation_deg().to_radians()
+    }
+
+    /// Axis-aligned bounding rectangle accounting for pad rotation.
+    #[inline]
+    pub fn bbox(&self) -> Rect {
+        self.shape.rotated_bbox(self.position, self.rotation_mdeg)
+    }
 }
 
 /// A routing keepout / obstacle region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keepout {
     pub name: String,
+    /// Bounding rectangle (exact region when `polygon` is `None`).
     pub rect: Rect,
+    /// Optional exact polygon boundary for non-rectangular keepout zones.
+    pub polygon: Option<Polygon>,
     pub layers: LayerSet,
+}
+
+/// A copper pour / plane zone definition on a board (unfilled outline + rules).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneOutline {
+    pub net: NetId,
+    pub layer: LayerId,
+    pub outline: Polygon,
+    pub clearance: Nm,
 }
 
 /// Global PCB manufacturing / routing design rules.
@@ -166,11 +241,19 @@ impl std::error::Error for BoardValidationError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
     pub name: String,
+    /// Axis-aligned bounding box of the board outline.
     pub outline: Rect,
+    /// Exact outer boundary polygon when the board is non-rectangular (`Edge.Cuts`).
+    /// When `None`, the outer boundary is the exact rectangle `outline`.
+    pub outline_polygon: Option<Polygon>,
+    /// Interior board cutouts / slots on `Edge.Cuts`.
+    pub cutouts: Vec<Polygon>,
     pub layers: Vec<Layer>,
     pub nets: Vec<Net>,
     pub pads: Vec<Pad>,
     pub keepouts: Vec<Keepout>,
+    /// Copper zone outlines defined on the board (e.g., GND/power pours).
+    pub zones: Vec<ZoneOutline>,
     pub rules: DesignRules,
 }
 
@@ -191,6 +274,24 @@ impl Board {
 
     pub fn pads_on_net(&self, id: NetId) -> impl Iterator<Item = &Pad> {
         self.pads.iter().filter(move |p| p.net == Some(id))
+    }
+
+    /// Test whether `p` lies inside the board substrate (within outer boundary and outside cutouts).
+    pub fn contains_point(&self, p: Point) -> bool {
+        if !self.outline.contains_point(p) {
+            return false;
+        }
+        if let Some(poly) = &self.outline_polygon
+            && !poly.contains_point(p)
+        {
+            return false;
+        }
+        for cutout in &self.cutouts {
+            if cutout.contains_point(p) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Effective trace width for a net (per-net override or global default).
@@ -273,10 +374,13 @@ impl Board {
 pub struct BoardBuilder {
     name: String,
     outline: Rect,
+    outline_polygon: Option<Polygon>,
+    cutouts: Vec<Polygon>,
     layers: Vec<Layer>,
     nets: Vec<Net>,
     pads: Vec<Pad>,
     keepouts: Vec<Keepout>,
+    zones: Vec<ZoneOutline>,
     rules: DesignRules,
 }
 
@@ -285,6 +389,8 @@ impl BoardBuilder {
         Self {
             name: name.into(),
             outline,
+            outline_polygon: None,
+            cutouts: Vec::new(),
             layers: vec![
                 Layer::new(LayerId::TOP, "F.Cu"),
                 Layer::new(LayerId::BOTTOM, "B.Cu"),
@@ -292,8 +398,23 @@ impl BoardBuilder {
             nets: Vec::new(),
             pads: Vec::new(),
             keepouts: Vec::new(),
+            zones: Vec::new(),
             rules: DesignRules::default(),
         }
+    }
+
+    /// Set a non-rectangular outer board boundary polygon (updates `outline` to its bounding box).
+    pub fn outline_polygon(mut self, poly: Polygon) -> Self {
+        if let Some(bbox) = poly.bbox() {
+            self.outline = bbox;
+        }
+        self.outline_polygon = Some(poly);
+        self
+    }
+
+    /// Add an interior board cutout polygon.
+    pub fn add_cutout(&mut self, poly: Polygon) {
+        self.cutouts.push(poly);
     }
 
     /// Replace the default 2-layer stackup with a custom layer count.
@@ -308,6 +429,12 @@ impl BoardBuilder {
                 Layer::new(LayerId(i), name)
             })
             .collect();
+        self
+    }
+
+    /// Replace the copper layer stackup with explicit `Layer` definitions.
+    pub fn custom_layers(mut self, layers: Vec<Layer>) -> Self {
+        self.layers = layers;
         self
     }
 
@@ -340,6 +467,32 @@ impl BoardBuilder {
         id
     }
 
+    /// Add a pad with full geometry, rotation, layers, and optional drill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_pad(
+        &mut self,
+        name: impl Into<String>,
+        position: Point,
+        shape: PadShape,
+        rotation_mdeg: i32,
+        layers: LayerSet,
+        net: Option<NetId>,
+        drill: Option<Nm>,
+    ) -> PadId {
+        let id = PadId(self.pads.len() as u32 + 1);
+        self.pads.push(Pad {
+            id,
+            name: name.into(),
+            position,
+            shape,
+            rotation_mdeg: rotation_mdeg.rem_euclid(360_000),
+            layers,
+            net,
+            drill,
+        });
+        id
+    }
+
     /// Add an SMD circular pad on a single layer.
     pub fn add_smd_circle_pad(
         &mut self,
@@ -349,17 +502,15 @@ impl BoardBuilder {
         layer: LayerId,
         net: Option<NetId>,
     ) -> PadId {
-        let id = PadId(self.pads.len() as u32 + 1);
-        self.pads.push(Pad {
-            id,
-            name: name.into(),
+        self.add_pad(
+            name,
             position,
-            shape: PadShape::Circle { diameter },
-            layers: LayerSet::Single(layer),
+            PadShape::Circle { diameter },
+            0,
+            LayerSet::Single(layer),
             net,
-            drill: None,
-        });
-        id
+            None,
+        )
     }
 
     /// Add an SMD rectangular pad on a single layer.
@@ -372,17 +523,15 @@ impl BoardBuilder {
         layer: LayerId,
         net: Option<NetId>,
     ) -> PadId {
-        let id = PadId(self.pads.len() as u32 + 1);
-        self.pads.push(Pad {
-            id,
-            name: name.into(),
+        self.add_pad(
+            name,
             position,
-            shape: PadShape::Rect { width, height },
-            layers: LayerSet::Single(layer),
+            PadShape::Rect { width, height },
+            0,
+            LayerSet::Single(layer),
             net,
-            drill: None,
-        });
-        id
+            None,
+        )
     }
 
     /// Add a through-hole circular pad spanning all copper layers.
@@ -394,17 +543,15 @@ impl BoardBuilder {
         drill: Nm,
         net: Option<NetId>,
     ) -> PadId {
-        let id = PadId(self.pads.len() as u32 + 1);
-        self.pads.push(Pad {
-            id,
-            name: name.into(),
+        self.add_pad(
+            name,
             position,
-            shape: PadShape::Circle { diameter },
-            layers: LayerSet::All,
+            PadShape::Circle { diameter },
+            0,
+            LayerSet::All,
             net,
-            drill: Some(drill),
-        });
-        id
+            Some(drill),
+        )
     }
 
     /// Add a rectangular keepout zone.
@@ -412,7 +559,35 @@ impl BoardBuilder {
         self.keepouts.push(Keepout {
             name: name.into(),
             rect,
+            polygon: None,
             layers,
+        });
+    }
+
+    /// Add a polygonal keepout zone.
+    pub fn add_polygon_keepout(&mut self, name: impl Into<String>, poly: Polygon, layers: LayerSet) {
+        if let Some(rect) = poly.bbox() {
+            let polygon = if poly.is_axis_aligned_rect(1_000).is_some() {
+                None
+            } else {
+                Some(poly)
+            };
+            self.keepouts.push(Keepout {
+                name: name.into(),
+                rect,
+                polygon,
+                layers,
+            });
+        }
+    }
+
+    /// Add a copper zone outline definition.
+    pub fn add_zone(&mut self, net: NetId, layer: LayerId, outline: Polygon, clearance: Nm) {
+        self.zones.push(ZoneOutline {
+            net,
+            layer,
+            outline,
+            clearance,
         });
     }
 
@@ -420,10 +595,13 @@ impl BoardBuilder {
         Board {
             name: self.name,
             outline: self.outline,
+            outline_polygon: self.outline_polygon,
+            cutouts: self.cutouts,
             layers: self.layers,
             nets: self.nets,
             pads: self.pads,
             keepouts: self.keepouts,
+            zones: self.zones,
             rules: self.rules,
         }
     }

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/pcb-core",
     "crates/pcb-drc",
+    "crates/pcb-io",
     "crates/pcb-svg",
     "crates/pcb-harness",
     "crates/pcb-router-grid",

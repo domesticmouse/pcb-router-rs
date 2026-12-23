@@ -7,14 +7,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pcb_core::Router;
 use pcb_harness::{
-    HarnessConfig, NaiveStraightRouter, Scenario, SuiteReport, run_suite, sanitize_path_segment,
-    scenarios,
+    FixtureStatus, FixtureSuiteReport, HarnessConfig, KicadFixture, NaiveStraightRouter, Scenario,
+    SuiteReport, default_fixtures_dir, load_kicad_fixtures, run_kicad_suite, run_suite,
+    sanitize_path_segment, scenarios, write_reference_svg,
 };
 use pcb_router_grid::GridRouter;
 use pcb_svg::SvgOptions;
 
 struct CliArgs {
     out_dir: PathBuf,
+    fixtures_dir: Option<PathBuf>,
     commit: String,
     git_ref: String,
     repo: String,
@@ -32,10 +34,12 @@ struct EngineRun {
     tagline: &'static str,
     is_baseline: bool,
     report: SuiteReport,
+    fixture_report: FixtureSuiteReport,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut out_dir = PathBuf::from("target/pcb-pages");
+    let mut fixtures_dir = Some(default_fixtures_dir());
     let mut commit = env::var("GITHUB_SHA").ok().filter(|s| !s.is_empty());
     let mut git_ref = env::var("GITHUB_REF_NAME").ok().filter(|s| !s.is_empty());
     let mut repo = env::var("GITHUB_REPOSITORY")
@@ -51,6 +55,13 @@ fn parse_args() -> Result<CliArgs, String> {
                 let val = args.next().ok_or("--out requires a directory path")?;
                 out_dir = PathBuf::from(val);
             }
+            "--fixtures" => {
+                let val = args.next().ok_or("--fixtures requires a directory path")?;
+                fixtures_dir = Some(PathBuf::from(val));
+            }
+            "--no-fixtures" => {
+                fixtures_dir = None;
+            }
             "--commit" => {
                 commit = Some(args.next().ok_or("--commit requires a SHA")?);
             }
@@ -65,7 +76,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: pcb-bench [--out DIR] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]"
+                    "Usage: pcb-bench [--out DIR] [--fixtures DIR | --no-fixtures] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]"
                 );
                 std::process::exit(0);
             }
@@ -78,6 +89,7 @@ fn parse_args() -> Result<CliArgs, String> {
 
     Ok(CliArgs {
         out_dir,
+        fixtures_dir,
         commit,
         git_ref,
         repo,
@@ -191,9 +203,10 @@ fn render_metrics_json(
     args: &CliArgs,
     generated_at: &str,
     scenarios_list: &[Scenario],
+    kicad_fixtures: &[KicadFixture],
     runs: &[EngineRun],
 ) -> String {
-    let mut j = String::with_capacity(8192);
+    let mut j = String::with_capacity(12 * 1024);
     let _ = writeln!(j, "{{");
     let _ = writeln!(j, "  \"repository\": {},", escape_json(&args.repo));
     let _ = writeln!(j, "  \"commit\": {},", escape_json(&args.commit));
@@ -280,6 +293,83 @@ fn render_metrics_json(
         let _ = writeln!(j, "      ]");
         let _ = writeln!(j, "    }}{e_comma}");
     }
+    let _ = writeln!(j, "  ],");
+
+    let _ = writeln!(j, "  \"kicad_fixtures\": [");
+    for (fi, fx) in kicad_fixtures.iter().enumerate() {
+        let f_comma = if fi + 1 < kicad_fixtures.len() { "," } else { "" };
+        let file_name = fx
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("board.kicad_pcb");
+        let ref_svg = format!("kicad-reference/{}.svg", fx.id);
+        let _ = writeln!(j, "    {{");
+        let _ = writeln!(j, "      \"id\": {},", escape_json(&fx.id));
+        let _ = writeln!(j, "      \"file\": {},", escape_json(file_name));
+        let _ = writeln!(j, "      \"description\": {},", escape_json(&fx.description));
+        let _ = writeln!(j, "      \"width_mm\": {:.2},", fx.board.outline.width().as_mm());
+        let _ = writeln!(j, "      \"height_mm\": {:.2},", fx.board.outline.height().as_mm());
+        let _ = writeln!(j, "      \"layers\": {},", fx.board.layers.len());
+        let _ = writeln!(j, "      \"nets\": {},", fx.board.nets.len());
+        let _ = writeln!(j, "      \"pads\": {},", fx.board.pads.len());
+        let _ = writeln!(j, "      \"expect_pass\": {},", fx.expectation.expect_pass);
+        let _ = writeln!(
+            j,
+            "      \"rule_source\": {},",
+            escape_json(&fx.metadata.rule_source.to_string())
+        );
+        let _ = writeln!(
+            j,
+            "      \"reference\": {{\"passed\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"tracks\": {}, \"vias\": {}, \"zones\": {}, \"drc_violations\": {}, \"svg\": {}}},",
+            fx.reference_drc.is_clean(),
+            fx.reference_drc.metrics.routed_nets,
+            fx.reference_drc.metrics.total_nets,
+            fx.reference_drc.metrics.total_wirelength_mm,
+            fx.reference_drc.metrics.track_count,
+            fx.reference_drc.metrics.via_count,
+            fx.reference.zones.len(),
+            fx.reference_drc.violations.len(),
+            escape_json(&ref_svg),
+        );
+        let _ = writeln!(j, "      \"results\": [");
+        for (ei, run) in runs.iter().enumerate() {
+            let r_comma = if ei + 1 < runs.len() { "," } else { "" };
+            let o = &run.fixture_report.outcomes[fi];
+            let svg_rel = format!("kicad/{}/{}.svg", run.slug, fx.id);
+            let ratio_json = match o.comparison.wirelength_ratio {
+                Some(r) => format!("{r:.4}"),
+                None => "null".to_string(),
+            };
+            let err_json = match &o.error {
+                Some(e) => escape_json(e),
+                None => "null".to_string(),
+            };
+            let _ = writeln!(
+                j,
+                "        {{\"engine\": {}, \"slug\": {}, \"is_baseline\": {}, \"passed\": {}, \"status\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"wirelength_delta_mm\": {:.3}, \"wirelength_ratio\": {ratio_json}, \"tracks\": {}, \"vias\": {}, \"via_delta\": {}, \"drc_violations\": {}, \"drc_delta\": {}, \"iterations\": {}, \"elapsed_ms\": {:.3}, \"svg\": {}, \"error\": {err_json}}}{r_comma}",
+                escape_json(&run.report.router_name),
+                escape_json(&run.slug),
+                run.is_baseline,
+                o.passed(),
+                escape_json(o.status(args.strict).label()),
+                o.drc.metrics.routed_nets,
+                o.drc.metrics.total_nets,
+                o.drc.metrics.total_wirelength_mm,
+                o.comparison.wirelength_delta_mm,
+                o.drc.metrics.track_count,
+                o.drc.metrics.via_count,
+                o.comparison.via_delta,
+                o.drc.violations.len(),
+                o.comparison.drc_delta,
+                o.stats.iterations,
+                o.stats.elapsed_ms,
+                escape_json(&svg_rel),
+            );
+        }
+        let _ = writeln!(j, "      ]");
+        let _ = writeln!(j, "    }}{f_comma}");
+    }
     let _ = writeln!(j, "  ]");
     let _ = writeln!(j, "}}");
     j
@@ -289,6 +379,7 @@ fn render_dashboard_html(
     args: &CliArgs,
     generated_at: &str,
     scenarios_list: &[Scenario],
+    kicad_fixtures: &[KicadFixture],
     runs: &[EngineRun],
 ) -> String {
     let short_sha: String = args.commit.chars().take(7).collect();
@@ -303,7 +394,7 @@ fn render_dashboard_html(
         format!("<code>{}</code>", escape_html(&short_sha))
     };
 
-    let mut html = String::with_capacity(24 * 1024);
+    let mut html = String::with_capacity(32 * 1024);
     let _ = writeln!(
         html,
         r##"<!DOCTYPE html>
@@ -324,6 +415,8 @@ fn render_dashboard_html(
     --accent: #38bdf8;
     --pass: #4ade80;
     --pass-bg: rgba(74, 222, 128, 0.14);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
     --fail: #f87171;
     --fail-bg: rgba(248, 113, 113, 0.14);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -417,8 +510,13 @@ fn render_dashboard_html(
     font-weight: 700;
   }}
   .badge-pass {{ background: var(--pass-bg); color: var(--pass); }}
+  .badge-warn {{ background: var(--warn-bg); color: var(--warn); }}
   .badge-fail {{ background: var(--fail-bg); color: var(--fail); }}
+  .badge-ref {{ background: rgba(56, 189, 248, 0.16); color: var(--accent); font-weight: 600; margin-left: 6px; }}
   .badge-base {{ background: rgba(148, 163, 184, 0.16); color: var(--muted); font-weight: 500; margin-left: 6px; }}
+  .delta-good {{ color: var(--pass); }}
+  .delta-warn {{ color: var(--warn); }}
+  .delta-bad {{ color: var(--fail); }}
   .filter-bar {{
     display: flex;
     flex-wrap: wrap;
@@ -823,10 +921,229 @@ fn render_dashboard_html(
         let _ = writeln!(html, "      </div>\n    </div>");
     }
 
+    let _ = writeln!(html, "  </section>");
+
+    // 4. KiCad Fixture Benchmarks (vs Existing Routed Copper)
+    if !kicad_fixtures.is_empty() {
+        let _ = writeln!(
+            html,
+            r#"  <section aria-labelledby="kicad-heading">
+    <h2 id="kicad-heading">KiCad Fixtures (vs Existing .kicad_pcb Routing)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Fixture</th>
+            <th class="num">Board</th>
+            <th class="num">Layers / Nets</th>
+            <th><code>kicad-reference</code><span class="badge badge-ref">existing</span></th>"#
+        );
+        for run in runs {
+            let _ = writeln!(
+                html,
+                "            <th><code>{}</code></th>",
+                escape_html(&run.report.router_name)
+            );
+        }
+        let _ = writeln!(html, "          </tr>\n        </thead>\n        <tbody>");
+
+        for (fi, fx) in kicad_fixtures.iter().enumerate() {
+            let (r_cls, r_txt) = if fx.reference_drc.is_clean() {
+                ("badge-pass", "CLEAN")
+            } else {
+                ("badge-warn", "DRC")
+            };
+            let zone_note = if fx.reference.zones.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}z", fx.reference.zones.len())
+            };
+            let _ = writeln!(
+                html,
+                r##"          <tr>
+            <td><a href="#kicad-{id}"><code>{id}</code></a></td>
+            <td class="num">{w:.1}&times;{h:.1} mm</td>
+            <td class="num">{layers}L / {nets}N</td>
+            <td><span class="badge {r_cls}">{r_txt}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{rlen:.1}mm · {rv}v{zone_note} · {rdrc} drc</span></td>"##,
+                id = escape_html(&fx.id),
+                w = fx.board.outline.width().as_mm(),
+                h = fx.board.outline.height().as_mm(),
+                layers = fx.board.layers.len(),
+                nets = fx.board.nets.len(),
+                rlen = fx.reference_drc.metrics.total_wirelength_mm,
+                rv = fx.reference_drc.metrics.via_count,
+                rdrc = fx.reference_drc.violations.len(),
+            );
+
+            for run in runs {
+                let o = &run.fixture_report.outcomes[fi];
+                let st = o.status(args.strict);
+                let cls = match st {
+                    FixtureStatus::Pass | FixtureStatus::UnexpectedPass => "badge-pass",
+                    FixtureStatus::ExpectedFail => "badge-warn",
+                    FixtureStatus::Fail => "badge-fail",
+                };
+                let pct = o.comparison.format_wirelength_pct();
+                let pct_cls = match o.comparison.wirelength_ratio {
+                    Some(r) if r <= 1.05 => "delta-good",
+                    Some(r) if r <= 1.25 => "delta-warn",
+                    Some(_) => "delta-bad",
+                    None => "",
+                };
+                let vdelta = o.comparison.format_via_delta();
+                let _ = writeln!(
+                    html,
+                    r#"            <td><span class="badge {cls}">{}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{:.1}mm (<span class="{pct_cls}">{pct}</span>) · {}v ({vdelta}) · {} drc · {:.1}ms</span></td>"#,
+                    st.label(),
+                    o.drc.metrics.total_wirelength_mm,
+                    o.drc.metrics.via_count,
+                    o.drc.violations.len(),
+                    o.stats.elapsed_ms,
+                );
+            }
+            let _ = writeln!(html, "          </tr>");
+        }
+        let _ = writeln!(html, "        </tbody>\n      </table>\n    </div>");
+
+        // Side-by-side SVGs per KiCad fixture (reference + each engine)
+        for (fi, fx) in kicad_fixtures.iter().enumerate() {
+            let ref_svg = format!("kicad-reference/{}.svg", fx.id);
+            let (r_cls, r_txt) = if fx.reference_drc.is_clean() {
+                ("badge-pass", "CLEAN")
+            } else {
+                ("badge-warn", "DRC")
+            };
+            let _ = writeln!(
+                html,
+                r#"    <div class="scenario-section" id="kicad-{id}">
+      <div class="scenario-head">
+        <div>
+          <h3><code>{id}</code></h3>
+          <div class="scenario-sub">{desc}</div>
+        </div>
+        <div class="scenario-specs">{w:.1}&times;{h:.1} mm · {layers} layers · {nets} nets · {pads} pads · rules: {rules}</div>
+      </div>
+      <div class="cards">
+        <article class="card" data-engine="kicad-reference">
+          <div class="card-head">
+            <span>kicad-reference<span class="badge badge-ref">existing</span></span>
+            <span class="badge {r_cls}">{r_txt}</span>
+          </div>
+          <div class="card-stats">nets {rrn}/{rtn} · len {rlen:.2}mm · tracks {rtr} · vias {rv} · zones {rz} · drc {rdrc}</div>
+          <button type="button" class="svg-btn" data-src="{ref_svg}" data-title="kicad-reference :: {id}" aria-label="Zoom kicad-reference on {id}">
+            <img src="{ref_svg}" alt="Existing KiCad routing for {id}" loading="lazy"/>
+          </button>"#,
+                id = escape_html(&fx.id),
+                desc = escape_html(&fx.description),
+                w = fx.board.outline.width().as_mm(),
+                h = fx.board.outline.height().as_mm(),
+                layers = fx.board.layers.len(),
+                nets = fx.board.nets.len(),
+                pads = fx.board.pads.len(),
+                rules = escape_html(&fx.metadata.rule_source.to_string()),
+                rrn = fx.reference_drc.metrics.routed_nets,
+                rtn = fx.reference_drc.metrics.total_nets,
+                rlen = fx.reference_drc.metrics.total_wirelength_mm,
+                rtr = fx.reference_drc.metrics.track_count,
+                rv = fx.reference_drc.metrics.via_count,
+                rz = fx.reference.zones.len(),
+                rdrc = fx.reference_drc.violations.len(),
+                ref_svg = escape_html(&ref_svg),
+            );
+
+            if !fx.reference_drc.violations.is_empty() {
+                let _ = writeln!(
+                    html,
+                    r#"          <details class="drc-list">
+            <summary>{} DRC violation(s) on reference</summary>
+            <ul>"#,
+                    fx.reference_drc.violations.len()
+                );
+                for v in fx.reference_drc.violations.iter().take(12) {
+                    let _ = writeln!(html, "              <li>{}</li>", escape_html(&v.message));
+                }
+                if fx.reference_drc.violations.len() > 12 {
+                    let _ = writeln!(
+                        html,
+                        "              <li>... and {} more</li>",
+                        fx.reference_drc.violations.len() - 12
+                    );
+                }
+                let _ = writeln!(html, "            </ul>\n          </details>");
+            }
+            let _ = writeln!(html, "        </article>");
+
+            for run in runs {
+                let o = &run.fixture_report.outcomes[fi];
+                let st = o.status(args.strict);
+                let cls = match st {
+                    FixtureStatus::Pass | FixtureStatus::UnexpectedPass => "badge-pass",
+                    FixtureStatus::ExpectedFail => "badge-warn",
+                    FixtureStatus::Fail => "badge-fail",
+                };
+                let svg_rel = format!("kicad/{}/{}.svg", run.slug, fx.id);
+                let pct = o.comparison.format_wirelength_pct();
+                let vdelta = o.comparison.format_via_delta();
+                let _ = writeln!(
+                    html,
+                    r#"        <article class="card" data-engine="{slug}">
+          <div class="card-head">
+            <span>{name}</span>
+            <span class="badge {cls}">{st_lbl}</span>
+          </div>
+          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm ({pct}) · vias {v} ({vdelta}) · drc {drc} · iters {it} · {ms:.2}ms</div>
+          <button type="button" class="svg-btn" data-src="{svg}" data-title="{name} :: {id}" aria-label="Zoom {name} on {id}">
+            <img src="{svg}" alt="{name} routing for {id}" loading="lazy"/>
+          </button>"#,
+                    slug = escape_html(&run.slug),
+                    name = escape_html(&run.report.router_name),
+                    st_lbl = st.label(),
+                    rn = o.drc.metrics.routed_nets,
+                    tn = o.drc.metrics.total_nets,
+                    len = o.drc.metrics.total_wirelength_mm,
+                    v = o.drc.metrics.via_count,
+                    drc = o.drc.violations.len(),
+                    it = o.stats.iterations,
+                    ms = o.stats.elapsed_ms,
+                    svg = escape_html(&svg_rel),
+                    id = escape_html(&fx.id),
+                );
+                if let Some(err) = &o.error {
+                    let _ = writeln!(
+                        html,
+                        r#"          <details class="drc-list" open><summary>Router error</summary><ul><li>{}</li></ul></details>"#,
+                        escape_html(err)
+                    );
+                } else if !o.drc.violations.is_empty() {
+                    let _ = writeln!(
+                        html,
+                        r#"          <details class="drc-list">
+            <summary>{} DRC violation(s)</summary>
+            <ul>"#,
+                        o.drc.violations.len()
+                    );
+                    for v in o.drc.violations.iter().take(12) {
+                        let _ = writeln!(html, "              <li>{}</li>", escape_html(&v.message));
+                    }
+                    if o.drc.violations.len() > 12 {
+                        let _ = writeln!(
+                            html,
+                            "              <li>... and {} more</li>",
+                            o.drc.violations.len() - 12
+                        );
+                    }
+                    let _ = writeln!(html, "            </ul>\n          </details>");
+                }
+                let _ = writeln!(html, "        </article>");
+            }
+            let _ = writeln!(html, "      </div>\n    </div>");
+        }
+        let _ = writeln!(html, "  </section>");
+    }
+
     let _ = writeln!(
         html,
-        r##"  </section>
-</main>
+        r##"</main>
 <dialog id="lightbox" aria-labelledby="lb-title">
   <div class="lb-bar">
     <span id="lb-title"></span>
@@ -844,7 +1161,9 @@ fn render_dashboard_html(
     btn.addEventListener('click', () => {{
       const chosen = btn.dataset.engine;
       for (const b of buttons) b.setAttribute('aria-pressed', String(b === btn));
-      for (const c of cards) c.hidden = chosen !== 'all' && c.dataset.engine !== chosen;
+      for (const c of cards) {{
+        c.hidden = chosen !== 'all' && c.dataset.engine !== chosen && c.dataset.engine !== 'kicad-reference';
+      }}
     }});
   }}
   const dlg = document.getElementById('lightbox');
@@ -889,10 +1208,25 @@ fn main() -> ExitCode {
     }
 
     let scenarios_list = scenarios::all_scenarios();
+    let kicad_fixtures = match &args.fixtures_dir {
+        Some(dir) => match load_kicad_fixtures(dir) {
+            Ok(list) => list,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => Vec::new(),
+    };
+
     let cfg = HarnessConfig {
         output_dir: Some(args.out_dir.clone()),
         svg_options: SvgOptions::default(),
     };
+
+    for fx in &kicad_fixtures {
+        let _ = write_reference_svg(fx, &cfg);
+    }
 
     let engines = registered_engines();
     let mut runs = Vec::with_capacity(engines.len());
@@ -901,7 +1235,15 @@ fn main() -> ExitCode {
     for eng in engines {
         let report = run_suite(eng.router.as_ref(), &scenarios_list, &cfg);
         println!("{}", report.summary_table());
-        if !eng.is_baseline && !report.all_passed() {
+
+        let fixture_report = run_kicad_suite(eng.router.as_ref(), &kicad_fixtures, &cfg);
+        if !kicad_fixtures.is_empty() {
+            println!("{}", fixture_report.summary_table(args.strict));
+        }
+
+        if !eng.is_baseline
+            && (!report.all_passed() || !fixture_report.meets_expectations(args.strict))
+        {
             any_non_baseline_failed = true;
         }
         let slug = sanitize_path_segment(&report.router_name);
@@ -910,12 +1252,15 @@ fn main() -> ExitCode {
             tagline: eng.tagline,
             is_baseline: eng.is_baseline,
             report,
+            fixture_report,
         });
     }
 
     let generated_at = format_utc_timestamp();
-    let metrics_json = render_metrics_json(&args, &generated_at, &scenarios_list, &runs);
-    let dashboard_html = render_dashboard_html(&args, &generated_at, &scenarios_list, &runs);
+    let metrics_json =
+        render_metrics_json(&args, &generated_at, &scenarios_list, &kicad_fixtures, &runs);
+    let dashboard_html =
+        render_dashboard_html(&args, &generated_at, &scenarios_list, &kicad_fixtures, &runs);
 
     if let Err(e) = write_file(&args.out_dir.join("metrics.json"), &metrics_json)
         .and_then(|_| write_file(&args.out_dir.join("index.html"), &dashboard_html))

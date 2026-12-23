@@ -1,4 +1,4 @@
-use crate::geom::{Point, Rect};
+use crate::geom::{Point, Polygon, Rect};
 use crate::ids::{LayerId, NetId};
 use crate::units::Nm;
 
@@ -40,11 +40,22 @@ impl Via {
     }
 }
 
-/// Pure routed copper output produced by a `Router`.
+/// A filled copper pour / plane island belonging to a net on a copper layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilledZone {
+    pub net: NetId,
+    pub layer: LayerId,
+    /// Filled copper polygons (each polygon represents one contiguous copper island).
+    pub polygons: Vec<Polygon>,
+}
+
+/// Pure routed copper output produced by a `Router` (or imported from a routed board).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoutingSolution {
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
+    /// Optional filled copper pours / planes (e.g. GND or power fills from KiCad).
+    pub zones: Vec<FilledZone>,
 }
 
 impl RoutingSolution {
