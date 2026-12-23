@@ -1,3 +1,4 @@
+pub mod fixtures;
 pub mod scenarios;
 
 use std::fmt::Write as _;
@@ -8,6 +9,11 @@ use pcb_core::{RouteOutput, RouteStats, Router, RoutingSolution};
 use pcb_drc::{DrcReport, check_drc};
 use pcb_svg::{SvgOptions, render_svg};
 
+pub use fixtures::{
+    FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport, KicadFixture,
+    ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir, load_kicad_fixtures,
+    run_kicad_fixture, run_kicad_suite, write_reference_svg,
+};
 pub use scenarios::Scenario;
 
 /// Configuration for running routing scenarios and emitting SVG artifacts.

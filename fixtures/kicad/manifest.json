@@ -1,0 +1,11 @@
+{
+  "defaults": {
+    "expect_pass": false
+  },
+  "fixtures": {
+    "sample_breakout": {
+      "description": "Starter KiCad 8 smoke fixture (arc-corner Edge.Cuts, cutout, keepout, crossing signal pair, B.Cu GND pour)",
+      "expect_pass": true
+    }
+  }
+}

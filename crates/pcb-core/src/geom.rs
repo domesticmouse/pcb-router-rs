@@ -133,6 +133,15 @@ impl Rect {
             })
         }
     }
+
+    /// Returns `true` if two axis-aligned rectangles overlap or touch.
+    #[inline]
+    pub const fn intersects(&self, other: Self) -> bool {
+        self.min.x.0 <= other.max.x.0
+            && self.max.x.0 >= other.min.x.0
+            && self.min.y.0 <= other.max.y.0
+            && self.max.y.0 >= other.min.y.0
+    }
 }
 
 /// A line segment between two points.
@@ -159,6 +168,160 @@ impl Segment {
     }
 }
 
+/// A closed simple 2D polygon defined by ordered vertices (implicitly closed
+/// from the last vertex back to the first).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Polygon {
+    pub vertices: Vec<Point>,
+}
+
+impl Polygon {
+    /// Construct a polygon, stripping a duplicated closing vertex if present.
+    pub fn new(mut vertices: Vec<Point>) -> Self {
+        if vertices.len() >= 2 && vertices.first() == vertices.last() {
+            vertices.pop();
+        }
+        Self { vertices }
+    }
+
+    /// Construct a 4-vertex CCW polygon matching an axis-aligned rectangle.
+    pub fn from_rect(r: Rect) -> Self {
+        Self {
+            vertices: vec![
+                r.min,
+                Point::new(r.max.x, r.min.y),
+                r.max,
+                Point::new(r.min.x, r.max.y),
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.vertices.len() >= 3
+    }
+
+    /// Axis-aligned bounding rectangle of all vertices, or `None` if empty.
+    pub fn bbox(&self) -> Option<Rect> {
+        let first = *self.vertices.first()?;
+        let mut min_x = first.x.0;
+        let mut max_x = first.x.0;
+        let mut min_y = first.y.0;
+        let mut max_y = first.y.0;
+        for p in &self.vertices[1..] {
+            min_x = min_x.min(p.x.0);
+            max_x = max_x.max(p.x.0);
+            min_y = min_y.min(p.y.0);
+            max_y = max_y.max(p.y.0);
+        }
+        Some(Rect {
+            min: Point::nm(min_x, min_y),
+            max: Point::nm(max_x, max_y),
+        })
+    }
+
+    /// Signed area in `nm²` via the shoelace formula (positive for CCW winding).
+    pub fn signed_area_sq_nm(&self) -> f64 {
+        let n = self.vertices.len();
+        if n < 3 {
+            return 0.0;
+        }
+        let mut sum = 0.0_f64;
+        for i in 0..n {
+            let a = self.vertices[i];
+            let b = self.vertices[(i + 1) % n];
+            sum += (a.x.0 as f64) * (b.y.0 as f64) - (b.x.0 as f64) * (a.y.0 as f64);
+        }
+        0.5 * sum
+    }
+
+    /// Unsigned area in `nm²`.
+    #[inline]
+    pub fn area_sq_nm(&self) -> f64 {
+        self.signed_area_sq_nm().abs()
+    }
+
+    /// Iterate over closed boundary edges `(a, b)`.
+    pub fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
+        let n = self.vertices.len();
+        (0..n).map(move |i| (self.vertices[i], self.vertices[(i + 1) % n]))
+    }
+
+    /// Test whether `p` lies inside or on the boundary of this polygon
+    /// (even-odd ray casting with exact boundary segment check).
+    pub fn contains_point(&self, p: Point) -> bool {
+        let n = self.vertices.len();
+        if n < 3 {
+            return false;
+        }
+        let mut inside = false;
+        let px = p.x.0 as i128;
+        let py = p.y.0 as i128;
+
+        for i in 0..n {
+            let a = self.vertices[i];
+            let b = self.vertices[(i + 1) % n];
+            let ax = a.x.0 as i128;
+            let ay = a.y.0 as i128;
+            let bx = b.x.0 as i128;
+            let by = b.y.0 as i128;
+
+            // Boundary check: collinear and within edge bounding box.
+            let cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+            if cross == 0
+                && px >= ax.min(bx)
+                && px <= ax.max(bx)
+                && py >= ay.min(by)
+                && py <= ay.max(by)
+            {
+                return true;
+            }
+
+            // Ray cast to +X.
+            let straddles = (ay > py) != (by > py);
+            if straddles {
+                // Compare px < ax + (py - ay) * (bx - ax) / (by - ay) without float rounding.
+                let dy = by - ay;
+                let lhs = (px - ax) * dy;
+                let rhs = (py - ay) * (bx - ax);
+                let crosses_right = if dy > 0 { lhs < rhs } else { lhs > rhs };
+                if crosses_right {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    /// If this polygon is an axis-aligned rectangle within `tol_nm`, return that `Rect`.
+    pub fn is_axis_aligned_rect(&self, tol_nm: i64) -> Option<Rect> {
+        if self.vertices.len() != 4 {
+            return None;
+        }
+        let bbox = self.bbox()?;
+        if bbox.width() <= Nm::ZERO || bbox.height() <= Nm::ZERO {
+            return None;
+        }
+        // Every vertex must lie within `tol_nm` of one of the 4 corners, and all edges axis-aligned.
+        for &(a, b) in &self.edges().collect::<Vec<_>>() {
+            let dx = (a.x.0 - b.x.0).abs();
+            let dy = (a.y.0 - b.y.0).abs();
+            if dx > tol_nm && dy > tol_nm {
+                return None;
+            }
+        }
+        let expected_area = (bbox.width().0 as f64) * (bbox.height().0 as f64);
+        let actual_area = self.area_sq_nm();
+        if (actual_area - expected_area).abs()
+            <= (tol_nm as f64) * ((bbox.width().0 + bbox.height().0) as f64 + 1.0)
+        {
+            Some(bbox)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +337,28 @@ mod tests {
         let inset = r.inset(Nm::from_mm(1.0)).unwrap();
         assert_eq!(inset, Rect::from_mm(1.0, 6.0, 9.0, 19.0));
         assert!(r.inset(Nm::from_mm(6.0)).is_none());
+    }
+
+    #[test]
+    fn polygon_containment_and_rect_detection() {
+        let rect = Rect::from_mm(0.0, 0.0, 10.0, 6.0);
+        let poly = Polygon::from_rect(rect);
+        assert_eq!(poly.is_axis_aligned_rect(1_000), Some(rect));
+        assert!(poly.contains_point(Point::mm(5.0, 3.0)));
+        assert!(poly.contains_point(Point::mm(0.0, 3.0)));
+        assert!(!poly.contains_point(Point::mm(10.1, 3.0)));
+
+        // L-shaped polygon
+        let l_poly = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(10.0, 5.0),
+            Point::mm(5.0, 5.0),
+            Point::mm(5.0, 10.0),
+            Point::mm(0.0, 10.0),
+        ]);
+        assert!(l_poly.is_axis_aligned_rect(1_000).is_none());
+        assert!(l_poly.contains_point(Point::mm(2.0, 8.0)));
+        assert!(!l_poly.contains_point(Point::mm(8.0, 8.0)));
     }
 }

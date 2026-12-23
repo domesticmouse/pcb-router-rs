@@ -1,0 +1,16 @@
+[package]
+name = "pcb-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency KiCad (.kicad_pcb / .kicad_pro) board and reference-routing importer."
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+
+[dev-dependencies]
+pcb-drc = { path = "../pcb-drc" }
+
+[lints]
+workspace = true

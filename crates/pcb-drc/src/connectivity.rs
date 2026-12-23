@@ -1,8 +1,8 @@
-use pcb_core::{Board, LayerId, NetId, Pad, Point, RoutingSolution, Track, Via};
+use pcb_core::{Board, LayerId, NetId, Nm, Pad, Point, Polygon, Rect, RoutingSolution, Track, Via};
 
 use crate::distance::{
-    half_nm, pad_to_point_distance_nm, pad_to_segment_distance_nm, point_to_segment_distance_nm,
-    segment_to_segment_distance_nm,
+    half_nm, pad_to_point_distance_nm, pad_to_segment_distance_nm, point_to_polygon_distance_nm,
+    point_to_segment_distance_nm, segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
 };
 
 /// Contact tolerance (10 nm = 0.00001 mm) for electrical connectivity checks.
@@ -53,15 +53,18 @@ impl NetConnectivity {
     }
 }
 
-fn pad_touches_track(pad: &Pad, track: &Track) -> bool {
-    if !pad.layers.contains(track.layer) {
+fn pad_touches_track(pad: &Pad, pad_bbox: Rect, track: &Track, track_bbox: Rect) -> bool {
+    if !pad.layers.contains(track.layer) || !pad_bbox.intersects(track_bbox) {
         return false;
     }
     let (d, _) = pad_to_segment_distance_nm(pad, track.start, track.end);
     d <= half_nm(track.width) + CONTACT_EPS_NM
 }
 
-fn pad_touches_via(pad: &Pad, via: &Via, layers: &[LayerId]) -> bool {
+fn pad_touches_via(pad: &Pad, pad_bbox: Rect, via: &Via, via_bbox: Rect, layers: &[LayerId]) -> bool {
+    if !pad_bbox.intersects(via_bbox) {
+        return false;
+    }
     if !layers
         .iter()
         .any(|&l| pad.layers.contains(l) && via.spans_layer(l))
@@ -72,23 +75,26 @@ fn pad_touches_via(pad: &Pad, via: &Via, layers: &[LayerId]) -> bool {
     d <= half_nm(via.diameter) + CONTACT_EPS_NM
 }
 
-fn track_touches_track(a: &Track, b: &Track) -> bool {
-    if a.layer != b.layer {
+fn track_touches_track(a: &Track, a_bbox: Rect, b: &Track, b_bbox: Rect) -> bool {
+    if a.layer != b.layer || !a_bbox.intersects(b_bbox) {
         return false;
     }
     let (d, _) = segment_to_segment_distance_nm(a.start, a.end, b.start, b.end);
     d <= half_nm(a.width) + half_nm(b.width) + CONTACT_EPS_NM
 }
 
-fn track_touches_via(track: &Track, via: &Via) -> bool {
-    if !via.spans_layer(track.layer) {
+fn track_touches_via(track: &Track, track_bbox: Rect, via: &Via, via_bbox: Rect) -> bool {
+    if !via.spans_layer(track.layer) || !track_bbox.intersects(via_bbox) {
         return false;
     }
     let (d, _) = point_to_segment_distance_nm(via.position, track.start, track.end);
     d <= half_nm(track.width) + half_nm(via.diameter) + CONTACT_EPS_NM
 }
 
-fn via_touches_via(a: &Via, b: &Via, layers: &[LayerId]) -> bool {
+fn via_touches_via(a: &Via, a_bbox: Rect, b: &Via, b_bbox: Rect, layers: &[LayerId]) -> bool {
+    if !a_bbox.intersects(b_bbox) {
+        return false;
+    }
     if !layers
         .iter()
         .any(|&l| a.spans_layer(l) && b.spans_layer(l))
@@ -99,9 +105,57 @@ fn via_touches_via(a: &Via, b: &Via, layers: &[LayerId]) -> bool {
         <= half_nm(a.diameter) + half_nm(b.diameter) + CONTACT_EPS_NM
 }
 
+fn pad_touches_zone_poly(pad: &Pad, pad_bbox: Rect, layer: LayerId, poly: &Polygon, poly_bbox: Rect) -> bool {
+    if !pad.layers.contains(layer) || !pad_bbox.intersects(poly_bbox) {
+        return false;
+    }
+    // Check if pad center lies inside the filled copper island, or if any polygon edge
+    // reaches the pad copper (covers thermal-relief spokes and edge touches).
+    if poly.contains_point(pad.position) {
+        return true;
+    }
+    // Also check if any polygon vertex is inside/touching the pad, or pad touches an edge.
+    for (e1, e2) in poly.edges() {
+        let (d, _) = pad_to_segment_distance_nm(pad, e1, e2);
+        if d <= CONTACT_EPS_NM {
+            return true;
+        }
+    }
+    false
+}
+
+fn track_touches_zone_poly(
+    track: &Track,
+    track_bbox: Rect,
+    layer: LayerId,
+    poly: &Polygon,
+    poly_bbox: Rect,
+) -> bool {
+    if track.layer != layer || !track_bbox.intersects(poly_bbox) {
+        return false;
+    }
+    let (d, _) = segment_to_polygon_distance_nm(track.start, track.end, poly);
+    d <= half_nm(track.width) + CONTACT_EPS_NM
+}
+
+fn via_touches_zone_poly(
+    via: &Via,
+    via_bbox: Rect,
+    layer: LayerId,
+    poly: &Polygon,
+    poly_bbox: Rect,
+) -> bool {
+    if !via.spans_layer(layer) || !via_bbox.intersects(poly_bbox) {
+        return false;
+    }
+    let (d, _) = point_to_polygon_distance_nm(via.position, poly);
+    d <= half_nm(via.diameter) + CONTACT_EPS_NM
+}
+
 /// Verify electrical connectivity for every multi-pin net on `board`.
 pub fn check_connectivity(board: &Board, solution: &RoutingSolution) -> Vec<NetConnectivity> {
     let layer_ids: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
+    let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
     let mut results = Vec::new();
 
     for net in &board.nets {
@@ -116,45 +170,88 @@ pub fn check_connectivity(board: &Board, solution: &RoutingSolution) -> Vec<NetC
             .collect();
         let vias: Vec<&Via> = solution.vias.iter().filter(|v| v.net == net.id).collect();
 
+        // Collect all filled copper zone polygons on this net.
+        let mut zone_polys: Vec<(LayerId, &Polygon, Rect)> = Vec::new();
+        for fz in &solution.zones {
+            if fz.net == net.id {
+                for poly in &fz.polygons {
+                    if let Some(bb) = poly.bbox() {
+                        zone_polys.push((fz.layer, poly, bb.expand(eps)));
+                    }
+                }
+            }
+        }
+
+        let pad_bboxes: Vec<Rect> = pads.iter().map(|p| p.bbox().expand(eps)).collect();
+        let track_bboxes: Vec<Rect> = tracks
+            .iter()
+            .map(|t| Rect::new(t.start, t.end).expand(Nm(t.width.half().0 + eps.0 + 1)))
+            .collect();
+        let via_bboxes: Vec<Rect> = vias
+            .iter()
+            .map(|v| {
+                Rect::from_center_size(v.position, v.diameter, v.diameter).expand(eps)
+            })
+            .collect();
+
         let p_off = 0;
         let t_off = pads.len();
         let v_off = t_off + tracks.len();
-        let total = v_off + vias.len();
+        let z_off = v_off + vias.len();
+        let total = z_off + zone_polys.len();
         let mut uf = UnionFind::new(total);
 
-        // Pad <-> Track
+        // Pad <-> Track, Via, Zone
         for (pi, pad) in pads.iter().enumerate() {
+            let pbb = pad_bboxes[pi];
             for (ti, track) in tracks.iter().enumerate() {
-                if pad_touches_track(pad, track) {
+                if pad_touches_track(pad, pbb, track, track_bboxes[ti]) {
                     uf.union(p_off + pi, t_off + ti);
                 }
             }
             for (vi, via) in vias.iter().enumerate() {
-                if pad_touches_via(pad, via, &layer_ids) {
+                if pad_touches_via(pad, pbb, via, via_bboxes[vi], &layer_ids) {
                     uf.union(p_off + pi, v_off + vi);
+                }
+            }
+            for (zi, &(zlayer, zpoly, zbb)) in zone_polys.iter().enumerate() {
+                if pad_touches_zone_poly(pad, pbb, zlayer, zpoly, zbb) {
+                    uf.union(p_off + pi, z_off + zi);
                 }
             }
         }
 
-        // Track <-> Track & Track <-> Via
+        // Track <-> Track, Via, Zone
         for (i, ta) in tracks.iter().enumerate() {
+            let abb = track_bboxes[i];
             for (j, tb) in tracks.iter().enumerate().skip(i + 1) {
-                if track_touches_track(ta, tb) {
+                if track_touches_track(ta, abb, tb, track_bboxes[j]) {
                     uf.union(t_off + i, t_off + j);
                 }
             }
             for (vi, via) in vias.iter().enumerate() {
-                if track_touches_via(ta, via) {
+                if track_touches_via(ta, abb, via, via_bboxes[vi]) {
                     uf.union(t_off + i, v_off + vi);
+                }
+            }
+            for (zi, &(zlayer, zpoly, zbb)) in zone_polys.iter().enumerate() {
+                if track_touches_zone_poly(ta, abb, zlayer, zpoly, zbb) {
+                    uf.union(t_off + i, z_off + zi);
                 }
             }
         }
 
-        // Via <-> Via
+        // Via <-> Via, Zone
         for (i, va) in vias.iter().enumerate() {
+            let abb = via_bboxes[i];
             for (j, vb) in vias.iter().enumerate().skip(i + 1) {
-                if via_touches_via(va, vb, &layer_ids) {
+                if via_touches_via(va, abb, vb, via_bboxes[j], &layer_ids) {
                     uf.union(v_off + i, v_off + j);
+                }
+            }
+            for (zi, &(zlayer, zpoly, zbb)) in zone_polys.iter().enumerate() {
+                if via_touches_zone_poly(va, abb, zlayer, zpoly, zbb) {
+                    uf.union(v_off + i, z_off + zi);
                 }
             }
         }

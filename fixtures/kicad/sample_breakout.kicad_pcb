@@ -1,0 +1,69 @@
+(kicad_pcb
+  (version 20240108)
+  (generator "pcbnew")
+  (generator_version "8.0")
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (net 0 "")
+  (net 1 "SDA")
+  (net 2 "SCL")
+  (net 3 "GND")
+
+  (gr_line (start 100 100) (end 124 100) (layer "Edge.Cuts"))
+  (gr_line (start 124 100) (end 124 114) (layer "Edge.Cuts"))
+  (gr_arc (start 124 114) (mid 123.4142 115.4142) (end 122 116) (layer "Edge.Cuts"))
+  (gr_line (start 122 116) (end 100 116) (layer "Edge.Cuts"))
+  (gr_line (start 100 116) (end 100 100) (layer "Edge.Cuts"))
+
+  (gr_circle (center 120 104) (end 121 104) (layer "Edge.Cuts"))
+
+  (footprint "Sample:J1"
+    (at 103 108)
+    (property "Reference" "J1")
+    (pad "1" smd roundrect (at 0 -3) (size 1.4 0.9) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "SDA"))
+    (pad "2" smd roundrect (at 0 0) (size 1.4 0.9) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "SCL"))
+    (pad "3" thru_hole oval (at 0 3) (size 1.6 1.2) (drill 0.7) (layers "*.Cu" "*.Mask") (net 3 "GND"))
+  )
+
+  (footprint "Sample:U1"
+    (at 117 110 90)
+    (property "Reference" "U1")
+    (pad "1" smd roundrect (at 0 -3 90) (size 1.4 0.9) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "SCL"))
+    (pad "2" smd roundrect (at 0 0 90) (size 1.4 0.9) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "SDA"))
+    (pad "3" thru_hole circle (at 0 3 90) (size 1.4 1.4) (drill 0.7) (layers "*.Cu" "*.Mask") (net 3 "GND"))
+  )
+
+  (zone
+    (net 0)
+    (layer "F.Cu")
+    (name "KO_CENTER")
+    (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed))
+    (polygon (pts (xy 109 102) (xy 113 102) (xy 113 105) (xy 109 105)))
+  )
+
+  (segment (start 103 105) (end 107 105) (width 0.25) (layer "F.Cu") (net 1))
+  (segment (start 107 105) (end 108.5 106.5) (width 0.25) (layer "F.Cu") (net 1))
+  (segment (start 108.5 106.5) (end 117 106.5) (width 0.25) (layer "F.Cu") (net 1))
+  (segment (start 117 106.5) (end 117 110) (width 0.25) (layer "F.Cu") (net 1))
+
+  (segment (start 103 108) (end 106 108) (width 0.25) (layer "F.Cu") (net 2))
+  (via (at 106 108) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2))
+  (segment (start 106 108) (end 114 108) (width 0.25) (layer "B.Cu") (net 2))
+  (via (at 114 108) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2))
+  (segment (start 114 108) (end 114 110) (width 0.25) (layer "F.Cu") (net 2))
+
+  (zone
+    (net 3)
+    (net_name "GND")
+    (layer "B.Cu")
+    (connect_pads (clearance 0.2))
+    (polygon (pts (xy 101 109) (xy 122 109) (xy 122 115) (xy 101 115)))
+    (filled_polygon
+      (layer "B.Cu")
+      (pts (xy 101 109.5) (xy 122 109.5) (xy 122 115) (xy 101 115))
+    )
+  )
+)

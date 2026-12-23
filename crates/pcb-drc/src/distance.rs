@@ -146,9 +146,50 @@ pub fn segment_to_rect_distance_nm(a: Point, b: Point, r: Rect) -> (f64, Point) 
     (best_dist, best_pt)
 }
 
-/// Edge-to-point distance from a pad's copper shape to point `p` (0 if inside pad).
+/// Rotate point `p` around `center` by `angle_rad` (CCW in +Y up coords).
+fn rotate_point_around(p: Point, center: Point, angle_rad: f64) -> Point {
+    let dx = (p.x.0 - center.x.0) as f64;
+    let dy = (p.y.0 - center.y.0) as f64;
+    let c = angle_rad.cos();
+    let s = angle_rad.sin();
+    let rx = center.x.0 as f64 + dx * c - dy * s;
+    let ry = center.y.0 as f64 + dx * s + dy * c;
+    Point::nm(rx.round() as i64, ry.round() as i64)
+}
+
+/// Core line segment and radius for an unrotated `Oval` (capsule) centered at `center`.
+fn oval_capsule_local(center: Point, width: Nm, height: Nm) -> (Point, Point, f64) {
+    let w = width.0;
+    let h = height.0;
+    if w >= h {
+        let r = h as f64 / 2.0;
+        let half_span = (w - h) / 2;
+        (
+            Point::nm(center.x.0 - half_span, center.y.0),
+            Point::nm(center.x.0 + half_span, center.y.0),
+            r,
+        )
+    } else {
+        let r = w as f64 / 2.0;
+        let half_span = (h - w) / 2;
+        (
+            Point::nm(center.x.0, center.y.0 - half_span),
+            Point::nm(center.x.0, center.y.0 + half_span),
+            r,
+        )
+    }
+}
+
+/// Edge-to-point distance from a pad's copper shape (including rotation) to point `p` (0 if inside pad).
 pub fn pad_to_point_distance_nm(pad: &Pad, p: Point) -> (f64, Point) {
-    match pad.shape {
+    let rot = pad.rotation_mdeg % 360_000;
+    let local_p = if rot == 0 || matches!(pad.shape, PadShape::Circle { .. }) {
+        p
+    } else {
+        rotate_point_around(p, pad.position, -pad.rotation_rad())
+    };
+
+    let (dist, local_closest) = match pad.shape {
         PadShape::Circle { diameter } => {
             let center_dist = pad.position.distance_nm(p);
             let radius = diameter.0 as f64 / 2.0;
@@ -157,33 +198,165 @@ pub fn pad_to_point_distance_nm(pad: &Pad, p: Point) -> (f64, Point) {
                 pad.position.x.0 + (p.x.0 - pad.position.x.0) / 2,
                 pad.position.y.0 + (p.y.0 - pad.position.y.0) / 2,
             );
-            (edge_dist, mid)
+            return (edge_dist, mid);
         }
-        PadShape::Rect { .. } => {
-            let rect = pad.shape.bbox(pad.position);
-            let (d, closest) = point_to_rect_distance_nm(p, rect);
-            let mid = Point::nm(
-                p.x.0 + (closest.x.0 - p.x.0) / 2,
-                p.y.0 + (closest.y.0 - p.y.0) / 2,
+        PadShape::Rect { width, height } => {
+            let rect = Rect::from_center_size(pad.position, width, height);
+            point_to_rect_distance_nm(local_p, rect)
+        }
+        PadShape::RoundRect {
+            width,
+            height,
+            corner_radius,
+        } => {
+            let r = corner_radius.0.clamp(0, width.0.min(height.0) / 2);
+            let inner = Rect::from_center_size(
+                pad.position,
+                Nm((width.0 - 2 * r).max(0)),
+                Nm((height.0 - 2 * r).max(0)),
             );
-            (d, mid)
+            let (d, closest) = point_to_rect_distance_nm(local_p, inner);
+            ((d - r as f64).max(0.0), closest)
         }
-    }
+        PadShape::Oval { width, height } => {
+            let (c1, c2, r) = oval_capsule_local(pad.position, width, height);
+            let (d, closest) = point_to_segment_distance_nm(local_p, c1, c2);
+            ((d - r).max(0.0), closest)
+        }
+    };
+
+    let world_closest = if rot == 0 {
+        local_closest
+    } else {
+        rotate_point_around(local_closest, pad.position, pad.rotation_rad())
+    };
+    let mid = Point::nm(
+        p.x.0 + (world_closest.x.0 - p.x.0) / 2,
+        p.y.0 + (world_closest.y.0 - p.y.0) / 2,
+    );
+    (dist, mid)
 }
 
-/// Edge-to-segment centerline distance from a pad's copper shape to segment `a-b`
+/// Edge-to-segment centerline distance from a pad's copper shape (including rotation) to segment `a-b`
 /// (subtract the track's half-width to obtain edge-to-edge clearance).
 pub fn pad_to_segment_distance_nm(pad: &Pad, a: Point, b: Point) -> (f64, Point) {
-    match pad.shape {
+    let rot = pad.rotation_mdeg % 360_000;
+    let (la, lb) = if rot == 0 || matches!(pad.shape, PadShape::Circle { .. }) {
+        (a, b)
+    } else {
+        let ang = -pad.rotation_rad();
+        (
+            rotate_point_around(a, pad.position, ang),
+            rotate_point_around(b, pad.position, ang),
+        )
+    };
+
+    let (dist, local_pt) = match pad.shape {
         PadShape::Circle { diameter } => {
             let (center_dist, closest) = point_to_segment_distance_nm(pad.position, a, b);
             let radius = diameter.0 as f64 / 2.0;
-            ((center_dist - radius).max(0.0), closest)
+            return ((center_dist - radius).max(0.0), closest);
         }
-        PadShape::Rect { .. } => {
-            let rect = pad.shape.bbox(pad.position);
-            segment_to_rect_distance_nm(a, b, rect)
+        PadShape::Rect { width, height } => {
+            let rect = Rect::from_center_size(pad.position, width, height);
+            segment_to_rect_distance_nm(la, lb, rect)
         }
+        PadShape::RoundRect {
+            width,
+            height,
+            corner_radius,
+        } => {
+            let r = corner_radius.0.clamp(0, width.0.min(height.0) / 2);
+            let inner = Rect::from_center_size(
+                pad.position,
+                Nm((width.0 - 2 * r).max(0)),
+                Nm((height.0 - 2 * r).max(0)),
+            );
+            let (d, pt) = segment_to_rect_distance_nm(la, lb, inner);
+            ((d - r as f64).max(0.0), pt)
+        }
+        PadShape::Oval { width, height } => {
+            let (c1, c2, r) = oval_capsule_local(pad.position, width, height);
+            let (d, pt) = segment_to_segment_distance_nm(la, lb, c1, c2);
+            ((d - r).max(0.0), pt)
+        }
+    };
+
+    let world_pt = if rot == 0 {
+        local_pt
+    } else {
+        rotate_point_around(local_pt, pad.position, pad.rotation_rad())
+    };
+    (dist, world_pt)
+}
+
+/// Minimum distance from point `p` to a closed polygon's boundary edges.
+pub fn point_to_polygon_boundary_distance_nm(p: Point, poly: &pcb_core::Polygon) -> (f64, Point) {
+    let mut best_d = f64::INFINITY;
+    let mut best_pt = p;
+    for (a, b) in poly.edges() {
+        let (d, pt) = point_to_segment_distance_nm(p, a, b);
+        if d < best_d {
+            best_d = d;
+            best_pt = pt;
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    (best_d, best_pt)
+}
+
+/// Distance from point `p` to filled polygon `poly` (0 if inside or on boundary).
+pub fn point_to_polygon_distance_nm(p: Point, poly: &pcb_core::Polygon) -> (f64, Point) {
+    if poly.contains_point(p) {
+        return (0.0, p);
+    }
+    point_to_polygon_boundary_distance_nm(p, poly)
+}
+
+/// Distance from segment `a-b` to filled polygon `poly` (0 if intersecting or inside).
+pub fn segment_to_polygon_distance_nm(
+    a: Point,
+    b: Point,
+    poly: &pcb_core::Polygon,
+) -> (f64, Point) {
+    if poly.contains_point(a) {
+        return (0.0, a);
+    }
+    if poly.contains_point(b) {
+        return (0.0, b);
+    }
+    let mut best_d = f64::INFINITY;
+    let mut best_pt = a;
+    for (e1, e2) in poly.edges() {
+        let (d, pt) = segment_to_segment_distance_nm(a, b, e1, e2);
+        if d < best_d {
+            best_d = d;
+            best_pt = pt;
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    (best_d, best_pt)
+}
+
+/// Distance from a keepout (rectangular or polygonal) to a point (0 if inside).
+pub fn point_to_keepout_distance_nm(p: Point, ko: &pcb_core::Keepout) -> (f64, Point) {
+    if let Some(poly) = &ko.polygon {
+        point_to_polygon_distance_nm(p, poly)
+    } else {
+        point_to_rect_distance_nm(p, ko.rect)
+    }
+}
+
+/// Distance from a keepout (rectangular or polygonal) to segment `a-b` (0 if inside/crossing).
+pub fn segment_to_keepout_distance_nm(a: Point, b: Point, ko: &pcb_core::Keepout) -> (f64, Point) {
+    if let Some(poly) = &ko.polygon {
+        segment_to_polygon_distance_nm(a, b, poly)
+    } else {
+        segment_to_rect_distance_nm(a, b, ko.rect)
     }
 }
 
@@ -207,11 +380,74 @@ pub fn point_to_outline_margin_nm(p: Point, outline: Rect) -> (i64, Point) {
     (min_margin, edge_pt)
 }
 
-/// Minimum distance from a segment to the board outline (negative if outside).
+/// Minimum distance from a segment to the rectangular board outline (negative if outside).
 pub fn segment_to_outline_margin_nm(a: Point, b: Point, outline: Rect) -> (i64, Point) {
     let (ma, pa) = point_to_outline_margin_nm(a, outline);
     let (mb, pb) = point_to_outline_margin_nm(b, outline);
     if ma <= mb { (ma, pa) } else { (mb, pb) }
+}
+
+/// Signed margin from point `p` to a `Board`'s full outline (supports `outline_polygon` and `cutouts`).
+/// Positive when inside the board substrate, negative when outside or inside a cutout.
+pub fn point_to_board_margin_nm(p: Point, board: &pcb_core::Board) -> (i64, Point) {
+    let (mut margin, mut edge_pt) = if let Some(poly) = &board.outline_polygon {
+        let (d, pt) = point_to_polygon_boundary_distance_nm(p, poly);
+        let signed = if poly.contains_point(p) {
+            d.round() as i64
+        } else {
+            -(d.round() as i64)
+        };
+        (signed, pt)
+    } else {
+        point_to_outline_margin_nm(p, board.outline)
+    };
+
+    for cutout in &board.cutouts {
+        let (d, pt) = point_to_polygon_boundary_distance_nm(p, cutout);
+        let signed = if cutout.contains_point(p) {
+            -(d.round() as i64)
+        } else {
+            d.round() as i64
+        };
+        if signed < margin {
+            margin = signed;
+            edge_pt = pt;
+        }
+    }
+    (margin, edge_pt)
+}
+
+/// Signed margin from segment `a-b` to a `Board`'s full outline (supports `outline_polygon` and `cutouts`).
+pub fn segment_to_board_margin_nm(a: Point, b: Point, board: &pcb_core::Board) -> (i64, Point) {
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+        return segment_to_outline_margin_nm(a, b, board.outline);
+    }
+
+    let (ma, pa) = point_to_board_margin_nm(a, board);
+    let (mb, pb) = point_to_board_margin_nm(b, board);
+    let (mut margin, mut edge_pt) = if ma <= mb { (ma, pa) } else { (mb, pb) };
+
+    if let Some(poly) = &board.outline_polygon {
+        for (e1, e2) in poly.edges() {
+            let (d, pt) = segment_to_segment_distance_nm(a, b, e1, e2);
+            let di = d.round() as i64;
+            if di < margin {
+                margin = di;
+                edge_pt = pt;
+            }
+        }
+    }
+    for cutout in &board.cutouts {
+        for (e1, e2) in cutout.edges() {
+            let (d, pt) = segment_to_segment_distance_nm(a, b, e1, e2);
+            let di = d.round() as i64;
+            if di < margin {
+                margin = di;
+                edge_pt = pt;
+            }
+        }
+    }
+    (margin, edge_pt)
 }
 
 /// Helper converting half-width of a width `Nm` to `f64` nm.
@@ -223,6 +459,7 @@ pub fn half_nm(width: Nm) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcb_core::{LayerId, LayerSet, PadId, Polygon};
 
     #[test]
     fn crossing_segments_have_zero_distance() {
@@ -256,5 +493,82 @@ mod tests {
         // Parallel 1 mm above rect
         let (d2, _) = segment_to_rect_distance_nm(Point::mm(0.0, 7.0), Point::mm(10.0, 7.0), r);
         assert!((d2 - 1_000_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rotated_rect_oval_and_roundrect_pad_distances() {
+        // 4mm x 1mm rect rotated 90 degrees -> becomes 1mm wide x 4mm tall
+        let pad = Pad {
+            id: PadId(1),
+            name: "P1".into(),
+            position: Point::mm(5.0, 5.0),
+            shape: PadShape::Rect {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 90_000,
+            layers: LayerSet::Single(LayerId::TOP),
+            net: None,
+            drill: None,
+        };
+        // Point at (5.0, 7.0) is on top edge -> distance 0
+        let (d_top, _) = pad_to_point_distance_nm(&pad, Point::mm(5.0, 7.0));
+        assert!(d_top < 2.0);
+        // Point at (6.5, 5.0) is 1.0mm from right edge (x = 5.5)
+        let (d_right, _) = pad_to_point_distance_nm(&pad, Point::mm(6.5, 5.0));
+        assert!((d_right - 1_000_000.0).abs() < 5.0);
+
+        // Oval pad 4mm x 2mm unrotated: semicircular ends at x = 3.0 and x = 7.0
+        let oval = Pad {
+            shape: PadShape::Oval {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(2.0),
+            },
+            rotation_mdeg: 0,
+            ..pad.clone()
+        };
+        let (d_oval, _) = pad_to_point_distance_nm(&oval, Point::mm(8.0, 5.0));
+        assert!((d_oval - 1_000_000.0).abs() < 5.0);
+
+        // RoundRect pad 2mm x 2mm with 0.5mm corner radius: corner at (6.0, 6.0) is outside!
+        let rr = Pad {
+            shape: PadShape::RoundRect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+                corner_radius: Nm::from_mm(0.5),
+            },
+            rotation_mdeg: 0,
+            ..pad
+        };
+        let (d_corner, _) = pad_to_point_distance_nm(&rr, Point::mm(6.0, 6.0));
+        let expected = (500_000.0_f64 * 2.0_f64.sqrt()) - 500_000.0;
+        assert!((d_corner - expected).abs() < 10.0);
+    }
+
+    #[test]
+    fn polygon_and_cutout_board_margins() {
+        let mut b = pcb_core::Board::builder("poly", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        b = b.outline_polygon(Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 10.0),
+            Point::mm(10.0, 10.0),
+            Point::mm(10.0, 20.0),
+            Point::mm(0.0, 20.0),
+        ]));
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(3.0, 3.0, 5.0, 5.0)));
+        let board = b.build();
+
+        // Point inside cutout has negative margin
+        let (m_cutout, _) = point_to_board_margin_nm(Point::mm(4.0, 4.0), &board);
+        assert!(m_cutout < 0);
+
+        // Point in L-notch outside board has negative margin
+        let (m_outside, _) = point_to_board_margin_nm(Point::mm(15.0, 15.0), &board);
+        assert!(m_outside < 0);
+
+        // Point well inside substrate has positive margin
+        let (m_in, _) = point_to_board_margin_nm(Point::mm(8.0, 8.0), &board);
+        assert!(m_in > 1_000_000);
     }
 }
