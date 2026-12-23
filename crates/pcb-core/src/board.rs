@@ -105,6 +105,14 @@ pub struct Pad {
     pub drill: Option<Nm>,
 }
 
+impl Pad {
+    /// Returns `true` for surface-mount pads (pads without a plated drill hole).
+    #[inline]
+    pub fn is_smd(&self) -> bool {
+        self.drill.is_none()
+    }
+}
+
 /// A routing keepout / obstacle region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keepout {
@@ -121,6 +129,9 @@ pub struct DesignRules {
     pub via_diameter: Nm,
     pub via_drill: Nm,
     pub edge_clearance: Nm,
+    /// When `false` (default), vias may not overlap same-net SMD pad copper
+    /// (enforces dog-bone fanout instead of via-in-pad).
+    pub allow_via_in_pad: bool,
 }
 
 impl Default for DesignRules {
@@ -131,6 +142,7 @@ impl Default for DesignRules {
             via_diameter: Nm::from_um(600),   // 0.60 mm
             via_drill: Nm::from_um(300),      // 0.30 mm
             edge_clearance: Nm::from_um(500), // 0.50 mm
+            allow_via_in_pad: false,
         }
     }
 }

@@ -317,6 +317,34 @@ impl<'a> GridEngine<'a> {
 
         for pad in &self.board.pads {
             if pad.net == Some(net_id) {
+                if !self.board.rules.allow_via_in_pad && pad.is_smd() {
+                    let bbox = pad.shape.bbox(pad.position);
+                    let max_reach = (half_v + self.pitch as f64).ceil() as i64;
+                    let x0 = ((bbox.min.x.0 - max_reach - self.origin_x) / self.pitch)
+                        .clamp(0, self.nx as i64 - 1) as u32;
+                    let x1 = ((bbox.max.x.0 + max_reach - self.origin_x) / self.pitch + 1)
+                        .clamp(0, self.nx as i64 - 1) as u32;
+                    let y0 = ((bbox.min.y.0 - max_reach - self.origin_y) / self.pitch)
+                        .clamp(0, self.ny as i64 - 1) as u32;
+                    let y1 = ((bbox.max.y.0 + max_reach - self.origin_y) / self.pitch + 1)
+                        .clamp(0, self.ny as i64 - 1) as u32;
+
+                    for l in 0..self.nl {
+                        let layer_id = self.board.layers[l as usize].id;
+                        if !pad.layers.contains(layer_id) {
+                            continue;
+                        }
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let pt = self.cell_point(x, y);
+                                if pad_edge_dist(pad, pt) < half_v + 1.0 {
+                                    let id = self.idx(x, y, l);
+                                    pad_via[id] = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let clr = self.board.effective_clearance(Some(net_id), pad.net).0 as f64;
@@ -585,15 +613,18 @@ impl<'a> GridEngine<'a> {
         let mut paths: Vec<Vec<Cell>> = Vec::new();
         let mut track_cells: Vec<usize> = Vec::new();
         let mut vias: Vec<(u32, u32, u8, u8)> = Vec::new();
+        let mut local_via_mask: Option<Vec<bool>> = None;
+        let drill_halo = build_disk_halo(self.board.rules.via_drill.0 as f64, self.pitch as f64);
 
         for &pad_idx in &order[1..] {
             let target_pad = pads[pad_idx];
             let targets = self.pad_cells(target_pad);
+            let via_mask_ref = local_via_mask.as_deref().unwrap_or(pad_via_mask);
             let path = self.astar_search(
                 &tree_cells,
                 &targets,
                 pad_track_mask,
-                pad_via_mask,
+                via_mask_ref,
                 present_penalty,
             )?;
 
@@ -603,7 +634,29 @@ impl<'a> GridEngine<'a> {
                 if a.l != b.l {
                     let lo = a.l.min(b.l);
                     let hi = a.l.max(b.l);
-                    vias.push((a.x, a.y, lo, hi));
+                    // Merge spans if a via already exists at (a.x, a.y), else record new via.
+                    if let Some(existing) = vias.iter_mut().find(|v| v.0 == a.x && v.1 == a.y) {
+                        existing.2 = existing.2.min(lo);
+                        existing.3 = existing.3.max(hi);
+                    } else {
+                        vias.push((a.x, a.y, lo, hi));
+                        // Block adjacent cells within drill diameter so subsequent pins of this
+                        // multi-pin net cannot place an overlapping drill hole.
+                        if pads.len() > 2 {
+                            let mask = local_via_mask.get_or_insert_with(|| pad_via_mask.to_vec());
+                            for &(dx, dy) in &drill_halo {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                if let Some((nx, ny)) = self.offset_xy(a.x, a.y, dx, dy) {
+                                    for l in 0..self.nl {
+                                        let id = self.idx(nx, ny, l);
+                                        mask[id] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             for &cell in &path {

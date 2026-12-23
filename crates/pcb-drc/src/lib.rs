@@ -44,6 +44,21 @@ pub enum ViolationKind {
         layer: LayerId,
         item: String,
     },
+    ViaInPad {
+        layer: LayerId,
+        pad: String,
+        via: String,
+    },
+    ViaGeometry {
+        item: String,
+        reason: String,
+    },
+    ViaDrillOverlap {
+        item_a: String,
+        item_b: String,
+        actual_nm: i64,
+        required_nm: i64,
+    },
     UnconnectedNet {
         net: NetId,
         net_name: String,
@@ -191,6 +206,31 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             continue;
         }
 
+        let min_annular = (board.rules.via_diameter.0 - board.rules.via_drill.0) / 2;
+        let actual_annular = (via.diameter.0 - via.drill.0) / 2;
+        if via.diameter < board.rules.via_diameter
+            || via.drill < board.rules.via_drill
+            || via.drill >= via.diameter
+            || actual_annular < min_annular
+        {
+            let reason = format!(
+                "diameter {} / drill {} violates rules (min diam {}, min drill {}, min annular {:.3}mm)",
+                via.diameter,
+                via.drill,
+                board.rules.via_diameter,
+                board.rules.via_drill,
+                min_annular as f64 / 1e6
+            );
+            violations.push(DrcViolation {
+                kind: ViolationKind::ViaGeometry {
+                    item: label.clone(),
+                    reason: reason.clone(),
+                },
+                location: via.position,
+                message: format!("{label}: {reason}"),
+            });
+        }
+
         let (center_margin, edge_pt) = point_to_outline_margin_nm(via.position, board.outline);
         let copper_margin = center_margin - via.diameter.half().0;
         let req_edge = board.rules.edge_clearance.0;
@@ -328,10 +368,32 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         }
     }
 
-    // 6. Via-to-Pad & Via-to-Via clearances.
+    // 6. Via-to-Pad (foreign clearance + same-net via-in-pad) & Via-to-Via checks.
     for (vi, via) in solution.vias.iter().enumerate() {
         for pad in &board.pads {
             if pad.net == Some(via.net) {
+                if !board.rules.allow_via_in_pad
+                    && pad.is_smd()
+                    && let Some(&shared_layer) = valid_layers
+                        .iter()
+                        .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
+                {
+                    let (pad_to_center, loc) = pad_to_point_distance_nm(pad, via.position);
+                    if pad_to_center + CLEARANCE_EPS_NM < half_nm(via.diameter) {
+                        violations.push(DrcViolation {
+                            kind: ViolationKind::ViaInPad {
+                                layer: shared_layer,
+                                pad: pad.name.clone(),
+                                via: format!("via#{vi}({})", via.net),
+                            },
+                            location: loc,
+                            message: format!(
+                                "via#{vi}({}) overlaps same-net SMD pad {} on {} (allow_via_in_pad=false)",
+                                via.net, pad.name, shared_layer
+                            ),
+                        });
+                    }
+                }
                 continue;
             }
             if let Some(&shared_layer) = valid_layers
@@ -366,6 +428,30 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
 
         for (vj, other) in solution.vias.iter().enumerate().skip(vi + 1) {
             if via.net == other.net {
+                let center_dist = via.position.distance_nm(other.position);
+                let min_drill_sep = half_nm(via.drill) + half_nm(other.drill);
+                if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
+                    let loc = Point::nm(
+                        via.position.x.0 + (other.position.x.0 - via.position.x.0) / 2,
+                        via.position.y.0 + (other.position.y.0 - via.position.y.0) / 2,
+                    );
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::ViaDrillOverlap {
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("via#{vj}({})", other.net),
+                            actual_nm: center_dist.round() as i64,
+                            required_nm: min_drill_sep.round() as i64,
+                        },
+                        location: loc,
+                        message: format!(
+                            "same-net via#{vi}({}) / via#{vj}({}) drills overlap ({:.3}mm < {:.3}mm)",
+                            via.net,
+                            other.net,
+                            center_dist / 1e6,
+                            min_drill_sep / 1e6
+                        ),
+                    });
+                }
                 continue;
             }
             if let Some(&shared_layer) = valid_layers
@@ -595,5 +681,117 @@ mod tests {
             .violations
             .iter()
             .any(|v| matches!(v.kind, ViolationKind::Keepout { .. })));
+    }
+
+    #[test]
+    fn via_in_pad_respects_design_rule_flag() {
+        let mut b = Board::builder("vip", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad("P1", Point::mm(3.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad("P2", Point::mm(17.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        let mut board = b.build();
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId::BOTTOM,
+                    start: Point::mm(3.0, 5.0),
+                    end: Point::mm(17.0, 5.0),
+                    width: board.rules.trace_width,
+                },
+            ],
+            vias: vec![
+                Via {
+                    net: n1,
+                    position: Point::mm(3.0, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+                Via {
+                    net: n1,
+                    position: Point::mm(17.0, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+            ],
+        };
+
+        // Default allow_via_in_pad = false -> should report 2 ViaInPad violations.
+        let strict = check_drc(&board, &sol);
+        assert_eq!(
+            strict
+                .violations
+                .iter()
+                .filter(|v| matches!(v.kind, ViolationKind::ViaInPad { .. }))
+                .count(),
+            2
+        );
+
+        // Enabling allow_via_in_pad = true -> clean!
+        board.rules.allow_via_in_pad = true;
+        let relaxed = check_drc(&board, &sol);
+        assert!(relaxed.is_clean(), "unexpected: {:?}", relaxed.violations);
+    }
+
+    #[test]
+    fn via_geometry_and_same_net_drill_overlap_are_reported() {
+        let mut b = Board::builder("via_checks", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad("P1", Point::mm(2.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad("P2", Point::mm(18.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        let board = b.build();
+
+        let sol = RoutingSolution {
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(18.0, 5.0),
+                width: board.rules.trace_width,
+            }],
+            vias: vec![
+                // Undersized via
+                Via {
+                    net: n1,
+                    position: Point::mm(8.0, 5.0),
+                    diameter: Nm::from_um(400),
+                    drill: Nm::from_um(300),
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+                // Two same-net vias with overlapping drill holes
+                Via {
+                    net: n1,
+                    position: Point::mm(12.0, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+                Via {
+                    net: n1,
+                    position: Point::mm(12.1, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+            ],
+        };
+
+        let report = check_drc(&board, &sol);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::ViaGeometry { .. })));
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::ViaDrillOverlap { .. })));
     }
 }

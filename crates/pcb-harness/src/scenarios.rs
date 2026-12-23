@@ -204,6 +204,124 @@ pub fn tight_channel() -> Scenario {
     }
 }
 
+/// Off-grid 50 mil (1.27 mm) SMD headers with a lane swap, testing off-grid pad
+/// entry stubs and no-via-in-pad dog-boning.
+pub fn offgrid_smd_header() -> Scenario {
+    let mut b = Board::builder("offgrid_smd_header", Rect::from_mm(0.0, 0.0, 26.0, 16.0));
+    let nets = [
+        b.add_net("SPI_CS"),
+        b.add_net("SPI_SCK"),
+        b.add_net("SPI_MOSI"),
+        b.add_net("SPI_MISO"),
+    ];
+    let right_order = [nets[0], nets[2], nets[1], nets[3]];
+
+    let pitch = 1.27;
+    for (i, &net) in nets.iter().enumerate() {
+        b.add_smd_rect_pad(
+            format!("J1.{}", i + 1),
+            Point::mm(3.13, 4.0 + (i as f64) * pitch),
+            Nm::from_um(900),
+            Nm::from_um(650),
+            LayerId::TOP,
+            Some(net),
+        );
+    }
+    for (i, &net) in right_order.iter().enumerate() {
+        b.add_smd_rect_pad(
+            format!("J2.{}", i + 1),
+            Point::mm(22.87, 8.19 + (i as f64) * pitch),
+            Nm::from_um(900),
+            Nm::from_um(650),
+            LayerId::TOP,
+            Some(net),
+        );
+    }
+
+    Scenario {
+        id: "offgrid_smd_header",
+        description: "50 mil (1.27 mm) off-grid SMD headers with a swapped signal pair.",
+        board: b.build(),
+    }
+}
+
+/// 3x3 SMD BGA escape fanout: all 9 balls connect to perimeter pads, forcing the
+/// trapped center ball to dog-bone out to a via (without via-in-pad) onto B.Cu.
+pub fn bga_escape_3x3() -> Scenario {
+    let mut b = Board::builder("bga_escape_3x3", Rect::from_mm(0.0, 0.0, 26.0, 22.0));
+    // 1.5 mm pitch with 0.90 mm balls leaves a 0.60 mm orthogonal gap (< 0.65 mm
+    // trace + 2*clearance), forcing center ball B2 to dog-bone diagonally to an
+    // interstitial via and escape on B.Cu without via-in-pad.
+    let ball_d = Nm::from_um(900);
+    let edge_d = Nm::from_mm(1.0);
+
+    let balls: [(&str, f64, f64, f64, f64); 9] = [
+        ("A1", 11.5, 12.5, 3.0, 17.0),
+        ("A2", 13.0, 12.5, 13.0, 19.5),
+        ("A3", 14.5, 12.5, 23.0, 17.0),
+        ("B1", 11.5, 11.0, 3.0, 11.0),
+        ("B2", 13.0, 11.0, 13.0, 2.5), // Trapped center ball -> dog-bone via to B.Cu
+        ("B3", 14.5, 11.0, 23.0, 11.0),
+        ("C1", 11.5, 9.5, 3.0, 5.0),
+        ("C2", 13.0, 9.5, 18.0, 2.5),
+        ("C3", 14.5, 9.5, 23.0, 5.0),
+    ];
+
+    for (name, bx, by, ex, ey) in balls {
+        let net = b.add_net(format!("BGA_{name}"));
+        b.add_smd_circle_pad(name, Point::mm(bx, by), ball_d, LayerId::TOP, Some(net));
+        b.add_smd_circle_pad(
+            format!("P_{name}"),
+            Point::mm(ex, ey),
+            edge_d,
+            LayerId::TOP,
+            Some(net),
+        );
+    }
+
+    Scenario {
+        id: "bga_escape_3x3",
+        description: "3x3 SMD BGA fanout requiring interstitial dog-bone escape for center ball B2.",
+        board: b.build(),
+    }
+}
+
+/// 4-layer shuffled crossbar: 6 SMD nets reversed end-to-end (15 pairwise crossings)
+/// across F.Cu, In1.Cu, In2.Cu, and B.Cu.
+pub fn four_layer_crossbar() -> Scenario {
+    let mut b = Board::builder("four_layer_crossbar", Rect::from_mm(0.0, 0.0, 30.0, 22.0)).layers(4);
+    let nets: Vec<_> = (0..6).map(|i| b.add_net(format!("X{i}"))).collect();
+
+    for (i, &net) in nets.iter().enumerate() {
+        let y = 3.5 + (i as f64) * 3.0;
+        b.add_smd_rect_pad(
+            format!("L.{i}"),
+            Point::mm(3.0, y),
+            Nm::from_mm(1.2),
+            Nm::from_um(800),
+            LayerId::TOP,
+            Some(net),
+        );
+    }
+    for (i, &net) in nets.iter().rev().enumerate() {
+        let y = 3.5 + (i as f64) * 3.0;
+        b.add_smd_rect_pad(
+            format!("R.{i}"),
+            Point::mm(27.0, y),
+            Nm::from_mm(1.2),
+            Nm::from_um(800),
+            LayerId::TOP,
+            Some(net),
+        );
+    }
+
+    Scenario {
+        id: "four_layer_crossbar",
+        description: "6-net full-reversal crossbar across 4 copper layers (F.Cu, In1.Cu, In2.Cu, B.Cu).",
+        board: b.build(),
+    }
+}
+
 /// Return the full canonical progression of routing scenarios.
 pub fn all_scenarios() -> Vec<Scenario> {
     vec![
@@ -213,5 +331,8 @@ pub fn all_scenarios() -> Vec<Scenario> {
         multi_pin_net(),
         parallel_bus(),
         tight_channel(),
+        offgrid_smd_header(),
+        bga_escape_3x3(),
+        four_layer_crossbar(),
     ]
 }

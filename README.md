@@ -7,9 +7,9 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 | Crate | Purpose |
 | :--- | :--- |
 | `crates/pcb-core` | Canonical `i64` nanometer (`Nm`) geometry, `Board`/`BoardBuilder`, `RoutingSolution`, engine-agnostic `DebugOverlay`, and the pluggable `Router` trait (`Send + Sync`, FFI-friendly owned types). |
-| `crates/pcb-drc` | Independent continuous-geometry DRC checker (clearances, keepouts, board edges, track widths), union-find electrical connectivity verifier, ratsnest generation, and routing metrics. |
+| `crates/pcb-drc` | Independent continuous-geometry DRC checker (clearances, keepouts, board edges, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier, ratsnest generation, and routing metrics. |
 | `crates/pcb-svg` | Standalone dark-theme SVG renderer for boards, per-layer copper, pads, vias, ratsnest, engine debug overlays, and interactive DRC violation callouts. |
-| `crates/pcb-harness` | Reusable TDD scenario ladder (`direct_two_pad`, `obstacle_detour`, `crossing_pair`, `multi_pin_net`, `parallel_bus`, `tight_channel`), DRC assertion helpers, and SVG + HTML gallery emitter. |
+| `crates/pcb-harness` | Reusable TDD scenario ladder (9 scenarios from `direct_two_pad` through `offgrid_smd_header`, `bga_escape_3x3`, and `four_layer_crossbar`), DRC assertion helpers, and SVG + HTML gallery emitter. |
 | `crates/pcb-router-grid` | First routing engine: multi-layer octilinear (0°/45°/90°) A\* with PathFinder negotiated congestion, Euclidean clearance halos, MST multi-pin routing, and collinear track merging. |
 
 ### Planned Crates
