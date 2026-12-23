@@ -25,3 +25,25 @@ _Avoid_: Polygon distance (when ambiguous with perimeter-only measurement)
 **Boundary Distance**:
 The Euclidean distance from a feature to the perimeter edges of a closed polygon, which remains strictly positive even when the feature lies inside the polygon's interior.
 _Avoid_: Edge margin, filled distance
+
+### Pads, Vias, and Connectivity
+
+**Through-Hole Pad (THT)**:
+A plated pad with a drilled barrel that pierces the entire board stackup regardless of which copper layers carry its annular ring.
+_Avoid_: PTH pad, thru-hole
+
+**Surface-Mount Pad (SMD)**:
+An undrilled copper pad present only on its specified copper layers, where placing a via inside the pad copper is governed by via-in-pad design rules.
+_Avoid_: SMT pad
+
+**Via Span**:
+The inclusive range of copper layers connected by a via's plated barrel; two vias overlap vertically whenever their **Via Spans** share at least one copper layer.
+_Avoid_: Via depth, layer range
+
+**Drill Overlap**:
+A mechanical collision between two drilled barrels with intersecting vertical spans — either a via and a **Through-Hole Pad (THT)** across the full stackup, or two same-net vias with overlapping **Via Spans** — whose **Centerline Distance** is smaller than the sum of their drill radii.
+_Avoid_: Hole clearance violation, via-in-THT-pad
+
+**Electrical Contact**:
+Copper-to-copper touch or overlap between two same-net board features on at least one shared copper layer, joining them into a single electrically connected component.
+_Avoid_: Short (reserved for different-net copper contact)
