@@ -1,0 +1,599 @@
+pub mod connectivity;
+pub mod distance;
+
+use pcb_core::{Board, LayerId, NetId, Point, RoutingSolution};
+
+use crate::connectivity::check_connectivity;
+use crate::distance::{
+    half_nm, pad_to_point_distance_nm, pad_to_segment_distance_nm, point_to_outline_margin_nm,
+    point_to_rect_distance_nm, point_to_segment_distance_nm, segment_to_outline_margin_nm,
+    segment_to_rect_distance_nm, segment_to_segment_distance_nm,
+};
+
+/// 1 nm geometric rounding tolerance to prevent floating-point sqrt false positives.
+const CLEARANCE_EPS_NM: f64 = 1.0;
+
+/// Classification of a single DRC or connectivity failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViolationKind {
+    Clearance {
+        actual_nm: i64,
+        required_nm: i64,
+        layer: LayerId,
+        item_a: String,
+        item_b: String,
+    },
+    Keepout {
+        layer: LayerId,
+        keepout: String,
+        item: String,
+    },
+    BoardEdge {
+        actual_nm: i64,
+        required_nm: i64,
+        layer: LayerId,
+        item: String,
+    },
+    TrackWidthTooSmall {
+        actual_nm: i64,
+        required_nm: i64,
+        layer: LayerId,
+        item: String,
+    },
+    InvalidLayer {
+        layer: LayerId,
+        item: String,
+    },
+    UnconnectedNet {
+        net: NetId,
+        net_name: String,
+        missing_connections: usize,
+    },
+}
+
+/// A single DRC violation anchored at a geometric `location` for SVG callouts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrcViolation {
+    pub kind: ViolationKind,
+    pub location: Point,
+    pub message: String,
+}
+
+/// Quantitative routing quality metrics computed independently of any router.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouteMetrics {
+    pub total_wirelength_mm: f64,
+    pub track_count: usize,
+    pub via_count: usize,
+    pub routed_nets: usize,
+    pub total_nets: usize,
+}
+
+impl RouteMetrics {
+    pub fn completion_ratio(&self) -> f64 {
+        if self.total_nets == 0 {
+            1.0
+        } else {
+            self.routed_nets as f64 / self.total_nets as f64
+        }
+    }
+}
+
+/// Complete independent verification report for a `RoutingSolution` on a `Board`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrcReport {
+    pub violations: Vec<DrcViolation>,
+    /// Unconnected net links `(net, p1, p2)` suitable for SVG ratsnest display.
+    pub ratsnest: Vec<(NetId, Point, Point)>,
+    pub metrics: RouteMetrics,
+}
+
+impl DrcReport {
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
+/// Run full geometric DRC, board-edge, keepout, width, and electrical connectivity checks.
+pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
+    let mut violations = Vec::new();
+    let valid_layers: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
+
+    // 1. Validate tracks: layer existence, minimum width, board edge, keepouts.
+    for (ti, track) in solution.tracks.iter().enumerate() {
+        let label = format!("track#{ti}({})", track.net);
+        if !valid_layers.contains(&track.layer) {
+            violations.push(DrcViolation {
+                kind: ViolationKind::InvalidLayer {
+                    layer: track.layer,
+                    item: label.clone(),
+                },
+                location: track.start,
+                message: format!("{label} references non-existent layer {}", track.layer),
+            });
+            continue;
+        }
+
+        let min_width = board.effective_trace_width(track.net);
+        if track.width < min_width {
+            violations.push(DrcViolation {
+                kind: ViolationKind::TrackWidthTooSmall {
+                    actual_nm: track.width.0,
+                    required_nm: min_width.0,
+                    layer: track.layer,
+                    item: label.clone(),
+                },
+                location: track.start,
+                message: format!(
+                    "{label} width {} < required {}",
+                    track.width, min_width
+                ),
+            });
+        }
+
+        // Board edge clearance
+        let (center_margin, edge_pt) =
+            segment_to_outline_margin_nm(track.start, track.end, board.outline);
+        let copper_margin = center_margin - track.width.half().0;
+        let req_edge = board.rules.edge_clearance.0;
+        if (copper_margin as f64) + CLEARANCE_EPS_NM < req_edge as f64 {
+            violations.push(DrcViolation {
+                kind: ViolationKind::BoardEdge {
+                    actual_nm: copper_margin,
+                    required_nm: req_edge,
+                    layer: track.layer,
+                    item: label.clone(),
+                },
+                location: edge_pt,
+                message: format!(
+                    "{label} edge margin {:.3}mm < required {:.3}mm",
+                    copper_margin as f64 / 1e6,
+                    req_edge as f64 / 1e6
+                ),
+            });
+        }
+
+        // Keepout checks (copper must not enter keepout rectangle)
+        for ko in &board.keepouts {
+            if !ko.layers.contains(track.layer) {
+                continue;
+            }
+            let (d, pt) = segment_to_rect_distance_nm(track.start, track.end, ko.rect);
+            if d + CLEARANCE_EPS_NM < half_nm(track.width) {
+                violations.push(DrcViolation {
+                    kind: ViolationKind::Keepout {
+                        layer: track.layer,
+                        keepout: ko.name.clone(),
+                        item: label.clone(),
+                    },
+                    location: pt,
+                    message: format!("{label} violates keepout '{}'", ko.name),
+                });
+            }
+        }
+    }
+
+    // 2. Validate vias: layers, board edge, keepouts.
+    for (vi, via) in solution.vias.iter().enumerate() {
+        let label = format!("via#{vi}({})", via.net);
+        if !valid_layers.contains(&via.start_layer) || !valid_layers.contains(&via.end_layer) {
+            violations.push(DrcViolation {
+                kind: ViolationKind::InvalidLayer {
+                    layer: via.start_layer,
+                    item: label.clone(),
+                },
+                location: via.position,
+                message: format!(
+                    "{label} spans invalid layers {}..={}",
+                    via.start_layer, via.end_layer
+                ),
+            });
+            continue;
+        }
+
+        let (center_margin, edge_pt) = point_to_outline_margin_nm(via.position, board.outline);
+        let copper_margin = center_margin - via.diameter.half().0;
+        let req_edge = board.rules.edge_clearance.0;
+        if (copper_margin as f64) + CLEARANCE_EPS_NM < req_edge as f64 {
+            violations.push(DrcViolation {
+                kind: ViolationKind::BoardEdge {
+                    actual_nm: copper_margin,
+                    required_nm: req_edge,
+                    layer: via.start_layer,
+                    item: label.clone(),
+                },
+                location: edge_pt,
+                message: format!(
+                    "{label} edge margin {:.3}mm < required {:.3}mm",
+                    copper_margin as f64 / 1e6,
+                    req_edge as f64 / 1e6
+                ),
+            });
+        }
+
+        for ko in &board.keepouts {
+            if let Some(&shared_layer) = valid_layers
+                .iter()
+                .find(|&&l| via.spans_layer(l) && ko.layers.contains(l))
+            {
+                let (d, pt) = point_to_rect_distance_nm(via.position, ko.rect);
+                if d + CLEARANCE_EPS_NM < half_nm(via.diameter) {
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::Keepout {
+                            layer: shared_layer,
+                            keepout: ko.name.clone(),
+                            item: label.clone(),
+                        },
+                        location: pt,
+                        message: format!("{label} violates keepout '{}'", ko.name),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Track-to-Track clearances (different nets, same layer).
+    for (i, ta) in solution.tracks.iter().enumerate() {
+        for (j, tb) in solution.tracks.iter().enumerate().skip(i + 1) {
+            if ta.net == tb.net || ta.layer != tb.layer {
+                continue;
+            }
+            let req = board.effective_clearance(Some(ta.net), Some(tb.net)).0 as f64;
+            let (center_dist, loc) = segment_to_segment_distance_nm(ta.start, ta.end, tb.start, tb.end);
+            let actual = center_dist - half_nm(ta.width) - half_nm(tb.width);
+            if actual + CLEARANCE_EPS_NM < req {
+                violations.push(DrcViolation {
+                    kind: ViolationKind::Clearance {
+                        actual_nm: actual.round() as i64,
+                        required_nm: req.round() as i64,
+                        layer: ta.layer,
+                        item_a: format!("track#{i}({})", ta.net),
+                        item_b: format!("track#{j}({})", tb.net),
+                    },
+                    location: loc,
+                    message: format!(
+                        "track#{i}({}) / track#{j}({}) clearance {:.3}mm < {:.3}mm on {}",
+                        ta.net,
+                        tb.net,
+                        actual / 1e6,
+                        req / 1e6,
+                        ta.layer
+                    ),
+                });
+            }
+        }
+    }
+
+    // 4. Track-to-Pad clearances (different nets or unconnected pads, shared layer).
+    for (ti, track) in solution.tracks.iter().enumerate() {
+        for pad in &board.pads {
+            if pad.net == Some(track.net) || !pad.layers.contains(track.layer) {
+                continue;
+            }
+            let req = board.effective_clearance(Some(track.net), pad.net).0 as f64;
+            let (pad_to_center, loc) = pad_to_segment_distance_nm(pad, track.start, track.end);
+            let actual = pad_to_center - half_nm(track.width);
+            if actual + CLEARANCE_EPS_NM < req {
+                violations.push(DrcViolation {
+                    kind: ViolationKind::Clearance {
+                        actual_nm: actual.round() as i64,
+                        required_nm: req.round() as i64,
+                        layer: track.layer,
+                        item_a: format!("track#{ti}({})", track.net),
+                        item_b: format!("pad({})", pad.name),
+                    },
+                    location: loc,
+                    message: format!(
+                        "track#{ti}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                        track.net,
+                        pad.name,
+                        actual / 1e6,
+                        req / 1e6,
+                        track.layer
+                    ),
+                });
+            }
+        }
+    }
+
+    // 5. Track-to-Via clearances (different nets, shared layer).
+    for (ti, track) in solution.tracks.iter().enumerate() {
+        for (vi, via) in solution.vias.iter().enumerate() {
+            if track.net == via.net || !via.spans_layer(track.layer) {
+                continue;
+            }
+            let req = board.effective_clearance(Some(track.net), Some(via.net)).0 as f64;
+            let (center_dist, loc) = point_to_segment_distance_nm(via.position, track.start, track.end);
+            let actual = center_dist - half_nm(track.width) - half_nm(via.diameter);
+            if actual + CLEARANCE_EPS_NM < req {
+                violations.push(DrcViolation {
+                    kind: ViolationKind::Clearance {
+                        actual_nm: actual.round() as i64,
+                        required_nm: req.round() as i64,
+                        layer: track.layer,
+                        item_a: format!("track#{ti}({})", track.net),
+                        item_b: format!("via#{vi}({})", via.net),
+                    },
+                    location: loc,
+                    message: format!(
+                        "track#{ti}({}) / via#{vi}({}) clearance {:.3}mm < {:.3}mm on {}",
+                        track.net,
+                        via.net,
+                        actual / 1e6,
+                        req / 1e6,
+                        track.layer
+                    ),
+                });
+            }
+        }
+    }
+
+    // 6. Via-to-Pad & Via-to-Via clearances.
+    for (vi, via) in solution.vias.iter().enumerate() {
+        for pad in &board.pads {
+            if pad.net == Some(via.net) {
+                continue;
+            }
+            if let Some(&shared_layer) = valid_layers
+                .iter()
+                .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
+            {
+                let req = board.effective_clearance(Some(via.net), pad.net).0 as f64;
+                let (pad_to_center, loc) = pad_to_point_distance_nm(pad, via.position);
+                let actual = pad_to_center - half_nm(via.diameter);
+                if actual + CLEARANCE_EPS_NM < req {
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req.round() as i64,
+                            layer: shared_layer,
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("pad({})", pad.name),
+                        },
+                        location: loc,
+                        message: format!(
+                            "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                            via.net,
+                            pad.name,
+                            actual / 1e6,
+                            req / 1e6,
+                            shared_layer
+                        ),
+                    });
+                }
+            }
+        }
+
+        for (vj, other) in solution.vias.iter().enumerate().skip(vi + 1) {
+            if via.net == other.net {
+                continue;
+            }
+            if let Some(&shared_layer) = valid_layers
+                .iter()
+                .find(|&&l| via.spans_layer(l) && other.spans_layer(l))
+            {
+                let req = board.effective_clearance(Some(via.net), Some(other.net)).0 as f64;
+                let center_dist = via.position.distance_nm(other.position);
+                let actual = center_dist - half_nm(via.diameter) - half_nm(other.diameter);
+                if actual + CLEARANCE_EPS_NM < req {
+                    let loc = Point::nm(
+                        via.position.x.0 + (other.position.x.0 - via.position.x.0) / 2,
+                        via.position.y.0 + (other.position.y.0 - via.position.y.0) / 2,
+                    );
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req.round() as i64,
+                            layer: shared_layer,
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("via#{vj}({})", other.net),
+                        },
+                        location: loc,
+                        message: format!(
+                            "via#{vi}({}) / via#{vj}({}) clearance {:.3}mm < {:.3}mm on {}",
+                            via.net,
+                            other.net,
+                            actual / 1e6,
+                            req / 1e6,
+                            shared_layer
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 7. Electrical connectivity check & ratsnest generation.
+    let conn = check_connectivity(board, solution);
+    let mut ratsnest = Vec::new();
+    let mut routed_nets = 0usize;
+    let total_nets = conn.len();
+
+    for nc in conn {
+        if nc.is_connected() {
+            routed_nets += 1;
+        } else {
+            let missing = nc.missing_links.len();
+            let first_pt = nc.missing_links[0].0;
+            for (p1, p2) in nc.missing_links {
+                ratsnest.push((nc.net, p1, p2));
+            }
+            violations.push(DrcViolation {
+                kind: ViolationKind::UnconnectedNet {
+                    net: nc.net,
+                    net_name: nc.net_name.clone(),
+                    missing_connections: missing,
+                },
+                location: first_pt,
+                message: format!(
+                    "net '{}' ({}) has {missing} missing connection(s)",
+                    nc.net_name, nc.net
+                ),
+            });
+        }
+    }
+
+    let total_wirelength_mm = solution
+        .tracks
+        .iter()
+        .map(|t| t.length_nm() / 1_000_000.0)
+        .sum();
+
+    DrcReport {
+        violations,
+        ratsnest,
+        metrics: RouteMetrics {
+            total_wirelength_mm,
+            track_count: solution.tracks.len(),
+            via_count: solution.vias.len(),
+            routed_nets,
+            total_nets,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcb_core::{LayerSet, Nm, Rect, Track, Via};
+
+    fn simple_two_net_board() -> (Board, NetId, NetId) {
+        let mut b = Board::builder("two_net", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        b.add_smd_circle_pad("A1", Point::mm(2.0, 10.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad("A2", Point::mm(18.0, 10.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad("B1", Point::mm(10.0, 2.0), Nm::from_mm(1.0), LayerId::TOP, Some(n2));
+        b.add_smd_circle_pad("B2", Point::mm(10.0, 18.0), Nm::from_mm(1.0), LayerId::TOP, Some(n2));
+        (b.build(), n1, n2)
+    }
+
+    #[test]
+    fn clean_via_bridge_passes_drc_and_connectivity() {
+        let (board, n1, n2) = simple_two_net_board();
+        let w = board.rules.trace_width;
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.0, 10.0),
+                    end: Point::mm(18.0, 10.0),
+                    width: w,
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.0, 2.0),
+                    end: Point::mm(10.0, 6.0),
+                    width: w,
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::BOTTOM,
+                    start: Point::mm(10.0, 6.0),
+                    end: Point::mm(10.0, 14.0),
+                    width: w,
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.0, 14.0),
+                    end: Point::mm(10.0, 18.0),
+                    width: w,
+                },
+            ],
+            vias: vec![
+                Via {
+                    net: n2,
+                    position: Point::mm(10.0, 6.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+                Via {
+                    net: n2,
+                    position: Point::mm(10.0, 14.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+            ],
+        };
+
+        let report = check_drc(&board, &sol);
+        assert!(report.is_clean(), "unexpected violations: {:?}", report.violations);
+        assert_eq!(report.metrics.routed_nets, 2);
+        assert_eq!(report.metrics.via_count, 2);
+        assert!((report.metrics.total_wirelength_mm - 32.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crossing_tracks_on_same_layer_trigger_clearance_violation() {
+        let (board, n1, n2) = simple_two_net_board();
+        let w = board.rules.trace_width;
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.0, 10.0),
+                    end: Point::mm(18.0, 10.0),
+                    width: w,
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.0, 2.0),
+                    end: Point::mm(10.0, 18.0),
+                    width: w,
+                },
+            ],
+            vias: vec![],
+        };
+
+        let report = check_drc(&board, &sol);
+        assert!(!report.is_clean());
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::Clearance { .. })));
+    }
+
+    #[test]
+    fn keepout_and_unconnected_net_are_reported() {
+        let mut b = Board::builder("ko", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad("P1", Point::mm(2.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad("P2", Point::mm(18.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_keepout("HOLE", Rect::from_mm(9.0, 3.0, 11.0, 7.0), LayerSet::All);
+        let board = b.build();
+
+        // Empty solution -> unconnected net
+        let empty_report = check_drc(&board, &RoutingSolution::new());
+        assert_eq!(empty_report.ratsnest.len(), 1);
+        assert!(empty_report
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::UnconnectedNet { .. })));
+
+        // Straight track right through keepout -> Keepout violation
+        let sol = RoutingSolution {
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(18.0, 5.0),
+                width: board.rules.trace_width,
+            }],
+            vias: vec![],
+        };
+        let ko_report = check_drc(&board, &sol);
+        assert!(ko_report
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::Keepout { .. })));
+    }
+}

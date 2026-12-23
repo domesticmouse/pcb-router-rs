@@ -1,0 +1,15 @@
+[package]
+name = "pcb-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Test-driven PCB routing scenario suite, DRC assertions, and SVG gallery generator."
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+pcb-drc = { path = "../pcb-drc" }
+pcb-svg = { path = "../pcb-svg" }
+
+[lints]
+workspace = true

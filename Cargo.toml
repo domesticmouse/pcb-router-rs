@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pcb-core",
+    "crates/pcb-drc",
+    "crates/pcb-svg",
+    "crates/pcb-harness",
+    "crates/pcb-router-grid",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/domesticmouse/pcb-router-rs"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

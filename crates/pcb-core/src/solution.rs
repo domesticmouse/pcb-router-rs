@@ -1,0 +1,137 @@
+use crate::geom::{Point, Rect};
+use crate::ids::{LayerId, NetId};
+use crate::units::Nm;
+
+/// A single copper trace segment with round end-caps (capsule geometry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub net: NetId,
+    pub layer: LayerId,
+    pub start: Point,
+    pub end: Point,
+    pub width: Nm,
+}
+
+impl Track {
+    #[inline]
+    pub fn length_nm(&self) -> f64 {
+        self.start.distance_nm(self.end)
+    }
+}
+
+/// A plated via connecting copper layers `start_layer..=end_layer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Via {
+    pub net: NetId,
+    pub position: Point,
+    pub diameter: Nm,
+    pub drill: Nm,
+    pub start_layer: LayerId,
+    pub end_layer: LayerId,
+}
+
+impl Via {
+    /// Returns `true` if this via has copper on `layer`.
+    #[inline]
+    pub fn spans_layer(&self, layer: LayerId) -> bool {
+        let lo = self.start_layer.min(self.end_layer);
+        let hi = self.start_layer.max(self.end_layer);
+        layer >= lo && layer <= hi
+    }
+}
+
+/// Pure routed copper output produced by a `Router`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoutingSolution {
+    pub tracks: Vec<Track>,
+    pub vias: Vec<Via>,
+}
+
+impl RoutingSolution {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Engine-agnostic debug primitives so any router style (grid congestion,
+/// CDT triangulation, visibility graph, etc.) can emit visual overlays for SVG.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DebugPrimitive {
+    Line {
+        start: Point,
+        end: Point,
+        color: String,
+        width: Nm,
+        opacity: f32,
+    },
+    Rect {
+        rect: Rect,
+        fill: String,
+        opacity: f32,
+    },
+    Circle {
+        center: Point,
+        radius: Nm,
+        color: String,
+        opacity: f32,
+    },
+    Label {
+        position: Point,
+        text: String,
+        color: String,
+    },
+}
+
+/// A named group of debug primitives (rendered as a separate `<g>` layer in SVG).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DebugLayer {
+    pub name: String,
+    pub primitives: Vec<DebugPrimitive>,
+}
+
+impl DebugLayer {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            primitives: Vec::new(),
+        }
+    }
+}
+
+/// Collection of optional debug layers emitted by a router.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DebugOverlay {
+    pub layers: Vec<DebugLayer>,
+}
+
+impl DebugOverlay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.iter().all(|l| l.primitives.is_empty())
+    }
+
+    pub fn push_layer(&mut self, layer: DebugLayer) {
+        if !layer.primitives.is_empty() {
+            self.layers.push(layer);
+        }
+    }
+}
+
+/// Execution telemetry returned alongside a routing solution.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouteStats {
+    pub elapsed_ms: f64,
+    pub iterations: u32,
+    pub notes: Vec<String>,
+}
+
+/// Complete output from invoking `Router::route`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouteOutput {
+    pub solution: RoutingSolution,
+    pub stats: RouteStats,
+    pub debug: DebugOverlay,
+}
