@@ -4,6 +4,16 @@ Domain language for printed circuit board geometry, routing, and design rule che
 
 ## Language
 
+### Board Geometry
+
+**Board Outline**:
+The axis-aligned bounding rectangle that defines the board's coordinate frame and routing grid bounds.
+_Avoid_: Board Substrate, outer polygon
+
+**Board Substrate**:
+The physical PCB area lying inside the outer board boundary and outside all interior cutouts.
+_Avoid_: Board Outline, bounding box
+
 ### Geometric Distances
 
 **Centerline Distance**:
@@ -15,7 +25,7 @@ The shortest open-air separation between the outer copper edges of two features,
 _Avoid_: Center distance, spacing
 
 **Signed Board Margin**:
-The signed distance from a copper feature to the nearest board edge (outer `Edge.Cuts` outline or interior cutout): positive when strictly inside the board substrate, zero when touching or crossing an edge, and negative when outside the outline or inside a cutout.
+The signed distance from a copper feature to the nearest board edge (outer `Edge.Cuts` outline or interior cutout): positive when strictly inside the **Board Substrate**, zero when touching or crossing an edge, and negative when outside the outline or inside a cutout.
 _Avoid_: Edge clearance, outline distance
 
 **Filled-Region Distance**:
@@ -35,6 +45,10 @@ _Avoid_: PTH pad, thru-hole
 **Surface-Mount Pad (SMD)**:
 An undrilled copper pad present only on its specified copper layers, where placing a via inside the pad copper is governed by via-in-pad design rules.
 _Avoid_: SMT pad
+
+**Non-Plated Through-Hole (NPTH)**:
+An unplated mechanical drill hole represented as an unconnected all-layer pad whose drill diameter equals its outer diameter.
+_Avoid_: Mounting hole via, plated hole
 
 **Via Span**:
 The inclusive range of copper layers connected by a via's plated barrel; two vias overlap vertically whenever their **Via Spans** share at least one copper layer.
