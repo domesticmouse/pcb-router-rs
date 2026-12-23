@@ -1,0 +1,16 @@
+[package]
+name = "pcb-router-grid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Octilinear multi-layer grid A* PCB router with PathFinder negotiated congestion."
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+
+[dev-dependencies]
+pcb-harness = { path = "../pcb-harness" }
+
+[lints]
+workspace = true

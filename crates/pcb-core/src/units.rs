@@ -1,0 +1,139 @@
+use std::fmt;
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
+
+/// Canonical length unit: integer nanometers (`1_000_000 nm == 1 mm`).
+///
+/// Using fixed-point integer nanometers avoids floating-point drift across
+/// routing engines, geometric DRC checks, and EDA interchange formats (KiCad,
+/// Specctra DSN/SES), while converting cleanly across FFI boundaries (PyO3).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Nm(pub i64);
+
+impl Nm {
+    pub const ZERO: Self = Self(0);
+    pub const NM_PER_UM: i64 = 1_000;
+    pub const NM_PER_MM: i64 = 1_000_000;
+    pub const NM_PER_MIL: i64 = 25_400;
+
+    /// Construct from integer nanometers.
+    #[inline]
+    pub const fn from_nm(nm: i64) -> Self {
+        Self(nm)
+    }
+
+    /// Construct from integer micrometers.
+    #[inline]
+    pub const fn from_um(um: i64) -> Self {
+        Self(um * Self::NM_PER_UM)
+    }
+
+    /// Construct from millimeters (rounded to the nearest nanometer).
+    #[inline]
+    pub fn from_mm(mm: f64) -> Self {
+        Self((mm * Self::NM_PER_MM as f64).round() as i64)
+    }
+
+    /// Construct from mils (thousandths of an inch, rounded to nearest nm).
+    #[inline]
+    pub fn from_mils(mils: f64) -> Self {
+        Self((mils * Self::NM_PER_MIL as f64).round() as i64)
+    }
+
+    /// Return raw nanometer count.
+    #[inline]
+    pub const fn as_nm(self) -> i64 {
+        self.0
+    }
+
+    /// Convert to millimeters as `f64`.
+    #[inline]
+    pub fn as_mm(self) -> f64 {
+        self.0 as f64 / Self::NM_PER_MM as f64
+    }
+
+    /// Absolute value.
+    #[inline]
+    pub const fn abs(self) -> Self {
+        Self(self.0.abs())
+    }
+
+    /// Half of this length (integer division toward zero).
+    #[inline]
+    pub const fn half(self) -> Self {
+        Self(self.0 / 2)
+    }
+}
+
+impl fmt::Display for Nm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.4}mm", self.as_mm())
+    }
+}
+
+impl Add for Nm {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: Self) -> Self::Output {
+        Self(self.0 + rhs.0)
+    }
+}
+
+impl AddAssign for Nm {
+    #[inline]
+    fn add_assign(&mut self, rhs: Self) {
+        self.0 += rhs.0;
+    }
+}
+
+impl Sub for Nm {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self::Output {
+        Self(self.0 - rhs.0)
+    }
+}
+
+impl SubAssign for Nm {
+    #[inline]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.0 -= rhs.0;
+    }
+}
+
+impl Neg for Nm {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self::Output {
+        Self(-self.0)
+    }
+}
+
+impl Mul<i64> for Nm {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: i64) -> Self::Output {
+        Self(self.0 * rhs)
+    }
+}
+
+impl Div<i64> for Nm {
+    type Output = Self;
+    #[inline]
+    fn div(self, rhs: i64) -> Self::Output {
+        Self(self.0 / rhs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_conversions_are_exact() {
+        assert_eq!(Nm::from_mm(1.0), Nm(1_000_000));
+        assert_eq!(Nm::from_mm(0.25), Nm(250_000));
+        assert_eq!(Nm::from_um(50), Nm(50_000));
+        assert_eq!(Nm::from_mils(10.0), Nm(254_000));
+        assert!((Nm(250_000).as_mm() - 0.25).abs() < 1e-12);
+    }
+}
