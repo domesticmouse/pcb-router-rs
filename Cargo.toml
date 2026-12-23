@@ -6,6 +6,7 @@ members = [
     "crates/pcb-svg",
     "crates/pcb-harness",
     "crates/pcb-router-grid",
+    "crates/pcb-bench",
 ]
 
 [workspace.package]

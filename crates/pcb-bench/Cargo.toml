@@ -1,0 +1,16 @@
+[package]
+name = "pcb-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Generates the static HTML/SVG/JSON routing evidence dashboard for GitHub Pages."
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+pcb-harness = { path = "../pcb-harness" }
+pcb-router-grid = { path = "../pcb-router-grid" }
+pcb-svg = { path = "../pcb-svg" }
+
+[lints]
+workspace = true

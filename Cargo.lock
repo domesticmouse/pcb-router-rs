@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "pcb-bench"
+version = "0.1.0"
+dependencies = [
+ "pcb-core",
+ "pcb-harness",
+ "pcb-router-grid",
+ "pcb-svg",
+]
+
+[[package]]
 name = "pcb-core"
 version = "0.1.0"
 
