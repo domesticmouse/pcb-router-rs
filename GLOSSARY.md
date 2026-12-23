@@ -54,6 +54,14 @@ _Avoid_: Mounting hole via, plated hole
 The inclusive range of copper layers connected by a via's plated barrel; two vias overlap vertically whenever their **Via Spans** share at least one copper layer.
 _Avoid_: Via depth, layer range
 
+**Through-Via**:
+A plated via whose **Via Span** connects the board's outermost top and bottom copper layers across the full stackup.
+_Avoid_: Full via, THT via
+
+**Blind/Buried Via**:
+A plated via whose **Via Span** connects an outer layer to an inner layer (blind) or strictly between inner layers (buried) without piercing the full stackup.
+_Avoid_: Partial via, inner via
+
 **Drill Overlap**:
 A mechanical collision between two drilled barrels with intersecting vertical spans — either a via and a **Through-Hole Pad (THT)** across the full stackup, or two same-net vias with overlapping **Via Spans** — whose **Centerline Distance** is smaller than the sum of their drill radii.
 _Avoid_: Hole clearance violation, via-in-THT-pad
