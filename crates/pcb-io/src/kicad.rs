@@ -164,11 +164,9 @@ pub fn parse_kicad_pcb_str(
     // 1. Parse copper layers.
     let (layers, layer_map) = parse_copper_layers(&root, &mut warnings);
 
-    // 2. Parse nets.
-    let ignored_set: HashSet<&str> = options.ignore_nets.iter().map(String::as_str).collect();
-    let mut nets: Vec<Net> = Vec::new();
-    let mut net_id_map: HashMap<u32, NetId> = HashMap::new();
-    let mut net_name_map: HashMap<String, NetId> = HashMap::new();
+    // 2. Parse nets (KiCad 6-9 top-level `(net <id> "<name>")`; KiCad 10 registers
+    //    name-based `(net "<name>")` entries on demand from pads/tracks/vias/zones).
+    let mut net_registry = NetRegistry::new(&options.ignore_nets);
 
     for net_expr in root.children_with_tag("net") {
         let Some(k_num) = net_expr.get(1).and_then(SExpr::as_u32) else {
@@ -177,21 +175,19 @@ pub fn parse_kicad_pcb_str(
         let name = net_expr
             .get(2)
             .and_then(SExpr::as_atom)
-            .unwrap_or("")
-            .to_string();
-        if k_num == 0 || name.is_empty() || ignored_set.contains(name.as_str()) {
-            continue;
-        }
-        let id = NetId(nets.len() as u32 + 1);
-        nets.push(Net::new(id, name.clone()));
-        net_id_map.insert(k_num, id);
-        net_name_map.insert(name, id);
+            .unwrap_or("");
+        net_registry.register_declared(k_num, name);
     }
 
     // 3. Collect all raw geometry in KiCad coordinates (mm, +Y down) first so we can
     //    compute the board bounding box and flip Y cleanly into +Y up `Nm`.
     let mut edge_closed_loops_mm: Vec<Vec<(f64, f64)>> = Vec::new();
     let mut edge_open_segs_mm: Vec<((f64, f64), (f64, f64))> = Vec::new();
+
+    // Footprints (KiCad 6-10 `footprint` and legacy KiCad 5 `module`).
+    let mut raw_pads: Vec<RawPad> = Vec::new();
+    let mut raw_keepouts: Vec<RawKeepout> = Vec::new();
+    let mut footprints_count = 0usize;
 
     // Board-level Edge.Cuts graphics.
     collect_graphic_edge_cuts(
@@ -202,10 +198,6 @@ pub fn parse_kicad_pcb_str(
         &mut edge_closed_loops_mm,
         &mut edge_open_segs_mm,
     );
-
-    // Footprints (KiCad 6-9 `footprint` and legacy KiCad 5 `module`).
-    let mut raw_pads: Vec<RawPad> = Vec::new();
-    let mut footprints_count = 0usize;
 
     for fp in root
         .children_with_tag("footprint")
@@ -232,10 +224,23 @@ pub fn parse_kicad_pcb_str(
                 (fx, fy, frot),
                 &layer_map,
                 layers.len(),
-                &net_id_map,
+                &mut net_registry,
                 &mut warnings,
             ) {
                 raw_pads.push(rp);
+            }
+        }
+
+        // Footprint-level keepout zones (stored in board coordinates in .kicad_pcb).
+        for (zi, zone) in children_in(fp, "zone").enumerate() {
+            if let Some(ko) = parse_keepout_zone(
+                zone,
+                format!("{refdes}_KEEPOUT_{}", zi + 1),
+                &layer_map,
+                layers.len(),
+                arc_tol,
+            ) {
+                raw_keepouts.push(ko);
             }
         }
     }
@@ -261,10 +266,7 @@ pub fn parse_kicad_pcb_str(
         let Some(&layer) = layer_map.get(layer_name) else {
             continue;
         };
-        let Some(k_net) = find_child_in(seg, "net").and_then(|n| n.get(1)?.as_u32()) else {
-            continue;
-        };
-        let Some(&net) = net_id_map.get(&k_net) else {
+        let Some(net) = net_registry.resolve_expr(find_child_in(seg, "net")) else {
             continue;
         };
         segments_count += 1;
@@ -296,10 +298,7 @@ pub fn parse_kicad_pcb_str(
         let Some(&layer) = layer_map.get(layer_name) else {
             continue;
         };
-        let Some(k_net) = find_child_in(arc, "net").and_then(|n| n.get(1)?.as_u32()) else {
-            continue;
-        };
-        let Some(&net) = net_id_map.get(&k_net) else {
+        let Some(net) = net_registry.resolve_expr(find_child_in(arc, "net")) else {
             continue;
         };
         arcs_count += 1;
@@ -327,10 +326,7 @@ pub fn parse_kicad_pcb_str(
         let drill = find_child_in(via, "drill")
             .and_then(|d| d.get(1)?.as_f64())
             .unwrap_or(size * 0.5);
-        let Some(k_net) = find_child_in(via, "net").and_then(|n| n.get(1)?.as_u32()) else {
-            continue;
-        };
-        let Some(&net) = net_id_map.get(&k_net) else {
+        let Some(net) = net_registry.resolve_expr(find_child_in(via, "net")) else {
             continue;
         };
         let (start_layer, end_layer) = parse_via_layers(via, &layer_map, layers.len());
@@ -345,71 +341,57 @@ pub fn parse_kicad_pcb_str(
     }
 
     // Zones: keepout zones & copper pour zones.
-    let mut raw_keepouts: Vec<RawKeepout> = Vec::new();
     let mut raw_zone_outlines: Vec<RawZoneOutline> = Vec::new();
     let mut raw_filled_zones: Vec<RawFilledZone> = Vec::new();
     let mut copper_zones_count = 0usize;
     let mut filled_polygons_count = 0usize;
 
     for (zi, zone) in root.children_with_tag("zone").enumerate() {
-        let zone_layers = parse_zone_layers(zone, &layer_map, layers.len());
-        let Some(zone_layer_set) = zone_layers else {
-            continue;
-        };
-
-        if let Some(ko) = find_child_in(zone, "keepout") {
-            let blocks_tracks = find_child_in(ko, "tracks")
-                .and_then(|v| v.get(1)?.as_atom())
-                == Some("not_allowed");
-            let blocks_vias = find_child_in(ko, "vias")
-                .and_then(|v| v.get(1)?.as_atom())
-                == Some("not_allowed");
-            if (blocks_tracks || blocks_vias)
-                && let Some(poly_expr) = find_child_in(zone, "polygon")
-                && let Some(pts_expr) = find_child_in(poly_expr, "pts")
-            {
-                let pts = parse_pts_mm(pts_expr, arc_tol);
-                if pts.len() >= 3 {
-                    let name = find_child_in(zone, "name")
-                        .and_then(|n| n.get(1)?.as_atom())
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| format!("KEEPOUT_{}", zi + 1));
-                    raw_keepouts.push(RawKeepout {
-                        name,
-                        pts,
-                        layers: zone_layer_set,
-                    });
-                }
+        if find_child_in(zone, "keepout").is_some() {
+            if let Some(ko) = parse_keepout_zone(
+                zone,
+                format!("KEEPOUT_{}", zi + 1),
+                &layer_map,
+                layers.len(),
+                arc_tol,
+            ) {
+                raw_keepouts.push(ko);
             }
             continue;
         }
 
-        // Copper pour zone.
-        let k_net = find_child_in(zone, "net").and_then(|n| n.get(1)?.as_u32());
-        let Some(net) = k_net.and_then(|k| net_id_map.get(&k).copied()) else {
+        let Some(zone_layer_set) = parse_zone_layers(zone, &layer_map, layers.len()) else {
             continue;
         };
-        copper_zones_count += 1;
 
-        let clearance_mm = find_child_in(zone, "connect_pads")
-            .and_then(|cp| find_child_in(cp, "clearance"))
-            .and_then(|c| c.get(1)?.as_f64())
-            .unwrap_or(0.2);
+        // Copper pour or teardrop zone.
+        let Some(net) = net_registry.resolve_expr(find_child_in(zone, "net")) else {
+            continue;
+        };
 
-        if let Some(poly_expr) = find_child_in(zone, "polygon")
-            && let Some(pts_expr) = find_child_in(poly_expr, "pts")
-        {
-            let pts = parse_pts_mm(pts_expr, arc_tol);
-            if pts.len() >= 3 {
-                for l in &layers {
-                    if zone_layer_set.contains(l.id) {
-                        raw_zone_outlines.push(RawZoneOutline {
-                            net,
-                            layer: l.id,
-                            pts: pts.clone(),
-                            clearance_mm,
-                        });
+        let teardrop = is_teardrop_zone(zone);
+        if !teardrop {
+            copper_zones_count += 1;
+
+            let clearance_mm = find_child_in(zone, "connect_pads")
+                .and_then(|cp| find_child_in(cp, "clearance"))
+                .and_then(|c| c.get(1)?.as_f64())
+                .unwrap_or(0.2);
+
+            if let Some(poly_expr) = find_child_in(zone, "polygon")
+                && let Some(pts_expr) = find_child_in(poly_expr, "pts")
+            {
+                let pts = parse_pts_mm(pts_expr, arc_tol);
+                if pts.len() >= 3 {
+                    for l in &layers {
+                        if zone_layer_set.contains(l.id) {
+                            raw_zone_outlines.push(RawZoneOutline {
+                                net,
+                                layer: l.id,
+                                pts: pts.clone(),
+                                clearance_mm,
+                            });
+                        }
                     }
                 }
             }
@@ -441,6 +423,8 @@ pub fn parse_kicad_pcb_str(
             raw_filled_zones.push(RawFilledZone { net, layer, polys });
         }
     }
+
+    let (mut nets, net_name_map) = net_registry.into_parts();
 
     // 4. Chain Edge.Cuts segments into closed loops and determine coordinate bounds.
     let mut all_edge_loops = edge_closed_loops_mm;
@@ -655,6 +639,114 @@ pub fn parse_kicad_pcb_str(
         reference,
         metadata,
         warnings,
+    })
+}
+
+struct NetRegistry<'a> {
+    ignored: HashSet<&'a str>,
+    nets: Vec<Net>,
+    id_map: HashMap<u32, NetId>,
+    name_map: HashMap<String, NetId>,
+}
+
+impl<'a> NetRegistry<'a> {
+    fn new(ignore_nets: &'a [String]) -> Self {
+        Self {
+            ignored: ignore_nets.iter().map(String::as_str).collect(),
+            nets: Vec::new(),
+            id_map: HashMap::new(),
+            name_map: HashMap::new(),
+        }
+    }
+
+    fn register_declared(&mut self, k_num: u32, name: &str) {
+        if k_num == 0 || name.is_empty() || self.ignored.contains(name) {
+            return;
+        }
+        if let Some(id) = self.intern_name(name) {
+            self.id_map.insert(k_num, id);
+        }
+    }
+
+    fn intern_name(&mut self, name: &str) -> Option<NetId> {
+        if name.is_empty() || self.ignored.contains(name) {
+            return None;
+        }
+        if let Some(&id) = self.name_map.get(name) {
+            return Some(id);
+        }
+        let id = NetId(self.nets.len() as u32 + 1);
+        self.nets.push(Net::new(id, name.to_string()));
+        self.name_map.insert(name.to_string(), id);
+        Some(id)
+    }
+
+    /// Resolve a `(net ...)` node from either KiCad 6-9 (`(net <u32>)` / `(net <u32> "<name>")`)
+    /// or KiCad 10 (`(net "<name>")`).
+    fn resolve_expr(&mut self, net_expr: Option<&[SExpr]>) -> Option<NetId> {
+        let expr = net_expr?;
+        let first = expr.get(1)?;
+        if let Some(k_num) = first.as_u32() {
+            if k_num == 0 {
+                return None;
+            }
+            if let Some(&id) = self.id_map.get(&k_num) {
+                return Some(id);
+            }
+            if let Some(name) = expr.get(2).and_then(SExpr::as_atom)
+                && let Some(id) = self.intern_name(name)
+            {
+                self.id_map.insert(k_num, id);
+                return Some(id);
+            }
+            return None;
+        }
+        let name = first.as_atom()?;
+        self.intern_name(name)
+    }
+
+    fn into_parts(self) -> (Vec<Net>, HashMap<String, NetId>) {
+        (self.nets, self.name_map)
+    }
+}
+
+fn is_teardrop_zone(zone: &[SExpr]) -> bool {
+    find_child_in(zone, "attr")
+        .and_then(|attr| find_child_in(attr, "teardrop"))
+        .is_some()
+}
+
+fn parse_keepout_zone(
+    zone: &[SExpr],
+    fallback_name: String,
+    layer_map: &HashMap<String, LayerId>,
+    total_layers: usize,
+    arc_tol: f64,
+) -> Option<RawKeepout> {
+    let ko = find_child_in(zone, "keepout")?;
+    let zone_layer_set = parse_zone_layers(zone, layer_map, total_layers)?;
+    let blocks_tracks =
+        find_child_in(ko, "tracks").and_then(|v| v.get(1)?.as_atom()) == Some("not_allowed");
+    let blocks_vias =
+        find_child_in(ko, "vias").and_then(|v| v.get(1)?.as_atom()) == Some("not_allowed");
+    if !(blocks_tracks || blocks_vias) {
+        return None;
+    }
+    let poly_expr = find_child_in(zone, "polygon")?;
+    let pts_expr = find_child_in(poly_expr, "pts")?;
+    let pts = parse_pts_mm(pts_expr, arc_tol);
+    if pts.len() < 3 {
+        return None;
+    }
+    let name = find_child_in(zone, "name")
+        .and_then(|n| n.get(1)?.as_atom())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(fallback_name);
+    Some(RawKeepout {
+        name,
+        pts,
+        layers: zone_layer_set,
     })
 }
 
@@ -892,7 +984,7 @@ fn parse_raw_pad(
     fp_pose: (f64, f64, f64),
     layer_map: &HashMap<String, LayerId>,
     total_layers: usize,
-    net_id_map: &HashMap<u32, NetId>,
+    net_registry: &mut NetRegistry<'_>,
     warnings: &mut Vec<String>,
 ) -> Option<RawPad> {
     let pad_num = pad.get(1).and_then(SExpr::as_atom).unwrap_or("");
@@ -937,9 +1029,7 @@ fn parse_raw_pad(
 
     let layers = parse_layer_names_to_set(&layers_names, layer_map, total_layers)?;
 
-    let net = find_child_in(pad, "net")
-        .and_then(|n| n.get(1)?.as_u32())
-        .and_then(|k| net_id_map.get(&k).copied());
+    let net = net_registry.resolve_expr(find_child_in(pad, "net"));
 
     let shape = match shape_str {
         "circle" => PadShape::Circle {
@@ -1710,5 +1800,128 @@ mod tests {
         assert_eq!(loaded.board.rules.via_diameter, Nm::from_mm(0.45));
         assert_eq!(loaded.board.rules.via_drill, Nm::from_mm(0.2));
         assert_eq!(loaded.board.rules.edge_clearance, Nm::from_mm(0.3));
+    }
+
+    #[test]
+    fn loads_kicad_10_name_based_nets_footprint_keepouts_and_teardrops() {
+        let src = r#"(kicad_pcb
+          (version 20260206)
+          (generator "pcbnew")
+          (generator_version "10.0")
+          (layers
+            (0 "F.Cu" signal)
+            (2 "B.Cu" signal)
+            (25 "Edge.Cuts" user)
+          )
+          (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+          (footprint "Test:J1"
+            (at 4 6)
+            (property "Reference" "J1")
+            (pad "1" smd roundrect (at 0 0) (size 1.4 0.8) (roundrect_rratio 0.25) (layers "F.Cu") (net "SIG1"))
+            (pad "2" thru_hole oval (at 0 3) (size 1.6 1.2) (drill oval 0.7 1.1) (layers "*.Cu") (net "GND"))
+            (zone
+              (layer "F.Cu")
+              (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed))
+              (polygon (pts (xy 9 4) (xy 11 4) (xy 11 6) (xy 9 6)))
+            )
+          )
+          (footprint "Test:J2"
+            (at 16 6)
+            (property "Reference" "J2")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "SIG1"))
+            (pad "2" thru_hole circle (at 0 3) (size 1.4 1.4) (drill 0.7) (layers "*.Cu") (net "GND"))
+          )
+          (segment (start 4 6) (end 16 6) (width 0.25) (layer "F.Cu") (net "SIG1"))
+          (via (at 10 9) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))
+          (zone
+            (net "SIG1")
+            (layer "F.Cu")
+            (attr (teardrop (type padvia)))
+            (polygon (pts (xy 3.8 5.8) (xy 4.5 5.9) (xy 4.5 6.1) (xy 3.8 6.2)))
+            (filled_polygon (layer "F.Cu") (pts (xy 3.8 5.8) (xy 4.5 5.9) (xy 4.5 6.1) (xy 3.8 6.2)))
+          )
+          (zone
+            (net "GND")
+            (layer "B.Cu")
+            (connect_pads (clearance 0.2))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 11) (xy 1 11)))
+            (filled_polygon (layer "B.Cu") (pts (xy 1 7) (xy 19 7) (xy 19 11) (xy 1 11)))
+          )
+        )"#;
+
+        let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+            .expect("should parse KiCad 10 board");
+        assert_eq!(loaded.metadata.format_version, Some(20260206));
+        assert_eq!(loaded.board.nets.len(), 2);
+        assert_eq!(loaded.board.pads.len(), 4);
+        assert_eq!(loaded.board.keepouts.len(), 1);
+        assert_eq!(loaded.board.keepouts[0].name, "J1_KEEPOUT_1");
+        // Only the GND copper pour is a Board.zones outline; the teardrop zone is excluded.
+        assert_eq!(loaded.board.zones.len(), 1);
+        assert_eq!(loaded.metadata.copper_zones_count, 1);
+        // Both filled polygons (teardrop + GND pour) are preserved in reference copper.
+        assert_eq!(loaded.reference.zones.len(), 2);
+        assert_eq!(loaded.reference.tracks.len(), 1);
+        assert_eq!(loaded.reference.vias.len(), 1);
+        assert!(loaded.board.validate().is_ok());
+    }
+
+    #[test]
+    fn parses_all_workspace_kicad_fixtures() {
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("fixtures")
+            .join("kicad");
+        let mut paths: Vec<_> = fs::read_dir(&fixtures_dir)
+            .expect("fixtures/kicad directory should exist")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("kicad_pcb"))
+            })
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "expected at least one .kicad_pcb fixture");
+
+        for path in paths {
+            let loaded = load_kicad_pcb_file(&path, &KicadLoadOptions::default())
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            loaded
+                .board
+                .validate()
+                .unwrap_or_else(|e| panic!("invalid board {}: {e}", path.display()));
+            assert!(
+                !loaded.board.nets.is_empty(),
+                "{} parsed with 0 nets",
+                path.display()
+            );
+            assert!(
+                !loaded.board.pads.is_empty(),
+                "{} parsed with 0 pads",
+                path.display()
+            );
+            assert!(
+                !loaded.reference.tracks.is_empty(),
+                "{} parsed with 0 tracks",
+                path.display()
+            );
+            println!(
+                "  parsed {:<24} v={:<8} layers={} nets={:<3} pads={:<4} segs={:<4} arcs={:<4} vias={:<4} pours={} keepouts={} filled_polys={}",
+                loaded.board.name,
+                loaded.metadata.format_version.unwrap_or(0),
+                loaded.board.layers.len(),
+                loaded.board.nets.len(),
+                loaded.board.pads.len(),
+                loaded.metadata.segments_count,
+                loaded.metadata.arcs_count,
+                loaded.metadata.vias_count,
+                loaded.metadata.copper_zones_count,
+                loaded.metadata.keepouts_count,
+                loaded.metadata.filled_polygons_count,
+            );
+        }
     }
 }
