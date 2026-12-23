@@ -40,7 +40,7 @@ fn default_svg_output_dir() -> PathBuf {
     workspace_root.join("target").join("pcb-svg")
 }
 
-fn sanitize_path_segment(name: &str) -> String {
+pub fn sanitize_path_segment(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -122,7 +122,7 @@ impl SuiteReport {
 }
 
 /// Execute a single scenario on `router`, run independent DRC, and optionally write SVG output.
-pub fn run_scenario<R: Router>(
+pub fn run_scenario<R: Router + ?Sized>(
     router: &R,
     scenario: &Scenario,
     cfg: &HarnessConfig,
@@ -180,7 +180,7 @@ pub fn run_scenario<R: Router>(
 }
 
 /// Execute a full list of scenarios on `router` and generate an HTML SVG gallery.
-pub fn run_suite<R: Router>(
+pub fn run_suite<R: Router + ?Sized>(
     router: &R,
     scenarios: &[Scenario],
     cfg: &HarnessConfig,
@@ -209,7 +209,7 @@ pub fn run_suite<R: Router>(
 
 /// Convenience assertion for router crate integration tests: runs all canonical
 /// scenarios, emits SVGs + gallery, and panics with a formatted report if any fail.
-pub fn assert_suite_clean<R: Router>(router: &R) -> SuiteReport {
+pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
     let report = run_suite(router, &scenarios::all_scenarios(), &HarnessConfig::default());
     assert!(
         report.all_passed(),
@@ -240,9 +240,12 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
   .meta {{ padding:0 14px 10px; font-size:12px; font-family:ui-monospace, monospace; color:#cbd5e1; }}
   .svg-wrap {{ padding:8px; text-align:center; background:#0f172a; }}
   .svg-wrap img {{ max-width:100%; height:auto; display:block; margin:0 auto; }}
+  .back {{ display:inline-block; margin-bottom:10px; color:#38bdf8; text-decoration:none; font-size:13px; font-family:ui-monospace, monospace; }}
+  .back:hover {{ text-decoration:underline; }}
 </style>
 </head>
 <body>
+<a class="back" href="../index.html">&larr; All engines dashboard</a>
 <h1>PCB Router Harness — <code>{router_name}</code></h1>
 <div class="grid">"#
     );
@@ -278,47 +281,47 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
     html
 }
 
+/// Deliberately naive straight-line router useful as a baseline reference and
+/// for verifying that DRC violations and diagnostic SVGs are emitted cleanly.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NaiveStraightRouter;
+
+impl Router for NaiveStraightRouter {
+    fn name(&self) -> &str {
+        "naive-straight"
+    }
+
+    fn route(&self, board: &pcb_core::Board) -> Result<RouteOutput, pcb_core::RouteError> {
+        board.validate()?;
+        let mut sol = RoutingSolution::new();
+        for net in &board.nets {
+            let pads: Vec<_> = board.pads_on_net(net.id).collect();
+            for pair in pads.windows(2) {
+                sol.tracks.push(pcb_core::Track {
+                    net: net.id,
+                    layer: pcb_core::LayerId::TOP,
+                    start: pair[0].position,
+                    end: pair[1].position,
+                    width: board.effective_trace_width(net.id),
+                });
+            }
+        }
+        Ok(RouteOutput {
+            solution: sol,
+            stats: RouteStats {
+                elapsed_ms: 0.01,
+                iterations: 1,
+                notes: vec!["straight-line baseline".into()],
+            },
+            debug: Default::default(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcb_core::{Board, LayerId, RouteError, Track};
     use pcb_drc::ViolationKind;
-
-    /// Deliberately naive straight-line router used to verify the TDD harness
-    /// catches DRC violations and still emits diagnostic SVGs.
-    struct NaiveStraightRouter;
-
-    impl Router for NaiveStraightRouter {
-        fn name(&self) -> &str {
-            "naive-straight"
-        }
-
-        fn route(&self, board: &Board) -> Result<RouteOutput, RouteError> {
-            board.validate()?;
-            let mut sol = RoutingSolution::new();
-            for net in &board.nets {
-                let pads: Vec<_> = board.pads_on_net(net.id).collect();
-                for pair in pads.windows(2) {
-                    sol.tracks.push(Track {
-                        net: net.id,
-                        layer: LayerId::TOP,
-                        start: pair[0].position,
-                        end: pair[1].position,
-                        width: board.effective_trace_width(net.id),
-                    });
-                }
-            }
-            Ok(RouteOutput {
-                solution: sol,
-                stats: RouteStats {
-                    elapsed_ms: 0.01,
-                    iterations: 1,
-                    notes: vec!["straight-line baseline".into()],
-                },
-                debug: Default::default(),
-            })
-        }
-    }
 
     #[test]
     fn harness_verifies_naive_router_and_writes_svg_gallery() {
