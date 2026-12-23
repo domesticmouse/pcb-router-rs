@@ -61,3 +61,17 @@ _Avoid_: Hole clearance violation, via-in-THT-pad
 **Electrical Contact**:
 Copper-to-copper touch or overlap between two same-net board features on at least one shared copper layer, joining them into a single electrically connected component.
 _Avoid_: Short (reserved for different-net copper contact)
+
+### Copper Zones
+
+**Zone Outline**:
+The unfilled target boundary and clearance specification on a board declaring where copper may be poured for a net on a copper layer.
+_Avoid_: Filled zone, copper pour, copper island
+
+**Filled Copper Zone**:
+The actual solid copper polygons present on a single copper layer for a net (such as poured planes or pad-via teardrops), forming **Electrical Contact** with same-net features and subject to clearance, keepout, and board-edge rules.
+_Avoid_: Zone outline, pour region
+
+**Keyhole Seam**:
+A zero-width pair of coincident opposing edges linking an outer polygon ring to an interior void so a perforated copper island can be represented as a single closed vertex ring; it lies inside solid copper and must not be treated as an exterior copper edge.
+_Avoid_: Cutout edge, slit, self-intersection
