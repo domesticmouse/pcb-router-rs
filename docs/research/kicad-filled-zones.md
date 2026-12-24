@@ -1,5 +1,7 @@
 # Research: KiCad Fixture Filled-Zone Geometry and Clearance Audit
 
+> **Status (historical snapshot):** Audited against commit `31f11db` on 2026-12-23. File paths and line numbers below reflect that commit (`crates/pcb-drc/src/distance.rs` has since moved to `crates/pcb-core/src/distance.rs` and `CODE_REVIEW.md` was removed). Its recommendations landed in [PR #51](https://github.com/domesticmouse/pcb-router-rs/pull/51) (polygon-edge spatial indexing), [PR #53](https://github.com/domesticmouse/pcb-router-rs/pull/53) (filled copper zone DRC, `arc_tolerance_mm = 0.001` default, `FilledZone::clearance`, and `edge_clearance_mm: 0.4` overrides in `fixtures/kicad/manifest.json`), and [ADR-0002](../adr/0002-filled-zone-keepout-overlap-tolerance.md).
+
 **Ticket:** [#14](https://github.com/domesticmouse/pcb-router-rs/issues/14) (`wayfinder:research`)
 **Map:** [#11](https://github.com/domesticmouse/pcb-router-rs/issues/11) (Code Review Remediation Plan — `CODE_REVIEW.md` #5c)
 **Primary sources audited:**
