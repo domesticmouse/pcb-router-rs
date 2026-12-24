@@ -77,9 +77,27 @@ The unfilled target boundary and clearance specification on a board declaring wh
 _Avoid_: Filled zone, copper pour, copper island
 
 **Filled Copper Zone**:
-The actual solid copper polygons present on a single copper layer for a net (such as poured planes or pad-via teardrops), forming **Electrical Contact** with same-net features and subject to clearance, keepout, and board-edge rules.
+The actual solid copper polygons present on a single copper layer for a net (such as poured planes or **Teardrops**), forming **Electrical Contact** with same-net features and subject to clearance, **Keepout**, and board-edge rules.
 _Avoid_: Zone outline, pour region
+
+**Teardrop**:
+A tapered **Filled Copper Zone** bridging a pad or via barrel into an adjoining copper track; unlike copper pours, it is governed by track-level **Keepout** restrictions rather than copper-pour **Keepout** restrictions.
+_Avoid_: Pour island, fillet pad
 
 **Keyhole Seam**:
 A zero-width pair of coincident opposing edges linking an outer polygon ring to an interior void so a perforated copper island can be represented as a single closed vertex ring; it lies inside solid copper and must not be treated as an exterior copper edge.
 _Avoid_: Cutout edge, slit, self-intersection
+
+### Design Rules and Keepouts
+
+**Keepout**:
+A bounded region on specified copper layers that independently disallows routing of tracks (including **Teardrops**), vias, and/or poured **Filled Copper Zones**.
+_Avoid_: Rule area, keepout zone, obstacle
+
+**DRC Floor**:
+The hard manufacturing minimum enforced during design rule checking for a board dimension or clearance (such as minimum trace width, minimum via diameter/drill/annular ring, or minimum **Edge-to-Edge Clearance**).
+_Avoid_: Preferred width, routing default
+
+**Routing Target**:
+The preferred copper dimension (trace width, via diameter, or via drill) that a router aims to emit by default for a board or net, constrained to be at least the corresponding **DRC Floor**.
+_Avoid_: Hard minimum, DRC minimum
