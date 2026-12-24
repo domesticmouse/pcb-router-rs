@@ -105,6 +105,16 @@ pub fn children_in<'a>(
 }
 
 /// Parse a complete S-expression document (non-recursive stack parser).
+///
+/// # Examples
+///
+/// ```
+/// use pcb_io::parse_sexpr;
+///
+/// let tree = parse_sexpr(r#"(kicad_pcb (version 20240108) (net 1 "GND"))"#).unwrap();
+/// assert_eq!(tree.tag(), Some("kicad_pcb"));
+/// assert_eq!(tree.find_child("version").unwrap()[1].as_u32(), Some(20240108));
+/// ```
 pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
     let bytes = input.as_bytes();
     let len = bytes.len();

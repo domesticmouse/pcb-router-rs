@@ -121,12 +121,8 @@ fn detect_git_branch() -> String {
         .unwrap_or_else(|| "local".to_string())
 }
 
-fn format_utc_timestamp() -> String {
-    // Format current UTC Unix epoch as YYYY-MM-DD HH:MM:SS UTC without external crates.
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+fn format_unix_timestamp(secs: i64) -> String {
+    // Format Unix epoch seconds as UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ) without external crates.
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3600;
@@ -145,6 +141,14 @@ fn format_utc_timestamp() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn format_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_unix_timestamp(secs)
 }
 
 /// Register every routing engine to benchmark and compare on the evidence site.
@@ -1324,4 +1328,64 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_unix_timestamp_handles_epoch_leaps_and_centuries() {
+        // Unix epoch and pre-epoch negative second
+        assert_eq!(format_unix_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_timestamp(-1), "1969-12-31T23:59:59Z");
+
+        // 400-year leap day (2000 is a leap year)
+        assert_eq!(format_unix_timestamp(951_782_400), "2000-02-29T00:00:00Z");
+
+        // Ordinary leap year (2024-02-29)
+        assert_eq!(format_unix_timestamp(1_709_210_096), "2024-02-29T12:34:56Z");
+
+        // Non-leap year boundary (2025-02-28 -> 2025-03-01)
+        assert_eq!(format_unix_timestamp(1_740_787_199), "2025-02-28T23:59:59Z");
+        assert_eq!(format_unix_timestamp(1_740_787_200), "2025-03-01T00:00:00Z");
+
+        // Century non-leap year boundary (2100 is not a leap year)
+        assert_eq!(format_unix_timestamp(4_107_542_399), "2100-02-28T23:59:59Z");
+        assert_eq!(format_unix_timestamp(4_107_542_400), "2100-03-01T00:00:00Z");
+
+        // Typical recent timestamp
+        assert_eq!(format_unix_timestamp(1_776_262_929), "2026-04-15T14:22:09Z");
+    }
+
+    #[test]
+    fn escape_html_escapes_special_chars_and_preserves_plain_text() {
+        assert_eq!(escape_html(""), "");
+        assert_eq!(escape_html("pcb-router-rs 123"), "pcb-router-rs 123");
+        assert_eq!(escape_html("&"), "&amp;");
+        assert_eq!(escape_html("<"), "&lt;");
+        assert_eq!(escape_html(">"), "&gt;");
+        assert_eq!(escape_html("\""), "&quot;");
+        assert_eq!(escape_html("'"), "&#39;");
+        assert_eq!(
+            escape_html(r#"<a title="a&b">'x'</a>"#),
+            "&lt;a title=&quot;a&amp;b&quot;&gt;&#39;x&#39;&lt;/a&gt;"
+        );
+    }
+
+    #[test]
+    fn escape_json_escapes_quotes_backslashes_whitespace_and_controls() {
+        assert_eq!(escape_json(""), "\"\"");
+        assert_eq!(escape_json("plain text 42"), "\"plain text 42\"");
+        assert_eq!(escape_json("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(escape_json(r"a\b"), r#""a\\b""#);
+        assert_eq!(
+            escape_json("line1\nline2\r\tend"),
+            r#""line1\nline2\r\tend""#
+        );
+        assert_eq!(
+            escape_json("\u{0000}\u{0008}\u{001f} "),
+            r#""\u0000\u0008\u001f ""#
+        );
+    }
 }
