@@ -6,6 +6,17 @@ use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 /// Using fixed-point integer nanometers avoids floating-point drift across
 /// routing engines, geometric DRC checks, and EDA interchange formats (KiCad,
 /// Specctra DSN/SES), while converting cleanly across FFI boundaries (PyO3).
+///
+/// # Examples
+///
+/// ```
+/// use pcb_core::Nm;
+///
+/// let trace_width = Nm::from_mm(0.25);
+/// assert_eq!(trace_width.as_nm(), 250_000);
+/// assert!((trace_width.as_mm() - 0.25).abs() < 1e-12);
+/// assert_eq!(Nm::from_nm(1_000_000), Nm::from_mm(1.0));
+/// ```
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Nm(pub i64);
 
@@ -61,6 +72,12 @@ impl Nm {
     #[inline]
     pub const fn half(self) -> Self {
         Self(self.0 / 2)
+    }
+
+    /// Half of this length in nanometers as `f64` (without integer truncation).
+    #[inline]
+    pub fn half_f64(self) -> f64 {
+        self.0 as f64 / 2.0
     }
 }
 
@@ -135,5 +152,26 @@ mod tests {
         assert_eq!(Nm::from_um(50), Nm(50_000));
         assert_eq!(Nm::from_mils(10.0), Nm(254_000));
         assert!((Nm(250_000).as_mm() - 0.25).abs() < 1e-12);
+        assert_eq!(Nm(101).half_f64(), 50.5);
+        assert_eq!(Nm(-101).half_f64(), -50.5);
+    }
+
+    #[test]
+    fn nm_arithmetic_half_and_display() {
+        assert_eq!(Nm(10).half(), Nm(5));
+        assert_eq!(Nm(11).half(), Nm(5));
+        assert_eq!(format!("{}", Nm::from_mm(1.25)), "1.2500mm");
+
+        assert_eq!(Nm(10) + Nm(3), Nm(13));
+        assert_eq!(Nm(10) - Nm(3), Nm(7));
+        assert_eq!(-Nm(7), Nm(-7));
+        assert_eq!(Nm(6) * 4, Nm(24));
+        assert_eq!(Nm(25) / 4, Nm(6));
+
+        let mut x = Nm(10);
+        x += Nm(3);
+        assert_eq!(x, Nm(13));
+        x -= Nm(4);
+        assert_eq!(x, Nm(9));
     }
 }

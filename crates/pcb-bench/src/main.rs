@@ -8,19 +8,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pcb_core::Router;
 use pcb_harness::{
     FixtureStatus, FixtureSuiteReport, HarnessConfig, KicadFixture, NaiveStraightRouter, Scenario,
-    SuiteReport, default_fixtures_dir, load_kicad_fixtures, run_kicad_suite, run_suite,
-    sanitize_path_segment, scenarios, write_reference_svg,
+    SuiteReport, default_fixtures_dir, format_heap_bytes, load_kicad_fixtures_filtered,
+    run_kicad_suite, run_suite, sanitize_path_segment, scenarios, write_reference_svg,
 };
 use pcb_router_grid::GridRouter;
 use pcb_svg::SvgOptions;
 
+const USAGE: &str = "Usage: pcb-bench [--out DIR] [--fixtures DIR | --no-fixtures] [--fixture ID]... [--no-scenarios] [--no-svg] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]";
+
+#[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     out_dir: PathBuf,
     fixtures_dir: Option<PathBuf>,
+    fixture_filters: Vec<String>,
+    run_scenarios: bool,
+    write_svgs: bool,
     commit: String,
     git_ref: String,
     repo: String,
     strict: bool,
+    show_help: bool,
 }
 
 struct RegisteredEngine {
@@ -37,64 +44,135 @@ struct EngineRun {
     fixture_report: FixtureSuiteReport,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
+fn parse_args_from<I, S>(iter: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut out_dir = PathBuf::from("target/pcb-pages");
     let mut fixtures_dir = Some(default_fixtures_dir());
-    let mut commit = env::var("GITHUB_SHA").ok().filter(|s| !s.is_empty());
-    let mut git_ref = env::var("GITHUB_REF_NAME").ok().filter(|s| !s.is_empty());
-    let mut repo = env::var("GITHUB_REPOSITORY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "domesticmouse/pcb-router-rs".to_string());
+    let mut fixture_filters = Vec::new();
+    let mut run_scenarios = true;
+    let mut write_svgs = true;
+    let mut commit = String::new();
+    let mut git_ref = String::new();
+    let mut repo = String::new();
     let mut strict = false;
 
-    let mut args = env::args().skip(1);
+    let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        match arg.as_ref() {
             "--out" => {
                 let val = args.next().ok_or("--out requires a directory path")?;
-                out_dir = PathBuf::from(val);
+                out_dir = PathBuf::from(val.as_ref());
             }
             "--fixtures" => {
                 let val = args.next().ok_or("--fixtures requires a directory path")?;
-                fixtures_dir = Some(PathBuf::from(val));
+                fixtures_dir = Some(PathBuf::from(val.as_ref()));
             }
             "--no-fixtures" => {
                 fixtures_dir = None;
             }
+            "--fixture" => {
+                let val = args.next().ok_or("--fixture requires a fixture ID")?;
+                let id = val.as_ref();
+                if id.is_empty() {
+                    return Err("--fixture requires a non-empty fixture ID".to_string());
+                }
+                fixture_filters.push(id.to_string());
+            }
+            "--no-scenarios" => {
+                run_scenarios = false;
+            }
+            "--no-svg" => {
+                write_svgs = false;
+            }
             "--commit" => {
-                commit = Some(args.next().ok_or("--commit requires a SHA")?);
+                commit = args
+                    .next()
+                    .ok_or("--commit requires a SHA")?
+                    .as_ref()
+                    .to_string();
             }
             "--ref" => {
-                git_ref = Some(args.next().ok_or("--ref requires a branch/tag name")?);
+                git_ref = args
+                    .next()
+                    .ok_or("--ref requires a branch/tag name")?
+                    .as_ref()
+                    .to_string();
             }
             "--repo" => {
-                repo = args.next().ok_or("--repo requires owner/name")?;
+                repo = args
+                    .next()
+                    .ok_or("--repo requires owner/name")?
+                    .as_ref()
+                    .to_string();
             }
             "--strict" => {
                 strict = true;
             }
             "--help" | "-h" => {
-                println!(
-                    "Usage: pcb-bench [--out DIR] [--fixtures DIR | --no-fixtures] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]"
-                );
-                std::process::exit(0);
+                return Ok(CliArgs {
+                    out_dir,
+                    fixtures_dir,
+                    fixture_filters,
+                    run_scenarios,
+                    write_svgs,
+                    commit,
+                    git_ref,
+                    repo,
+                    strict,
+                    show_help: true,
+                });
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
 
-    let commit = commit.unwrap_or_else(detect_git_sha);
-    let git_ref = git_ref.unwrap_or_else(detect_git_branch);
+    if fixtures_dir.is_none() && !fixture_filters.is_empty() {
+        return Err("--fixture cannot be used with --no-fixtures".to_string());
+    }
 
     Ok(CliArgs {
         out_dir,
         fixtures_dir,
+        fixture_filters,
+        run_scenarios,
+        write_svgs,
         commit,
         git_ref,
         repo,
         strict,
+        show_help: false,
     })
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut args = parse_args_from(env::args().skip(1))?;
+    if args.show_help {
+        return Ok(args);
+    }
+
+    if args.commit.is_empty() {
+        args.commit = env::var("GITHUB_SHA")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(detect_git_sha);
+    }
+    if args.git_ref.is_empty() {
+        args.git_ref = env::var("GITHUB_REF_NAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(detect_git_branch);
+    }
+    if args.repo.is_empty() {
+        args.repo = env::var("GITHUB_REPOSITORY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "domesticmouse/pcb-router-rs".to_string());
+    }
+
+    Ok(args)
 }
 
 fn detect_git_sha() -> String {
@@ -121,12 +199,8 @@ fn detect_git_branch() -> String {
         .unwrap_or_else(|| "local".to_string())
 }
 
-fn format_utc_timestamp() -> String {
-    // Format current UTC Unix epoch as YYYY-MM-DD HH:MM:SS UTC without external crates.
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+fn format_unix_timestamp(secs: i64) -> String {
+    // Format Unix epoch seconds as UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ) without external crates.
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3600;
@@ -145,6 +219,14 @@ fn format_utc_timestamp() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn format_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_unix_timestamp(secs)
 }
 
 /// Register every routing engine to benchmark and compare on the evidence site.
@@ -199,6 +281,13 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+fn format_optional_u64_json(val: Option<u64>) -> String {
+    match val {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    }
+}
+
 fn render_metrics_json(
     args: &CliArgs,
     generated_at: &str,
@@ -215,7 +304,11 @@ fn render_metrics_json(
 
     let _ = writeln!(j, "  \"scenarios\": [");
     for (si, sc) in scenarios_list.iter().enumerate() {
-        let comma = if si + 1 < scenarios_list.len() { "," } else { "" };
+        let comma = if si + 1 < scenarios_list.len() {
+            ","
+        } else {
+            ""
+        };
         let _ = writeln!(
             j,
             "    {{\"id\": {}, \"description\": {}, \"width_mm\": {:.2}, \"height_mm\": {:.2}, \"layers\": {}, \"nets\": {}, \"pads\": {}}}{comma}",
@@ -254,9 +347,14 @@ fn render_metrics_json(
             .map(|o| o.drc.violations.len())
             .sum();
         let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
+        let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
 
         let _ = writeln!(j, "    {{");
-        let _ = writeln!(j, "      \"name\": {},", escape_json(&run.report.router_name));
+        let _ = writeln!(
+            j,
+            "      \"name\": {},",
+            escape_json(&run.report.router_name)
+        );
         let _ = writeln!(j, "      \"slug\": {},", escape_json(&run.slug));
         let _ = writeln!(j, "      \"tagline\": {},", escape_json(run.tagline));
         let _ = writeln!(j, "      \"is_baseline\": {},", run.is_baseline);
@@ -266,6 +364,7 @@ fn render_metrics_json(
         let _ = writeln!(j, "      \"total_vias\": {total_vias},");
         let _ = writeln!(j, "      \"total_drc_violations\": {total_drc},");
         let _ = writeln!(j, "      \"total_elapsed_ms\": {total_ms:.3},");
+        let _ = writeln!(j, "      \"total_drc_elapsed_ms\": {total_drc_ms:.3},");
         let _ = writeln!(j, "      \"outcomes\": [");
         for (oi, o) in run.report.outcomes.iter().enumerate() {
             let o_comma = if oi + 1 < run.report.outcomes.len() {
@@ -273,10 +372,15 @@ fn render_metrics_json(
             } else {
                 ""
             };
-            let rel_svg = format!("{}/{}.svg", run.slug, o.scenario_id);
+            let svg_json = if args.write_svgs {
+                escape_json(&format!("{}/{}.svg", run.slug, o.scenario_id))
+            } else {
+                "null".to_string()
+            };
+            let heap_json = format_optional_u64_json(o.stats.estimated_heap_bytes);
             let _ = writeln!(
                 j,
-                "        {{\"scenario_id\": {}, \"passed\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"tracks\": {}, \"vias\": {}, \"drc_violations\": {}, \"iterations\": {}, \"elapsed_ms\": {:.3}, \"svg\": {}}}{o_comma}",
+                "        {{\"scenario_id\": {}, \"passed\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"tracks\": {}, \"vias\": {}, \"drc_violations\": {}, \"iterations\": {}, \"elapsed_ms\": {:.3}, \"drc_elapsed_ms\": {:.3}, \"estimated_heap_bytes\": {heap_json}, \"svg\": {svg_json}}}{o_comma}",
                 escape_json(&o.scenario_id),
                 o.passed(),
                 o.drc.metrics.routed_nets,
@@ -287,7 +391,7 @@ fn render_metrics_json(
                 o.drc.violations.len(),
                 o.stats.iterations,
                 o.stats.elapsed_ms,
-                escape_json(&rel_svg),
+                o.drc_elapsed_ms,
             );
         }
         let _ = writeln!(j, "      ]");
@@ -297,19 +401,39 @@ fn render_metrics_json(
 
     let _ = writeln!(j, "  \"kicad_fixtures\": [");
     for (fi, fx) in kicad_fixtures.iter().enumerate() {
-        let f_comma = if fi + 1 < kicad_fixtures.len() { "," } else { "" };
+        let f_comma = if fi + 1 < kicad_fixtures.len() {
+            ","
+        } else {
+            ""
+        };
         let file_name = fx
             .path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("board.kicad_pcb");
-        let ref_svg = format!("kicad-reference/{}.svg", fx.id);
+        let ref_svg_json = if args.write_svgs {
+            escape_json(&format!("kicad-reference/{}.svg", fx.id))
+        } else {
+            "null".to_string()
+        };
         let _ = writeln!(j, "    {{");
         let _ = writeln!(j, "      \"id\": {},", escape_json(&fx.id));
         let _ = writeln!(j, "      \"file\": {},", escape_json(file_name));
-        let _ = writeln!(j, "      \"description\": {},", escape_json(&fx.description));
-        let _ = writeln!(j, "      \"width_mm\": {:.2},", fx.board.outline.width().as_mm());
-        let _ = writeln!(j, "      \"height_mm\": {:.2},", fx.board.outline.height().as_mm());
+        let _ = writeln!(
+            j,
+            "      \"description\": {},",
+            escape_json(&fx.description)
+        );
+        let _ = writeln!(
+            j,
+            "      \"width_mm\": {:.2},",
+            fx.board.outline.width().as_mm()
+        );
+        let _ = writeln!(
+            j,
+            "      \"height_mm\": {:.2},",
+            fx.board.outline.height().as_mm()
+        );
         let _ = writeln!(j, "      \"layers\": {},", fx.board.layers.len());
         let _ = writeln!(j, "      \"nets\": {},", fx.board.nets.len());
         let _ = writeln!(j, "      \"pads\": {},", fx.board.pads.len());
@@ -321,7 +445,7 @@ fn render_metrics_json(
         );
         let _ = writeln!(
             j,
-            "      \"reference\": {{\"passed\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"tracks\": {}, \"vias\": {}, \"zones\": {}, \"drc_violations\": {}, \"svg\": {}}},",
+            "      \"reference\": {{\"passed\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"tracks\": {}, \"vias\": {}, \"zones\": {}, \"drc_violations\": {}, \"drc_elapsed_ms\": {:.3}, \"svg\": {ref_svg_json}}},",
             fx.reference_drc.is_clean(),
             fx.reference_drc.metrics.routed_nets,
             fx.reference_drc.metrics.total_nets,
@@ -330,24 +454,29 @@ fn render_metrics_json(
             fx.reference_drc.metrics.via_count,
             fx.reference.zones.len(),
             fx.reference_drc.violations.len(),
-            escape_json(&ref_svg),
+            fx.reference_drc_elapsed_ms,
         );
         let _ = writeln!(j, "      \"results\": [");
         for (ei, run) in runs.iter().enumerate() {
             let r_comma = if ei + 1 < runs.len() { "," } else { "" };
             let o = &run.fixture_report.outcomes[fi];
-            let svg_rel = format!("kicad/{}/{}.svg", run.slug, fx.id);
+            let svg_json = if args.write_svgs {
+                escape_json(&format!("kicad/{}/{}.svg", run.slug, fx.id))
+            } else {
+                "null".to_string()
+            };
             let ratio_json = match o.comparison.wirelength_ratio {
                 Some(r) => format!("{r:.4}"),
                 None => "null".to_string(),
             };
+            let heap_json = format_optional_u64_json(o.stats.estimated_heap_bytes);
             let err_json = match &o.error {
                 Some(e) => escape_json(e),
                 None => "null".to_string(),
             };
             let _ = writeln!(
                 j,
-                "        {{\"engine\": {}, \"slug\": {}, \"is_baseline\": {}, \"passed\": {}, \"status\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"wirelength_delta_mm\": {:.3}, \"wirelength_ratio\": {ratio_json}, \"tracks\": {}, \"vias\": {}, \"via_delta\": {}, \"drc_violations\": {}, \"drc_delta\": {}, \"iterations\": {}, \"elapsed_ms\": {:.3}, \"svg\": {}, \"error\": {err_json}}}{r_comma}",
+                "        {{\"engine\": {}, \"slug\": {}, \"is_baseline\": {}, \"passed\": {}, \"status\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"wirelength_delta_mm\": {:.3}, \"wirelength_ratio\": {ratio_json}, \"tracks\": {}, \"vias\": {}, \"via_delta\": {}, \"drc_violations\": {}, \"drc_delta\": {}, \"iterations\": {}, \"elapsed_ms\": {:.3}, \"drc_elapsed_ms\": {:.3}, \"estimated_heap_bytes\": {heap_json}, \"svg\": {svg_json}, \"error\": {err_json}}}{r_comma}",
                 escape_json(&run.report.router_name),
                 escape_json(&run.slug),
                 run.is_baseline,
@@ -364,7 +493,7 @@ fn render_metrics_json(
                 o.comparison.drc_delta,
                 o.stats.iterations,
                 o.stats.elapsed_ms,
-                escape_json(&svg_rel),
+                o.drc_elapsed_ms,
             );
         }
         let _ = writeln!(j, "      ]");
@@ -373,6 +502,23 @@ fn render_metrics_json(
     let _ = writeln!(j, "  ]");
     let _ = writeln!(j, "}}");
     j
+}
+
+fn write_engine_filter_bar(html: &mut String, runs: &[EngineRun]) {
+    let _ = writeln!(
+        html,
+        r#"    <div class="filter-bar" role="group" aria-label="Filter routing engines">
+      <button type="button" class="filter-btn" data-engine="all" aria-pressed="true">All engines</button>"#
+    );
+    for run in runs {
+        let _ = writeln!(
+            html,
+            r#"      <button type="button" class="filter-btn" data-engine="{slug}" aria-pressed="false">{name}</button>"#,
+            slug = escape_html(&run.slug),
+            name = escape_html(&run.report.router_name),
+        );
+    }
+    let _ = writeln!(html, "    </div>");
 }
 
 fn render_dashboard_html(
@@ -685,10 +831,12 @@ fn render_dashboard_html(
         generated_at = escape_html(generated_at),
     );
 
-    // 1. Engine Leaderboard Table
-    let _ = writeln!(
-        html,
-        r#"  <section aria-labelledby="engines-heading">
+    // 1–3. Canonical Scenario Sections (omitted when --no-scenarios is passed)
+    if !scenarios_list.is_empty() {
+        // 1. Engine Leaderboard Table
+        let _ = writeln!(
+            html,
+            r#"  <section aria-labelledby="engines-heading">
     <h2 id="engines-heading">Routing Engines Summary</h2>
     <div class="table-wrap">
       <table>
@@ -701,48 +849,67 @@ fn render_dashboard_html(
             <th class="num">Total Vias</th>
             <th class="num">DRC Violations</th>
             <th class="num">Total Time</th>
+            <th class="num">Total DRC Time</th>
+            <th class="num">Peak Heap</th>
             <th>Gallery</th>
           </tr>
         </thead>
         <tbody>"#
-    );
+        );
 
-    for run in runs {
-        let passed = run.report.outcomes.iter().filter(|o| o.passed()).count();
-        let total = run.report.outcomes.len();
-        let total_len: f64 = run
-            .report
-            .outcomes
-            .iter()
-            .map(|o| o.drc.metrics.total_wirelength_mm)
-            .sum();
-        let total_vias: usize = run
-            .report
-            .outcomes
-            .iter()
-            .map(|o| o.drc.metrics.via_count)
-            .sum();
-        let total_drc: usize = run
-            .report
-            .outcomes
-            .iter()
-            .map(|o| o.drc.violations.len())
-            .sum();
-        let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
-        let badge_cls = if passed == total {
-            "badge-pass"
-        } else {
-            "badge-fail"
-        };
-        let base_tag = if run.is_baseline {
-            r#"<span class="badge badge-base">baseline</span>"#
-        } else {
-            ""
-        };
+        for run in runs {
+            let passed = run.report.outcomes.iter().filter(|o| o.passed()).count();
+            let total = run.report.outcomes.len();
+            let total_len: f64 = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.metrics.total_wirelength_mm)
+                .sum();
+            let total_vias: usize = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.metrics.via_count)
+                .sum();
+            let total_drc: usize = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.violations.len())
+                .sum();
+            let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
+            let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
+            let peak_heap_cell = run
+                .report
+                .outcomes
+                .iter()
+                .filter_map(|o| o.stats.estimated_heap_bytes)
+                .max()
+                .map(format_heap_bytes)
+                .unwrap_or_else(|| "&mdash;".to_string());
+            let badge_cls = if passed == total {
+                "badge-pass"
+            } else {
+                "badge-fail"
+            };
+            let base_tag = if run.is_baseline {
+                r#"<span class="badge badge-base">baseline</span>"#
+            } else {
+                ""
+            };
+            let gallery_cell = if run.report.gallery_path.is_some() {
+                format!(
+                    r#"<a href="{}/index.html">Open gallery &rarr;</a>"#,
+                    escape_html(&run.slug)
+                )
+            } else {
+                "&mdash;".to_string()
+            };
 
-        let _ = writeln!(
-            html,
-            r#"          <tr>
+            let _ = writeln!(
+                html,
+                r#"          <tr>
             <td><code>{}</code>{base_tag}</td>
             <td style="white-space:normal;color:var(--muted)">{}</td>
             <td class="num"><span class="badge {badge_cls}">{passed}/{total}</span></td>
@@ -750,26 +917,27 @@ fn render_dashboard_html(
             <td class="num">{total_vias}</td>
             <td class="num">{total_drc}</td>
             <td class="num">{total_ms:.2} ms</td>
-            <td><a href="{}/index.html">Open gallery &rarr;</a></td>
+            <td class="num">{total_drc_ms:.2} ms</td>
+            <td class="num">{peak_heap_cell}</td>
+            <td>{gallery_cell}</td>
           </tr>"#,
-            escape_html(&run.report.router_name),
-            escape_html(run.tagline),
-            escape_html(&run.slug),
-        );
-    }
+                escape_html(&run.report.router_name),
+                escape_html(run.tagline),
+            );
+        }
 
-    let _ = writeln!(
-        html,
-        r#"        </tbody>
+        let _ = writeln!(
+            html,
+            r#"        </tbody>
       </table>
     </div>
   </section>"#
-    );
+        );
 
-    // 2. Scenario Comparison Matrix
-    let _ = writeln!(
-        html,
-        r#"  <section aria-labelledby="matrix-heading">
+        // 2. Scenario Comparison Matrix
+        let _ = writeln!(
+            html,
+            r#"  <section aria-labelledby="matrix-heading">
     <h2 id="matrix-heading">Scenario Matrix</h2>
     <div class="table-wrap">
       <table>
@@ -778,71 +946,70 @@ fn render_dashboard_html(
             <th>Scenario</th>
             <th class="num">Board</th>
             <th class="num">Layers / Nets</th>"#
-    );
-    for run in runs {
-        let _ = writeln!(
-            html,
-            "            <th><code>{}</code></th>",
-            escape_html(&run.report.router_name)
         );
-    }
-    let _ = writeln!(html, "          </tr>\n        </thead>\n        <tbody>");
+        for run in runs {
+            let _ = writeln!(
+                html,
+                "            <th><code>{}</code></th>",
+                escape_html(&run.report.router_name)
+            );
+        }
+        let _ = writeln!(html, "          </tr>\n        </thead>\n        <tbody>");
 
-    for (si, sc) in scenarios_list.iter().enumerate() {
-        let _ = writeln!(
-            html,
-            r##"          <tr>
+        for (si, sc) in scenarios_list.iter().enumerate() {
+            let _ = writeln!(
+                html,
+                r##"          <tr>
             <td><a href="#scenario-{id}"><code>{id}</code></a></td>
             <td class="num">{w:.0}&times;{h:.0} mm</td>
             <td class="num">{layers}L / {nets}N</td>"##,
-            id = escape_html(sc.id),
-            w = sc.board.outline.width().as_mm(),
-            h = sc.board.outline.height().as_mm(),
-            layers = sc.board.layers.len(),
-            nets = sc.board.nets.len(),
+                id = escape_html(sc.id),
+                w = sc.board.outline.width().as_mm(),
+                h = sc.board.outline.height().as_mm(),
+                layers = sc.board.layers.len(),
+                nets = sc.board.nets.len(),
+            );
+            for run in runs {
+                let o = &run.report.outcomes[si];
+                let (cls, txt) = if o.passed() {
+                    ("badge-pass", "PASS")
+                } else {
+                    ("badge-fail", "FAIL")
+                };
+                let heap_note = o
+                    .stats
+                    .estimated_heap_bytes
+                    .map(|b| format!(" · {}", format_heap_bytes(b)))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    html,
+                    r#"            <td><span class="badge {cls}">{txt}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{:.1}mm · {}v · {} drc · {:.1}ms · drc {:.1}ms{heap_note}</span></td>"#,
+                    o.drc.metrics.total_wirelength_mm,
+                    o.drc.metrics.via_count,
+                    o.drc.violations.len(),
+                    o.stats.elapsed_ms,
+                    o.drc_elapsed_ms,
+                );
+            }
+            let _ = writeln!(html, "          </tr>");
+        }
+        let _ = writeln!(
+            html,
+            "        </tbody>\n      </table>\n    </div>\n  </section>"
         );
-        for run in runs {
-            let o = &run.report.outcomes[si];
-            let (cls, txt) = if o.passed() {
-                ("badge-pass", "PASS")
-            } else {
-                ("badge-fail", "FAIL")
-            };
+
+        // 3. Visual Side-by-Side Explorer
+        let _ = writeln!(
+            html,
+            r#"  <section aria-labelledby="visual-heading">
+    <h2 id="visual-heading">Visual Evidence (Click any board to zoom)</h2>"#
+        );
+        write_engine_filter_bar(&mut html, runs);
+
+        for (si, sc) in scenarios_list.iter().enumerate() {
             let _ = writeln!(
                 html,
-                r#"            <td><span class="badge {cls}">{txt}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{:.1}mm · {}v · {} drc · {:.1}ms</span></td>"#,
-                o.drc.metrics.total_wirelength_mm,
-                o.drc.metrics.via_count,
-                o.drc.violations.len(),
-                o.stats.elapsed_ms,
-            );
-        }
-        let _ = writeln!(html, "          </tr>");
-    }
-    let _ = writeln!(html, "        </tbody>\n      </table>\n    </div>\n  </section>");
-
-    // 3. Visual Side-by-Side Explorer
-    let _ = writeln!(
-        html,
-        r#"  <section aria-labelledby="visual-heading">
-    <h2 id="visual-heading">Visual Evidence (Click any board to zoom)</h2>
-    <div class="filter-bar" role="group" aria-label="Filter routing engines">
-      <button type="button" class="filter-btn" data-engine="all" aria-pressed="true">All engines</button>"#
-    );
-    for run in runs {
-        let _ = writeln!(
-            html,
-            r#"      <button type="button" class="filter-btn" data-engine="{slug}" aria-pressed="false">{name}</button>"#,
-            slug = escape_html(&run.slug),
-            name = escape_html(&run.report.router_name),
-        );
-    }
-    let _ = writeln!(html, "    </div>");
-
-    for (si, sc) in scenarios_list.iter().enumerate() {
-        let _ = writeln!(
-            html,
-            r#"    <div class="scenario-section" id="scenario-{id}">
+                r#"    <div class="scenario-section" id="scenario-{id}">
       <div class="scenario-head">
         <div>
           <h3><code>{id}</code></h3>
@@ -851,77 +1018,91 @@ fn render_dashboard_html(
         <div class="scenario-specs">{w:.0}&times;{h:.0} mm · {layers} layers · {nets} nets · {pads} pads</div>
       </div>
       <div class="cards">"#,
-            id = escape_html(sc.id),
-            desc = escape_html(sc.description),
-            w = sc.board.outline.width().as_mm(),
-            h = sc.board.outline.height().as_mm(),
-            layers = sc.board.layers.len(),
-            nets = sc.board.nets.len(),
-            pads = sc.board.pads.len(),
-        );
+                id = escape_html(sc.id),
+                desc = escape_html(sc.description),
+                w = sc.board.outline.width().as_mm(),
+                h = sc.board.outline.height().as_mm(),
+                layers = sc.board.layers.len(),
+                nets = sc.board.nets.len(),
+                pads = sc.board.pads.len(),
+            );
 
-        for run in runs {
-            let o = &run.report.outcomes[si];
-            let (cls, txt) = if o.passed() {
-                ("badge-pass", "PASS")
-            } else {
-                ("badge-fail", "FAIL")
-            };
-            let svg_rel = format!("{}/{}.svg", run.slug, sc.id);
+            for run in runs {
+                let o = &run.report.outcomes[si];
+                let (cls, txt) = if o.passed() {
+                    ("badge-pass", "PASS")
+                } else {
+                    ("badge-fail", "FAIL")
+                };
+                let svg_rel = format!("{}/{}.svg", run.slug, sc.id);
+                let heap_note = o
+                    .stats
+                    .estimated_heap_bytes
+                    .map(|b| format!(" · heap {}", format_heap_bytes(b)))
+                    .unwrap_or_default();
 
-            let _ = writeln!(
-                html,
-                r#"        <article class="card" data-engine="{slug}">
+                let _ = writeln!(
+                    html,
+                    r#"        <article class="card" data-engine="{slug}">
           <div class="card-head">
             <span>{name}</span>
             <span class="badge {cls}">{txt}</span>
           </div>
-          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm · tracks {tr} · vias {v} · drc {drc} · iters {it} · {ms:.2}ms</div>
-          <button type="button" class="svg-btn" data-src="{svg}" data-title="{name} :: {id}" aria-label="Zoom {name} on {id}">
-            <img src="{svg}" alt="{name} routing for {id}" loading="lazy"/>
-          </button>"#,
-                slug = escape_html(&run.slug),
-                name = escape_html(&run.report.router_name),
-                rn = o.drc.metrics.routed_nets,
-                tn = o.drc.metrics.total_nets,
-                len = o.drc.metrics.total_wirelength_mm,
-                tr = o.drc.metrics.track_count,
-                v = o.drc.metrics.via_count,
-                drc = o.drc.violations.len(),
-                it = o.stats.iterations,
-                ms = o.stats.elapsed_ms,
-                svg = escape_html(&svg_rel),
-                id = escape_html(sc.id),
-            );
-
-            if !o.drc.violations.is_empty() {
-                let _ = writeln!(
-                    html,
-                    r#"          <details class="drc-list">
-            <summary>{} DRC violation(s)</summary>
-            <ul>"#,
-                    o.drc.violations.len()
+          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm · tracks {tr} · vias {v} · drc {drc} · iters {it} · {ms:.2}ms · drc {drc_ms:.2}ms{heap_note}</div>"#,
+                    slug = escape_html(&run.slug),
+                    name = escape_html(&run.report.router_name),
+                    rn = o.drc.metrics.routed_nets,
+                    tn = o.drc.metrics.total_nets,
+                    len = o.drc.metrics.total_wirelength_mm,
+                    tr = o.drc.metrics.track_count,
+                    v = o.drc.metrics.via_count,
+                    drc = o.drc.violations.len(),
+                    it = o.stats.iterations,
+                    ms = o.stats.elapsed_ms,
+                    drc_ms = o.drc_elapsed_ms,
                 );
-                for v in o.drc.violations.iter().take(12) {
-                    let _ = writeln!(html, "              <li>{}</li>", escape_html(&v.message));
-                }
-                if o.drc.violations.len() > 12 {
+                if args.write_svgs {
                     let _ = writeln!(
                         html,
-                        "              <li>... and {} more</li>",
-                        o.drc.violations.len() - 12
+                        r#"          <button type="button" class="svg-btn" data-src="{svg}" data-title="{name} :: {id}" aria-label="Zoom {name} on {id}">
+            <img src="{svg}" alt="{name} routing for {id}" loading="lazy"/>
+          </button>"#,
+                        svg = escape_html(&svg_rel),
+                        name = escape_html(&run.report.router_name),
+                        id = escape_html(sc.id),
                     );
                 }
-                let _ = writeln!(html, "            </ul>\n          </details>");
+
+                if !o.drc.violations.is_empty() {
+                    let _ = writeln!(
+                        html,
+                        r#"          <details class="drc-list">
+            <summary>{} DRC violation(s)</summary>
+            <ul>"#,
+                        o.drc.violations.len()
+                    );
+                    for v in o.drc.violations.iter().take(12) {
+                        let _ =
+                            writeln!(html, "              <li>{}</li>", escape_html(&v.message));
+                    }
+                    if o.drc.violations.len() > 12 {
+                        let _ = writeln!(
+                            html,
+                            "              <li>... and {} more</li>",
+                            o.drc.violations.len() - 12
+                        );
+                    }
+                    let _ = writeln!(html, "            </ul>\n          </details>");
+                }
+
+                let _ = writeln!(html, "        </article>");
             }
 
-            let _ = writeln!(html, "        </article>");
+            let _ = writeln!(html, "      </div>\n    </div>");
         }
 
-        let _ = writeln!(html, "      </div>\n    </div>");
+        let _ = writeln!(html, "  </section>");
     }
-
-    let _ = writeln!(html, "  </section>");
 
     // 4. KiCad Fixture Benchmarks (vs Existing Routed Copper)
     if !kicad_fixtures.is_empty() {
@@ -964,7 +1145,7 @@ fn render_dashboard_html(
             <td><a href="#kicad-{id}"><code>{id}</code></a></td>
             <td class="num">{w:.1}&times;{h:.1} mm</td>
             <td class="num">{layers}L / {nets}N</td>
-            <td><span class="badge {r_cls}">{r_txt}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{rlen:.1}mm · {rv}v{zone_note} · {rdrc} drc</span></td>"##,
+            <td><span class="badge {r_cls}">{r_txt}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{rlen:.1}mm · {rv}v{zone_note} · {rdrc} drc · drc {rdrc_ms:.1}ms</span></td>"##,
                 id = escape_html(&fx.id),
                 w = fx.board.outline.width().as_mm(),
                 h = fx.board.outline.height().as_mm(),
@@ -973,6 +1154,7 @@ fn render_dashboard_html(
                 rlen = fx.reference_drc.metrics.total_wirelength_mm,
                 rv = fx.reference_drc.metrics.via_count,
                 rdrc = fx.reference_drc.violations.len(),
+                rdrc_ms = fx.reference_drc_elapsed_ms,
             );
 
             for run in runs {
@@ -991,19 +1173,29 @@ fn render_dashboard_html(
                     None => "",
                 };
                 let vdelta = o.comparison.format_via_delta();
+                let heap_note = o
+                    .stats
+                    .estimated_heap_bytes
+                    .map(|b| format!(" · {}", format_heap_bytes(b)))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     html,
-                    r#"            <td><span class="badge {cls}">{}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{:.1}mm (<span class="{pct_cls}">{pct}</span>) · {}v ({vdelta}) · {} drc · {:.1}ms</span></td>"#,
+                    r#"            <td><span class="badge {cls}">{}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{:.1}mm (<span class="{pct_cls}">{pct}</span>) · {}v ({vdelta}) · {} drc · {:.1}ms · drc {:.1}ms{heap_note}</span></td>"#,
                     st.label(),
                     o.drc.metrics.total_wirelength_mm,
                     o.drc.metrics.via_count,
                     o.drc.violations.len(),
                     o.stats.elapsed_ms,
+                    o.drc_elapsed_ms,
                 );
             }
             let _ = writeln!(html, "          </tr>");
         }
         let _ = writeln!(html, "        </tbody>\n      </table>\n    </div>");
+
+        if scenarios_list.is_empty() {
+            write_engine_filter_bar(&mut html, runs);
+        }
 
         // Side-by-side SVGs per KiCad fixture (reference + each engine)
         for (fi, fx) in kicad_fixtures.iter().enumerate() {
@@ -1029,10 +1221,7 @@ fn render_dashboard_html(
             <span>kicad-reference<span class="badge badge-ref">existing</span></span>
             <span class="badge {r_cls}">{r_txt}</span>
           </div>
-          <div class="card-stats">nets {rrn}/{rtn} · len {rlen:.2}mm · tracks {rtr} · vias {rv} · zones {rz} · drc {rdrc}</div>
-          <button type="button" class="svg-btn" data-src="{ref_svg}" data-title="kicad-reference :: {id}" aria-label="Zoom kicad-reference on {id}">
-            <img src="{ref_svg}" alt="Existing KiCad routing for {id}" loading="lazy"/>
-          </button>"#,
+          <div class="card-stats">nets {rrn}/{rtn} · len {rlen:.2}mm · tracks {rtr} · vias {rv} · zones {rz} · drc {rdrc} · drc {rdrc_ms:.2}ms</div>"#,
                 id = escape_html(&fx.id),
                 desc = escape_html(&fx.description),
                 w = fx.board.outline.width().as_mm(),
@@ -1048,8 +1237,18 @@ fn render_dashboard_html(
                 rv = fx.reference_drc.metrics.via_count,
                 rz = fx.reference.zones.len(),
                 rdrc = fx.reference_drc.violations.len(),
-                ref_svg = escape_html(&ref_svg),
+                rdrc_ms = fx.reference_drc_elapsed_ms,
             );
+            if args.write_svgs {
+                let _ = writeln!(
+                    html,
+                    r#"          <button type="button" class="svg-btn" data-src="{ref_svg}" data-title="kicad-reference :: {id}" aria-label="Zoom kicad-reference on {id}">
+            <img src="{ref_svg}" alt="Existing KiCad routing for {id}" loading="lazy"/>
+          </button>"#,
+                    ref_svg = escape_html(&ref_svg),
+                    id = escape_html(&fx.id),
+                );
+            }
 
             if !fx.reference_drc.violations.is_empty() {
                 let _ = writeln!(
@@ -1084,6 +1283,11 @@ fn render_dashboard_html(
                 let svg_rel = format!("kicad/{}/{}.svg", run.slug, fx.id);
                 let pct = o.comparison.format_wirelength_pct();
                 let vdelta = o.comparison.format_via_delta();
+                let heap_note = o
+                    .stats
+                    .estimated_heap_bytes
+                    .map(|b| format!(" · heap {}", format_heap_bytes(b)))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     html,
                     r#"        <article class="card" data-engine="{slug}">
@@ -1091,10 +1295,7 @@ fn render_dashboard_html(
             <span>{name}</span>
             <span class="badge {cls}">{st_lbl}</span>
           </div>
-          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm ({pct}) · vias {v} ({vdelta}) · drc {drc} · iters {it} · {ms:.2}ms</div>
-          <button type="button" class="svg-btn" data-src="{svg}" data-title="{name} :: {id}" aria-label="Zoom {name} on {id}">
-            <img src="{svg}" alt="{name} routing for {id}" loading="lazy"/>
-          </button>"#,
+          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm ({pct}) · vias {v} ({vdelta}) · drc {drc} · iters {it} · {ms:.2}ms · drc {drc_ms:.2}ms{heap_note}</div>"#,
                     slug = escape_html(&run.slug),
                     name = escape_html(&run.report.router_name),
                     st_lbl = st.label(),
@@ -1105,9 +1306,19 @@ fn render_dashboard_html(
                     drc = o.drc.violations.len(),
                     it = o.stats.iterations,
                     ms = o.stats.elapsed_ms,
-                    svg = escape_html(&svg_rel),
-                    id = escape_html(&fx.id),
+                    drc_ms = o.drc_elapsed_ms,
                 );
+                if args.write_svgs {
+                    let _ = writeln!(
+                        html,
+                        r#"          <button type="button" class="svg-btn" data-src="{svg}" data-title="{name} :: {id}" aria-label="Zoom {name} on {id}">
+            <img src="{svg}" alt="{name} routing for {id}" loading="lazy"/>
+          </button>"#,
+                        svg = escape_html(&svg_rel),
+                        name = escape_html(&run.report.router_name),
+                        id = escape_html(&fx.id),
+                    );
+                }
                 if let Some(err) = &o.error {
                     let _ = writeln!(
                         html,
@@ -1123,7 +1334,8 @@ fn render_dashboard_html(
                         o.drc.violations.len()
                     );
                     for v in o.drc.violations.iter().take(12) {
-                        let _ = writeln!(html, "              <li>{}</li>", escape_html(&v.message));
+                        let _ =
+                            writeln!(html, "              <li>{}</li>", escape_html(&v.message));
                     }
                     if o.drc.violations.len() > 12 {
                         let _ = writeln!(
@@ -1202,14 +1414,23 @@ fn main() -> ExitCode {
         }
     };
 
+    if args.show_help {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+
     if let Err(e) = fs::create_dir_all(&args.out_dir) {
         eprintln!("error: failed to create {}: {e}", args.out_dir.display());
         return ExitCode::FAILURE;
     }
 
-    let scenarios_list = scenarios::all_scenarios();
+    let scenarios_list = if args.run_scenarios {
+        scenarios::all_scenarios()
+    } else {
+        Vec::new()
+    };
     let kicad_fixtures = match &args.fixtures_dir {
-        Some(dir) => match load_kicad_fixtures(dir) {
+        Some(dir) => match load_kicad_fixtures_filtered(dir, &args.fixture_filters) {
             Ok(list) => list,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1219,24 +1440,45 @@ fn main() -> ExitCode {
         None => Vec::new(),
     };
 
-    let cfg = HarnessConfig {
-        output_dir: Some(args.out_dir.clone()),
-        svg_options: SvgOptions::default(),
+    let suite_cfg = if args.write_svgs {
+        let cfg = HarnessConfig {
+            output_dir: Some(args.out_dir.clone()),
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: true,
+        };
+        for fx in &kicad_fixtures {
+            let _ = write_reference_svg(fx, &cfg);
+        }
+        HarnessConfig {
+            write_reference_svgs: false,
+            ..cfg
+        }
+    } else {
+        HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+        }
     };
-
-    for fx in &kicad_fixtures {
-        let _ = write_reference_svg(fx, &cfg);
-    }
 
     let engines = registered_engines();
     let mut runs = Vec::with_capacity(engines.len());
     let mut any_non_baseline_failed = false;
 
     for eng in engines {
-        let report = run_suite(eng.router.as_ref(), &scenarios_list, &cfg);
-        println!("{}", report.summary_table());
+        let report = if args.run_scenarios {
+            let report = run_suite(eng.router.as_ref(), &scenarios_list, &suite_cfg);
+            println!("{}", report.summary_table());
+            report
+        } else {
+            SuiteReport {
+                router_name: eng.router.name().to_string(),
+                outcomes: Vec::new(),
+                gallery_path: None,
+            }
+        };
 
-        let fixture_report = run_kicad_suite(eng.router.as_ref(), &kicad_fixtures, &cfg);
+        let fixture_report = run_kicad_suite(eng.router.as_ref(), &kicad_fixtures, &suite_cfg);
         if !kicad_fixtures.is_empty() {
             println!("{}", fixture_report.summary_table(args.strict));
         }
@@ -1257,10 +1499,20 @@ fn main() -> ExitCode {
     }
 
     let generated_at = format_utc_timestamp();
-    let metrics_json =
-        render_metrics_json(&args, &generated_at, &scenarios_list, &kicad_fixtures, &runs);
-    let dashboard_html =
-        render_dashboard_html(&args, &generated_at, &scenarios_list, &kicad_fixtures, &runs);
+    let metrics_json = render_metrics_json(
+        &args,
+        &generated_at,
+        &scenarios_list,
+        &kicad_fixtures,
+        &runs,
+    );
+    let dashboard_html = render_dashboard_html(
+        &args,
+        &generated_at,
+        &scenarios_list,
+        &kicad_fixtures,
+        &runs,
+    );
 
     if let Err(e) = write_file(&args.out_dir.join("metrics.json"), &metrics_json)
         .and_then(|_| write_file(&args.out_dir.join("index.html"), &dashboard_html))
@@ -1280,4 +1532,228 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_unix_timestamp_handles_epoch_leaps_and_centuries() {
+        // Unix epoch and pre-epoch negative second
+        assert_eq!(format_unix_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_timestamp(-1), "1969-12-31T23:59:59Z");
+
+        // 400-year leap day (2000 is a leap year)
+        assert_eq!(format_unix_timestamp(951_782_400), "2000-02-29T00:00:00Z");
+
+        // Ordinary leap year (2024-02-29)
+        assert_eq!(format_unix_timestamp(1_709_210_096), "2024-02-29T12:34:56Z");
+
+        // Non-leap year boundary (2025-02-28 -> 2025-03-01)
+        assert_eq!(format_unix_timestamp(1_740_787_199), "2025-02-28T23:59:59Z");
+        assert_eq!(format_unix_timestamp(1_740_787_200), "2025-03-01T00:00:00Z");
+
+        // Century non-leap year boundary (2100 is not a leap year)
+        assert_eq!(format_unix_timestamp(4_107_542_399), "2100-02-28T23:59:59Z");
+        assert_eq!(format_unix_timestamp(4_107_542_400), "2100-03-01T00:00:00Z");
+
+        // Typical recent timestamp
+        assert_eq!(format_unix_timestamp(1_776_262_929), "2026-04-15T14:22:09Z");
+    }
+
+    #[test]
+    fn escape_html_escapes_special_chars_and_preserves_plain_text() {
+        assert_eq!(escape_html(""), "");
+        assert_eq!(escape_html("pcb-router-rs 123"), "pcb-router-rs 123");
+        assert_eq!(escape_html("&"), "&amp;");
+        assert_eq!(escape_html("<"), "&lt;");
+        assert_eq!(escape_html(">"), "&gt;");
+        assert_eq!(escape_html("\""), "&quot;");
+        assert_eq!(escape_html("'"), "&#39;");
+        assert_eq!(
+            escape_html(r#"<a title="a&b">'x'</a>"#),
+            "&lt;a title=&quot;a&amp;b&quot;&gt;&#39;x&#39;&lt;/a&gt;"
+        );
+    }
+
+    #[test]
+    fn escape_json_escapes_quotes_backslashes_whitespace_and_controls() {
+        assert_eq!(escape_json(""), "\"\"");
+        assert_eq!(escape_json("plain text 42"), "\"plain text 42\"");
+        assert_eq!(escape_json("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(escape_json(r"a\b"), r#""a\\b""#);
+        assert_eq!(
+            escape_json("line1\nline2\r\tend"),
+            r#""line1\nline2\r\tend""#
+        );
+        assert_eq!(
+            escape_json("\u{0000}\u{0008}\u{001f} "),
+            r#""\u0000\u0008\u001f ""#
+        );
+    }
+
+    #[test]
+    fn parse_args_from_defaults_preserve_ci_behavior() {
+        let args = parse_args_from::<[&str; 0], &str>([]).unwrap();
+        assert_eq!(args.out_dir, PathBuf::from("target/pcb-pages"));
+        assert_eq!(args.fixtures_dir, Some(default_fixtures_dir()));
+        assert!(args.fixture_filters.is_empty());
+        assert!(args.run_scenarios);
+        assert!(args.write_svgs);
+        assert!(!args.strict);
+        assert!(!args.show_help);
+
+        let ci_args = parse_args_from(["--out", "_site"]).unwrap();
+        assert_eq!(ci_args.out_dir, PathBuf::from("_site"));
+        assert_eq!(ci_args.fixtures_dir, Some(default_fixtures_dir()));
+        assert!(ci_args.fixture_filters.is_empty());
+        assert!(ci_args.run_scenarios);
+        assert!(ci_args.write_svgs);
+        assert!(!ci_args.strict);
+    }
+
+    #[test]
+    fn parse_args_from_supports_single_and_repeatable_fixture_flags() {
+        let single = parse_args_from(["--fixture", "sample_breakout"]).unwrap();
+        assert_eq!(single.fixture_filters, vec!["sample_breakout"]);
+
+        let multi = parse_args_from([
+            "--no-scenarios",
+            "--no-svg",
+            "--fixture",
+            "combined_unit",
+            "--fixture",
+            "drum_sequencer",
+        ])
+        .unwrap();
+        assert!(!multi.run_scenarios);
+        assert!(!multi.write_svgs);
+        assert_eq!(
+            multi.fixture_filters,
+            vec!["combined_unit", "drum_sequencer"]
+        );
+    }
+
+    #[test]
+    fn parse_args_from_supports_no_scenarios_no_svg_and_help() {
+        let args = parse_args_from(["--no-scenarios", "--no-svg", "--strict"]).unwrap();
+        assert!(!args.run_scenarios);
+        assert!(!args.write_svgs);
+        assert!(args.strict);
+        assert!(!args.show_help);
+
+        let help_long = parse_args_from(["--help"]).unwrap();
+        assert!(help_long.show_help);
+
+        let help_short = parse_args_from(["-h"]).unwrap();
+        assert!(help_short.show_help);
+    }
+
+    #[test]
+    fn parse_args_from_rejects_missing_or_conflicting_fixture_flags() {
+        let missing = parse_args_from(["--fixture"]).unwrap_err();
+        assert!(missing.contains("--fixture"), "unexpected error: {missing}");
+
+        let empty = parse_args_from(["--fixture", ""]).unwrap_err();
+        assert!(empty.contains("non-empty"), "unexpected error: {empty}");
+
+        let conflict =
+            parse_args_from(["--no-fixtures", "--fixture", "sample_breakout"]).unwrap_err();
+        assert!(
+            conflict.contains("--no-fixtures"),
+            "unexpected error: {conflict}"
+        );
+
+        let unknown = parse_args_from(["--bogus"]).unwrap_err();
+        assert!(unknown.contains("--bogus"), "unexpected error: {unknown}");
+    }
+
+    #[test]
+    fn render_metrics_and_html_surface_drc_timing_and_heap_bytes() {
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let mut fixture = fixtures.into_iter().next().unwrap();
+        fixture.reference_drc_elapsed_ms = 3.21;
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+        };
+        let sc = scenarios::all_scenarios()
+            .into_iter()
+            .take(1)
+            .collect::<Vec<_>>();
+        let mut report = run_suite(&NaiveStraightRouter, &sc, &cfg);
+        report.outcomes[0].drc_elapsed_ms = 0.75;
+        report.outcomes[0].stats.estimated_heap_bytes = Some(4_194_304);
+
+        let mut fx_report =
+            run_kicad_suite(&NaiveStraightRouter, std::slice::from_ref(&fixture), &cfg);
+        fx_report.outcomes[0].drc_elapsed_ms = 1.85;
+        fx_report.outcomes[0].reference_drc_elapsed_ms = 3.21;
+        fx_report.outcomes[0].stats.estimated_heap_bytes = None;
+
+        let mut runs = vec![EngineRun {
+            slug: "naive-straight".into(),
+            tagline: "baseline",
+            is_baseline: true,
+            report,
+            fixture_report: fx_report,
+        }];
+
+        let mut args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+        let fx_slice = std::slice::from_ref(&fixture);
+
+        let json_no_svg = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        assert!(json_no_svg.contains("\"total_drc_elapsed_ms\": 0.750"));
+        assert!(json_no_svg.contains(
+            "\"drc_elapsed_ms\": 0.750, \"estimated_heap_bytes\": 4194304, \"svg\": null"
+        ));
+        assert!(json_no_svg.contains("\"drc_elapsed_ms\": 3.210, \"svg\": null"));
+        assert!(
+            json_no_svg.contains(
+                "\"drc_elapsed_ms\": 1.850, \"estimated_heap_bytes\": null, \"svg\": null"
+            )
+        );
+
+        runs[0].fixture_report.outcomes[0]
+            .stats
+            .estimated_heap_bytes = Some(7_864_320);
+        let html_no_svg =
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        assert!(html_no_svg.contains("Total DRC Time"));
+        assert!(html_no_svg.contains("Peak Heap"));
+        assert!(html_no_svg.contains("4.0 MiB"));
+        assert!(html_no_svg.contains("7.5 MiB"));
+        assert!(html_no_svg.contains("drc 3.21ms"));
+        assert!(html_no_svg.contains("drc 1.85ms"));
+        assert!(!html_no_svg.contains(r#"class="svg-btn""#));
+
+        // --no-scenarios omits scenario tables while preserving KiCad section and filter bar.
+        let html_no_scenarios =
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &[], fx_slice, &runs);
+        assert!(!html_no_scenarios.contains(r#"id="engines-heading""#));
+        assert!(!html_no_scenarios.contains(r#"id="matrix-heading""#));
+        assert!(html_no_scenarios.contains(r#"id="kicad-heading""#));
+        assert!(html_no_scenarios.contains(r#"class="filter-bar""#));
+
+        // Default write_svgs = true emits SVG paths in JSON and zoom buttons in HTML.
+        args.write_svgs = true;
+        let json_with_svg =
+            render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        assert!(json_with_svg.contains("\"svg\": \"naive-straight/direct_two_pad.svg\""));
+        assert!(json_with_svg.contains("\"svg\": \"kicad-reference/sample_breakout.svg\""));
+        assert!(json_with_svg.contains("\"svg\": \"kicad/naive-straight/sample_breakout.svg\""));
+        assert!(json_with_svg.contains("\"estimated_heap_bytes\": 7864320"));
+
+        let html_with_svg =
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        assert!(html_with_svg.contains(r#"class="svg-btn""#));
+    }
 }

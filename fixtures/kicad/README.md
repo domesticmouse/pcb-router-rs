@@ -1,14 +1,14 @@
 # KiCad `.kicad_pcb` Test Fixtures
 
-Drop any routed KiCad 6–9 `.kicad_pcb` files into this directory (along with optional sibling `.kicad_pro` files for exact design rules and netclasses).
+Drop any routed KiCad 6–10 `.kicad_pcb` files into this directory (along with optional sibling `.kicad_pro` files for exact design rules and netclasses).
 
 Every `*.kicad_pcb` file placed here is **automatically discovered** by both `cargo test` and `pcb-bench`:
 
-- The file's existing tracks, arcs, vias, and filled copper zones are evaluated through `pcb-drc` as a **`kicad-reference`** baseline.
+- The file's existing tracks, arcs, vias, and **Filled Copper Zones** are evaluated through `pcb-drc` as a **`kicad-reference`** baseline.
 - Every routing engine routes the unrouted board from scratch and is compared against your existing routing on:
   - **Pass / Fail** (100% electrical connectivity + 0 DRC violations)
   - **Quality deltas vs reference**: total wirelength (`mm` & `%`), via count (`±delta`), track count, and DRC violations
-  - **Solve time** (`ms`) and PathFinder iterations
+  - **Performance & memory telemetry**: solve time (`ms`), router DRC time (`ms`), reference DRC time (`ms`), PathFinder iterations, and estimated heap usage (when reported by the engine)
   - **Side-by-side SVG visuals** (`kicad-reference` next to each router)
 
 ## Commands
@@ -22,6 +22,9 @@ PCB_FIXTURE_STRICT=1 cargo test -p pcb-router-grid -- --nocapture
 
 # Build the static comparison dashboard (HTML + side-by-side SVGs + metrics.json)
 cargo run --release -p pcb-bench -- --out target/pcb-pages
+
+# Fast repeatable release benchmark on large fixtures (skips canonical scenarios & SVG rendering)
+cargo run --release -p pcb-bench -- --no-scenarios --no-svg --fixture combined_unit --fixture drum_sequencer
 
 # Point to an alternate fixtures directory
 cargo run --release -p pcb-bench -- --fixtures /path/to/boards --out target/pcb-pages
@@ -52,11 +55,24 @@ Use `manifest.json` to configure per-fixture expectations, design rule overrides
         "via_diameter_mm": 0.45,
         "via_drill_mm": 0.20,
         "edge_clearance_mm": 0.30,
-        "allow_via_in_pad": false
+        "allow_via_in_pad": false,
+        "allow_blind_buried_vias": false
       }
     }
   }
 }
+```
+
+### Why `max_elapsed_ms` Is Left Unset in `manifest.json`
+
+`max_elapsed_ms` is intentionally left **unset** in this repository's `fixtures/kicad/manifest.json` (while remaining supported in the schema as an opt-in local budget):
+
+- Wall-clock timings vary across shared CI runners and debug vs `--release` builds, so hard wall-clock gates in `cargo test` cause flaky failures.
+- Instead, wall-clock solve and DRC timings are kept purely informational in `pcb-bench` stdout, `metrics.json`, and the GitHub Pages dashboard, while deterministic structural and algorithmic tests guard performance and memory regressions in CI.
+- For repeatable before/after timing and memory measurements on large fixtures, run the `--release` `pcb-bench` command above:
+
+```bash
+cargo run --release -p pcb-bench -- --no-scenarios --no-svg --fixture combined_unit --fixture drum_sequencer
 ```
 
 ### Status Labels

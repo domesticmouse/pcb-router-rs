@@ -244,11 +244,7 @@ pub fn render_svg(
     // Optional engine debug overlays (rendered under copper so traces stay legible)
     if let Some(overlay) = debug {
         for dbg_layer in &overlay.layers {
-            let _ = writeln!(
-                svg,
-                r#"  <g id="debug-{}">"#,
-                escape_xml(&dbg_layer.name)
-            );
+            let _ = writeln!(svg, r#"  <g id="debug-{}">"#, escape_xml(&dbg_layer.name));
             for prim in &dbg_layer.primitives {
                 match prim {
                     DebugPrimitive::Rect {
@@ -364,10 +360,7 @@ pub fn render_svg(
                 escape_xml(&layer.name)
             );
             for zone in layer_zones {
-                let net_name = board
-                    .net(zone.net)
-                    .map(|n| n.name.as_str())
-                    .unwrap_or("?");
+                let net_name = board.net(zone.net).map(|n| n.name.as_str()).unwrap_or("?");
                 for poly in &zone.polygons {
                     if poly.vertices.len() < 3 {
                         continue;
@@ -427,7 +420,10 @@ pub fn render_svg(
 
         // Math CCW +deg corresponds to SVG CW -deg because SVG +Y points downward.
         let rot_attr = if pad.rotation_mdeg % 360_000 != 0 {
-            format!(r#" transform="rotate({:.3} {cx:.2} {cy:.2})""#, -pad.rotation_deg())
+            format!(
+                r#" transform="rotate({:.3} {cx:.2} {cy:.2})""#,
+                -pad.rotation_deg()
+            )
         } else {
             String::new()
         };
@@ -587,10 +583,34 @@ mod tests {
         let mut b = Board::builder("svg_test", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
         let n1 = b.add_net("N1");
         let n2 = b.add_net("N2");
-        b.add_smd_circle_pad("P1", Point::mm(2.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-        b.add_smd_circle_pad("P2", Point::mm(18.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-        b.add_smd_circle_pad("P3", Point::mm(10.0, 2.0), Nm::from_mm(1.0), LayerId::TOP, Some(n2));
-        b.add_smd_circle_pad("P4", Point::mm(10.0, 8.0), Nm::from_mm(1.0), LayerId::TOP, Some(n2));
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(18.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P3",
+            Point::mm(10.0, 2.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "P4",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n2),
+        );
         let board = b.build();
 
         let sol = RoutingSolution {
@@ -614,7 +634,13 @@ mod tests {
             zones: vec![],
         };
         let report = check_drc(&board, &sol);
-        let svg = render_svg(&board, Some(&sol), Some(&report), None, &SvgOptions::default());
+        let svg = render_svg(
+            &board,
+            Some(&sol),
+            Some(&report),
+            None,
+            &SvgOptions::default(),
+        );
 
         assert!(svg.starts_with("<svg "));
         assert!(svg.ends_with("</svg>\n"));

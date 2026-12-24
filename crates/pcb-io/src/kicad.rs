@@ -42,6 +42,7 @@ pub struct DesignRulesOverride {
     pub via_drill: Option<Nm>,
     pub edge_clearance: Option<Nm>,
     pub allow_via_in_pad: Option<bool>,
+    pub allow_blind_buried_vias: Option<bool>,
 }
 
 /// Options controlling how a `.kicad_pcb` file is imported.
@@ -53,7 +54,7 @@ pub struct KicadLoadOptions {
     pub rules_override: DesignRulesOverride,
     /// Net names to exclude from routing (their pads remain as unconnected copper obstacles).
     pub ignore_nets: Vec<String>,
-    /// Maximum sagitta error in mm when tessellating KiCad arcs (default: `0.01` mm).
+    /// Maximum sagitta error in mm when tessellating KiCad arcs (default: `0.001` mm).
     pub arc_tolerance_mm: Option<f64>,
 }
 
@@ -153,7 +154,7 @@ pub fn parse_kicad_pcb_str(
     }
 
     let mut warnings = Vec::new();
-    let arc_tol = options.arc_tolerance_mm.unwrap_or(0.01).max(0.001);
+    let arc_tol = options.arc_tolerance_mm.unwrap_or(0.001).max(0.0001);
 
     let format_version = root.find_child("version").and_then(|v| v.get(1)?.as_u32());
     let generator = root
@@ -172,10 +173,7 @@ pub fn parse_kicad_pcb_str(
         let Some(k_num) = net_expr.get(1).and_then(SExpr::as_u32) else {
             continue;
         };
-        let name = net_expr
-            .get(2)
-            .and_then(SExpr::as_atom)
-            .unwrap_or("");
+        let name = net_expr.get(2).and_then(SExpr::as_atom).unwrap_or("");
         net_registry.register_declared(k_num, name);
     }
 
@@ -370,13 +368,18 @@ pub fn parse_kicad_pcb_str(
         };
 
         let teardrop = is_teardrop_zone(zone);
+        let raw_clearance_mm = find_child_in(zone, "connect_pads")
+            .and_then(|cp| find_child_in(cp, "clearance"))
+            .and_then(|c| c.get(1)?.as_f64());
+        let filled_clearance_mm = if teardrop {
+            None
+        } else {
+            raw_clearance_mm.filter(|&c| c > 0.0)
+        };
         if !teardrop {
             copper_zones_count += 1;
 
-            let clearance_mm = find_child_in(zone, "connect_pads")
-                .and_then(|cp| find_child_in(cp, "clearance"))
-                .and_then(|c| c.get(1)?.as_f64())
-                .unwrap_or(0.2);
+            let clearance_mm = raw_clearance_mm.unwrap_or(0.2).max(0.0);
 
             if let Some(poly_expr) = find_child_in(zone, "polygon")
                 && let Some(pts_expr) = find_child_in(poly_expr, "pts")
@@ -420,7 +423,12 @@ pub fn parse_kicad_pcb_str(
             }
         }
         for (layer, polys) in fills_by_layer {
-            raw_filled_zones.push(RawFilledZone { net, layer, polys });
+            raw_filled_zones.push(RawFilledZone {
+                net,
+                layer,
+                clearance_mm: filled_clearance_mm,
+                polys,
+            });
         }
     }
 
@@ -481,14 +489,12 @@ pub fn parse_kicad_pcb_str(
     let mut cutouts: Vec<Polygon> = Vec::new();
 
     if let Some(outer) = mapped_loops.first() {
-        let is_exact_rect = outer
-            .is_axis_aligned_rect(2_000)
-            .is_some_and(|r| {
-                (r.min.x.0 - outline_rect.min.x.0).abs() <= 2_000
-                    && (r.min.y.0 - outline_rect.min.y.0).abs() <= 2_000
-                    && (r.max.x.0 - outline_rect.max.x.0).abs() <= 2_000
-                    && (r.max.y.0 - outline_rect.max.y.0).abs() <= 2_000
-            });
+        let is_exact_rect = outer.is_axis_aligned_rect(2_000).is_some_and(|r| {
+            (r.min.x.0 - outline_rect.min.x.0).abs() <= 2_000
+                && (r.min.y.0 - outline_rect.min.y.0).abs() <= 2_000
+                && (r.max.x.0 - outline_rect.max.x.0).abs() <= 2_000
+                && (r.max.y.0 - outline_rect.max.y.0).abs() <= 2_000
+        });
         if !is_exact_rect {
             outline_polygon = Some(outer.clone());
         }
@@ -574,6 +580,7 @@ pub fn parse_kicad_pcb_str(
         .map(|fz| FilledZone {
             net: fz.net,
             layer: fz.layer,
+            clearance: fz.clearance_mm.map(Nm::from_mm).filter(|&c| c > Nm::ZERO),
             polygons: fz
                 .polys
                 .into_iter()
@@ -588,6 +595,7 @@ pub fn parse_kicad_pcb_str(
         &root,
         kicad_pro_json,
         &options.rules_override,
+        &layers,
         &tracks,
         &vias,
         &mut nets,
@@ -608,10 +616,27 @@ pub fn parse_kicad_pcb_str(
         layers,
         nets,
         pads,
-        keepouts: keepouts.clone(),
+        keepouts,
         zones,
         rules,
     };
+
+    let mut outside_count = 0usize;
+    let mut outside_samples: Vec<&str> = Vec::new();
+    for pad in &board.pads {
+        if !board.contains_point(pad.position) {
+            outside_count += 1;
+            if outside_samples.len() < 5 {
+                outside_samples.push(&pad.name);
+            }
+        }
+    }
+    if outside_count > 0 {
+        warnings.push(format!(
+            "{outside_count} pad(s) lie outside the Edge.Cuts substrate (e.g. {})",
+            outside_samples.join(", ")
+        ));
+    }
 
     let reference = RoutingSolution {
         tracks,
@@ -629,7 +654,7 @@ pub fn parse_kicad_pcb_str(
         vias_count: reference.vias.len(),
         copper_zones_count,
         filled_polygons_count,
-        keepouts_count: keepouts.len(),
+        keepouts_count: board.keepouts.len(),
         edge_cuts_loops,
         original_origin_mm,
     };
@@ -793,6 +818,7 @@ struct RawZoneOutline {
 struct RawFilledZone {
     net: NetId,
     layer: LayerId,
+    clearance_mm: Option<f64>,
     polys: Vec<Vec<(f64, f64)>>,
 }
 
@@ -1052,21 +1078,21 @@ fn parse_raw_pad(
             }
         }
         "roundrect" => {
+            let width = Nm::from_mm(w_mm);
+            let height = Nm::from_mm(h_mm);
             let rratio = find_child_in(pad, "roundrect_rratio")
                 .and_then(|r| r.get(1)?.as_f64())
                 .unwrap_or(0.25)
                 .clamp(0.0, 0.5);
             let corner_mm = w_mm.min(h_mm) * rratio;
             if corner_mm <= 1e-6 {
-                PadShape::Rect {
-                    width: Nm::from_mm(w_mm),
-                    height: Nm::from_mm(h_mm),
-                }
+                PadShape::Rect { width, height }
             } else {
+                let max_radius = Nm(width.min(height).0 / 2);
                 PadShape::RoundRect {
-                    width: Nm::from_mm(w_mm),
-                    height: Nm::from_mm(h_mm),
-                    corner_radius: Nm::from_mm(corner_mm),
+                    width,
+                    height,
+                    corner_radius: Nm::from_mm(corner_mm).min(max_radius),
                 }
             }
         }
@@ -1216,8 +1242,8 @@ fn collect_graphic_edge_cuts_slice(
             let te = xform(e);
             let r = (te.0 - tc.0).hypot(te.1 - tc.1);
             if r > 1e-4 {
-                let steps = ((std::f64::consts::PI / (1.0 - (arc_tol / r).min(0.5)).acos())
-                    .ceil() as usize)
+                let steps = ((std::f64::consts::PI / (1.0 - (arc_tol / r).min(0.5)).acos()).ceil()
+                    as usize)
                     .clamp(16, 72);
                 let mut loop_pts = Vec::with_capacity(steps);
                 for i in 0..steps {
@@ -1443,11 +1469,12 @@ fn compute_fallback_bounds_mm(
     (min_x - 2.0, min_y - 2.0, max_x + 2.0, max_y + 2.0)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resolve_design_rules(
     root: &SExpr,
     kicad_pro_json: Option<&str>,
     overrides: &DesignRulesOverride,
+    layers: &[Layer],
     tracks: &[Track],
     vias: &[Via],
     nets: &mut [Net],
@@ -1456,6 +1483,7 @@ fn resolve_design_rules(
 ) -> (DesignRules, RuleSource) {
     let mut rules = DesignRules::default();
     let mut source = RuleSource::Default;
+    let mut setup_set_blind_buried = false;
 
     // 1. Legacy .kicad_pcb `(setup ...)` block.
     if let Some(setup) = root.find_child("setup") {
@@ -1478,12 +1506,29 @@ fn resolve_design_rules(
             rules.via_drill = Nm::from_mm(v);
             found_any = true;
         }
+        if let Some(flag) =
+            find_child_in(setup, "blind_buried_vias_allowed").and_then(|x| x.get(1)?.as_atom())
+        {
+            match flag {
+                "yes" => {
+                    rules.allow_blind_buried_vias = true;
+                    found_any = true;
+                    setup_set_blind_buried = true;
+                }
+                "no" => {
+                    rules.allow_blind_buried_vias = false;
+                    found_any = true;
+                    setup_set_blind_buried = true;
+                }
+                _ => {}
+            }
+        }
         if found_any {
             source = RuleSource::KicadPcbSetup;
         }
     }
 
-    // 2. Sibling `.kicad_pro` JSON rules & netclasses (KiCad 6-9 canonical location).
+    // 2. Sibling `.kicad_pro` JSON rules & netclasses (KiCad 6-10 canonical location).
     if let Some(pro_str) = kicad_pro_json {
         match parse_json(pro_str) {
             Ok(json) => {
@@ -1499,7 +1544,11 @@ fn resolve_design_rules(
     //    copper so a board routed at 0.15mm/0.45mm doesn't fail 0.25mm/0.60mm defaults.
     if source == RuleSource::Default || source == RuleSource::KicadPcbSetup {
         let mut inferred = false;
-        if let Some(min_w) = tracks.iter().map(|t| t.width).filter(|w| w.0 > 20_000).min()
+        if let Some(min_w) = tracks
+            .iter()
+            .map(|t| t.width)
+            .filter(|w| w.0 > 20_000)
+            .min()
             && min_w < rules.trace_width
         {
             rules.trace_width = min_w;
@@ -1509,7 +1558,11 @@ fn resolve_design_rules(
             }
             inferred = true;
         }
-        if let Some(min_vd) = vias.iter().map(|v| v.diameter).filter(|d| d.0 > 50_000).min()
+        if let Some(min_vd) = vias
+            .iter()
+            .map(|v| v.diameter)
+            .filter(|d| d.0 > 50_000)
+            .min()
             && min_vd < rules.via_diameter
         {
             rules.via_diameter = min_vd;
@@ -1519,6 +1572,15 @@ fn resolve_design_rules(
             && min_vdr < rules.via_drill
         {
             rules.via_drill = min_vdr;
+            inferred = true;
+        }
+        if !setup_set_blind_buried
+            && !rules.allow_blind_buried_vias
+            && let (Some(top), Some(bottom)) =
+                (layers.first().map(|l| l.id), layers.last().map(|l| l.id))
+            && vias.iter().any(|v| !v.is_through(top, bottom))
+        {
+            rules.allow_blind_buried_vias = true;
             inferred = true;
         }
         if inferred {
@@ -1550,6 +1612,10 @@ fn resolve_design_rules(
     }
     if let Some(vip) = overrides.allow_via_in_pad {
         rules.allow_via_in_pad = vip;
+        has_override = true;
+    }
+    if let Some(abb) = overrides.allow_blind_buried_vias {
+        rules.allow_blind_buried_vias = abb;
         has_override = true;
     }
     if has_override {
@@ -1591,17 +1657,36 @@ fn apply_kicad_pro_rules(
             rules.via_diameter = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(v) = dr.get("min_through_hole_diameter").and_then(JsonValue::as_f64)
+        if let Some(v) = dr
+            .get("min_through_hole_diameter")
+            .and_then(JsonValue::as_f64)
             && v > 0.0
         {
             rules.via_drill = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(v) = dr.get("min_copper_edge_clearance").and_then(JsonValue::as_f64)
+        if let Some(v) = dr
+            .get("min_copper_edge_clearance")
+            .and_then(JsonValue::as_f64)
             && v >= 0.0
         {
             rules.edge_clearance = Nm::from_mm(v);
             applied = true;
+        }
+        if let Some(allow) = dr
+            .get("allow_blind_buried_vias")
+            .and_then(JsonValue::as_bool)
+        {
+            rules.allow_blind_buried_vias = allow;
+            applied = true;
+        } else {
+            let allow_blind = dr.get("allow_blind_vias").and_then(JsonValue::as_bool);
+            let allow_buried = dr.get("allow_buried_vias").and_then(JsonValue::as_bool);
+            if allow_blind.is_some() || allow_buried.is_some() {
+                rules.allow_blind_buried_vias =
+                    allow_blind.unwrap_or(false) || allow_buried.unwrap_or(false);
+                applied = true;
+            }
         }
     }
 
@@ -1861,6 +1946,9 @@ mod tests {
         assert_eq!(loaded.metadata.copper_zones_count, 1);
         // Both filled polygons (teardrop + GND pour) are preserved in reference copper.
         assert_eq!(loaded.reference.zones.len(), 2);
+        // Teardrop has clearance=None; non-teardrop GND pour carries its connect_pads clearance (0.2mm).
+        assert_eq!(loaded.reference.zones[0].clearance, None);
+        assert_eq!(loaded.reference.zones[1].clearance, Some(Nm::from_mm(0.2)));
         assert_eq!(loaded.reference.tracks.len(), 1);
         assert_eq!(loaded.reference.vias.len(), 1);
         assert!(loaded.board.validate().is_ok());
@@ -1884,7 +1972,10 @@ mod tests {
             })
             .collect();
         paths.sort();
-        assert!(!paths.is_empty(), "expected at least one .kicad_pcb fixture");
+        assert!(
+            !paths.is_empty(),
+            "expected at least one .kicad_pcb fixture"
+        );
 
         for path in paths {
             let loaded = load_kicad_pcb_file(&path, &KicadLoadOptions::default())
@@ -1923,5 +2014,421 @@ mod tests {
                 loaded.metadata.filled_polygons_count,
             );
         }
+    }
+
+    #[test]
+    fn warns_once_when_pads_lie_outside_edge_cuts_substrate() {
+        // Baseline board with all pads inside substrate emits no substrate warning.
+        let clean = parse_kicad_pcb_str(SAMPLE_KICAD_8, None, &KicadLoadOptions::default())
+            .expect("clean sample should parse");
+        assert!(
+            !clean
+                .warnings
+                .iter()
+                .any(|w| w.contains("Edge.Cuts substrate")),
+            "unexpected substrate warning on clean board: {:?}",
+            clean.warnings
+        );
+
+        // Two pads outside substrate: one overhanging the Edge.Cuts outline, one inside a cutout.
+        let two_outside = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (net 1 "SIG1")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (gr_circle (center 10 5) (end 12 5) (layer "Edge.Cuts"))
+          (footprint "Test:J1"
+            (at 21 5)
+            (property "Reference" "J1")
+            (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+          )
+          (footprint "Test:MH1"
+            (at 10 5)
+            (property "Reference" "MH1")
+            (pad "" np_thru_hole circle (at 0 0) (size 2.0 2.0) (drill 2.0) (layers "*.Cu" "*.Mask"))
+          )
+          (footprint "Test:U1"
+            (at 4 5)
+            (property "Reference" "U1")
+            (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+          )
+        )"#;
+        let loaded = parse_kicad_pcb_str(two_outside, None, &KicadLoadOptions::default())
+            .expect("should parse board with overhanging and cutout-centered pads");
+        assert_eq!(loaded.board.validate(), Ok(()));
+        let sub_warnings: Vec<_> = loaded
+            .warnings
+            .iter()
+            .filter(|w| w.contains("Edge.Cuts substrate"))
+            .collect();
+        assert_eq!(sub_warnings.len(), 1);
+        assert_eq!(
+            sub_warnings[0],
+            "2 pad(s) lie outside the Edge.Cuts substrate (e.g. J1.1, MH1.NPTH)"
+        );
+
+        // Six pads outside substrate: single summary warning lists count 6 and caps samples at 5.
+        let six_outside = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (net 1 "SIG1")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "Test:J1"
+            (at 21 1)
+            (property "Reference" "J1")
+            (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "2" smd circle (at 0 1) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "3" smd circle (at 0 2) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "4" smd circle (at 0 3) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "5" smd circle (at 0 4) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "6" smd circle (at 0 5) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+          )
+        )"#;
+        let loaded6 = parse_kicad_pcb_str(six_outside, None, &KicadLoadOptions::default())
+            .expect("should parse board with 6 out-of-substrate pads");
+        assert_eq!(loaded6.board.validate(), Ok(()));
+        let sub_warnings6: Vec<_> = loaded6
+            .warnings
+            .iter()
+            .filter(|w| w.contains("Edge.Cuts substrate"))
+            .collect();
+        assert_eq!(sub_warnings6.len(), 1);
+        assert_eq!(
+            sub_warnings6[0],
+            "6 pad(s) lie outside the Edge.Cuts substrate (e.g. J1.1, J1.2, J1.3, J1.4, J1.5)"
+        );
+    }
+
+    #[test]
+    fn clamps_roundrect_corner_radius_in_nm_and_negative_zone_clearance() {
+        let src = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (net 1 "SIG1")
+          (net 2 "GND")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "Test:U1"
+            (at 5 5)
+            (property "Reference" "U1")
+            (pad "1" smd roundrect (at 0 0) (size 1.000001 2.0) (roundrect_rratio 0.5) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "2" smd roundrect (at 3 0) (size 2.0 1.000001) (roundrect_rratio 0.5) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "3" smd roundrect (at 6 0) (size 1.0 2.0) (roundrect_rratio 0.25) (layers "F.Cu") (net 2 "GND"))
+          )
+          (zone
+            (net 2)
+            (layer "B.Cu")
+            (connect_pads (clearance -0.15))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+          )
+          (zone
+            (net 1)
+            (layer "F.Cu")
+            (connect_pads (clearance 0.25))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+          )
+        )"#;
+        let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+            .expect("should parse odd-nm roundrect and negative zone clearance");
+        assert_eq!(loaded.board.validate(), Ok(()));
+
+        // Odd-nm width/height with rratio=0.5 clamps corner_radius to floor(1_000_001 / 2) = 500_000 nm.
+        assert_eq!(
+            loaded.board.pads[0].shape,
+            PadShape::RoundRect {
+                width: Nm(1_000_001),
+                height: Nm(2_000_000),
+                corner_radius: Nm(500_000),
+            }
+        );
+        assert_eq!(
+            loaded.board.pads[1].shape,
+            PadShape::RoundRect {
+                width: Nm(2_000_000),
+                height: Nm(1_000_001),
+                corner_radius: Nm(500_000),
+            }
+        );
+        // Normal rratio=0.25 is preserved without clamping.
+        assert_eq!(
+            loaded.board.pads[2].shape,
+            PadShape::RoundRect {
+                width: Nm(1_000_000),
+                height: Nm(2_000_000),
+                corner_radius: Nm(250_000),
+            }
+        );
+
+        // Negative zone clearance is clamped to 0, positive clearance is preserved.
+        assert_eq!(loaded.board.zones.len(), 2);
+        assert_eq!(loaded.board.zones[0].clearance, Nm::ZERO);
+        assert_eq!(loaded.board.zones[1].clearance, Nm::from_mm(0.25));
+    }
+
+    #[test]
+    fn allow_blind_buried_vias_rule_resolution_precedence() {
+        let make_4l_pcb = |setup_line: &str, via_layers: &str| {
+            format!(
+                r#"(kicad_pcb
+                  (version 20240108)
+                  (layers
+                    (0 "F.Cu" signal)
+                    (1 "In1.Cu" signal)
+                    (2 "In2.Cu" signal)
+                    (31 "B.Cu" signal)
+                    (44 "Edge.Cuts" user)
+                  )
+                  (setup
+                    {setup_line}
+                  )
+                  (net 0 "")
+                  (net 1 "SIG1")
+                  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+                  (footprint "Test:J1"
+                    (at 4 5)
+                    (property "Reference" "J1")
+                    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+                  )
+                  (footprint "Test:J2"
+                    (at 16 5)
+                    (property "Reference" "J2")
+                    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+                  )
+                  (segment (start 4 5) (end 16 5) (width 0.25) (layer "F.Cu") (net 1))
+                  (via (at 10 5) (size 0.6) (drill 0.3) (layers {via_layers}) (net 1))
+                )"#
+            )
+        };
+
+        // Default / copper inference: through-via-only board stays false.
+        let through_only = make_4l_pcb("", r#""F.Cu" "B.Cu""#);
+        let loaded_through =
+            parse_kicad_pcb_str(&through_only, None, &KicadLoadOptions::default()).unwrap();
+        assert!(!loaded_through.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_through.metadata.rule_source, RuleSource::Default);
+
+        // Copper inference: 4-layer board without .kicad_pro or setup flag infers true from blind via.
+        let with_blind = make_4l_pcb("", r#""F.Cu" "In1.Cu""#);
+        let loaded_inferred =
+            parse_kicad_pcb_str(&with_blind, None, &KicadLoadOptions::default()).unwrap();
+        assert!(loaded_inferred.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_inferred.metadata.rule_source,
+            RuleSource::InferredFromCopper
+        );
+
+        // Level 1: Legacy `(setup (blind_buried_vias_allowed yes|no))`.
+        let setup_yes = make_4l_pcb("(blind_buried_vias_allowed yes)", r#""F.Cu" "B.Cu""#);
+        let loaded_setup_yes =
+            parse_kicad_pcb_str(&setup_yes, None, &KicadLoadOptions::default()).unwrap();
+        assert!(loaded_setup_yes.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_setup_yes.metadata.rule_source,
+            RuleSource::KicadPcbSetup
+        );
+
+        // Explicit `(blind_buried_vias_allowed no)` takes precedence over copper inference.
+        let setup_no_with_blind =
+            make_4l_pcb("(blind_buried_vias_allowed no)", r#""F.Cu" "In1.Cu""#);
+        let loaded_setup_no =
+            parse_kicad_pcb_str(&setup_no_with_blind, None, &KicadLoadOptions::default()).unwrap();
+        assert!(!loaded_setup_no.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_setup_no.metadata.rule_source,
+            RuleSource::KicadPcbSetup
+        );
+
+        // Level 2a: `.kicad_pro` KiCad 6-9 unified `allow_blind_buried_vias` overrides legacy setup.
+        let pro_k8_false =
+            r#"{"board":{"design_settings":{"rules":{"allow_blind_buried_vias":false}}}}"#;
+        let loaded_k8_false =
+            parse_kicad_pcb_str(&setup_yes, Some(pro_k8_false), &KicadLoadOptions::default())
+                .unwrap();
+        assert!(!loaded_k8_false.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_k8_false.metadata.rule_source, RuleSource::KicadPro);
+
+        let pro_k8_true =
+            r#"{"board":{"design_settings":{"rules":{"allow_blind_buried_vias":true}}}}"#;
+        let loaded_k8_true = parse_kicad_pcb_str(
+            &through_only,
+            Some(pro_k8_true),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded_k8_true.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_k8_true.metadata.rule_source, RuleSource::KicadPro);
+
+        // `.kicad_pro` true also overrides legacy `(setup (blind_buried_vias_allowed no))`.
+        let loaded_k8_overrides_no = parse_kicad_pcb_str(
+            &setup_no_with_blind,
+            Some(pro_k8_true),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded_k8_overrides_no.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_k8_overrides_no.metadata.rule_source,
+            RuleSource::KicadPro
+        );
+
+        // Level 2b: `.kicad_pro` KiCad 10 fallback `allow_blind_vias || allow_buried_vias`
+        // (including partial KiCad 10 JSON with only one key present).
+        let pro_k10_blind = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":true,"allow_buried_vias":false}}}}"#;
+        let loaded_k10_blind = parse_kicad_pcb_str(
+            &through_only,
+            Some(pro_k10_blind),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded_k10_blind.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_k10_blind.metadata.rule_source, RuleSource::KicadPro);
+
+        let pro_k10_buried_only =
+            r#"{"board":{"design_settings":{"rules":{"allow_buried_vias":true}}}}"#;
+        let loaded_k10_buried = parse_kicad_pcb_str(
+            &through_only,
+            Some(pro_k10_buried_only),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded_k10_buried.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_k10_buried.metadata.rule_source, RuleSource::KicadPro);
+
+        let pro_k10_neither = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":false,"allow_buried_vias":false}}}}"#;
+        let loaded_k10_neither = parse_kicad_pcb_str(
+            &setup_yes,
+            Some(pro_k10_neither),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(!loaded_k10_neither.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_k10_neither.metadata.rule_source,
+            RuleSource::KicadPro
+        );
+
+        // Unified key takes precedence over KiCad 10 split keys if both are present.
+        let pro_both = r#"{"board":{"design_settings":{"rules":{"allow_blind_buried_vias":false,"allow_blind_vias":true}}}}"#;
+        let loaded_both =
+            parse_kicad_pcb_str(&through_only, Some(pro_both), &KicadLoadOptions::default())
+                .unwrap();
+        assert!(!loaded_both.board.rules.allow_blind_buried_vias);
+
+        // When `.kicad_pro` is present, copper inference does NOT override it.
+        let pro_other_rule = r#"{"board":{"design_settings":{"rules":{"min_track_width":0.2}}}}"#;
+        let loaded_pro_no_infer = parse_kicad_pcb_str(
+            &with_blind,
+            Some(pro_other_rule),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(!loaded_pro_no_infer.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_pro_no_infer.metadata.rule_source,
+            RuleSource::KicadPro
+        );
+
+        // Level 4: Explicit `DesignRulesOverride` takes highest precedence over `.kicad_pro`.
+        let mut opts_force_false = KicadLoadOptions::default();
+        opts_force_false.rules_override.allow_blind_buried_vias = Some(false);
+        let loaded_ov_false =
+            parse_kicad_pcb_str(&with_blind, Some(pro_k8_true), &opts_force_false).unwrap();
+        assert!(!loaded_ov_false.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_ov_false.metadata.rule_source, RuleSource::Override);
+
+        let mut opts_force_true = KicadLoadOptions::default();
+        opts_force_true.rules_override.allow_blind_buried_vias = Some(true);
+        let loaded_ov_true =
+            parse_kicad_pcb_str(&through_only, Some(pro_k8_false), &opts_force_true).unwrap();
+        assert!(loaded_ov_true.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_ov_true.metadata.rule_source, RuleSource::Override);
+    }
+
+    #[test]
+    fn transform_fp_point_dedup_and_arc_tessellation() {
+        // Zero rotation fast path.
+        let p0 = transform_fp_point(10.0, 20.0, 0.0, 3.0, 4.0);
+        assert!((p0.0 - 13.0).abs() < 1e-9 && (p0.1 - 24.0).abs() < 1e-9);
+
+        // 30-degree rotation exercises both cos and sin terms with distinct signs.
+        let p30 = transform_fp_point(10.0, 20.0, 30.0, 4.0, 2.0);
+        let rad = 30.0_f64.to_radians();
+        let ex = 10.0 + 4.0 * rad.cos() + 2.0 * rad.sin();
+        let ey = 20.0 - 4.0 * rad.sin() + 2.0 * rad.cos();
+        assert!((p30.0 - ex).abs() < 1e-9);
+        assert!((p30.1 - ey).abs() < 1e-9);
+
+        // push_dedup_mm drops near-duplicates (< 1e-5) and keeps distinct points.
+        let mut pts = Vec::new();
+        push_dedup_mm(&mut pts, (1.0, 2.0));
+        push_dedup_mm(&mut pts, (1.0 + 1e-6, 2.0));
+        push_dedup_mm(&mut pts, (1.01, 2.0));
+        assert_eq!(pts.len(), 2);
+
+        // Collinear arc returns 3-point polyline directly.
+        let col = tessellate_arc_mm((0.0, 0.0), (5.0, 0.0), (10.0, 0.0), 0.05);
+        assert_eq!(col, vec![(0.0, 0.0), (5.0, 0.0), (10.0, 0.0)]);
+
+        // Quarter-circle arc (both CCW and CW) stays on radius 10.0 within tol_mm.
+        let r = 10.0_f64;
+        let mid_ccw = (
+            r * std::f64::consts::FRAC_PI_4.cos(),
+            r * std::f64::consts::FRAC_PI_4.sin(),
+        );
+        let arc_ccw = tessellate_arc_mm((r, 0.0), mid_ccw, (0.0, r), 0.02);
+        assert!(arc_ccw.len() >= 5);
+        for &(x, y) in &arc_ccw {
+            assert!((x.hypot(y) - r).abs() < 1e-6);
+        }
+        let arc_cw = tessellate_arc_mm((0.0, r), mid_ccw, (r, 0.0), 0.02);
+        assert_eq!(arc_cw.len(), arc_ccw.len());
+    }
+
+    #[test]
+    fn fallback_bounds_without_edge_cuts_and_open_segment_chaining() {
+        // Board with no Edge.Cuts exercises compute_fallback_bounds_mm across pads, tracks, vias.
+        let no_edge_pcb = r#"
+        (kicad_pcb (version 20240108) (generator pcbnew)
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+          )
+          (net 0 "")
+          (net 1 "SIG")
+          (footprint "R_0603" (layer "F.Cu") (at 10 10 90)
+            (property "Reference" "R1")
+            (pad "1" thru_hole oval (at 1 0) (size 1.6 1.2) (drill oval 0.8 0.6) (layers "*.Cu") (net 1 "SIG"))
+            (pad "2" smd roundrect (at -1 0) (size 1.0 0.8) (roundrect_rratio 0.25) (layers "F.Cu") (net 1 "SIG"))
+          )
+          (segment (start 10 10) (end 20 15) (width 0.25) (layer "F.Cu") (net 1))
+          (via (at 20 15) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+        )
+        "#;
+        let loaded = parse_kicad_pcb_str(no_edge_pcb, None, &KicadLoadOptions::default()).unwrap();
+        assert!(loaded.board.outline.width() > Nm::from_mm(10.0));
+        assert!(loaded.board.outline.height() > Nm::from_mm(5.0));
+        assert_eq!(loaded.board.pads.len(), 2);
+        assert_eq!(loaded.board.pads[0].drill, Some(Nm::from_mm(0.8)));
+
+        // Board with Edge.Cuts formed from 4 unordered gr_line segments exercises chain_open_segments_mm.
+        let chained_edge_pcb = r#"
+        (kicad_pcb (version 20240108) (generator pcbnew)
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+          )
+          (net 0 "")
+          (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+          (gr_line (start 20 10) (end 0 10) (layer "Edge.Cuts"))
+          (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+          (gr_line (start 0 10) (end 0 0) (layer "Edge.Cuts"))
+        )
+        "#;
+        let chained =
+            parse_kicad_pcb_str(chained_edge_pcb, None, &KicadLoadOptions::default()).unwrap();
+        assert_eq!(chained.board.outline.width(), Nm::from_mm(20.0));
+        assert_eq!(chained.board.outline.height(), Nm::from_mm(10.0));
     }
 }

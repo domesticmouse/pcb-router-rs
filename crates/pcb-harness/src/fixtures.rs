@@ -41,6 +41,8 @@ pub struct KicadFixture {
     pub board: Board,
     pub reference: RoutingSolution,
     pub reference_drc: DrcReport,
+    /// Wall-clock duration of running `pcb_drc::check_drc` on `reference`, in milliseconds.
+    pub reference_drc_elapsed_ms: f64,
     pub metadata: KicadMetadata,
     pub expectation: FixtureExpectation,
     pub warnings: Vec<String>,
@@ -90,7 +92,8 @@ impl ReferenceComparison {
             ref_total_nets: reference_drc.metrics.total_nets,
             wirelength_delta_mm: cur_len - ref_len,
             wirelength_ratio,
-            via_delta: router_drc.metrics.via_count as isize - reference_drc.metrics.via_count as isize,
+            via_delta: router_drc.metrics.via_count as isize
+                - reference_drc.metrics.via_count as isize,
             track_delta: router_drc.metrics.track_count as isize
                 - reference_drc.metrics.track_count as isize,
             drc_delta: router_drc.violations.len() as isize
@@ -147,11 +150,17 @@ pub struct FixtureOutcome {
     pub description: String,
     pub router_name: String,
     pub drc: DrcReport,
+    /// Wall-clock duration of running `pcb_drc::check_drc` on the router's solution, in milliseconds.
+    pub drc_elapsed_ms: f64,
+    /// Wall-clock duration of running `pcb_drc::check_drc` on the fixture's reference routing, in milliseconds.
+    pub reference_drc_elapsed_ms: f64,
     pub stats: RouteStats,
     pub comparison: ReferenceComparison,
     pub expect_pass: bool,
     pub budget_violations: Vec<String>,
     pub svg_path: Option<PathBuf>,
+    /// Path to the reference KiCad routing SVG written during this run, or `None` when
+    /// `cfg.output_dir` is `None` or `cfg.write_reference_svgs` is `false`.
     pub reference_svg_path: Option<PathBuf>,
     pub error: Option<String>,
 }
@@ -235,9 +244,14 @@ impl FixtureSuiteReport {
             } else {
                 "drc!"
             };
+            let heap_str = o
+                .stats
+                .estimated_heap_bytes
+                .map(|b| format!("  heap={}", crate::format_heap_bytes(b)))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms",
+                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}",
                 o.fixture_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
@@ -250,6 +264,8 @@ impl FixtureSuiteReport {
                 o.drc.violations.len(),
                 o.comparison.ref_drc_violations,
                 o.stats.elapsed_ms,
+                o.drc_elapsed_ms,
+                o.reference_drc_elapsed_ms,
             );
             if let Some(err) = &o.error {
                 let _ = writeln!(out, "          error: {err}");
@@ -275,6 +291,20 @@ impl FixtureSuiteReport {
             }
         }
         let total_ms: f64 = self.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
+        let total_drc_ms: f64 = self.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
+        let total_ref_drc_ms: f64 = self
+            .outcomes
+            .iter()
+            .map(|o| o.reference_drc_elapsed_ms)
+            .sum();
+        let peak_heap = self
+            .outcomes
+            .iter()
+            .filter_map(|o| o.stats.estimated_heap_bytes)
+            .max();
+        let heap_summary = peak_heap
+            .map(|b| format!(" | peak heap: {}", crate::format_heap_bytes(b)))
+            .unwrap_or_default();
         let total_vdelta: isize = self.outcomes.iter().map(|o| o.comparison.via_delta).sum();
         let avg_ratio = self
             .avg_wirelength_ratio()
@@ -282,7 +312,7 @@ impl FixtureSuiteReport {
             .unwrap_or_else(|| "n/a".into());
         let _ = writeln!(
             out,
-            "  Summary: {}/{} passed | avg wirelength vs ref: {avg_ratio} | net via delta: {total_vdelta:+} | total solve time: {total_ms:.2}ms",
+            "  Summary: {}/{} passed | avg wirelength vs ref: {avg_ratio} | net via delta: {total_vdelta:+} | total solve time: {total_ms:.2}ms | total drc: {total_drc_ms:.2}ms (ref {total_ref_drc_ms:.2}ms){heap_summary}",
             self.passed_count(),
             self.outcomes.len()
         );
@@ -306,8 +336,27 @@ pub fn default_fixtures_dir() -> PathBuf {
 /// Discover and load all `*.kicad_pcb` files in `dir` (sorted by filename), applying any
 /// optional per-fixture settings from `<dir>/manifest.json`.
 pub fn load_kicad_fixtures(dir: &Path) -> Result<Vec<KicadFixture>, String> {
+    load_kicad_fixtures_filtered(dir, &[])
+}
+
+/// Discover and load `*.kicad_pcb` files in `dir` (sorted by filename), optionally filtering
+/// before parsing/DRC to only fixtures whose sanitized ID or filename stem matches `filter_ids`.
+///
+/// When `filter_ids` is non-empty, returns an error if any requested ID does not match a
+/// discovered `.kicad_pcb` file.
+pub fn load_kicad_fixtures_filtered(
+    dir: &Path,
+    filter_ids: &[String],
+) -> Result<Vec<KicadFixture>, String> {
     if !dir.exists() {
-        return Ok(Vec::new());
+        if filter_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(format!(
+            "unknown fixture ID(s): {} (fixtures directory {} does not exist)",
+            filter_ids.join(", "),
+            dir.display()
+        ));
     }
 
     let manifest = load_manifest(dir)?;
@@ -329,20 +378,56 @@ pub fn load_kicad_fixtures(dir: &Path) -> Result<Vec<KicadFixture>, String> {
     }
     pcb_paths.sort();
 
-    let mut fixtures = Vec::with_capacity(pcb_paths.len());
-    for path in pcb_paths {
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("board.kicad_pcb")
-            .to_string();
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("board")
-            .to_string();
-        let id = sanitize_path_segment(&stem);
+    let discovered: Vec<(PathBuf, String, String, String)> = pcb_paths
+        .into_iter()
+        .map(|path| {
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("board.kicad_pcb")
+                .to_string();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("board")
+                .to_string();
+            let id = sanitize_path_segment(&stem);
+            (path, file_name, stem, id)
+        })
+        .collect();
 
+    let selected: Vec<(PathBuf, String, String, String)> = if filter_ids.is_empty() {
+        discovered
+    } else {
+        let mut missing = Vec::new();
+        for req in filter_ids {
+            let found = discovered
+                .iter()
+                .any(|(_, _, stem, id)| id == req || stem == req);
+            if !found && !missing.contains(req) {
+                missing.push(req.clone());
+            }
+        }
+        if !missing.is_empty() {
+            let available: Vec<&str> = discovered.iter().map(|(_, _, _, id)| id.as_str()).collect();
+            let avail_text = if available.is_empty() {
+                "none".to_string()
+            } else {
+                available.join(", ")
+            };
+            return Err(format!(
+                "unknown fixture ID(s): {} (available: {avail_text})",
+                missing.join(", ")
+            ));
+        }
+        discovered
+            .into_iter()
+            .filter(|(_, _, stem, id)| filter_ids.iter().any(|req| id == req || stem == req))
+            .collect()
+    };
+
+    let mut fixtures = Vec::with_capacity(selected.len());
+    for (path, file_name, stem, id) in selected {
         let expectation = manifest
             .entries
             .get(&stem)
@@ -357,7 +442,9 @@ pub fn load_kicad_fixtures(dir: &Path) -> Result<Vec<KicadFixture>, String> {
         let loaded = load_kicad_pcb_file(&path, &expectation.load_options)
             .map_err(|e| format!("failed to load {}: {e}", path.display()))?;
 
+        let ref_drc_started = Instant::now();
         let reference_drc = check_drc(&loaded.board, &loaded.reference);
+        let reference_drc_elapsed_ms = ref_drc_started.elapsed().as_secs_f64() * 1000.0;
         let description = expectation.description.clone().unwrap_or_else(|| {
             format!(
                 "KiCad board ({file_name}, rules: {})",
@@ -372,6 +459,7 @@ pub fn load_kicad_fixtures(dir: &Path) -> Result<Vec<KicadFixture>, String> {
             board: loaded.board,
             reference: loaded.reference,
             reference_drc,
+            reference_drc_elapsed_ms,
             metadata: loaded.metadata,
             expectation,
             warnings: loaded.warnings,
@@ -426,7 +514,9 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
         output.stats.elapsed_ms = wall_ms;
     }
 
+    let drc_started = Instant::now();
     let drc = check_drc(&fixture.board, &output.solution);
+    let drc_elapsed_ms = drc_started.elapsed().as_secs_f64() * 1000.0;
     let comparison =
         ReferenceComparison::compute(&fixture.reference_drc, &drc, fixture.reference.zones.len());
 
@@ -479,13 +569,19 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
         None
     };
 
-    let reference_svg_path = write_reference_svg(fixture, cfg);
+    let reference_svg_path = if cfg.write_reference_svgs {
+        write_reference_svg(fixture, cfg)
+    } else {
+        None
+    };
 
     FixtureOutcome {
         fixture_id: fixture.id.clone(),
         description: fixture.description.clone(),
         router_name,
         drc,
+        drc_elapsed_ms,
+        reference_drc_elapsed_ms: fixture.reference_drc_elapsed_ms,
         stats: output.stats,
         comparison,
         expect_pass: fixture.expectation.expect_pass,
@@ -522,8 +618,12 @@ pub fn assert_kicad_fixtures<R: Router + ?Sized>(router: &R) -> FixtureSuiteRepo
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-    let fixtures = load_kicad_fixtures(&dir)
-        .unwrap_or_else(|err| panic!("failed to load KiCad fixtures from {}: {err}", dir.display()));
+    let fixtures = load_kicad_fixtures(&dir).unwrap_or_else(|err| {
+        panic!(
+            "failed to load KiCad fixtures from {}: {err}",
+            dir.display()
+        )
+    });
 
     let report = run_kicad_suite(router, &fixtures, &HarnessConfig::default());
     println!("{}", report.summary_table(strict));
@@ -610,6 +710,9 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                         .map(Nm::from_mm),
                     allow_via_in_pad: rules_val
                         .get("allow_via_in_pad")
+                        .and_then(JsonValue::as_bool),
+                    allow_blind_buried_vias: rules_val
+                        .get("allow_blind_buried_vias")
                         .and_then(JsonValue::as_bool),
                 };
             }

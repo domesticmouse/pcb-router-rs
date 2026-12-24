@@ -15,10 +15,7 @@ impl Point {
 
     #[inline]
     pub const fn nm(x: i64, y: i64) -> Self {
-        Self {
-            x: Nm(x),
-            y: Nm(y),
-        }
+        Self { x: Nm(x), y: Nm(y) }
     }
 
     #[inline]
@@ -48,6 +45,19 @@ impl Point {
     pub fn distance_nm(self, other: Self) -> f64 {
         (self.distance_sq_i128(other) as f64).sqrt()
     }
+}
+
+/// Exact 2D signed orientation determinant `(b - a) x (c - a)` in `nm²`.
+///
+/// Positive when `c` lies strictly left of directed line `a -> b`,
+/// negative when strictly right, and zero when collinear.
+#[inline]
+pub const fn orient2d(a: Point, b: Point, c: Point) -> i128 {
+    let abx = b.x.0 as i128 - a.x.0 as i128;
+    let aby = b.y.0 as i128 - a.y.0 as i128;
+    let acx = c.x.0 as i128 - a.x.0 as i128;
+    let acy = c.y.0 as i128 - a.y.0 as i128;
+    abx * acy - aby * acx
 }
 
 /// An axis-aligned rectangle normalized so `min.x <= max.x` and `min.y <= max.y`.
@@ -105,6 +115,15 @@ impl Rect {
             && p.x.0 <= self.max.x.0
             && p.y.0 >= self.min.y.0
             && p.y.0 <= self.max.y.0
+    }
+
+    /// Returns `true` if `other` lies completely inside or on the boundary of `self`.
+    #[inline]
+    pub const fn contains_rect(&self, other: Self) -> bool {
+        other.min.x.0 >= self.min.x.0
+            && other.max.x.0 <= self.max.x.0
+            && other.min.y.0 >= self.min.y.0
+            && other.max.y.0 <= self.max.y.0
     }
 
     /// Expand rectangle outward by `margin` on all four sides.
@@ -170,6 +189,25 @@ impl Segment {
 
 /// A closed simple 2D polygon defined by ordered vertices (implicitly closed
 /// from the last vertex back to the first).
+///
+/// # Examples
+///
+/// ```
+/// use pcb_core::{Point, Polygon, Rect};
+///
+/// let poly = Polygon::new(vec![
+///     Point::mm(0.0, 0.0),
+///     Point::mm(10.0, 0.0),
+///     Point::mm(10.0, 5.0),
+///     Point::mm(5.0, 5.0),
+///     Point::mm(5.0, 10.0),
+///     Point::mm(0.0, 10.0),
+/// ]);
+///
+/// assert_eq!(poly.bbox(), Some(Rect::from_mm(0.0, 0.0, 10.0, 10.0)));
+/// assert!(poly.contains_point(Point::mm(2.0, 8.0)));
+/// assert!(!poly.contains_point(Point::mm(8.0, 8.0)));
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Polygon {
     pub vertices: Vec<Point>,
@@ -220,19 +258,25 @@ impl Polygon {
         })
     }
 
+    /// Exact twice signed area in `nm²` via the shoelace formula (`> 0` for CCW,
+    /// `< 0` for CW, `0` for degenerate/collinear polygons).
+    ///
+    /// Uses exact `i128` arithmetic to avoid floating-point cancellation on
+    /// collinear vertices at large coordinates.
+    pub fn twice_signed_area_i128(&self) -> i128 {
+        let [origin, rest @ ..] = self.vertices.as_slice() else {
+            return 0;
+        };
+        let mut sum: i128 = 0;
+        for pair in rest.windows(2) {
+            sum += orient2d(*origin, pair[0], pair[1]);
+        }
+        sum
+    }
+
     /// Signed area in `nm²` via the shoelace formula (positive for CCW winding).
     pub fn signed_area_sq_nm(&self) -> f64 {
-        let n = self.vertices.len();
-        if n < 3 {
-            return 0.0;
-        }
-        let mut sum = 0.0_f64;
-        for i in 0..n {
-            let a = self.vertices[i];
-            let b = self.vertices[(i + 1) % n];
-            sum += (a.x.0 as f64) * (b.y.0 as f64) - (b.x.0 as f64) * (a.y.0 as f64);
-        }
-        0.5 * sum
+        0.5 * self.twice_signed_area_i128() as f64
     }
 
     /// Unsigned area in `nm²`.
@@ -241,10 +285,10 @@ impl Polygon {
         self.signed_area_sq_nm().abs()
     }
 
-    /// Iterate over closed boundary edges `(a, b)`.
-    pub fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
+    /// Iterate over closed boundary edges as `Segment`s.
+    pub fn edges(&self) -> impl Iterator<Item = Segment> + '_ {
         let n = self.vertices.len();
-        (0..n).map(move |i| (self.vertices[i], self.vertices[(i + 1) % n]))
+        (0..n).map(move |i| Segment::new(self.vertices[i], self.vertices[(i + 1) % n]))
     }
 
     /// Test whether `p` lies inside or on the boundary of this polygon
@@ -258,17 +302,16 @@ impl Polygon {
         let px = p.x.0 as i128;
         let py = p.y.0 as i128;
 
-        for i in 0..n {
-            let a = self.vertices[i];
-            let b = self.vertices[(i + 1) % n];
+        for edge in self.edges() {
+            let a = edge.start;
+            let b = edge.end;
             let ax = a.x.0 as i128;
             let ay = a.y.0 as i128;
             let bx = b.x.0 as i128;
             let by = b.y.0 as i128;
 
             // Boundary check: collinear and within edge bounding box.
-            let cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-            if cross == 0
+            if orient2d(a, b, p) == 0
                 && px >= ax.min(bx)
                 && px <= ax.max(bx)
                 && py >= ay.min(by)
@@ -303,9 +346,9 @@ impl Polygon {
             return None;
         }
         // Every vertex must lie within `tol_nm` of one of the 4 corners, and all edges axis-aligned.
-        for &(a, b) in &self.edges().collect::<Vec<_>>() {
-            let dx = (a.x.0 - b.x.0).abs();
-            let dy = (a.y.0 - b.y.0).abs();
+        for edge in self.edges() {
+            let dx = (edge.start.x.0 - edge.end.x.0).abs();
+            let dy = (edge.start.y.0 - edge.end.y.0).abs();
             if dx > tol_nm && dy > tol_nm {
                 return None;
             }
@@ -360,5 +403,204 @@ mod tests {
         assert!(l_poly.is_axis_aligned_rect(1_000).is_none());
         assert!(l_poly.contains_point(Point::mm(2.0, 8.0)));
         assert!(!l_poly.contains_point(Point::mm(8.0, 8.0)));
+    }
+
+    #[test]
+    fn orient2d_and_polygon_edges() {
+        let a = Point::mm(0.0, 0.0);
+        let b = Point::mm(10.0, 0.0);
+        assert!(orient2d(a, b, Point::mm(5.0, 1.0)) > 0);
+        assert!(orient2d(a, b, Point::mm(5.0, -1.0)) < 0);
+        assert_eq!(orient2d(a, b, Point::mm(5.0, 0.0)), 0);
+
+        let rect = Rect::from_mm(0.0, 0.0, 4.0, 3.0);
+        let edges: Vec<Segment> = Polygon::from_rect(rect).edges().collect();
+        assert_eq!(edges.len(), 4);
+        assert_eq!(
+            edges[0],
+            Segment::new(Point::mm(0.0, 0.0), Point::mm(4.0, 0.0))
+        );
+        assert_eq!(
+            edges[3],
+            Segment::new(Point::mm(0.0, 3.0), Point::mm(0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn rect_contains_rect_checks_all_four_edges() {
+        let outer = Rect::new(Point::nm(10, 20), Point::nm(100, 200));
+
+        // Identical and strictly interior rectangles are contained.
+        assert!(outer.contains_rect(outer));
+        assert!(outer.contains_rect(Rect::new(Point::nm(11, 21), Point::nm(99, 199))));
+
+        // Protruding by 1 nm on any single side must fail.
+        assert!(!outer.contains_rect(Rect::new(Point::nm(9, 20), Point::nm(100, 200))));
+        assert!(!outer.contains_rect(Rect::new(Point::nm(10, 20), Point::nm(101, 200))));
+        assert!(!outer.contains_rect(Rect::new(Point::nm(10, 19), Point::nm(100, 200))));
+        assert!(!outer.contains_rect(Rect::new(Point::nm(10, 20), Point::nm(100, 201))));
+    }
+
+    #[test]
+    fn polygon_twice_signed_area_i128_is_exact() {
+        // Fewer than 3 vertices have zero area.
+        assert_eq!(Polygon::new(vec![]).twice_signed_area_i128(), 0);
+        assert_eq!(
+            Polygon::new(vec![Point::nm(1, 2)]).twice_signed_area_i128(),
+            0
+        );
+        assert_eq!(
+            Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0)]).twice_signed_area_i128(),
+            0
+        );
+
+        // CCW triangle: area = 1/2 * 4 * 3 = 6 -> twice area = 12.
+        let ccw_tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(4, 0), Point::nm(0, 3)]);
+        assert_eq!(ccw_tri.twice_signed_area_i128(), 12);
+        assert_eq!(ccw_tri.signed_area_sq_nm(), 6.0);
+
+        // CW triangle: twice area = -12.
+        let cw_tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(0, 3), Point::nm(4, 0)]);
+        assert_eq!(cw_tri.twice_signed_area_i128(), -12);
+        assert_eq!(cw_tri.signed_area_sq_nm(), -6.0);
+
+        // Concave L-shape: 10x10 minus 5x5 = 75 -> twice area = 150.
+        let l_poly = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(10, 5),
+            Point::nm(5, 5),
+            Point::nm(5, 10),
+            Point::nm(0, 10),
+        ]);
+        assert_eq!(l_poly.twice_signed_area_i128(), 150);
+        assert_eq!(l_poly.signed_area_sq_nm(), 75.0);
+
+        // Exact i128 collinear check at large coordinates (> 2^53) where f64 shoelace loses precision.
+        let base: i64 = 1_000_000_000_000_000;
+        let collinear = Polygon::new(vec![
+            Point::nm(base, base),
+            Point::nm(base + 3, base + 6),
+            Point::nm(base + 7, base + 14),
+        ]);
+        assert_eq!(collinear.twice_signed_area_i128(), 0);
+
+        // Shifting one vertex by 1 nm off the line yields exact non-zero area.
+        let thin_tri = Polygon::new(vec![
+            Point::nm(base, base),
+            Point::nm(base + 3, base + 6),
+            Point::nm(base + 7, base + 15),
+        ]);
+        assert_eq!(thin_tri.twice_signed_area_i128(), 3);
+    }
+
+    #[test]
+    fn point_and_rect_helpers_cover_boundaries() {
+        assert_eq!(
+            Point::nm(10, 20).manhattan_distance(Point::nm(4, 35)),
+            Nm(21)
+        );
+        assert_eq!(
+            Point::nm(10, 20).manhattan_distance(Point::nm(10, 20)),
+            Nm(0)
+        );
+
+        let r = Rect::from_center_size(Point::nm(100, 200), Nm(40), Nm(60));
+        assert_eq!(r, Rect::new(Point::nm(80, 170), Point::nm(120, 230)));
+        assert_eq!(r.center(), Point::nm(100, 200));
+        let odd = Rect::new(Point::nm(10, 20), Point::nm(17, 31));
+        assert_eq!(odd.center(), Point::nm(13, 25));
+
+        let exp = r.expand(Nm(5));
+        assert_eq!(exp, Rect::new(Point::nm(75, 165), Point::nm(125, 235)));
+
+        // Inset exact boundary (collapsing to a line/point is still valid, 1 nm past is None).
+        let exact_x = Rect::new(Point::nm(0, 0), Point::nm(10, 20));
+        assert_eq!(
+            exact_x.inset(Nm(5)),
+            Some(Rect::new(Point::nm(5, 5), Point::nm(5, 15)))
+        );
+        assert!(exact_x.inset(Nm(6)).is_none());
+        let exact_y = Rect::new(Point::nm(0, 0), Point::nm(20, 10));
+        assert_eq!(
+            exact_y.inset(Nm(5)),
+            Some(Rect::new(Point::nm(5, 5), Point::nm(15, 5)))
+        );
+        assert!(exact_y.inset(Nm(6)).is_none());
+
+        // Rect::intersects separates along each of the 4 axes.
+        let a = Rect::new(Point::nm(10, 10), Point::nm(20, 20));
+        assert!(a.intersects(Rect::new(Point::nm(20, 20), Point::nm(30, 30))));
+        assert!(!a.intersects(Rect::new(Point::nm(21, 10), Point::nm(30, 20))));
+        assert!(!a.intersects(Rect::new(Point::nm(0, 10), Point::nm(9, 20))));
+        assert!(!a.intersects(Rect::new(Point::nm(10, 21), Point::nm(20, 30))));
+        assert!(!a.intersects(Rect::new(Point::nm(10, 0), Point::nm(20, 9))));
+    }
+
+    #[test]
+    fn polygon_validity_containment_and_rect_edge_cases() {
+        let two_pts = Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0)]);
+        assert!(!two_pts.is_valid());
+        assert!(!two_pts.contains_point(Point::nm(5, 0)));
+
+        // Triangle with both upward and downward sloped edges tests ray-cast crossing sign.
+        let tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 4), Point::nm(2, 10)]);
+        assert!(tri.is_valid());
+        assert!(tri.contains_point(Point::nm(4, 4)));
+        // Collinear with edge (0,0)->(10,4) but outside edge bbox on both sides.
+        assert!(!tri.contains_point(Point::nm(15, 6)));
+        assert!(!tri.contains_point(Point::nm(-5, -2)));
+        // Point on vertex and on horizontal ray aligned with vertex (y == 4).
+        assert!(tri.contains_point(Point::nm(10, 4)));
+        assert!(!tri.contains_point(Point::nm(11, 4)));
+        assert!(!tri.contains_point(Point::nm(-1, 4)));
+        // Point outside to the left of downward edge (2,10)->(0,0).
+        assert!(!tri.contains_point(Point::nm(0, 6)));
+        // Point outside to the right of upward edge (10,4)->(2,10).
+        assert!(!tri.contains_point(Point::nm(9, 8)));
+
+        // Degenerate 4-vertex polygon with zero width or zero height is not a rect.
+        let flat_x = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(0, 10),
+            Point::nm(0, 10),
+            Point::nm(0, 0),
+        ]);
+        assert!(flat_x.is_axis_aligned_rect(1).is_none());
+        let flat_y = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(10, 0),
+            Point::nm(0, 0),
+        ]);
+        assert!(flat_y.is_axis_aligned_rect(1).is_none());
+
+        // Slightly sheared diamond (4 vertices, diagonal edges > tol) is not an axis-aligned rect.
+        let diamond = Polygon::new(vec![
+            Point::nm(5, 0),
+            Point::nm(10, 5),
+            Point::nm(5, 10),
+            Point::nm(0, 5),
+        ]);
+        assert!(diamond.is_axis_aligned_rect(1).is_none());
+
+        // Self-intersecting bowtie with axis-aligned edges and zero/wrong area is not a rect.
+        let bowtie = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(0, 10),
+            Point::nm(10, 10),
+        ]);
+        assert!(bowtie.is_axis_aligned_rect(1).is_none());
+
+        // Tolerance boundary check on slightly perturbed rectangle.
+        let perturbed = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(100, 1),
+            Point::nm(100, 100),
+            Point::nm(0, 100),
+        ]);
+        assert!(perturbed.is_axis_aligned_rect(0).is_none());
+        assert!(perturbed.is_axis_aligned_rect(1).is_some());
     }
 }

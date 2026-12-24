@@ -4,6 +4,7 @@ pub mod scenarios;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use pcb_core::{RouteOutput, RouteStats, Router, RoutingSolution};
 use pcb_drc::{DrcReport, check_drc};
@@ -12,7 +13,7 @@ use pcb_svg::{SvgOptions, render_svg};
 pub use fixtures::{
     FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport, KicadFixture,
     ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir, load_kicad_fixtures,
-    run_kicad_fixture, run_kicad_suite, write_reference_svg,
+    load_kicad_fixtures_filtered, run_kicad_fixture, run_kicad_suite, write_reference_svg,
 };
 pub use scenarios::Scenario;
 
@@ -23,6 +24,10 @@ pub struct HarnessConfig {
     /// Set to `None` to disable disk output.
     pub output_dir: Option<PathBuf>,
     pub svg_options: SvgOptions,
+    /// Whether `run_kicad_fixture` / `run_kicad_suite` should render and write reference
+    /// KiCad routing SVGs (`<output_dir>/kicad-reference/<id>.svg`). Defaults to `true`;
+    /// set to `false` when callers write reference SVGs once upfront (e.g. `pcb-bench`).
+    pub write_reference_svgs: bool,
 }
 
 impl Default for HarnessConfig {
@@ -33,6 +38,7 @@ impl Default for HarnessConfig {
         Self {
             output_dir: Some(dir),
             svg_options: SvgOptions::default(),
+            write_reference_svgs: true,
         }
     }
 }
@@ -58,6 +64,22 @@ pub fn sanitize_path_segment(name: &str) -> String {
         .collect()
 }
 
+/// Format a byte count into a compact human-readable binary unit (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_heap_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Result of running a single `Scenario` against a `Router`.
 #[derive(Clone, Debug)]
 pub struct ScenarioOutcome {
@@ -65,6 +87,8 @@ pub struct ScenarioOutcome {
     pub description: String,
     pub router_name: String,
     pub drc: DrcReport,
+    /// Wall-clock duration of running `pcb_drc::check_drc` on the router's solution, in milliseconds.
+    pub drc_elapsed_ms: f64,
     pub stats: RouteStats,
     pub svg_path: Option<PathBuf>,
     pub error: Option<String>,
@@ -94,9 +118,14 @@ impl SuiteReport {
         let _ = writeln!(out, "=== Routing Suite Report: {} ===", self.router_name);
         for o in &self.outcomes {
             let status = if o.passed() { "PASS" } else { "FAIL" };
+            let heap_str = o
+                .stats
+                .estimated_heap_bytes
+                .map(|b| format!("  heap={}", format_heap_bytes(b)))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms",
+                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms  drc_ms={:.2}ms{heap_str}",
                 o.scenario_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
@@ -105,6 +134,7 @@ impl SuiteReport {
                 o.drc.violations.len(),
                 o.stats.iterations,
                 o.stats.elapsed_ms,
+                o.drc_elapsed_ms,
             );
             if let Some(err) = &o.error {
                 let _ = writeln!(out, "         error: {err}");
@@ -146,19 +176,20 @@ pub fn run_scenario<R: Router + ?Sized>(
         ),
     };
 
+    let drc_started = Instant::now();
     let drc = check_drc(&scenario.board, &output.solution);
-
-    let mut svg_opts = cfg.svg_options.clone();
-    svg_opts.title = Some(format!("{} :: {}", router_name, scenario.id));
-    let svg = render_svg(
-        &scenario.board,
-        Some(&output.solution),
-        Some(&drc),
-        Some(&output.debug),
-        &svg_opts,
-    );
+    let drc_elapsed_ms = drc_started.elapsed().as_secs_f64() * 1000.0;
 
     let svg_path = if let Some(base_dir) = &cfg.output_dir {
+        let mut svg_opts = cfg.svg_options.clone();
+        svg_opts.title = Some(format!("{} :: {}", router_name, scenario.id));
+        let svg = render_svg(
+            &scenario.board,
+            Some(&output.solution),
+            Some(&drc),
+            Some(&output.debug),
+            &svg_opts,
+        );
         let dir = base_dir.join(sanitize_path_segment(&router_name));
         if fs::create_dir_all(&dir).is_ok() {
             let path = dir.join(format!("{}.svg", scenario.id));
@@ -179,6 +210,7 @@ pub fn run_scenario<R: Router + ?Sized>(
         description: scenario.description.to_string(),
         router_name,
         drc,
+        drc_elapsed_ms,
         stats: output.stats,
         svg_path,
         error,
@@ -216,7 +248,11 @@ pub fn run_suite<R: Router + ?Sized>(
 /// Convenience assertion for router crate integration tests: runs all canonical
 /// scenarios, emits SVGs + gallery, and panics with a formatted report if any fail.
 pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
-    let report = run_suite(router, &scenarios::all_scenarios(), &HarnessConfig::default());
+    let report = run_suite(
+        router,
+        &scenarios::all_scenarios(),
+        &HarnessConfig::default(),
+    );
     assert!(
         report.all_passed(),
         "Routing suite failed:\n{}",
@@ -225,7 +261,23 @@ pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
     report
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String {
+    let router_name = escape_html(router_name);
     let mut html = String::with_capacity(4096);
     let _ = writeln!(
         html,
@@ -262,24 +314,28 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
         } else {
             ("fail", "FAIL")
         };
+        let scenario_id = escape_html(&o.scenario_id);
+        let description = escape_html(&o.description);
+        let heap_meta = o
+            .stats
+            .estimated_heap_bytes
+            .map(|b| format!(" · heap {}", format_heap_bytes(b)))
+            .unwrap_or_default();
         let _ = writeln!(
             html,
             r#"  <div class="card">
-    <div class="card-head"><span>{}</span><span class="{badge_cls}">{badge_txt}</span></div>
-    <div class="desc">{}</div>
-    <div class="meta">nets {}/{} · len {:.2}mm · vias {} · drc {} · {:.2}ms</div>
-    <div class="svg-wrap"><img src="{}.svg" alt="{}"/></div>
+    <div class="card-head"><span>{scenario_id}</span><span class="{badge_cls}">{badge_txt}</span></div>
+    <div class="desc">{description}</div>
+    <div class="meta">nets {}/{} · len {:.2}mm · vias {} · drc {} · {:.2}ms · drc {:.2}ms{heap_meta}</div>
+    <div class="svg-wrap"><img src="{scenario_id}.svg" alt="{scenario_id}"/></div>
   </div>"#,
-            o.scenario_id,
-            o.description,
             o.drc.metrics.routed_nets,
             o.drc.metrics.total_nets,
             o.drc.metrics.total_wirelength_mm,
             o.drc.metrics.via_count,
             o.drc.violations.len(),
             o.stats.elapsed_ms,
-            o.scenario_id,
-            o.scenario_id,
+            o.drc_elapsed_ms,
         );
     }
 
@@ -317,6 +373,7 @@ impl Router for NaiveStraightRouter {
             stats: RouteStats {
                 elapsed_ms: 0.01,
                 iterations: 1,
+                estimated_heap_bytes: None,
                 notes: vec!["straight-line baseline".into()],
             },
             debug: Default::default(),
@@ -327,7 +384,9 @@ impl Router for NaiveStraightRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcb_core::{Board, LayerId, Nm, Point, Rect};
     use pcb_drc::ViolationKind;
+    use pcb_io::{KicadMetadata, RuleSource};
 
     #[test]
     fn harness_verifies_naive_router_and_writes_svg_gallery() {
@@ -344,6 +403,7 @@ mod tests {
             .unwrap();
         assert!(direct.passed(), "direct_two_pad should pass");
         assert!(direct.svg_path.as_ref().unwrap().exists());
+        assert!(direct.drc_elapsed_ms >= 0.0);
 
         let detour = report
             .outcomes
@@ -351,11 +411,13 @@ mod tests {
             .find(|o| o.scenario_id == "obstacle_detour")
             .unwrap();
         assert!(!detour.passed());
-        assert!(detour
-            .drc
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::Keepout { .. })));
+        assert!(
+            detour
+                .drc
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::Keepout { .. }))
+        );
 
         let crossing = report
             .outcomes
@@ -363,12 +425,315 @@ mod tests {
             .find(|o| o.scenario_id == "crossing_pair")
             .unwrap();
         assert!(!crossing.passed());
-        assert!(crossing
-            .drc
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::Clearance { .. })));
+        assert!(
+            crossing
+                .drc
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::Clearance { .. }))
+        );
 
         assert!(report.gallery_path.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn build_gallery_html_escapes_special_html_characters() {
+        let outcome = ScenarioOutcome {
+            scenario_id: r#"sc<&>"'id"#.into(),
+            description: r#"Desc with <script>alert("x&'y'")</script>"#.into(),
+            router_name: r#"r<&>"'n"#.into(),
+            drc: DrcReport::default(),
+            drc_elapsed_ms: 0.25,
+            stats: RouteStats::default(),
+            svg_path: None,
+            error: None,
+        };
+
+        let html = build_gallery_html(r#"router & <"best"> 'v1'"#, &[outcome]);
+
+        assert!(html.contains(
+            "<title>PCB Router Harness — router &amp; &lt;&quot;best&quot;&gt; &#39;v1&#39;</title>"
+        ));
+        assert!(html.contains("<code>router &amp; &lt;&quot;best&quot;&gt; &#39;v1&#39;</code>"));
+        assert!(html.contains("<span>sc&lt;&amp;&gt;&quot;&#39;id</span>"));
+        assert!(html.contains(
+            r#"<div class="desc">Desc with &lt;script&gt;alert(&quot;x&amp;&#39;y&#39;&quot;)&lt;/script&gt;</div>"#
+        ));
+        assert!(html.contains(
+            r#"<img src="sc&lt;&amp;&gt;&quot;&#39;id.svg" alt="sc&lt;&amp;&gt;&quot;&#39;id"/>"#
+        ));
+        assert!(!html.contains("<script>"));
+    }
+
+    fn minimal_test_fixture(id: &str) -> KicadFixture {
+        let mut b = Board::builder(id, Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let net = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(net),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(8.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(net),
+        );
+        let board = b.build();
+        let reference = RoutingSolution::new();
+        let ref_drc_started = Instant::now();
+        let reference_drc = check_drc(&board, &reference);
+        let reference_drc_elapsed_ms = ref_drc_started.elapsed().as_secs_f64() * 1000.0;
+        KicadFixture {
+            id: id.to_string(),
+            path: PathBuf::from(format!("{id}.kicad_pcb")),
+            description: "minimal test fixture".into(),
+            board,
+            reference,
+            reference_drc,
+            reference_drc_elapsed_ms,
+            metadata: KicadMetadata {
+                format_version: None,
+                generator: None,
+                rule_source: RuleSource::Default,
+                footprints_count: 0,
+                segments_count: 0,
+                arcs_count: 0,
+                vias_count: 0,
+                copper_zones_count: 0,
+                filled_polygons_count: 0,
+                keepouts_count: 0,
+                edge_cuts_loops: 0,
+                original_origin_mm: (0.0, 0.0),
+            },
+            expectation: FixtureExpectation::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn run_kicad_fixture_respects_write_reference_svgs_toggle() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("pcb-harness-ref-svg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let fixture = minimal_test_fixture("mini_board");
+        let ref_svg = tmp_root.join("kicad-reference").join("mini_board.svg");
+
+        // 1. With write_reference_svgs = false, router SVG is written but reference SVG is skipped.
+        let cfg_skip = HarnessConfig {
+            output_dir: Some(tmp_root.clone()),
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+        };
+        let out_skip = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_skip);
+        assert!(out_skip.svg_path.as_ref().unwrap().exists());
+        assert!(out_skip.reference_svg_path.is_none());
+        assert!(!ref_svg.exists());
+        assert!(out_skip.drc_elapsed_ms >= 0.0);
+        assert_eq!(
+            out_skip.reference_drc_elapsed_ms,
+            fixture.reference_drc_elapsed_ms
+        );
+
+        // Existing reference SVG is not overwritten when write_reference_svgs = false.
+        fs::create_dir_all(ref_svg.parent().unwrap()).unwrap();
+        fs::write(&ref_svg, "<!-- sentinel -->").unwrap();
+        let out_keep = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_skip);
+        assert!(out_keep.reference_svg_path.is_none());
+        assert_eq!(fs::read_to_string(&ref_svg).unwrap(), "<!-- sentinel -->");
+
+        // 2. With write_reference_svgs = true (the default), reference SVG is rendered and written.
+        let cfg_write = HarnessConfig {
+            output_dir: Some(tmp_root.clone()),
+            ..HarnessConfig::default()
+        };
+        assert!(cfg_write.write_reference_svgs);
+        let out_write = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_write);
+        assert_eq!(out_write.reference_svg_path.as_ref(), Some(&ref_svg));
+        let written = fs::read_to_string(&ref_svg).unwrap();
+        assert!(written.contains("<svg"));
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn format_heap_bytes_formats_binary_units() {
+        assert_eq!(format_heap_bytes(0), "0 B");
+        assert_eq!(format_heap_bytes(512), "512 B");
+        assert_eq!(format_heap_bytes(1024), "1.0 KiB");
+        assert_eq!(format_heap_bytes(1536), "1.5 KiB");
+        assert_eq!(format_heap_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_heap_bytes(7_864_320), "7.5 MiB");
+        assert_eq!(format_heap_bytes(1024 * 1024 * 1024), "1.00 GiB");
+    }
+
+    #[test]
+    fn summary_tables_surface_drc_timing_and_optional_heap_bytes() {
+        let scenario_report = SuiteReport {
+            router_name: "test-router".into(),
+            outcomes: vec![
+                ScenarioOutcome {
+                    scenario_id: "with_heap".into(),
+                    description: "desc".into(),
+                    router_name: "test-router".into(),
+                    drc: DrcReport::default(),
+                    drc_elapsed_ms: 1.25,
+                    stats: RouteStats {
+                        elapsed_ms: 3.50,
+                        iterations: 2,
+                        estimated_heap_bytes: Some(2 * 1024 * 1024),
+                        notes: Vec::new(),
+                    },
+                    svg_path: None,
+                    error: None,
+                },
+                ScenarioOutcome {
+                    scenario_id: "no_heap".into(),
+                    description: "desc".into(),
+                    router_name: "test-router".into(),
+                    drc: DrcReport::default(),
+                    drc_elapsed_ms: 0.40,
+                    stats: RouteStats {
+                        elapsed_ms: 0.10,
+                        iterations: 1,
+                        estimated_heap_bytes: None,
+                        notes: Vec::new(),
+                    },
+                    svg_path: None,
+                    error: None,
+                },
+            ],
+            gallery_path: None,
+        };
+
+        let table = scenario_report.summary_table();
+        assert!(table.contains("drc_ms=1.25ms  heap=2.0 MiB"));
+        assert!(table.contains("drc_ms=0.40ms\n"));
+
+        let fixture = minimal_test_fixture("mini_board");
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+        };
+        let mut outcome = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg);
+        outcome.drc_elapsed_ms = 2.34;
+        outcome.reference_drc_elapsed_ms = 4.56;
+        outcome.stats.estimated_heap_bytes = Some(58_930_000);
+        let fx_report = FixtureSuiteReport {
+            router_name: "test-router".into(),
+            outcomes: vec![outcome],
+        };
+        let fx_table = fx_report.summary_table(false);
+        assert!(fx_table.contains("drc_ms=2.34ms (ref 4.56ms)  heap=56.2 MiB"));
+        assert!(fx_table.contains("total drc: 2.34ms (ref 4.56ms) | peak heap: 56.2 MiB"));
+    }
+
+    #[test]
+    fn load_kicad_fixtures_filtered_selects_and_validates_ids() {
+        let dir = default_fixtures_dir();
+        let single = load_kicad_fixtures_filtered(&dir, &["sample_breakout".to_string()]).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "sample_breakout");
+        assert!(single[0].reference_drc_elapsed_ms >= 0.0);
+
+        // Duplicate IDs do not load the same fixture twice.
+        let dup = load_kicad_fixtures_filtered(
+            &dir,
+            &["sample_breakout".to_string(), "sample_breakout".to_string()],
+        )
+        .unwrap();
+        assert_eq!(dup.len(), 1);
+
+        // Unknown ID produces a clear error listing available fixtures.
+        let err = load_kicad_fixtures_filtered(&dir, &["does_not_exist".to_string()]).unwrap_err();
+        assert!(err.contains("does_not_exist"), "unexpected error: {err}");
+        assert!(err.contains("sample_breakout"), "unexpected error: {err}");
+
+        // Non-existent directory with filter returns an error; without filter returns empty.
+        let missing_dir = dir.join("__nonexistent_fixtures_dir__");
+        assert!(
+            load_kicad_fixtures_filtered(&missing_dir, &[])
+                .unwrap()
+                .is_empty()
+        );
+        let missing_err =
+            load_kicad_fixtures_filtered(&missing_dir, &["sample_breakout".to_string()])
+                .unwrap_err();
+        assert!(missing_err.contains("sample_breakout"));
+    }
+
+    #[test]
+    fn manifest_parses_allow_blind_buried_vias_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcb_harness_manifest_blind_vias_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_pcb = |via_layers: &str| {
+            format!(
+                r#"(kicad_pcb
+                  (version 20240108)
+                  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+                  (net 0 "")
+                  (net 1 "SIG1")
+                  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+                  (footprint "Test:J1"
+                    (at 4 5)
+                    (property "Reference" "J1")
+                    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+                  )
+                  (footprint "Test:J2"
+                    (at 16 5)
+                    (property "Reference" "J2")
+                    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+                  )
+                  (segment (start 4 5) (end 16 5) (width 0.25) (layer "F.Cu") (net 1))
+                  (via (at 10 5) (size 0.6) (drill 0.3) (layers {via_layers}) (net 1))
+                )"#
+            )
+        };
+        // Through-via-only board (defaults to false) overridden to true by manifest.json,
+        // and blind-via board (would infer true) overridden to false by manifest.json.
+        fs::write(
+            dir.join("allow_true.kicad_pcb"),
+            make_pcb(r#""F.Cu" "B.Cu""#),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("allow_false.kicad_pcb"),
+            make_pcb(r#""F.Cu" "In1.Cu""#),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+              "defaults": { "expect_pass": false },
+              "fixtures": {
+                "allow_true": {
+                  "rules": { "allow_blind_buried_vias": true }
+                },
+                "allow_false": {
+                  "rules": { "allow_blind_buried_vias": false }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let fixtures = load_kicad_fixtures(&dir).unwrap();
+        let f_true = fixtures.iter().find(|f| f.id == "allow_true").unwrap();
+        let f_false = fixtures.iter().find(|f| f.id == "allow_false").unwrap();
+        assert!(f_true.board.rules.allow_blind_buried_vias);
+        assert_eq!(f_true.metadata.rule_source, RuleSource::Override);
+        assert!(!f_false.board.rules.allow_blind_buried_vias);
+        assert_eq!(f_false.metadata.rule_source, RuleSource::Override);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

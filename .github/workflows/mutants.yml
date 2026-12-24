@@ -1,0 +1,200 @@
+name: Mutation Testing
+
+on:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - ".cargo/mutants.toml"
+      - ".github/workflows/mutants.yml"
+  schedule:
+    # Weekly full sweep every Sunday at 03:00 UTC.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Optional single crate to mutate (leave empty for all 4 scoped crates)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  mutants-pr:
+    name: PR diff mutants
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - name: Generate PR diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git diff "${BASE_SHA}...HEAD" > git.diff
+
+      - name: Run cargo-mutants on PR diff
+        run: |
+          set +e
+          cargo mutants --in-place --in-diff git.diff
+          status=$?
+          set -e
+          echo "cargo-mutants exited with status ${status}"
+          case "${status}" in
+            0) ;;
+            2)
+              echo "::error::Missed mutants detected (exit 2). Inspect mutants-pr artifact and step summary."
+              exit "${status}"
+              ;;
+            3)
+              echo "::error::Mutant test timeouts detected (exit 3). Inspect mutants-pr artifact and step summary."
+              exit "${status}"
+              ;;
+            *) exit "${status}" ;;
+          esac
+
+      - name: Publish mutation summary
+        if: always()
+        run: |
+          {
+            echo "## Mutation Testing Summary (PR \`--in-diff\`)"
+            echo ""
+            if [ ! -d mutants.out ]; then
+              echo "_No \`mutants.out/\` directory was produced (no mutable Rust changes in diff or early error)._"
+            else
+              count_lines() { [ -f "mutants.out/$1.txt" ] && wc -l < "mutants.out/$1.txt" | tr -d ' ' || echo 0; }
+              caught=$(count_lines caught)
+              missed=$(count_lines missed)
+              timeout=$(count_lines timeout)
+              unviable=$(count_lines unviable)
+              echo "| Outcome | Count |"
+              echo "| :--- | ---: |"
+              echo "| Caught | ${caught} |"
+              echo "| Missed | ${missed} |"
+              echo "| Timeout | ${timeout} |"
+              echo "| Unviable | ${unviable} |"
+              for kind in missed timeout; do
+                if [ -s "mutants.out/${kind}.txt" ]; then
+                  total=$(count_lines "${kind}")
+                  echo ""
+                  echo "### ${kind} mutants (showing up to 50 of ${total})"
+                  echo '```text'
+                  head -n 50 "mutants.out/${kind}.txt"
+                  echo '```'
+                fi
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mutants.out artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-pr
+          path: mutants.out
+          retention-days: 14
+          if-no-files-found: ignore
+
+  mutants-sweep:
+    name: Full sweep shard ${{ matrix.shard }}/4 (advisory)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - name: Run cargo-mutants shard (advisory)
+        env:
+          TARGET_PACKAGE: ${{ inputs.package }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          args=(--in-place --shard "${SHARD}/4" --sharding round-robin)
+          if [ -n "${TARGET_PACKAGE}" ]; then
+            args+=(--package "${TARGET_PACKAGE}")
+          fi
+          set +e
+          cargo mutants "${args[@]}"
+          status=$?
+          set -e
+          echo "cargo-mutants exited with status ${status}"
+          case "${status}" in
+            0) ;;
+            2) echo "::notice::Advisory sweep: missed mutants detected on shard ${SHARD}/4 (exit 2)." ;;
+            3) echo "::notice::Advisory sweep: mutant test timeouts detected on shard ${SHARD}/4 (exit 3)." ;;
+            *) exit "${status}" ;;
+          esac
+
+      - name: Publish mutation summary
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          {
+            echo "## Mutation Testing Summary (Shard ${SHARD}/4)"
+            echo ""
+            if [ ! -d mutants.out ]; then
+              echo "_No \`mutants.out/\` directory was produced._"
+            else
+              count_lines() { [ -f "mutants.out/$1.txt" ] && wc -l < "mutants.out/$1.txt" | tr -d ' ' || echo 0; }
+              caught=$(count_lines caught)
+              missed=$(count_lines missed)
+              timeout=$(count_lines timeout)
+              unviable=$(count_lines unviable)
+              echo "| Outcome | Count |"
+              echo "| :--- | ---: |"
+              echo "| Caught | ${caught} |"
+              echo "| Missed | ${missed} |"
+              echo "| Timeout | ${timeout} |"
+              echo "| Unviable | ${unviable} |"
+              for kind in missed timeout; do
+                if [ -s "mutants.out/${kind}.txt" ]; then
+                  total=$(count_lines "${kind}")
+                  echo ""
+                  echo "### ${kind} mutants (showing up to 50 of ${total})"
+                  echo '```text'
+                  head -n 50 "mutants.out/${kind}.txt"
+                  echo '```'
+                fi
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mutants.out artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out
+          retention-days: 14
+          if-no-files-found: ignore

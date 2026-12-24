@@ -17,7 +17,10 @@
     },
     "drum_sequencer": {
       "description": "KiCad 10 Konstruct-8 Sequencer (2-layer, 170.4x108.0mm, 264 footprints, 188 nets, arcs, teardrop zones, keepouts)",
-      "expect_pass": true
+      "expect_pass": true,
+      "rules": {
+        "edge_clearance_mm": 0.4
+      }
     },
     "drum_sequencer_riser": {
       "description": "KiCad 10 Konstruct-8 Sequencer MX Riser (2-layer, 97.8x27.6mm, 10 footprints, 11 nets, arcs, NPTH, keepout)",
@@ -29,7 +32,10 @@
     },
     "hi_hat": {
       "description": "KiCad 10 Konstruct-8 Hi-Hat (2-layer, 38.3x108.0mm, 126 footprints, 70 nets, arcs, teardrops, keepouts)",
-      "expect_pass": true
+      "expect_pass": true,
+      "rules": {
+        "edge_clearance_mm": 0.4
+      }
     },
     "kick_drum": {
       "description": "KiCad 10 Konstruct-8 Kick Drum (2-layer, 48.5x108.0mm, 99 footprints, 52 nets, arcs, teardrops, keepouts)",

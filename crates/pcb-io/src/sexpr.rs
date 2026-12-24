@@ -16,7 +16,11 @@ pub struct SExprError {
 
 impl fmt::Display for SExprError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "s-expr parse error at line {}: {}", self.line, self.message)
+        write!(
+            f,
+            "s-expr parse error at line {}: {}",
+            self.line, self.message
+        )
     }
 }
 
@@ -67,7 +71,10 @@ impl SExpr {
     }
 
     /// Iterate over all child lists whose tag matches `name`.
-    pub fn children_with_tag<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [SExpr]> + 'a {
+    pub fn children_with_tag<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a [SExpr]> + 'a {
         let slice = self.as_list().unwrap_or(&[]);
         slice
             .iter()
@@ -87,7 +94,10 @@ pub fn find_child_in<'a>(items: &'a [SExpr], name: &str) -> Option<&'a [SExpr]> 
 }
 
 /// Iterate over all child lists in a slice (skipping element 0, the tag) matching `name`.
-pub fn children_in<'a>(items: &'a [SExpr], name: &'a str) -> impl Iterator<Item = &'a [SExpr]> + 'a {
+pub fn children_in<'a>(
+    items: &'a [SExpr],
+    name: &'a str,
+) -> impl Iterator<Item = &'a [SExpr]> + 'a {
     items
         .iter()
         .skip(1)
@@ -95,6 +105,16 @@ pub fn children_in<'a>(items: &'a [SExpr], name: &'a str) -> impl Iterator<Item 
 }
 
 /// Parse a complete S-expression document (non-recursive stack parser).
+///
+/// # Examples
+///
+/// ```
+/// use pcb_io::parse_sexpr;
+///
+/// let tree = parse_sexpr(r#"(kicad_pcb (version 20240108) (net 1 "GND"))"#).unwrap();
+/// assert_eq!(tree.tag(), Some("kicad_pcb"));
+/// assert_eq!(tree.find_child("version").unwrap()[1].as_u32(), Some(20240108));
+/// ```
 pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -254,6 +274,19 @@ mod tests {
     #[test]
     fn rejects_unclosed_parens() {
         assert!(parse_sexpr("(kicad_pcb (version 1)").is_err());
-        assert!(parse_sexpr("(kicad_pcb))").is_err());
+        let err = parse_sexpr("(kicad_pcb))").unwrap_err();
+        let rendered = format!("{err}");
+        assert!(rendered.contains("s-expr parse error"));
+    }
+
+    #[test]
+    fn handles_comments_newlines_and_escapes() {
+        let doc = "# leading comment\n(kicad_pcb\n  # inline comment\n  (title \"a\\nb\\tc\\\\d\")\n  (num 42)\n)";
+        let tree = parse_sexpr(doc).unwrap();
+        assert_eq!(tree.tag(), Some("kicad_pcb"));
+        let title = tree.find_child("title").unwrap();
+        assert_eq!(title[1].as_atom(), Some("a\nb\tc\\d"));
+        let num = tree.find_child("num").unwrap();
+        assert_eq!(num[1].as_u32(), Some(42));
     }
 }

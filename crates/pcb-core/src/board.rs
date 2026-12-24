@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::geom::{Point, Polygon, Rect};
@@ -123,12 +125,12 @@ impl PadShape {
     /// Approximate outer radius (used for fast bounding checks).
     pub fn bounding_radius_nm(&self) -> f64 {
         match *self {
-            Self::Circle { diameter } => diameter.0 as f64 / 2.0,
+            Self::Circle { diameter } => diameter.half_f64(),
             Self::Rect { width, height }
             | Self::Oval { width, height }
             | Self::RoundRect { width, height, .. } => {
-                let hw = width.0 as f64 / 2.0;
-                let hh = height.0 as f64 / 2.0;
+                let hw = width.half_f64();
+                let hh = height.half_f64();
                 (hw * hw + hh * hh).sqrt()
             }
         }
@@ -207,6 +209,10 @@ pub struct DesignRules {
     /// When `false` (default), vias may not overlap same-net SMD pad copper
     /// (enforces dog-bone fanout instead of via-in-pad).
     pub allow_via_in_pad: bool,
+    /// When `false` (default), every via must be a **Through-Via** spanning from
+    /// the outermost top copper layer to the outermost bottom copper layer;
+    /// **Blind/Buried Vias** are disallowed.
+    pub allow_blind_buried_vias: bool,
 }
 
 impl Default for DesignRules {
@@ -218,17 +224,226 @@ impl Default for DesignRules {
             via_drill: Nm::from_um(300),      // 0.30 mm
             edge_clearance: Nm::from_um(500), // 0.50 mm
             allow_via_in_pad: false,
+            allow_blind_buried_vias: false,
         }
     }
 }
 
 /// Validation failure for a `Board` definition.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoardValidationError(pub String);
+pub enum BoardValidationError {
+    // Layers
+    EmptyLayers,
+    TooManyLayers {
+        count: usize,
+    },
+    DuplicateLayerId {
+        layer: LayerId,
+    },
+    UnsortedLayerIds {
+        prev: LayerId,
+        current: LayerId,
+    },
+
+    // Outline & polygons
+    InvalidOutline {
+        width: Nm,
+        height: Nm,
+    },
+    OutlineDoesNotEnclosePolygon,
+    DegeneratePolygon {
+        subject: String,
+        vertex_count: usize,
+    },
+
+    // Design rules
+    InvalidDesignRule {
+        field: &'static str,
+        value: Nm,
+    },
+    ViaDrillNotSmallerThanDiameter {
+        via_drill: Nm,
+        via_diameter: Nm,
+    },
+
+    // Nets
+    DuplicateNetId {
+        net: NetId,
+    },
+    InvalidNetRule {
+        net: NetId,
+        net_name: String,
+        field: &'static str,
+        value: Nm,
+    },
+
+    // Pads
+    DuplicatePadId {
+        pad: PadId,
+    },
+    UnknownPadNet {
+        pad: String,
+        net: NetId,
+    },
+    EmptyPadLayers {
+        pad: String,
+    },
+    UnknownPadLayer {
+        pad: String,
+        layer: LayerId,
+    },
+    PadOutsideOutline {
+        pad: String,
+        position: Point,
+    },
+    InvalidPadShape {
+        pad: String,
+        reason: &'static str,
+    },
+    InvalidPadDrill {
+        pad: String,
+        drill: Nm,
+    },
+    InvalidPadRotation {
+        pad: String,
+        rotation_mdeg: i32,
+    },
+
+    // Keepouts
+    EmptyKeepoutLayers {
+        keepout: String,
+    },
+    UnknownKeepoutLayer {
+        keepout: String,
+        layer: LayerId,
+    },
+    InvalidKeepoutRect {
+        keepout: String,
+        width: Nm,
+        height: Nm,
+    },
+    KeepoutRectDoesNotEnclosePolygon {
+        keepout: String,
+    },
+
+    // Zones
+    UnknownZoneNet {
+        index: usize,
+        net: NetId,
+    },
+    UnknownZoneLayer {
+        index: usize,
+        layer: LayerId,
+    },
+    InvalidZoneClearance {
+        index: usize,
+        clearance: Nm,
+    },
+}
 
 impl fmt::Display for BoardValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid board: {}", self.0)
+        match self {
+            Self::EmptyLayers => write!(f, "board must have at least one copper layer"),
+            Self::TooManyLayers { count } => write!(
+                f,
+                "board has {count} copper layers, exceeding maximum of {}",
+                u8::MAX
+            ),
+            Self::DuplicateLayerId { layer } => write!(f, "duplicate copper layer id {layer}"),
+            Self::UnsortedLayerIds { prev, current } => write!(
+                f,
+                "copper layers must be in strictly increasing stackup order (found {current} after {prev})"
+            ),
+            Self::InvalidOutline { width, height } => write!(
+                f,
+                "board outline must have positive width and height (got {width} x {height})"
+            ),
+            Self::OutlineDoesNotEnclosePolygon => {
+                write!(
+                    f,
+                    "board outline bounding box does not enclose outline_polygon"
+                )
+            }
+            Self::DegeneratePolygon {
+                subject,
+                vertex_count,
+            } => write!(
+                f,
+                "polygon '{subject}' is degenerate (vertices: {vertex_count}, requires >= 3 vertices and non-zero area)"
+            ),
+            Self::InvalidDesignRule { field, value } => {
+                write!(f, "design rule '{field}' has invalid value {value}")
+            }
+            Self::ViaDrillNotSmallerThanDiameter {
+                via_drill,
+                via_diameter,
+            } => write!(
+                f,
+                "via drill ({via_drill}) must be strictly smaller than via diameter ({via_diameter})"
+            ),
+            Self::DuplicateNetId { net } => write!(f, "duplicate net id {net}"),
+            Self::InvalidNetRule {
+                net,
+                net_name,
+                field,
+                value,
+            } => write!(
+                f,
+                "net {net} ('{net_name}') rule override '{field}' has invalid value {value}"
+            ),
+            Self::DuplicatePadId { pad } => write!(f, "duplicate pad id {pad}"),
+            Self::UnknownPadNet { pad, net } => {
+                write!(f, "pad '{pad}' references unknown net {net}")
+            }
+            Self::EmptyPadLayers { pad } => write!(f, "pad '{pad}' has an empty layer set"),
+            Self::UnknownPadLayer { pad, layer } => {
+                write!(f, "pad '{pad}' references unknown layer {layer}")
+            }
+            Self::PadOutsideOutline { pad, position } => write!(
+                f,
+                "pad '{pad}' at ({}, {}) lies outside board outline",
+                position.x, position.y
+            ),
+            Self::InvalidPadShape { pad, reason } => {
+                write!(f, "pad '{pad}' has invalid shape: {reason}")
+            }
+            Self::InvalidPadDrill { pad, drill } => {
+                write!(f, "pad '{pad}' drill must be positive (got {drill})")
+            }
+            Self::InvalidPadRotation { pad, rotation_mdeg } => write!(
+                f,
+                "pad '{pad}' rotation {rotation_mdeg} mdeg is outside [0, 360000)"
+            ),
+            Self::EmptyKeepoutLayers { keepout } => {
+                write!(f, "keepout '{keepout}' has an empty layer set")
+            }
+            Self::UnknownKeepoutLayer { keepout, layer } => {
+                write!(f, "keepout '{keepout}' references unknown layer {layer}")
+            }
+            Self::InvalidKeepoutRect {
+                keepout,
+                width,
+                height,
+            } => write!(
+                f,
+                "keepout '{keepout}' rect must have positive width and height (got {width} x {height})"
+            ),
+            Self::KeepoutRectDoesNotEnclosePolygon { keepout } => {
+                write!(f, "keepout '{keepout}' rect does not enclose its polygon")
+            }
+            Self::UnknownZoneNet { index, net } => {
+                write!(f, "zone outline #{index} references unknown net {net}")
+            }
+            Self::UnknownZoneLayer { index, layer } => {
+                write!(f, "zone outline #{index} references unknown layer {layer}")
+            }
+            Self::InvalidZoneClearance { index, clearance } => write!(
+                f,
+                "zone outline #{index} clearance must be non-negative (got {clearance})"
+            ),
+        }
     }
 }
 
@@ -269,6 +484,11 @@ impl Board {
     }
 
     pub fn net(&self, id: NetId) -> Option<&Net> {
+        if let Some(idx) = id.0.checked_sub(1)
+            && let Some(net) = self.nets.get(idx as usize).filter(|n| n.id == id)
+        {
+            return Some(net);
+        }
         self.nets.iter().find(|n| n.id == id)
     }
 
@@ -318,58 +538,384 @@ impl Board {
     }
 
     /// Validate structural invariants on the board before routing.
+    ///
+    /// Runs fail-fast in `O(L + N + P + K + Z)` linear time over layers, nets,
+    /// pads, keepouts, and zone outlines, enforcing:
+    ///
+    /// - **Layers**: non-empty, at most `u8::MAX` layers, with unique `LayerId`s
+    ///   in strictly increasing stackup order.
+    /// - **Outline & polygons**: positive `outline` dimensions; `outline_polygon`,
+    ///   `cutouts`, `keepout.polygon`, and `zone.outline` each have `>= 3` vertices
+    ///   and non-zero exact `i128` shoelace area; `outline` encloses
+    ///   `outline_polygon.bbox()`, and each `keepout.rect` has positive dimensions
+    ///   and encloses its `keepout.polygon.bbox()`.
+    /// - **Design rules & per-net overrides**: positive `trace_width`,
+    ///   `via_diameter`, and `via_drill` with `via_drill < via_diameter`;
+    ///   non-negative `clearance` and `edge_clearance`; unique `NetId`s with
+    ///   positive optional `trace_width` and non-negative optional `clearance`
+    ///   (neckdown overrides smaller than global defaults are permitted).
+    /// - **Pads**: unique `PadId`s, valid `net` and non-empty `layers` references,
+    ///   positive shape dimensions (with `0 <= corner_radius <= min(w, h) / 2` for
+    ///   `RoundRect`), positive optional `drill` (allowing NPTH `drill == diameter`),
+    ///   and `0 <= rotation_mdeg < 360_000`.
+    /// - **Keepouts & zone outlines**: non-empty valid layer references on keepouts,
+    ///   valid net and layer references and non-negative clearance on zone outlines.
+    ///
+    /// # Pad containment (ADR-0001)
+    ///
+    /// Pad positions are validated against the axis-aligned **Board Outline**
+    /// bounding box (`self.outline.contains_point(pad.position)`), not strict
+    /// **Board Substrate** containment (`self.contains_point(pad.position)`).
+    /// This preserves the routing grid coordinate frame without rejecting real-world
+    /// KiCad boards containing castellated edge pads, overhanging shield tabs, or
+    /// NPTH mounting holes centered inside `Edge.Cuts` cutouts. Callers requiring
+    /// strict substrate containment should check [`Board::contains_point`] directly.
     pub fn validate(&self) -> Result<(), BoardValidationError> {
+        // 1. Layers: non-empty, <= u8::MAX, unique, strictly increasing stackup order.
         if self.layers.is_empty() {
-            return Err(BoardValidationError(
-                "board must have at least one copper layer".into(),
-            ));
+            return Err(BoardValidationError::EmptyLayers);
         }
-        if self.outline.width() <= Nm::ZERO || self.outline.height() <= Nm::ZERO {
-            return Err(BoardValidationError(
-                "board outline must have positive width and height".into(),
-            ));
+        if self.layers.len() > u8::MAX as usize {
+            return Err(BoardValidationError::TooManyLayers {
+                count: self.layers.len(),
+            });
         }
+        let mut layer_ids = HashSet::with_capacity(self.layers.len());
+        let mut prev_layer: Option<LayerId> = None;
+        for layer in &self.layers {
+            if let Some(prev) = prev_layer {
+                match layer.id.cmp(&prev) {
+                    Ordering::Greater => {}
+                    Ordering::Equal => {
+                        return Err(BoardValidationError::DuplicateLayerId { layer: layer.id });
+                    }
+                    Ordering::Less => {
+                        return Err(if layer_ids.contains(&layer.id) {
+                            BoardValidationError::DuplicateLayerId { layer: layer.id }
+                        } else {
+                            BoardValidationError::UnsortedLayerIds {
+                                prev,
+                                current: layer.id,
+                            }
+                        });
+                    }
+                }
+            }
+            layer_ids.insert(layer.id);
+            prev_layer = Some(layer.id);
+        }
+
+        // 2. Board outline, outline_polygon, and cutouts.
+        let outline_w = self.outline.width();
+        let outline_h = self.outline.height();
+        if outline_w <= Nm::ZERO || outline_h <= Nm::ZERO {
+            return Err(BoardValidationError::InvalidOutline {
+                width: outline_w,
+                height: outline_h,
+            });
+        }
+        if let Some(poly) = &self.outline_polygon {
+            validate_polygon(poly, || "outline_polygon".to_string())?;
+            if let Some(bbox) = poly.bbox()
+                && !self.outline.contains_rect(bbox)
+            {
+                return Err(BoardValidationError::OutlineDoesNotEnclosePolygon);
+            }
+        }
+        for (i, cutout) in self.cutouts.iter().enumerate() {
+            validate_polygon(cutout, || format!("cutout[{i}]"))?;
+        }
+
+        // 3. Global design rules.
         if self.rules.trace_width <= Nm::ZERO {
-            return Err(BoardValidationError(
-                "design rule trace_width must be positive".into(),
-            ));
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "trace_width",
+                value: self.rules.trace_width,
+            });
         }
         if self.rules.clearance < Nm::ZERO {
-            return Err(BoardValidationError(
-                "design rule clearance must be non-negative".into(),
-            ));
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "clearance",
+                value: self.rules.clearance,
+            });
         }
-        if self.rules.via_diameter <= Nm::ZERO || self.rules.via_drill <= Nm::ZERO {
-            return Err(BoardValidationError(
-                "via diameter and drill must be positive".into(),
-            ));
+        if self.rules.via_diameter <= Nm::ZERO {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "via_diameter",
+                value: self.rules.via_diameter,
+            });
+        }
+        if self.rules.via_drill <= Nm::ZERO {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "via_drill",
+                value: self.rules.via_drill,
+            });
         }
         if self.rules.via_drill >= self.rules.via_diameter {
-            return Err(BoardValidationError(
-                "via drill must be strictly smaller than via diameter".into(),
-            ));
+            return Err(BoardValidationError::ViaDrillNotSmallerThanDiameter {
+                via_drill: self.rules.via_drill,
+                via_diameter: self.rules.via_diameter,
+            });
         }
-        for pad in &self.pads {
-            if let Some(net_id) = pad.net
-                && self.net(net_id).is_none()
+        if self.rules.edge_clearance < Nm::ZERO {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "edge_clearance",
+                value: self.rules.edge_clearance,
+            });
+        }
+
+        // 4. Nets: unique NetId and valid per-net rule overrides.
+        let mut net_ids = HashSet::with_capacity(self.nets.len());
+        for net in &self.nets {
+            if !net_ids.insert(net.id) {
+                return Err(BoardValidationError::DuplicateNetId { net: net.id });
+            }
+            if let Some(w) = net.trace_width
+                && w <= Nm::ZERO
             {
-                return Err(BoardValidationError(format!(
-                    "pad {} references unknown net {}",
-                    pad.name, net_id
-                )));
+                return Err(BoardValidationError::InvalidNetRule {
+                    net: net.id,
+                    net_name: net.name.clone(),
+                    field: "trace_width",
+                    value: w,
+                });
+            }
+            if let Some(c) = net.clearance
+                && c < Nm::ZERO
+            {
+                return Err(BoardValidationError::InvalidNetRule {
+                    net: net.id,
+                    net_name: net.name.clone(),
+                    field: "clearance",
+                    value: c,
+                });
+            }
+        }
+
+        // 5. Pads: unique PadId, referential integrity, outline containment, shape/drill/rotation.
+        let mut pad_ids = HashSet::with_capacity(self.pads.len());
+        for pad in &self.pads {
+            if !pad_ids.insert(pad.id) {
+                return Err(BoardValidationError::DuplicatePadId { pad: pad.id });
+            }
+            if let Some(net_id) = pad.net
+                && !net_ids.contains(&net_id)
+            {
+                return Err(BoardValidationError::UnknownPadNet {
+                    pad: pad.name.clone(),
+                    net: net_id,
+                });
+            }
+            if let Err(err) = validate_layer_set(&pad.layers, &layer_ids) {
+                return Err(match err {
+                    LayerSetError::Empty => BoardValidationError::EmptyPadLayers {
+                        pad: pad.name.clone(),
+                    },
+                    LayerSetError::Unknown(layer) => BoardValidationError::UnknownPadLayer {
+                        pad: pad.name.clone(),
+                        layer,
+                    },
+                });
             }
             if !self.outline.contains_point(pad.position) {
-                return Err(BoardValidationError(format!(
-                    "pad {} lies outside board outline",
-                    pad.name
-                )));
+                return Err(BoardValidationError::PadOutsideOutline {
+                    pad: pad.name.clone(),
+                    position: pad.position,
+                });
+            }
+            validate_pad_shape(pad)?;
+            if let Some(drill) = pad.drill
+                && drill <= Nm::ZERO
+            {
+                return Err(BoardValidationError::InvalidPadDrill {
+                    pad: pad.name.clone(),
+                    drill,
+                });
+            }
+            if !(0..360_000).contains(&pad.rotation_mdeg) {
+                return Err(BoardValidationError::InvalidPadRotation {
+                    pad: pad.name.clone(),
+                    rotation_mdeg: pad.rotation_mdeg,
+                });
             }
         }
+
+        // 6. Keepouts: layer references, positive rect, polygon validity & rect enclosure.
+        for keepout in &self.keepouts {
+            if let Err(err) = validate_layer_set(&keepout.layers, &layer_ids) {
+                return Err(match err {
+                    LayerSetError::Empty => BoardValidationError::EmptyKeepoutLayers {
+                        keepout: keepout.name.clone(),
+                    },
+                    LayerSetError::Unknown(layer) => BoardValidationError::UnknownKeepoutLayer {
+                        keepout: keepout.name.clone(),
+                        layer,
+                    },
+                });
+            }
+            let kw = keepout.rect.width();
+            let kh = keepout.rect.height();
+            if kw <= Nm::ZERO || kh <= Nm::ZERO {
+                return Err(BoardValidationError::InvalidKeepoutRect {
+                    keepout: keepout.name.clone(),
+                    width: kw,
+                    height: kh,
+                });
+            }
+            if let Some(poly) = &keepout.polygon {
+                validate_polygon(poly, || format!("keepout '{}'", keepout.name))?;
+                if let Some(bbox) = poly.bbox()
+                    && !keepout.rect.contains_rect(bbox)
+                {
+                    return Err(BoardValidationError::KeepoutRectDoesNotEnclosePolygon {
+                        keepout: keepout.name.clone(),
+                    });
+                }
+            }
+        }
+
+        // 7. Zone outlines: net & layer references, non-negative clearance, non-degenerate polygon.
+        for (index, zone) in self.zones.iter().enumerate() {
+            if !net_ids.contains(&zone.net) {
+                return Err(BoardValidationError::UnknownZoneNet {
+                    index,
+                    net: zone.net,
+                });
+            }
+            if !layer_ids.contains(&zone.layer) {
+                return Err(BoardValidationError::UnknownZoneLayer {
+                    index,
+                    layer: zone.layer,
+                });
+            }
+            if zone.clearance < Nm::ZERO {
+                return Err(BoardValidationError::InvalidZoneClearance {
+                    index,
+                    clearance: zone.clearance,
+                });
+            }
+            validate_polygon(&zone.outline, || format!("zone[{index}]"))?;
+        }
+
         Ok(())
     }
 }
 
+enum LayerSetError {
+    Empty,
+    Unknown(LayerId),
+}
+
+fn validate_layer_set(
+    layers: &LayerSet,
+    valid_layers: &HashSet<LayerId>,
+) -> Result<(), LayerSetError> {
+    match layers {
+        LayerSet::All => Ok(()),
+        LayerSet::Single(layer) => {
+            if valid_layers.contains(layer) {
+                Ok(())
+            } else {
+                Err(LayerSetError::Unknown(*layer))
+            }
+        }
+        LayerSet::Some(list) => {
+            if list.is_empty() {
+                return Err(LayerSetError::Empty);
+            }
+            for &layer in list {
+                if !valid_layers.contains(&layer) {
+                    return Err(LayerSetError::Unknown(layer));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_polygon(
+    poly: &Polygon,
+    subject: impl FnOnce() -> String,
+) -> Result<(), BoardValidationError> {
+    if poly.vertices.len() < 3 || poly.twice_signed_area_i128() == 0 {
+        return Err(BoardValidationError::DegeneratePolygon {
+            subject: subject(),
+            vertex_count: poly.vertices.len(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_pad_shape(pad: &Pad) -> Result<(), BoardValidationError> {
+    let err = |reason: &'static str| BoardValidationError::InvalidPadShape {
+        pad: pad.name.clone(),
+        reason,
+    };
+    match pad.shape {
+        PadShape::Circle { diameter } => {
+            if diameter <= Nm::ZERO {
+                return Err(err("circle diameter must be positive"));
+            }
+        }
+        PadShape::Rect { width, height } => {
+            if width <= Nm::ZERO || height <= Nm::ZERO {
+                return Err(err("rect width and height must be positive"));
+            }
+        }
+        PadShape::Oval { width, height } => {
+            if width <= Nm::ZERO || height <= Nm::ZERO {
+                return Err(err("oval width and height must be positive"));
+            }
+        }
+        PadShape::RoundRect {
+            width,
+            height,
+            corner_radius,
+        } => {
+            if width <= Nm::ZERO || height <= Nm::ZERO {
+                return Err(err("roundrect width and height must be positive"));
+            }
+            if corner_radius < Nm::ZERO {
+                return Err(err("roundrect corner_radius must be non-negative"));
+            }
+            if corner_radius.0 > width.min(height).0 / 2 {
+                return Err(err(
+                    "roundrect corner_radius exceeds half of min(width, height)",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fluent builder for constructing synthetic or programmatic `Board` fixtures.
+///
+/// # Examples
+///
+/// ```
+/// use pcb_core::{BoardBuilder, LayerId, Nm, Point, Rect};
+///
+/// let mut builder = BoardBuilder::new("minimal", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+/// let sig = builder.add_net("SIG1");
+/// builder.add_smd_circle_pad(
+///     "U1.1",
+///     Point::mm(4.0, 5.0),
+///     Nm::from_mm(1.0),
+///     LayerId::TOP,
+///     Some(sig),
+/// );
+/// builder.add_smd_circle_pad(
+///     "U2.1",
+///     Point::mm(16.0, 5.0),
+///     Nm::from_mm(1.0),
+///     LayerId::TOP,
+///     Some(sig),
+/// );
+///
+/// let board = builder.build();
+/// assert_eq!(board.layer_count(), 2);
+/// assert!(board.validate().is_ok());
+/// ```
 #[derive(Clone, Debug)]
 pub struct BoardBuilder {
     name: String,
@@ -468,7 +1014,7 @@ impl BoardBuilder {
     }
 
     /// Add a pad with full geometry, rotation, layers, and optional drill.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn add_pad(
         &mut self,
         name: impl Into<String>,
@@ -565,7 +1111,12 @@ impl BoardBuilder {
     }
 
     /// Add a polygonal keepout zone.
-    pub fn add_polygon_keepout(&mut self, name: impl Into<String>, poly: Polygon, layers: LayerSet) {
+    pub fn add_polygon_keepout(
+        &mut self,
+        name: impl Into<String>,
+        poly: Polygon,
+        layers: LayerSet,
+    ) {
         if let Some(rect) = poly.bbox() {
             let polygon = if poly.is_axis_aligned_rect(1_000).is_some() {
                 None
@@ -635,17 +1186,1084 @@ mod tests {
         assert!(board.validate().is_ok());
     }
 
-    #[test]
-    fn validation_catches_out_of_bounds_pad() {
-        let mut b = Board::builder("bad", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+    fn minimal_valid_board() -> Board {
+        let mut b = Board::builder("valid", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
         let n1 = b.add_net("SIG1");
         b.add_smd_circle_pad(
-            "P1",
-            Point::mm(15.0, 5.0),
+            "U1.1",
+            Point::mm(4.0, 5.0),
             Nm::from_mm(1.0),
             LayerId::TOP,
             Some(n1),
         );
-        assert!(b.build().validate().is_err());
+        b.build()
+    }
+
+    fn triangle(a: Point, b: Point, c: Point) -> Polygon {
+        Polygon::new(vec![a, b, c])
+    }
+
+    #[test]
+    fn validation_catches_out_of_bounds_pad() {
+        let mut b = Board::builder("bad", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let n1 = b.add_net("SIG1");
+        let pos = Point::mm(15.0, 5.0);
+        b.add_smd_circle_pad("P1", pos, Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        assert_eq!(
+            b.build().validate(),
+            Err(BoardValidationError::PadOutsideOutline {
+                pad: "P1".into(),
+                position: pos,
+            })
+        );
+    }
+
+    #[test]
+    fn validation_layer_invariants() {
+        // Empty layers.
+        let mut board = minimal_valid_board();
+        board.layers.clear();
+        assert_eq!(board.validate(), Err(BoardValidationError::EmptyLayers));
+
+        // Exactly u8::MAX (255) unique sorted layers is valid.
+        let mut board = minimal_valid_board();
+        board.layers = (0..u8::MAX)
+            .map(|i| Layer::new(LayerId(i), format!("L{i}")))
+            .collect();
+        assert_eq!(board.validate(), Ok(()));
+
+        // More than u8::MAX (256) layers is rejected.
+        let mut board = minimal_valid_board();
+        board.layers = (0..=u8::MAX)
+            .map(|i| Layer::new(LayerId(i), format!("L{i}")))
+            .collect();
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::TooManyLayers { count: 256 })
+        );
+
+        // Adjacent duplicate LayerId.
+        let mut board = minimal_valid_board();
+        board.layers = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(0), "Dup.Cu"),
+        ];
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DuplicateLayerId { layer: LayerId(0) })
+        );
+
+        // Non-adjacent duplicate LayerId (0, 2, 0).
+        let mut board = minimal_valid_board();
+        board.layers = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(2), "In1.Cu"),
+            Layer::new(LayerId(0), "Dup.Cu"),
+        ];
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DuplicateLayerId { layer: LayerId(0) })
+        );
+
+        // Unsorted LayerIds (1, 0).
+        let mut board = minimal_valid_board();
+        board.layers = vec![
+            Layer::new(LayerId(1), "B.Cu"),
+            Layer::new(LayerId(0), "F.Cu"),
+        ];
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::UnsortedLayerIds {
+                prev: LayerId(1),
+                current: LayerId(0),
+            })
+        );
+
+        // Unsorted LayerIds in middle (0, 3, 1).
+        let mut board = minimal_valid_board();
+        board.layers = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(3), "B.Cu"),
+            Layer::new(LayerId(1), "In1.Cu"),
+        ];
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::UnsortedLayerIds {
+                prev: LayerId(3),
+                current: LayerId(1),
+            })
+        );
+    }
+
+    #[test]
+    fn validation_outline_polygon_and_cutout_invariants() {
+        // Zero and inverted outline width/height.
+        for (min, max) in [
+            (Point::nm(0, 0), Point::nm(0, 10)),
+            (Point::nm(0, 0), Point::nm(10, 0)),
+            (Point::nm(10, 0), Point::nm(5, 10)),
+            (Point::nm(0, 10), Point::nm(10, 5)),
+        ] {
+            let mut board = minimal_valid_board();
+            board.pads.clear();
+            board.outline = Rect { min, max };
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::InvalidOutline {
+                    width: board.outline.width(),
+                    height: board.outline.height(),
+                })
+            );
+        }
+
+        // Valid 3-vertex outline_polygon and 4-vertex cutout.
+        let mut board = minimal_valid_board();
+        board.outline_polygon = Some(triangle(
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(0.0, 10.0),
+        ));
+        board
+            .cutouts
+            .push(Polygon::from_rect(Rect::from_mm(2.0, 2.0, 4.0, 4.0)));
+        // Pad inside outline bbox (and outside triangle / inside cutout) is valid per ADR-0001.
+        board.pads[0].position = Point::mm(19.0, 9.0);
+        assert!(!board.contains_point(board.pads[0].position));
+        assert_eq!(board.validate(), Ok(()));
+
+        // outline_polygon with < 3 vertices.
+        let mut board = minimal_valid_board();
+        board.outline_polygon = Some(Polygon::new(vec![Point::mm(0.0, 0.0), Point::mm(5.0, 0.0)]));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DegeneratePolygon {
+                subject: "outline_polygon".into(),
+                vertex_count: 2,
+            })
+        );
+
+        // outline_polygon with >= 3 collinear vertices at large coordinates (exact i128).
+        let base: i64 = 1_000_000_000_000_000;
+        let mut board = minimal_valid_board();
+        board.pads.clear();
+        board.outline = Rect::new(Point::nm(base, base), Point::nm(base + 100, base + 100));
+        board.outline_polygon = Some(Polygon::new(vec![
+            Point::nm(base, base),
+            Point::nm(base + 3, base + 6),
+            Point::nm(base + 7, base + 14),
+        ]));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DegeneratePolygon {
+                subject: "outline_polygon".into(),
+                vertex_count: 3,
+            })
+        );
+
+        // outline_polygon protruding outside board.outline.
+        let mut board = minimal_valid_board();
+        board.outline_polygon = Some(triangle(
+            Point::mm(0.0, 0.0),
+            Point::mm(21.0, 0.0),
+            Point::mm(0.0, 10.0),
+        ));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::OutlineDoesNotEnclosePolygon)
+        );
+
+        // Degenerate cutout (< 3 vertices and collinear).
+        let mut board = minimal_valid_board();
+        board.cutouts.push(Polygon::new(vec![Point::mm(1.0, 1.0)]));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DegeneratePolygon {
+                subject: "cutout[0]".into(),
+                vertex_count: 1,
+            })
+        );
+
+        let mut board = minimal_valid_board();
+        board.cutouts.push(Polygon::new(vec![
+            Point::mm(1.0, 1.0),
+            Point::mm(3.0, 3.0),
+            Point::mm(5.0, 5.0),
+        ]));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DegeneratePolygon {
+                subject: "cutout[0]".into(),
+                vertex_count: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn validation_design_rule_invariants() {
+        // Zero clearance and zero edge_clearance are allowed.
+        let mut board = minimal_valid_board();
+        board.rules.clearance = Nm::ZERO;
+        board.rules.edge_clearance = Nm::ZERO;
+        assert_eq!(board.validate(), Ok(()));
+
+        // trace_width <= 0.
+        for bad in [Nm::ZERO, Nm(-1)] {
+            let mut board = minimal_valid_board();
+            board.rules.trace_width = bad;
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::InvalidDesignRule {
+                    field: "trace_width",
+                    value: bad,
+                })
+            );
+        }
+
+        // clearance < 0.
+        let mut board = minimal_valid_board();
+        board.rules.clearance = Nm(-1);
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "clearance",
+                value: Nm(-1),
+            })
+        );
+
+        // via_diameter <= 0.
+        for bad in [Nm::ZERO, Nm(-1)] {
+            let mut board = minimal_valid_board();
+            board.rules.via_diameter = bad;
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::InvalidDesignRule {
+                    field: "via_diameter",
+                    value: bad,
+                })
+            );
+        }
+
+        // via_drill <= 0.
+        for bad in [Nm::ZERO, Nm(-1)] {
+            let mut board = minimal_valid_board();
+            board.rules.via_drill = bad;
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::InvalidDesignRule {
+                    field: "via_drill",
+                    value: bad,
+                })
+            );
+        }
+
+        // via_drill >= via_diameter (both equal and strictly greater).
+        for drill in [board.rules.via_diameter, board.rules.via_diameter + Nm(1)] {
+            let mut board = minimal_valid_board();
+            board.rules.via_drill = drill;
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::ViaDrillNotSmallerThanDiameter {
+                    via_drill: drill,
+                    via_diameter: board.rules.via_diameter,
+                })
+            );
+        }
+
+        // edge_clearance < 0.
+        let mut board = minimal_valid_board();
+        board.rules.edge_clearance = Nm(-1);
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "edge_clearance",
+                value: Nm(-1),
+            })
+        );
+    }
+
+    #[test]
+    fn validation_net_invariants_and_neckdown_overrides() {
+        // Neckdown overrides smaller than global defaults and zero clearance are allowed.
+        let mut board = minimal_valid_board();
+        board.nets[0].trace_width = Some(Nm::from_um(100));
+        board.nets[0].clearance = Some(Nm::ZERO);
+        assert_eq!(board.validate(), Ok(()));
+
+        // Duplicate NetId.
+        let mut board = minimal_valid_board();
+        board.nets.push(Net::new(NetId(1), "DUP"));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DuplicateNetId { net: NetId(1) })
+        );
+
+        // Per-net trace_width <= 0.
+        for bad in [Nm::ZERO, Nm(-1)] {
+            let mut board = minimal_valid_board();
+            board.nets[0].trace_width = Some(bad);
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::InvalidNetRule {
+                    net: NetId(1),
+                    net_name: "SIG1".into(),
+                    field: "trace_width",
+                    value: bad,
+                })
+            );
+        }
+
+        // Per-net clearance < 0.
+        let mut board = minimal_valid_board();
+        board.nets[0].clearance = Some(Nm(-1));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidNetRule {
+                net: NetId(1),
+                net_name: "SIG1".into(),
+                field: "clearance",
+                value: Nm(-1),
+            })
+        );
+    }
+
+    #[test]
+    fn validation_pad_invariants_npth_and_shapes() {
+        // Duplicate PadId.
+        let mut board = minimal_valid_board();
+        let dup = board.pads[0].clone();
+        board.pads.push(dup);
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DuplicatePadId { pad: PadId(1) })
+        );
+
+        // Unknown pad net.
+        let mut board = minimal_valid_board();
+        board.pads[0].net = Some(NetId(99));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::UnknownPadNet {
+                pad: "U1.1".into(),
+                net: NetId(99),
+            })
+        );
+
+        // Empty pad LayerSet::Some.
+        let mut board = minimal_valid_board();
+        board.pads[0].layers = LayerSet::Some(vec![]);
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::EmptyPadLayers { pad: "U1.1".into() })
+        );
+
+        // Unknown pad layer in Single and Some.
+        for layers in [
+            LayerSet::Single(LayerId(5)),
+            LayerSet::Some(vec![LayerId::TOP, LayerId(5)]),
+        ] {
+            let mut board = minimal_valid_board();
+            board.pads[0].layers = layers;
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::UnknownPadLayer {
+                    pad: "U1.1".into(),
+                    layer: LayerId(5),
+                })
+            );
+        }
+
+        // Valid LayerSet::Some and LayerSet::All.
+        for layers in [
+            LayerSet::Some(vec![LayerId::TOP, LayerId::BOTTOM]),
+            LayerSet::All,
+        ] {
+            let mut board = minimal_valid_board();
+            board.pads[0].layers = layers;
+            assert_eq!(board.validate(), Ok(()));
+        }
+
+        // Invalid pad shapes across all PadShape variants (both zero and negative dimensions).
+        let invalid_shapes = [
+            PadShape::Circle { diameter: Nm::ZERO },
+            PadShape::Circle { diameter: Nm(-1) },
+            PadShape::Rect {
+                width: Nm::ZERO,
+                height: Nm(100),
+            },
+            PadShape::Rect {
+                width: Nm(-1),
+                height: Nm(100),
+            },
+            PadShape::Rect {
+                width: Nm(100),
+                height: Nm::ZERO,
+            },
+            PadShape::Rect {
+                width: Nm(100),
+                height: Nm(-1),
+            },
+            PadShape::Oval {
+                width: Nm::ZERO,
+                height: Nm(100),
+            },
+            PadShape::Oval {
+                width: Nm(-1),
+                height: Nm(100),
+            },
+            PadShape::Oval {
+                width: Nm(100),
+                height: Nm::ZERO,
+            },
+            PadShape::Oval {
+                width: Nm(100),
+                height: Nm(-1),
+            },
+            PadShape::RoundRect {
+                width: Nm::ZERO,
+                height: Nm(100),
+                corner_radius: Nm::ZERO,
+            },
+            PadShape::RoundRect {
+                width: Nm(-1),
+                height: Nm(100),
+                corner_radius: Nm::ZERO,
+            },
+            PadShape::RoundRect {
+                width: Nm(100),
+                height: Nm::ZERO,
+                corner_radius: Nm::ZERO,
+            },
+            PadShape::RoundRect {
+                width: Nm(100),
+                height: Nm(-1),
+                corner_radius: Nm::ZERO,
+            },
+            PadShape::RoundRect {
+                width: Nm(1000),
+                height: Nm(2000),
+                corner_radius: Nm(-1),
+            },
+            // corner_radius > min(w, h) / 2 for both w < h and h < w (odd and even).
+            PadShape::RoundRect {
+                width: Nm(1001),
+                height: Nm(2000),
+                corner_radius: Nm(501),
+            },
+            PadShape::RoundRect {
+                width: Nm(2000),
+                height: Nm(1000),
+                corner_radius: Nm(501),
+            },
+            PadShape::RoundRect {
+                width: Nm(1000),
+                height: Nm(2000),
+                corner_radius: Nm(600),
+            },
+        ];
+        for shape in invalid_shapes {
+            let mut board = minimal_valid_board();
+            board.pads[0].shape = shape;
+            assert!(
+                matches!(
+                    board.validate(),
+                    Err(BoardValidationError::InvalidPadShape { ref pad, .. }) if pad == "U1.1"
+                ),
+                "expected InvalidPadShape for {shape:?}"
+            );
+        }
+
+        // Valid RoundRect boundaries (corner_radius == 0, == min(w, h)/2 for odd/even, w<h and h<w).
+        for shape in [
+            PadShape::Rect {
+                width: Nm(1000),
+                height: Nm(2000),
+            },
+            PadShape::Oval {
+                width: Nm(1000),
+                height: Nm(2000),
+            },
+            PadShape::RoundRect {
+                width: Nm(1000),
+                height: Nm(2000),
+                corner_radius: Nm::ZERO,
+            },
+            PadShape::RoundRect {
+                width: Nm(1000),
+                height: Nm(2000),
+                corner_radius: Nm(200),
+            },
+            PadShape::RoundRect {
+                width: Nm(1001),
+                height: Nm(2000),
+                corner_radius: Nm(500),
+            },
+            PadShape::RoundRect {
+                width: Nm(2000),
+                height: Nm(1000),
+                corner_radius: Nm(500),
+            },
+        ] {
+            let mut board = minimal_valid_board();
+            board.pads[0].shape = shape;
+            assert_eq!(board.validate(), Ok(()), "expected Ok for {shape:?}");
+        }
+
+        // NPTH mounting hole (drill == diameter) is explicitly allowed.
+        let mut board = minimal_valid_board();
+        board.pads[0].net = None;
+        board.pads[0].layers = LayerSet::All;
+        board.pads[0].shape = PadShape::Circle {
+            diameter: Nm::from_mm(3.2),
+        };
+        board.pads[0].drill = Some(Nm::from_mm(3.2));
+        assert_eq!(board.validate(), Ok(()));
+
+        // Non-positive pad drill is rejected.
+        for bad in [Nm::ZERO, Nm(-1)] {
+            let mut board = minimal_valid_board();
+            board.pads[0].drill = Some(bad);
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::InvalidPadDrill {
+                    pad: "U1.1".into(),
+                    drill: bad,
+                })
+            );
+        }
+
+        // Pad rotation bounds: [0, 360_000).
+        for ok_rot in [0, 90_000, 359_999] {
+            let mut board = minimal_valid_board();
+            board.pads[0].rotation_mdeg = ok_rot;
+            assert_eq!(board.validate(), Ok(()));
+        }
+        for bad_rot in [-1, 360_000] {
+            let mut board = minimal_valid_board();
+            board.pads[0].rotation_mdeg = bad_rot;
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::InvalidPadRotation {
+                    pad: "U1.1".into(),
+                    rotation_mdeg: bad_rot,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn validation_keepout_invariants() {
+        // Valid rectangular and polygonal keepouts (All, Single, Some).
+        for layers in [
+            LayerSet::All,
+            LayerSet::Single(LayerId::TOP),
+            LayerSet::Some(vec![LayerId::TOP, LayerId::BOTTOM]),
+        ] {
+            let mut board = minimal_valid_board();
+            let poly = triangle(
+                Point::mm(6.0, 2.0),
+                Point::mm(10.0, 2.0),
+                Point::mm(6.0, 6.0),
+            );
+            board.keepouts.push(Keepout {
+                name: "KO1".into(),
+                rect: poly.bbox().unwrap(),
+                polygon: Some(poly),
+                layers,
+            });
+            assert_eq!(board.validate(), Ok(()));
+        }
+
+        // Empty keepout LayerSet::Some.
+        let mut board = minimal_valid_board();
+        board.keepouts.push(Keepout {
+            name: "KO_EMPTY".into(),
+            rect: Rect::from_mm(6.0, 2.0, 10.0, 6.0),
+            polygon: None,
+            layers: LayerSet::Some(vec![]),
+        });
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::EmptyKeepoutLayers {
+                keepout: "KO_EMPTY".into(),
+            })
+        );
+
+        // Unknown keepout layer (Single and Some).
+        for layers in [
+            LayerSet::Single(LayerId(9)),
+            LayerSet::Some(vec![LayerId::TOP, LayerId(9)]),
+        ] {
+            let mut board = minimal_valid_board();
+            board.keepouts.push(Keepout {
+                name: "KO_UNK".into(),
+                rect: Rect::from_mm(6.0, 2.0, 10.0, 6.0),
+                polygon: None,
+                layers,
+            });
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::UnknownKeepoutLayer {
+                    keepout: "KO_UNK".into(),
+                    layer: LayerId(9),
+                })
+            );
+        }
+
+        // Non-positive keepout rect (zero and inverted width/height).
+        for (min, max) in [
+            (Point::nm(0, 0), Point::nm(0, 10)),
+            (Point::nm(0, 0), Point::nm(10, 0)),
+            (Point::nm(10, 0), Point::nm(5, 10)),
+            (Point::nm(0, 10), Point::nm(10, 5)),
+        ] {
+            let mut board = minimal_valid_board();
+            let rect = Rect { min, max };
+            board.keepouts.push(Keepout {
+                name: "KO_BAD_RECT".into(),
+                rect,
+                polygon: None,
+                layers: LayerSet::All,
+            });
+            assert_eq!(
+                board.validate(),
+                Err(BoardValidationError::InvalidKeepoutRect {
+                    keepout: "KO_BAD_RECT".into(),
+                    width: rect.width(),
+                    height: rect.height(),
+                })
+            );
+        }
+
+        // Degenerate keepout polygon.
+        let mut board = minimal_valid_board();
+        board.keepouts.push(Keepout {
+            name: "KO_DEGEN".into(),
+            rect: Rect::from_mm(6.0, 2.0, 10.0, 6.0),
+            polygon: Some(Polygon::new(vec![
+                Point::mm(6.0, 2.0),
+                Point::mm(8.0, 4.0),
+                Point::mm(10.0, 6.0),
+            ])),
+            layers: LayerSet::All,
+        });
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DegeneratePolygon {
+                subject: "keepout 'KO_DEGEN'".into(),
+                vertex_count: 3,
+            })
+        );
+
+        // Keepout rect does not enclose polygon bbox.
+        let mut board = minimal_valid_board();
+        board.keepouts.push(Keepout {
+            name: "KO_MISMATCH".into(),
+            rect: Rect::from_mm(6.0, 2.0, 9.0, 6.0),
+            polygon: Some(triangle(
+                Point::mm(6.0, 2.0),
+                Point::mm(10.0, 2.0),
+                Point::mm(6.0, 6.0),
+            )),
+            layers: LayerSet::All,
+        });
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::KeepoutRectDoesNotEnclosePolygon {
+                keepout: "KO_MISMATCH".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn validation_zone_invariants() {
+        let valid_poly = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 9.0));
+
+        // Valid zone with zero clearance is allowed.
+        let mut board = minimal_valid_board();
+        board.zones.push(ZoneOutline {
+            net: NetId(1),
+            layer: LayerId::BOTTOM,
+            outline: valid_poly.clone(),
+            clearance: Nm::ZERO,
+        });
+        assert_eq!(board.validate(), Ok(()));
+
+        // Unknown zone net.
+        let mut board = minimal_valid_board();
+        board.zones.push(ZoneOutline {
+            net: NetId(42),
+            layer: LayerId::BOTTOM,
+            outline: valid_poly.clone(),
+            clearance: Nm::from_um(200),
+        });
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::UnknownZoneNet {
+                index: 0,
+                net: NetId(42),
+            })
+        );
+
+        // Unknown zone layer.
+        let mut board = minimal_valid_board();
+        board.zones.push(ZoneOutline {
+            net: NetId(1),
+            layer: LayerId(7),
+            outline: valid_poly.clone(),
+            clearance: Nm::from_um(200),
+        });
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::UnknownZoneLayer {
+                index: 0,
+                layer: LayerId(7),
+            })
+        );
+
+        // Negative zone clearance.
+        let mut board = minimal_valid_board();
+        board.zones.push(ZoneOutline {
+            net: NetId(1),
+            layer: LayerId::BOTTOM,
+            outline: valid_poly,
+            clearance: Nm(-1),
+        });
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidZoneClearance {
+                index: 0,
+                clearance: Nm(-1),
+            })
+        );
+
+        // Degenerate zone outline polygon.
+        let mut board = minimal_valid_board();
+        board.zones.push(ZoneOutline {
+            net: NetId(1),
+            layer: LayerId::BOTTOM,
+            outline: Polygon::new(vec![Point::mm(1.0, 1.0), Point::mm(5.0, 1.0)]),
+            clearance: Nm::from_um(200),
+        });
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::DegeneratePolygon {
+                subject: "zone[0]".into(),
+                vertex_count: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn validation_error_display_is_direct_and_unprefixed() {
+        let variants = [
+            BoardValidationError::EmptyLayers,
+            BoardValidationError::TooManyLayers { count: 256 },
+            BoardValidationError::DuplicateLayerId { layer: LayerId(0) },
+            BoardValidationError::UnsortedLayerIds {
+                prev: LayerId(1),
+                current: LayerId(0),
+            },
+            BoardValidationError::InvalidOutline {
+                width: Nm::ZERO,
+                height: Nm::from_mm(10.0),
+            },
+            BoardValidationError::OutlineDoesNotEnclosePolygon,
+            BoardValidationError::DegeneratePolygon {
+                subject: "outline_polygon".into(),
+                vertex_count: 2,
+            },
+            BoardValidationError::InvalidDesignRule {
+                field: "trace_width",
+                value: Nm::ZERO,
+            },
+            BoardValidationError::ViaDrillNotSmallerThanDiameter {
+                via_drill: Nm::from_mm(0.6),
+                via_diameter: Nm::from_mm(0.6),
+            },
+            BoardValidationError::DuplicateNetId { net: NetId(1) },
+            BoardValidationError::InvalidNetRule {
+                net: NetId(1),
+                net_name: "SIG1".into(),
+                field: "clearance",
+                value: Nm(-1),
+            },
+            BoardValidationError::DuplicatePadId { pad: PadId(1) },
+            BoardValidationError::UnknownPadNet {
+                pad: "U1.1".into(),
+                net: NetId(9),
+            },
+            BoardValidationError::EmptyPadLayers { pad: "U1.1".into() },
+            BoardValidationError::UnknownPadLayer {
+                pad: "U1.1".into(),
+                layer: LayerId(5),
+            },
+            BoardValidationError::PadOutsideOutline {
+                pad: "U1.1".into(),
+                position: Point::mm(30.0, 5.0),
+            },
+            BoardValidationError::InvalidPadShape {
+                pad: "U1.1".into(),
+                reason: "circle diameter must be positive",
+            },
+            BoardValidationError::InvalidPadDrill {
+                pad: "U1.1".into(),
+                drill: Nm::ZERO,
+            },
+            BoardValidationError::InvalidPadRotation {
+                pad: "U1.1".into(),
+                rotation_mdeg: 360_000,
+            },
+            BoardValidationError::EmptyKeepoutLayers {
+                keepout: "KO1".into(),
+            },
+            BoardValidationError::UnknownKeepoutLayer {
+                keepout: "KO1".into(),
+                layer: LayerId(5),
+            },
+            BoardValidationError::InvalidKeepoutRect {
+                keepout: "KO1".into(),
+                width: Nm::ZERO,
+                height: Nm::from_mm(2.0),
+            },
+            BoardValidationError::KeepoutRectDoesNotEnclosePolygon {
+                keepout: "KO1".into(),
+            },
+            BoardValidationError::UnknownZoneNet {
+                index: 0,
+                net: NetId(9),
+            },
+            BoardValidationError::UnknownZoneLayer {
+                index: 0,
+                layer: LayerId(5),
+            },
+            BoardValidationError::InvalidZoneClearance {
+                index: 0,
+                clearance: Nm(-1),
+            },
+        ];
+        for err in variants {
+            let msg = err.to_string();
+            assert!(!msg.is_empty(), "empty Display for {err:?}");
+            assert!(
+                !msg.starts_with("invalid board:"),
+                "Display should not include 'invalid board:' prefix: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn board_net_lookup_handles_dense_zero_based_sparse_out_of_order_and_missing_ids() {
+        // Dense 1-based (BoardBuilder default)
+        let mut builder = Board::builder("dense", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let n1 = builder.add_net("N1");
+        let n2 = builder.add_net("N2");
+        let n3 = builder.add_net("N3");
+        let dense = builder.build();
+        assert_eq!(dense.net(n1).map(|n| n.name.as_str()), Some("N1"));
+        assert_eq!(dense.net(n2).map(|n| n.name.as_str()), Some("N2"));
+        assert_eq!(dense.net(n3).map(|n| n.name.as_str()), Some("N3"));
+        assert_eq!(dense.net(NetId(0)), None);
+        assert_eq!(dense.net(NetId(4)), None);
+        assert_eq!(dense.net(NetId(u32::MAX)), None);
+
+        // 0-based NetIds
+        let mut zero_based = minimal_valid_board();
+        zero_based.nets = vec![Net::new(NetId(0), "ZERO"), Net::new(NetId(1), "ONE")];
+        assert_eq!(
+            zero_based.net(NetId(0)).map(|n| n.name.as_str()),
+            Some("ZERO")
+        );
+        assert_eq!(
+            zero_based.net(NetId(1)).map(|n| n.name.as_str()),
+            Some("ONE")
+        );
+        assert_eq!(zero_based.net(NetId(2)), None);
+
+        // Sparse NetIds
+        let mut sparse = minimal_valid_board();
+        sparse.nets = vec![
+            Net::new(NetId(1), "FIRST"),
+            Net::new(NetId(10), "TEN"),
+            Net::new(NetId(1000), "THOUSAND"),
+        ];
+        assert_eq!(sparse.net(NetId(1)).map(|n| n.name.as_str()), Some("FIRST"));
+        assert_eq!(sparse.net(NetId(10)).map(|n| n.name.as_str()), Some("TEN"));
+        assert_eq!(
+            sparse.net(NetId(1000)).map(|n| n.name.as_str()),
+            Some("THOUSAND")
+        );
+        assert_eq!(sparse.net(NetId(2)), None);
+        assert_eq!(sparse.net(NetId(500)), None);
+
+        // Out-of-order NetIds (fast path index points to a different NetId, must fall back)
+        let mut reordered = minimal_valid_board();
+        reordered.nets = vec![
+            Net::new(NetId(3), "THREE"),
+            Net::new(NetId(1), "ONE"),
+            Net::new(NetId(2), "TWO"),
+        ];
+        assert_eq!(
+            reordered.net(NetId(1)).map(|n| n.name.as_str()),
+            Some("ONE")
+        );
+        assert_eq!(
+            reordered.net(NetId(2)).map(|n| n.name.as_str()),
+            Some("TWO")
+        );
+        assert_eq!(
+            reordered.net(NetId(3)).map(|n| n.name.as_str()),
+            Some("THREE")
+        );
+        assert_eq!(reordered.net(NetId(4)), None);
+    }
+
+    #[test]
+    fn design_rules_default_disallows_blind_buried_vias() {
+        let rules = DesignRules::default();
+        assert!(!rules.allow_blind_buried_vias);
+        assert!(!rules.allow_via_in_pad);
+    }
+
+    #[test]
+    fn layer_set_and_pad_shape_geometry() {
+        let layers = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(1), "In1.Cu"),
+            Layer::new(LayerId(2), "B.Cu"),
+        ];
+        assert!(LayerSet::Single(LayerId(1)).contains(LayerId(1)));
+        assert!(!LayerSet::Single(LayerId(1)).contains(LayerId(0)));
+        assert!(LayerSet::All.contains(LayerId(2)));
+        assert!(LayerSet::Some(vec![LayerId(0), LayerId(2)]).contains(LayerId(2)));
+        assert!(!LayerSet::Some(vec![LayerId(0), LayerId(2)]).contains(LayerId(1)));
+
+        assert!(LayerSet::Single(LayerId(1)).intersects(&LayerSet::All, &layers));
+        assert!(!LayerSet::Single(LayerId(0)).intersects(&LayerSet::Single(LayerId(2)), &layers));
+        assert!(
+            LayerSet::Some(vec![LayerId(1)])
+                .intersects(&LayerSet::Some(vec![LayerId(1), LayerId(2)]), &layers)
+        );
+
+        let center = Point::mm(10.0, 20.0);
+        let rect_shape = PadShape::Rect {
+            width: Nm::from_mm(4.0),
+            height: Nm::from_mm(2.0),
+        };
+        assert_eq!(
+            rect_shape.bbox(center),
+            Rect::from_mm(8.0, 19.0, 12.0, 21.0)
+        );
+        // 90 deg rotation swaps width and height.
+        assert_eq!(
+            rect_shape.rotated_bbox(center, 90_000),
+            Rect::from_mm(9.0, 18.0, 11.0, 22.0)
+        );
+        // 30 deg rotation: w*cos(30) + h*sin(30) = 4*0.8660254 + 2*0.5 = 4.4641016mm,
+        // w*sin(30) + h*cos(30) = 4*0.5 + 2*0.8660254 = 3.7320508mm.
+        let r30 = rect_shape.rotated_bbox(center, 30_000);
+        assert!((r30.width().as_mm() - 4.464102).abs() < 1e-4);
+        assert!((r30.height().as_mm() - 3.732051).abs() < 1e-4);
+        // 360 deg wraps to unrotated bbox.
+        assert_eq!(
+            rect_shape.rotated_bbox(center, 360_000),
+            rect_shape.bbox(center)
+        );
+
+        // Bounding radius: sqrt(2^2 + 1^2) = sqrt(5) mm for 4x2 rect; 1.5 mm for 3 mm circle.
+        assert!((rect_shape.bounding_radius_nm() - (5.0_f64).sqrt() * 1_000_000.0).abs() < 1.0);
+        let circle = PadShape::Circle {
+            diameter: Nm::from_mm(3.0),
+        };
+        assert!((circle.bounding_radius_nm() - 1_500_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn pad_accessors_and_board_builder_helpers() {
+        let mut b = BoardBuilder::new("helpers", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let n1 = b.add_net("SIG");
+        let n2 = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.5)), Some(Nm::from_mm(0.35)));
+        assert_eq!(n1, NetId(1));
+        assert_eq!(n2, NetId(2));
+
+        let p_smd = b.add_smd_rect_pad(
+            "U1.1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            LayerId::TOP,
+            Some(n1),
+        );
+        let p_tht = b.add_tht_pad(
+            "J1.1",
+            Point::mm(10.0, 5.0),
+            Nm::from_mm(1.6),
+            Nm::from_mm(0.8),
+            Some(n2),
+        );
+        let p_rot = b.add_pad(
+            "U1.2",
+            Point::mm(4.0, 2.0),
+            PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(1.0),
+            },
+            45_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(n1),
+            None,
+        );
+        assert_eq!(p_smd, PadId(1));
+        assert_eq!(p_tht, PadId(2));
+        assert_eq!(p_rot, PadId(3));
+
+        b.add_keepout("KO1", Rect::from_mm(6.0, 1.0, 8.0, 3.0), LayerSet::All);
+        b.add_polygon_keepout(
+            "KO_TRI",
+            Polygon::new(vec![
+                Point::mm(12.0, 1.0),
+                Point::mm(15.0, 1.0),
+                Point::mm(13.0, 4.0),
+            ]),
+            LayerSet::Single(LayerId::TOP),
+        );
+        b.add_zone(
+            n2,
+            LayerId::BOTTOM,
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 9.0)),
+            Nm::from_mm(0.25),
+        );
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(16.0, 6.0, 18.0, 8.0)));
+
+        let board = b.build();
+        assert_eq!(
+            board
+                .layers
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        );
+        assert!(board.pads[0].is_smd());
+        assert!(!board.pads[1].is_smd());
+        assert!((board.pads[2].rotation_deg() - 45.0).abs() < 1e-9);
+        assert!((board.pads[2].rotation_rad() - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+        assert_eq!(board.pads[0].bbox(), Rect::from_mm(1.4, 1.7, 2.6, 2.3));
+        assert_eq!(board.keepouts.len(), 2);
+        assert!(board.keepouts[0].polygon.is_none());
+        assert!(board.keepouts[1].polygon.is_some());
+        assert_eq!(board.zones.len(), 1);
+        assert_eq!(board.effective_trace_width(n1), board.rules.trace_width);
+        assert_eq!(board.effective_trace_width(n2), Nm::from_mm(0.5));
+        assert_eq!(
+            board.effective_clearance(Some(n1), None),
+            board.rules.clearance
+        );
+        assert_eq!(
+            board.effective_clearance(Some(n1), Some(n2)),
+            Nm::from_mm(0.35)
+        );
+        assert!(board.contains_point(Point::mm(5.0, 5.0)));
+        assert!(!board.contains_point(Point::mm(17.0, 7.0))); // inside cutout
+        assert!(!board.contains_point(Point::mm(25.0, 5.0))); // outside outline
     }
 }

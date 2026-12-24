@@ -1,4 +1,4 @@
-use crate::geom::{Point, Polygon, Rect};
+use crate::geom::{Point, Polygon, Rect, Segment};
 use crate::ids::{LayerId, NetId};
 use crate::units::Nm;
 
@@ -13,6 +13,12 @@ pub struct Track {
 }
 
 impl Track {
+    /// Return this track's centerline as a `Segment`.
+    #[inline]
+    pub const fn segment(&self) -> Segment {
+        Segment::new(self.start, self.end)
+    }
+
     #[inline]
     pub fn length_nm(&self) -> f64 {
         self.start.distance_nm(self.end)
@@ -38,6 +44,25 @@ impl Via {
         let hi = self.start_layer.max(self.end_layer);
         layer >= lo && layer <= hi
     }
+
+    /// Returns `true` if this via's **Via Span** shares at least one copper layer with `other`.
+    #[inline]
+    pub fn spans_overlap(&self, other: &Via) -> bool {
+        let self_lo = self.start_layer.min(self.end_layer);
+        let self_hi = self.start_layer.max(self.end_layer);
+        let other_lo = other.start_layer.min(other.end_layer);
+        let other_hi = other.start_layer.max(other.end_layer);
+        self_lo <= other_hi && other_lo <= self_hi
+    }
+
+    /// Returns `true` if this via is a **Through-Via** spanning from `top` to `bottom`
+    /// (normalizing reversed `start_layer > end_layer` spans).
+    #[inline]
+    pub fn is_through(&self, top: LayerId, bottom: LayerId) -> bool {
+        let lo = self.start_layer.min(self.end_layer);
+        let hi = self.start_layer.max(self.end_layer);
+        (lo, hi) == (top, bottom)
+    }
 }
 
 /// A filled copper pour / plane island belonging to a net on a copper layer.
@@ -45,6 +70,9 @@ impl Via {
 pub struct FilledZone {
     pub net: NetId,
     pub layer: LayerId,
+    /// Optional per-zone minimum clearance override (e.g. from KiCad `(connect_pads (clearance c))`).
+    /// When `None`, standard board/net effective clearance rules apply.
+    pub clearance: Option<Nm>,
     /// Filled copper polygons (each polygon represents one contiguous copper island).
     pub polygons: Vec<Polygon>,
 }
@@ -136,6 +164,8 @@ impl DebugOverlay {
 pub struct RouteStats {
     pub elapsed_ms: f64,
     pub iterations: u32,
+    /// Optional estimated heap memory footprint of the router's working buffers, in bytes.
+    pub estimated_heap_bytes: Option<u64>,
     pub notes: Vec<String>,
 }
 
@@ -145,4 +175,140 @@ pub struct RouteOutput {
     pub solution: RoutingSolution,
     pub stats: RouteStats,
     pub debug: DebugOverlay,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_segment_matches_endpoints() {
+        let t = Track {
+            net: NetId(1),
+            layer: LayerId::TOP,
+            start: Point::mm(1.0, 2.0),
+            end: Point::mm(4.0, 6.0),
+            width: Nm::from_mm(0.25),
+        };
+        assert_eq!(
+            t.segment(),
+            Segment::new(Point::mm(1.0, 2.0), Point::mm(4.0, 6.0))
+        );
+        assert!((t.segment().length_nm() - t.length_nm()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn via_spans_overlap_checks_inclusive_layer_ranges() {
+        let make_via = |start: u8, end: u8| Via {
+            net: NetId(1),
+            position: Point::mm(5.0, 5.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(start),
+            end_layer: LayerId(end),
+        };
+
+        // Disjoint blind/buried spans: L0..=L1 and L2..=L3
+        let top_blind = make_via(0, 1);
+        let bot_blind = make_via(2, 3);
+        assert!(!top_blind.spans_overlap(&bot_blind));
+        assert!(!bot_blind.spans_overlap(&top_blind));
+
+        // Boundary-sharing spans: L0..=L1 and L1..=L2
+        let mid_buried = make_via(1, 2);
+        assert!(top_blind.spans_overlap(&mid_buried));
+        assert!(mid_buried.spans_overlap(&top_blind));
+        assert!(mid_buried.spans_overlap(&bot_blind));
+        assert!(bot_blind.spans_overlap(&mid_buried));
+
+        // Reversed start_layer > end_layer still normalizes properly
+        let rev_top = make_via(1, 0);
+        let rev_bot = make_via(3, 2);
+        assert!(!rev_top.spans_overlap(&rev_bot));
+        assert!(rev_top.spans_overlap(&make_via(2, 1)));
+
+        // Through-via overlaps every sub-span
+        let through = make_via(0, 3);
+        assert!(through.spans_overlap(&top_blind));
+        assert!(through.spans_overlap(&mid_buried));
+        assert!(through.spans_overlap(&bot_blind));
+        assert!(through.spans_overlap(&through));
+    }
+
+    #[test]
+    fn route_stats_default_has_no_estimated_heap_bytes() {
+        let stats = RouteStats::default();
+        assert_eq!(stats.elapsed_ms, 0.0);
+        assert_eq!(stats.iterations, 0);
+        assert_eq!(stats.estimated_heap_bytes, None);
+        assert!(stats.notes.is_empty());
+    }
+
+    #[test]
+    fn via_is_through_checks_full_stackup_and_reversed_spans() {
+        let make_via = |start: u8, end: u8| Via {
+            net: NetId(1),
+            position: Point::mm(5.0, 5.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(start),
+            end_layer: LayerId(end),
+        };
+
+        // 1-layer board (top == bottom == L0)
+        assert!(make_via(0, 0).is_through(LayerId(0), LayerId(0)));
+        assert!(!make_via(0, 1).is_through(LayerId(0), LayerId(0)));
+
+        // 2-layer board (L0..=L1)
+        assert!(make_via(0, 1).is_through(LayerId(0), LayerId(1)));
+        assert!(make_via(1, 0).is_through(LayerId(0), LayerId(1)));
+        assert!(!make_via(0, 0).is_through(LayerId(0), LayerId(1)));
+        assert!(!make_via(1, 1).is_through(LayerId(0), LayerId(1)));
+
+        // 4-layer board (L0..=L3)
+        assert!(make_via(0, 3).is_through(LayerId(0), LayerId(3)));
+        assert!(make_via(3, 0).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(0, 1).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(1, 0).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(1, 2).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(2, 1).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(2, 3).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(3, 2).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(1, 1).is_through(LayerId(0), LayerId(3)));
+    }
+
+    #[test]
+    fn via_spans_layer_and_debug_overlay() {
+        let buried = Via {
+            net: NetId(1),
+            position: Point::mm(1.0, 1.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(2),
+            end_layer: LayerId(1),
+        };
+        assert!(!buried.spans_layer(LayerId(0)));
+        assert!(buried.spans_layer(LayerId(1)));
+        assert!(buried.spans_layer(LayerId(2)));
+        assert!(!buried.spans_layer(LayerId(3)));
+
+        let mut overlay = DebugOverlay::new();
+        assert!(overlay.is_empty());
+
+        // Empty layer must not be pushed.
+        overlay.push_layer(DebugLayer::new("empty"));
+        assert!(overlay.layers.is_empty());
+        assert!(overlay.is_empty());
+
+        let mut layer = DebugLayer::new("congestion");
+        layer.primitives.push(DebugPrimitive::Circle {
+            center: Point::nm(0, 0),
+            radius: Nm(100),
+            color: "#fff".to_string(),
+            opacity: 0.5,
+        });
+        overlay.push_layer(layer);
+        assert_eq!(overlay.layers.len(), 1);
+        assert!(!overlay.is_empty());
+    }
 }

@@ -110,10 +110,34 @@ pub fn multi_pin_net() -> Scenario {
     let clk = b.add_net("CLK");
     let data = b.add_net("DATA");
 
-    b.add_smd_circle_pad("C1", Point::mm(3.0, 9.0), Nm::from_mm(1.0), LayerId::TOP, Some(clk));
-    b.add_smd_circle_pad("C2", Point::mm(12.0, 15.0), Nm::from_mm(1.0), LayerId::TOP, Some(clk));
-    b.add_smd_circle_pad("C3", Point::mm(12.0, 3.0), Nm::from_mm(1.0), LayerId::TOP, Some(clk));
-    b.add_smd_circle_pad("C4", Point::mm(21.0, 9.0), Nm::from_mm(1.0), LayerId::TOP, Some(clk));
+    b.add_smd_circle_pad(
+        "C1",
+        Point::mm(3.0, 9.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(clk),
+    );
+    b.add_smd_circle_pad(
+        "C2",
+        Point::mm(12.0, 15.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(clk),
+    );
+    b.add_smd_circle_pad(
+        "C3",
+        Point::mm(12.0, 3.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(clk),
+    );
+    b.add_smd_circle_pad(
+        "C4",
+        Point::mm(21.0, 9.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(clk),
+    );
 
     b.add_smd_rect_pad(
         "D1",
@@ -188,14 +212,46 @@ pub fn tight_channel() -> Scenario {
     let n1 = b.add_net("CH_A");
     let n2 = b.add_net("CH_B");
 
-    b.add_smd_circle_pad("A1", Point::mm(3.0, 9.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-    b.add_smd_circle_pad("A2", Point::mm(23.0, 9.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-    b.add_smd_circle_pad("B1", Point::mm(3.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n2));
-    b.add_smd_circle_pad("B2", Point::mm(23.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n2));
+    b.add_smd_circle_pad(
+        "A1",
+        Point::mm(3.0, 9.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    b.add_smd_circle_pad(
+        "A2",
+        Point::mm(23.0, 9.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    b.add_smd_circle_pad(
+        "B1",
+        Point::mm(3.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n2),
+    );
+    b.add_smd_circle_pad(
+        "B2",
+        Point::mm(23.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n2),
+    );
 
     // Leave a 2.0 mm vertical gap between y=6.0 and y=8.0 across all layers.
-    b.add_keepout("WALL_TOP", Rect::from_mm(11.0, 8.0, 15.0, 13.8), LayerSet::All);
-    b.add_keepout("WALL_BOT", Rect::from_mm(11.0, 0.2, 15.0, 6.0), LayerSet::All);
+    b.add_keepout(
+        "WALL_TOP",
+        Rect::from_mm(11.0, 8.0, 15.0, 13.8),
+        LayerSet::All,
+    );
+    b.add_keepout(
+        "WALL_BOT",
+        Rect::from_mm(11.0, 0.2, 15.0, 6.0),
+        LayerSet::All,
+    );
 
     Scenario {
         id: "tight_channel",
@@ -289,7 +345,8 @@ pub fn bga_escape_3x3() -> Scenario {
 /// 4-layer shuffled crossbar: 6 SMD nets reversed end-to-end (15 pairwise crossings)
 /// across F.Cu, In1.Cu, In2.Cu, and B.Cu.
 pub fn four_layer_crossbar() -> Scenario {
-    let mut b = Board::builder("four_layer_crossbar", Rect::from_mm(0.0, 0.0, 30.0, 22.0)).layers(4);
+    let mut b =
+        Board::builder("four_layer_crossbar", Rect::from_mm(0.0, 0.0, 30.0, 22.0)).layers(4);
     let nets: Vec<_> = (0..6).map(|i| b.add_net(format!("X{i}"))).collect();
 
     for (i, &net) in nets.iter().enumerate() {
