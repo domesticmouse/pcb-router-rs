@@ -54,6 +54,15 @@ impl Via {
         let other_hi = other.start_layer.max(other.end_layer);
         self_lo <= other_hi && other_lo <= self_hi
     }
+
+    /// Returns `true` if this via is a **Through-Via** spanning from `top` to `bottom`
+    /// (normalizing reversed `start_layer > end_layer` spans).
+    #[inline]
+    pub fn is_through(&self, top: LayerId, bottom: LayerId) -> bool {
+        let lo = self.start_layer.min(self.end_layer);
+        let hi = self.start_layer.max(self.end_layer);
+        (lo, hi) == (top, bottom)
+    }
 }
 
 /// A filled copper pour / plane island belonging to a net on a copper layer.
@@ -230,5 +239,38 @@ mod tests {
         assert_eq!(stats.iterations, 0);
         assert_eq!(stats.estimated_heap_bytes, None);
         assert!(stats.notes.is_empty());
+    }
+
+    #[test]
+    fn via_is_through_checks_full_stackup_and_reversed_spans() {
+        let make_via = |start: u8, end: u8| Via {
+            net: NetId(1),
+            position: Point::mm(5.0, 5.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(start),
+            end_layer: LayerId(end),
+        };
+
+        // 1-layer board (top == bottom == L0)
+        assert!(make_via(0, 0).is_through(LayerId(0), LayerId(0)));
+        assert!(!make_via(0, 1).is_through(LayerId(0), LayerId(0)));
+
+        // 2-layer board (L0..=L1)
+        assert!(make_via(0, 1).is_through(LayerId(0), LayerId(1)));
+        assert!(make_via(1, 0).is_through(LayerId(0), LayerId(1)));
+        assert!(!make_via(0, 0).is_through(LayerId(0), LayerId(1)));
+        assert!(!make_via(1, 1).is_through(LayerId(0), LayerId(1)));
+
+        // 4-layer board (L0..=L3)
+        assert!(make_via(0, 3).is_through(LayerId(0), LayerId(3)));
+        assert!(make_via(3, 0).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(0, 1).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(1, 0).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(1, 2).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(2, 1).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(2, 3).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(3, 2).is_through(LayerId(0), LayerId(3)));
+        assert!(!make_via(1, 1).is_through(LayerId(0), LayerId(3)));
     }
 }

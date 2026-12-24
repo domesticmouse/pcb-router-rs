@@ -665,4 +665,75 @@ mod tests {
                 .unwrap_err();
         assert!(missing_err.contains("sample_breakout"));
     }
+
+    #[test]
+    fn manifest_parses_allow_blind_buried_vias_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcb_harness_manifest_blind_vias_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_pcb = |via_layers: &str| {
+            format!(
+                r#"(kicad_pcb
+                  (version 20240108)
+                  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+                  (net 0 "")
+                  (net 1 "SIG1")
+                  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+                  (footprint "Test:J1"
+                    (at 4 5)
+                    (property "Reference" "J1")
+                    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+                  )
+                  (footprint "Test:J2"
+                    (at 16 5)
+                    (property "Reference" "J2")
+                    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+                  )
+                  (segment (start 4 5) (end 16 5) (width 0.25) (layer "F.Cu") (net 1))
+                  (via (at 10 5) (size 0.6) (drill 0.3) (layers {via_layers}) (net 1))
+                )"#
+            )
+        };
+        // Through-via-only board (defaults to false) overridden to true by manifest.json,
+        // and blind-via board (would infer true) overridden to false by manifest.json.
+        fs::write(
+            dir.join("allow_true.kicad_pcb"),
+            make_pcb(r#""F.Cu" "B.Cu""#),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("allow_false.kicad_pcb"),
+            make_pcb(r#""F.Cu" "In1.Cu""#),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+              "defaults": { "expect_pass": false },
+              "fixtures": {
+                "allow_true": {
+                  "rules": { "allow_blind_buried_vias": true }
+                },
+                "allow_false": {
+                  "rules": { "allow_blind_buried_vias": false }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let fixtures = load_kicad_fixtures(&dir).unwrap();
+        let f_true = fixtures.iter().find(|f| f.id == "allow_true").unwrap();
+        let f_false = fixtures.iter().find(|f| f.id == "allow_false").unwrap();
+        assert!(f_true.board.rules.allow_blind_buried_vias);
+        assert_eq!(f_true.metadata.rule_source, RuleSource::Override);
+        assert!(!f_false.board.rules.allow_blind_buried_vias);
+        assert_eq!(f_false.metadata.rule_source, RuleSource::Override);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

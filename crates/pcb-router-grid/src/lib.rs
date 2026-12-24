@@ -1186,8 +1186,12 @@ impl<'a> GridEngine<'a> {
                 let a = w[0];
                 let b = w[1];
                 if a.l != b.l {
-                    let mut merged_lo = a.l.min(b.l);
-                    let mut merged_hi = a.l.max(b.l);
+                    let (mut merged_lo, mut merged_hi) = if self.board.rules.allow_blind_buried_vias
+                    {
+                        (a.l.min(b.l), a.l.max(b.l))
+                    } else {
+                        (0, self.geom.nl - 1)
+                    };
                     let mut already_stamped = [false; 256];
                     // Merge with any existing coaxial via(s) at (a.x, a.y) whose Via Span
                     // overlaps merged_lo..=merged_hi; keep disjoint blind/buried spans separate.
@@ -1416,64 +1420,67 @@ impl<'a> GridEngine<'a> {
                 }
             }
 
-            // 2. Layer transitions (vias) from `(c.x, c.y, c.l)` to another layer `nl`.
+            // 2. Layer transitions (vias) from `(c.x, c.y, c.l)` to another layer `next_l`.
             // Do not place a via directly on top of a source pad cell unless the pad is THT
             // (THT pads already appear in `sources` on all layers!).
-            if !sources.contains(&item.idx) && !targets.contains(&item.idx) {
-                for next_l in 0..self.geom.nl {
-                    if next_l == c.l {
-                        continue;
-                    }
-                    let lo = c.l.min(next_l);
-                    let hi = c.l.max(next_l);
+            if self.geom.nl >= 2 && !sources.contains(&item.idx) && !targets.contains(&item.idx) {
+                enum ViaMode {
+                    Through(u32),
+                    BlindBuried,
+                }
+                let via_mode = if self.board.rules.allow_blind_buried_vias {
+                    Some(ViaMode::BlindBuried)
+                } else {
+                    self.evaluate_via_span(c.x, c.y, 0, self.geom.nl - 1, present_penalty)
+                        .map(ViaMode::Through)
+                };
 
-                    // Via must clear static obstacles and foreign pads on EVERY spanned layer.
-                    let mut blocked = false;
-                    let mut via_congestion = 0u32;
-                    for sl in lo..=hi {
-                        let sidx = self.idx(c.x, c.y, sl);
-                        if self.static_via_blocked[sidx] || self.pad_obstacles.is_via_blocked(sidx)
-                        {
-                            blocked = true;
-                            break;
+                if let Some(via_mode) = via_mode {
+                    for next_l in 0..self.geom.nl {
+                        if next_l == c.l {
+                            continue;
                         }
-                        let occ = self.occ_via[sidx] as u32;
-                        if occ > 0 {
-                            via_congestion = via_congestion
-                                .saturating_add(occ.saturating_mul(present_penalty))
-                                .saturating_add(self.history[sidx]);
-                        }
-                    }
-                    if blocked {
-                        continue;
-                    }
-
-                    let nidx = self.idx(c.x, c.y, next_l);
-                    let ng = item
-                        .g
-                        .saturating_add(self.cfg.via_cost)
-                        .saturating_add(via_congestion);
-                    let prev_g = if self.seen_gen[nidx] == epoch {
-                        self.g_score[nidx]
-                    } else {
-                        u32::MAX
-                    };
-
-                    if ng < prev_g {
-                        self.seen_gen[nidx] = epoch;
-                        self.g_score[nidx] = ng;
-                        self.parent[nidx] = item.idx;
-                        let nc = Cell {
-                            x: c.x,
-                            y: c.y,
-                            l: next_l,
+                        let via_congestion = match via_mode {
+                            ViaMode::Through(cong) => cong,
+                            ViaMode::BlindBuried => {
+                                let lo = c.l.min(next_l);
+                                let hi = c.l.max(next_l);
+                                let Some(cong) =
+                                    self.evaluate_via_span(c.x, c.y, lo, hi, present_penalty)
+                                else {
+                                    continue;
+                                };
+                                cong
+                            }
                         };
-                        heap.push(HeapItem {
-                            f: ng.saturating_add(heuristic(nc)),
-                            g: ng,
-                            idx: nidx,
-                            dir: 8,
-                        });
+
+                        let nidx = self.idx(c.x, c.y, next_l);
+                        let ng = item
+                            .g
+                            .saturating_add(self.cfg.via_cost)
+                            .saturating_add(via_congestion);
+                        let prev_g = if self.seen_gen[nidx] == epoch {
+                            self.g_score[nidx]
+                        } else {
+                            u32::MAX
+                        };
+
+                        if ng < prev_g {
+                            self.seen_gen[nidx] = epoch;
+                            self.g_score[nidx] = ng;
+                            self.parent[nidx] = item.idx;
+                            let nc = Cell {
+                                x: c.x,
+                                y: c.y,
+                                l: next_l,
+                            };
+                            heap.push(HeapItem {
+                                f: ng.saturating_add(heuristic(nc)),
+                                g: ng,
+                                idx: nidx,
+                                dir: 8,
+                            });
+                        }
                     }
                 }
             }
@@ -1484,6 +1491,34 @@ impl<'a> GridEngine<'a> {
             sources.len(),
             targets.len()
         )))
+    }
+
+    /// Evaluate via legality (`static_via_blocked` / `pad_occ_via`) and PathFinder congestion
+    /// across layers `lo..=hi` at grid column `(x, y)`.
+    /// Returns `None` if any spanned layer is blocked for vias.
+    #[inline]
+    fn evaluate_via_span(
+        &self,
+        x: u32,
+        y: u32,
+        lo: u8,
+        hi: u8,
+        present_penalty: u32,
+    ) -> Option<u32> {
+        let mut via_congestion = 0u32;
+        for sl in lo..=hi {
+            let sidx = self.idx(x, y, sl);
+            if self.static_via_blocked[sidx] || self.pad_obstacles.is_via_blocked(sidx) {
+                return None;
+            }
+            let occ = self.occ_via[sidx] as u32;
+            if occ > 0 {
+                via_congestion = via_congestion
+                    .saturating_add(occ.saturating_mul(present_penalty))
+                    .saturating_add(self.history[sidx]);
+            }
+        }
+        Some(via_congestion)
     }
 
     fn emit_net_geometry(&self, route: &NetRoute, solution: &mut RoutingSolution) {
@@ -1899,7 +1934,8 @@ mod tests {
         // Narrow vertical corridor y in [5.0, 5.25] at x=10 across all layers.
         b2.add_keepout("K_TOP", Rect::from_mm(9.0, 5.65, 11.0, 10.0), LayerSet::All);
         b2.add_keepout("K_BOT", Rect::from_mm(9.0, 0.0, 11.0, 4.65), LayerSet::All);
-        let board2 = b2.build();
+        let mut board2 = b2.build();
+        board2.rules.allow_blind_buried_vias = true;
         let routed = router
             .route(&board2)
             .expect("disjoint blind vias must route");
@@ -2948,6 +2984,243 @@ mod tests {
         assert!(
             outcome.drc.is_clean(),
             "expected 0 DRC violations, got: {:?}",
+            outcome.drc.violations
+        );
+    }
+
+    #[test]
+    fn through_via_only_emits_full_stackup_vias_and_avoids_inner_layer_obstacles() {
+        let router = GridRouter::default();
+
+        // 1. 4-layer board connecting L0 -> L1 with a foreign obstacle on inner layer L2
+        //    blocking the direct center band x in [5.0, 15.0], y in [3.0, 7.0] plus a foreign
+        //    SMD pad on L2. Under default allow_blind_buried_vias=false, the router must detour
+        //    around L2 and emit only full-stackup L0..=L3 Through-Vias with 0 DRC violations.
+        let mut b =
+            Board::builder("through_via_detour", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(4);
+        let net = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(3.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(net),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(17.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(net),
+        );
+        // Inner-layer keepout and foreign SMD pad on L2 blocking the direct corridor between P1 and P2.
+        b.add_keepout(
+            "INNER_L2_BLOCK",
+            Rect::from_mm(5.0, 3.0, 15.0, 7.0),
+            LayerSet::Single(LayerId(2)),
+        );
+        let foreign_net = b.add_net("FOREIGN");
+        b.add_smd_circle_pad(
+            "INNER_L2_PAD",
+            Point::mm(4.2, 5.0),
+            Nm::from_mm(1.2),
+            LayerId(2),
+            Some(foreign_net),
+        );
+        let board_through = b.build();
+        assert!(!board_through.rules.allow_blind_buried_vias);
+
+        let out_through = router
+            .route(&board_through)
+            .expect("through-via-only route must succeed by detouring around L2");
+        assert!(
+            !out_through.solution.vias.is_empty(),
+            "expected at least one via to connect L0 to L1"
+        );
+        for via in &out_through.solution.vias {
+            assert!(
+                via.is_through(LayerId(0), LayerId(3)),
+                "allow_blind_buried_vias=false emitted non-through via: {via:?}"
+            );
+        }
+        let outcome_through = run_scenario(
+            &router,
+            &Scenario {
+                id: "through_via_detour",
+                description: "through-via-only detours around L2 keepout and foreign pad",
+                board: board_through,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(
+            outcome_through.error.is_none(),
+            "route error: {:?}",
+            outcome_through.error
+        );
+        assert!(
+            outcome_through.drc.is_clean(),
+            "through-via-only route must pass DRC cleanly: {:?}",
+            outcome_through.drc.violations
+        );
+
+        // 2. When inner layer L2 is globally blocked by a full-board keepout, a Through-Via
+        //    is impossible (must fail when allow_blind_buried_vias=false), whereas setting
+        //    allow_blind_buried_vias=true routes cleanly with an L0..=L1 Blind/Buried Via.
+        let mut b2 =
+            Board::builder("blind_via_opt_in", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let net2 = b2.add_net("SIG");
+        b2.add_smd_circle_pad(
+            "A",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(net2),
+        );
+        b2.add_smd_circle_pad(
+            "B",
+            Point::mm(16.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(net2),
+        );
+        b2.add_keepout(
+            "FULL_L2_BLOCK",
+            Rect::from_mm(0.0, 0.0, 20.0, 10.0),
+            LayerSet::Single(LayerId(2)),
+        );
+        let board_blocked = b2.build();
+        assert!(
+            matches!(
+                router.route(&board_blocked),
+                Err(RouteError::RoutingFailed(_))
+            ),
+            "full-board L2 keepout must block routing when allow_blind_buried_vias=false"
+        );
+
+        let mut board_blind = board_blocked;
+        board_blind.rules.allow_blind_buried_vias = true;
+        let out_blind = router
+            .route(&board_blind)
+            .expect("allow_blind_buried_vias=true must route L0..=L1 over blocked L2");
+        assert!(
+            !out_blind.solution.vias.is_empty(),
+            "expected at least one blind via"
+        );
+        assert!(
+            out_blind
+                .solution
+                .vias
+                .iter()
+                .all(|v| !v.is_through(LayerId(0), LayerId(3))
+                    && v.start_layer == LayerId(0)
+                    && v.end_layer == LayerId(1)),
+            "expected L0..=L1 blind vias, got: {:?}",
+            out_blind.solution.vias
+        );
+        let outcome_blind = run_scenario(
+            &router,
+            &Scenario {
+                id: "blind_via_opt_in",
+                description: "allow_blind_buried_vias=true routes L0..=L1 over blocked L2",
+                board: board_blind,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(
+            outcome_blind.error.is_none(),
+            "route error: {:?}",
+            outcome_blind.error
+        );
+        assert!(
+            outcome_blind.drc.is_clean(),
+            "blind-via route must pass DRC cleanly: {:?}",
+            outcome_blind.drc.violations
+        );
+
+        // 3. Buried via (L1..=L2) when outer layers L0 & L3 are globally blocked.
+        let mut b3 =
+            Board::builder("buried_via_opt_in", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let net3 = b3.add_net("SIG");
+        b3.add_smd_circle_pad(
+            "A",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(net3),
+        );
+        b3.add_smd_circle_pad(
+            "B",
+            Point::mm(16.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(2),
+            Some(net3),
+        );
+        b3.add_keepout(
+            "FULL_OUTER_BLOCK",
+            Rect::from_mm(0.0, 0.0, 20.0, 10.0),
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        );
+        let mut board_buried = b3.build();
+        board_buried.rules.allow_blind_buried_vias = true;
+        let out_buried = router
+            .route(&board_buried)
+            .expect("allow_blind_buried_vias=true must route buried L1..=L2 via");
+        assert!(
+            !out_buried.solution.vias.is_empty()
+                && out_buried
+                    .solution
+                    .vias
+                    .iter()
+                    .all(|v| v.start_layer == LayerId(1) && v.end_layer == LayerId(2)),
+            "expected buried L1..=L2 vias, got: {:?}",
+            out_buried.solution.vias
+        );
+        let outcome_buried = run_scenario(
+            &router,
+            &Scenario {
+                id: "buried_via_opt_in",
+                description: "allow_blind_buried_vias=true routes buried L1..=L2 via",
+                board: board_buried,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(
+            outcome_buried.error.is_none(),
+            "route error: {:?}",
+            outcome_buried.error
+        );
+        assert!(
+            outcome_buried.drc.is_clean(),
+            "buried-via route must pass DRC cleanly: {:?}",
+            outcome_buried.drc.violations
+        );
+    }
+
+    #[test]
+    fn four_layer_crossbar_emits_only_through_vias() {
+        let scenario = pcb_harness::scenarios::all_scenarios()
+            .into_iter()
+            .find(|s| s.id == "four_layer_crossbar")
+            .expect("four_layer_crossbar scenario must exist");
+        assert!(!scenario.board.rules.allow_blind_buried_vias);
+        let top = scenario.board.layers.first().unwrap().id;
+        let bottom = scenario.board.layers.last().unwrap().id;
+
+        let router = GridRouter::default();
+        let out = router
+            .route(&scenario.board)
+            .expect("four_layer_crossbar must route cleanly");
+        assert!(!out.solution.vias.is_empty());
+        assert!(
+            out.solution.vias.iter().all(|v| v.is_through(top, bottom)),
+            "four_layer_crossbar emitted non-through vias: {:?}",
+            out.solution.vias
+        );
+        let outcome = run_scenario(&router, &scenario, &quiet_harness_cfg());
+        assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+        assert!(
+            outcome.drc.is_clean(),
+            "four_layer_crossbar must be DRC clean: {:?}",
             outcome.drc.violations
         );
     }
