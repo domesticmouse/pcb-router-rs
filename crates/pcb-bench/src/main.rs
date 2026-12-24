@@ -1250,22 +1250,27 @@ fn main() -> ExitCode {
     let cfg = HarnessConfig {
         output_dir: Some(args.out_dir.clone()),
         svg_options: SvgOptions::default(),
-        write_reference_svgs: false,
+        write_reference_svgs: true,
     };
 
     for fx in &kicad_fixtures {
         let _ = write_reference_svg(fx, &cfg);
     }
 
+    let suite_cfg = HarnessConfig {
+        write_reference_svgs: false,
+        ..cfg
+    };
+
     let engines = registered_engines();
     let mut runs = Vec::with_capacity(engines.len());
     let mut any_non_baseline_failed = false;
 
     for eng in engines {
-        let report = run_suite(eng.router.as_ref(), &scenarios_list, &cfg);
+        let report = run_suite(eng.router.as_ref(), &scenarios_list, &suite_cfg);
         println!("{}", report.summary_table());
 
-        let fixture_report = run_kicad_suite(eng.router.as_ref(), &kicad_fixtures, &cfg);
+        let fixture_report = run_kicad_suite(eng.router.as_ref(), &kicad_fixtures, &suite_cfg);
         if !kicad_fixtures.is_empty() {
             println!("{}", fixture_report.summary_table(args.strict));
         }
