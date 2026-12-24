@@ -16,6 +16,7 @@ use std::f64::consts::PI;
 
 use crate::board::{Board, Keepout, Pad, PadShape};
 use crate::geom::{Point, Polygon, Rect, Segment, orient2d};
+use crate::units::Nm;
 
 /// Result of an unsigned located distance query between `<lhs>` and `<rhs>`.
 ///
@@ -1118,6 +1119,145 @@ pub fn segment_to_polygon_closest_nm(seg: Segment, poly: &Polygon) -> ClosestPoi
 }
 
 // ---------------------------------------------------------------------------
+// Pad <-> Polygon
+// ---------------------------------------------------------------------------
+
+/// Filled-region edge-to-edge distance in nanometers from `pad`'s copper shape
+/// to polygon `poly` (`0.0` if overlapping or touching).
+///
+/// Keyhole-seam safe: containment is tested via `poly.contains_point(pad.position)`
+/// and perimeter distances are measured to `poly`'s edges.
+pub fn pad_to_polygon_distance_nm(pad: &Pad, poly: &Polygon) -> f64 {
+    if poly.vertices.is_empty() {
+        return f64::INFINITY;
+    }
+    if poly.contains_point(pad.position) {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for edge in poly.edges() {
+        let d = segment_to_pad_distance_nm(edge, pad);
+        if d < best {
+            best = d;
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Closest points between `pad`'s copper boundary (`point_a`) and filled polygon
+/// `poly` (`point_b`).
+pub fn pad_to_polygon_closest_nm(pad: &Pad, poly: &Polygon) -> ClosestPoints {
+    if poly.vertices.is_empty() {
+        return ClosestPoints {
+            distance_nm: f64::INFINITY,
+            point_a: pad.position,
+            point_b: pad.position,
+        };
+    }
+    if poly.contains_point(pad.position) {
+        return ClosestPoints {
+            distance_nm: 0.0,
+            point_a: pad.position,
+            point_b: pad.position,
+        };
+    }
+    let mut best = ClosestPoints {
+        distance_nm: f64::INFINITY,
+        point_a: pad.position,
+        point_b: poly.vertices[0],
+    };
+    for edge in poly.edges() {
+        let cand = segment_to_pad_closest_nm(edge, pad);
+        if cand.distance_nm < best.distance_nm {
+            best = ClosestPoints {
+                distance_nm: cand.distance_nm,
+                point_a: cand.point_b,
+                point_b: cand.point_a,
+            };
+            if cand.distance_nm == 0.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Polygon <-> Polygon
+// ---------------------------------------------------------------------------
+
+/// Filled-region distance in nanometers between polygons `a` and `b`
+/// (`0.0` if touching, intersecting, or one contains the other).
+///
+/// Keyhole-seam safe via even-odd containment plus edge-to-edge minimum distance.
+pub fn polygon_to_polygon_distance_nm(a: &Polygon, b: &Polygon) -> f64 {
+    let (Some(&a0), Some(&b0)) = (a.vertices.first(), b.vertices.first()) else {
+        return f64::INFINITY;
+    };
+    if b.contains_point(a0) || a.contains_point(b0) {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for ea in a.edges() {
+        for eb in b.edges() {
+            let d = segment_to_segment_distance_nm(ea, eb);
+            if d < best {
+                best = d;
+                if d == 0.0 {
+                    return 0.0;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Closest points between filled polygon `a` (`point_a`) and filled polygon `b` (`point_b`).
+pub fn polygon_to_polygon_closest_nm(a: &Polygon, b: &Polygon) -> ClosestPoints {
+    let (Some(&a0), Some(&b0)) = (a.vertices.first(), b.vertices.first()) else {
+        return ClosestPoints {
+            distance_nm: f64::INFINITY,
+            point_a: Point::default(),
+            point_b: Point::default(),
+        };
+    };
+    if b.contains_point(a0) {
+        return ClosestPoints {
+            distance_nm: 0.0,
+            point_a: a0,
+            point_b: a0,
+        };
+    }
+    if a.contains_point(b0) {
+        return ClosestPoints {
+            distance_nm: 0.0,
+            point_a: b0,
+            point_b: b0,
+        };
+    }
+    let mut best = ClosestPoints {
+        distance_nm: f64::INFINITY,
+        point_a: a0,
+        point_b: b0,
+    };
+    for ea in a.edges() {
+        for eb in b.edges() {
+            let cand = segment_to_segment_closest_nm(ea, eb);
+            if cand.distance_nm < best.distance_nm {
+                best = cand;
+                if cand.distance_nm == 0.0 {
+                    return best;
+                }
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
 // Point / Segment <-> Keepout
 // ---------------------------------------------------------------------------
 
@@ -1159,6 +1299,232 @@ pub fn segment_to_keepout_closest_nm(seg: Segment, ko: &Keepout) -> ClosestPoint
     } else {
         segment_to_rect_closest_nm(seg, ko.rect)
     }
+}
+
+/// Filled-region distance in nanometers from polygon `poly` to keepout `ko` (`0.0` if touching/overlapping).
+pub fn polygon_to_keepout_distance_nm(poly: &Polygon, ko: &Keepout) -> f64 {
+    if let Some(kpoly) = &ko.polygon {
+        return polygon_to_polygon_distance_nm(poly, kpoly);
+    }
+    let Some(&v0) = poly.vertices.first() else {
+        return f64::INFINITY;
+    };
+    if ko.rect.contains_point(v0) || poly.contains_point(ko.rect.min) {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for edge in poly.edges() {
+        let d = segment_to_rect_distance_nm(edge, ko.rect);
+        if d < best {
+            best = d;
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Closest points between filled polygon `poly` (`point_a`) and keepout `ko` (`point_b`).
+pub fn polygon_to_keepout_closest_nm(poly: &Polygon, ko: &Keepout) -> ClosestPoints {
+    if let Some(kpoly) = &ko.polygon {
+        return polygon_to_polygon_closest_nm(poly, kpoly);
+    }
+    let Some(&v0) = poly.vertices.first() else {
+        return ClosestPoints {
+            distance_nm: f64::INFINITY,
+            point_a: Point::default(),
+            point_b: ko.rect.min,
+        };
+    };
+    if ko.rect.contains_point(v0) {
+        return ClosestPoints {
+            distance_nm: 0.0,
+            point_a: v0,
+            point_b: v0,
+        };
+    }
+    if poly.contains_point(ko.rect.min) {
+        return ClosestPoints {
+            distance_nm: 0.0,
+            point_a: ko.rect.min,
+            point_b: ko.rect.min,
+        };
+    }
+    let mut best = ClosestPoints {
+        distance_nm: f64::INFINITY,
+        point_a: v0,
+        point_b: ko.rect.min,
+    };
+    for edge in poly.edges() {
+        let cand = segment_to_rect_closest_nm(edge, ko.rect);
+        if cand.distance_nm < best.distance_nm {
+            best = cand;
+            if cand.distance_nm == 0.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Test whether filled copper polygon `poly` enters the eroded strict interior of keepout `ko`,
+/// `{ p in K : dist(p, dK) > min_penetration_nm }`, returning a witness point inside the overlap.
+///
+/// Per ADR-0002, boundary distance is queried exclusively against `ko` and never against `poly`,
+/// so **Keyhole Seams** inside `poly` cannot cause false positives, while flush `0 nm` keepout
+/// cutouts and `+-1 nm` circular quantization jitter remain permitted.
+pub fn polygon_overlaps_keepout_nm(
+    poly: &Polygon,
+    ko: &Keepout,
+    min_penetration_nm: f64,
+) -> Option<Point> {
+    if !poly.is_valid() {
+        return None;
+    }
+    let poly_bbox = poly.bbox()?;
+    if !poly_bbox.intersects(ko.rect) {
+        return None;
+    }
+    let eps = min_penetration_nm.max(0.0);
+
+    // Rectangular keepout: exact inset rectangle `{ p in rect : dist(p, d_rect) > eps }`.
+    let Some(kpoly) = &ko.polygon else {
+        let inset_nm = eps.floor() as i64 + 1;
+        let inner = ko.rect.inset(Nm(inset_nm))?;
+        if !poly_bbox.intersects(inner) {
+            return None;
+        }
+        let center = inner.center();
+        if poly.contains_point(center) {
+            return Some(center);
+        }
+        for &v in &poly.vertices {
+            if inner.contains_point(v) {
+                return Some(v);
+            }
+        }
+        for edge in poly.edges() {
+            if edge.bbox().intersects(inner) {
+                let cp = segment_to_rect_closest_nm(edge, inner);
+                if cp.distance_nm == 0.0 {
+                    return Some(cp.point_a);
+                }
+            }
+        }
+        return None;
+    };
+
+    if !kpoly.is_valid() {
+        return None;
+    }
+
+    // 1. Zone vertices strictly inside the eroded keepout interior.
+    for &v in &poly.vertices {
+        if ko.rect.contains_point(v)
+            && kpoly.contains_point(v)
+            && point_to_polygon_boundary_distance_nm(v, kpoly) > eps
+        {
+            return Some(v);
+        }
+    }
+
+    // 2. Crossing chord midpoints of zone edges entering the keepout.
+    let mut ts = Vec::new();
+    for edge in poly.edges() {
+        if !edge.bbox().intersects(ko.rect) {
+            continue;
+        }
+        ts.clear();
+        if kpoly.contains_point(edge.start) {
+            ts.push(0.0);
+        }
+        if kpoly.contains_point(edge.end) {
+            ts.push(1.0);
+        }
+        let da = Vec2::from_point(edge.end).sub(Vec2::from_point(edge.start));
+        let len_sq = da.len_sq();
+        for ke in kpoly.edges() {
+            if !edge.bbox().intersects(ke.bbox()) {
+                continue;
+            }
+            if let Some(hit) = segments_intersect(edge, ke) {
+                let t = if len_sq > 0.0 {
+                    (Vec2::from_point(hit)
+                        .sub(Vec2::from_point(edge.start))
+                        .dot(da)
+                        / len_sq)
+                        .clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ts.push(t);
+            }
+        }
+        if ts.len() >= 2 {
+            ts.sort_by(f64::total_cmp);
+            for w in ts.windows(2) {
+                if w[1] - w[0] <= 1e-12 {
+                    continue;
+                }
+                let tm = 0.5 * (w[0] + w[1]);
+                let mid = Point::nm(
+                    (edge.start.x.0 as f64 + tm * da.x).round() as i64,
+                    (edge.start.y.0 as f64 + tm * da.y).round() as i64,
+                );
+                if kpoly.contains_point(mid)
+                    && point_to_polygon_boundary_distance_nm(mid, kpoly) > eps
+                {
+                    return Some(mid);
+                }
+            }
+        }
+    }
+
+    // 3. Inward-offset keepout edge samples (catches enclosing pours and corner overlaps).
+    let ccw = kpoly.twice_signed_area_i128() >= 0;
+    let offset = eps + 2.0;
+    for ke in kpoly.edges() {
+        let dx = (ke.end.x.0 - ke.start.x.0) as f64;
+        let dy = (ke.end.y.0 - ke.start.y.0) as f64;
+        let len = dx.hypot(dy);
+        if len <= 0.0 {
+            continue;
+        }
+        let (nx, ny) = if ccw {
+            (-dy / len, dx / len)
+        } else {
+            (dy / len, -dx / len)
+        };
+        let mx = 0.5 * (ke.start.x.0 as f64 + ke.end.x.0 as f64);
+        let my = 0.5 * (ke.start.y.0 as f64 + ke.end.y.0 as f64);
+        let sample = Point::nm(
+            (mx + nx * offset).round() as i64,
+            (my + ny * offset).round() as i64,
+        );
+        if poly_bbox.contains_point(sample)
+            && kpoly.contains_point(sample)
+            && point_to_polygon_boundary_distance_nm(sample, kpoly) > eps
+            && poly.contains_point(sample)
+        {
+            return Some(sample);
+        }
+    }
+
+    // 4. Keepout centroid fallback (covers narrow or small polygons where edge samples overshoot).
+    let n = kpoly.vertices.len() as f64;
+    let sum_x: f64 = kpoly.vertices.iter().map(|v| v.x.0 as f64).sum();
+    let sum_y: f64 = kpoly.vertices.iter().map(|v| v.y.0 as f64).sum();
+    let centroid = Point::nm((sum_x / n).round() as i64, (sum_y / n).round() as i64);
+    if poly_bbox.contains_point(centroid)
+        && kpoly.contains_point(centroid)
+        && point_to_polygon_boundary_distance_nm(centroid, kpoly) > eps
+        && poly.contains_point(centroid)
+    {
+        return Some(centroid);
+    }
+
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1334,6 +1700,162 @@ pub fn segment_to_board_margin_closest_nm(seg: Segment, board: &Board) -> Signed
                     feature_point: cp.point_a,
                     boundary_point: cp.point_b,
                 };
+            }
+        }
+    }
+    best
+}
+
+/// Jordan-complete signed margin in nanometers from filled polygon `poly` to `board`'s
+/// substrate (`outline_polygon` or `outline`, plus all `cutouts`).
+///
+/// Contract:
+/// - `> 0.0` when the entire polygon lies strictly inside the board substrate and outside all cutouts,
+/// - `== 0.0` when touching/crossing a boundary edge or enclosing a cutout with all vertices inside,
+/// - `< 0.0` when at least one vertex lies outside the outline or inside a cutout.
+pub fn polygon_to_board_margin_nm(poly: &Polygon, board: &Board) -> f64 {
+    if poly.vertices.is_empty() {
+        return f64::INFINITY;
+    }
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+        let mut margin = f64::INFINITY;
+        for &v in &poly.vertices {
+            let m = point_to_outline_margin_nm(v, board.outline);
+            if m < margin {
+                margin = m;
+            }
+        }
+        return margin;
+    }
+
+    let mut margin = f64::INFINITY;
+    for &v in &poly.vertices {
+        let m = point_to_board_margin_nm(v, board);
+        if m < margin {
+            margin = m;
+        }
+    }
+
+    // Jordan-complete check: a pour enclosing a cutout has all vertices outside the cutout
+    // yet covers the cutout boundary.
+    if margin > 0.0 {
+        for cutout in &board.cutouts {
+            if let Some(&cv) = cutout.vertices.first()
+                && poly.contains_point(cv)
+            {
+                return 0.0;
+            }
+        }
+    }
+
+    if margin <= 0.0 {
+        return margin;
+    }
+
+    let poly_bbox = poly.bbox().unwrap_or_default();
+    for bpoly in board.outline_polygon.iter().chain(&board.cutouts) {
+        if let Some(bb) = bpoly.bbox() {
+            let pad = Nm(margin.ceil() as i64 + 2);
+            if !poly_bbox.expand(pad).intersects(bb) {
+                continue;
+            }
+        }
+        for pe in poly.edges() {
+            let pad = Nm(margin.ceil() as i64 + 2);
+            let pe_bb = pe.bbox().expand(pad);
+            for be in bpoly.edges() {
+                if !pe_bb.intersects(be.bbox()) {
+                    continue;
+                }
+                let d = segment_to_segment_distance_nm(pe, be);
+                if d < margin {
+                    margin = d;
+                    if margin == 0.0 {
+                        return 0.0;
+                    }
+                }
+            }
+        }
+    }
+    margin
+}
+
+/// Jordan-complete signed margin from filled polygon `poly` to `board`'s substrate
+/// with feature and boundary witness points.
+///
+/// Preserves the exact same sign contract as [`polygon_to_board_margin_nm`].
+pub fn polygon_to_board_margin_closest_nm(poly: &Polygon, board: &Board) -> SignedMargin {
+    if poly.vertices.is_empty() {
+        return SignedMargin {
+            margin_nm: f64::INFINITY,
+            feature_point: Point::default(),
+            boundary_point: Point::default(),
+        };
+    }
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+        let mut best = point_to_outline_margin_closest_nm(poly.vertices[0], board.outline);
+        for &v in &poly.vertices[1..] {
+            let cand = point_to_outline_margin_closest_nm(v, board.outline);
+            if cand.margin_nm < best.margin_nm {
+                best = cand;
+            }
+        }
+        return best;
+    }
+
+    let mut best = point_to_board_margin_closest_nm(poly.vertices[0], board);
+    for &v in &poly.vertices[1..] {
+        let cand = point_to_board_margin_closest_nm(v, board);
+        if cand.margin_nm < best.margin_nm {
+            best = cand;
+        }
+    }
+
+    // Jordan-complete check: a pour enclosing a cutout covers the cutout boundary (`margin == 0.0`).
+    if best.margin_nm > 0.0 {
+        for cutout in &board.cutouts {
+            if let Some(&cv) = cutout.vertices.first()
+                && poly.contains_point(cv)
+            {
+                return SignedMargin {
+                    margin_nm: 0.0,
+                    feature_point: cv,
+                    boundary_point: cv,
+                };
+            }
+        }
+    }
+
+    if best.margin_nm <= 0.0 {
+        return best;
+    }
+
+    let poly_bbox = poly.bbox().unwrap_or_default();
+    for bpoly in board.outline_polygon.iter().chain(&board.cutouts) {
+        if let Some(bb) = bpoly.bbox() {
+            let pad = Nm(best.margin_nm.ceil() as i64 + 2);
+            if !poly_bbox.expand(pad).intersects(bb) {
+                continue;
+            }
+        }
+        for pe in poly.edges() {
+            let pad = Nm(best.margin_nm.ceil() as i64 + 2);
+            let pe_bb = pe.bbox().expand(pad);
+            for be in bpoly.edges() {
+                if !pe_bb.intersects(be.bbox()) {
+                    continue;
+                }
+                let cp = segment_to_segment_closest_nm(pe, be);
+                if cp.distance_nm < best.margin_nm {
+                    best = SignedMargin {
+                        margin_nm: cp.distance_nm,
+                        feature_point: cp.point_a,
+                        boundary_point: cp.point_b,
+                    };
+                    if best.margin_nm == 0.0 {
+                        return best;
+                    }
+                }
             }
         }
     }
@@ -2148,5 +2670,206 @@ mod tests {
         );
         let cp_degen_inside = assert_pad_pair_invariants(&degen_rr_inside, &outer);
         assert_eq!(cp_degen_inside.distance_nm, 0.0);
+    }
+
+    fn make_keyhole_annulus(outer: Rect, inner: Rect) -> Polygon {
+        // Outer CCW square with a Keyhole Seam on y = center.y from outer.max.x -> inner.max.x
+        // around CW inner square and back inner.max.x -> outer.max.x.
+        let cy = outer.center().y;
+        Polygon::new(vec![
+            Point::new(outer.max.x, cy),
+            Point::new(outer.max.x, outer.max.y),
+            Point::new(outer.min.x, outer.max.y),
+            Point::new(outer.min.x, outer.min.y),
+            Point::new(outer.max.x, outer.min.y),
+            Point::new(outer.max.x, cy),
+            Point::new(inner.max.x, cy),
+            Point::new(inner.max.x, inner.min.y),
+            Point::new(inner.min.x, inner.min.y),
+            Point::new(inner.min.x, inner.max.y),
+            Point::new(inner.max.x, inner.max.y),
+            Point::new(inner.max.x, cy),
+        ])
+    }
+
+    fn make_circle_poly(center: Point, radius_mm: f64, sides: usize) -> Polygon {
+        let r_nm = radius_mm * 1_000_000.0;
+        let verts = (0..sides)
+            .map(|i| {
+                let theta = 2.0 * PI * (i as f64) / (sides as f64);
+                Point::nm(
+                    center.x.0 + (r_nm * theta.cos()).round() as i64,
+                    center.y.0 + (r_nm * theta.sin()).round() as i64,
+                )
+            })
+            .collect();
+        Polygon::new(verts)
+    }
+
+    #[test]
+    fn pad_to_polygon_and_polygon_to_polygon_keyhole_seam_safe() {
+        let annulus = make_keyhole_annulus(
+            Rect::from_mm(0.0, 0.0, 20.0, 20.0),
+            Rect::from_mm(6.0, 6.0, 14.0, 14.0),
+        );
+
+        // Pad centered inside the hole: 1 mm diameter at (10, 10) -> 3.5 mm from hole wall (6..14).
+        let pad_in_hole = make_pad(
+            Point::mm(10.0, 10.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+        );
+        let cp_hole = pad_to_polygon_closest_nm(&pad_in_hole, &annulus);
+        assert_parity(pad_to_polygon_distance_nm(&pad_in_hole, &annulus), cp_hole);
+        assert!((cp_hole.distance_nm - 3_500_000.0).abs() < 2.0);
+
+        // Pad centered directly on the Keyhole Seam at (17, 10) -> inside solid copper -> 0.0!
+        let pad_on_seam = make_pad(
+            Point::mm(17.0, 10.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+        );
+        let cp_seam = pad_to_polygon_closest_nm(&pad_on_seam, &annulus);
+        assert_parity(pad_to_polygon_distance_nm(&pad_on_seam, &annulus), cp_seam);
+        assert_eq!(cp_seam.distance_nm, 0.0);
+
+        // Polygon island strictly inside the hole -> 1.0 mm away from inner wall.
+        let island_in_hole = Polygon::from_rect(Rect::from_mm(7.0, 7.0, 13.0, 13.0));
+        let cp_pp = polygon_to_polygon_closest_nm(&annulus, &island_in_hole);
+        assert_parity(
+            polygon_to_polygon_distance_nm(&annulus, &island_in_hole),
+            cp_pp,
+        );
+        assert!((cp_pp.distance_nm - 1_000_000.0).abs() < 2.0);
+
+        // Polygon overlapping solid copper without touching outer edges -> 0.0.
+        let inside_copper = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 4.0, 4.0));
+        let cp_ov = polygon_to_polygon_closest_nm(&annulus, &inside_copper);
+        assert_parity(
+            polygon_to_polygon_distance_nm(&annulus, &inside_copper),
+            cp_ov,
+        );
+        assert_eq!(cp_ov.distance_nm, 0.0);
+    }
+
+    #[test]
+    fn polygon_keepout_distance_and_eroded_interior_overlap_rect_and_circle() {
+        // Rectangular keepout [6, 14] x [6, 14]
+        let rect_ko = Keepout {
+            name: "KO_RECT".into(),
+            rect: Rect::from_mm(6.0, 6.0, 14.0, 14.0),
+            polygon: None,
+            layers: LayerSet::All,
+        };
+
+        // Legal KiCad flush cutout around rect_ko with a Keyhole Seam:
+        // distance is 0.0 (boundary touch), but eroded interior overlap (> 10 nm) is None!
+        let flush_annulus = make_keyhole_annulus(
+            Rect::from_mm(0.0, 0.0, 20.0, 20.0),
+            Rect::from_mm(6.0, 6.0, 14.0, 14.0),
+        );
+        let cp_flush = polygon_to_keepout_closest_nm(&flush_annulus, &rect_ko);
+        assert_parity(
+            polygon_to_keepout_distance_nm(&flush_annulus, &rect_ko),
+            cp_flush,
+        );
+        assert_eq!(cp_flush.distance_nm, 0.0);
+        assert_eq!(
+            polygon_overlaps_keepout_nm(&flush_annulus, &rect_ko, 10.0),
+            None
+        );
+
+        // Pour penetrating rect_ko by exactly 10 nm -> still permitted (<= 10 nm).
+        let pen_10 = Polygon::from_rect(Rect::new(
+            Point::mm(0.0, 6.0),
+            Point::nm(6_000_010, 14_000_000),
+        ));
+        assert_eq!(polygon_overlaps_keepout_nm(&pen_10, &rect_ko, 10.0), None);
+
+        // Pour penetrating rect_ko by 15 nm -> flagged!
+        let pen_15 = Polygon::from_rect(Rect::new(
+            Point::mm(0.0, 6.0),
+            Point::nm(6_000_015, 14_000_000),
+        ));
+        assert!(polygon_overlaps_keepout_nm(&pen_15, &rect_ko, 10.0).is_some());
+
+        // Pour completely enclosing rect_ko -> flagged!
+        let enclosing = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        assert!(polygon_overlaps_keepout_nm(&enclosing, &rect_ko, 10.0).is_some());
+
+        // Circular keepout centered at (10, 10), radius 3 mm (32-gon)
+        let circ_poly = make_circle_poly(Point::mm(10.0, 10.0), 3.0, 32);
+        let circ_ko = Keepout {
+            name: "KO_CIRC".into(),
+            rect: circ_poly.bbox().unwrap(),
+            polygon: Some(circ_poly.clone()),
+            layers: LayerSet::All,
+        };
+
+        // Build a Keyhole Seam pour whose inner ring matches circ_poly with +-1 nm jitter.
+        // Connect right outer edge (20, 10) to rightmost circle vertex (13, 10) so the seam stays outside the hole.
+        let mut inner_jitter = circ_poly.vertices.clone();
+        // Reverse vertices 1.. so inner_jitter[0] stays at (13, 10) with CW winding.
+        inner_jitter[1..].reverse();
+        for (idx, pt) in inner_jitter.iter_mut().enumerate() {
+            let j = if idx % 2 == 0 { 1 } else { -1 };
+            pt.x.0 += j;
+            pt.y.0 -= j;
+        }
+        let mut kh_verts = vec![
+            Point::mm(20.0, 10.0),
+            Point::mm(20.0, 20.0),
+            Point::mm(0.0, 20.0),
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 10.0),
+        ];
+        kh_verts.extend_from_slice(&inner_jitter);
+        kh_verts.push(inner_jitter[0]);
+        let flush_circ_pour = Polygon::new(kh_verts);
+        assert_eq!(
+            polygon_overlaps_keepout_nm(&flush_circ_pour, &circ_ko, 10.0),
+            None,
+            "flush circular keepout with +-1nm jitter must not trigger >10nm overlap"
+        );
+
+        // Chord cutting > 10 nm into circular keepout (both endpoints outside circle) -> flagged!
+        let chord_intruder = Polygon::from_rect(Rect::from_mm(7.0, 12.8, 13.0, 15.0));
+        assert!(polygon_overlaps_keepout_nm(&chord_intruder, &circ_ko, 10.0).is_some());
+
+        // Enclosing pour over circular keepout -> flagged!
+        assert!(polygon_overlaps_keepout_nm(&enclosing, &circ_ko, 10.0).is_some());
+    }
+
+    #[test]
+    fn polygon_to_board_margin_catches_enclosed_cutouts_and_allows_perforated_pours() {
+        let mut b = Board::builder("cutout_board", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0)));
+        let board = b.build();
+
+        // Solid pour [1, 19] x [1, 19] encloses the [8, 12] x [8, 12] cutout -> margin == 0.0!
+        let enclosing_pour = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0));
+        let m_enc = polygon_to_board_margin_closest_nm(&enclosing_pour, &board);
+        assert_eq!(polygon_to_board_margin_nm(&enclosing_pour, &board), 0.0);
+        assert_eq!(m_enc.margin_nm, 0.0);
+
+        // Perforated Keyhole Seam pour with 1.0 mm clearance around both outline and cutout -> margin == 1.0 mm!
+        let perforated = make_keyhole_annulus(
+            Rect::from_mm(1.0, 1.0, 19.0, 19.0),
+            Rect::from_mm(7.0, 7.0, 13.0, 13.0),
+        );
+        let m_perf = polygon_to_board_margin_closest_nm(&perforated, &board);
+        assert!((polygon_to_board_margin_nm(&perforated, &board) - 1_000_000.0).abs() < 2.0);
+        assert!((m_perf.margin_nm - 1_000_000.0).abs() < 2.0);
+
+        // Pour protruding 0.5 mm past outer board edge -> negative margin -0.5 mm!
+        let protruding = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 20.5, 5.0));
+        let m_out = polygon_to_board_margin_closest_nm(&protruding, &board);
+        assert!((polygon_to_board_margin_nm(&protruding, &board) + 500_000.0).abs() < 2.0);
+        assert!((m_out.margin_nm + 500_000.0).abs() < 2.0);
     }
 }

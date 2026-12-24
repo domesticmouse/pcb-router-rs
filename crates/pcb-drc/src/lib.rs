@@ -1,18 +1,27 @@
 pub mod connectivity;
 mod spatial;
 
+use std::ops::ControlFlow;
+
 use pcb_core::distance::{
-    point_to_board_margin_closest_nm, point_to_keepout_closest_nm, point_to_pad_closest_nm,
-    point_to_segment_closest_nm, segment_to_board_margin_closest_nm, segment_to_keepout_closest_nm,
-    segment_to_pad_closest_nm, segment_to_segment_closest_nm,
+    ClosestPoints, pad_to_polygon_closest_nm, point_to_board_margin_closest_nm,
+    point_to_keepout_closest_nm, point_to_pad_closest_nm, point_to_polygon_boundary_distance_nm,
+    point_to_polygon_closest_nm, point_to_segment_closest_nm, point_to_segment_distance_nm,
+    polygon_overlaps_keepout_nm, polygon_to_board_margin_closest_nm, polygon_to_polygon_closest_nm,
+    segment_to_board_margin_closest_nm, segment_to_keepout_closest_nm, segment_to_pad_closest_nm,
+    segment_to_pad_distance_nm, segment_to_polygon_closest_nm, segment_to_rect_distance_nm,
+    segment_to_segment_closest_nm, segment_to_segment_distance_nm, segments_intersect,
 };
-use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
+use pcb_core::{Board, Keepout, LayerId, NetId, Nm, Pad, Point, Rect, RoutingSolution, Track, Via};
 
 use crate::connectivity::check_connectivity_with_index;
-use crate::spatial::{AabbEntry, AabbTree, NetIndex};
+use crate::spatial::{AabbEntry, AabbTree, IndexedPolygon, IndexedZonePoly, NetIndex};
 
 /// 1 nm geometric rounding tolerance to prevent floating-point sqrt false positives.
 const CLEARANCE_EPS_NM: f64 = 1.0;
+
+/// 10 nm eroded-interior penetration threshold for filled copper zone keepout checks (ADR-0002).
+const ZONE_KEEPOUT_EPS_NM: f64 = 10.0;
 
 /// Sentinel value indicating a `LayerId` is not present on the board.
 const INVALID_LAYER_SLOT: u16 = u16::MAX;
@@ -198,6 +207,41 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             Rect::from_center_size(v.position, size, size)
         })
         .collect();
+
+    // Build IndexedPolygons for all valid-layer filled-zone islands (>= 3 vertices) once,
+    // shared across zone DRC phases and electrical connectivity.
+    let mut zone_layer_slots: Vec<u16> = vec![INVALID_LAYER_SLOT; solution.zones.len()];
+    let mut indexed_zones: Vec<IndexedZonePoly<'_>> = Vec::new();
+    let mut zone_poly_ranges: Vec<(usize, usize)> = vec![(0, 0); solution.zones.len()];
+    for (zi, zone) in solution.zones.iter().enumerate() {
+        let l_slot = layer_slot_by_id[zone.layer.0 as usize];
+        if l_slot == INVALID_LAYER_SLOT {
+            continue;
+        }
+        zone_layer_slots[zi] = l_slot;
+        let start = indexed_zones.len();
+        for (pi, poly) in zone.polygons.iter().enumerate() {
+            if !poly.is_valid() {
+                continue;
+            }
+            let indexed = IndexedPolygon::new(poly);
+            let Some(bbox) = indexed.bbox() else {
+                continue;
+            };
+            indexed_zones.push(IndexedZonePoly {
+                zone_idx: zi,
+                poly_idx: pi,
+                net: zone.net,
+                layer: zone.layer,
+                layer_slot: l_slot,
+                clearance: zone.clearance,
+                poly,
+                indexed,
+                bbox,
+            });
+        }
+        zone_poly_ranges[zi] = (start, indexed_zones.len());
+    }
 
     // Keepout BVHs store exact `ko.rect.expand(Nm(1))`, queried with unexpanded track/via copper bboxes.
     let mut keepout_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); layer_count];
@@ -818,8 +862,285 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         flush_sorted_violations(&mut item_violations, &mut violations);
     }
 
-    // 7. Electrical connectivity check & ratsnest generation.
-    let conn = check_connectivity_with_index(board, solution, &net_index);
+    // 7. Filled copper zone checks: InvalidLayer, BoardEdge, Keepout, and foreign clearances.
+    if !solution.zones.is_empty() {
+        let mut zone_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); layer_count];
+        for (flat_i, za) in indexed_zones.iter().enumerate() {
+            let excess = net_index.zone_excess_clearance(za.net, za.clearance);
+            zone_entries_by_layer[za.layer_slot as usize].push(AabbEntry {
+                bbox: za.bbox.expand(excess),
+                index: flat_i as u32,
+            });
+        }
+        let zone_trees: Vec<AabbTree> = zone_entries_by_layer
+            .into_iter()
+            .map(AabbTree::build)
+            .collect();
+
+        let outline_indexed = board.outline_polygon.as_ref().map(IndexedPolygon::new);
+        let cutout_indexed: Vec<(IndexedPolygon<'_>, Rect)> = board
+            .cutouts
+            .iter()
+            .filter_map(|c| {
+                let ip = IndexedPolygon::new(c);
+                let bb = ip.bbox()?;
+                Some((ip, bb))
+            })
+            .collect();
+
+        let req_edge = board.rules.edge_clearance.0;
+
+        // 7a. Per-zone layer validation + per-island BoardEdge and Keepout checks.
+        for (zi, zone) in solution.zones.iter().enumerate() {
+            if zone_layer_slots[zi] == INVALID_LAYER_SLOT {
+                let label = format!("zone#{zi}({})", zone.net);
+                let loc = zone
+                    .polygons
+                    .iter()
+                    .find_map(|p| p.vertices.first().copied())
+                    .unwrap_or_default();
+                violations.push(DrcViolation {
+                    kind: ViolationKind::InvalidLayer {
+                        layer: zone.layer,
+                        item: label.clone(),
+                    },
+                    location: loc,
+                    message: format!("{label} references non-existent layer {}", zone.layer),
+                });
+                continue;
+            }
+            let (start, end) = zone_poly_ranges[zi];
+            for za in &indexed_zones[start..end] {
+                let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
+
+                // Board edge & cutout clearance (Jordan-complete: catches enclosed cutouts).
+                if indexed_zone_may_violate_board_edge(
+                    za,
+                    board,
+                    req_edge,
+                    outline_indexed.as_ref(),
+                    &cutout_indexed,
+                ) {
+                    let margin = polygon_to_board_margin_closest_nm(za.poly, board);
+                    if margin.margin_nm + CLEARANCE_EPS_NM < req_edge as f64 {
+                        violations.push(DrcViolation {
+                            kind: ViolationKind::BoardEdge {
+                                actual_nm: margin.margin_nm.round() as i64,
+                                required_nm: req_edge,
+                                layer: za.layer,
+                                item: label.clone(),
+                            },
+                            location: margin.boundary_point,
+                            message: format!(
+                                "{label} edge margin {:.3}mm < required {:.3}mm",
+                                margin.margin_nm / 1e6,
+                                req_edge as f64 / 1e6
+                            ),
+                        });
+                    }
+                }
+
+                // Keepout checks via 10 nm eroded-interior overlap (ADR-0002).
+                keepout_trees[za.layer_slot as usize].query(za.bbox, |ki| hit_indices.push(ki));
+                if hit_indices.len() > 1 {
+                    hit_indices.sort_unstable();
+                }
+                for &ki in &hit_indices {
+                    let ko = &board.keepouts[ki as usize];
+                    if !za.bbox.intersects(ko.rect) {
+                        continue;
+                    }
+                    if let Some(hit_pt) = indexed_zone_overlaps_keepout(za, ko) {
+                        violations.push(DrcViolation {
+                            kind: ViolationKind::Keepout {
+                                layer: za.layer,
+                                keepout: ko.name.clone(),
+                                item: label.clone(),
+                            },
+                            location: hit_pt,
+                            message: format!("{label} violates keepout '{}'", ko.name),
+                        });
+                    }
+                }
+                hit_indices.clear();
+            }
+        }
+
+        // 7b. Zone-to-Track clearances (different nets, same layer).
+        for za in &indexed_zones {
+            let z_clr = net_index.zone_clearance(za.net, za.clearance);
+            let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
+            let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
+            track_trees[za.layer_slot as usize].query(z_bb, |ti_u32| {
+                let ti = ti_u32 as usize;
+                let track = &solution.tracks[ti];
+                if za.net == track.net {
+                    return;
+                }
+                let req = net_index
+                    .effective_clearance(Some(za.net), Some(track.net))
+                    .max(za.clearance.unwrap_or(Nm::ZERO))
+                    .0 as f64;
+                if let Some(cp) = indexed_zone_violates_track(za, track, req) {
+                    let actual = cp.distance_nm - track.width.half_f64();
+                    item_violations.push((
+                        ti_u32,
+                        DrcViolation {
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: req.round() as i64,
+                                layer: za.layer,
+                                item_a: label.clone(),
+                                item_b: format!("track#{ti}({})", track.net),
+                            },
+                            location: cp.midpoint(),
+                            message: format!(
+                                "{label} / track#{ti}({}) clearance {:.3}mm < {:.3}mm on {}",
+                                track.net,
+                                actual / 1e6,
+                                req / 1e6,
+                                za.layer
+                            ),
+                        },
+                    ));
+                }
+            });
+            flush_sorted_violations(&mut item_violations, &mut violations);
+        }
+
+        // 7c. Zone-to-Pad clearances (foreign, unconnected, and NPTH pads on same layer).
+        for za in &indexed_zones {
+            let z_clr = net_index.zone_clearance(za.net, za.clearance);
+            let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
+            let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
+            pad_trees[za.layer_slot as usize].query(z_bb, |pi_u32| {
+                let pi = pi_u32 as usize;
+                let pad = &board.pads[pi];
+                if pad.net == Some(za.net) {
+                    return;
+                }
+                let req = net_index
+                    .effective_clearance(Some(za.net), pad.net)
+                    .max(za.clearance.unwrap_or(Nm::ZERO))
+                    .0 as f64;
+                if let Some(cp) = indexed_zone_violates_pad(za, pad, pad_bboxes[pi], req) {
+                    let actual = cp.distance_nm;
+                    item_violations.push((
+                        pi_u32,
+                        DrcViolation {
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: req.round() as i64,
+                                layer: za.layer,
+                                item_a: label.clone(),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: cp.midpoint(),
+                            message: format!(
+                                "{label} / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                                pad.name,
+                                actual / 1e6,
+                                req / 1e6,
+                                za.layer
+                            ),
+                        },
+                    ));
+                }
+            });
+            flush_sorted_violations(&mut item_violations, &mut violations);
+        }
+
+        // 7d. Zone-to-Via clearances (different nets, shared layer).
+        for za in &indexed_zones {
+            let z_clr = net_index.zone_clearance(za.net, za.clearance);
+            let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
+            let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
+            via_trees[za.layer_slot as usize].query(z_bb, |vi_u32| {
+                let vi = vi_u32 as usize;
+                let via = &solution.vias[vi];
+                if za.net == via.net {
+                    return;
+                }
+                let req = net_index
+                    .effective_clearance(Some(za.net), Some(via.net))
+                    .max(za.clearance.unwrap_or(Nm::ZERO))
+                    .0 as f64;
+                if let Some(cp) = indexed_zone_violates_via(za, via, req) {
+                    let actual = cp.distance_nm - via.diameter.half_f64();
+                    item_violations.push((
+                        vi_u32,
+                        DrcViolation {
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: req.round() as i64,
+                                layer: za.layer,
+                                item_a: label.clone(),
+                                item_b: format!("via#{vi}({})", via.net),
+                            },
+                            location: cp.midpoint(),
+                            message: format!(
+                                "{label} / via#{vi}({}) clearance {:.3}mm < {:.3}mm on {}",
+                                via.net,
+                                actual / 1e6,
+                                req / 1e6,
+                                za.layer
+                            ),
+                        },
+                    ));
+                }
+            });
+            flush_sorted_violations(&mut item_violations, &mut violations);
+        }
+
+        // 7e. Zone-to-Zone clearances (different nets, same layer, flat_a < flat_b).
+        for (flat_a, za) in indexed_zones.iter().enumerate() {
+            let z_clr = net_index.zone_clearance(za.net, za.clearance);
+            let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
+            let label_a = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
+            zone_trees[za.layer_slot as usize].query(z_bb, |flat_b_u32| {
+                let flat_b = flat_b_u32 as usize;
+                if flat_b <= flat_a {
+                    return;
+                }
+                let zb = &indexed_zones[flat_b];
+                if za.net == zb.net {
+                    return;
+                }
+                let req = net_index
+                    .effective_clearance(Some(za.net), Some(zb.net))
+                    .max(za.clearance.unwrap_or(Nm::ZERO))
+                    .max(zb.clearance.unwrap_or(Nm::ZERO))
+                    .0 as f64;
+                if let Some(cp) = indexed_zone_violates_zone(za, zb, req) {
+                    let actual = cp.distance_nm;
+                    let label_b = format!("zone#{}[{}]({})", zb.zone_idx, zb.poly_idx, zb.net);
+                    item_violations.push((
+                        flat_b_u32,
+                        DrcViolation {
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: req.round() as i64,
+                                layer: za.layer,
+                                item_a: label_a.clone(),
+                                item_b: label_b.clone(),
+                            },
+                            location: cp.midpoint(),
+                            message: format!(
+                                "{label_a} / {label_b} clearance {:.3}mm < {:.3}mm on {}",
+                                actual / 1e6,
+                                req / 1e6,
+                                za.layer
+                            ),
+                        },
+                    ));
+                }
+            });
+            flush_sorted_violations(&mut item_violations, &mut violations);
+        }
+    }
+
+    // 8. Electrical connectivity check & ratsnest generation (reusing pre-indexed zone polygons).
+    let conn = check_connectivity_with_index(board, solution, &net_index, Some(&indexed_zones));
     let mut ratsnest = Vec::new();
     let mut routed_nets = 0usize;
     let total_nets = conn.len();
@@ -877,6 +1198,397 @@ fn flush_sorted_violations(
     }
     for (_, v) in item_violations.drain(..) {
         out.push(v);
+    }
+}
+
+fn indexed_zone_may_violate_board_edge(
+    za: &IndexedZonePoly<'_>,
+    board: &Board,
+    req_edge: i64,
+    outline_indexed: Option<&IndexedPolygon<'_>>,
+    cutout_indexed: &[(IndexedPolygon<'_>, Rect)],
+) -> bool {
+    let pad = Nm(req_edge.max(0) + 2);
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+        return !board
+            .outline
+            .inset(Nm(req_edge))
+            .is_some_and(|inner| inner.contains_rect(za.bbox));
+    }
+
+    let Some(&v0) = za.poly.vertices.first() else {
+        return false;
+    };
+
+    if let Some(opoly) = &board.outline_polygon {
+        let Some(oipoly) = outline_indexed else {
+            return true;
+        };
+        if !oipoly.contains_point(v0) {
+            return true;
+        }
+        for edge in opoly.edges() {
+            let hit = za
+                .indexed
+                .query_edges_while(edge.bbox().expand(pad), |ze| {
+                    let d = segment_to_segment_distance_nm(ze, edge);
+                    if d == 0.0 || d + CLEARANCE_EPS_NM < req_edge as f64 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+            if hit {
+                return true;
+            }
+        }
+    } else if !board
+        .outline
+        .inset(Nm(req_edge))
+        .is_some_and(|inner| inner.contains_rect(za.bbox))
+    {
+        return true;
+    }
+
+    let mut cutout_slot = 0usize;
+    for cutout in &board.cutouts {
+        let Some((cipoly, cbb)) = cutout_indexed.get(cutout_slot) else {
+            return true;
+        };
+        if cutout.bbox().is_some() {
+            cutout_slot += 1;
+        } else {
+            continue;
+        }
+        if !za.bbox.expand(pad).intersects(*cbb) {
+            continue;
+        }
+        if cipoly.contains_point(v0) {
+            return true;
+        }
+        if let Some(&cv) = cutout.vertices.first()
+            && za.indexed.contains_point(cv)
+        {
+            return true;
+        }
+        for ce in cutout.edges() {
+            let hit = za
+                .indexed
+                .query_edges_while(ce.bbox().expand(pad), |ze| {
+                    let d = segment_to_segment_distance_nm(ze, ce);
+                    if d == 0.0 || d + CLEARANCE_EPS_NM < req_edge as f64 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+            if hit {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn indexed_zone_overlaps_keepout(za: &IndexedZonePoly<'_>, ko: &Keepout) -> Option<Point> {
+    if !za.indexed.is_indexed() {
+        return polygon_overlaps_keepout_nm(za.poly, ko, ZONE_KEEPOUT_EPS_NM);
+    }
+
+    let eps = ZONE_KEEPOUT_EPS_NM;
+    let may_overlap = if let Some(kpoly) = &ko.polygon {
+        if !kpoly.is_valid() {
+            false
+        } else {
+            let mut ts = Vec::new();
+            let edge_hit = za
+                .indexed
+                .query_edges_while(ko.rect, |edge| {
+                    if ko.rect.contains_point(edge.start)
+                        && kpoly.contains_point(edge.start)
+                        && point_to_polygon_boundary_distance_nm(edge.start, kpoly) > eps
+                    {
+                        return ControlFlow::Break(());
+                    }
+                    ts.clear();
+                    if kpoly.contains_point(edge.start) {
+                        ts.push(0.0);
+                    }
+                    if kpoly.contains_point(edge.end) {
+                        ts.push(1.0);
+                    }
+                    let dax = (edge.end.x.0 - edge.start.x.0) as f64;
+                    let day = (edge.end.y.0 - edge.start.y.0) as f64;
+                    let len_sq = dax * dax + day * day;
+                    for ke in kpoly.edges() {
+                        if !edge.bbox().intersects(ke.bbox()) {
+                            continue;
+                        }
+                        if let Some(hit) = segments_intersect(edge, ke) {
+                            let t = if len_sq > 0.0 {
+                                (((hit.x.0 - edge.start.x.0) as f64 * dax
+                                    + (hit.y.0 - edge.start.y.0) as f64 * day)
+                                    / len_sq)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ts.push(t);
+                        }
+                    }
+                    if ts.len() >= 2 {
+                        ts.sort_by(f64::total_cmp);
+                        for w in ts.windows(2) {
+                            if w[1] - w[0] <= 1e-12 {
+                                continue;
+                            }
+                            let tm = 0.5 * (w[0] + w[1]);
+                            let mid = Point::nm(
+                                (edge.start.x.0 as f64 + tm * dax).round() as i64,
+                                (edge.start.y.0 as f64 + tm * day).round() as i64,
+                            );
+                            if kpoly.contains_point(mid)
+                                && point_to_polygon_boundary_distance_nm(mid, kpoly) > eps
+                            {
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_break();
+
+            if edge_hit {
+                true
+            } else {
+                let ccw = kpoly.twice_signed_area_i128() >= 0;
+                let offset = eps + 2.0;
+                let mut sample_hit = false;
+                for ke in kpoly.edges() {
+                    let dx = (ke.end.x.0 - ke.start.x.0) as f64;
+                    let dy = (ke.end.y.0 - ke.start.y.0) as f64;
+                    let len = dx.hypot(dy);
+                    if len <= 0.0 {
+                        continue;
+                    }
+                    let (nx, ny) = if ccw {
+                        (-dy / len, dx / len)
+                    } else {
+                        (dy / len, -dx / len)
+                    };
+                    let mx = 0.5 * (ke.start.x.0 as f64 + ke.end.x.0 as f64);
+                    let my = 0.5 * (ke.start.y.0 as f64 + ke.end.y.0 as f64);
+                    let sample = Point::nm(
+                        (mx + nx * offset).round() as i64,
+                        (my + ny * offset).round() as i64,
+                    );
+                    if za.bbox.contains_point(sample)
+                        && kpoly.contains_point(sample)
+                        && point_to_polygon_boundary_distance_nm(sample, kpoly) > eps
+                        && za.indexed.contains_point(sample)
+                    {
+                        sample_hit = true;
+                        break;
+                    }
+                }
+                if !sample_hit {
+                    let n = kpoly.vertices.len() as f64;
+                    let sum_x: f64 = kpoly.vertices.iter().map(|v| v.x.0 as f64).sum();
+                    let sum_y: f64 = kpoly.vertices.iter().map(|v| v.y.0 as f64).sum();
+                    let centroid =
+                        Point::nm((sum_x / n).round() as i64, (sum_y / n).round() as i64);
+                    if za.bbox.contains_point(centroid)
+                        && kpoly.contains_point(centroid)
+                        && point_to_polygon_boundary_distance_nm(centroid, kpoly) > eps
+                        && za.indexed.contains_point(centroid)
+                    {
+                        sample_hit = true;
+                    }
+                }
+                sample_hit
+            }
+        }
+    } else {
+        let inset_nm = eps.floor() as i64 + 1;
+        if let Some(inner) = ko.rect.inset(Nm(inset_nm)) {
+            if !za.bbox.intersects(inner) {
+                false
+            } else if za.indexed.contains_point(inner.center()) {
+                true
+            } else {
+                za.indexed
+                    .query_edges_while(inner, |edge| {
+                        if segment_to_rect_distance_nm(edge, inner) == 0.0 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .is_break()
+            }
+        } else {
+            false
+        }
+    };
+
+    if may_overlap {
+        polygon_overlaps_keepout_nm(za.poly, ko, ZONE_KEEPOUT_EPS_NM)
+    } else {
+        None
+    }
+}
+
+fn indexed_zone_violates_track(
+    za: &IndexedZonePoly<'_>,
+    track: &Track,
+    req: f64,
+) -> Option<ClosestPoints> {
+    let seg = track.segment();
+    let half_w = track.width.half_f64();
+    if !za.indexed.is_indexed() {
+        let cp = segment_to_polygon_closest_nm(seg, za.poly);
+        return (cp.distance_nm - half_w + CLEARANCE_EPS_NM < req).then_some(cp);
+    }
+    let may_hit = za.indexed.contains_point(seg.start) || za.indexed.contains_point(seg.end) || {
+        let thresh = (half_w + req).ceil() as i64 + 2;
+        let q = seg.bbox().expand(Nm(thresh));
+        za.indexed
+            .query_edges_while(q, |edge| {
+                if segment_to_segment_distance_nm(seg, edge) - half_w + CLEARANCE_EPS_NM < req {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+    };
+    if may_hit {
+        let cp = segment_to_polygon_closest_nm(seg, za.poly);
+        (cp.distance_nm - half_w + CLEARANCE_EPS_NM < req).then_some(cp)
+    } else {
+        None
+    }
+}
+
+fn indexed_zone_violates_pad(
+    za: &IndexedZonePoly<'_>,
+    pad: &Pad,
+    pad_bbox: Rect,
+    req: f64,
+) -> Option<ClosestPoints> {
+    if !za.indexed.is_indexed() {
+        let cp = pad_to_polygon_closest_nm(pad, za.poly);
+        return (cp.distance_nm + CLEARANCE_EPS_NM < req).then_some(cp);
+    }
+    let may_hit = za.indexed.contains_point(pad.position) || {
+        let q = pad_bbox.expand(Nm(req.ceil() as i64 + 2));
+        za.indexed
+            .query_edges_while(q, |edge| {
+                if segment_to_pad_distance_nm(edge, pad) + CLEARANCE_EPS_NM < req {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+    };
+    if may_hit {
+        let cp = pad_to_polygon_closest_nm(pad, za.poly);
+        (cp.distance_nm + CLEARANCE_EPS_NM < req).then_some(cp)
+    } else {
+        None
+    }
+}
+
+fn indexed_zone_violates_via(
+    za: &IndexedZonePoly<'_>,
+    via: &Via,
+    req: f64,
+) -> Option<ClosestPoints> {
+    let half_d = via.diameter.half_f64();
+    if !za.indexed.is_indexed() {
+        let cp = point_to_polygon_closest_nm(via.position, za.poly);
+        return (cp.distance_nm - half_d + CLEARANCE_EPS_NM < req).then_some(cp);
+    }
+    let may_hit = za.indexed.contains_point(via.position) || {
+        let thresh = (half_d + req).ceil() as i64 + 2;
+        let q = Rect::from_center_size(via.position, Nm(thresh * 2), Nm(thresh * 2));
+        za.indexed
+            .query_edges_while(q, |edge| {
+                if point_to_segment_distance_nm(via.position, edge) - half_d + CLEARANCE_EPS_NM
+                    < req
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+    };
+    if may_hit {
+        let cp = point_to_polygon_closest_nm(via.position, za.poly);
+        (cp.distance_nm - half_d + CLEARANCE_EPS_NM < req).then_some(cp)
+    } else {
+        None
+    }
+}
+
+fn indexed_zone_violates_zone(
+    za: &IndexedZonePoly<'_>,
+    zb: &IndexedZonePoly<'_>,
+    req: f64,
+) -> Option<ClosestPoints> {
+    let pad = Nm(req.ceil() as i64 + 2);
+    let za_exp = za.bbox.expand(pad);
+    if !za_exp.intersects(zb.bbox) {
+        return None;
+    }
+    if !za.indexed.is_indexed() && !zb.indexed.is_indexed() {
+        let cp = polygon_to_polygon_closest_nm(za.poly, zb.poly);
+        return (cp.distance_nm + CLEARANCE_EPS_NM < req).then_some(cp);
+    }
+    let may_hit = zb.indexed.contains_point(za.poly.vertices[0])
+        || za.indexed.contains_point(zb.poly.vertices[0])
+        || {
+            let zb_exp = zb.bbox.expand(pad);
+            let overlap = Rect {
+                min: Point::new(
+                    za_exp.min.x.max(zb_exp.min.x),
+                    za_exp.min.y.max(zb_exp.min.y),
+                ),
+                max: Point::new(
+                    za_exp.max.x.min(zb_exp.max.x),
+                    za_exp.max.y.min(zb_exp.max.y),
+                ),
+            };
+            let (small, large) = if za.poly.vertices.len() <= zb.poly.vertices.len() {
+                (za, zb)
+            } else {
+                (zb, za)
+            };
+            small
+                .indexed
+                .query_edges_while(overlap, |es| {
+                    large
+                        .indexed
+                        .query_edges_while(es.bbox().expand(pad), |el| {
+                            if segment_to_segment_distance_nm(es, el) + CLEARANCE_EPS_NM < req {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        })
+                })
+                .is_break()
+        };
+    if may_hit {
+        let cp = polygon_to_polygon_closest_nm(za.poly, zb.poly);
+        (cp.distance_nm + CLEARANCE_EPS_NM < req).then_some(cp)
+    } else {
+        None
     }
 }
 
@@ -1240,6 +1952,7 @@ mod tests {
             zones: vec![FilledZone {
                 net: gnd,
                 layer: LayerId::BOTTOM,
+                clearance: None,
                 polygons: vec![Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 9.0))],
             }],
         };
@@ -1779,9 +2492,9 @@ mod tests {
             let vias: Vec<&Via> = solution.vias.iter().filter(|v| v.net == net.id).collect();
             let mut zone_polys: Vec<(LayerId, &Polygon)> = Vec::new();
             for fz in &solution.zones {
-                if fz.net == net.id {
+                if fz.net == net.id && layer_ids.contains(&fz.layer) {
                     for poly in &fz.polygons {
-                        if poly.bbox().is_some() {
+                        if poly.is_valid() {
                             zone_polys.push((fz.layer, poly));
                         }
                     }
@@ -2408,7 +3121,221 @@ mod tests {
             }
         }
 
-        // 7. Connectivity
+        // 7. Filled Copper Zones (brute-force)
+        type OracleZonePoly<'a> = (usize, usize, NetId, LayerId, Option<Nm>, &'a Polygon);
+        let mut valid_zone_polys: Vec<OracleZonePoly<'_>> = Vec::new();
+        for (zi, zone) in solution.zones.iter().enumerate() {
+            if !valid_layers.contains(&zone.layer) {
+                let label = format!("zone#{zi}({})", zone.net);
+                let loc = zone
+                    .polygons
+                    .iter()
+                    .find_map(|p| p.vertices.first().copied())
+                    .unwrap_or_default();
+                violations.push(DrcViolation {
+                    kind: ViolationKind::InvalidLayer {
+                        layer: zone.layer,
+                        item: label.clone(),
+                    },
+                    location: loc,
+                    message: format!("{label} references non-existent layer {}", zone.layer),
+                });
+                continue;
+            }
+            for (pi, poly) in zone.polygons.iter().enumerate() {
+                if !poly.is_valid() {
+                    continue;
+                }
+                valid_zone_polys.push((zi, pi, zone.net, zone.layer, zone.clearance, poly));
+                let label = format!("zone#{zi}[{pi}]({})", zone.net);
+
+                // Board edge & cutout clearance
+                let margin = polygon_to_board_margin_closest_nm(poly, board);
+                let req_edge = board.rules.edge_clearance.0;
+                if margin.margin_nm + CLEARANCE_EPS_NM < req_edge as f64 {
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::BoardEdge {
+                            actual_nm: margin.margin_nm.round() as i64,
+                            required_nm: req_edge,
+                            layer: zone.layer,
+                            item: label.clone(),
+                        },
+                        location: margin.boundary_point,
+                        message: format!(
+                            "{label} edge margin {:.3}mm < required {:.3}mm",
+                            margin.margin_nm / 1e6,
+                            req_edge as f64 / 1e6
+                        ),
+                    });
+                }
+
+                // Keepout checks
+                for ko in &board.keepouts {
+                    if !ko.layers.contains(zone.layer) {
+                        continue;
+                    }
+                    if let Some(hit_pt) = polygon_overlaps_keepout_nm(poly, ko, ZONE_KEEPOUT_EPS_NM)
+                    {
+                        violations.push(DrcViolation {
+                            kind: ViolationKind::Keepout {
+                                layer: zone.layer,
+                                keepout: ko.name.clone(),
+                                item: label.clone(),
+                            },
+                            location: hit_pt,
+                            message: format!("{label} violates keepout '{}'", ko.name),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 7b. Zone-to-Track
+        for &(zi, pi, znet, zlayer, zclr, zpoly) in &valid_zone_polys {
+            let label = format!("zone#{zi}[{pi}]({znet})");
+            for (ti, track) in solution.tracks.iter().enumerate() {
+                if !track_valid[ti] || znet == track.net || zlayer != track.layer {
+                    continue;
+                }
+                let req = board
+                    .effective_clearance(Some(znet), Some(track.net))
+                    .max(zclr.unwrap_or(Nm::ZERO))
+                    .0 as f64;
+                let cp = segment_to_polygon_closest_nm(track.segment(), zpoly);
+                let actual = cp.distance_nm - track.width.half_f64();
+                if actual + CLEARANCE_EPS_NM < req {
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req.round() as i64,
+                            layer: zlayer,
+                            item_a: label.clone(),
+                            item_b: format!("track#{ti}({})", track.net),
+                        },
+                        location: cp.midpoint(),
+                        message: format!(
+                            "{label} / track#{ti}({}) clearance {:.3}mm < {:.3}mm on {}",
+                            track.net,
+                            actual / 1e6,
+                            req / 1e6,
+                            zlayer
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 7c. Zone-to-Pad
+        for &(zi, pi, znet, zlayer, zclr, zpoly) in &valid_zone_polys {
+            let label = format!("zone#{zi}[{pi}]({znet})");
+            for pad in &board.pads {
+                if pad.net == Some(znet) || !pad.layers.contains(zlayer) {
+                    continue;
+                }
+                let req = board
+                    .effective_clearance(Some(znet), pad.net)
+                    .max(zclr.unwrap_or(Nm::ZERO))
+                    .0 as f64;
+                let cp = pad_to_polygon_closest_nm(pad, zpoly);
+                let actual = cp.distance_nm;
+                if actual + CLEARANCE_EPS_NM < req {
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req.round() as i64,
+                            layer: zlayer,
+                            item_a: label.clone(),
+                            item_b: format!("pad({})", pad.name),
+                        },
+                        location: cp.midpoint(),
+                        message: format!(
+                            "{label} / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                            pad.name,
+                            actual / 1e6,
+                            req / 1e6,
+                            zlayer
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 7d. Zone-to-Via
+        for &(zi, pi, znet, zlayer, zclr, zpoly) in &valid_zone_polys {
+            let label = format!("zone#{zi}[{pi}]({znet})");
+            for (vi, via) in solution.vias.iter().enumerate() {
+                if !via_valid[vi] || znet == via.net || !via.spans_layer(zlayer) {
+                    continue;
+                }
+                let req = board
+                    .effective_clearance(Some(znet), Some(via.net))
+                    .max(zclr.unwrap_or(Nm::ZERO))
+                    .0 as f64;
+                let cp = point_to_polygon_closest_nm(via.position, zpoly);
+                let actual = cp.distance_nm - via.diameter.half_f64();
+                if actual + CLEARANCE_EPS_NM < req {
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req.round() as i64,
+                            layer: zlayer,
+                            item_a: label.clone(),
+                            item_b: format!("via#{vi}({})", via.net),
+                        },
+                        location: cp.midpoint(),
+                        message: format!(
+                            "{label} / via#{vi}({}) clearance {:.3}mm < {:.3}mm on {}",
+                            via.net,
+                            actual / 1e6,
+                            req / 1e6,
+                            zlayer
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 7e. Zone-to-Zone (flat_a < flat_b)
+        for (flat_a, &(zi_a, pi_a, net_a, layer_a, clr_a, poly_a)) in
+            valid_zone_polys.iter().enumerate()
+        {
+            let label_a = format!("zone#{zi_a}[{pi_a}]({net_a})");
+            for &(zi_b, pi_b, net_b, layer_b, clr_b, poly_b) in
+                valid_zone_polys.iter().skip(flat_a + 1)
+            {
+                if net_a == net_b || layer_a != layer_b {
+                    continue;
+                }
+                let req = board
+                    .effective_clearance(Some(net_a), Some(net_b))
+                    .max(clr_a.unwrap_or(Nm::ZERO))
+                    .max(clr_b.unwrap_or(Nm::ZERO))
+                    .0 as f64;
+                let cp = polygon_to_polygon_closest_nm(poly_a, poly_b);
+                let actual = cp.distance_nm;
+                if actual + CLEARANCE_EPS_NM < req {
+                    let label_b = format!("zone#{zi_b}[{pi_b}]({net_b})");
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req.round() as i64,
+                            layer: layer_a,
+                            item_a: label_a.clone(),
+                            item_b: label_b.clone(),
+                        },
+                        location: cp.midpoint(),
+                        message: format!(
+                            "{label_a} / {label_b} clearance {:.3}mm < {:.3}mm on {}",
+                            actual / 1e6,
+                            req / 1e6,
+                            layer_a
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 8. Connectivity
         let conn = brute_force_check_connectivity(board, solution);
         let mut ratsnest = Vec::new();
         let mut routed_nets = 0usize;
@@ -3129,6 +4056,7 @@ mod tests {
             zones: vec![FilledZone {
                 net: gnd,
                 layer: LayerId::BOTTOM,
+                clearance: None,
                 polygons: vec![
                     keyhole_poly,
                     // Small < 64-vertex island exercising linear fallback alongside >= 64 BVH
@@ -3527,5 +4455,227 @@ mod tests {
                 ViolationKind::ViaGeometry { reason, .. } if reason.contains("degenerate same-layer")
             ));
         }
+    }
+
+    #[test]
+    fn filled_zone_drc_and_oracle_parity_across_all_categories() {
+        use std::f64::consts::TAU;
+
+        let make_circle = |cx: f64, cy: f64, r_mm: f64, sides: usize| -> Polygon {
+            let r_nm = r_mm * 1_000_000.0;
+            let cx_nm = (cx * 1_000_000.0).round() as i64;
+            let cy_nm = (cy * 1_000_000.0).round() as i64;
+            Polygon::new(
+                (0..sides)
+                    .map(|i| {
+                        let theta = TAU * (i as f64) / (sides as f64);
+                        Point::nm(
+                            cx_nm + (r_nm * theta.cos()).round() as i64,
+                            cy_nm + (r_nm * theta.sin()).round() as i64,
+                        )
+                    })
+                    .collect(),
+            )
+        };
+
+        let mut b = Board::builder("zone_drc_full", Rect::from_mm(0.0, 0.0, 60.0, 40.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        let sig = b.add_net("SIG");
+
+        // Board cutout at [42, 46] x [28, 32]
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(42.0, 28.0, 46.0, 32.0)));
+
+        // Rectangular keepout at [14, 18] x [14, 18] on BOTTOM (flush cutout should pass; penetrating should fail)
+        b.add_keepout(
+            "KO_RECT",
+            Rect::from_mm(14.0, 14.0, 18.0, 18.0),
+            LayerSet::Single(LayerId::BOTTOM),
+        );
+        // Circular keepout centered at (30, 16), r = 2 mm on BOTTOM
+        let circ_ko_poly = make_circle(30.0, 16.0, 2.0, 32);
+        b.add_polygon_keepout(
+            "KO_CIRC",
+            circ_ko_poly.clone(),
+            LayerSet::Single(LayerId::BOTTOM),
+        );
+
+        // Foreign pad (SIG) near zone#0[0] on BOTTOM (clearance 0.25 mm < zone#0 override 0.50 mm)
+        b.add_smd_circle_pad(
+            "P_FOREIGN",
+            Point::mm(5.0, 20.0),
+            Nm::from_mm(1.0),
+            LayerId::BOTTOM,
+            Some(sig),
+        );
+        // Unconnected NPTH pad on all layers near zone#0[0]
+        b.add_tht_pad(
+            "MH1",
+            Point::mm(5.0, 25.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(1.0),
+            None,
+        );
+
+        let board = b.build();
+
+        // Build >= 64-vertex Keyhole Seam pour on BOTTOM with a flush circular keepout cutout (+-1nm jitter)
+        // around KO_CIRC (30, 16, r=2) and a flush rectangular cutout around KO_RECT [14,18]x[14,18] -> Wait:
+        // let's make island 0 a >= 64-vertex keyhole pour around KO_CIRC (30,16) that is flush with KO_CIRC (+-1nm)
+        // and clean on BoardEdge/Keepout, while island 1 penetrates KO_RECT by 15 nm and island 2 encloses the cutout!
+        let mut inner_circ = circ_ko_poly.vertices.clone();
+        inner_circ[1..].reverse();
+        for (i, pt) in inner_circ.iter_mut().enumerate() {
+            let j = if i % 2 == 0 { 1 } else { -1 };
+            pt.x.0 += j;
+            pt.y.0 -= j;
+        }
+        let outer_circ = make_circle(30.0, 16.0, 6.0, 48);
+        let mut kh_verts = Vec::with_capacity(outer_circ.vertices.len() + inner_circ.len() + 2);
+        kh_verts.extend_from_slice(&outer_circ.vertices);
+        kh_verts.push(outer_circ.vertices[0]);
+        kh_verts.extend_from_slice(&inner_circ);
+        kh_verts.push(inner_circ[0]);
+        let keyhole_flush_circ = Polygon::new(kh_verts);
+        assert!(keyhole_flush_circ.vertices.len() >= 64);
+
+        // Island penetrating KO_RECT by 15 nm on its left edge (x = 14.000015 mm)
+        let pen_rect_island = Polygon::from_rect(Rect::new(
+            Point::mm(8.0, 14.0),
+            Point::nm(14_000_015, 18_000_000),
+        ));
+        // Island touching P_FOREIGN (at (5, 20), r=0.5 -> right edge 5.5) at x=5.8 -> 0.3 mm < zone clearance 0.5 mm!
+        // Also 0.3 mm from MH1 (at (5, 25), r=0.5 -> right edge 5.5) at x=5.8 -> 0.3 mm < 0.5 mm!
+        let clr_override_island = Polygon::from_rect(Rect::from_mm(5.8, 19.0, 9.0, 26.0));
+        // Island enclosing the [42, 46] x [28, 32] cutout
+        let enclosing_cutout_island = Polygon::from_rect(Rect::from_mm(40.0, 26.0, 48.0, 34.0));
+        // Degenerate < 3-vertex polygon (must be skipped in geometric checks)
+        let degen_poly = Polygon::new(vec![Point::mm(0.0, 0.0), Point::mm(1.0, 0.0)]);
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                // Foreign SIG track on BOTTOM at x=9.25 (width 0.25 -> left edge 9.125 -> 0.125mm from clr_override_island x=9.0 < 0.5mm)
+                Track {
+                    net: sig,
+                    layer: LayerId::BOTTOM,
+                    start: Point::mm(9.25, 20.0),
+                    end: Point::mm(9.25, 24.0),
+                    width: Nm::from_mm(0.25),
+                },
+            ],
+            vias: vec![
+                // Foreign SIG via at (9.4, 25.0), diam 0.6 -> left edge 9.1 -> 0.1mm from clr_override_island x=9.0 < 0.5mm
+                Via {
+                    net: sig,
+                    position: Point::mm(9.4, 25.0),
+                    diameter: Nm::from_mm(0.6),
+                    drill: Nm::from_mm(0.3),
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+            ],
+            zones: vec![
+                // zone#0: GND on BOTTOM with 0.5 mm per-zone clearance override and multiple islands + degenerate polygon
+                FilledZone {
+                    net: gnd,
+                    layer: LayerId::BOTTOM,
+                    clearance: Some(Nm::from_mm(0.5)),
+                    polygons: vec![
+                        keyhole_flush_circ,
+                        pen_rect_island,
+                        clr_override_island,
+                        enclosing_cutout_island,
+                        degen_poly,
+                    ],
+                },
+                // zone#1: VCC on BOTTOM with clearance=None, 0.35 mm away from zone#0[2] (x=5.8..9.0 -> x=5.0..5.45)
+                // Violates zone#0's 0.5 mm override (0.35 mm < 0.5 mm), even though 0.35 mm > board 0.2 mm!
+                FilledZone {
+                    net: vcc,
+                    layer: LayerId::BOTTOM,
+                    clearance: None,
+                    polygons: vec![Polygon::from_rect(Rect::from_mm(2.0, 21.5, 5.45, 23.5))],
+                },
+                // zone#2: invalid layer (must emit InvalidLayer "zone#2(N2)" and be excluded from geometric checks)
+                FilledZone {
+                    net: vcc,
+                    layer: LayerId(99),
+                    clearance: None,
+                    polygons: vec![Polygon::from_rect(Rect::from_mm(0.0, 0.0, 60.0, 40.0))],
+                },
+            ],
+        };
+
+        let actual = check_drc(&board, &sol);
+        let expected = brute_force_check_drc(&board, &sol);
+        assert_eq!(
+            actual, expected,
+            "indexed DRC must match brute-force oracle 1:1"
+        );
+
+        // Verify expected violation categories and labels:
+        // 1. InvalidLayer on zone#2(N2) (and NO BoardEdge/Keepout/Clearance from zone#2)
+        assert!(actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::InvalidLayer { layer, item }
+                if *layer == LayerId(99) && item == "zone#2(N2)"
+        )));
+        assert!(!actual.violations.iter().any(|v| match &v.kind {
+            ViolationKind::BoardEdge { item, .. } | ViolationKind::Keepout { item, .. } => {
+                item.starts_with("zone#2")
+            }
+            ViolationKind::Clearance { item_a, item_b, .. } => {
+                item_a.starts_with("zone#2") || item_b.starts_with("zone#2")
+            }
+            _ => false,
+        }));
+
+        // 2. Flush circular keepout on zone#0[0] must NOT trigger Keepout violation
+        assert!(!actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Keepout { keepout, item, .. }
+                if keepout == "KO_CIRC" && item == "zone#0[0](N1)"
+        )));
+
+        // 3. Penetrating rect keepout (15 nm > 10 nm) on zone#0[1] MUST trigger Keepout
+        assert!(actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Keepout { keepout, item, .. }
+                if keepout == "KO_RECT" && item == "zone#0[1](N1)"
+        )));
+
+        // 4. Enclosed cutout on zone#0[3] MUST trigger BoardEdge
+        assert!(actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::BoardEdge { item, actual_nm, .. }
+                if item == "zone#0[3](N1)" && *actual_nm == 0
+        )));
+
+        // 5. Per-zone clearance override (0.5 mm) catches Track, foreign Pad, NPTH Pad, Via, and foreign Zone!
+        assert!(actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, required_nm, .. }
+                if item_a == "zone#0[2](N1)" && item_b == "track#0(N3)" && *required_nm == 500_000
+        )));
+        assert!(actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, required_nm, .. }
+                if item_a == "zone#0[2](N1)" && item_b == "pad(P_FOREIGN)" && *required_nm == 500_000
+        )));
+        assert!(actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, required_nm, .. }
+                if item_a == "zone#0[2](N1)" && item_b == "pad(MH1)" && *required_nm == 500_000
+        )));
+        assert!(actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, required_nm, .. }
+                if item_a == "zone#0[2](N1)" && item_b == "via#0(N3)" && *required_nm == 500_000
+        )));
+        assert!(actual.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, required_nm, .. }
+                if item_a == "zone#0[2](N1)" && item_b == "zone#1[0](N2)" && *required_nm == 500_000
+        )));
     }
 }

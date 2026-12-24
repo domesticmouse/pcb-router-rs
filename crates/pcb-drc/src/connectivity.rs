@@ -4,9 +4,9 @@ use pcb_core::distance::{
     pad_to_pad_distance_nm, point_to_pad_distance_nm, point_to_segment_distance_nm,
     segment_to_pad_distance_nm, segment_to_segment_distance_nm,
 };
-use pcb_core::{Board, LayerId, NetId, Nm, Pad, Point, Polygon, Rect, RoutingSolution, Track, Via};
+use pcb_core::{Board, LayerId, NetId, Nm, Pad, Point, Rect, RoutingSolution, Track, Via};
 
-use crate::spatial::{AabbEntry, AabbTree, IndexedPolygon, NetIndex};
+use crate::spatial::{AabbEntry, AabbTree, IndexedPolygon, IndexedZonePoly, NetIndex};
 
 /// Contact tolerance (10 nm = 0.00001 mm) for electrical connectivity checks.
 const CONTACT_EPS_NM: f64 = 10.0;
@@ -215,13 +215,14 @@ fn build_bbox_tree(bboxes: &[Rect]) -> AabbTree {
 /// Verify electrical connectivity for every multi-pin net on `board`.
 pub fn check_connectivity(board: &Board, solution: &RoutingSolution) -> Vec<NetConnectivity> {
     let net_index = NetIndex::new(board);
-    check_connectivity_with_index(board, solution, &net_index)
+    check_connectivity_with_index(board, solution, &net_index, None)
 }
 
 pub(crate) fn check_connectivity_with_index(
     board: &Board,
     solution: &RoutingSolution,
     net_index: &NetIndex,
+    preindexed_zones: Option<&[IndexedZonePoly<'_>]>,
 ) -> Vec<NetConnectivity> {
     let layer_ids: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
     let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
@@ -255,15 +256,48 @@ pub(crate) fn check_connectivity_with_index(
         }
     }
 
-    let mut zones_by_net: Vec<Vec<(LayerId, &Polygon)>> = vec![Vec::new(); num_nets];
-    for fz in &solution.zones {
-        if let Some(slot) = net_index.slot(fz.net)
-            && pads_by_net[slot].len() >= 2
-        {
-            for poly in &fz.polygons {
-                if !poly.vertices.is_empty() {
-                    zones_by_net[slot].push((fz.layer, poly));
+    // Build owned IndexedPolygons only when called standalone (outside `check_drc`).
+    let owned_zones: Vec<(LayerId, NetId, IndexedPolygon<'_>, Rect)> = if preindexed_zones.is_some()
+    {
+        Vec::new()
+    } else {
+        let mut out = Vec::new();
+        for fz in &solution.zones {
+            if !layer_ids.contains(&fz.layer) {
+                continue;
+            }
+            if let Some(slot) = net_index.slot(fz.net)
+                && pads_by_net[slot].len() >= 2
+            {
+                for poly in &fz.polygons {
+                    if poly.is_valid() {
+                        let ipoly = IndexedPolygon::new(poly);
+                        if let Some(zbb) = ipoly.bbox() {
+                            out.push((fz.layer, fz.net, ipoly, zbb.expand(eps)));
+                        }
+                    }
                 }
+            }
+        }
+        out
+    };
+
+    let mut zones_by_net: Vec<Vec<(LayerId, &IndexedPolygon<'_>, Rect)>> =
+        vec![Vec::new(); num_nets];
+    if let Some(pre) = preindexed_zones {
+        for z in pre {
+            if let Some(slot) = net_index.slot(z.net)
+                && pads_by_net[slot].len() >= 2
+            {
+                zones_by_net[slot].push((z.layer, &z.indexed, z.bbox.expand(eps)));
+            }
+        }
+    } else {
+        for (layer, net, ipoly, zbb) in &owned_zones {
+            if let Some(slot) = net_index.slot(*net)
+                && pads_by_net[slot].len() >= 2
+            {
+                zones_by_net[slot].push((*layer, ipoly, *zbb));
             }
         }
     }
@@ -277,16 +311,7 @@ pub(crate) fn check_connectivity_with_index(
         }
         let tracks = &tracks_by_net[slot];
         let vias = &vias_by_net[slot];
-        let raw_zones = &zones_by_net[slot];
-
-        let zone_polys: Vec<(LayerId, IndexedPolygon<'_>, Rect)> = raw_zones
-            .iter()
-            .filter_map(|&(layer, poly)| {
-                let ipoly = IndexedPolygon::new(poly);
-                let zbb = ipoly.bbox()?.expand(eps);
-                Some((layer, ipoly, zbb))
-            })
-            .collect();
+        let zone_polys = &zones_by_net[slot];
 
         let pad_bboxes: Vec<Rect> = pads.iter().map(|p| p.bbox().expand(eps)).collect();
         let track_bboxes: Vec<Rect> = tracks
@@ -349,7 +374,7 @@ pub(crate) fn check_connectivity_with_index(
             zone_tree.query(pbb, |zi_u32| {
                 let zi = zi_u32 as usize;
                 if uf.find(p_off + pi) != uf.find(z_off + zi) {
-                    let (zlayer, ref zpoly, zbb) = zone_polys[zi];
+                    let (zlayer, zpoly, zbb) = zone_polys[zi];
                     if pad_touches_zone_poly(pad, pbb, zlayer, zpoly, zbb) {
                         uf.union(p_off + pi, z_off + zi);
                     }
@@ -380,7 +405,7 @@ pub(crate) fn check_connectivity_with_index(
             zone_tree.query(abb, |zi_u32| {
                 let zi = zi_u32 as usize;
                 if uf.find(t_off + i) != uf.find(z_off + zi) {
-                    let (zlayer, ref zpoly, zbb) = zone_polys[zi];
+                    let (zlayer, zpoly, zbb) = zone_polys[zi];
                     if track_touches_zone_poly(ta, abb, zlayer, zpoly, zbb) {
                         uf.union(t_off + i, z_off + zi);
                     }
@@ -403,7 +428,7 @@ pub(crate) fn check_connectivity_with_index(
             zone_tree.query(abb, |zi_u32| {
                 let zi = zi_u32 as usize;
                 if uf.find(v_off + i) != uf.find(z_off + zi) {
-                    let (zlayer, ref zpoly, zbb) = zone_polys[zi];
+                    let (zlayer, zpoly, zbb) = zone_polys[zi];
                     if via_touches_zone_poly(va, abb, zlayer, zpoly, zbb) {
                         uf.union(v_off + i, z_off + zi);
                     }

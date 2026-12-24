@@ -54,7 +54,7 @@ pub struct KicadLoadOptions {
     pub rules_override: DesignRulesOverride,
     /// Net names to exclude from routing (their pads remain as unconnected copper obstacles).
     pub ignore_nets: Vec<String>,
-    /// Maximum sagitta error in mm when tessellating KiCad arcs (default: `0.01` mm).
+    /// Maximum sagitta error in mm when tessellating KiCad arcs (default: `0.001` mm).
     pub arc_tolerance_mm: Option<f64>,
 }
 
@@ -154,7 +154,7 @@ pub fn parse_kicad_pcb_str(
     }
 
     let mut warnings = Vec::new();
-    let arc_tol = options.arc_tolerance_mm.unwrap_or(0.01).max(0.001);
+    let arc_tol = options.arc_tolerance_mm.unwrap_or(0.001).max(0.0001);
 
     let format_version = root.find_child("version").and_then(|v| v.get(1)?.as_u32());
     let generator = root
@@ -368,14 +368,18 @@ pub fn parse_kicad_pcb_str(
         };
 
         let teardrop = is_teardrop_zone(zone);
+        let raw_clearance_mm = find_child_in(zone, "connect_pads")
+            .and_then(|cp| find_child_in(cp, "clearance"))
+            .and_then(|c| c.get(1)?.as_f64());
+        let filled_clearance_mm = if teardrop {
+            None
+        } else {
+            raw_clearance_mm.filter(|&c| c > 0.0)
+        };
         if !teardrop {
             copper_zones_count += 1;
 
-            let clearance_mm = find_child_in(zone, "connect_pads")
-                .and_then(|cp| find_child_in(cp, "clearance"))
-                .and_then(|c| c.get(1)?.as_f64())
-                .unwrap_or(0.2)
-                .max(0.0);
+            let clearance_mm = raw_clearance_mm.unwrap_or(0.2).max(0.0);
 
             if let Some(poly_expr) = find_child_in(zone, "polygon")
                 && let Some(pts_expr) = find_child_in(poly_expr, "pts")
@@ -419,7 +423,12 @@ pub fn parse_kicad_pcb_str(
             }
         }
         for (layer, polys) in fills_by_layer {
-            raw_filled_zones.push(RawFilledZone { net, layer, polys });
+            raw_filled_zones.push(RawFilledZone {
+                net,
+                layer,
+                clearance_mm: filled_clearance_mm,
+                polys,
+            });
         }
     }
 
@@ -571,6 +580,7 @@ pub fn parse_kicad_pcb_str(
         .map(|fz| FilledZone {
             net: fz.net,
             layer: fz.layer,
+            clearance: fz.clearance_mm.map(Nm::from_mm).filter(|&c| c > Nm::ZERO),
             polygons: fz
                 .polys
                 .into_iter()
@@ -808,6 +818,7 @@ struct RawZoneOutline {
 struct RawFilledZone {
     net: NetId,
     layer: LayerId,
+    clearance_mm: Option<f64>,
     polys: Vec<Vec<(f64, f64)>>,
 }
 
@@ -1935,6 +1946,9 @@ mod tests {
         assert_eq!(loaded.metadata.copper_zones_count, 1);
         // Both filled polygons (teardrop + GND pour) are preserved in reference copper.
         assert_eq!(loaded.reference.zones.len(), 2);
+        // Teardrop has clearance=None; non-teardrop GND pour carries its connect_pads clearance (0.2mm).
+        assert_eq!(loaded.reference.zones[0].clearance, None);
+        assert_eq!(loaded.reference.zones[1].clearance, Some(Nm::from_mm(0.2)));
         assert_eq!(loaded.reference.tracks.len(), 1);
         assert_eq!(loaded.reference.vias.len(), 1);
         assert!(loaded.board.validate().is_ok());

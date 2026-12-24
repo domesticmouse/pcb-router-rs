@@ -70,6 +70,9 @@ impl Via {
 pub struct FilledZone {
     pub net: NetId,
     pub layer: LayerId,
+    /// Optional per-zone minimum clearance override (e.g. from KiCad `(connect_pads (clearance c))`).
+    /// When `None`, standard board/net effective clearance rules apply.
+    pub clearance: Option<Nm>,
     /// Filled copper polygons (each polygon represents one contiguous copper island).
     pub polygons: Vec<Polygon>,
 }
