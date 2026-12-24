@@ -36,6 +36,23 @@ Drop routed KiCad 6–9 `.kicad_pcb` files (and optional sibling `.kicad_pro` fi
 
 On every push to `main`, [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `cargo test`, `cargo clippy`, generates the evidence site with `pcb-bench`, and publishes it to GitHub Pages (`https://domesticmouse.github.io/pcb-router-rs/`). Pull requests also upload the rendered evidence site as a workflow artifact.
 
+### Mutation Testing
+
+[`.cargo/mutants.toml`](.cargo/mutants.toml) configures [`cargo-mutants`](https://mutants.rs/) for the four core logic crates (`pcb-core`, `pcb-drc`, `pcb-io`, and `pcb-router-grid`), skipping the two disk-heavy 10-fixture KiCad tests while keeping all unit tests and canonical scenarios active.
+
+```bash
+cargo install --locked cargo-mutants
+
+# Test only mutants touched by your current branch diff
+git diff main...HEAD > git.diff
+cargo mutants --in-diff git.diff
+
+# Or target a single crate
+cargo mutants --package pcb-core
+```
+
+[`.github/workflows/mutants.yml`](.github/workflows/mutants.yml) runs `cargo mutants --in-diff` on pull requests and a 4-shard round-robin full sweep weekly (and on manual `workflow_dispatch`, with an optional `package` input).
+
 ## Adding a New Routing Engine
 
 1. Create `crates/pcb-router-<style>` depending on `pcb-core` (and `pcb-harness` as a dev-dependency).

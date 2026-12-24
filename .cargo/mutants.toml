@@ -1,0 +1,25 @@
+# Mutation testing configuration for the 4 core logic crates:
+# pcb-core, pcb-drc, pcb-io, and pcb-router-grid.
+test_tool = "cargo"
+test_workspace = false
+profile = "mutants"
+cap_lints = true
+timeout_multiplier = 3.0
+minimum_test_timeout = 30.0
+
+exclude_globs = [
+    # Evidence site CLI and HTML/JSON formatting glue, not core routing or DRC logic.
+    "crates/pcb-bench/**",
+    # Standalone SVG renderer verified visually through scenario and fixture galleries.
+    "crates/pcb-svg/**",
+    # Test harness and scenario runner infrastructure rather than production logic.
+    "crates/pcb-harness/**",
+]
+
+# Skip only the two disk-heavy 10-fixture KiCad tests while keeping all unit tests,
+# doc-tests, and pcb-router-grid's fast 9 canonical scenarios active.
+additional_cargo_test_args = [
+    "--",
+    "--skip", "grid_router_evaluates_kicad_fixtures",
+    "--skip", "parses_all_workspace_kicad_fixtures",
+]
