@@ -766,4 +766,97 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn aabb_tree_prunes_along_both_x_and_y_axes() {
+        // 1x400 tall vertical column forces Y-axis median splitting.
+        let vertical: Vec<AabbEntry> = (0..400)
+            .map(|i| AabbEntry {
+                bbox: Rect::from_mm(0.0, i as f64 * 2.0, 1.0, i as f64 * 2.0 + 1.0),
+                index: i,
+            })
+            .collect();
+        let v_tree = AabbTree::build(vertical);
+        let mut v_counter = EntryCounter(0);
+        let mut v_hits = Vec::new();
+        let _ = v_tree.query_while_counted(
+            Rect::from_mm(0.0, 200.0, 1.0, 201.0),
+            &mut v_counter,
+            |i| {
+                v_hits.push(i);
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(v_hits, vec![100]);
+        assert!(
+            v_counter.0 <= 32,
+            "vertical Y-axis split should inspect <= 32 entries, got {}",
+            v_counter.0
+        );
+
+        // 400x1 wide horizontal row forces X-axis median splitting.
+        let horizontal: Vec<AabbEntry> = (0..400)
+            .map(|i| AabbEntry {
+                bbox: Rect::from_mm(i as f64 * 2.0, 0.0, i as f64 * 2.0 + 1.0, 1.0),
+                index: i,
+            })
+            .collect();
+        let h_tree = AabbTree::build(horizontal);
+        let mut h_counter = EntryCounter(0);
+        let mut h_hits = Vec::new();
+        let _ = h_tree.query_while_counted(
+            Rect::from_mm(200.0, 0.0, 201.0, 1.0),
+            &mut h_counter,
+            |i| {
+                h_hits.push(i);
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(h_hits, vec![100]);
+        assert!(
+            h_counter.0 <= 32,
+            "horizontal X-axis split should inspect <= 32 entries, got {}",
+            h_counter.0
+        );
+    }
+
+    #[test]
+    fn indexed_polygon_threshold_fallback_degenerate_and_early_exit() {
+        // Degenerate polygons (< 3 vertices) return false for contains_point.
+        let empty = Polygon::new(vec![]);
+        let i_empty = IndexedPolygon::new(&empty);
+        assert!(i_empty.bbox().is_none());
+        assert!(!i_empty.contains_point(Point::mm(0.0, 0.0)));
+
+        let two_pts = Polygon::new(vec![Point::mm(0.0, 0.0), Point::mm(5.0, 0.0)]);
+        let i_two = IndexedPolygon::new(&two_pts);
+        assert!(!i_two.contains_point(Point::mm(2.0, 0.0)));
+
+        // Threshold boundary: 63 vertices uses linear fallback; 64 vertices builds AabbTree.
+        let poly_63 = make_circle_polygon(Point::mm(10.0, 10.0), 5.0, 63);
+        let ipoly_63 = IndexedPolygon::new(&poly_63);
+        assert!(ipoly_63.edge_tree.is_none());
+        assert!(ipoly_63.contains_point(Point::mm(10.0, 10.0)));
+        assert!(!ipoly_63.contains_point(Point::mm(20.0, 10.0)));
+
+        let mut linear_edges = Vec::new();
+        ipoly_63.query_edges(Rect::from_mm(14.5, 9.5, 15.5, 10.5), |seg| {
+            linear_edges.push(seg)
+        });
+        assert!(!linear_edges.is_empty());
+
+        let mut stopped = 0usize;
+        let flow = ipoly_63.query_edges_while(Rect::from_mm(0.0, 0.0, 20.0, 20.0), |_| {
+            stopped += 1;
+            ControlFlow::Break(())
+        });
+        assert!(flow.is_break());
+        assert_eq!(stopped, 1);
+
+        let poly_64 = make_circle_polygon(Point::mm(10.0, 10.0), 5.0, 64);
+        let ipoly_64 = IndexedPolygon::new(&poly_64);
+        assert!(ipoly_64.edge_tree.is_some());
+        assert!(ipoly_64.contains_point(Point::mm(10.0, 10.0)));
+        assert!(!ipoly_64.contains_point(Point::mm(20.0, 10.0)));
+    }
 }

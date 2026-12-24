@@ -2651,9 +2651,24 @@ mod tests {
                     end: Point::mm(7.0, 6.125),
                     width: w,
                 },
+                // Track-to-Via in both directions: NORM track near HV via#1, HV track near NORM via#2
+                Track {
+                    net: norm,
+                    layer: LayerId::TOP,
+                    start: Point::mm(31.0, 10.925), // dist to via#1(33,10,r=0.3)=0.925, gap=0.925-0.125-0.3=0.50mm < 1.00mm
+                    end: Point::mm(33.2, 10.925),
+                    width: w,
+                },
+                Track {
+                    net: hv,
+                    layer: LayerId::TOP,
+                    start: Point::mm(34.0, 9.075), // dist to via#2(34.2,10,r=0.3)=0.925, gap=0.50mm < 1.00mm
+                    end: Point::mm(36.0, 9.075),
+                    width: w,
+                },
             ],
             vias: vec![
-                // NORM via near HV pad (0.50mm gap) and HV via near NORM via (0.60mm gap)
+                // NORM via near HV pad (0.50mm gap)
                 Via {
                     net: norm,
                     position: Point::mm(15.0, 3.7), // dist=1.3mm, r_pad=0.5, r_via=0.3 -> gap=0.50mm < 1.00mm
@@ -2662,6 +2677,7 @@ mod tests {
                     start_layer: LayerId::TOP,
                     end_layer: LayerId::BOTTOM,
                 },
+                // HV via before NORM via (tests query expansion on HV)
                 Via {
                     net: hv,
                     position: Point::mm(33.0, 10.0),
@@ -2673,6 +2689,32 @@ mod tests {
                 Via {
                     net: norm,
                     position: Point::mm(34.2, 10.0), // gap = 1.2 - 0.6 = 0.60mm < 1.00mm
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+                // HV via near NORM pad (0.50mm gap)
+                Via {
+                    net: hv,
+                    position: Point::mm(5.0, 3.7),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+                // NORM via before HV via (tests stored excess on HV)
+                Via {
+                    net: norm,
+                    position: Point::mm(33.0, 15.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+                Via {
+                    net: hv,
+                    position: Point::mm(34.2, 15.0), // gap = 0.60mm < 1.00mm
                     diameter: board.rules.via_diameter,
                     drill: board.rules.via_drill,
                     start_layer: LayerId::TOP,
@@ -2690,8 +2732,8 @@ mod tests {
                 .iter()
                 .filter(|v| matches!(v.kind, ViolationKind::Clearance { .. }))
                 .count()
-                >= 7,
-            "expected all directional HV clearance violations, got {:?}",
+                >= 11,
+            "expected all directional HV clearance violations across all pairs, got {:?}",
             actual.violations
         );
         assert_eq!(actual, expected);
@@ -2967,35 +3009,75 @@ mod tests {
             LayerId::BOTTOM,
             Some(gnd),
         );
+        // Pad outside the pour whose copper rim touches outer[0] = (90, 50) (exercises pad query_edges_while)
+        b.add_smd_circle_pad(
+            "G_RIM_PAD",
+            Point::mm(90.5, 50.0),
+            Nm::from_mm(1.0),
+            LayerId::BOTTOM,
+            Some(gnd),
+        );
+        // Pad on TOP connected to pour via an edge-touching via at (10 - 0.3, 50) (exercises via query_edges_while)
+        b.add_smd_circle_pad(
+            "G_VIA_RIM",
+            Point::mm(5.0, 50.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd),
+        );
         let board = b.build();
 
         let sol = RoutingSolution {
-            tracks: vec![Track {
-                net: gnd,
-                layer: LayerId::BOTTOM,
-                start: Point::mm(50.0, 95.0),
-                end: Point::mm(50.0, 90.0), // touches outer circle rim at (50, 90)
-                width: board.rules.trace_width,
-            }],
-            vias: vec![Via {
-                net: gnd,
-                position: Point::mm(50.0, 20.0),
-                diameter: board.rules.via_diameter,
-                drill: board.rules.via_drill,
-                start_layer: LayerId::TOP,
-                end_layer: LayerId::BOTTOM,
-            }],
+            tracks: vec![
+                Track {
+                    net: gnd,
+                    layer: LayerId::BOTTOM,
+                    start: Point::mm(50.0, 95.0),
+                    end: Point::mm(50.0, 90.0), // touches outer circle rim at (50, 90)
+                    width: board.rules.trace_width,
+                },
+                Track {
+                    net: gnd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 50.0),
+                    end: Point::mm(9.7, 50.0),
+                    width: board.rules.trace_width,
+                },
+            ],
+            vias: vec![
+                Via {
+                    net: gnd,
+                    position: Point::mm(50.0, 20.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+                // Via center strictly outside pour at x=9.7mm, copper radius 0.3mm touches outer rim at (10, 50)
+                Via {
+                    net: gnd,
+                    position: Point::mm(9.7, 50.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId::TOP,
+                    end_layer: LayerId::BOTTOM,
+                },
+            ],
             zones: vec![FilledZone {
                 net: gnd,
                 layer: LayerId::BOTTOM,
-                polygons: vec![keyhole_poly],
+                polygons: vec![
+                    keyhole_poly,
+                    // Small < 64-vertex island exercising linear fallback alongside >= 64 BVH
+                    Polygon::from_rect(Rect::from_mm(1.0, 1.0, 4.0, 4.0)),
+                ],
             }],
         };
 
         let actual = check_drc(&board, &sol);
         let expected = brute_force_check_drc(&board, &sol);
         assert_eq!(actual, expected);
-        // G_LEFT, G_SEAM, and G_OUT (via track) share the pour -> 1 component; G_VOID is separate -> 1 missing link!
+        // G_LEFT, G_SEAM, G_OUT, G_RIM_PAD, and G_VIA_RIM share the pour -> 1 component; G_VOID is separate -> 1 missing link!
         assert_eq!(actual.ratsnest.len(), 1);
     }
 
