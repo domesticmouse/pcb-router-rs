@@ -1,6 +1,7 @@
 use pcb_core::distance::{
-    point_to_pad_distance_nm, point_to_polygon_distance_nm, point_to_segment_distance_nm,
-    segment_to_pad_distance_nm, segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
+    pad_to_pad_distance_nm, point_to_pad_distance_nm, point_to_polygon_distance_nm,
+    point_to_segment_distance_nm, segment_to_pad_distance_nm, segment_to_polygon_distance_nm,
+    segment_to_segment_distance_nm,
 };
 use pcb_core::{Board, LayerId, NetId, Nm, Pad, Point, Polygon, Rect, RoutingSolution, Track, Via};
 
@@ -50,6 +51,19 @@ impl NetConnectivity {
     pub fn is_connected(&self) -> bool {
         self.missing_links.is_empty()
     }
+}
+
+fn pad_touches_pad(a: &Pad, a_bbox: Rect, b: &Pad, b_bbox: Rect, layers: &[LayerId]) -> bool {
+    if !a_bbox.intersects(b_bbox) {
+        return false;
+    }
+    if !layers
+        .iter()
+        .any(|&l| a.layers.contains(l) && b.layers.contains(l))
+    {
+        return false;
+    }
+    pad_to_pad_distance_nm(a, b) <= CONTACT_EPS_NM
 }
 
 fn pad_touches_track(pad: &Pad, pad_bbox: Rect, track: &Track, track_bbox: Rect) -> bool {
@@ -203,9 +217,14 @@ pub fn check_connectivity(board: &Board, solution: &RoutingSolution) -> Vec<NetC
         let total = z_off + zone_polys.len();
         let mut uf = UnionFind::new(total);
 
-        // Pad <-> Track, Via, Zone
+        // Pad <-> Pad, Track, Via, Zone
         for (pi, pad) in pads.iter().enumerate() {
             let pbb = pad_bboxes[pi];
+            for (pj, other) in pads.iter().enumerate().skip(pi + 1) {
+                if pad_touches_pad(pad, pbb, other, pad_bboxes[pj], &layer_ids) {
+                    uf.union(p_off + pi, p_off + pj);
+                }
+            }
             for (ti, track) in tracks.iter().enumerate() {
                 if pad_touches_track(pad, pbb, track, track_bboxes[ti]) {
                     uf.union(p_off + pi, t_off + ti);

@@ -52,7 +52,7 @@ pub enum ViolationKind {
         item: String,
         reason: String,
     },
-    ViaDrillOverlap {
+    DrillOverlap {
         item_a: String,
         item_b: String,
         actual_nm: i64,
@@ -162,7 +162,22 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         .fold(board.rules.clearance, Nm::max)
         .0;
 
-    let pad_bboxes: Vec<Rect> = board.pads.iter().map(|p| p.bbox()).collect();
+    let pad_bboxes: Vec<Rect> = board
+        .pads
+        .iter()
+        .map(|p| {
+            let bb = p.bbox();
+            if let Some(drill) = p.drill {
+                let drill_bb = Rect::from_center_size(p.position, drill, drill);
+                Rect {
+                    min: Point::new(bb.min.x.min(drill_bb.min.x), bb.min.y.min(drill_bb.min.y)),
+                    max: Point::new(bb.max.x.max(drill_bb.max.x), bb.max.y.max(drill_bb.max.y)),
+                }
+            } else {
+                bb
+            }
+        })
+        .collect();
     let track_bboxes: Vec<Rect> = solution
         .tracks
         .iter()
@@ -171,7 +186,10 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
     let via_bboxes: Vec<Rect> = solution
         .vias
         .iter()
-        .map(|v| Rect::from_center_size(v.position, v.diameter, v.diameter))
+        .map(|v| {
+            let size = v.diameter.max(v.drill);
+            Rect::from_center_size(v.position, size, size)
+        })
         .collect();
 
     // 1. Validate tracks: layer existence, minimum width, board edge, keepouts.
@@ -442,7 +460,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         }
     }
 
-    // 6. Via-to-Pad (foreign clearance + same-net via-in-pad) & Via-to-Via checks.
+    // 6. Via-to-Pad (drill overlap, foreign clearance, same-net SMD via-in-pad) & Via-to-Via checks.
     for (vi, via) in solution.vias.iter().enumerate() {
         let v_bb = via_bboxes[vi];
         let v_bb_clr = v_bb.expand(clr_pad);
@@ -451,9 +469,37 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             if !v_bb_clr.intersects(pad_bboxes[pi]) {
                 continue;
             }
+            let mut check_pad_drill_overlap = |pad_drill: Nm| {
+                let center_dist = via.position.distance_nm(pad.position);
+                let min_drill_sep = via.drill.half_f64() + pad_drill.half_f64();
+                if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
+                    let loc = Point::nm(
+                        via.position.x.0.midpoint(pad.position.x.0),
+                        via.position.y.0.midpoint(pad.position.y.0),
+                    );
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::DrillOverlap {
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("pad({})", pad.name),
+                            actual_nm: center_dist.round() as i64,
+                            required_nm: min_drill_sep.round() as i64,
+                        },
+                        location: loc,
+                        message: format!(
+                            "via#{vi}({}) / pad {} drills overlap ({:.3}mm < {:.3}mm)",
+                            via.net,
+                            pad.name,
+                            center_dist / 1e6,
+                            min_drill_sep / 1e6
+                        ),
+                    });
+                }
+            };
+
             if pad.net == Some(via.net) {
-                if !board.rules.allow_via_in_pad
-                    && pad.is_smd()
+                if let Some(pad_drill) = pad.drill {
+                    check_pad_drill_overlap(pad_drill);
+                } else if !board.rules.allow_via_in_pad
                     && v_bb.intersects(pad_bboxes[pi])
                     && let Some(&shared_layer) = valid_layers
                         .iter()
@@ -504,6 +550,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                         ),
                     });
                 }
+            } else if let Some(pad_drill) = pad.drill {
+                check_pad_drill_overlap(pad_drill);
             }
         }
 
@@ -512,29 +560,31 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 continue;
             }
             if via.net == other.net {
-                let center_dist = via.position.distance_nm(other.position);
-                let min_drill_sep = via.drill.half_f64() + other.drill.half_f64();
-                if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
-                    let loc = Point::nm(
-                        via.position.x.0 + (other.position.x.0 - via.position.x.0) / 2,
-                        via.position.y.0 + (other.position.y.0 - via.position.y.0) / 2,
-                    );
-                    violations.push(DrcViolation {
-                        kind: ViolationKind::ViaDrillOverlap {
-                            item_a: format!("via#{vi}({})", via.net),
-                            item_b: format!("via#{vj}({})", other.net),
-                            actual_nm: center_dist.round() as i64,
-                            required_nm: min_drill_sep.round() as i64,
-                        },
-                        location: loc,
-                        message: format!(
-                            "same-net via#{vi}({}) / via#{vj}({}) drills overlap ({:.3}mm < {:.3}mm)",
-                            via.net,
-                            other.net,
-                            center_dist / 1e6,
-                            min_drill_sep / 1e6
-                        ),
-                    });
+                if via.spans_overlap(other) {
+                    let center_dist = via.position.distance_nm(other.position);
+                    let min_drill_sep = via.drill.half_f64() + other.drill.half_f64();
+                    if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
+                        let loc = Point::nm(
+                            via.position.x.0.midpoint(other.position.x.0),
+                            via.position.y.0.midpoint(other.position.y.0),
+                        );
+                        violations.push(DrcViolation {
+                            kind: ViolationKind::DrillOverlap {
+                                item_a: format!("via#{vi}({})", via.net),
+                                item_b: format!("via#{vj}({})", other.net),
+                                actual_nm: center_dist.round() as i64,
+                                required_nm: min_drill_sep.round() as i64,
+                            },
+                            location: loc,
+                            message: format!(
+                                "same-net via#{vi}({}) / via#{vj}({}) drills overlap ({:.3}mm < {:.3}mm)",
+                                via.net,
+                                other.net,
+                                center_dist / 1e6,
+                                min_drill_sep / 1e6
+                            ),
+                        });
+                    }
                 }
                 continue;
             }
@@ -952,7 +1002,7 @@ mod tests {
             report
                 .violations
                 .iter()
-                .any(|v| matches!(v.kind, ViolationKind::ViaDrillOverlap { .. }))
+                .any(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
         );
     }
 
@@ -989,5 +1039,443 @@ mod tests {
         let report = check_drc(&board, &sol);
         assert!(report.is_clean(), "unexpected: {:?}", report.violations);
         assert_eq!(report.metrics.routed_nets, 1);
+    }
+
+    #[test]
+    fn same_net_via_to_tht_drill_overlap_ignores_allow_via_in_pad_and_layer_span() {
+        let mut b = Board::builder("tht_drill", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let n1 = b.add_net("N1");
+        // Partial-layer drilled pad (copper only on L0, drill = 0.8mm -> radius 0.4mm).
+        // Drill (0.8mm) is larger than copper (0.4mm) to also exercise drill-expanded AABB prefilter.
+        b.add_pad(
+            "THT1",
+            Point::mm(5.0, 5.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(0.4),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n1),
+            Some(Nm::from_mm(0.8)),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(15.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        let mut board = b.build();
+        board.rules.allow_via_in_pad = true;
+
+        // Blind via on L2..=L3 (disjoint from pad.layers = L0) at center_dist = 0.5mm < 0.15 + 0.40 = 0.55mm.
+        let sol_overlap = RoutingSolution {
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(5.0, 5.0),
+                end: Point::mm(15.0, 5.0),
+                width: board.rules.trace_width,
+            }],
+            vias: vec![Via {
+                net: n1,
+                position: Point::mm(5.5, 5.0),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill, // 0.3mm -> radius 0.15mm
+                start_layer: LayerId(2),
+                end_layer: LayerId(3),
+            }],
+            zones: vec![],
+        };
+
+        let report = check_drc(&board, &sol_overlap);
+        let overlaps: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
+            .collect();
+        assert_eq!(overlaps.len(), 1, "violations: {:?}", report.violations);
+        assert_eq!(overlaps[0].location, Point::mm(5.25, 5.0));
+        assert_eq!(
+            overlaps[0].kind,
+            ViolationKind::DrillOverlap {
+                item_a: format!("via#0({n1})"),
+                item_b: "pad(THT1)".to_string(),
+                actual_nm: Nm::from_mm(0.5).0,
+                required_nm: Nm::from_mm(0.55).0,
+            }
+        );
+
+        // Via just outside THT drill radius (0.6mm >= 0.55mm) passes even when allow_via_in_pad=false
+        // and even if copper annular ring overlaps a wider THT pad (ViaInPad applies only to SMD).
+        let mut b2 = Board::builder("tht_annular_ok", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n2 = b2.add_net("N2");
+        b2.add_tht_pad(
+            "THT_WIDE",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(2.0),
+            Nm::from_mm(0.8),
+            Some(n2),
+        );
+        b2.add_smd_circle_pad(
+            "P2",
+            Point::mm(15.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n2),
+        );
+        let board2 = b2.build();
+        assert!(!board2.rules.allow_via_in_pad);
+        let sol_clean = RoutingSolution {
+            tracks: vec![Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(5.0, 5.0),
+                end: Point::mm(15.0, 5.0),
+                width: board2.rules.trace_width,
+            }],
+            vias: vec![Via {
+                net: n2,
+                position: Point::mm(5.6, 5.0), // 0.6mm >= 0.55mm drill sep, inside 1.0mm THT copper radius
+                diameter: board2.rules.via_diameter,
+                drill: board2.rules.via_drill,
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            }],
+            zones: vec![],
+        };
+        let report_clean = check_drc(&board2, &sol_clean);
+        assert!(
+            report_clean.is_clean(),
+            "unexpected: {:?}",
+            report_clean.violations
+        );
+    }
+
+    #[test]
+    fn foreign_partial_layer_tht_reports_drill_overlap_without_double_reporting_clearance() {
+        let mut b = Board::builder("foreign_tht", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        b.add_smd_circle_pad(
+            "A1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "A2",
+            Point::mm(18.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        // Foreign THT pad whose copper only exists on L0 and L3 (non-functional inner pads omitted).
+        b.add_pad(
+            "F_THT",
+            Point::mm(10.0, 5.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n2),
+            Some(Nm::from_mm(0.8)),
+        );
+        let board = b.build();
+
+        // Case 1: Buried via on L1..=L2 (no shared copper layer with F_THT) piercing F_THT's drill barrel -> DrillOverlap only.
+        let sol_buried = RoutingSolution {
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(18.0, 5.0),
+                width: board.rules.trace_width,
+            }],
+            vias: vec![Via {
+                net: n1,
+                position: Point::mm(10.2, 5.0),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: LayerId(1),
+                end_layer: LayerId(2),
+            }],
+            zones: vec![],
+        };
+        let rep_buried = check_drc(&board, &sol_buried);
+        let via_pad_drill = rep_buried
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
+            .count();
+        let via_pad_clr = rep_buried
+            .violations
+            .iter()
+            .filter(|v| {
+                matches!(
+                    &v.kind,
+                    ViolationKind::Clearance { item_a, item_b, .. }
+                        if item_a.starts_with("via#") && item_b == "pad(F_THT)"
+                )
+            })
+            .count();
+        assert_eq!(via_pad_drill, 1, "violations: {:?}", rep_buried.violations);
+        assert_eq!(
+            via_pad_clr, 0,
+            "should not report copper clearance on disjoint layers"
+        );
+
+        // Case 2: Through via on L0..=L3 (shares L0 and L3 with F_THT) -> Clearance only, no double-reporting.
+        let sol_through = RoutingSolution {
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId(1),
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(18.0, 5.0),
+                width: board.rules.trace_width,
+            }],
+            vias: vec![Via {
+                net: n1,
+                position: Point::mm(10.2, 5.0),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            }],
+            zones: vec![],
+        };
+        let rep_through = check_drc(&board, &sol_through);
+        let through_drill = rep_through
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
+            .count();
+        let through_clr = rep_through
+            .violations
+            .iter()
+            .filter(|v| {
+                matches!(
+                    &v.kind,
+                    ViolationKind::Clearance { item_a, item_b, .. }
+                        if item_a.starts_with("via#") && item_b == "pad(F_THT)"
+                )
+            })
+            .count();
+        assert_eq!(through_clr, 1, "violations: {:?}", rep_through.violations);
+        assert_eq!(
+            through_drill, 0,
+            "should not double-report DrillOverlap alongside Clearance"
+        );
+    }
+
+    #[test]
+    fn blind_buried_via_drill_overlap_uses_via_span_overlap() {
+        let mut b = Board::builder("blind_vias", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(18.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        let board = b.build();
+
+        // Disjoint spans L0..=L1 and L2..=L3 at identical XY -> ALLOWED.
+        let sol_disjoint = RoutingSolution {
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(18.0, 5.0),
+                width: board.rules.trace_width,
+            }],
+            vias: vec![
+                Via {
+                    net: n1,
+                    position: Point::mm(10.0, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(1),
+                },
+                Via {
+                    net: n1,
+                    position: Point::mm(10.0, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId(2),
+                    end_layer: LayerId(3),
+                },
+            ],
+            zones: vec![],
+        };
+        let rep_disjoint = check_drc(&board, &sol_disjoint);
+        assert!(
+            rep_disjoint.is_clean(),
+            "disjoint blind/buried vias should be allowed: {:?}",
+            rep_disjoint.violations
+        );
+
+        // Boundary-layer sharing L0..=L1 and L1..=L2 at overlapping XY -> DISALLOWED.
+        let sol_boundary = RoutingSolution {
+            tracks: sol_disjoint.tracks,
+            vias: vec![
+                Via {
+                    net: n1,
+                    position: Point::mm(10.0, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(1),
+                },
+                Via {
+                    net: n1,
+                    position: Point::mm(10.1, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId(1),
+                    end_layer: LayerId(2),
+                },
+            ],
+            zones: vec![],
+        };
+        let rep_boundary = check_drc(&board, &sol_boundary);
+        assert_eq!(
+            rep_boundary
+                .violations
+                .iter()
+                .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
+                .count(),
+            1,
+            "boundary-sharing vias must trigger DrillOverlap: {:?}",
+            rep_boundary.violations
+        );
+    }
+
+    #[test]
+    fn directly_touching_same_net_pads_form_electrical_contact() {
+        // 1. Unrotated split thermal pads touching within 10 nm -> connected with 0 tracks.
+        let mut b = Board::builder("touching_pads", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n1 = b.add_net("THERM");
+        b.add_pad(
+            "T1",
+            Point::mm(5.0, 5.0),
+            pcb_core::PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(n1),
+            None,
+        );
+        // Edge-to-edge gap = 10 nm (x=6.0mm vs x=6.0mm + 10nm)
+        b.add_pad(
+            "T2",
+            Point::nm(Nm::from_mm(7.0).0 + 10, Nm::from_mm(5.0).0),
+            pcb_core::PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(n1),
+            None,
+        );
+        let board = b.build();
+        let report = check_drc(&board, &RoutingSolution::new());
+        assert!(report.is_clean(), "unexpected: {:?}", report.violations);
+        assert_eq!(report.metrics.routed_nets, 1);
+
+        // 2. Rotated 45° touching pads -> connected with 0 tracks.
+        let mut b_rot = Board::builder("rot_touching", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n_rot = b_rot.add_net("ROT");
+        let step = (2.0_f64.sqrt() * 1_000_000.0).round() as i64; // 2mm diagonal spacing along +45°
+        b_rot.add_pad(
+            "R1",
+            Point::mm(5.0, 5.0),
+            pcb_core::PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            45_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(n_rot),
+            None,
+        );
+        b_rot.add_pad(
+            "R2",
+            Point::nm(Nm::from_mm(5.0).0 + step, Nm::from_mm(5.0).0 + step),
+            pcb_core::PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            45_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(n_rot),
+            None,
+        );
+        let rep_rot = check_drc(&b_rot.build(), &RoutingSolution::new());
+        assert!(rep_rot.is_clean(), "unexpected: {:?}", rep_rot.violations);
+
+        // 3. Same XY but different layers (TOP vs BOTTOM) -> NOT connected.
+        let mut b_diff = Board::builder("diff_layer_pads", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n_diff = b_diff.add_net("DIFF");
+        b_diff.add_smd_circle_pad(
+            "D1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(2.0),
+            LayerId::TOP,
+            Some(n_diff),
+        );
+        b_diff.add_smd_circle_pad(
+            "D2",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(2.0),
+            LayerId::BOTTOM,
+            Some(n_diff),
+        );
+        let rep_diff = check_drc(&b_diff.build(), &RoutingSolution::new());
+        assert!(
+            rep_diff
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::UnconnectedNet { .. }))
+        );
+
+        // 4. Gap > 10 nm (15 nm) on same layer -> NOT connected.
+        let mut b_gap = Board::builder("gap_pads", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n_gap = b_gap.add_net("GAP");
+        b_gap.add_smd_circle_pad(
+            "G1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(2.0),
+            LayerId::TOP,
+            Some(n_gap),
+        );
+        b_gap.add_smd_circle_pad(
+            "G2",
+            Point::nm(Nm::from_mm(7.0).0 + 15, Nm::from_mm(5.0).0),
+            Nm::from_mm(2.0),
+            LayerId::TOP,
+            Some(n_gap),
+        );
+        let rep_gap = check_drc(&b_gap.build(), &RoutingSolution::new());
+        assert!(
+            rep_gap
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::UnconnectedNet { .. }))
+        );
     }
 }

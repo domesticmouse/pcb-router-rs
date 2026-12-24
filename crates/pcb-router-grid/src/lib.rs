@@ -3,12 +3,16 @@ use std::collections::BinaryHeap;
 use std::time::Instant;
 
 use pcb_core::distance::{
-    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
+    pad_to_pad_distance_nm, point_to_board_margin_nm, point_to_keepout_distance_nm,
+    point_to_pad_distance_nm,
 };
 use pcb_core::{
-    Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, Pad, Point, Rect,
+    Board, DebugLayer, DebugOverlay, DebugPrimitive, Layer, LayerId, NetId, Nm, Pad, Point, Rect,
     RouteError, RouteOutput, RouteStats, Router, RoutingSolution, Track, Via,
 };
+
+/// Contact tolerance (10 nm) matching `pcb_drc::connectivity` for direct pad-to-pad contact.
+const CONTACT_EPS_NM: f64 = 10.0;
 
 /// Configuration parameters for [`GridRouter`].
 #[derive(Clone, Debug)]
@@ -150,7 +154,7 @@ struct GridEngine<'a> {
     pitch: i64,
     /// Static obstacles (board edge + keepouts) blocking track centers.
     static_track_blocked: Vec<bool>,
-    /// Static obstacles (board edge + keepouts) blocking via centers at `(x, y, l)`.
+    /// Static obstacles (board edge, keepouts, and drilled pad barrels) blocking via centers at `(x, y, l)`.
     static_via_blocked: Vec<bool>,
     /// Precomputed halo offsets `(dx, dy)` for track-to-track clearance.
     halo_tt: Vec<(i32, i32)>,
@@ -323,6 +327,38 @@ impl<'a> GridEngine<'a> {
                             self.static_track_blocked[id] = true;
                         }
                         if d < half_v {
+                            self.static_via_blocked[id] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unconditionally block vias across ALL layers wherever a via drill would overlap
+        // any drilled pad's through-board barrel (ignores allow_via_in_pad and pad.layers,
+        // while keeping tracks unblocked for same-net pads).
+        let half_via_drill = self.board.rules.via_drill.half_f64();
+        for pad in &self.board.pads {
+            let Some(pad_drill) = pad.drill else {
+                continue;
+            };
+            let block_dist = half_via_drill + pad_drill.half_f64() + 1.0;
+            let reach = (block_dist + self.pitch as f64).ceil() as i64;
+            let x0 = ((pad.position.x.0 - reach - self.origin_x) / self.pitch)
+                .clamp(0, self.nx as i64 - 1) as u32;
+            let x1 = ((pad.position.x.0 + reach - self.origin_x) / self.pitch + 1)
+                .clamp(0, self.nx as i64 - 1) as u32;
+            let y0 = ((pad.position.y.0 - reach - self.origin_y) / self.pitch)
+                .clamp(0, self.ny as i64 - 1) as u32;
+            let y1 = ((pad.position.y.0 + reach - self.origin_y) / self.pitch + 1)
+                .clamp(0, self.ny as i64 - 1) as u32;
+
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let pt = self.cell_point(x, y);
+                    if pt.distance_nm(pad.position) < block_dist {
+                        for l in 0..self.nl {
+                            let id = self.idx(x, y, l);
                             self.static_via_blocked[id] = true;
                         }
                     }
@@ -602,25 +638,41 @@ impl<'a> GridEngine<'a> {
             });
         }
 
-        // Build Prim's MST order of pads so multi-pin nets connect cleanly.
-        let mut connected = vec![false; pads.len()];
+        // Pre-group directly touching same-net pads into initial connected components
+        // using the exact same shared-layer + 10 nm contact rule as `pcb_drc::connectivity`.
+        let components = group_touching_pads(&pads, &self.board.layers);
+        if components.len() < 2 {
+            return Ok(NetRoute {
+                net_id,
+                paths: Vec::new(),
+                track_cells: Vec::new(),
+                vias: Vec::new(),
+            });
+        }
+
+        // Build Prim's MST order of disconnected pad components so multi-pin nets connect cleanly.
+        let mut connected = vec![false; components.len()];
         connected[0] = true;
         let mut order: Vec<usize> = vec![0];
-        for _ in 1..pads.len() {
+        for _ in 1..components.len() {
             let mut best_d = f64::INFINITY;
             let mut best_j = 0;
-            for i in 0..pads.len() {
-                if !connected[i] {
+            for (ci, comp_i) in components.iter().enumerate() {
+                if !connected[ci] {
                     continue;
                 }
-                for j in 0..pads.len() {
-                    if connected[j] {
+                for (cj, comp_j) in components.iter().enumerate() {
+                    if connected[cj] {
                         continue;
                     }
-                    let d = pads[i].position.distance_nm(pads[j].position);
-                    if d < best_d {
-                        best_d = d;
-                        best_j = j;
+                    for &pi in comp_i {
+                        for &pj in comp_j {
+                            let d = pads[pi].position.distance_nm(pads[pj].position);
+                            if d < best_d {
+                                best_d = d;
+                                best_j = cj;
+                            }
+                        }
                     }
                 }
             }
@@ -628,17 +680,17 @@ impl<'a> GridEngine<'a> {
             order.push(best_j);
         }
 
-        // Start tree with Pad 0's grid cells across its valid copper layers.
-        let mut tree_cells: Vec<usize> = self.pad_cells(pads[order[0]]);
+        // Seed tree with the entire starting component's grid cells across valid copper layers.
+        let mut tree_cells: Vec<usize> = self.component_cells(&pads, &components[order[0]]);
         let mut paths: Vec<Vec<Cell>> = Vec::new();
         let mut track_cells: Vec<usize> = Vec::new();
         let mut vias: Vec<(u32, u32, u8, u8)> = Vec::new();
         let mut local_via_mask: Option<Vec<bool>> = None;
         let drill_halo = build_disk_halo(self.board.rules.via_drill.0 as f64, self.pitch as f64);
 
-        for &pad_idx in &order[1..] {
-            let target_pad = pads[pad_idx];
-            let targets = self.pad_cells(target_pad);
+        for (step, &comp_idx) in order[1..].iter().enumerate() {
+            let targets = self.component_cells(&pads, &components[comp_idx]);
+            let has_more_components = step + 2 < order.len();
             let via_mask_ref = local_via_mask.as_deref().unwrap_or(pad_via_mask);
             let path = self.astar_search(
                 &tree_cells,
@@ -652,27 +704,43 @@ impl<'a> GridEngine<'a> {
                 let a = w[0];
                 let b = w[1];
                 if a.l != b.l {
-                    let lo = a.l.min(b.l);
-                    let hi = a.l.max(b.l);
-                    // Merge spans if a via already exists at (a.x, a.y), else record new via.
-                    if let Some(existing) = vias.iter_mut().find(|v| v.0 == a.x && v.1 == a.y) {
-                        existing.2 = existing.2.min(lo);
-                        existing.3 = existing.3.max(hi);
-                    } else {
-                        vias.push((a.x, a.y, lo, hi));
-                        // Block adjacent cells within drill diameter so subsequent pins of this
-                        // multi-pin net cannot place an overlapping drill hole.
-                        if pads.len() > 2 {
-                            let mask = local_via_mask.get_or_insert_with(|| pad_via_mask.to_vec());
-                            for &(dx, dy) in &drill_halo {
-                                if dx == 0 && dy == 0 {
-                                    continue;
-                                }
-                                if let Some((nx, ny)) = self.offset_xy(a.x, a.y, dx, dy) {
-                                    for l in 0..self.nl {
-                                        let id = self.idx(nx, ny, l);
-                                        mask[id] = true;
-                                    }
+                    let mut merged_lo = a.l.min(b.l);
+                    let mut merged_hi = a.l.max(b.l);
+                    // Merge with any existing coaxial via(s) at (a.x, a.y) whose Via Span
+                    // overlaps merged_lo..=merged_hi; keep disjoint blind/buried spans separate.
+                    loop {
+                        let mut changed = false;
+                        let mut i = 0;
+                        while i < vias.len() {
+                            let v = vias[i];
+                            if v.0 == a.x && v.1 == a.y && v.2 <= merged_hi && merged_lo <= v.3 {
+                                merged_lo = merged_lo.min(v.2);
+                                merged_hi = merged_hi.max(v.3);
+                                vias.swap_remove(i);
+                                changed = true;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                    vias.push((a.x, a.y, merged_lo, merged_hi));
+
+                    // Block adjacent cells within drill diameter on the via's spanned layers
+                    // `merged_lo..=merged_hi` so subsequent components cannot place an
+                    // overlapping-span drill hole while still allowing disjoint blind/buried vias.
+                    if has_more_components {
+                        let mask = local_via_mask.get_or_insert_with(|| pad_via_mask.to_vec());
+                        for &(dx, dy) in &drill_halo {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            if let Some((nx, ny)) = self.offset_xy(a.x, a.y, dx, dy) {
+                                for l in merged_lo..=merged_hi {
+                                    let id = self.idx(nx, ny, l);
+                                    mask[id] = true;
                                 }
                             }
                         }
@@ -684,6 +752,9 @@ impl<'a> GridEngine<'a> {
                 tree_cells.push(id);
                 track_cells.push(id);
             }
+            tree_cells.extend_from_slice(&targets);
+            tree_cells.sort_unstable();
+            tree_cells.dedup();
             paths.push(path);
         }
 
@@ -698,6 +769,16 @@ impl<'a> GridEngine<'a> {
             track_cells,
             vias,
         })
+    }
+
+    fn component_cells(&self, pads: &[&Pad], component: &[usize]) -> Vec<usize> {
+        let mut cells = Vec::new();
+        for &pad_idx in component {
+            cells.extend(self.pad_cells(pads[pad_idx]));
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        cells
     }
 
     fn pad_cells(&self, pad: &Pad) -> Vec<usize> {
@@ -1097,5 +1178,385 @@ fn net_bbox_perimeter(board: &Board, net_id: NetId) -> i64 {
         0
     } else {
         (max_x - min_x) + (max_y - min_y)
+    }
+}
+
+/// Group same-net pads into connected components under the exact same direct-contact
+/// predicate as `pcb_drc::connectivity`: shared valid copper layer + expanded AABB
+/// intersection + `pad_to_pad_distance_nm(a, b) <= CONTACT_EPS_NM`.
+fn group_touching_pads(pads: &[&Pad], layers: &[Layer]) -> Vec<Vec<usize>> {
+    let n = pads.len();
+    let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
+    let bboxes: Vec<Rect> = pads.iter().map(|p| p.bbox().expand(eps)).collect();
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if bboxes[i].intersects(bboxes[j])
+                && pads[i].layers.intersects(&pads[j].layers, layers)
+                && pad_to_pad_distance_nm(pads[i], pads[j]) <= CONTACT_EPS_NM
+            {
+                let ra = find(&mut parent, i);
+                let rb = find(&mut parent, j);
+                if ra != rb {
+                    parent[rb] = ra;
+                }
+            }
+        }
+    }
+
+    let mut root_to_comp: Vec<(usize, Vec<usize>)> = Vec::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        if let Some((_, members)) = root_to_comp.iter_mut().find(|(root, _)| *root == r) {
+            members.push(i);
+        } else {
+            root_to_comp.push((r, vec![i]));
+        }
+    }
+    root_to_comp
+        .into_iter()
+        .map(|(_, members)| members)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcb_core::{LayerSet, PadShape};
+    use pcb_harness::{HarnessConfig, Scenario, run_scenario};
+
+    fn quiet_harness_cfg() -> HarnessConfig {
+        HarnessConfig {
+            output_dir: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tht_drill_via_blocking_protects_same_net_and_foreign_partial_layer_pads() {
+        let mut b = Board::builder("tht_via_block", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+
+        // Same-net partial-layer drilled pad (copper only on L0, drill = 0.8mm).
+        b.add_pad(
+            "THT_SELF",
+            Point::mm(4.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n1),
+            Some(Nm::from_mm(0.8)),
+        );
+        // Second pad on N1 on L3 so router MUST place a via near THT_SELF.
+        b.add_smd_circle_pad(
+            "SMD_END",
+            Point::mm(16.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(3),
+            Some(n1),
+        );
+        // Foreign partial-layer drilled pad (copper on L0 & L3 only, drill = 0.8mm).
+        b.add_pad(
+            "THT_FOREIGN",
+            Point::mm(10.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n2),
+            Some(Nm::from_mm(0.8)),
+        );
+
+        let mut board = b.build();
+        // Even with allow_via_in_pad=true, drilled barrels must still block vias on ALL layers.
+        board.rules.allow_via_in_pad = true;
+
+        let cfg = GridConfig::default();
+        let engine = GridEngine::new(&board, &cfg).expect("engine init");
+        let (pad_track, _pad_via) = engine.build_foreign_pad_masks(n1);
+
+        // Cell at THT_SELF center: static_via_blocked on ALL 4 layers, track unblocked!
+        let (sx, sy) = engine.snap_point(Point::mm(4.0, 5.0));
+        for l in 0..4u8 {
+            let id = engine.idx(sx, sy, l);
+            assert!(
+                engine.static_via_blocked[id],
+                "same-net THT drill must block via on layer {l}"
+            );
+            assert!(
+                !engine.static_track_blocked[id] && !pad_track[id],
+                "same-net THT track must remain unblocked on layer {l}"
+            );
+        }
+
+        // Cell at THT_FOREIGN center: static_via_blocked on ALL 4 layers including inner L1 & L2!
+        let (fx, fy) = engine.snap_point(Point::mm(10.0, 5.0));
+        for l in 0..4u8 {
+            let id = engine.idx(fx, fy, l);
+            assert!(
+                engine.static_via_blocked[id],
+                "foreign partial-layer THT drill must block via on layer {l}"
+            );
+        }
+
+        // Full routing + DRC verification passes cleanly with 0 DrillOverlap violations.
+        let router = GridRouter::new(cfg);
+        let outcome = run_scenario(
+            &router,
+            &Scenario {
+                id: "tht_via_block",
+                description: "same-net and foreign partial-layer THT drill via blocking",
+                board,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+        assert!(
+            outcome.drc.is_clean(),
+            "expected clean DRC, got: {:?}",
+            outcome.drc.violations
+        );
+    }
+
+    #[test]
+    fn blind_buried_via_halo_allows_disjoint_spans_at_overlapping_xy() {
+        // Force two disjoint blind vias at (10.0, 5.0) [L0..=L1] and (10.0, 5.25) [L2..=L3]
+        // (center distance 0.25mm < 0.30mm via drill, strictly inside `drill_halo`):
+        // MST order is A(7,5) -> B(11.5,5) [4.5mm] -> C(11.5,6.5) [1.5mm] -> D(2,5) [5.0mm from A].
+        let router = GridRouter::default();
+        let mut b2 = Board::builder(
+            "stacked_disjoint_blind",
+            Rect::from_mm(0.0, 0.0, 20.0, 10.0),
+        )
+        .layers(4);
+        let net = b2.add_net("SIG");
+        b2.add_smd_circle_pad(
+            "A",
+            Point::mm(7.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(net),
+        );
+        b2.add_smd_circle_pad(
+            "B",
+            Point::mm(11.5, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(net),
+        );
+        b2.add_smd_circle_pad(
+            "C",
+            Point::mm(11.5, 6.5),
+            Nm::from_mm(1.0),
+            LayerId(2),
+            Some(net),
+        );
+        b2.add_smd_circle_pad(
+            "D",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(3),
+            Some(net),
+        );
+        // Force L0->L1 via to x=10.0, y=5.0.
+        b2.add_keepout(
+            "K_L0_R",
+            Rect::from_mm(10.4, 0.0, 20.0, 10.0),
+            LayerSet::Single(LayerId(0)),
+        );
+        b2.add_keepout(
+            "K_L1_L",
+            Rect::from_mm(0.0, 0.0, 9.6, 10.0),
+            LayerSet::Single(LayerId(1)),
+        );
+        b2.add_keepout(
+            "K_L0_TOP",
+            Rect::from_mm(9.0, 5.35, 11.0, 10.0),
+            LayerSet::Single(LayerId(0)),
+        );
+        // Force L2->L3 via to x=10.0, y=5.25 (inside drill_halo of (10.0, 5.0)).
+        b2.add_keepout(
+            "K_L2_L",
+            Rect::from_mm(0.0, 0.0, 9.6, 10.0),
+            LayerSet::Single(LayerId(2)),
+        );
+        b2.add_keepout(
+            "K_L3_R",
+            Rect::from_mm(10.4, 0.0, 20.0, 10.0),
+            LayerSet::Single(LayerId(3)),
+        );
+        b2.add_keepout(
+            "K_L3_BOT",
+            Rect::from_mm(9.0, 0.0, 11.0, 4.9),
+            LayerSet::Single(LayerId(3)),
+        );
+        // Narrow vertical corridor y in [5.0, 5.25] at x=10 across all layers.
+        b2.add_keepout("K_TOP", Rect::from_mm(9.0, 5.65, 11.0, 10.0), LayerSet::All);
+        b2.add_keepout("K_BOT", Rect::from_mm(9.0, 0.0, 11.0, 4.65), LayerSet::All);
+        let board2 = b2.build();
+        let routed = router
+            .route(&board2)
+            .expect("disjoint blind vias must route");
+        let outcome2 = run_scenario(
+            &router,
+            &Scenario {
+                id: "stacked_disjoint_blind",
+                description: "disjoint L0..=L1 and L2..=L3 blind vias forced into overlapping XY",
+                board: board2,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(
+            outcome2.error.is_none(),
+            "route error: {:?}",
+            outcome2.error
+        );
+        assert!(
+            outcome2.drc.is_clean(),
+            "expected clean DRC with disjoint blind vias, got: {:?}",
+            outcome2.drc.violations
+        );
+        // Verify we actually placed disjoint blind vias with overlapping XY (distance < drill).
+        let has_disjoint_overlap_xy = routed.solution.vias.iter().enumerate().any(|(i, va)| {
+            routed.solution.vias.iter().skip(i + 1).any(|vb| {
+                !va.spans_overlap(vb) && va.position.distance_nm(vb.position) < va.drill.0 as f64
+            })
+        });
+        assert!(
+            has_disjoint_overlap_xy,
+            "expected disjoint blind/buried vias at overlapping XY, got vias: {:?}",
+            routed.solution.vias
+        );
+    }
+
+    #[test]
+    fn directly_touching_same_net_pads_need_zero_tracks() {
+        // 1. Two touching split thermal pads -> 0 tracks, 0 vias, clean DRC.
+        let mut b = Board::builder("split_thermal", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let gnd = b.add_net("GND");
+        b.add_pad(
+            "TH1",
+            Point::mm(8.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+        b.add_pad(
+            "TH2",
+            Point::nm(Nm::from_mm(10.0).0 + 5, Nm::from_mm(5.0).0), // 5 nm gap <= 10 nm
+            PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+        let board = b.build();
+
+        let router = GridRouter::default();
+        let output = router.route(&board).expect("route");
+        assert!(
+            output.solution.tracks.is_empty(),
+            "expected 0 tracks for directly touching pads, got: {:?}",
+            output.solution.tracks
+        );
+        assert!(output.solution.vias.is_empty());
+
+        let outcome = run_scenario(
+            &router,
+            &Scenario {
+                id: "split_thermal",
+                description: "directly touching same-net pads",
+                board,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(
+            outcome.drc.is_clean(),
+            "violations: {:?}",
+            outcome.drc.violations
+        );
+
+        // 2. Two touching pads + one remote pad -> routes cleanly with a single connection.
+        let mut b2 = Board::builder("split_plus_remote", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let sig = b2.add_net("SIG");
+        b2.add_pad(
+            "S1",
+            Point::mm(4.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(sig),
+            None,
+        );
+        b2.add_pad(
+            "S2",
+            Point::mm(6.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(sig),
+            None,
+        );
+        b2.add_smd_circle_pad(
+            "S3",
+            Point::mm(15.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig),
+        );
+        let board2 = b2.build();
+        let out2 = router.route(&board2).expect("route");
+        // Track should start at S2 (x=6.0mm) rather than S1 (x=4.0mm), so wirelength ~9mm, not 11mm.
+        let total_len_mm: f64 = out2
+            .solution
+            .tracks
+            .iter()
+            .map(|t| t.length_nm() / 1e6)
+            .sum();
+        assert!(
+            total_len_mm < 9.5,
+            "expected routing from closer touching pad S2 (~9mm), got {total_len_mm:.3}mm"
+        );
+        let outcome2 = run_scenario(
+            &router,
+            &Scenario {
+                id: "split_plus_remote",
+                description: "two touching pads plus one remote pad",
+                board: board2,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(
+            outcome2.drc.is_clean(),
+            "violations: {:?}",
+            outcome2.drc.violations
+        );
     }
 }
