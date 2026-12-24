@@ -1045,18 +1045,19 @@ mod tests {
     fn same_net_via_to_tht_drill_overlap_ignores_allow_via_in_pad_and_layer_span() {
         let mut b = Board::builder("tht_drill", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
         let n1 = b.add_net("N1");
-        // Partial-layer drilled pad (copper only on L0, drill = 0.8mm -> radius 0.4mm).
-        // Drill (0.8mm) is larger than copper (0.4mm) to also exercise drill-expanded AABB prefilter.
+        // Partial-layer drilled pad (copper only on L0 with tiny 0.1mm diameter, drill = 2.0mm -> radius 1.0mm).
+        // Unexpanded copper AABB + via AABB + max_clr = 0.05 + 0.30 + 0.20 = 0.55mm < 1.0mm center_dist,
+        // so removing the drill-expanded AABB union in `check_drc` would falsely skip this collision.
         b.add_pad(
             "THT1",
             Point::mm(5.0, 5.0),
             pcb_core::PadShape::Circle {
-                diameter: Nm::from_mm(0.4),
+                diameter: Nm::from_mm(0.1),
             },
             0,
             LayerSet::Single(LayerId(0)),
             Some(n1),
-            Some(Nm::from_mm(0.8)),
+            Some(Nm::from_mm(2.0)),
         );
         b.add_smd_circle_pad(
             "P2",
@@ -1068,7 +1069,7 @@ mod tests {
         let mut board = b.build();
         board.rules.allow_via_in_pad = true;
 
-        // Blind via on L2..=L3 (disjoint from pad.layers = L0) at center_dist = 0.5mm < 0.15 + 0.40 = 0.55mm.
+        // Blind via on L2..=L3 (disjoint from pad.layers = L0) at center_dist = 1.0mm < 0.15 + 1.0 = 1.15mm.
         let sol_overlap = RoutingSolution {
             tracks: vec![Track {
                 net: n1,
@@ -1079,7 +1080,7 @@ mod tests {
             }],
             vias: vec![Via {
                 net: n1,
-                position: Point::mm(5.5, 5.0),
+                position: Point::mm(6.0, 5.0),
                 diameter: board.rules.via_diameter,
                 drill: board.rules.via_drill, // 0.3mm -> radius 0.15mm
                 start_layer: LayerId(2),
@@ -1095,14 +1096,14 @@ mod tests {
             .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
             .collect();
         assert_eq!(overlaps.len(), 1, "violations: {:?}", report.violations);
-        assert_eq!(overlaps[0].location, Point::mm(5.25, 5.0));
+        assert_eq!(overlaps[0].location, Point::mm(5.5, 5.0));
         assert_eq!(
             overlaps[0].kind,
             ViolationKind::DrillOverlap {
                 item_a: format!("via#0({n1})"),
                 item_b: "pad(THT1)".to_string(),
-                actual_nm: Nm::from_mm(0.5).0,
-                required_nm: Nm::from_mm(0.55).0,
+                actual_nm: Nm::from_mm(1.0).0,
+                required_nm: Nm::from_mm(1.15).0,
             }
         );
 
@@ -1267,6 +1268,65 @@ mod tests {
         assert_eq!(
             through_drill, 0,
             "should not double-report DrillOverlap alongside Clearance"
+        );
+
+        // Case 3: Unconnected drilled pad (`net: None`) with no copper layers -> DrillOverlap only.
+        let mut b3 = Board::builder("unconnected_npth", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n3 = b3.add_net("N3");
+        b3.add_smd_circle_pad(
+            "U1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n3),
+        );
+        b3.add_smd_circle_pad(
+            "U2",
+            Point::mm(18.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n3),
+        );
+        b3.add_pad(
+            "NPTH1",
+            Point::mm(10.0, 5.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+            LayerSet::Some(vec![]),
+            None,
+            Some(Nm::from_mm(1.0)),
+        );
+        let board3 = b3.build();
+        let sol_npth = RoutingSolution {
+            tracks: vec![Track {
+                net: n3,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(18.0, 5.0),
+                width: board3.rules.trace_width,
+            }],
+            vias: vec![Via {
+                net: n3,
+                position: Point::mm(10.3, 5.0),
+                diameter: board3.rules.via_diameter,
+                drill: board3.rules.via_drill,
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            }],
+            zones: vec![],
+        };
+        let rep_npth = check_drc(&board3, &sol_npth);
+        assert_eq!(
+            rep_npth
+                .violations
+                .iter()
+                .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
+                .count(),
+            1,
+            "violations: {:?}",
+            rep_npth.violations
         );
     }
 

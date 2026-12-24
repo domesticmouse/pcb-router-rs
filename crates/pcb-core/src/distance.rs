@@ -2093,5 +2093,60 @@ mod tests {
         let cp_ov = assert_pad_pair_invariants(&ov_a, &ov_b);
         let exp_ov = (3.0 / 2.0_f64.sqrt() - 1.0) * 1_000_000.0;
         assert!((cp_ov.distance_nm - exp_ov).abs() < 1e-6);
+
+        // 7. Asymmetric CCW rotation check: 4mm x 1mm Rect at (0, 0) rotated +30° CCW
+        //    vs Circle (d=1mm) at (2*cos30° + 2*cos30°, 2*sin30° + 2*sin30°) = (2*sqrt(3), 2)mm.
+        //    The circle center lies along the +30° long axis at distance 4mm from origin,
+        //    so exact edge-to-edge gap is 4.0 - 2.0 (rect half-width) - 0.5 (circle radius) = 1.5mm.
+        //    (Flipping +30° to -30° would produce a much larger distance.)
+        let rect30 = make_pad(
+            Point::mm(0.0, 0.0),
+            PadShape::Rect {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(1.0),
+            },
+            30_000,
+        );
+        let circ_on_30 = make_pad(
+            Point::nm(
+                (4.0 * (PI / 6.0).cos() * 1e6).round() as i64,
+                (4.0 * (PI / 6.0).sin() * 1e6).round() as i64,
+            ),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+        );
+        let cp30 = assert_pad_pair_invariants(&rect30, &circ_on_30);
+        assert!(
+            (cp30.distance_nm - 1_500_000.0).abs() < 2.0,
+            "expected ~1.5mm along +30° axis, got {}",
+            cp30.distance_nm
+        );
+
+        // 8. Degenerate RoundRect (corner_radius == width/2 == height/2 => hx=0, hy=0)
+        //    behaves identically to a Circle of diameter 2mm.
+        let degen_rr = make_pad(
+            Point::mm(0.0, 0.0),
+            PadShape::RoundRect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+                corner_radius: Nm::from_mm(1.0),
+            },
+            37_000,
+        );
+        let cp_degen = assert_pad_pair_invariants(&degen_rr, &c2_sep);
+        assert!((cp_degen.distance_nm - 2_000_000.0).abs() < 1e-6);
+        let degen_rr_inside = make_pad(
+            Point::mm(10.5, 10.5),
+            PadShape::RoundRect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+                corner_radius: Nm::from_mm(1.0),
+            },
+            37_000,
+        );
+        let cp_degen_inside = assert_pad_pair_invariants(&degen_rr_inside, &outer);
+        assert_eq!(cp_degen_inside.distance_nm, 0.0);
     }
 }
