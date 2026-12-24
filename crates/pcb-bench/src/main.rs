@@ -215,7 +215,11 @@ fn render_metrics_json(
 
     let _ = writeln!(j, "  \"scenarios\": [");
     for (si, sc) in scenarios_list.iter().enumerate() {
-        let comma = if si + 1 < scenarios_list.len() { "," } else { "" };
+        let comma = if si + 1 < scenarios_list.len() {
+            ","
+        } else {
+            ""
+        };
         let _ = writeln!(
             j,
             "    {{\"id\": {}, \"description\": {}, \"width_mm\": {:.2}, \"height_mm\": {:.2}, \"layers\": {}, \"nets\": {}, \"pads\": {}}}{comma}",
@@ -256,7 +260,11 @@ fn render_metrics_json(
         let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
 
         let _ = writeln!(j, "    {{");
-        let _ = writeln!(j, "      \"name\": {},", escape_json(&run.report.router_name));
+        let _ = writeln!(
+            j,
+            "      \"name\": {},",
+            escape_json(&run.report.router_name)
+        );
         let _ = writeln!(j, "      \"slug\": {},", escape_json(&run.slug));
         let _ = writeln!(j, "      \"tagline\": {},", escape_json(run.tagline));
         let _ = writeln!(j, "      \"is_baseline\": {},", run.is_baseline);
@@ -297,7 +305,11 @@ fn render_metrics_json(
 
     let _ = writeln!(j, "  \"kicad_fixtures\": [");
     for (fi, fx) in kicad_fixtures.iter().enumerate() {
-        let f_comma = if fi + 1 < kicad_fixtures.len() { "," } else { "" };
+        let f_comma = if fi + 1 < kicad_fixtures.len() {
+            ","
+        } else {
+            ""
+        };
         let file_name = fx
             .path
             .file_name()
@@ -307,9 +319,21 @@ fn render_metrics_json(
         let _ = writeln!(j, "    {{");
         let _ = writeln!(j, "      \"id\": {},", escape_json(&fx.id));
         let _ = writeln!(j, "      \"file\": {},", escape_json(file_name));
-        let _ = writeln!(j, "      \"description\": {},", escape_json(&fx.description));
-        let _ = writeln!(j, "      \"width_mm\": {:.2},", fx.board.outline.width().as_mm());
-        let _ = writeln!(j, "      \"height_mm\": {:.2},", fx.board.outline.height().as_mm());
+        let _ = writeln!(
+            j,
+            "      \"description\": {},",
+            escape_json(&fx.description)
+        );
+        let _ = writeln!(
+            j,
+            "      \"width_mm\": {:.2},",
+            fx.board.outline.width().as_mm()
+        );
+        let _ = writeln!(
+            j,
+            "      \"height_mm\": {:.2},",
+            fx.board.outline.height().as_mm()
+        );
         let _ = writeln!(j, "      \"layers\": {},", fx.board.layers.len());
         let _ = writeln!(j, "      \"nets\": {},", fx.board.nets.len());
         let _ = writeln!(j, "      \"pads\": {},", fx.board.pads.len());
@@ -819,7 +843,10 @@ fn render_dashboard_html(
         }
         let _ = writeln!(html, "          </tr>");
     }
-    let _ = writeln!(html, "        </tbody>\n      </table>\n    </div>\n  </section>");
+    let _ = writeln!(
+        html,
+        "        </tbody>\n      </table>\n    </div>\n  </section>"
+    );
 
     // 3. Visual Side-by-Side Explorer
     let _ = writeln!(
@@ -1123,7 +1150,8 @@ fn render_dashboard_html(
                         o.drc.violations.len()
                     );
                     for v in o.drc.violations.iter().take(12) {
-                        let _ = writeln!(html, "              <li>{}</li>", escape_html(&v.message));
+                        let _ =
+                            writeln!(html, "              <li>{}</li>", escape_html(&v.message));
                     }
                     if o.drc.violations.len() > 12 {
                         let _ = writeln!(
@@ -1257,10 +1285,20 @@ fn main() -> ExitCode {
     }
 
     let generated_at = format_utc_timestamp();
-    let metrics_json =
-        render_metrics_json(&args, &generated_at, &scenarios_list, &kicad_fixtures, &runs);
-    let dashboard_html =
-        render_dashboard_html(&args, &generated_at, &scenarios_list, &kicad_fixtures, &runs);
+    let metrics_json = render_metrics_json(
+        &args,
+        &generated_at,
+        &scenarios_list,
+        &kicad_fixtures,
+        &runs,
+    );
+    let dashboard_html = render_dashboard_html(
+        &args,
+        &generated_at,
+        &scenarios_list,
+        &kicad_fixtures,
+        &runs,
+    );
 
     if let Err(e) = write_file(&args.out_dir.join("metrics.json"), &metrics_json)
         .and_then(|_| write_file(&args.out_dir.join("index.html"), &dashboard_html))

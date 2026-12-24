@@ -61,7 +61,13 @@ fn pad_touches_track(pad: &Pad, pad_bbox: Rect, track: &Track, track_bbox: Rect)
     d <= half_nm(track.width) + CONTACT_EPS_NM
 }
 
-fn pad_touches_via(pad: &Pad, pad_bbox: Rect, via: &Via, via_bbox: Rect, layers: &[LayerId]) -> bool {
+fn pad_touches_via(
+    pad: &Pad,
+    pad_bbox: Rect,
+    via: &Via,
+    via_bbox: Rect,
+    layers: &[LayerId],
+) -> bool {
     if !pad_bbox.intersects(via_bbox) {
         return false;
     }
@@ -95,17 +101,19 @@ fn via_touches_via(a: &Via, a_bbox: Rect, b: &Via, b_bbox: Rect, layers: &[Layer
     if !a_bbox.intersects(b_bbox) {
         return false;
     }
-    if !layers
-        .iter()
-        .any(|&l| a.spans_layer(l) && b.spans_layer(l))
-    {
+    if !layers.iter().any(|&l| a.spans_layer(l) && b.spans_layer(l)) {
         return false;
     }
-    a.position.distance_nm(b.position)
-        <= half_nm(a.diameter) + half_nm(b.diameter) + CONTACT_EPS_NM
+    a.position.distance_nm(b.position) <= half_nm(a.diameter) + half_nm(b.diameter) + CONTACT_EPS_NM
 }
 
-fn pad_touches_zone_poly(pad: &Pad, pad_bbox: Rect, layer: LayerId, poly: &Polygon, poly_bbox: Rect) -> bool {
+fn pad_touches_zone_poly(
+    pad: &Pad,
+    pad_bbox: Rect,
+    layer: LayerId,
+    poly: &Polygon,
+    poly_bbox: Rect,
+) -> bool {
     if !pad.layers.contains(layer) || !pad_bbox.intersects(poly_bbox) {
         return false;
     }
@@ -163,11 +171,7 @@ pub fn check_connectivity(board: &Board, solution: &RoutingSolution) -> Vec<NetC
         if pads.len() < 2 {
             continue;
         }
-        let tracks: Vec<&Track> = solution
-            .tracks
-            .iter()
-            .filter(|t| t.net == net.id)
-            .collect();
+        let tracks: Vec<&Track> = solution.tracks.iter().filter(|t| t.net == net.id).collect();
         let vias: Vec<&Via> = solution.vias.iter().filter(|v| v.net == net.id).collect();
 
         // Collect all filled copper zone polygons on this net.
@@ -189,9 +193,7 @@ pub fn check_connectivity(board: &Board, solution: &RoutingSolution) -> Vec<NetC
             .collect();
         let via_bboxes: Vec<Rect> = vias
             .iter()
-            .map(|v| {
-                Rect::from_center_size(v.position, v.diameter, v.diameter).expand(eps)
-            })
+            .map(|v| Rect::from_center_size(v.position, v.diameter, v.diameter).expand(eps))
             .collect();
 
         let p_off = 0;

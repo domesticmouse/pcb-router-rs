@@ -15,10 +15,7 @@ impl Point {
 
     #[inline]
     pub const fn nm(x: i64, y: i64) -> Self {
-        Self {
-            x: Nm(x),
-            y: Nm(y),
-        }
+        Self { x: Nm(x), y: Nm(y) }
     }
 
     #[inline]

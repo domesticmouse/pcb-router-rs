@@ -159,10 +159,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                     item: label.clone(),
                 },
                 location: track.start,
-                message: format!(
-                    "{label} width {} < required {}",
-                    track.width, min_width
-                ),
+                message: format!("{label} width {} < required {}", track.width, min_width),
             });
         }
 
@@ -306,7 +303,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 continue;
             }
             let req = board.effective_clearance(Some(ta.net), Some(tb.net)).0 as f64;
-            let (center_dist, loc) = segment_to_segment_distance_nm(ta.start, ta.end, tb.start, tb.end);
+            let (center_dist, loc) =
+                segment_to_segment_distance_nm(ta.start, ta.end, tb.start, tb.end);
             let actual = center_dist - half_nm(ta.width) - half_nm(tb.width);
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
@@ -378,7 +376,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 continue;
             }
             let req = board.effective_clearance(Some(track.net), Some(via.net)).0 as f64;
-            let (center_dist, loc) = point_to_segment_distance_nm(via.position, track.start, track.end);
+            let (center_dist, loc) =
+                point_to_segment_distance_nm(via.position, track.start, track.end);
             let actual = center_dist - half_nm(track.width) - half_nm(via.diameter);
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
@@ -592,10 +591,34 @@ mod tests {
         let mut b = Board::builder("two_net", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
         let n1 = b.add_net("N1");
         let n2 = b.add_net("N2");
-        b.add_smd_circle_pad("A1", Point::mm(2.0, 10.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-        b.add_smd_circle_pad("A2", Point::mm(18.0, 10.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-        b.add_smd_circle_pad("B1", Point::mm(10.0, 2.0), Nm::from_mm(1.0), LayerId::TOP, Some(n2));
-        b.add_smd_circle_pad("B2", Point::mm(10.0, 18.0), Nm::from_mm(1.0), LayerId::TOP, Some(n2));
+        b.add_smd_circle_pad(
+            "A1",
+            Point::mm(2.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "A2",
+            Point::mm(18.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "B1",
+            Point::mm(10.0, 2.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "B2",
+            Point::mm(10.0, 18.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n2),
+        );
         (b.build(), n1, n2)
     }
 
@@ -656,7 +679,11 @@ mod tests {
         };
 
         let report = check_drc(&board, &sol);
-        assert!(report.is_clean(), "unexpected violations: {:?}", report.violations);
+        assert!(
+            report.is_clean(),
+            "unexpected violations: {:?}",
+            report.violations
+        );
         assert_eq!(report.metrics.routed_nets, 2);
         assert_eq!(report.metrics.via_count, 2);
         assert!((report.metrics.total_wirelength_mm - 32.0).abs() < 1e-6);
@@ -689,28 +716,44 @@ mod tests {
 
         let report = check_drc(&board, &sol);
         assert!(!report.is_clean());
-        assert!(report
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::Clearance { .. })));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::Clearance { .. }))
+        );
     }
 
     #[test]
     fn keepout_and_unconnected_net_are_reported() {
         let mut b = Board::builder("ko", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
         let n1 = b.add_net("N1");
-        b.add_smd_circle_pad("P1", Point::mm(2.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-        b.add_smd_circle_pad("P2", Point::mm(18.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(18.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
         b.add_keepout("HOLE", Rect::from_mm(9.0, 3.0, 11.0, 7.0), LayerSet::All);
         let board = b.build();
 
         // Empty solution -> unconnected net
         let empty_report = check_drc(&board, &RoutingSolution::new());
         assert_eq!(empty_report.ratsnest.len(), 1);
-        assert!(empty_report
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::UnconnectedNet { .. })));
+        assert!(
+            empty_report
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::UnconnectedNet { .. }))
+        );
 
         // Straight track right through keepout -> Keepout violation
         let sol = RoutingSolution {
@@ -725,18 +768,32 @@ mod tests {
             zones: vec![],
         };
         let ko_report = check_drc(&board, &sol);
-        assert!(ko_report
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::Keepout { .. })));
+        assert!(
+            ko_report
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::Keepout { .. }))
+        );
     }
 
     #[test]
     fn via_in_pad_respects_design_rule_flag() {
         let mut b = Board::builder("vip", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
         let n1 = b.add_net("N1");
-        b.add_smd_circle_pad("P1", Point::mm(3.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-        b.add_smd_circle_pad("P2", Point::mm(17.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(3.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(17.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
         let mut board = b.build();
 
         let sol = RoutingSolution {
@@ -789,8 +846,20 @@ mod tests {
     fn via_geometry_and_same_net_drill_overlap_are_reported() {
         let mut b = Board::builder("via_checks", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
         let n1 = b.add_net("N1");
-        b.add_smd_circle_pad("P1", Point::mm(2.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
-        b.add_smd_circle_pad("P2", Point::mm(18.0, 5.0), Nm::from_mm(1.0), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(18.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
         let board = b.build();
 
         let sol = RoutingSolution {
@@ -833,22 +902,38 @@ mod tests {
         };
 
         let report = check_drc(&board, &sol);
-        assert!(report
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::ViaGeometry { .. })));
-        assert!(report
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::ViaDrillOverlap { .. })));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::ViaGeometry { .. }))
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::ViaDrillOverlap { .. }))
+        );
     }
 
     #[test]
     fn filled_copper_zone_connects_pads_and_vias() {
         let mut b = Board::builder("gnd_pour", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
         let gnd = b.add_net("GND");
-        b.add_smd_circle_pad("G1", Point::mm(3.0, 5.0), Nm::from_mm(1.0), LayerId::BOTTOM, Some(gnd));
-        b.add_tht_pad("G2", Point::mm(17.0, 5.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(3.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::BOTTOM,
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "G2",
+            Point::mm(17.0, 5.0),
+            Nm::from_mm(1.4),
+            Nm::from_mm(0.7),
+            Some(gnd),
+        );
         let board = b.build();
 
         let sol = RoutingSolution {

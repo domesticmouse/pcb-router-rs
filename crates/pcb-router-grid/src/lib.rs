@@ -172,7 +172,9 @@ impl<'a> GridEngine<'a> {
     fn new(board: &'a Board, cfg: &'a GridConfig) -> Result<Self, RouteError> {
         let pitch = cfg.pitch.0;
         if pitch <= 0 {
-            return Err(RouteError::InvalidBoard("grid pitch must be positive".into()));
+            return Err(RouteError::InvalidBoard(
+                "grid pitch must be positive".into(),
+            ));
         }
         let nl = board.layers.len() as u8;
         let nx = ((board.outline.width().0 / pitch) + 1) as u32;
@@ -534,12 +536,8 @@ impl<'a> GridEngine<'a> {
                 }
 
                 let (ref pad_track_mask, ref pad_via_mask) = pad_masks[ni];
-                let routed = self.route_net(
-                    net_id,
-                    pad_track_mask,
-                    pad_via_mask,
-                    present_penalty,
-                )?;
+                let routed =
+                    self.route_net(net_id, pad_track_mask, pad_via_mask, present_penalty)?;
                 self.stamp_net(&routed, 1);
                 routes[ni] = Some(routed);
             }
@@ -842,7 +840,11 @@ impl<'a> GridEngine<'a> {
                     self.seen_gen[nidx] = epoch;
                     self.g_score[nidx] = ng;
                     self.parent[nidx] = item.idx;
-                    let nc = Cell { x: nx, y: ny, l: c.l };
+                    let nc = Cell {
+                        x: nx,
+                        y: ny,
+                        l: c.l,
+                    };
                     heap.push(HeapItem {
                         f: ng.saturating_add(heuristic(nc)),
                         g: ng,

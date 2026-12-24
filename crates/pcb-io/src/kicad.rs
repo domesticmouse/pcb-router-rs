@@ -172,10 +172,7 @@ pub fn parse_kicad_pcb_str(
         let Some(k_num) = net_expr.get(1).and_then(SExpr::as_u32) else {
             continue;
         };
-        let name = net_expr
-            .get(2)
-            .and_then(SExpr::as_atom)
-            .unwrap_or("");
+        let name = net_expr.get(2).and_then(SExpr::as_atom).unwrap_or("");
         net_registry.register_declared(k_num, name);
     }
 
@@ -481,14 +478,12 @@ pub fn parse_kicad_pcb_str(
     let mut cutouts: Vec<Polygon> = Vec::new();
 
     if let Some(outer) = mapped_loops.first() {
-        let is_exact_rect = outer
-            .is_axis_aligned_rect(2_000)
-            .is_some_and(|r| {
-                (r.min.x.0 - outline_rect.min.x.0).abs() <= 2_000
-                    && (r.min.y.0 - outline_rect.min.y.0).abs() <= 2_000
-                    && (r.max.x.0 - outline_rect.max.x.0).abs() <= 2_000
-                    && (r.max.y.0 - outline_rect.max.y.0).abs() <= 2_000
-            });
+        let is_exact_rect = outer.is_axis_aligned_rect(2_000).is_some_and(|r| {
+            (r.min.x.0 - outline_rect.min.x.0).abs() <= 2_000
+                && (r.min.y.0 - outline_rect.min.y.0).abs() <= 2_000
+                && (r.max.x.0 - outline_rect.max.x.0).abs() <= 2_000
+                && (r.max.y.0 - outline_rect.max.y.0).abs() <= 2_000
+        });
         if !is_exact_rect {
             outline_polygon = Some(outer.clone());
         }
@@ -1216,8 +1211,8 @@ fn collect_graphic_edge_cuts_slice(
             let te = xform(e);
             let r = (te.0 - tc.0).hypot(te.1 - tc.1);
             if r > 1e-4 {
-                let steps = ((std::f64::consts::PI / (1.0 - (arc_tol / r).min(0.5)).acos())
-                    .ceil() as usize)
+                let steps = ((std::f64::consts::PI / (1.0 - (arc_tol / r).min(0.5)).acos()).ceil()
+                    as usize)
                     .clamp(16, 72);
                 let mut loop_pts = Vec::with_capacity(steps);
                 for i in 0..steps {
@@ -1499,7 +1494,11 @@ fn resolve_design_rules(
     //    copper so a board routed at 0.15mm/0.45mm doesn't fail 0.25mm/0.60mm defaults.
     if source == RuleSource::Default || source == RuleSource::KicadPcbSetup {
         let mut inferred = false;
-        if let Some(min_w) = tracks.iter().map(|t| t.width).filter(|w| w.0 > 20_000).min()
+        if let Some(min_w) = tracks
+            .iter()
+            .map(|t| t.width)
+            .filter(|w| w.0 > 20_000)
+            .min()
             && min_w < rules.trace_width
         {
             rules.trace_width = min_w;
@@ -1509,7 +1508,11 @@ fn resolve_design_rules(
             }
             inferred = true;
         }
-        if let Some(min_vd) = vias.iter().map(|v| v.diameter).filter(|d| d.0 > 50_000).min()
+        if let Some(min_vd) = vias
+            .iter()
+            .map(|v| v.diameter)
+            .filter(|d| d.0 > 50_000)
+            .min()
             && min_vd < rules.via_diameter
         {
             rules.via_diameter = min_vd;
@@ -1591,13 +1594,17 @@ fn apply_kicad_pro_rules(
             rules.via_diameter = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(v) = dr.get("min_through_hole_diameter").and_then(JsonValue::as_f64)
+        if let Some(v) = dr
+            .get("min_through_hole_diameter")
+            .and_then(JsonValue::as_f64)
             && v > 0.0
         {
             rules.via_drill = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(v) = dr.get("min_copper_edge_clearance").and_then(JsonValue::as_f64)
+        if let Some(v) = dr
+            .get("min_copper_edge_clearance")
+            .and_then(JsonValue::as_f64)
             && v >= 0.0
         {
             rules.edge_clearance = Nm::from_mm(v);
@@ -1884,7 +1891,10 @@ mod tests {
             })
             .collect();
         paths.sort();
-        assert!(!paths.is_empty(), "expected at least one .kicad_pcb fixture");
+        assert!(
+            !paths.is_empty(),
+            "expected at least one .kicad_pcb fixture"
+        );
 
         for path in paths {
             let loaded = load_kicad_pcb_file(&path, &KicadLoadOptions::default())

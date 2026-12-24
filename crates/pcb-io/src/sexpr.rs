@@ -16,7 +16,11 @@ pub struct SExprError {
 
 impl fmt::Display for SExprError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "s-expr parse error at line {}: {}", self.line, self.message)
+        write!(
+            f,
+            "s-expr parse error at line {}: {}",
+            self.line, self.message
+        )
     }
 }
 
@@ -67,7 +71,10 @@ impl SExpr {
     }
 
     /// Iterate over all child lists whose tag matches `name`.
-    pub fn children_with_tag<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [SExpr]> + 'a {
+    pub fn children_with_tag<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a [SExpr]> + 'a {
         let slice = self.as_list().unwrap_or(&[]);
         slice
             .iter()
@@ -87,7 +94,10 @@ pub fn find_child_in<'a>(items: &'a [SExpr], name: &str) -> Option<&'a [SExpr]> 
 }
 
 /// Iterate over all child lists in a slice (skipping element 0, the tag) matching `name`.
-pub fn children_in<'a>(items: &'a [SExpr], name: &'a str) -> impl Iterator<Item = &'a [SExpr]> + 'a {
+pub fn children_in<'a>(
+    items: &'a [SExpr],
+    name: &'a str,
+) -> impl Iterator<Item = &'a [SExpr]> + 'a {
     items
         .iter()
         .skip(1)

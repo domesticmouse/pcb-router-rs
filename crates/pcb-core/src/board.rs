@@ -565,7 +565,12 @@ impl BoardBuilder {
     }
 
     /// Add a polygonal keepout zone.
-    pub fn add_polygon_keepout(&mut self, name: impl Into<String>, poly: Polygon, layers: LayerSet) {
+    pub fn add_polygon_keepout(
+        &mut self,
+        name: impl Into<String>,
+        poly: Polygon,
+        layers: LayerSet,
+    ) {
         if let Some(rect) = poly.bbox() {
             let polygon = if poly.is_axis_aligned_rect(1_000).is_some() {
                 None

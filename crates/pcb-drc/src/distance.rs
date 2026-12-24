@@ -96,10 +96,7 @@ pub fn segment_to_segment_distance_nm(a1: Point, a2: Point, b1: Point, b2: Point
     for (p, (d, q)) in candidates {
         if d < best_dist {
             best_dist = d;
-            best_mid = Point::nm(
-                p.x.0 + (q.x.0 - p.x.0) / 2,
-                p.y.0 + (q.y.0 - p.y.0) / 2,
-            );
+            best_mid = Point::nm(p.x.0 + (q.x.0 - p.x.0) / 2, p.y.0 + (q.y.0 - p.y.0) / 2);
         }
     }
     (best_dist, best_mid)
