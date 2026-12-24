@@ -1,6 +1,6 @@
 # KiCad `.kicad_pcb` Test Fixtures
 
-Drop any routed KiCad 6–9 `.kicad_pcb` files into this directory (along with optional sibling `.kicad_pro` files for exact design rules and netclasses).
+Drop any routed KiCad 6–10 `.kicad_pcb` files into this directory (along with optional sibling `.kicad_pro` files for exact design rules and netclasses).
 
 Every `*.kicad_pcb` file placed here is **automatically discovered** by both `cargo test` and `pcb-bench`:
 

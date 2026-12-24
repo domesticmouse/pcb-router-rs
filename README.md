@@ -8,7 +8,7 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 | :--- | :--- |
 | `crates/pcb-core` | Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, and the pluggable `Router` trait (`Send + Sync`, FFI-friendly owned types). |
 | `crates/pcb-drc` | Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), ratsnest generation, and routing metrics. |
-| `crates/pcb-io` | Zero-dependency KiCad 6–9 `.kicad_pcb` and `.kicad_pro` importer (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours). |
+| `crates/pcb-io` | Zero-dependency KiCad 6–10 `.kicad_pcb` and `.kicad_pro` importer (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours). |
 | `crates/pcb-svg` | Standalone dark-theme SVG renderer for boards, non-rectangular outlines/cutouts, filled copper pours, per-layer copper, pads, vias, ratsnest, engine debug overlays, and interactive DRC violation callouts. |
 | `crates/pcb-harness` | Reusable TDD scenario ladder (9 canonical scenarios), `.kicad_pcb` fixture loader & reference-comparison runner (`fixtures/kicad/`), DRC assertion helpers, and SVG + HTML gallery emitter. |
 | `crates/pcb-router-grid` | First routing engine: multi-layer octilinear (0°/45°/90°) A\* with PathFinder negotiated congestion, Euclidean clearance halos, MST multi-pin routing, and collinear track merging. |
@@ -32,7 +32,7 @@ Every harness test run emits standalone SVGs under `target/pcb-svg/<router-name>
 
 ### Adding KiCad `.kicad_pcb` Fixtures
 
-Drop routed KiCad 6–9 `.kicad_pcb` files (and optional sibling `.kicad_pro` files) into [`fixtures/kicad/`](fixtures/kicad/README.md). They are automatically discovered by both `cargo test` and `pcb-bench`, which evaluate your existing routing as a `kicad-reference` baseline and compare every router on pass/fail, wirelength (`mm` / `%`), via delta, DRC count, solve time, and side-by-side SVGs.
+Drop routed KiCad 6–10 `.kicad_pcb` files (and optional sibling `.kicad_pro` files) into [`fixtures/kicad/`](fixtures/kicad/README.md). They are automatically discovered by both `cargo test` and `pcb-bench`, which evaluate your existing routing as a `kicad-reference` baseline and compare every router on pass/fail, wirelength (`mm` / `%`), via delta, DRC count, solve time, and side-by-side SVGs.
 
 On every push to `main`, [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `cargo test`, `cargo clippy`, generates the evidence site with `pcb-bench`, and publishes it to GitHub Pages (`https://domesticmouse.github.io/pcb-router-rs/`). Pull requests also upload the rendered evidence site as a workflow artifact.
 

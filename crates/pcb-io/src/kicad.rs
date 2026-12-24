@@ -603,7 +603,7 @@ pub fn parse_kicad_pcb_str(
         layers,
         nets,
         pads,
-        keepouts: keepouts.clone(),
+        keepouts,
         zones,
         rules,
     };
@@ -624,7 +624,7 @@ pub fn parse_kicad_pcb_str(
         vias_count: reference.vias.len(),
         copper_zones_count,
         filled_polygons_count,
-        keepouts_count: keepouts.len(),
+        keepouts_count: board.keepouts.len(),
         edge_cuts_loops,
         original_origin_mm,
     };
@@ -1438,7 +1438,7 @@ fn compute_fallback_bounds_mm(
     (min_x - 2.0, min_y - 2.0, max_x + 2.0, max_y + 2.0)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resolve_design_rules(
     root: &SExpr,
     kicad_pro_json: Option<&str>,
