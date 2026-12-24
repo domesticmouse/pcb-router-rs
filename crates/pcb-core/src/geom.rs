@@ -53,10 +53,10 @@ impl Point {
 /// negative when strictly right, and zero when collinear.
 #[inline]
 pub const fn orient2d(a: Point, b: Point, c: Point) -> i128 {
-    let abx = (b.x.0 - a.x.0) as i128;
-    let aby = (b.y.0 - a.y.0) as i128;
-    let acx = (c.x.0 - a.x.0) as i128;
-    let acy = (c.y.0 - a.y.0) as i128;
+    let abx = b.x.0 as i128 - a.x.0 as i128;
+    let aby = b.y.0 as i128 - a.y.0 as i128;
+    let acx = c.x.0 as i128 - a.x.0 as i128;
+    let acy = c.y.0 as i128 - a.y.0 as i128;
     abx * acy - aby * acx
 }
 

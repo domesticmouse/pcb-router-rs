@@ -36,8 +36,8 @@ impl ClosestPoints {
     #[inline]
     pub const fn midpoint(self) -> Point {
         Point::nm(
-            self.point_a.x.0 + (self.point_b.x.0 - self.point_a.x.0) / 2,
-            self.point_a.y.0 + (self.point_b.y.0 - self.point_a.y.0) / 2,
+            self.point_a.x.0.midpoint(self.point_b.x.0),
+            self.point_a.y.0.midpoint(self.point_b.y.0),
         )
     }
 }
@@ -118,10 +118,8 @@ impl Vec2 {
     }
 }
 
-/// Rotation frame for a pad, using an exact axis-swap fast path for cardinal
-/// angles (`0°`, `90°`, `180°`, `270°`) and a single `(sin, cos)` pair otherwise.
 #[derive(Copy, Clone, Debug)]
-enum PadFrame {
+enum PadRotation {
     Rot0,
     Rot90,
     Rot180,
@@ -129,62 +127,239 @@ enum PadFrame {
     Arbitrary { cos: f64, sin: f64 },
 }
 
+/// Local coordinate frame of a pad (origin + rotation), using an exact integer
+/// axis-swap fast path for cardinal angles (`0°`, `90°`, `180°`, `270°`) and a
+/// single `(sin, cos)` pair for arbitrary rotations.
+#[derive(Copy, Clone, Debug)]
+struct PadFrame {
+    origin: Point,
+    rot: PadRotation,
+}
+
 impl PadFrame {
     #[inline]
-    fn from_mdeg(rotation_mdeg: i32) -> Self {
-        match rotation_mdeg.rem_euclid(360_000) {
-            0 => Self::Rot0,
-            90_000 => Self::Rot90,
-            180_000 => Self::Rot180,
-            270_000 => Self::Rot270,
-            rot => {
-                let rad = (rot as f64) * PI / 180_000.0;
-                let (sin, cos) = rad.sin_cos();
-                Self::Arbitrary { cos, sin }
+    fn for_pad(pad: &Pad) -> Self {
+        let rot = if matches!(pad.shape, PadShape::Circle { .. }) {
+            PadRotation::Rot0
+        } else {
+            match pad.rotation_mdeg.rem_euclid(360_000) {
+                0 => PadRotation::Rot0,
+                90_000 => PadRotation::Rot90,
+                180_000 => PadRotation::Rot180,
+                270_000 => PadRotation::Rot270,
+                mdeg => {
+                    let rad = (mdeg as f64) * PI / 180_000.0;
+                    let (sin, cos) = rad.sin_cos();
+                    PadRotation::Arbitrary { cos, sin }
+                }
             }
+        };
+        Self {
+            origin: pad.position,
+            rot,
         }
     }
 
     /// Transform world point `p` into unrounded pad-local coordinates centered at `origin`.
     #[inline]
-    fn world_to_local(self, origin: Point, p: Point) -> Vec2 {
-        let dx = (p.x.0 - origin.x.0) as f64;
-        let dy = (p.y.0 - origin.y.0) as f64;
-        match self {
-            Self::Rot0 => Vec2::new(dx, dy),
-            Self::Rot90 => Vec2::new(dy, -dx),
-            Self::Rot180 => Vec2::new(-dx, -dy),
-            Self::Rot270 => Vec2::new(-dy, dx),
-            Self::Arbitrary { cos, sin } => Vec2::new(dx * cos + dy * sin, -dx * sin + dy * cos),
+    fn world_to_local(self, p: Point) -> Vec2 {
+        let dx = p.x.0 - self.origin.x.0;
+        let dy = p.y.0 - self.origin.y.0;
+        match self.rot {
+            PadRotation::Rot0 => Vec2::new(dx as f64, dy as f64),
+            PadRotation::Rot90 => Vec2::new(dy as f64, -dx as f64),
+            PadRotation::Rot180 => Vec2::new(-dx as f64, -dy as f64),
+            PadRotation::Rot270 => Vec2::new(-dy as f64, dx as f64),
+            PadRotation::Arbitrary { cos, sin } => {
+                let fx = dx as f64;
+                let fy = dy as f64;
+                Vec2::new(fx * cos + fy * sin, -fx * sin + fy * cos)
+            }
         }
     }
 
     /// Transform pad-local coordinates back to a rounded world `Point`.
     #[inline]
-    fn local_to_world(self, origin: Point, local: Vec2) -> Point {
-        let world_offset = match self {
-            Self::Rot0 => local,
-            Self::Rot90 => Vec2::new(-local.y, local.x),
-            Self::Rot180 => Vec2::new(-local.x, -local.y),
-            Self::Rot270 => Vec2::new(local.y, -local.x),
-            Self::Arbitrary { cos, sin } => {
+    fn local_to_world(self, local: Vec2) -> Point {
+        let world_offset = match self.rot {
+            PadRotation::Rot0 => local,
+            PadRotation::Rot90 => Vec2::new(-local.y, local.x),
+            PadRotation::Rot180 => Vec2::new(-local.x, -local.y),
+            PadRotation::Rot270 => Vec2::new(local.y, -local.x),
+            PadRotation::Arbitrary { cos, sin } => {
                 Vec2::new(local.x * cos - local.y * sin, local.x * sin + local.y * cos)
             }
         };
         Point::nm(
-            (origin.x.0 as f64 + world_offset.x).round() as i64,
-            (origin.y.0 as f64 + world_offset.y).round() as i64,
+            (self.origin.x.0 as f64 + world_offset.x).round() as i64,
+            (self.origin.y.0 as f64 + world_offset.y).round() as i64,
         )
     }
 }
 
-#[inline]
-fn on_segment_bbox(p: Point, seg: Segment) -> bool {
-    let min_x = seg.start.x.0.min(seg.end.x.0);
-    let max_x = seg.start.x.0.max(seg.end.x.0);
-    let min_y = seg.start.y.0.min(seg.end.y.0);
-    let max_y = seg.start.y.0.max(seg.end.y.0);
-    p.x.0 >= min_x && p.x.0 <= max_x && p.y.0 >= min_y && p.y.0 <= max_y
+/// Unified Minkowski-sum decomposition of a [`PadShape`] centered at `(0, 0)` in pad-local space.
+#[derive(Copy, Clone, Debug)]
+enum PadCore {
+    /// Center point expanded by `radius` (`Circle`).
+    Point { radius: f64 },
+    /// Axis-aligned box `[-hx, hx] x [-hy, hy]` expanded by `radius` (`Rect`, `RoundRect`).
+    Box { hx: f64, hy: f64, radius: f64 },
+    /// Capsule core segment `a -> b` expanded by `radius` (`Oval`).
+    Capsule { a: Vec2, b: Vec2, radius: f64 },
+}
+
+impl PadCore {
+    #[inline]
+    fn from_shape(shape: PadShape) -> Self {
+        match shape {
+            PadShape::Circle { diameter } => Self::Point {
+                radius: diameter.abs().half_f64(),
+            },
+            PadShape::Rect { width, height } => Self::Box {
+                hx: width.abs().half_f64(),
+                hy: height.abs().half_f64(),
+                radius: 0.0,
+            },
+            PadShape::RoundRect {
+                width,
+                height,
+                corner_radius,
+            } => {
+                let hx = width.abs().half_f64();
+                let hy = height.abs().half_f64();
+                let radius = (corner_radius.0 as f64).clamp(0.0, hx.min(hy));
+                Self::Box {
+                    hx: hx - radius,
+                    hy: hy - radius,
+                    radius,
+                }
+            }
+            PadShape::Oval { width, height } => {
+                let w = width.abs().0 as f64;
+                let h = height.abs().0 as f64;
+                if w >= h {
+                    let radius = h * 0.5;
+                    let half_span = (w - h) * 0.5;
+                    Self::Capsule {
+                        a: Vec2::new(-half_span, 0.0),
+                        b: Vec2::new(half_span, 0.0),
+                        radius,
+                    }
+                } else {
+                    let radius = w * 0.5;
+                    let half_span = (h - w) * 0.5;
+                    Self::Capsule {
+                        a: Vec2::new(0.0, -half_span),
+                        b: Vec2::new(0.0, half_span),
+                        radius,
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn radius(self) -> f64 {
+        match self {
+            Self::Point { radius } | Self::Box { radius, .. } | Self::Capsule { radius, .. } => {
+                radius
+            }
+        }
+    }
+
+    #[inline]
+    fn closest_to_point(self, local_p: Vec2) -> CoreClosest {
+        match self {
+            Self::Point { .. } => CoreClosest {
+                core_dist: local_p.len(),
+                local_a: local_p,
+                local_core: Vec2::new(0.0, 0.0),
+            },
+            Self::Box { hx, hy, .. } => {
+                let local_core = Vec2::new(local_p.x.clamp(-hx, hx), local_p.y.clamp(-hy, hy));
+                CoreClosest {
+                    core_dist: local_p.sub(local_core).len(),
+                    local_a: local_p,
+                    local_core,
+                }
+            }
+            Self::Capsule { a, b, .. } => {
+                let (core_dist, local_core) = point_to_segment_f64(local_p, a, b);
+                CoreClosest {
+                    core_dist,
+                    local_a: local_p,
+                    local_core,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn closest_to_segment(self, la: Vec2, lb: Vec2) -> CoreClosest {
+        match self {
+            Self::Point { .. } => {
+                let origin = Vec2::new(0.0, 0.0);
+                let (core_dist, local_a) = point_to_segment_f64(origin, la, lb);
+                CoreClosest {
+                    core_dist,
+                    local_a,
+                    local_core: origin,
+                }
+            }
+            Self::Box { hx, hy, .. } => {
+                let (core_dist, local_a, local_core) = segment_to_local_box_f64(la, lb, hx, hy);
+                CoreClosest {
+                    core_dist,
+                    local_a,
+                    local_core,
+                }
+            }
+            Self::Capsule { a, b, .. } => {
+                let (core_dist, local_a, local_core) = segment_to_segment_f64(la, lb, a, b);
+                CoreClosest {
+                    core_dist,
+                    local_a,
+                    local_core,
+                }
+            }
+        }
+    }
+}
+
+/// Intermediate closest-point witness in pad-local `f64` coordinates before radial expansion.
+#[derive(Copy, Clone, Debug)]
+struct CoreClosest {
+    core_dist: f64,
+    local_a: Vec2,
+    local_core: Vec2,
+}
+
+impl CoreClosest {
+    /// Expand the core witness outward by `radius` toward `local_a` and project into world space.
+    #[inline]
+    fn expand_to_world(self, frame: PadFrame, world_a: Point, radius: f64) -> ClosestPoints {
+        if self.core_dist <= radius {
+            return ClosestPoints {
+                distance_nm: 0.0,
+                point_a: world_a,
+                point_b: world_a,
+            };
+        }
+        let local_edge = if radius > 0.0 {
+            self.local_core.add(
+                self.local_a
+                    .sub(self.local_core)
+                    .scale(radius / self.core_dist),
+            )
+        } else {
+            self.local_core
+        };
+        ClosestPoints {
+            distance_nm: self.core_dist - radius,
+            point_a: world_a,
+            point_b: frame.local_to_world(local_edge),
+        }
+    }
 }
 
 #[inline]
@@ -263,20 +438,6 @@ fn segment_to_local_box_f64(a: Vec2, b: Vec2, hx: f64, hy: f64) -> (f64, Vec2, V
     best
 }
 
-/// Core segment and capsule radius for an unrotated `Oval` pad centered at `(0, 0)`.
-#[inline]
-fn oval_capsule_local(width: f64, height: f64) -> (Vec2, Vec2, f64) {
-    if width >= height {
-        let r = height * 0.5;
-        let half_span = (width - height) * 0.5;
-        (Vec2::new(-half_span, 0.0), Vec2::new(half_span, 0.0), r)
-    } else {
-        let r = width * 0.5;
-        let half_span = (height - width) * 0.5;
-        (Vec2::new(0.0, -half_span), Vec2::new(0.0, half_span), r)
-    }
-}
-
 /// Exact integer predicate testing whether closed segments `a` and `b`
 /// intersect, returning an approximate intersection point when they do.
 pub fn segments_intersect(a: Segment, b: Segment) -> Option<Point> {
@@ -302,16 +463,16 @@ pub fn segments_intersect(a: Segment, b: Segment) -> Option<Point> {
         return Some(a.start);
     }
 
-    if o1 == 0 && on_segment_bbox(b.start, a) {
+    if o1 == 0 && a.bbox().contains_point(b.start) {
         return Some(b.start);
     }
-    if o2 == 0 && on_segment_bbox(b.end, a) {
+    if o2 == 0 && a.bbox().contains_point(b.end) {
         return Some(b.end);
     }
-    if o3 == 0 && on_segment_bbox(a.start, b) {
+    if o3 == 0 && b.bbox().contains_point(a.start) {
         return Some(a.start);
     }
-    if o4 == 0 && on_segment_bbox(a.end, b) {
+    if o4 == 0 && b.bbox().contains_point(a.end) {
         return Some(a.end);
     }
     None
@@ -407,9 +568,7 @@ pub fn segment_to_segment_closest_nm(a: Segment, b: Segment) -> ClosestPoints {
 /// Euclidean distance in nanometers from point `p` to axis-aligned rectangle `r` (0 if inside).
 #[inline]
 pub fn point_to_rect_distance_nm(p: Point, r: Rect) -> f64 {
-    let cx = p.x.0.clamp(r.min.x.0, r.max.x.0);
-    let cy = p.y.0.clamp(r.min.y.0, r.max.y.0);
-    p.distance_nm(Point::nm(cx, cy))
+    point_to_rect_closest_nm(p, r).distance_nm
 }
 
 /// Closest points between point `p` (`point_a`) and axis-aligned rectangle `r` (`point_b`).
@@ -497,199 +656,48 @@ pub fn segment_to_rect_closest_nm(seg: Segment, r: Rect) -> ClosestPoints {
 // Point <-> Pad
 // ---------------------------------------------------------------------------
 
-/// Compute `(core_distance, local_point_on_core, expansion_radius)` for a
-/// non-circle pad in unrounded pad-local `f64` coordinates.
-#[inline]
-fn point_to_pad_local_core(local_p: Vec2, shape: PadShape) -> (f64, Vec2, f64) {
-    match shape {
-        PadShape::Circle { diameter } => (local_p.len(), Vec2::new(0.0, 0.0), diameter.half_f64()),
-        PadShape::Rect { width, height } => {
-            let hx = width.abs().half_f64();
-            let hy = height.abs().half_f64();
-            let core = Vec2::new(local_p.x.clamp(-hx, hx), local_p.y.clamp(-hy, hy));
-            (local_p.sub(core).len(), core, 0.0)
-        }
-        PadShape::RoundRect {
-            width,
-            height,
-            corner_radius,
-        } => {
-            let hx = width.abs().half_f64();
-            let hy = height.abs().half_f64();
-            let r = (corner_radius.0 as f64).clamp(0.0, hx.min(hy));
-            let ihx = hx - r;
-            let ihy = hy - r;
-            let core = Vec2::new(local_p.x.clamp(-ihx, ihx), local_p.y.clamp(-ihy, ihy));
-            (local_p.sub(core).len(), core, r)
-        }
-        PadShape::Oval { width, height } => {
-            let (c1, c2, r) = oval_capsule_local(width.abs().0 as f64, height.abs().0 as f64);
-            let (d, core) = point_to_segment_f64(local_p, c1, c2);
-            (d, core, r)
-        }
-    }
-}
-
 /// Edge distance in nanometers from point `p` to `pad`'s copper shape (0 if inside or touching).
 pub fn point_to_pad_distance_nm(p: Point, pad: &Pad) -> f64 {
-    if let PadShape::Circle { diameter } = pad.shape {
-        return (p.distance_nm(pad.position) - diameter.half_f64()).max(0.0);
-    }
-    let frame = PadFrame::from_mdeg(pad.rotation_mdeg);
-    let local_p = frame.world_to_local(pad.position, p);
-    let (core_dist, _, radius) = point_to_pad_local_core(local_p, pad.shape);
-    (core_dist - radius).max(0.0)
+    let frame = PadFrame::for_pad(pad);
+    let core = PadCore::from_shape(pad.shape);
+    let hit = core.closest_to_point(frame.world_to_local(p));
+    (hit.core_dist - core.radius()).max(0.0)
 }
 
 /// Closest points between point `p` (`point_a`) and `pad`'s copper boundary (`point_b`).
 pub fn point_to_pad_closest_nm(p: Point, pad: &Pad) -> ClosestPoints {
-    if let PadShape::Circle { diameter } = pad.shape {
-        let center_dist = p.distance_nm(pad.position);
-        let radius = diameter.half_f64();
-        if center_dist <= radius {
-            return ClosestPoints {
-                distance_nm: 0.0,
-                point_a: p,
-                point_b: p,
-            };
-        }
-        let center = Vec2::from_point(pad.position);
-        let target = Vec2::from_point(p);
-        let edge_pt = center
-            .add(target.sub(center).scale(radius / center_dist))
-            .to_point();
-        return ClosestPoints {
-            distance_nm: center_dist - radius,
-            point_a: p,
-            point_b: edge_pt,
-        };
-    }
-
-    let frame = PadFrame::from_mdeg(pad.rotation_mdeg);
-    let local_p = frame.world_to_local(pad.position, p);
-    let (core_dist, local_core, radius) = point_to_pad_local_core(local_p, pad.shape);
-    if core_dist <= radius {
-        return ClosestPoints {
-            distance_nm: 0.0,
-            point_a: p,
-            point_b: p,
-        };
-    }
-    let local_edge = if radius > 0.0 {
-        local_core.add(local_p.sub(local_core).scale(radius / core_dist))
-    } else {
-        local_core
-    };
-    ClosestPoints {
-        distance_nm: core_dist - radius,
-        point_a: p,
-        point_b: frame.local_to_world(pad.position, local_edge),
-    }
+    let frame = PadFrame::for_pad(pad);
+    let core = PadCore::from_shape(pad.shape);
+    let hit = core.closest_to_point(frame.world_to_local(p));
+    hit.expand_to_world(frame, p, core.radius())
 }
 
 // ---------------------------------------------------------------------------
 // Segment <-> Pad
 // ---------------------------------------------------------------------------
 
-/// Compute `(core_distance, local_pt_on_seg, local_pt_on_core, expansion_radius)`
-/// for a pad in unrounded pad-local `f64` coordinates.
-#[inline]
-fn segment_to_pad_local_core(la: Vec2, lb: Vec2, shape: PadShape) -> (f64, Vec2, Vec2, f64) {
-    match shape {
-        PadShape::Circle { diameter } => {
-            let origin = Vec2::new(0.0, 0.0);
-            let (d, on_seg) = point_to_segment_f64(origin, la, lb);
-            (d, on_seg, origin, diameter.half_f64())
-        }
-        PadShape::Rect { width, height } => {
-            let hx = width.abs().half_f64();
-            let hy = height.abs().half_f64();
-            let (d, on_seg, on_box) = segment_to_local_box_f64(la, lb, hx, hy);
-            (d, on_seg, on_box, 0.0)
-        }
-        PadShape::RoundRect {
-            width,
-            height,
-            corner_radius,
-        } => {
-            let hx = width.abs().half_f64();
-            let hy = height.abs().half_f64();
-            let r = (corner_radius.0 as f64).clamp(0.0, hx.min(hy));
-            let (d, on_seg, on_box) = segment_to_local_box_f64(la, lb, hx - r, hy - r);
-            (d, on_seg, on_box, r)
-        }
-        PadShape::Oval { width, height } => {
-            let (c1, c2, r) = oval_capsule_local(width.abs().0 as f64, height.abs().0 as f64);
-            let (d, on_seg, on_core) = segment_to_segment_f64(la, lb, c1, c2);
-            (d, on_seg, on_core, r)
-        }
-    }
-}
-
 /// Centerline-to-pad-edge distance in nanometers from segment `seg` to `pad`'s copper shape
 /// (subtract the track's half-width to obtain edge-to-edge clearance).
 pub fn segment_to_pad_distance_nm(seg: Segment, pad: &Pad) -> f64 {
-    if let PadShape::Circle { diameter } = pad.shape {
-        let center_dist = point_to_segment_distance_nm(pad.position, seg);
-        return (center_dist - diameter.half_f64()).max(0.0);
-    }
-    let frame = PadFrame::from_mdeg(pad.rotation_mdeg);
-    let la = frame.world_to_local(pad.position, seg.start);
-    let lb = frame.world_to_local(pad.position, seg.end);
-    let (core_dist, _, _, radius) = segment_to_pad_local_core(la, lb, pad.shape);
-    (core_dist - radius).max(0.0)
+    let frame = PadFrame::for_pad(pad);
+    let core = PadCore::from_shape(pad.shape);
+    let hit = core.closest_to_segment(
+        frame.world_to_local(seg.start),
+        frame.world_to_local(seg.end),
+    );
+    (hit.core_dist - core.radius()).max(0.0)
 }
 
 /// Closest points between segment `seg` (`point_a`) and `pad`'s copper boundary (`point_b`).
 pub fn segment_to_pad_closest_nm(seg: Segment, pad: &Pad) -> ClosestPoints {
-    if let PadShape::Circle { diameter } = pad.shape {
-        let center = Vec2::from_point(pad.position);
-        let (center_dist, on_seg) = point_to_segment_f64(
-            center,
-            Vec2::from_point(seg.start),
-            Vec2::from_point(seg.end),
-        );
-        let radius = diameter.half_f64();
-        let seg_pt = on_seg.to_point();
-        if center_dist <= radius {
-            return ClosestPoints {
-                distance_nm: 0.0,
-                point_a: seg_pt,
-                point_b: seg_pt,
-            };
-        }
-        let edge_pt = center
-            .add(on_seg.sub(center).scale(radius / center_dist))
-            .to_point();
-        return ClosestPoints {
-            distance_nm: center_dist - radius,
-            point_a: seg_pt,
-            point_b: edge_pt,
-        };
-    }
-
-    let frame = PadFrame::from_mdeg(pad.rotation_mdeg);
-    let la = frame.world_to_local(pad.position, seg.start);
-    let lb = frame.world_to_local(pad.position, seg.end);
-    let (core_dist, local_a, local_core, radius) = segment_to_pad_local_core(la, lb, pad.shape);
-    let world_a = frame.local_to_world(pad.position, local_a);
-    if core_dist <= radius {
-        return ClosestPoints {
-            distance_nm: 0.0,
-            point_a: world_a,
-            point_b: world_a,
-        };
-    }
-    let local_edge = if radius > 0.0 {
-        local_core.add(local_a.sub(local_core).scale(radius / core_dist))
-    } else {
-        local_core
-    };
-    ClosestPoints {
-        distance_nm: core_dist - radius,
-        point_a: world_a,
-        point_b: frame.local_to_world(pad.position, local_edge),
-    }
+    let frame = PadFrame::for_pad(pad);
+    let core = PadCore::from_shape(pad.shape);
+    let hit = core.closest_to_segment(
+        frame.world_to_local(seg.start),
+        frame.world_to_local(seg.end),
+    );
+    let world_a = frame.local_to_world(hit.local_a);
+    hit.expand_to_world(frame, world_a, core.radius())
 }
 
 // ---------------------------------------------------------------------------
@@ -731,7 +739,7 @@ pub fn point_to_polygon_boundary_closest_nm(p: Point, poly: &Polygon) -> Closest
     best
 }
 
-/// Distance in nanometers from point `p` to filled polygon `poly` (0 if inside or on boundary).
+/// Filled-region distance in nanometers from point `p` to polygon `poly` (0 if inside or on boundary).
 pub fn point_to_polygon_distance_nm(p: Point, poly: &Polygon) -> f64 {
     if poly.contains_point(p) {
         return 0.0;
@@ -751,7 +759,7 @@ pub fn point_to_polygon_closest_nm(p: Point, poly: &Polygon) -> ClosestPoints {
     point_to_polygon_boundary_closest_nm(p, poly)
 }
 
-/// Distance in nanometers from segment `seg` to filled polygon `poly` (0 if inside or crossing).
+/// Filled-region distance in nanometers from segment `seg` to polygon `poly` (0 if inside or crossing).
 pub fn segment_to_polygon_distance_nm(seg: Segment, poly: &Polygon) -> f64 {
     if poly.contains_point(seg.start) || poly.contains_point(seg.end) {
         return 0.0;
@@ -987,16 +995,8 @@ pub fn segment_to_board_margin_nm(seg: Segment, board: &Board) -> f64 {
     let mut margin =
         point_to_board_margin_nm(seg.start, board).min(point_to_board_margin_nm(seg.end, board));
 
-    if let Some(poly) = &board.outline_polygon {
+    for poly in board.outline_polygon.iter().chain(&board.cutouts) {
         for edge in poly.edges() {
-            let d = segment_to_segment_distance_nm(seg, edge);
-            if d < margin {
-                margin = d;
-            }
-        }
-    }
-    for cutout in &board.cutouts {
-        for edge in cutout.edges() {
             let d = segment_to_segment_distance_nm(seg, edge);
             if d < margin {
                 margin = d;
@@ -1018,20 +1018,8 @@ pub fn segment_to_board_margin_closest_nm(seg: Segment, board: &Board) -> Signed
     let mb = point_to_board_margin_closest_nm(seg.end, board);
     let mut best = if ma.margin_nm <= mb.margin_nm { ma } else { mb };
 
-    if let Some(poly) = &board.outline_polygon {
+    for poly in board.outline_polygon.iter().chain(&board.cutouts) {
         for edge in poly.edges() {
-            let cp = segment_to_segment_closest_nm(seg, edge);
-            if cp.distance_nm < best.margin_nm {
-                best = SignedMargin {
-                    margin_nm: cp.distance_nm,
-                    feature_point: cp.point_a,
-                    boundary_point: cp.point_b,
-                };
-            }
-        }
-    }
-    for cutout in &board.cutouts {
-        for edge in cutout.edges() {
             let cp = segment_to_segment_closest_nm(seg, edge);
             if cp.distance_nm < best.margin_nm {
                 best = SignedMargin {
@@ -1077,6 +1065,33 @@ mod tests {
             "witness distance ({witness_dist}) disagrees with distance_nm ({})",
             located.distance_nm
         );
+    }
+
+    #[test]
+    fn point_to_segment_interior_and_endpoint_clamping() {
+        let seg = Segment::new(Point::mm(0.0, 0.0), Point::mm(10.0, 0.0));
+
+        // Interior projection onto midpoint
+        let p_mid = Point::mm(5.0, 3.0);
+        let cp_mid = point_to_segment_closest_nm(p_mid, seg);
+        assert_parity(point_to_segment_distance_nm(p_mid, seg), cp_mid);
+        assert!((cp_mid.distance_nm - 3_000_000.0).abs() < 1e-6);
+        assert_eq!(cp_mid.point_a, p_mid);
+        assert_eq!(cp_mid.point_b, Point::mm(5.0, 0.0));
+
+        // Clamped before start
+        let p_left = Point::mm(-3.0, 4.0);
+        let cp_left = point_to_segment_closest_nm(p_left, seg);
+        assert_parity(point_to_segment_distance_nm(p_left, seg), cp_left);
+        assert!((cp_left.distance_nm - 5_000_000.0).abs() < 1e-6);
+        assert_eq!(cp_left.point_b, Point::mm(0.0, 0.0));
+
+        // Clamped past end
+        let p_right = Point::mm(13.0, -4.0);
+        let cp_right = point_to_segment_closest_nm(p_right, seg);
+        assert_parity(point_to_segment_distance_nm(p_right, seg), cp_right);
+        assert!((cp_right.distance_nm - 5_000_000.0).abs() < 1e-6);
+        assert_eq!(cp_right.point_b, Point::mm(10.0, 0.0));
     }
 
     #[test]
@@ -1229,7 +1244,7 @@ mod tests {
             "expected {expected_oval}, got {ds}"
         );
 
-        // RoundRect 2mm x 2mm with 0.5mm corner radius (rotated 180° and 30°)
+        // RoundRect 2mm x 2mm with 0.5mm corner radius (rotated 0°, 180°, and 30°)
         for rot in [0, 180_000, 30_000] {
             let rr = make_pad(
                 Point::mm(5.0, 5.0),
@@ -1259,7 +1274,7 @@ mod tests {
     #[test]
     fn polygon_and_keepout_distance_parity() {
         let poly = Polygon::from_rect(Rect::from_mm(2.0, 2.0, 8.0, 8.0));
-        // Interior point: boundary distance is strictly positive (2mm), filled distance is 0.
+        // Interior point: boundary distance is strictly positive (2mm), filled-region distance is 0.
         let p_in = Point::mm(4.0, 5.0);
         let cp_b = point_to_polygon_boundary_closest_nm(p_in, &poly);
         assert_parity(point_to_polygon_boundary_distance_nm(p_in, &poly), cp_b);
@@ -1313,6 +1328,27 @@ mod tests {
         assert!((mo.margin_nm - (-5_000_000.0)).abs() < 1e-6);
         assert_eq!(mo.boundary_point, Point::mm(0.0, 0.0));
 
+        // Direct segment_to_outline_margin_* tests (inside, touching, straddling outside)
+        let seg_o_in = Segment::new(Point::mm(2.0, 5.0), Point::mm(9.0, 5.0));
+        let smo_in = segment_to_outline_margin_closest_nm(seg_o_in, outline);
+        assert_eq!(
+            segment_to_outline_margin_nm(seg_o_in, outline),
+            smo_in.margin_nm
+        );
+        assert!((smo_in.margin_nm - 1_000_000.0).abs() < 1e-6);
+        assert_eq!(smo_in.feature_point, Point::mm(9.0, 5.0));
+        assert_eq!(smo_in.boundary_point, Point::mm(10.0, 5.0));
+
+        let seg_o_out = Segment::new(Point::mm(5.0, 5.0), Point::mm(12.0, 5.0));
+        let smo_out = segment_to_outline_margin_closest_nm(seg_o_out, outline);
+        assert_eq!(
+            segment_to_outline_margin_nm(seg_o_out, outline),
+            smo_out.margin_nm
+        );
+        assert!((smo_out.margin_nm - (-2_000_000.0)).abs() < 1e-6);
+        assert_eq!(smo_out.feature_point, Point::mm(12.0, 5.0));
+        assert_eq!(smo_out.boundary_point, Point::mm(10.0, 5.0));
+
         // L-shaped board with interior cutout
         let mut b = Board::builder("poly", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
         b = b.outline_polygon(Polygon::new(vec![
@@ -1356,6 +1392,17 @@ mod tests {
         assert_eq!(segment_to_board_margin_nm(seg_in, &board), sm_in.margin_nm);
         assert!((sm_in.margin_nm - 2_000_000.0).abs() < 1e-6);
 
+        // Interior segment whose closest point to cutout lies strictly between its endpoints
+        // (endpoints at (2, 6) and (6, 6) are >1.41mm from cutout [3,5]x[3,5]; midpoint (4, 6) is 1.0mm)
+        let seg_mid_near = Segment::new(Point::mm(2.0, 6.0), Point::mm(6.0, 6.0));
+        let sm_mid = segment_to_board_margin_closest_nm(seg_mid_near, &board);
+        assert_eq!(
+            segment_to_board_margin_nm(seg_mid_near, &board),
+            sm_mid.margin_nm
+        );
+        assert!((sm_mid.margin_nm - 1_000_000.0).abs() < 1e-6);
+        assert_eq!(sm_mid.boundary_point.y, Nm::from_mm(5.0));
+
         // Segment with BOTH endpoints inside substrate but crossing the cutout -> 0.0 (never positive!)
         let seg_cross_cutout = Segment::new(Point::mm(2.0, 4.0), Point::mm(6.0, 4.0));
         let sm_cut = segment_to_board_margin_closest_nm(seg_cross_cutout, &board);
@@ -1382,6 +1429,18 @@ mod tests {
             sm_neg.margin_nm
         );
         assert!((sm_neg.margin_nm - (-1_000_000.0)).abs() < 1e-6);
+
+        // Rectangular board (outline_polygon == None) with cutout
+        let mut b_rc = Board::builder("rect_cutout", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        b_rc.add_cutout(Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0)));
+        let rect_cutout_board = b_rc.build();
+        let seg_rc_cross = Segment::new(Point::mm(6.0, 10.0), Point::mm(14.0, 10.0));
+        let sm_rc = segment_to_board_margin_closest_nm(seg_rc_cross, &rect_cutout_board);
+        assert_eq!(
+            segment_to_board_margin_nm(seg_rc_cross, &rect_cutout_board),
+            sm_rc.margin_nm
+        );
+        assert_eq!(sm_rc.margin_nm, 0.0);
 
         // Rectangular board fast path & all 4 outline boundary sides
         let rect_board = Board::builder("rect", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).build();
