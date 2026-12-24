@@ -55,7 +55,8 @@ Use `manifest.json` to configure per-fixture expectations, design rule overrides
         "via_diameter_mm": 0.45,
         "via_drill_mm": 0.20,
         "edge_clearance_mm": 0.30,
-        "allow_via_in_pad": false
+        "allow_via_in_pad": false,
+        "allow_blind_buried_vias": false
       }
     }
   }

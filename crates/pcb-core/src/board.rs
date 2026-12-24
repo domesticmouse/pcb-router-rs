@@ -209,6 +209,10 @@ pub struct DesignRules {
     /// When `false` (default), vias may not overlap same-net SMD pad copper
     /// (enforces dog-bone fanout instead of via-in-pad).
     pub allow_via_in_pad: bool,
+    /// When `false` (default), every via must be a **Through-Via** spanning from
+    /// the outermost top copper layer to the outermost bottom copper layer;
+    /// **Blind/Buried Vias** are disallowed.
+    pub allow_blind_buried_vias: bool,
 }
 
 impl Default for DesignRules {
@@ -220,6 +224,7 @@ impl Default for DesignRules {
             via_drill: Nm::from_um(300),      // 0.30 mm
             edge_clearance: Nm::from_um(500), // 0.50 mm
             allow_via_in_pad: false,
+            allow_blind_buried_vias: false,
         }
     }
 }
@@ -2110,5 +2115,12 @@ mod tests {
             Some("THREE")
         );
         assert_eq!(reordered.net(NetId(4)), None);
+    }
+
+    #[test]
+    fn design_rules_default_disallows_blind_buried_vias() {
+        let rules = DesignRules::default();
+        assert!(!rules.allow_blind_buried_vias);
+        assert!(!rules.allow_via_in_pad);
     }
 }

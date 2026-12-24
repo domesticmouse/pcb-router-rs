@@ -42,6 +42,7 @@ pub struct DesignRulesOverride {
     pub via_drill: Option<Nm>,
     pub edge_clearance: Option<Nm>,
     pub allow_via_in_pad: Option<bool>,
+    pub allow_blind_buried_vias: Option<bool>,
 }
 
 /// Options controlling how a `.kicad_pcb` file is imported.
@@ -584,6 +585,7 @@ pub fn parse_kicad_pcb_str(
         &root,
         kicad_pro_json,
         &options.rules_override,
+        &layers,
         &tracks,
         &vias,
         &mut nets,
@@ -1461,6 +1463,7 @@ fn resolve_design_rules(
     root: &SExpr,
     kicad_pro_json: Option<&str>,
     overrides: &DesignRulesOverride,
+    layers: &[Layer],
     tracks: &[Track],
     vias: &[Via],
     nets: &mut [Net],
@@ -1469,6 +1472,7 @@ fn resolve_design_rules(
 ) -> (DesignRules, RuleSource) {
     let mut rules = DesignRules::default();
     let mut source = RuleSource::Default;
+    let mut setup_set_blind_buried = false;
 
     // 1. Legacy .kicad_pcb `(setup ...)` block.
     if let Some(setup) = root.find_child("setup") {
@@ -1491,12 +1495,29 @@ fn resolve_design_rules(
             rules.via_drill = Nm::from_mm(v);
             found_any = true;
         }
+        if let Some(flag) =
+            find_child_in(setup, "blind_buried_vias_allowed").and_then(|x| x.get(1)?.as_atom())
+        {
+            match flag {
+                "yes" => {
+                    rules.allow_blind_buried_vias = true;
+                    found_any = true;
+                    setup_set_blind_buried = true;
+                }
+                "no" => {
+                    rules.allow_blind_buried_vias = false;
+                    found_any = true;
+                    setup_set_blind_buried = true;
+                }
+                _ => {}
+            }
+        }
         if found_any {
             source = RuleSource::KicadPcbSetup;
         }
     }
 
-    // 2. Sibling `.kicad_pro` JSON rules & netclasses (KiCad 6-9 canonical location).
+    // 2. Sibling `.kicad_pro` JSON rules & netclasses (KiCad 6-10 canonical location).
     if let Some(pro_str) = kicad_pro_json {
         match parse_json(pro_str) {
             Ok(json) => {
@@ -1542,6 +1563,15 @@ fn resolve_design_rules(
             rules.via_drill = min_vdr;
             inferred = true;
         }
+        if !setup_set_blind_buried
+            && !rules.allow_blind_buried_vias
+            && let (Some(top), Some(bottom)) =
+                (layers.first().map(|l| l.id), layers.last().map(|l| l.id))
+            && vias.iter().any(|v| !v.is_through(top, bottom))
+        {
+            rules.allow_blind_buried_vias = true;
+            inferred = true;
+        }
         if inferred {
             source = RuleSource::InferredFromCopper;
         }
@@ -1571,6 +1601,10 @@ fn resolve_design_rules(
     }
     if let Some(vip) = overrides.allow_via_in_pad {
         rules.allow_via_in_pad = vip;
+        has_override = true;
+    }
+    if let Some(abb) = overrides.allow_blind_buried_vias {
+        rules.allow_blind_buried_vias = abb;
         has_override = true;
     }
     if has_override {
@@ -1627,6 +1661,21 @@ fn apply_kicad_pro_rules(
         {
             rules.edge_clearance = Nm::from_mm(v);
             applied = true;
+        }
+        if let Some(allow) = dr
+            .get("allow_blind_buried_vias")
+            .and_then(JsonValue::as_bool)
+        {
+            rules.allow_blind_buried_vias = allow;
+            applied = true;
+        } else {
+            let allow_blind = dr.get("allow_blind_vias").and_then(JsonValue::as_bool);
+            let allow_buried = dr.get("allow_buried_vias").and_then(JsonValue::as_bool);
+            if allow_blind.is_some() || allow_buried.is_some() {
+                rules.allow_blind_buried_vias =
+                    allow_blind.unwrap_or(false) || allow_buried.unwrap_or(false);
+                applied = true;
+            }
         }
     }
 
@@ -2102,5 +2151,168 @@ mod tests {
         assert_eq!(loaded.board.zones.len(), 2);
         assert_eq!(loaded.board.zones[0].clearance, Nm::ZERO);
         assert_eq!(loaded.board.zones[1].clearance, Nm::from_mm(0.25));
+    }
+
+    #[test]
+    fn allow_blind_buried_vias_rule_resolution_precedence() {
+        let make_4l_pcb = |setup_line: &str, via_layers: &str| {
+            format!(
+                r#"(kicad_pcb
+                  (version 20240108)
+                  (layers
+                    (0 "F.Cu" signal)
+                    (1 "In1.Cu" signal)
+                    (2 "In2.Cu" signal)
+                    (31 "B.Cu" signal)
+                    (44 "Edge.Cuts" user)
+                  )
+                  (setup
+                    {setup_line}
+                  )
+                  (net 0 "")
+                  (net 1 "SIG1")
+                  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+                  (footprint "Test:J1"
+                    (at 4 5)
+                    (property "Reference" "J1")
+                    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+                  )
+                  (footprint "Test:J2"
+                    (at 16 5)
+                    (property "Reference" "J2")
+                    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+                  )
+                  (segment (start 4 5) (end 16 5) (width 0.25) (layer "F.Cu") (net 1))
+                  (via (at 10 5) (size 0.6) (drill 0.3) (layers {via_layers}) (net 1))
+                )"#
+            )
+        };
+
+        // Default / copper inference: through-via-only board stays false.
+        let through_only = make_4l_pcb("", r#""F.Cu" "B.Cu""#);
+        let loaded_through =
+            parse_kicad_pcb_str(&through_only, None, &KicadLoadOptions::default()).unwrap();
+        assert!(!loaded_through.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_through.metadata.rule_source, RuleSource::Default);
+
+        // Copper inference: 4-layer board without .kicad_pro or setup flag infers true from blind via.
+        let with_blind = make_4l_pcb("", r#""F.Cu" "In1.Cu""#);
+        let loaded_inferred =
+            parse_kicad_pcb_str(&with_blind, None, &KicadLoadOptions::default()).unwrap();
+        assert!(loaded_inferred.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_inferred.metadata.rule_source,
+            RuleSource::InferredFromCopper
+        );
+
+        // Level 1: Legacy `(setup (blind_buried_vias_allowed yes|no))`.
+        let setup_yes = make_4l_pcb("(blind_buried_vias_allowed yes)", r#""F.Cu" "B.Cu""#);
+        let loaded_setup_yes =
+            parse_kicad_pcb_str(&setup_yes, None, &KicadLoadOptions::default()).unwrap();
+        assert!(loaded_setup_yes.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_setup_yes.metadata.rule_source,
+            RuleSource::KicadPcbSetup
+        );
+
+        // Explicit `(blind_buried_vias_allowed no)` takes precedence over copper inference.
+        let setup_no_with_blind =
+            make_4l_pcb("(blind_buried_vias_allowed no)", r#""F.Cu" "In1.Cu""#);
+        let loaded_setup_no =
+            parse_kicad_pcb_str(&setup_no_with_blind, None, &KicadLoadOptions::default()).unwrap();
+        assert!(!loaded_setup_no.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_setup_no.metadata.rule_source,
+            RuleSource::KicadPcbSetup
+        );
+
+        // Level 2a: `.kicad_pro` KiCad 6-9 unified `allow_blind_buried_vias` overrides legacy setup.
+        let pro_k8_false =
+            r#"{"board":{"design_settings":{"rules":{"allow_blind_buried_vias":false}}}}"#;
+        let loaded_k8_false =
+            parse_kicad_pcb_str(&setup_yes, Some(pro_k8_false), &KicadLoadOptions::default())
+                .unwrap();
+        assert!(!loaded_k8_false.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_k8_false.metadata.rule_source, RuleSource::KicadPro);
+
+        let pro_k8_true =
+            r#"{"board":{"design_settings":{"rules":{"allow_blind_buried_vias":true}}}}"#;
+        let loaded_k8_true = parse_kicad_pcb_str(
+            &through_only,
+            Some(pro_k8_true),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded_k8_true.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_k8_true.metadata.rule_source, RuleSource::KicadPro);
+
+        // Level 2b: `.kicad_pro` KiCad 10 fallback `allow_blind_vias || allow_buried_vias`.
+        let pro_k10_blind = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":true,"allow_buried_vias":false}}}}"#;
+        let loaded_k10_blind = parse_kicad_pcb_str(
+            &through_only,
+            Some(pro_k10_blind),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded_k10_blind.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_k10_blind.metadata.rule_source, RuleSource::KicadPro);
+
+        let pro_k10_buried = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":false,"allow_buried_vias":true}}}}"#;
+        let loaded_k10_buried = parse_kicad_pcb_str(
+            &through_only,
+            Some(pro_k10_buried),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded_k10_buried.board.rules.allow_blind_buried_vias);
+
+        let pro_k10_neither = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":false,"allow_buried_vias":false}}}}"#;
+        let loaded_k10_neither = parse_kicad_pcb_str(
+            &setup_yes,
+            Some(pro_k10_neither),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(!loaded_k10_neither.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_k10_neither.metadata.rule_source,
+            RuleSource::KicadPro
+        );
+
+        // Unified key takes precedence over KiCad 10 split keys if both are present.
+        let pro_both = r#"{"board":{"design_settings":{"rules":{"allow_blind_buried_vias":false,"allow_blind_vias":true}}}}"#;
+        let loaded_both =
+            parse_kicad_pcb_str(&through_only, Some(pro_both), &KicadLoadOptions::default())
+                .unwrap();
+        assert!(!loaded_both.board.rules.allow_blind_buried_vias);
+
+        // When `.kicad_pro` is present, copper inference does NOT override it.
+        let pro_other_rule = r#"{"board":{"design_settings":{"rules":{"min_track_width":0.2}}}}"#;
+        let loaded_pro_no_infer = parse_kicad_pcb_str(
+            &with_blind,
+            Some(pro_other_rule),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(!loaded_pro_no_infer.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_pro_no_infer.metadata.rule_source,
+            RuleSource::KicadPro
+        );
+
+        // Level 4: Explicit `DesignRulesOverride` takes highest precedence over `.kicad_pro`.
+        let mut opts_force_false = KicadLoadOptions::default();
+        opts_force_false.rules_override.allow_blind_buried_vias = Some(false);
+        let loaded_ov_false =
+            parse_kicad_pcb_str(&with_blind, Some(pro_k8_true), &opts_force_false).unwrap();
+        assert!(!loaded_ov_false.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_ov_false.metadata.rule_source, RuleSource::Override);
+
+        let mut opts_force_true = KicadLoadOptions::default();
+        opts_force_true.rules_override.allow_blind_buried_vias = Some(true);
+        let loaded_ov_true =
+            parse_kicad_pcb_str(&through_only, Some(pro_k8_false), &opts_force_true).unwrap();
+        assert!(loaded_ov_true.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_ov_true.metadata.rule_source, RuleSource::Override);
     }
 }

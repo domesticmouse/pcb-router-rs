@@ -306,6 +306,9 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
     let mut via_valid: Vec<bool> = vec![false; solution.vias.len()];
 
     // 2. Validate vias: layers, geometry, board edge, keepouts.
+    let top_layer = board.layers.first().map(|l| l.id);
+    let bottom_layer = board.layers.last().map(|l| l.id);
+
     for (vi, via) in solution.vias.iter().enumerate() {
         let label = format!("via#{vi}({})", via.net);
         if layer_slot_by_id[via.start_layer.0 as usize] == INVALID_LAYER_SLOT
@@ -349,6 +352,37 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 location: via.position,
                 message: format!("{label}: {reason}"),
             });
+        }
+
+        if let (Some(top), Some(bottom)) = (top_layer, bottom_layer) {
+            let lo = via.start_layer.min(via.end_layer);
+            let hi = via.start_layer.max(via.end_layer);
+            if board.layers.len() >= 2 && via.start_layer == via.end_layer {
+                let reason = format!(
+                    "degenerate same-layer via span {lo}..={hi} on {}-layer board",
+                    board.layers.len()
+                );
+                violations.push(DrcViolation {
+                    kind: ViolationKind::ViaGeometry {
+                        item: label.clone(),
+                        reason: reason.clone(),
+                    },
+                    location: via.position,
+                    message: format!("{label}: {reason}"),
+                });
+            } else if !board.rules.allow_blind_buried_vias && !via.is_through(top, bottom) {
+                let reason = format!(
+                    "blind/buried via span {lo}..={hi} requires through-via span {top}..={bottom} (allow_blind_buried_vias=false)"
+                );
+                violations.push(DrcViolation {
+                    kind: ViolationKind::ViaGeometry {
+                        item: label.clone(),
+                        reason: reason.clone(),
+                    },
+                    location: via.position,
+                    message: format!("{label}: {reason}"),
+                });
+            }
         }
 
         let margin = point_to_board_margin_closest_nm(via.position, board);
@@ -1526,7 +1560,8 @@ mod tests {
             LayerId(0),
             Some(n1),
         );
-        let board = b.build();
+        let mut board = b.build();
+        board.rules.allow_blind_buried_vias = true;
 
         // Disjoint spans L0..=L1 and L2..=L3 at identical XY -> ALLOWED.
         let sol_disjoint = RoutingSolution {
@@ -1997,6 +2032,9 @@ mod tests {
         }
 
         // 2. Vias
+        let top_layer = board.layers.first().map(|l| l.id);
+        let bottom_layer = board.layers.last().map(|l| l.id);
+
         for (vi, via) in solution.vias.iter().enumerate() {
             let label = format!("via#{vi}({})", via.net);
             if !valid_layers.contains(&via.start_layer) || !valid_layers.contains(&via.end_layer) {
@@ -2038,6 +2076,37 @@ mod tests {
                     location: via.position,
                     message: format!("{label}: {reason}"),
                 });
+            }
+
+            if let (Some(top), Some(bottom)) = (top_layer, bottom_layer) {
+                let lo = via.start_layer.min(via.end_layer);
+                let hi = via.start_layer.max(via.end_layer);
+                if board.layers.len() >= 2 && via.start_layer == via.end_layer {
+                    let reason = format!(
+                        "degenerate same-layer via span {lo}..={hi} on {}-layer board",
+                        board.layers.len()
+                    );
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::ViaGeometry {
+                            item: label.clone(),
+                            reason: reason.clone(),
+                        },
+                        location: via.position,
+                        message: format!("{label}: {reason}"),
+                    });
+                } else if !board.rules.allow_blind_buried_vias && !via.is_through(top, bottom) {
+                    let reason = format!(
+                        "blind/buried via span {lo}..={hi} requires through-via span {top}..={bottom} (allow_blind_buried_vias=false)"
+                    );
+                    violations.push(DrcViolation {
+                        kind: ViolationKind::ViaGeometry {
+                            item: label.clone(),
+                            reason: reason.clone(),
+                        },
+                        location: via.position,
+                        message: format!("{label}: {reason}"),
+                    });
+                }
             }
 
             let margin = point_to_board_margin_closest_nm(via.position, board);
@@ -3178,6 +3247,233 @@ mod tests {
                 .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn through_via_only_and_degenerate_via_rules_with_oracle_parity() {
+        let make_4l_board = |allow_blind_buried_vias: bool| {
+            let mut b =
+                Board::builder("via_span_rules", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+            let n1 = b.add_net("N1");
+            b.add_smd_circle_pad(
+                "P1",
+                Point::mm(2.0, 5.0),
+                Nm::from_mm(1.0),
+                LayerId(0),
+                Some(n1),
+            );
+            b.add_smd_circle_pad(
+                "P2",
+                Point::mm(18.0, 5.0),
+                Nm::from_mm(1.0),
+                LayerId(0),
+                Some(n1),
+            );
+            let mut board = b.build();
+            board.rules.allow_blind_buried_vias = allow_blind_buried_vias;
+            (board, n1)
+        };
+
+        let make_sol = |board: &Board, n1: NetId, vias: Vec<Via>| RoutingSolution {
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(18.0, 5.0),
+                width: board.rules.trace_width,
+            }],
+            vias,
+            zones: vec![],
+        };
+
+        let make_via = |board: &Board, n1: NetId, x: f64, s: u8, e: u8, diam: Nm| Via {
+            net: n1,
+            position: Point::mm(x, 5.0),
+            diameter: diam,
+            drill: board.rules.via_drill,
+            start_layer: LayerId(s),
+            end_layer: LayerId(e),
+        };
+
+        // 1. Through (L0..=L3) and reversed through (L3..=L0) are clean under both false and true.
+        for allow in [false, true] {
+            let (board, n1) = make_4l_board(allow);
+            let sol = make_sol(
+                &board,
+                n1,
+                vec![
+                    make_via(&board, n1, 7.0, 0, 3, board.rules.via_diameter),
+                    make_via(&board, n1, 13.0, 3, 0, board.rules.via_diameter),
+                ],
+            );
+            let actual = check_drc(&board, &sol);
+            let expected = brute_force_check_drc(&board, &sol);
+            assert_eq!(actual, expected);
+            assert!(
+                actual.is_clean(),
+                "through vias must be clean when allow_blind_buried_vias={allow}: {:?}",
+                actual.violations
+            );
+        }
+
+        // 2. Blind (L0..=L1, L2..=L3, reversed L1..=L0) and buried (L1..=L2) vias:
+        //    flagged when allow_blind_buried_vias=false, clean when true.
+        for (label, s, e) in [
+            ("top_blind", 0u8, 1u8),
+            ("rev_top_blind", 1, 0),
+            ("buried", 1, 2),
+            ("bot_blind", 2, 3),
+        ] {
+            let (board_disallowed, n1) = make_4l_board(false);
+            let sol_dis = make_sol(
+                &board_disallowed,
+                n1,
+                vec![make_via(
+                    &board_disallowed,
+                    n1,
+                    10.0,
+                    s,
+                    e,
+                    board_disallowed.rules.via_diameter,
+                )],
+            );
+            let actual_dis = check_drc(&board_disallowed, &sol_dis);
+            assert_eq!(
+                actual_dis,
+                brute_force_check_drc(&board_disallowed, &sol_dis)
+            );
+            assert_eq!(
+                actual_dis.violations.len(),
+                1,
+                "{label} should produce exactly 1 ViaGeometry violation: {:?}",
+                actual_dis.violations
+            );
+            assert!(
+                matches!(
+                    &actual_dis.violations[0].kind,
+                    ViolationKind::ViaGeometry { reason, .. }
+                        if reason.contains("blind/buried") && reason.contains("L0..=L3")
+                ),
+                "unexpected violation for {label}: {:?}",
+                actual_dis.violations[0]
+            );
+
+            let (board_allowed, n1_a) = make_4l_board(true);
+            let sol_ok = make_sol(
+                &board_allowed,
+                n1_a,
+                vec![make_via(
+                    &board_allowed,
+                    n1_a,
+                    10.0,
+                    s,
+                    e,
+                    board_allowed.rules.via_diameter,
+                )],
+            );
+            let actual_ok = check_drc(&board_allowed, &sol_ok);
+            assert_eq!(actual_ok, brute_force_check_drc(&board_allowed, &sol_ok));
+            assert!(
+                actual_ok.is_clean(),
+                "{label} should be clean when allow_blind_buried_vias=true: {:?}",
+                actual_ok.violations
+            );
+        }
+
+        // 3. Degenerate same-layer via (L1..=L1) on a 4-layer board:
+        //    flagged unconditionally under BOTH false and true, with NO double-reporting.
+        for allow in [false, true] {
+            let (board, n1) = make_4l_board(allow);
+            let sol = make_sol(
+                &board,
+                n1,
+                vec![make_via(&board, n1, 10.0, 1, 1, board.rules.via_diameter)],
+            );
+            let actual = check_drc(&board, &sol);
+            assert_eq!(actual, brute_force_check_drc(&board, &sol));
+            assert_eq!(
+                actual.violations.len(),
+                1,
+                "degenerate same-layer via must report exactly 1 violation (allow={allow}): {:?}",
+                actual.violations
+            );
+            assert!(matches!(
+                &actual.violations[0].kind,
+                ViolationKind::ViaGeometry { reason, .. } if reason.contains("degenerate same-layer")
+            ));
+        }
+
+        // 4. Independent reporting alongside undersized via diameter (neither masks the other).
+        let (board_dis, n1) = make_4l_board(false);
+        let undersized_diam = Nm::from_um(450); // < default 600um
+        let sol_both = make_sol(
+            &board_dis,
+            n1,
+            vec![
+                make_via(&board_dis, n1, 7.0, 0, 1, undersized_diam),
+                make_via(&board_dis, n1, 13.0, 1, 1, undersized_diam),
+            ],
+        );
+        let rep_both = check_drc(&board_dis, &sol_both);
+        assert_eq!(rep_both, brute_force_check_drc(&board_dis, &sol_both));
+        let via0_geom = rep_both
+            .violations
+            .iter()
+            .filter(|v| matches!(&v.kind, ViolationKind::ViaGeometry { item, .. } if item.starts_with("via#0")))
+            .count();
+        let via1_geom = rep_both
+            .violations
+            .iter()
+            .filter(|v| matches!(&v.kind, ViolationKind::ViaGeometry { item, .. } if item.starts_with("via#1")))
+            .count();
+        assert_eq!(
+            via0_geom, 2,
+            "undersized blind via must emit both diameter and span ViaGeometry: {:?}",
+            rep_both.violations
+        );
+        assert_eq!(
+            via1_geom, 2,
+            "undersized degenerate via must emit both diameter and degenerate ViaGeometry: {:?}",
+            rep_both.violations
+        );
+
+        // 5. 1-layer board: top == bottom == L0 satisfies is_through and is NOT degenerate.
+        let mut b1 = Board::builder("one_layer", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(1);
+        let n1l = b1.add_net("N1");
+        b1.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1l),
+        );
+        b1.add_smd_circle_pad(
+            "P2",
+            Point::mm(18.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1l),
+        );
+        let board1 = b1.build();
+        let sol1 = make_sol(
+            &board1,
+            n1l,
+            vec![make_via(
+                &board1,
+                n1l,
+                10.0,
+                0,
+                0,
+                board1.rules.via_diameter,
+            )],
+        );
+        let rep1 = check_drc(&board1, &sol1);
+        assert_eq!(rep1, brute_force_check_drc(&board1, &sol1));
+        assert!(
+            rep1.is_clean(),
+            "1-layer board L0..=L0 via should be clean: {:?}",
+            rep1.violations
         );
     }
 }

@@ -711,6 +711,9 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                     allow_via_in_pad: rules_val
                         .get("allow_via_in_pad")
                         .and_then(JsonValue::as_bool),
+                    allow_blind_buried_vias: rules_val
+                        .get("allow_blind_buried_vias")
+                        .and_then(JsonValue::as_bool),
                 };
             }
 
