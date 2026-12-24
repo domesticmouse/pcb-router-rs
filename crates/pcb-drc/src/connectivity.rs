@@ -1,9 +1,8 @@
-use pcb_core::{Board, LayerId, NetId, Nm, Pad, Point, Polygon, Rect, RoutingSolution, Track, Via};
-
-use crate::distance::{
-    half_nm, pad_to_point_distance_nm, pad_to_segment_distance_nm, point_to_polygon_distance_nm,
-    point_to_segment_distance_nm, segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
+use pcb_core::distance::{
+    point_to_pad_distance_nm, point_to_polygon_distance_nm, point_to_segment_distance_nm,
+    segment_to_pad_distance_nm, segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
 };
+use pcb_core::{Board, LayerId, NetId, Nm, Pad, Point, Polygon, Rect, RoutingSolution, Track, Via};
 
 /// Contact tolerance (10 nm = 0.00001 mm) for electrical connectivity checks.
 const CONTACT_EPS_NM: f64 = 10.0;
@@ -57,8 +56,8 @@ fn pad_touches_track(pad: &Pad, pad_bbox: Rect, track: &Track, track_bbox: Rect)
     if !pad.layers.contains(track.layer) || !pad_bbox.intersects(track_bbox) {
         return false;
     }
-    let (d, _) = pad_to_segment_distance_nm(pad, track.start, track.end);
-    d <= half_nm(track.width) + CONTACT_EPS_NM
+    let d = segment_to_pad_distance_nm(track.segment(), pad);
+    d <= track.width.half_f64() + CONTACT_EPS_NM
 }
 
 fn pad_touches_via(
@@ -77,24 +76,24 @@ fn pad_touches_via(
     {
         return false;
     }
-    let (d, _) = pad_to_point_distance_nm(pad, via.position);
-    d <= half_nm(via.diameter) + CONTACT_EPS_NM
+    let d = point_to_pad_distance_nm(via.position, pad);
+    d <= via.diameter.half_f64() + CONTACT_EPS_NM
 }
 
 fn track_touches_track(a: &Track, a_bbox: Rect, b: &Track, b_bbox: Rect) -> bool {
     if a.layer != b.layer || !a_bbox.intersects(b_bbox) {
         return false;
     }
-    let (d, _) = segment_to_segment_distance_nm(a.start, a.end, b.start, b.end);
-    d <= half_nm(a.width) + half_nm(b.width) + CONTACT_EPS_NM
+    let d = segment_to_segment_distance_nm(a.segment(), b.segment());
+    d <= a.width.half_f64() + b.width.half_f64() + CONTACT_EPS_NM
 }
 
 fn track_touches_via(track: &Track, track_bbox: Rect, via: &Via, via_bbox: Rect) -> bool {
     if !via.spans_layer(track.layer) || !track_bbox.intersects(via_bbox) {
         return false;
     }
-    let (d, _) = point_to_segment_distance_nm(via.position, track.start, track.end);
-    d <= half_nm(track.width) + half_nm(via.diameter) + CONTACT_EPS_NM
+    let d = point_to_segment_distance_nm(via.position, track.segment());
+    d <= track.width.half_f64() + via.diameter.half_f64() + CONTACT_EPS_NM
 }
 
 fn via_touches_via(a: &Via, a_bbox: Rect, b: &Via, b_bbox: Rect, layers: &[LayerId]) -> bool {
@@ -104,7 +103,8 @@ fn via_touches_via(a: &Via, a_bbox: Rect, b: &Via, b_bbox: Rect, layers: &[Layer
     if !layers.iter().any(|&l| a.spans_layer(l) && b.spans_layer(l)) {
         return false;
     }
-    a.position.distance_nm(b.position) <= half_nm(a.diameter) + half_nm(b.diameter) + CONTACT_EPS_NM
+    a.position.distance_nm(b.position)
+        <= a.diameter.half_f64() + b.diameter.half_f64() + CONTACT_EPS_NM
 }
 
 fn pad_touches_zone_poly(
@@ -123,8 +123,8 @@ fn pad_touches_zone_poly(
         return true;
     }
     // Also check if any polygon vertex is inside/touching the pad, or pad touches an edge.
-    for (e1, e2) in poly.edges() {
-        let (d, _) = pad_to_segment_distance_nm(pad, e1, e2);
+    for edge in poly.edges() {
+        let d = segment_to_pad_distance_nm(edge, pad);
         if d <= CONTACT_EPS_NM {
             return true;
         }
@@ -142,8 +142,8 @@ fn track_touches_zone_poly(
     if track.layer != layer || !track_bbox.intersects(poly_bbox) {
         return false;
     }
-    let (d, _) = segment_to_polygon_distance_nm(track.start, track.end, poly);
-    d <= half_nm(track.width) + CONTACT_EPS_NM
+    let d = segment_to_polygon_distance_nm(track.segment(), poly);
+    d <= track.width.half_f64() + CONTACT_EPS_NM
 }
 
 fn via_touches_zone_poly(
@@ -156,8 +156,8 @@ fn via_touches_zone_poly(
     if !via.spans_layer(layer) || !via_bbox.intersects(poly_bbox) {
         return false;
     }
-    let (d, _) = point_to_polygon_distance_nm(via.position, poly);
-    d <= half_nm(via.diameter) + CONTACT_EPS_NM
+    let d = point_to_polygon_distance_nm(via.position, poly);
+    d <= via.diameter.half_f64() + CONTACT_EPS_NM
 }
 
 /// Verify electrical connectivity for every multi-pin net on `board`.

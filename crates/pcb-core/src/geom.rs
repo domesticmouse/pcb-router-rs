@@ -47,6 +47,19 @@ impl Point {
     }
 }
 
+/// Exact 2D signed orientation determinant `(b - a) x (c - a)` in `nm²`.
+///
+/// Positive when `c` lies strictly left of directed line `a -> b`,
+/// negative when strictly right, and zero when collinear.
+#[inline]
+pub const fn orient2d(a: Point, b: Point, c: Point) -> i128 {
+    let abx = (b.x.0 - a.x.0) as i128;
+    let aby = (b.y.0 - a.y.0) as i128;
+    let acx = (c.x.0 - a.x.0) as i128;
+    let acy = (c.y.0 - a.y.0) as i128;
+    abx * acy - aby * acx
+}
+
 /// An axis-aligned rectangle normalized so `min.x <= max.x` and `min.y <= max.y`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
@@ -238,10 +251,10 @@ impl Polygon {
         self.signed_area_sq_nm().abs()
     }
 
-    /// Iterate over closed boundary edges `(a, b)`.
-    pub fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
+    /// Iterate over closed boundary edges as `Segment`s.
+    pub fn edges(&self) -> impl Iterator<Item = Segment> + '_ {
         let n = self.vertices.len();
-        (0..n).map(move |i| (self.vertices[i], self.vertices[(i + 1) % n]))
+        (0..n).map(move |i| Segment::new(self.vertices[i], self.vertices[(i + 1) % n]))
     }
 
     /// Test whether `p` lies inside or on the boundary of this polygon
@@ -255,17 +268,16 @@ impl Polygon {
         let px = p.x.0 as i128;
         let py = p.y.0 as i128;
 
-        for i in 0..n {
-            let a = self.vertices[i];
-            let b = self.vertices[(i + 1) % n];
+        for edge in self.edges() {
+            let a = edge.start;
+            let b = edge.end;
             let ax = a.x.0 as i128;
             let ay = a.y.0 as i128;
             let bx = b.x.0 as i128;
             let by = b.y.0 as i128;
 
             // Boundary check: collinear and within edge bounding box.
-            let cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-            if cross == 0
+            if orient2d(a, b, p) == 0
                 && px >= ax.min(bx)
                 && px <= ax.max(bx)
                 && py >= ay.min(by)
@@ -300,9 +312,9 @@ impl Polygon {
             return None;
         }
         // Every vertex must lie within `tol_nm` of one of the 4 corners, and all edges axis-aligned.
-        for &(a, b) in &self.edges().collect::<Vec<_>>() {
-            let dx = (a.x.0 - b.x.0).abs();
-            let dy = (a.y.0 - b.y.0).abs();
+        for edge in self.edges() {
+            let dx = (edge.start.x.0 - edge.end.x.0).abs();
+            let dy = (edge.start.y.0 - edge.end.y.0).abs();
             if dx > tol_nm && dy > tol_nm {
                 return None;
             }
@@ -357,5 +369,26 @@ mod tests {
         assert!(l_poly.is_axis_aligned_rect(1_000).is_none());
         assert!(l_poly.contains_point(Point::mm(2.0, 8.0)));
         assert!(!l_poly.contains_point(Point::mm(8.0, 8.0)));
+    }
+
+    #[test]
+    fn orient2d_and_polygon_edges() {
+        let a = Point::mm(0.0, 0.0);
+        let b = Point::mm(10.0, 0.0);
+        assert!(orient2d(a, b, Point::mm(5.0, 1.0)) > 0);
+        assert!(orient2d(a, b, Point::mm(5.0, -1.0)) < 0);
+        assert_eq!(orient2d(a, b, Point::mm(5.0, 0.0)), 0);
+
+        let rect = Rect::from_mm(0.0, 0.0, 4.0, 3.0);
+        let edges: Vec<Segment> = Polygon::from_rect(rect).edges().collect();
+        assert_eq!(edges.len(), 4);
+        assert_eq!(
+            edges[0],
+            Segment::new(Point::mm(0.0, 0.0), Point::mm(4.0, 0.0))
+        );
+        assert_eq!(
+            edges[3],
+            Segment::new(Point::mm(0.0, 3.0), Point::mm(0.0, 0.0))
+        );
     }
 }

@@ -62,6 +62,12 @@ impl Nm {
     pub const fn half(self) -> Self {
         Self(self.0 / 2)
     }
+
+    /// Half of this length in nanometers as `f64` (without integer truncation).
+    #[inline]
+    pub fn half_f64(self) -> f64 {
+        self.0 as f64 / 2.0
+    }
 }
 
 impl fmt::Display for Nm {
@@ -135,5 +141,7 @@ mod tests {
         assert_eq!(Nm::from_um(50), Nm(50_000));
         assert_eq!(Nm::from_mils(10.0), Nm(254_000));
         assert!((Nm(250_000).as_mm() - 0.25).abs() < 1e-12);
+        assert_eq!(Nm(101).half_f64(), 50.5);
+        assert_eq!(Nm(-101).half_f64(), -50.5);
     }
 }

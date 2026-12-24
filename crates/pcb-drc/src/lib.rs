@@ -1,14 +1,13 @@
 pub mod connectivity;
-pub mod distance;
 
+use pcb_core::distance::{
+    point_to_board_margin_closest_nm, point_to_keepout_closest_nm, point_to_pad_closest_nm,
+    point_to_segment_closest_nm, segment_to_board_margin_closest_nm, segment_to_keepout_closest_nm,
+    segment_to_pad_closest_nm, segment_to_segment_closest_nm,
+};
 use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
 
 use crate::connectivity::check_connectivity;
-use crate::distance::{
-    half_nm, pad_to_point_distance_nm, pad_to_segment_distance_nm, point_to_board_margin_nm,
-    point_to_keepout_distance_nm, point_to_segment_distance_nm, segment_to_board_margin_nm,
-    segment_to_keepout_distance_nm, segment_to_segment_distance_nm,
-};
 
 /// 1 nm geometric rounding tolerance to prevent floating-point sqrt false positives.
 const CLEARANCE_EPS_NM: f64 = 1.0;
@@ -164,21 +163,22 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         }
 
         // Board edge & cutout clearance
-        let (center_margin, edge_pt) = segment_to_board_margin_nm(track.start, track.end, board);
-        let copper_margin = center_margin - track.width.half().0;
+        let margin = segment_to_board_margin_closest_nm(track.segment(), board);
+        let copper_margin = margin.margin_nm - track.width.half_f64();
         let req_edge = board.rules.edge_clearance.0;
-        if (copper_margin as f64) + CLEARANCE_EPS_NM < req_edge as f64 {
+        if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
+            let actual_nm = copper_margin.round() as i64;
             violations.push(DrcViolation {
                 kind: ViolationKind::BoardEdge {
-                    actual_nm: copper_margin,
+                    actual_nm,
                     required_nm: req_edge,
                     layer: track.layer,
                     item: label.clone(),
                 },
-                location: edge_pt,
+                location: margin.boundary_point,
                 message: format!(
                     "{label} edge margin {:.3}mm < required {:.3}mm",
-                    copper_margin as f64 / 1e6,
+                    copper_margin / 1e6,
                     req_edge as f64 / 1e6
                 ),
             });
@@ -190,15 +190,15 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             if !ko.layers.contains(track.layer) || !tbb.intersects(ko.rect) {
                 continue;
             }
-            let (d, pt) = segment_to_keepout_distance_nm(track.start, track.end, ko);
-            if d + CLEARANCE_EPS_NM < half_nm(track.width) {
+            let cp = segment_to_keepout_closest_nm(track.segment(), ko);
+            if cp.distance_nm + CLEARANCE_EPS_NM < track.width.half_f64() {
                 violations.push(DrcViolation {
                     kind: ViolationKind::Keepout {
                         layer: track.layer,
                         keepout: ko.name.clone(),
                         item: label.clone(),
                     },
-                    location: pt,
+                    location: cp.midpoint(),
                     message: format!("{label} violates keepout '{}'", ko.name),
                 });
             }
@@ -248,21 +248,22 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             });
         }
 
-        let (center_margin, edge_pt) = point_to_board_margin_nm(via.position, board);
-        let copper_margin = center_margin - via.diameter.half().0;
+        let margin = point_to_board_margin_closest_nm(via.position, board);
+        let copper_margin = margin.margin_nm - via.diameter.half_f64();
         let req_edge = board.rules.edge_clearance.0;
-        if (copper_margin as f64) + CLEARANCE_EPS_NM < req_edge as f64 {
+        if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
+            let actual_nm = copper_margin.round() as i64;
             violations.push(DrcViolation {
                 kind: ViolationKind::BoardEdge {
-                    actual_nm: copper_margin,
+                    actual_nm,
                     required_nm: req_edge,
                     layer: via.start_layer,
                     item: label.clone(),
                 },
-                location: edge_pt,
+                location: margin.boundary_point,
                 message: format!(
                     "{label} edge margin {:.3}mm < required {:.3}mm",
-                    copper_margin as f64 / 1e6,
+                    copper_margin / 1e6,
                     req_edge as f64 / 1e6
                 ),
             });
@@ -277,15 +278,15 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 .iter()
                 .find(|&&l| via.spans_layer(l) && ko.layers.contains(l))
             {
-                let (d, pt) = point_to_keepout_distance_nm(via.position, ko);
-                if d + CLEARANCE_EPS_NM < half_nm(via.diameter) {
+                let cp = point_to_keepout_closest_nm(via.position, ko);
+                if cp.distance_nm + CLEARANCE_EPS_NM < via.diameter.half_f64() {
                     violations.push(DrcViolation {
                         kind: ViolationKind::Keepout {
                             layer: shared_layer,
                             keepout: ko.name.clone(),
                             item: label.clone(),
                         },
-                        location: pt,
+                        location: cp.midpoint(),
                         message: format!("{label} violates keepout '{}'", ko.name),
                     });
                 }
@@ -303,9 +304,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 continue;
             }
             let req = board.effective_clearance(Some(ta.net), Some(tb.net)).0 as f64;
-            let (center_dist, loc) =
-                segment_to_segment_distance_nm(ta.start, ta.end, tb.start, tb.end);
-            let actual = center_dist - half_nm(ta.width) - half_nm(tb.width);
+            let cp = segment_to_segment_closest_nm(ta.segment(), tb.segment());
+            let actual = cp.distance_nm - ta.width.half_f64() - tb.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
                     kind: ViolationKind::Clearance {
@@ -315,7 +315,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                         item_a: format!("track#{i}({})", ta.net),
                         item_b: format!("track#{j}({})", tb.net),
                     },
-                    location: loc,
+                    location: cp.midpoint(),
                     message: format!(
                         "track#{i}({}) / track#{j}({}) clearance {:.3}mm < {:.3}mm on {}",
                         ta.net,
@@ -340,8 +340,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 continue;
             }
             let req = board.effective_clearance(Some(track.net), pad.net).0 as f64;
-            let (pad_to_center, loc) = pad_to_segment_distance_nm(pad, track.start, track.end);
-            let actual = pad_to_center - half_nm(track.width);
+            let cp = segment_to_pad_closest_nm(track.segment(), pad);
+            let actual = cp.distance_nm - track.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
                     kind: ViolationKind::Clearance {
@@ -351,7 +351,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                         item_a: format!("track#{ti}({})", track.net),
                         item_b: format!("pad({})", pad.name),
                     },
-                    location: loc,
+                    location: cp.midpoint(),
                     message: format!(
                         "track#{ti}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
                         track.net,
@@ -376,9 +376,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 continue;
             }
             let req = board.effective_clearance(Some(track.net), Some(via.net)).0 as f64;
-            let (center_dist, loc) =
-                point_to_segment_distance_nm(via.position, track.start, track.end);
-            let actual = center_dist - half_nm(track.width) - half_nm(via.diameter);
+            let cp = point_to_segment_closest_nm(via.position, track.segment());
+            let actual = cp.distance_nm - track.width.half_f64() - via.diameter.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
                     kind: ViolationKind::Clearance {
@@ -388,7 +387,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                         item_a: format!("track#{ti}({})", track.net),
                         item_b: format!("via#{vi}({})", via.net),
                     },
-                    location: loc,
+                    location: cp.midpoint(),
                     message: format!(
                         "track#{ti}({}) / via#{vi}({}) clearance {:.3}mm < {:.3}mm on {}",
                         track.net,
@@ -419,15 +418,15 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                         .iter()
                         .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
                 {
-                    let (pad_to_center, loc) = pad_to_point_distance_nm(pad, via.position);
-                    if pad_to_center + CLEARANCE_EPS_NM < half_nm(via.diameter) {
+                    let cp = point_to_pad_closest_nm(via.position, pad);
+                    if cp.distance_nm + CLEARANCE_EPS_NM < via.diameter.half_f64() {
                         violations.push(DrcViolation {
                             kind: ViolationKind::ViaInPad {
                                 layer: shared_layer,
                                 pad: pad.name.clone(),
                                 via: format!("via#{vi}({})", via.net),
                             },
-                            location: loc,
+                            location: cp.midpoint(),
                             message: format!(
                                 "via#{vi}({}) overlaps same-net SMD pad {} on {} (allow_via_in_pad=false)",
                                 via.net, pad.name, shared_layer
@@ -442,8 +441,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
             {
                 let req = board.effective_clearance(Some(via.net), pad.net).0 as f64;
-                let (pad_to_center, loc) = pad_to_point_distance_nm(pad, via.position);
-                let actual = pad_to_center - half_nm(via.diameter);
+                let cp = point_to_pad_closest_nm(via.position, pad);
+                let actual = cp.distance_nm - via.diameter.half_f64();
                 if actual + CLEARANCE_EPS_NM < req {
                     violations.push(DrcViolation {
                         kind: ViolationKind::Clearance {
@@ -453,7 +452,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                             item_a: format!("via#{vi}({})", via.net),
                             item_b: format!("pad({})", pad.name),
                         },
-                        location: loc,
+                        location: cp.midpoint(),
                         message: format!(
                             "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
                             via.net,
@@ -473,7 +472,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             }
             if via.net == other.net {
                 let center_dist = via.position.distance_nm(other.position);
-                let min_drill_sep = half_nm(via.drill) + half_nm(other.drill);
+                let min_drill_sep = via.drill.half_f64() + other.drill.half_f64();
                 if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
                     let loc = Point::nm(
                         via.position.x.0 + (other.position.x.0 - via.position.x.0) / 2,
@@ -504,7 +503,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             {
                 let req = board.effective_clearance(Some(via.net), Some(other.net)).0 as f64;
                 let center_dist = via.position.distance_nm(other.position);
-                let actual = center_dist - half_nm(via.diameter) - half_nm(other.diameter);
+                let actual = center_dist - via.diameter.half_f64() - other.diameter.half_f64();
                 if actual + CLEARANCE_EPS_NM < req {
                     let loc = Point::nm(
                         via.position.x.0 + (other.position.x.0 - via.position.x.0) / 2,

@@ -123,12 +123,12 @@ impl PadShape {
     /// Approximate outer radius (used for fast bounding checks).
     pub fn bounding_radius_nm(&self) -> f64 {
         match *self {
-            Self::Circle { diameter } => diameter.0 as f64 / 2.0,
+            Self::Circle { diameter } => diameter.half_f64(),
             Self::Rect { width, height }
             | Self::Oval { width, height }
             | Self::RoundRect { width, height, .. } => {
-                let hw = width.0 as f64 / 2.0;
-                let hh = height.0 as f64 / 2.0;
+                let hw = width.half_f64();
+                let hh = height.half_f64();
                 (hw * hw + hh * hh).sqrt()
             }
         }
