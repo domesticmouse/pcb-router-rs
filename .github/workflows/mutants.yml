@@ -39,6 +39,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Install cargo-mutants
         uses: taiki-e/install-action@v2
         with:
@@ -128,6 +131,9 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-mutants
         uses: taiki-e/install-action@v2

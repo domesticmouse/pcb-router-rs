@@ -8,7 +8,7 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 | :--- | :--- |
 | `crates/pcb-core` | Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, and the pluggable `Router` trait (`Send + Sync`, FFI-friendly owned types). |
 | `crates/pcb-drc` | Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), ratsnest generation, and routing metrics. |
-| `crates/pcb-io` | Zero-dependency KiCad 6–10 `.kicad_pcb` and `.kicad_pro` importer (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours). |
+| `crates/pcb-io` | KiCad 6–10 `.kicad_pcb` and `.kicad_pro` importer (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours). |
 | `crates/pcb-svg` | Standalone dark-theme SVG renderer for boards, non-rectangular outlines/cutouts, filled copper pours, per-layer copper, pads, vias, ratsnest, engine debug overlays, and interactive DRC violation callouts. |
 | `crates/pcb-harness` | Reusable TDD scenario ladder (9 canonical scenarios), `.kicad_pcb` fixture loader & reference-comparison runner (`fixtures/kicad/`), DRC assertion helpers, and SVG + HTML gallery emitter. |
 | `crates/pcb-router-grid` | First routing engine: multi-layer octilinear (0°/45°/90°) A\* with PathFinder negotiated congestion, Euclidean clearance halos, MST multi-pin routing, and collinear track merging. |
@@ -20,6 +20,16 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 - `crates/pcb-router-topo` — Topological / rubber-band router over Constrained Delaunay Triangulation.
 - Specctra `.dsn`/`.ses` interchange in `crates/pcb-io`.
 - `crates/pcb-py` — Python bindings via PyO3 + maturin.
+
+### Dependency Policy
+
+External crates are welcome where they remove maintenance burden, prevent format/parsing edge-case bugs, or avoid reimplementing complex algorithms:
+
+- **`pcb-core`:** Keep minimal (e.g., `thiserror`, optional `serde` behind a feature flag) so FFI and downstream embedding stay light; keep exact `i64`/`i128` nanometer geometry custom.
+- **I/O, harness, & CLI (`pcb-io`, `pcb-harness`, `pcb-bench`):** Prefer standard ecosystem crates (`serde`/`serde_json`, `clap`, `thiserror`, `winnow`, `rayon`) over hand-rolled parsers, serializers, and CLI loops.
+- **Router engines (`pcb-router-*`):** Adopt focused crates where they save substantial complexity or improve hot-path performance (e.g., `rustc-hash`, `bitflags`, `spade`, `rstar`, `i_overlay`).
+- **`[dev-dependencies]`:** Open for testing and benchmarking ergonomics (e.g., `proptest`, `divan`/`criterion`).
+- **Workspace hygiene:** Pin shared versions in `[workspace.dependencies]` in root `Cargo.toml`, keep `unsafe_code = "forbid"` on workspace crates, and pass `--locked` in CI.
 
 ## Running Tests & Generating the Evidence Site
 

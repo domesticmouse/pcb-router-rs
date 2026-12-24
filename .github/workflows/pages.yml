@@ -28,6 +28,9 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
