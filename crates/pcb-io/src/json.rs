@@ -155,7 +155,7 @@ impl<'a> Parser<'a> {
                 b'A'..=b'F' => b - b'A' + 10,
                 _ => return Err(self.err("invalid \\u hex digits")),
             };
-            code = (code << 4) | u16::from(digit);
+            code = (code << 4) + u16::from(digit);
         }
         self.pos += 4;
         Ok(code)
@@ -383,9 +383,12 @@ mod tests {
         assert!(parse_json(&nested_objects(MAX_DEPTH, "1")).is_ok());
 
         let err = parse_json(&nested_objects(MAX_DEPTH, "{}")).unwrap_err();
+        assert_eq!(err.offset, 5 * MAX_DEPTH);
         assert!(err.message.contains("depth"), "unexpected error: {err}");
 
-        assert!(parse_json(&nested_objects(MAX_DEPTH + 1, "1")).is_err());
+        let err = parse_json(&nested_objects(MAX_DEPTH + 1, "1")).unwrap_err();
+        assert_eq!(err.offset, 5 * MAX_DEPTH);
+        assert!(err.message.contains("depth"), "unexpected error: {err}");
     }
 
     #[test]
@@ -406,16 +409,18 @@ mod tests {
         let exact = format!("{open}0{close_rev}");
         assert!(parse_json(&exact).is_ok());
 
-        let too_deep_arr = format!("{open}[]{close_rev}");
-        assert!(parse_json(&too_deep_arr).is_err());
+        let err = parse_json(&format!("{open}[]{close_rev}")).unwrap_err();
+        assert!(err.message.contains("depth"), "unexpected error: {err}");
 
-        let too_deep_obj = format!("{open}{{}}{close_rev}");
-        assert!(parse_json(&too_deep_obj).is_err());
+        let err = parse_json(&format!("{open}{{}}{close_rev}")).unwrap_err();
+        assert!(err.message.contains("depth"), "unexpected error: {err}");
 
         // Sibling subtrees each reaching MAX_DEPTH do not accumulate depth.
-        let branch = nested_arrays(MAX_DEPTH - 1, "0");
-        let siblings = format!("[{branch},{branch}]");
-        assert!(parse_json(&siblings).is_ok());
+        let arr_branch = nested_arrays(MAX_DEPTH - 1, "0");
+        assert!(parse_json(&format!("[{arr_branch},{arr_branch}]")).is_ok());
+
+        let obj_branch = nested_objects(MAX_DEPTH - 1, "0");
+        assert!(parse_json(&format!(r#"{{"x":{obj_branch},"y":{obj_branch}}}"#)).is_ok());
     }
 
     #[test]
@@ -447,41 +452,45 @@ mod tests {
     #[test]
     fn rejects_invalid_and_unpaired_surrogates() {
         let invalid_cases = [
-            // Unpaired high surrogate followed by ordinary characters.
-            r#""\uD83Dabc""#,
-            // High surrogate at end of string.
-            r#""\uD83D""#,
-            // High surrogate at end of input (unterminated).
-            r#""\uD83D"#,
+            // Unpaired high surrogate followed by ordinary characters or multi-byte UTF-8.
+            (r#""\uD83Dabc""#, "unpaired high surrogate"),
+            (r#""\uD83D😀""#, "unpaired high surrogate"),
+            // High surrogate at end of string or end of input.
+            (r#""\uD83D""#, "unpaired high surrogate"),
+            (r#""\uD83D"#, "unpaired high surrogate"),
             // High surrogate followed by non-low-surrogate \uXXXX (BMP, high surrogate, boundary).
-            r#""\uD83D\u0041""#,
-            r#""\uD83D\uD83D\uDE00""#,
-            r#""\uD83D\uDBFF""#,
-            r#""\uD83D\uE000""#,
+            (r#""\uD83D\u0041""#, "expected low surrogate"),
+            (r#""\uD83D\uD83D\uDE00""#, "expected low surrogate"),
+            (r#""\uD83D\uDBFF""#, "expected low surrogate"),
+            (r#""\uD83D\uE000""#, "expected low surrogate"),
             // High surrogate followed by backslash that is not \u.
-            r#""\uD83D\n""#,
-            r#""\uD83D\\uDE00""#,
-            r#""\uD83D\"#,
+            (r#""\uD83D\n""#, "unpaired high surrogate"),
+            (r#""\uD83D\\uDE00""#, "unpaired high surrogate"),
+            (r#""\uD83D\"#, "unpaired high surrogate"),
             // High surrogate followed by truncated or invalid \u escape.
-            r#""\uD83D\u""#,
-            r#""\uD83D\uDE""#,
-            r#""\uD83D\uDE0""#,
-            r#""\uD83D\uZZZZ""#,
+            (r#""\uD83D\u"#, "incomplete \\u escape"),
+            (r#""\uD83D\u""#, "incomplete \\u escape"),
+            (r#""\uD83D\uDE""#, "incomplete \\u escape"),
+            (r#""\uD83D\uDE0""#, "invalid \\u hex digits"),
+            (r#""\uD83D\uZZZZ""#, "invalid \\u hex digits"),
             // Lone low surrogates (boundaries and middle) and reversed pair.
-            r#""\uDC00""#,
-            r#""\uDE00""#,
-            r#""\uDFFF""#,
-            r#""\uDE00\uD83D""#,
+            (r#""\uDC00""#, "lone low surrogate"),
+            (r#""\uDE00""#, "lone low surrogate"),
+            (r#""\uDFFF""#, "lone low surrogate"),
+            (r#""\uDE00\uD83D""#, "lone low surrogate"),
             // Lone surrogate in object key.
-            r#"{"\uD83D": 1}"#,
-            // Leading '+' must not be accepted as a hex digit.
-            r#""\u+041""#,
+            (r#"{"\uD83D": 1}"#, "unpaired high surrogate"),
+            // Leading '+' or multi-byte UTF-8 must not be accepted in \uXXXX.
+            (r#""\u+041""#, "invalid \\u hex digits"),
+            (r#""\u0é0""#, "invalid \\u hex digits"),
         ];
 
-        for case in invalid_cases {
+        for (case, expected_substr) in invalid_cases {
+            let err = parse_json(case)
+                .expect_err(&format!("expected error for invalid JSON string: {case}"));
             assert!(
-                parse_json(case).is_err(),
-                "expected error for invalid JSON string: {case}"
+                err.message.contains(expected_substr),
+                "case {case}: expected message containing {expected_substr:?}, got {err}"
             );
         }
     }
