@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use pcb_core::geom::orient2d;
-use pcb_core::{Board, NetId, Nm, Point, Polygon, Rect, Segment};
+use pcb_core::{Board, LayerId, NetId, Nm, Point, Polygon, Rect, Segment};
 
 /// Maximum entries stored in a single `AabbTree` leaf before median splitting.
 const LEAF_SIZE: usize = 16;
@@ -106,6 +106,19 @@ impl NetIndex {
     #[inline]
     pub(crate) fn excess_clearance(&self, id: Option<NetId>) -> Nm {
         Nm((self.clearance(id).0 - self.base_clearance.0).max(0))
+    }
+
+    /// Effective minimum clearance for a filled zone on `net` with optional per-zone override.
+    #[inline]
+    pub(crate) fn zone_clearance(&self, net: NetId, zone_clearance: Option<Nm>) -> Nm {
+        let base = self.clearance(Some(net));
+        zone_clearance.map_or(base, |zc| base.max(zc))
+    }
+
+    /// Excess clearance above `board.rules.clearance` for a filled zone.
+    #[inline]
+    pub(crate) fn zone_excess_clearance(&self, net: NetId, zone_clearance: Option<Nm>) -> Nm {
+        Nm((self.zone_clearance(net, zone_clearance).0 - self.base_clearance.0).max(0))
     }
 }
 
@@ -344,6 +357,11 @@ impl<'a> IndexedPolygon<'a> {
     }
 
     #[inline]
+    pub(crate) fn is_indexed(&self) -> bool {
+        self.edge_tree.is_some()
+    }
+
+    #[inline]
     fn edge(&self, idx: usize) -> Segment {
         let verts = &self.poly.vertices;
         let next = if idx + 1 == verts.len() { 0 } else { idx + 1 };
@@ -434,6 +452,19 @@ impl<'a> IndexedPolygon<'a> {
             ControlFlow::Continue(())
         }
     }
+}
+
+/// Pre-indexed valid filled-zone polygon island shared across DRC phases and connectivity.
+pub(crate) struct IndexedZonePoly<'a> {
+    pub(crate) zone_idx: usize,
+    pub(crate) poly_idx: usize,
+    pub(crate) net: NetId,
+    pub(crate) layer: LayerId,
+    pub(crate) layer_slot: u16,
+    pub(crate) clearance: Option<Nm>,
+    pub(crate) poly: &'a Polygon,
+    pub(crate) indexed: IndexedPolygon<'a>,
+    pub(crate) bbox: Rect,
 }
 
 /// Evaluate one polygon edge for exact `+X` ray-casting and collinear boundary membership.
