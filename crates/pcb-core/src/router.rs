@@ -25,7 +25,7 @@ impl std::error::Error for RouteError {}
 
 impl From<BoardValidationError> for RouteError {
     fn from(err: BoardValidationError) -> Self {
-        Self::InvalidBoard(err.0)
+        Self::InvalidBoard(err.to_string())
     }
 }
 
@@ -39,4 +39,21 @@ pub trait Router: Send + Sync {
 
     /// Route all nets on `board`, returning tracks, vias, stats, and optional debug overlays.
     fn route(&self, board: &Board) -> Result<RouteOutput, RouteError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_error_from_board_validation_error_does_not_double_prefix() {
+        let validation_err = BoardValidationError::EmptyLayers;
+        let validation_msg = validation_err.to_string();
+        assert!(!validation_msg.starts_with("invalid board:"));
+
+        let route_err = RouteError::from(validation_err);
+        let route_msg = route_err.to_string();
+        assert_eq!(route_msg, format!("invalid board: {validation_msg}"));
+        assert!(!route_msg.contains("invalid board: invalid board:"));
+    }
 }
