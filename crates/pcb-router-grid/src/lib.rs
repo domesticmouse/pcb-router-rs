@@ -2588,9 +2588,12 @@ mod tests {
         assert!(matches!(err, RouteError::Unsupported(_)));
         assert_eq!(cells[1], u16::MAX);
 
-        // 2. Mid-ring overflow during `begin_net` (track ring and via ring) rolls back cleanly.
+        // 2. Mid-ring overflow during `begin_net` (track ring, via ring, and neckdown+high-clr
+        // via ring) as well as `route_net` propagation roll back cleanly.
         let mut b = Board::builder("overflow_test", Rect::from_mm(0.0, 0.0, 12.0, 10.0)).layers(2);
         let n_wide = b.add_net_with_rules("WIDE", Some(Nm::from_um(600)), Some(Nm::from_um(500)));
+        let n_neck_hi =
+            b.add_net_with_rules("NECK_HI", Some(Nm::from_um(120)), Some(Nm::from_um(500)));
         let n_foreign = b.add_net("FOREIGN");
         b.add_smd_circle_pad(
             "W1",
@@ -2605,6 +2608,20 @@ mod tests {
             Nm::from_mm(0.8),
             LayerId(0),
             Some(n_wide),
+        );
+        b.add_smd_circle_pad(
+            "NH1",
+            Point::mm(2.5, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_neck_hi),
+        );
+        b.add_smd_circle_pad(
+            "NH2",
+            Point::mm(9.5, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_neck_hi),
         );
         b.add_smd_circle_pad(
             "F1",
@@ -2633,8 +2650,9 @@ mod tests {
             "expected multi-cell override rings"
         );
 
-        // Trigger mid-ring overflow on track ring.
+        // Trigger mid-ring overflow on track ring (both `begin_net` and `route_net`).
         let target_track_cell = track_ring_cells[track_ring_cells.len() / 2];
+        let orig_track_val = engine.pad_obstacles.pad_occ_track[target_track_cell];
         engine.pad_obstacles.pad_occ_track[target_track_cell] = u16::MAX;
         let snap_track = engine.pad_obstacles.pad_occ_track.clone();
         let snap_via = engine.pad_obstacles.pad_occ_via.clone();
@@ -2648,9 +2666,17 @@ mod tests {
         assert!(engine.pad_obstacles.temp_override_track.is_empty());
         assert!(engine.pad_obstacles.temp_override_via.is_empty());
 
+        let err = engine
+            .route_net(n_wide, 400)
+            .expect_err("expected route_net to propagate mid-ring overflow");
+        assert!(matches!(err, RouteError::Unsupported(_)));
+        assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track);
+        assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via);
+
         // Restore cell and trigger mid-ring overflow on via ring.
-        engine.pad_obstacles.pad_occ_track[target_track_cell] = 0;
+        engine.pad_obstacles.pad_occ_track[target_track_cell] = orig_track_val;
         let target_via_cell = via_ring_cells[via_ring_cells.len() / 2];
+        let orig_via_val = engine.pad_obstacles.pad_occ_via[target_via_cell];
         engine.pad_obstacles.pad_occ_via[target_via_cell] = u16::MAX;
         let snap_track2 = engine.pad_obstacles.pad_occ_track.clone();
         let snap_via2 = engine.pad_obstacles.pad_occ_via.clone();
@@ -2664,8 +2690,34 @@ mod tests {
         assert!(engine.pad_obstacles.temp_override_track.is_empty());
         assert!(engine.pad_obstacles.temp_override_via.is_empty());
 
+        // Restore cell and trigger mid-via-ring overflow in neckdown + higher-clearance branch.
+        engine.pad_obstacles.pad_occ_via[target_via_cell] = orig_via_val;
+        engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n_neck_hi)
+            .expect("probe neck_hi begin_net");
+        let neck_via_ring = engine.pad_obstacles.temp_override_via.clone();
+        engine.pad_obstacles.end_net(engine.geom, &board, n_neck_hi);
+        assert!(
+            neck_via_ring.len() >= 2,
+            "expected multi-cell neckdown via override ring"
+        );
+        let neck_target_cell = neck_via_ring[neck_via_ring.len() / 2];
+        let orig_neck_via = engine.pad_obstacles.pad_occ_via[neck_target_cell];
+        engine.pad_obstacles.pad_occ_via[neck_target_cell] = u16::MAX;
+        let snap_track_nh = engine.pad_obstacles.pad_occ_track.clone();
+        let snap_via_nh = engine.pad_obstacles.pad_occ_via.clone();
+        let err = engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n_neck_hi)
+            .expect_err("expected neckdown mid-via-ring overflow");
+        assert!(matches!(err, RouteError::Unsupported(_)));
+        assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track_nh);
+        assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via_nh);
+        assert!(engine.pad_obstacles.temp_override_via.is_empty());
+        engine.pad_obstacles.pad_occ_via[neck_target_cell] = orig_neck_via;
+
         // 3. Mid-halo overflow during `stamp_temp_via_halo` rolls back cleanly via `end_net`.
-        engine.pad_obstacles.pad_occ_via[target_via_cell] = 0;
         assert!(
             engine.halo_via_drill.len() >= 2,
             "expected multi-cell via drill halo"
