@@ -504,6 +504,23 @@ fn render_metrics_json(
     j
 }
 
+fn write_engine_filter_bar(html: &mut String, runs: &[EngineRun]) {
+    let _ = writeln!(
+        html,
+        r#"    <div class="filter-bar" role="group" aria-label="Filter routing engines">
+      <button type="button" class="filter-btn" data-engine="all" aria-pressed="true">All engines</button>"#
+    );
+    for run in runs {
+        let _ = writeln!(
+            html,
+            r#"      <button type="button" class="filter-btn" data-engine="{slug}" aria-pressed="false">{name}</button>"#,
+            slug = escape_html(&run.slug),
+            name = escape_html(&run.report.router_name),
+        );
+    }
+    let _ = writeln!(html, "    </div>");
+}
+
 fn render_dashboard_html(
     args: &CliArgs,
     generated_at: &str,
@@ -985,19 +1002,9 @@ fn render_dashboard_html(
         let _ = writeln!(
             html,
             r#"  <section aria-labelledby="visual-heading">
-    <h2 id="visual-heading">Visual Evidence (Click any board to zoom)</h2>
-    <div class="filter-bar" role="group" aria-label="Filter routing engines">
-      <button type="button" class="filter-btn" data-engine="all" aria-pressed="true">All engines</button>"#
+    <h2 id="visual-heading">Visual Evidence (Click any board to zoom)</h2>"#
         );
-        for run in runs {
-            let _ = writeln!(
-                html,
-                r#"      <button type="button" class="filter-btn" data-engine="{slug}" aria-pressed="false">{name}</button>"#,
-                slug = escape_html(&run.slug),
-                name = escape_html(&run.report.router_name),
-            );
-        }
-        let _ = writeln!(html, "    </div>");
+        write_engine_filter_bar(&mut html, runs);
 
         for (si, sc) in scenarios_list.iter().enumerate() {
             let _ = writeln!(
@@ -1187,20 +1194,7 @@ fn render_dashboard_html(
         let _ = writeln!(html, "        </tbody>\n      </table>\n    </div>");
 
         if scenarios_list.is_empty() {
-            let _ = writeln!(
-                html,
-                r#"    <div class="filter-bar" role="group" aria-label="Filter routing engines">
-      <button type="button" class="filter-btn" data-engine="all" aria-pressed="true">All engines</button>"#
-            );
-            for run in runs {
-                let _ = writeln!(
-                    html,
-                    r#"      <button type="button" class="filter-btn" data-engine="{slug}" aria-pressed="false">{name}</button>"#,
-                    slug = escape_html(&run.slug),
-                    name = escape_html(&run.report.router_name),
-                );
-            }
-            let _ = writeln!(html, "    </div>");
+            write_engine_filter_bar(&mut html, runs);
         }
 
         // Side-by-side SVGs per KiCad fixture (reference + each engine)
@@ -1696,31 +1690,27 @@ mod tests {
         report.outcomes[0].drc_elapsed_ms = 0.75;
         report.outcomes[0].stats.estimated_heap_bytes = Some(4_194_304);
 
-        let mut fx_report = run_kicad_suite(&NaiveStraightRouter, &[fixture.clone()], &cfg);
+        let mut fx_report =
+            run_kicad_suite(&NaiveStraightRouter, std::slice::from_ref(&fixture), &cfg);
         fx_report.outcomes[0].drc_elapsed_ms = 1.85;
         fx_report.outcomes[0].reference_drc_elapsed_ms = 3.21;
         fx_report.outcomes[0].stats.estimated_heap_bytes = None;
 
-        let run = EngineRun {
+        let mut runs = vec![EngineRun {
             slug: "naive-straight".into(),
             tagline: "baseline",
             is_baseline: true,
             report,
             fixture_report: fx_report,
-        };
+        }];
 
         let mut args = parse_args_from([
             "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
         ])
         .unwrap();
-        let json_no_svg = render_metrics_json(
-            &args,
-            "2026-01-01T00:00:00Z",
-            &sc,
-            &[fixture.clone()],
-            &[run],
-        );
+        let fx_slice = std::slice::from_ref(&fixture);
 
+        let json_no_svg = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
         assert!(json_no_svg.contains("\"total_drc_elapsed_ms\": 0.750"));
         assert!(json_no_svg.contains(
             "\"drc_elapsed_ms\": 0.750, \"estimated_heap_bytes\": 4194304, \"svg\": null"
@@ -1732,27 +1722,11 @@ mod tests {
             )
         );
 
-        // Re-check HTML output with both write_svgs = false and write_svgs = true.
-        let mut report2 = run_suite(&NaiveStraightRouter, &sc, &cfg);
-        report2.outcomes[0].drc_elapsed_ms = 0.75;
-        report2.outcomes[0].stats.estimated_heap_bytes = Some(4_194_304);
-        let mut fx_report2 = run_kicad_suite(&NaiveStraightRouter, &[fixture.clone()], &cfg);
-        fx_report2.outcomes[0].drc_elapsed_ms = 1.85;
-        fx_report2.outcomes[0].stats.estimated_heap_bytes = Some(7_864_320);
-        let run2 = EngineRun {
-            slug: "naive-straight".into(),
-            tagline: "baseline",
-            is_baseline: true,
-            report: report2,
-            fixture_report: fx_report2,
-        };
-        let html_no_svg = render_dashboard_html(
-            &args,
-            "2026-01-01T00:00:00Z",
-            &sc,
-            &[fixture.clone()],
-            &[run2],
-        );
+        runs[0].fixture_report.outcomes[0]
+            .stats
+            .estimated_heap_bytes = Some(7_864_320);
+        let html_no_svg =
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
         assert!(html_no_svg.contains("Total DRC Time"));
         assert!(html_no_svg.contains("Peak Heap"));
         assert!(html_no_svg.contains("4.0 MiB"));
@@ -1761,16 +1735,25 @@ mod tests {
         assert!(html_no_svg.contains("drc 1.85ms"));
         assert!(!html_no_svg.contains(r#"class="svg-btn""#));
 
+        // --no-scenarios omits scenario tables while preserving KiCad section and filter bar.
+        let html_no_scenarios =
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &[], fx_slice, &runs);
+        assert!(!html_no_scenarios.contains(r#"id="engines-heading""#));
+        assert!(!html_no_scenarios.contains(r#"id="matrix-heading""#));
+        assert!(html_no_scenarios.contains(r#"id="kicad-heading""#));
+        assert!(html_no_scenarios.contains(r#"class="filter-bar""#));
+
+        // Default write_svgs = true emits SVG paths in JSON and zoom buttons in HTML.
         args.write_svgs = true;
-        let run3 = EngineRun {
-            slug: "naive-straight".into(),
-            tagline: "baseline",
-            is_baseline: true,
-            report: run_suite(&NaiveStraightRouter, &sc, &cfg),
-            fixture_report: run_kicad_suite(&NaiveStraightRouter, &[fixture.clone()], &cfg),
-        };
+        let json_with_svg =
+            render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        assert!(json_with_svg.contains("\"svg\": \"naive-straight/direct_two_pad.svg\""));
+        assert!(json_with_svg.contains("\"svg\": \"kicad-reference/sample_breakout.svg\""));
+        assert!(json_with_svg.contains("\"svg\": \"kicad/naive-straight/sample_breakout.svg\""));
+        assert!(json_with_svg.contains("\"estimated_heap_bytes\": 7864320"));
+
         let html_with_svg =
-            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[fixture], &[run3]);
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
         assert!(html_with_svg.contains(r#"class="svg-btn""#));
     }
 }
