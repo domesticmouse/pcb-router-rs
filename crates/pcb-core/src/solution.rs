@@ -44,6 +44,16 @@ impl Via {
         let hi = self.start_layer.max(self.end_layer);
         layer >= lo && layer <= hi
     }
+
+    /// Returns `true` if this via's **Via Span** shares at least one copper layer with `other`.
+    #[inline]
+    pub fn spans_overlap(&self, other: &Via) -> bool {
+        let self_lo = self.start_layer.min(self.end_layer);
+        let self_hi = self.start_layer.max(self.end_layer);
+        let other_lo = other.start_layer.min(other.end_layer);
+        let other_hi = other.start_layer.max(other.end_layer);
+        self_lo <= other_hi && other_lo <= self_hi
+    }
 }
 
 /// A filled copper pour / plane island belonging to a net on a copper layer.
@@ -173,6 +183,44 @@ mod tests {
             Segment::new(Point::mm(1.0, 2.0), Point::mm(4.0, 6.0))
         );
         assert!((t.segment().length_nm() - t.length_nm()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn via_spans_overlap_checks_inclusive_layer_ranges() {
+        let make_via = |start: u8, end: u8| Via {
+            net: NetId(1),
+            position: Point::mm(5.0, 5.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(start),
+            end_layer: LayerId(end),
+        };
+
+        // Disjoint blind/buried spans: L0..=L1 and L2..=L3
+        let top_blind = make_via(0, 1);
+        let bot_blind = make_via(2, 3);
+        assert!(!top_blind.spans_overlap(&bot_blind));
+        assert!(!bot_blind.spans_overlap(&top_blind));
+
+        // Boundary-sharing spans: L0..=L1 and L1..=L2
+        let mid_buried = make_via(1, 2);
+        assert!(top_blind.spans_overlap(&mid_buried));
+        assert!(mid_buried.spans_overlap(&top_blind));
+        assert!(mid_buried.spans_overlap(&bot_blind));
+        assert!(bot_blind.spans_overlap(&mid_buried));
+
+        // Reversed start_layer > end_layer still normalizes properly
+        let rev_top = make_via(1, 0);
+        let rev_bot = make_via(3, 2);
+        assert!(!rev_top.spans_overlap(&rev_bot));
+        assert!(rev_top.spans_overlap(&make_via(2, 1)));
+
+        // Through-via overlaps every sub-span
+        let through = make_via(0, 3);
+        assert!(through.spans_overlap(&top_blind));
+        assert!(through.spans_overlap(&mid_buried));
+        assert!(through.spans_overlap(&bot_blind));
+        assert!(through.spans_overlap(&through));
     }
 
     #[test]

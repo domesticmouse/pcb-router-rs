@@ -127,6 +127,58 @@ enum PadRotation {
     Arbitrary { cos: f64, sin: f64 },
 }
 
+impl PadRotation {
+    #[inline]
+    fn from_mdeg(mdeg: i32) -> Self {
+        match mdeg.rem_euclid(360_000) {
+            0 => Self::Rot0,
+            90_000 => Self::Rot90,
+            180_000 => Self::Rot180,
+            270_000 => Self::Rot270,
+            rem => {
+                let rad = (rem as f64) * PI / 180_000.0;
+                let (sin, cos) = rad.sin_cos();
+                Self::Arbitrary { cos, sin }
+            }
+        }
+    }
+
+    /// Rotate vector `v` by `+theta` (local -> world direction).
+    #[inline]
+    fn rotate(self, v: Vec2) -> Vec2 {
+        match self {
+            Self::Rot0 => v,
+            Self::Rot90 => Vec2::new(-v.y, v.x),
+            Self::Rot180 => Vec2::new(-v.x, -v.y),
+            Self::Rot270 => Vec2::new(v.y, -v.x),
+            Self::Arbitrary { cos, sin } => Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos),
+        }
+    }
+
+    /// Rotate vector `v` by `-theta` (world -> local direction).
+    #[inline]
+    fn unrotate(self, v: Vec2) -> Vec2 {
+        match self {
+            Self::Rot0 => v,
+            Self::Rot90 => Vec2::new(v.y, -v.x),
+            Self::Rot180 => Vec2::new(-v.x, -v.y),
+            Self::Rot270 => Vec2::new(-v.y, v.x),
+            Self::Arbitrary { cos, sin } => {
+                Vec2::new(v.x * cos + v.y * sin, -v.x * sin + v.y * cos)
+            }
+        }
+    }
+}
+
+#[inline]
+fn effective_rotation_mdeg(pad: &Pad) -> i32 {
+    if matches!(pad.shape, PadShape::Circle { .. }) {
+        0
+    } else {
+        pad.rotation_mdeg.rem_euclid(360_000)
+    }
+}
+
 /// Local coordinate frame of a pad (origin + rotation), using an exact integer
 /// axis-swap fast path for cardinal angles (`0°`, `90°`, `180°`, `270°`) and a
 /// single `(sin, cos)` pair for arbitrary rotations.
@@ -139,24 +191,9 @@ struct PadFrame {
 impl PadFrame {
     #[inline]
     fn for_pad(pad: &Pad) -> Self {
-        let rot = if matches!(pad.shape, PadShape::Circle { .. }) {
-            PadRotation::Rot0
-        } else {
-            match pad.rotation_mdeg.rem_euclid(360_000) {
-                0 => PadRotation::Rot0,
-                90_000 => PadRotation::Rot90,
-                180_000 => PadRotation::Rot180,
-                270_000 => PadRotation::Rot270,
-                mdeg => {
-                    let rad = (mdeg as f64) * PI / 180_000.0;
-                    let (sin, cos) = rad.sin_cos();
-                    PadRotation::Arbitrary { cos, sin }
-                }
-            }
-        };
         Self {
             origin: pad.position,
-            rot,
+            rot: PadRotation::from_mdeg(effective_rotation_mdeg(pad)),
         }
     }
 
@@ -165,31 +202,13 @@ impl PadFrame {
     fn world_to_local(self, p: Point) -> Vec2 {
         let dx = p.x.0 - self.origin.x.0;
         let dy = p.y.0 - self.origin.y.0;
-        match self.rot {
-            PadRotation::Rot0 => Vec2::new(dx as f64, dy as f64),
-            PadRotation::Rot90 => Vec2::new(dy as f64, -dx as f64),
-            PadRotation::Rot180 => Vec2::new(-dx as f64, -dy as f64),
-            PadRotation::Rot270 => Vec2::new(-dy as f64, dx as f64),
-            PadRotation::Arbitrary { cos, sin } => {
-                let fx = dx as f64;
-                let fy = dy as f64;
-                Vec2::new(fx * cos + fy * sin, -fx * sin + fy * cos)
-            }
-        }
+        self.rot.unrotate(Vec2::new(dx as f64, dy as f64))
     }
 
     /// Transform pad-local coordinates back to a rounded world `Point`.
     #[inline]
     fn local_to_world(self, local: Vec2) -> Point {
-        let world_offset = match self.rot {
-            PadRotation::Rot0 => local,
-            PadRotation::Rot90 => Vec2::new(-local.y, local.x),
-            PadRotation::Rot180 => Vec2::new(-local.x, -local.y),
-            PadRotation::Rot270 => Vec2::new(local.y, -local.x),
-            PadRotation::Arbitrary { cos, sin } => {
-                Vec2::new(local.x * cos - local.y * sin, local.x * sin + local.y * cos)
-            }
-        };
+        let world_offset = self.rot.rotate(local);
         Point::nm(
             (self.origin.x.0 as f64 + world_offset.x).round() as i64,
             (self.origin.y.0 as f64 + world_offset.y).round() as i64,
@@ -698,6 +717,294 @@ pub fn segment_to_pad_closest_nm(seg: Segment, pad: &Pad) -> ClosestPoints {
     );
     let world_a = frame.local_to_world(hit.local_a);
     hit.expand_to_world(frame, world_a, core.radius())
+}
+
+// ---------------------------------------------------------------------------
+// Pad <-> Pad
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn axis_interval_closest(ha: f64, cb: f64, hb: f64) -> (f64, f64) {
+    let b_min = cb - hb;
+    let b_max = cb + hb;
+    if b_min > ha {
+        (ha, b_min)
+    } else if b_max < -ha {
+        (-ha, b_max)
+    } else {
+        let mid = 0.5 * ((-ha).max(b_min) + ha.min(b_max));
+        (mid, mid)
+    }
+}
+
+/// Exact `f64` distance and closest core points between axis-aligned box
+/// `[-hx_a, hx_a] x [-hy_a, hy_a]` and oriented box `(center_b, rel_rot, hx_b, hy_b)`.
+fn box_to_box_f64(
+    hx_a: f64,
+    hy_a: f64,
+    center_b: Vec2,
+    rel_rot: PadRotation,
+    hx_b: f64,
+    hy_b: f64,
+) -> (f64, Vec2, Vec2) {
+    // Exact cardinal fast path when B is axis-aligned in A's local frame.
+    match rel_rot {
+        PadRotation::Rot0 | PadRotation::Rot180 => {
+            let (ax, bx) = axis_interval_closest(hx_a, center_b.x, hx_b);
+            let (ay, by) = axis_interval_closest(hy_a, center_b.y, hy_b);
+            let pa = Vec2::new(ax, ay);
+            let pb = Vec2::new(bx, by);
+            return (pa.sub(pb).len(), pa, pb);
+        }
+        PadRotation::Rot90 | PadRotation::Rot270 => {
+            let (ax, bx) = axis_interval_closest(hx_a, center_b.x, hy_b);
+            let (ay, by) = axis_interval_closest(hy_a, center_b.y, hx_b);
+            let pa = Vec2::new(ax, ay);
+            let pb = Vec2::new(bx, by);
+            return (pa.sub(pb).len(), pa, pb);
+        }
+        PadRotation::Arbitrary { .. } => {}
+    }
+
+    // Fast containment checks (also handle A strictly inside B or B strictly inside A).
+    if center_b.x.abs() <= hx_a && center_b.y.abs() <= hy_a {
+        return (0.0, center_b, center_b);
+    }
+    let orig_in_b = rel_rot.unrotate(Vec2::new(-center_b.x, -center_b.y));
+    if orig_in_b.x.abs() <= hx_b && orig_in_b.y.abs() <= hy_b {
+        let zero = Vec2::new(0.0, 0.0);
+        return (0.0, zero, zero);
+    }
+
+    let corners_a = [
+        Vec2::new(-hx_a, -hy_a),
+        Vec2::new(hx_a, -hy_a),
+        Vec2::new(hx_a, hy_a),
+        Vec2::new(-hx_a, hy_a),
+    ];
+    for ca in corners_a {
+        let in_b = rel_rot.unrotate(ca.sub(center_b));
+        if in_b.x.abs() <= hx_b && in_b.y.abs() <= hy_b {
+            return (0.0, ca, ca);
+        }
+    }
+
+    let corners_b = [
+        center_b.add(rel_rot.rotate(Vec2::new(-hx_b, -hy_b))),
+        center_b.add(rel_rot.rotate(Vec2::new(hx_b, -hy_b))),
+        center_b.add(rel_rot.rotate(Vec2::new(hx_b, hy_b))),
+        center_b.add(rel_rot.rotate(Vec2::new(-hx_b, hy_b))),
+    ];
+    let mut best = (f64::INFINITY, Vec2::new(0.0, 0.0), corners_b[0]);
+    for i in 0..4 {
+        let b1 = corners_b[i];
+        let b2 = corners_b[(i + 1) % 4];
+        let (d, pt_on_b, pt_on_a) = segment_to_local_box_f64(b1, b2, hx_a, hy_a);
+        if d < best.0 {
+            best = (d, pt_on_a, pt_on_b);
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Intermediate closest-point witness between two pad cores expressed in `frame`.
+#[derive(Copy, Clone, Debug)]
+struct PadCorePairClosest {
+    frame: PadFrame,
+    core_dist: f64,
+    local_a: Vec2,
+    local_b: Vec2,
+    radius_a: f64,
+    radius_b: f64,
+}
+
+impl PadCorePairClosest {
+    #[inline]
+    fn swapped(self) -> Self {
+        Self {
+            frame: self.frame,
+            core_dist: self.core_dist,
+            local_a: self.local_b,
+            local_b: self.local_a,
+            radius_a: self.radius_b,
+            radius_b: self.radius_a,
+        }
+    }
+
+    #[inline]
+    fn distance_nm(self) -> f64 {
+        (self.core_dist - (self.radius_a + self.radius_b)).max(0.0)
+    }
+
+    #[inline]
+    fn expand_to_world(self) -> ClosestPoints {
+        let r_sum = self.radius_a + self.radius_b;
+        if self.core_dist <= r_sum {
+            let shared = if self.core_dist > 0.0 {
+                let t_lo = (self.core_dist - self.radius_b).max(0.0);
+                let t_hi = self.core_dist.min(self.radius_a);
+                let t = 0.5 * (t_lo + t_hi);
+                self.local_a
+                    .add(self.local_b.sub(self.local_a).scale(t / self.core_dist))
+            } else {
+                self.local_a
+            };
+            let pt = self.frame.local_to_world(shared);
+            return ClosestPoints {
+                distance_nm: 0.0,
+                point_a: pt,
+                point_b: pt,
+            };
+        }
+
+        let delta = self.local_b.sub(self.local_a);
+        let edge_a = if self.radius_a > 0.0 {
+            self.local_a
+                .add(delta.scale(self.radius_a / self.core_dist))
+        } else {
+            self.local_a
+        };
+        let edge_b = if self.radius_b > 0.0 {
+            self.local_b
+                .sub(delta.scale(self.radius_b / self.core_dist))
+        } else {
+            self.local_b
+        };
+        ClosestPoints {
+            distance_nm: self.core_dist - r_sum,
+            point_a: self.frame.local_to_world(edge_a),
+            point_b: self.frame.local_to_world(edge_b),
+        }
+    }
+}
+
+fn pad_to_pad_core_closest(a: &Pad, b: &Pad) -> PadCorePairClosest {
+    let core_a = PadCore::from_shape(a.shape);
+    let core_b = PadCore::from_shape(b.shape);
+    match (core_a, core_b) {
+        (PadCore::Point { radius: ra }, PadCore::Point { radius: rb }) => {
+            let frame = PadFrame::for_pad(a);
+            let cb = frame.world_to_local(b.position);
+            PadCorePairClosest {
+                frame,
+                core_dist: cb.len(),
+                local_a: Vec2::new(0.0, 0.0),
+                local_b: cb,
+                radius_a: ra,
+                radius_b: rb,
+            }
+        }
+        (PadCore::Capsule { .. } | PadCore::Box { .. }, PadCore::Point { radius: rb }) => {
+            let frame = PadFrame::for_pad(a);
+            let cb = frame.world_to_local(b.position);
+            let hit = core_a.closest_to_point(cb);
+            PadCorePairClosest {
+                frame,
+                core_dist: hit.core_dist,
+                local_a: hit.local_core,
+                local_b: cb,
+                radius_a: core_a.radius(),
+                radius_b: rb,
+            }
+        }
+        (PadCore::Point { .. }, PadCore::Capsule { .. } | PadCore::Box { .. }) => {
+            pad_to_pad_core_closest(b, a).swapped()
+        }
+        (
+            PadCore::Capsule {
+                a: a1,
+                b: a2,
+                radius: ra,
+            },
+            PadCore::Capsule {
+                a: b1,
+                b: b2,
+                radius: rb,
+            },
+        ) => {
+            let frame = PadFrame::for_pad(a);
+            let cb = frame.world_to_local(b.position);
+            let rel_rot =
+                PadRotation::from_mdeg(effective_rotation_mdeg(b) - effective_rotation_mdeg(a));
+            let tb1 = cb.add(rel_rot.rotate(b1));
+            let tb2 = cb.add(rel_rot.rotate(b2));
+            let (core_dist, local_a, local_b) = segment_to_segment_f64(a1, a2, tb1, tb2);
+            PadCorePairClosest {
+                frame,
+                core_dist,
+                local_a,
+                local_b,
+                radius_a: ra,
+                radius_b: rb,
+            }
+        }
+        (
+            PadCore::Box { hx, hy, radius: ra },
+            PadCore::Capsule {
+                a: b1,
+                b: b2,
+                radius: rb,
+            },
+        ) => {
+            let frame = PadFrame::for_pad(a);
+            let cb = frame.world_to_local(b.position);
+            let rel_rot =
+                PadRotation::from_mdeg(effective_rotation_mdeg(b) - effective_rotation_mdeg(a));
+            let tb1 = cb.add(rel_rot.rotate(b1));
+            let tb2 = cb.add(rel_rot.rotate(b2));
+            let (core_dist, local_b, local_a) = segment_to_local_box_f64(tb1, tb2, hx, hy);
+            PadCorePairClosest {
+                frame,
+                core_dist,
+                local_a,
+                local_b,
+                radius_a: ra,
+                radius_b: rb,
+            }
+        }
+        (PadCore::Capsule { .. }, PadCore::Box { .. }) => pad_to_pad_core_closest(b, a).swapped(),
+        (
+            PadCore::Box {
+                hx: hx_a,
+                hy: hy_a,
+                radius: ra,
+            },
+            PadCore::Box {
+                hx: hx_b,
+                hy: hy_b,
+                radius: rb,
+            },
+        ) => {
+            let frame = PadFrame::for_pad(a);
+            let cb = frame.world_to_local(b.position);
+            let rel_rot =
+                PadRotation::from_mdeg(effective_rotation_mdeg(b) - effective_rotation_mdeg(a));
+            let (core_dist, local_a, local_b) = box_to_box_f64(hx_a, hy_a, cb, rel_rot, hx_b, hy_b);
+            PadCorePairClosest {
+                frame,
+                core_dist,
+                local_a,
+                local_b,
+                radius_a: ra,
+                radius_b: rb,
+            }
+        }
+    }
+}
+
+/// Edge-to-edge copper distance in nanometers between pads `a` and `b`
+/// (0.0 if touching or overlapping).
+pub fn pad_to_pad_distance_nm(a: &Pad, b: &Pad) -> f64 {
+    pad_to_pad_core_closest(a, b).distance_nm()
+}
+
+/// Closest points between pad `a`'s copper boundary (`point_a`) and pad `b`'s copper boundary
+/// (`point_b`), or a shared contact/interior point when `distance_nm == 0.0`.
+pub fn pad_to_pad_closest_nm(a: &Pad, b: &Pad) -> ClosestPoints {
+    pad_to_pad_core_closest(a, b).expand_to_world()
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,5 +1858,295 @@ mod tests {
             assert_eq!(cp_s.distance_nm, 0.0);
             assert_eq!(cp_s.point_a, cp_s.point_b);
         }
+    }
+
+    fn assert_pad_pair_invariants(a: &Pad, b: &Pad) -> ClosestPoints {
+        let d_ab = pad_to_pad_distance_nm(a, b);
+        let d_ba = pad_to_pad_distance_nm(b, a);
+        assert!(
+            (d_ab - d_ba).abs() < 1e-6,
+            "asymmetric pad_to_pad_distance_nm: ab={d_ab}, ba={d_ba}"
+        );
+
+        let cp_ab = pad_to_pad_closest_nm(a, b);
+        assert_parity(d_ab, cp_ab);
+        let cp_ba = pad_to_pad_closest_nm(b, a);
+        assert_parity(d_ba, cp_ba);
+
+        // Witness points must lie on/inside their respective pads (within 1 nm integer rounding).
+        let da = point_to_pad_distance_nm(cp_ab.point_a, a);
+        let db = point_to_pad_distance_nm(cp_ab.point_b, b);
+        assert!(da <= 1.0, "point_a not on pad a: dist={da}");
+        assert!(db <= 1.0, "point_b not on pad b: dist={db}");
+
+        let da_rev = point_to_pad_distance_nm(cp_ba.point_a, b);
+        let db_rev = point_to_pad_distance_nm(cp_ba.point_b, a);
+        assert!(
+            da_rev <= 1.0,
+            "reversed point_a not on pad b: dist={da_rev}"
+        );
+        assert!(
+            db_rev <= 1.0,
+            "reversed point_b not on pad a: dist={db_rev}"
+        );
+
+        if cp_ab.distance_nm == 0.0 {
+            assert_eq!(cp_ab.point_a, cp_ab.point_b);
+            assert_eq!(cp_ba.point_a, cp_ba.point_b);
+        }
+        cp_ab
+    }
+
+    #[test]
+    fn pad_to_pad_all_ten_shape_pairs_cardinal_and_arbitrary_rotations() {
+        let shapes = [
+            PadShape::Circle {
+                diameter: Nm::from_mm(2.0),
+            },
+            PadShape::Rect {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(2.0),
+            },
+            PadShape::Oval {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(2.0),
+            },
+            PadShape::RoundRect {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(2.0),
+                corner_radius: Nm::from_mm(0.5),
+            },
+        ];
+
+        // Cover all 10 unordered shape-pair combinations (and both orderings via invariants helper)
+        // across separated, touching, overlapping, cardinal, and arbitrary rotations.
+        let rotations = [0, 90_000, 180_000, 270_000, 30_000, 45_000, 135_000];
+        let offsets = [
+            Point::mm(10.0, 10.0), // concentric overlap
+            Point::mm(11.5, 10.4), // partial overlap
+            Point::mm(13.0, 10.0), // near/touching/separated depending on shape/rotation
+            Point::mm(16.0, 12.5), // strictly separated diagonal
+        ];
+
+        for i in 0..shapes.len() {
+            for j in i..shapes.len() {
+                for &rot_a in &rotations {
+                    for &rot_b in &[0, 90_000, 45_000, 120_000] {
+                        let a = make_pad(Point::mm(10.0, 10.0), shapes[i], rot_a);
+                        for &pos_b in &offsets {
+                            let b = make_pad(pos_b, shapes[j], rot_b);
+                            let cp = assert_pad_pair_invariants(&a, &b);
+                            if pos_b == Point::mm(10.0, 10.0) {
+                                assert_eq!(cp.distance_nm, 0.0);
+                            }
+                            if pos_b == Point::mm(16.0, 12.5) {
+                                assert!(cp.distance_nm > 1_000_000.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pad_to_pad_exact_analytical_distances_and_witnesses() {
+        // 1. Circle <-> Circle: separated, tangent, and overlapping
+        let c1 = make_pad(
+            Point::mm(0.0, 0.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(2.0),
+            },
+            0,
+        );
+        let c2_sep = make_pad(
+            Point::mm(5.0, 0.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(4.0),
+            },
+            0,
+        );
+        let cp = assert_pad_pair_invariants(&c1, &c2_sep);
+        assert_eq!(cp.distance_nm, 2_000_000.0);
+        assert_eq!(cp.point_a, Point::mm(1.0, 0.0));
+        assert_eq!(cp.point_b, Point::mm(3.0, 0.0));
+
+        let c2_tan = make_pad(
+            Point::mm(3.0, 0.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(4.0),
+            },
+            0,
+        );
+        let cp_tan = assert_pad_pair_invariants(&c1, &c2_tan);
+        assert_eq!(cp_tan.distance_nm, 0.0);
+        assert_eq!(cp_tan.point_a, Point::mm(1.0, 0.0));
+        assert_eq!(cp_tan.point_b, Point::mm(1.0, 0.0));
+
+        // 2. Rotated 45° Rect <-> Rotated 45° Rect (parallel faces separated by 2*sqrt(2) - 2 mm)
+        // Each 2mm x 2mm square rotated 45° has half-width 1mm along (+45°).
+        // Centers at (0, 0) and (3, 3) are 3*sqrt(2) mm apart along (+45°), so edge gap = 3*sqrt(2) - 2 mm.
+        let r1 = make_pad(
+            Point::mm(0.0, 0.0),
+            PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            45_000,
+        );
+        let r2 = make_pad(
+            Point::mm(3.0, 3.0),
+            PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+            },
+            45_000,
+        );
+        let cp_r = assert_pad_pair_invariants(&r1, &r2);
+        let exp_r = (3.0 * 2.0_f64.sqrt() - 2.0) * 1_000_000.0;
+        assert!((cp_r.distance_nm - exp_r).abs() < 1e-6);
+
+        // 3. Cross-overlapping rotated rects where NO corner of either lies inside the other
+        let cross_a = make_pad(
+            Point::mm(5.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(6.0),
+                height: Nm::from_mm(1.0),
+            },
+            20_000,
+        );
+        let cross_b = make_pad(
+            Point::mm(5.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(6.0),
+                height: Nm::from_mm(1.0),
+            },
+            110_000,
+        );
+        let cp_cross = assert_pad_pair_invariants(&cross_a, &cross_b);
+        assert_eq!(cp_cross.distance_nm, 0.0);
+
+        // 4. Small rotated rect strictly inside a large rotated rect (no edge intersections)
+        let outer = make_pad(
+            Point::mm(10.0, 10.0),
+            PadShape::Rect {
+                width: Nm::from_mm(10.0),
+                height: Nm::from_mm(10.0),
+            },
+            30_000,
+        );
+        let inner = make_pad(
+            Point::mm(11.0, 10.5),
+            PadShape::Rect {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(1.0),
+            },
+            75_000,
+        );
+        assert_eq!(assert_pad_pair_invariants(&outer, &inner).distance_nm, 0.0);
+        assert_eq!(assert_pad_pair_invariants(&inner, &outer).distance_nm, 0.0);
+
+        // 5. RoundRect corner-to-corner distance (cardinal 0° and 90°)
+        // Two 2mm x 2mm RoundRects with 0.5mm corner radius: inner boxes are 1mm x 1mm.
+        // Centers at (0, 0) and (3, 3) -> inner corners at (0.5, 0.5) and (2.5, 2.5),
+        // core_dist = 2*sqrt(2) mm, minus r_a + r_b = 1.0 mm -> (2*sqrt(2) - 1) mm.
+        let rr1 = make_pad(
+            Point::mm(0.0, 0.0),
+            PadShape::RoundRect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+                corner_radius: Nm::from_mm(0.5),
+            },
+            0,
+        );
+        let rr2 = make_pad(
+            Point::mm(3.0, 3.0),
+            PadShape::RoundRect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+                corner_radius: Nm::from_mm(0.5),
+            },
+            90_000,
+        );
+        let cp_rr = assert_pad_pair_invariants(&rr1, &rr2);
+        let exp_rr = (2.0 * 2.0_f64.sqrt() - 1.0) * 1_000_000.0;
+        assert!((cp_rr.distance_nm - exp_rr).abs() < 1e-6);
+
+        // 6. Rotated Oval <-> Rotated Oval crossing at 90° and separated parallel
+        let ov_a = make_pad(
+            Point::mm(0.0, 0.0),
+            PadShape::Oval {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(1.0),
+            },
+            45_000,
+        );
+        let ov_b = make_pad(
+            Point::mm(0.0, 3.0),
+            PadShape::Oval {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(1.0),
+            },
+            45_000,
+        );
+        // Parallel lines y = x and y = x + 3 are 3/sqrt(2) mm apart; radii sum = 1.0 mm.
+        let cp_ov = assert_pad_pair_invariants(&ov_a, &ov_b);
+        let exp_ov = (3.0 / 2.0_f64.sqrt() - 1.0) * 1_000_000.0;
+        assert!((cp_ov.distance_nm - exp_ov).abs() < 1e-6);
+
+        // 7. Asymmetric CCW rotation check: 4mm x 1mm Rect at (0, 0) rotated +30° CCW
+        //    vs Circle (d=1mm) at (2*cos30° + 2*cos30°, 2*sin30° + 2*sin30°) = (2*sqrt(3), 2)mm.
+        //    The circle center lies along the +30° long axis at distance 4mm from origin,
+        //    so exact edge-to-edge gap is 4.0 - 2.0 (rect half-width) - 0.5 (circle radius) = 1.5mm.
+        //    (Flipping +30° to -30° would produce a much larger distance.)
+        let rect30 = make_pad(
+            Point::mm(0.0, 0.0),
+            PadShape::Rect {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(1.0),
+            },
+            30_000,
+        );
+        let circ_on_30 = make_pad(
+            Point::nm(
+                (4.0 * (PI / 6.0).cos() * 1e6).round() as i64,
+                (4.0 * (PI / 6.0).sin() * 1e6).round() as i64,
+            ),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+        );
+        let cp30 = assert_pad_pair_invariants(&rect30, &circ_on_30);
+        assert!(
+            (cp30.distance_nm - 1_500_000.0).abs() < 2.0,
+            "expected ~1.5mm along +30° axis, got {}",
+            cp30.distance_nm
+        );
+
+        // 8. Degenerate RoundRect (corner_radius == width/2 == height/2 => hx=0, hy=0)
+        //    behaves identically to a Circle of diameter 2mm.
+        let degen_rr = make_pad(
+            Point::mm(0.0, 0.0),
+            PadShape::RoundRect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+                corner_radius: Nm::from_mm(1.0),
+            },
+            37_000,
+        );
+        let cp_degen = assert_pad_pair_invariants(&degen_rr, &c2_sep);
+        assert!((cp_degen.distance_nm - 2_000_000.0).abs() < 1e-6);
+        let degen_rr_inside = make_pad(
+            Point::mm(10.5, 10.5),
+            PadShape::RoundRect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(2.0),
+                corner_radius: Nm::from_mm(1.0),
+            },
+            37_000,
+        );
+        let cp_degen_inside = assert_pad_pair_invariants(&degen_rr_inside, &outer);
+        assert_eq!(cp_degen_inside.distance_nm, 0.0);
     }
 }
