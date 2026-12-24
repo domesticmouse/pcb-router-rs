@@ -2246,7 +2246,21 @@ mod tests {
         assert!(loaded_k8_true.board.rules.allow_blind_buried_vias);
         assert_eq!(loaded_k8_true.metadata.rule_source, RuleSource::KicadPro);
 
-        // Level 2b: `.kicad_pro` KiCad 10 fallback `allow_blind_vias || allow_buried_vias`.
+        // `.kicad_pro` true also overrides legacy `(setup (blind_buried_vias_allowed no))`.
+        let loaded_k8_overrides_no = parse_kicad_pcb_str(
+            &setup_no_with_blind,
+            Some(pro_k8_true),
+            &KicadLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded_k8_overrides_no.board.rules.allow_blind_buried_vias);
+        assert_eq!(
+            loaded_k8_overrides_no.metadata.rule_source,
+            RuleSource::KicadPro
+        );
+
+        // Level 2b: `.kicad_pro` KiCad 10 fallback `allow_blind_vias || allow_buried_vias`
+        // (including partial KiCad 10 JSON with only one key present).
         let pro_k10_blind = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":true,"allow_buried_vias":false}}}}"#;
         let loaded_k10_blind = parse_kicad_pcb_str(
             &through_only,
@@ -2257,14 +2271,16 @@ mod tests {
         assert!(loaded_k10_blind.board.rules.allow_blind_buried_vias);
         assert_eq!(loaded_k10_blind.metadata.rule_source, RuleSource::KicadPro);
 
-        let pro_k10_buried = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":false,"allow_buried_vias":true}}}}"#;
+        let pro_k10_buried_only =
+            r#"{"board":{"design_settings":{"rules":{"allow_buried_vias":true}}}}"#;
         let loaded_k10_buried = parse_kicad_pcb_str(
             &through_only,
-            Some(pro_k10_buried),
+            Some(pro_k10_buried_only),
             &KicadLoadOptions::default(),
         )
         .unwrap();
         assert!(loaded_k10_buried.board.rules.allow_blind_buried_vias);
+        assert_eq!(loaded_k10_buried.metadata.rule_source, RuleSource::KicadPro);
 
         let pro_k10_neither = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":false,"allow_buried_vias":false}}}}"#;
         let loaded_k10_neither = parse_kicad_pcb_str(

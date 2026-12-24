@@ -357,23 +357,19 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         if let (Some(top), Some(bottom)) = (top_layer, bottom_layer) {
             let lo = via.start_layer.min(via.end_layer);
             let hi = via.start_layer.max(via.end_layer);
-            if board.layers.len() >= 2 && via.start_layer == via.end_layer {
-                let reason = format!(
+            let span_reason = if board.layers.len() >= 2 && via.start_layer == via.end_layer {
+                Some(format!(
                     "degenerate same-layer via span {lo}..={hi} on {}-layer board",
                     board.layers.len()
-                );
-                violations.push(DrcViolation {
-                    kind: ViolationKind::ViaGeometry {
-                        item: label.clone(),
-                        reason: reason.clone(),
-                    },
-                    location: via.position,
-                    message: format!("{label}: {reason}"),
-                });
+                ))
             } else if !board.rules.allow_blind_buried_vias && !via.is_through(top, bottom) {
-                let reason = format!(
+                Some(format!(
                     "blind/buried via span {lo}..={hi} requires through-via span {top}..={bottom} (allow_blind_buried_vias=false)"
-                );
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = span_reason {
                 violations.push(DrcViolation {
                     kind: ViolationKind::ViaGeometry {
                         item: label.clone(),
@@ -1280,6 +1276,7 @@ mod tests {
         );
         let mut board = b.build();
         board.rules.allow_via_in_pad = true;
+        board.rules.allow_blind_buried_vias = true;
 
         // Blind via on L2..=L3 (disjoint from pad.layers = L0) at center_dist = 1.0mm < 0.15 + 1.0 = 1.15mm.
         let sol_overlap = RoutingSolution {
@@ -1396,7 +1393,8 @@ mod tests {
             Some(n2),
             Some(Nm::from_mm(0.8)),
         );
-        let board = b.build();
+        let mut board = b.build();
+        board.rules.allow_blind_buried_vias = true;
 
         // Case 1: Buried via on L1..=L2 (no shared copper layer with F_THT) piercing F_THT's drill barrel -> DrillOverlap only.
         let sol_buried = RoutingSolution {
@@ -2081,23 +2079,19 @@ mod tests {
             if let (Some(top), Some(bottom)) = (top_layer, bottom_layer) {
                 let lo = via.start_layer.min(via.end_layer);
                 let hi = via.start_layer.max(via.end_layer);
-                if board.layers.len() >= 2 && via.start_layer == via.end_layer {
-                    let reason = format!(
+                let span_reason = if board.layers.len() >= 2 && via.start_layer == via.end_layer {
+                    Some(format!(
                         "degenerate same-layer via span {lo}..={hi} on {}-layer board",
                         board.layers.len()
-                    );
-                    violations.push(DrcViolation {
-                        kind: ViolationKind::ViaGeometry {
-                            item: label.clone(),
-                            reason: reason.clone(),
-                        },
-                        location: via.position,
-                        message: format!("{label}: {reason}"),
-                    });
+                    ))
                 } else if !board.rules.allow_blind_buried_vias && !via.is_through(top, bottom) {
-                    let reason = format!(
+                    Some(format!(
                         "blind/buried via span {lo}..={hi} requires through-via span {top}..={bottom} (allow_blind_buried_vias=false)"
-                    );
+                    ))
+                } else {
+                    None
+                };
+                if let Some(reason) = span_reason {
                     violations.push(DrcViolation {
                         kind: ViolationKind::ViaGeometry {
                             item: label.clone(),
@@ -3475,5 +3469,63 @@ mod tests {
             "1-layer board L0..=L0 via should be clean: {:?}",
             rep1.violations
         );
+
+        // 6. 2-layer board boundary: L0..=L1 / L1..=L0 clean; L0..=L0 degenerate under both false and true.
+        for allow in [false, true] {
+            let mut b2 = Board::builder("two_layer", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(2);
+            let n2l = b2.add_net("N1");
+            b2.add_smd_circle_pad(
+                "P1",
+                Point::mm(2.0, 5.0),
+                Nm::from_mm(1.0),
+                LayerId(0),
+                Some(n2l),
+            );
+            b2.add_smd_circle_pad(
+                "P2",
+                Point::mm(18.0, 5.0),
+                Nm::from_mm(1.0),
+                LayerId(0),
+                Some(n2l),
+            );
+            let mut board2 = b2.build();
+            board2.rules.allow_blind_buried_vias = allow;
+            let sol2_ok = make_sol(
+                &board2,
+                n2l,
+                vec![
+                    make_via(&board2, n2l, 7.0, 0, 1, board2.rules.via_diameter),
+                    make_via(&board2, n2l, 13.0, 1, 0, board2.rules.via_diameter),
+                ],
+            );
+            let rep2_ok = check_drc(&board2, &sol2_ok);
+            assert_eq!(rep2_ok, brute_force_check_drc(&board2, &sol2_ok));
+            assert!(rep2_ok.is_clean(), "unexpected: {:?}", rep2_ok.violations);
+
+            let sol2_deg = make_sol(
+                &board2,
+                n2l,
+                vec![make_via(
+                    &board2,
+                    n2l,
+                    10.0,
+                    0,
+                    0,
+                    board2.rules.via_diameter,
+                )],
+            );
+            let rep2_deg = check_drc(&board2, &sol2_deg);
+            assert_eq!(rep2_deg, brute_force_check_drc(&board2, &sol2_deg));
+            assert_eq!(
+                rep2_deg.violations.len(),
+                1,
+                "2-layer degenerate via must emit exactly 1 violation (allow={allow}): {:?}",
+                rep2_deg.violations
+            );
+            assert!(matches!(
+                &rep2_deg.violations[0].kind,
+                ViolationKind::ViaGeometry { reason, .. } if reason.contains("degenerate same-layer")
+            ));
+        }
     }
 }
