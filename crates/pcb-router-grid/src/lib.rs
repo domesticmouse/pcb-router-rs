@@ -75,6 +75,7 @@ impl Router for GridRouter {
             stats: RouteStats {
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 iterations,
+                estimated_heap_bytes: None,
                 notes: vec![format!(
                     "grid={}x{}x{} pitch={}",
                     engine.nx, engine.ny, engine.nl, self.config.pitch

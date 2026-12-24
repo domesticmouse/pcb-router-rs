@@ -4,6 +4,7 @@ pub mod scenarios;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use pcb_core::{RouteOutput, RouteStats, Router, RoutingSolution};
 use pcb_drc::{DrcReport, check_drc};
@@ -12,7 +13,7 @@ use pcb_svg::{SvgOptions, render_svg};
 pub use fixtures::{
     FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport, KicadFixture,
     ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir, load_kicad_fixtures,
-    run_kicad_fixture, run_kicad_suite, write_reference_svg,
+    load_kicad_fixtures_filtered, run_kicad_fixture, run_kicad_suite, write_reference_svg,
 };
 pub use scenarios::Scenario;
 
@@ -63,6 +64,22 @@ pub fn sanitize_path_segment(name: &str) -> String {
         .collect()
 }
 
+/// Format a byte count into a compact human-readable binary unit (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_heap_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Result of running a single `Scenario` against a `Router`.
 #[derive(Clone, Debug)]
 pub struct ScenarioOutcome {
@@ -70,6 +87,8 @@ pub struct ScenarioOutcome {
     pub description: String,
     pub router_name: String,
     pub drc: DrcReport,
+    /// Wall-clock duration of running `pcb_drc::check_drc` on the router's solution, in milliseconds.
+    pub drc_elapsed_ms: f64,
     pub stats: RouteStats,
     pub svg_path: Option<PathBuf>,
     pub error: Option<String>,
@@ -99,9 +118,14 @@ impl SuiteReport {
         let _ = writeln!(out, "=== Routing Suite Report: {} ===", self.router_name);
         for o in &self.outcomes {
             let status = if o.passed() { "PASS" } else { "FAIL" };
+            let heap_str = o
+                .stats
+                .estimated_heap_bytes
+                .map(|b| format!("  heap={}", format_heap_bytes(b)))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms",
+                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms  drc_ms={:.2}ms{heap_str}",
                 o.scenario_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
@@ -110,6 +134,7 @@ impl SuiteReport {
                 o.drc.violations.len(),
                 o.stats.iterations,
                 o.stats.elapsed_ms,
+                o.drc_elapsed_ms,
             );
             if let Some(err) = &o.error {
                 let _ = writeln!(out, "         error: {err}");
@@ -151,19 +176,20 @@ pub fn run_scenario<R: Router + ?Sized>(
         ),
     };
 
+    let drc_started = Instant::now();
     let drc = check_drc(&scenario.board, &output.solution);
-
-    let mut svg_opts = cfg.svg_options.clone();
-    svg_opts.title = Some(format!("{} :: {}", router_name, scenario.id));
-    let svg = render_svg(
-        &scenario.board,
-        Some(&output.solution),
-        Some(&drc),
-        Some(&output.debug),
-        &svg_opts,
-    );
+    let drc_elapsed_ms = drc_started.elapsed().as_secs_f64() * 1000.0;
 
     let svg_path = if let Some(base_dir) = &cfg.output_dir {
+        let mut svg_opts = cfg.svg_options.clone();
+        svg_opts.title = Some(format!("{} :: {}", router_name, scenario.id));
+        let svg = render_svg(
+            &scenario.board,
+            Some(&output.solution),
+            Some(&drc),
+            Some(&output.debug),
+            &svg_opts,
+        );
         let dir = base_dir.join(sanitize_path_segment(&router_name));
         if fs::create_dir_all(&dir).is_ok() {
             let path = dir.join(format!("{}.svg", scenario.id));
@@ -184,6 +210,7 @@ pub fn run_scenario<R: Router + ?Sized>(
         description: scenario.description.to_string(),
         router_name,
         drc,
+        drc_elapsed_ms,
         stats: output.stats,
         svg_path,
         error,
@@ -289,12 +316,17 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
         };
         let scenario_id = escape_html(&o.scenario_id);
         let description = escape_html(&o.description);
+        let heap_meta = o
+            .stats
+            .estimated_heap_bytes
+            .map(|b| format!(" · heap {}", format_heap_bytes(b)))
+            .unwrap_or_default();
         let _ = writeln!(
             html,
             r#"  <div class="card">
     <div class="card-head"><span>{scenario_id}</span><span class="{badge_cls}">{badge_txt}</span></div>
     <div class="desc">{description}</div>
-    <div class="meta">nets {}/{} · len {:.2}mm · vias {} · drc {} · {:.2}ms</div>
+    <div class="meta">nets {}/{} · len {:.2}mm · vias {} · drc {} · {:.2}ms · drc {:.2}ms{heap_meta}</div>
     <div class="svg-wrap"><img src="{scenario_id}.svg" alt="{scenario_id}"/></div>
   </div>"#,
             o.drc.metrics.routed_nets,
@@ -303,6 +335,7 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
             o.drc.metrics.via_count,
             o.drc.violations.len(),
             o.stats.elapsed_ms,
+            o.drc_elapsed_ms,
         );
     }
 
@@ -340,6 +373,7 @@ impl Router for NaiveStraightRouter {
             stats: RouteStats {
                 elapsed_ms: 0.01,
                 iterations: 1,
+                estimated_heap_bytes: None,
                 notes: vec!["straight-line baseline".into()],
             },
             debug: Default::default(),
@@ -369,6 +403,7 @@ mod tests {
             .unwrap();
         assert!(direct.passed(), "direct_two_pad should pass");
         assert!(direct.svg_path.as_ref().unwrap().exists());
+        assert!(direct.drc_elapsed_ms >= 0.0);
 
         let detour = report
             .outcomes
@@ -408,6 +443,7 @@ mod tests {
             description: r#"Desc with <script>alert("x&'y'")</script>"#.into(),
             router_name: r#"r<&>"'n"#.into(),
             drc: DrcReport::default(),
+            drc_elapsed_ms: 0.25,
             stats: RouteStats::default(),
             svg_path: None,
             error: None,
@@ -448,7 +484,9 @@ mod tests {
         );
         let board = b.build();
         let reference = RoutingSolution::new();
+        let ref_drc_started = Instant::now();
         let reference_drc = check_drc(&board, &reference);
+        let reference_drc_elapsed_ms = ref_drc_started.elapsed().as_secs_f64() * 1000.0;
         KicadFixture {
             id: id.to_string(),
             path: PathBuf::from(format!("{id}.kicad_pcb")),
@@ -456,6 +494,7 @@ mod tests {
             board,
             reference,
             reference_drc,
+            reference_drc_elapsed_ms,
             metadata: KicadMetadata {
                 format_version: None,
                 generator: None,
@@ -493,6 +532,11 @@ mod tests {
         assert!(out_skip.svg_path.as_ref().unwrap().exists());
         assert!(out_skip.reference_svg_path.is_none());
         assert!(!ref_svg.exists());
+        assert!(out_skip.drc_elapsed_ms >= 0.0);
+        assert_eq!(
+            out_skip.reference_drc_elapsed_ms,
+            fixture.reference_drc_elapsed_ms
+        );
 
         // Existing reference SVG is not overwritten when write_reference_svgs = false.
         fs::create_dir_all(ref_svg.parent().unwrap()).unwrap();
@@ -513,5 +557,112 @@ mod tests {
         assert!(written.contains("<svg"));
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn format_heap_bytes_formats_binary_units() {
+        assert_eq!(format_heap_bytes(0), "0 B");
+        assert_eq!(format_heap_bytes(512), "512 B");
+        assert_eq!(format_heap_bytes(1024), "1.0 KiB");
+        assert_eq!(format_heap_bytes(1536), "1.5 KiB");
+        assert_eq!(format_heap_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_heap_bytes(7_864_320), "7.5 MiB");
+        assert_eq!(format_heap_bytes(1024 * 1024 * 1024), "1.00 GiB");
+    }
+
+    #[test]
+    fn summary_tables_surface_drc_timing_and_optional_heap_bytes() {
+        let scenario_report = SuiteReport {
+            router_name: "test-router".into(),
+            outcomes: vec![
+                ScenarioOutcome {
+                    scenario_id: "with_heap".into(),
+                    description: "desc".into(),
+                    router_name: "test-router".into(),
+                    drc: DrcReport::default(),
+                    drc_elapsed_ms: 1.25,
+                    stats: RouteStats {
+                        elapsed_ms: 3.50,
+                        iterations: 2,
+                        estimated_heap_bytes: Some(2 * 1024 * 1024),
+                        notes: Vec::new(),
+                    },
+                    svg_path: None,
+                    error: None,
+                },
+                ScenarioOutcome {
+                    scenario_id: "no_heap".into(),
+                    description: "desc".into(),
+                    router_name: "test-router".into(),
+                    drc: DrcReport::default(),
+                    drc_elapsed_ms: 0.40,
+                    stats: RouteStats {
+                        elapsed_ms: 0.10,
+                        iterations: 1,
+                        estimated_heap_bytes: None,
+                        notes: Vec::new(),
+                    },
+                    svg_path: None,
+                    error: None,
+                },
+            ],
+            gallery_path: None,
+        };
+
+        let table = scenario_report.summary_table();
+        assert!(table.contains("drc_ms=1.25ms  heap=2.0 MiB"));
+        assert!(table.contains("drc_ms=0.40ms\n"));
+
+        let fixture = minimal_test_fixture("mini_board");
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+        };
+        let mut outcome = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg);
+        outcome.drc_elapsed_ms = 2.34;
+        outcome.reference_drc_elapsed_ms = 4.56;
+        outcome.stats.estimated_heap_bytes = Some(58_930_000);
+        let fx_report = FixtureSuiteReport {
+            router_name: "test-router".into(),
+            outcomes: vec![outcome],
+        };
+        let fx_table = fx_report.summary_table(false);
+        assert!(fx_table.contains("drc_ms=2.34ms (ref 4.56ms)  heap=56.2 MiB"));
+        assert!(fx_table.contains("total drc: 2.34ms (ref 4.56ms) | peak heap: 56.2 MiB"));
+    }
+
+    #[test]
+    fn load_kicad_fixtures_filtered_selects_and_validates_ids() {
+        let dir = default_fixtures_dir();
+        let single = load_kicad_fixtures_filtered(&dir, &["sample_breakout".to_string()]).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "sample_breakout");
+        assert!(single[0].reference_drc_elapsed_ms >= 0.0);
+
+        // Duplicate IDs do not load the same fixture twice.
+        let dup = load_kicad_fixtures_filtered(
+            &dir,
+            &["sample_breakout".to_string(), "sample_breakout".to_string()],
+        )
+        .unwrap();
+        assert_eq!(dup.len(), 1);
+
+        // Unknown ID produces a clear error listing available fixtures.
+        let err = load_kicad_fixtures_filtered(&dir, &["does_not_exist".to_string()]).unwrap_err();
+        assert!(err.contains("does_not_exist"), "unexpected error: {err}");
+        assert!(err.contains("sample_breakout"), "unexpected error: {err}");
+
+        // Non-existent directory with filter returns an error; without filter returns empty.
+        let missing_dir = dir.join("__nonexistent_fixtures_dir__");
+        assert!(
+            load_kicad_fixtures_filtered(&missing_dir, &[])
+                .unwrap()
+                .is_empty()
+        );
+        let missing_err =
+            load_kicad_fixtures_filtered(&missing_dir, &["sample_breakout".to_string()])
+                .unwrap_err();
+        assert!(missing_err.contains("sample_breakout"));
     }
 }
