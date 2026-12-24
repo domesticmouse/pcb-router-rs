@@ -216,7 +216,11 @@ pub fn run_suite<R: Router + ?Sized>(
 /// Convenience assertion for router crate integration tests: runs all canonical
 /// scenarios, emits SVGs + gallery, and panics with a formatted report if any fail.
 pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
-    let report = run_suite(router, &scenarios::all_scenarios(), &HarnessConfig::default());
+    let report = run_suite(
+        router,
+        &scenarios::all_scenarios(),
+        &HarnessConfig::default(),
+    );
     assert!(
         report.all_passed(),
         "Routing suite failed:\n{}",
@@ -351,11 +355,13 @@ mod tests {
             .find(|o| o.scenario_id == "obstacle_detour")
             .unwrap();
         assert!(!detour.passed());
-        assert!(detour
-            .drc
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::Keepout { .. })));
+        assert!(
+            detour
+                .drc
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::Keepout { .. }))
+        );
 
         let crossing = report
             .outcomes
@@ -363,11 +369,13 @@ mod tests {
             .find(|o| o.scenario_id == "crossing_pair")
             .unwrap();
         assert!(!crossing.passed());
-        assert!(crossing
-            .drc
-            .violations
-            .iter()
-            .any(|v| matches!(v.kind, ViolationKind::Clearance { .. })));
+        assert!(
+            crossing
+                .drc
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::Clearance { .. }))
+        );
 
         assert!(report.gallery_path.as_ref().unwrap().exists());
     }

@@ -90,7 +90,8 @@ impl ReferenceComparison {
             ref_total_nets: reference_drc.metrics.total_nets,
             wirelength_delta_mm: cur_len - ref_len,
             wirelength_ratio,
-            via_delta: router_drc.metrics.via_count as isize - reference_drc.metrics.via_count as isize,
+            via_delta: router_drc.metrics.via_count as isize
+                - reference_drc.metrics.via_count as isize,
             track_delta: router_drc.metrics.track_count as isize
                 - reference_drc.metrics.track_count as isize,
             drc_delta: router_drc.violations.len() as isize
@@ -522,8 +523,12 @@ pub fn assert_kicad_fixtures<R: Router + ?Sized>(router: &R) -> FixtureSuiteRepo
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-    let fixtures = load_kicad_fixtures(&dir)
-        .unwrap_or_else(|err| panic!("failed to load KiCad fixtures from {}: {err}", dir.display()));
+    let fixtures = load_kicad_fixtures(&dir).unwrap_or_else(|err| {
+        panic!(
+            "failed to load KiCad fixtures from {}: {err}",
+            dir.display()
+        )
+    });
 
     let report = run_kicad_suite(router, &fixtures, &HarnessConfig::default());
     println!("{}", report.summary_table(strict));

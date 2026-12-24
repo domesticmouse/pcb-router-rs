@@ -20,7 +20,11 @@ pub struct JsonError {
 
 impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "JSON parse error at byte {}: {}", self.offset, self.message)
+        write!(
+            f,
+            "JSON parse error at byte {}: {}",
+            self.offset, self.message
+        )
     }
 }
 
@@ -175,7 +179,9 @@ impl<'a> Parser<'a> {
                                 out.push(c);
                             }
                         }
-                        other => return Err(self.err(format!("invalid escape \\{}", other as char))),
+                        other => {
+                            return Err(self.err(format!("invalid escape \\{}", other as char)));
+                        }
                     }
                 }
                 _ => {
