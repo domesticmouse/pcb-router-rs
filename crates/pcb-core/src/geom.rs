@@ -117,6 +117,15 @@ impl Rect {
             && p.y.0 <= self.max.y.0
     }
 
+    /// Returns `true` if `other` lies completely inside or on the boundary of `self`.
+    #[inline]
+    pub const fn contains_rect(&self, other: Self) -> bool {
+        other.min.x.0 >= self.min.x.0
+            && other.max.x.0 <= self.max.x.0
+            && other.min.y.0 >= self.min.y.0
+            && other.max.y.0 <= self.max.y.0
+    }
+
     /// Expand rectangle outward by `margin` on all four sides.
     #[inline]
     pub const fn expand(&self, margin: Nm) -> Self {
@@ -249,19 +258,25 @@ impl Polygon {
         })
     }
 
+    /// Exact twice signed area in `nm²` via the shoelace formula (`> 0` for CCW,
+    /// `< 0` for CW, `0` for degenerate/collinear polygons).
+    ///
+    /// Uses exact `i128` arithmetic to avoid floating-point cancellation on
+    /// collinear vertices at large coordinates.
+    pub fn twice_signed_area_i128(&self) -> i128 {
+        let [origin, rest @ ..] = self.vertices.as_slice() else {
+            return 0;
+        };
+        let mut sum: i128 = 0;
+        for pair in rest.windows(2) {
+            sum += orient2d(*origin, pair[0], pair[1]);
+        }
+        sum
+    }
+
     /// Signed area in `nm²` via the shoelace formula (positive for CCW winding).
     pub fn signed_area_sq_nm(&self) -> f64 {
-        let n = self.vertices.len();
-        if n < 3 {
-            return 0.0;
-        }
-        let mut sum = 0.0_f64;
-        for i in 0..n {
-            let a = self.vertices[i];
-            let b = self.vertices[(i + 1) % n];
-            sum += (a.x.0 as f64) * (b.y.0 as f64) - (b.x.0 as f64) * (a.y.0 as f64);
-        }
-        0.5 * sum
+        0.5 * self.twice_signed_area_i128() as f64
     }
 
     /// Unsigned area in `nm²`.
@@ -409,5 +424,73 @@ mod tests {
             edges[3],
             Segment::new(Point::mm(0.0, 3.0), Point::mm(0.0, 0.0))
         );
+    }
+
+    #[test]
+    fn rect_contains_rect_checks_all_four_edges() {
+        let outer = Rect::new(Point::nm(10, 20), Point::nm(100, 200));
+
+        // Identical and strictly interior rectangles are contained.
+        assert!(outer.contains_rect(outer));
+        assert!(outer.contains_rect(Rect::new(Point::nm(11, 21), Point::nm(99, 199))));
+
+        // Protruding by 1 nm on any single side must fail.
+        assert!(!outer.contains_rect(Rect::new(Point::nm(9, 20), Point::nm(100, 200))));
+        assert!(!outer.contains_rect(Rect::new(Point::nm(10, 20), Point::nm(101, 200))));
+        assert!(!outer.contains_rect(Rect::new(Point::nm(10, 19), Point::nm(100, 200))));
+        assert!(!outer.contains_rect(Rect::new(Point::nm(10, 20), Point::nm(100, 201))));
+    }
+
+    #[test]
+    fn polygon_twice_signed_area_i128_is_exact() {
+        // Fewer than 3 vertices have zero area.
+        assert_eq!(Polygon::new(vec![]).twice_signed_area_i128(), 0);
+        assert_eq!(
+            Polygon::new(vec![Point::nm(1, 2)]).twice_signed_area_i128(),
+            0
+        );
+        assert_eq!(
+            Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0)]).twice_signed_area_i128(),
+            0
+        );
+
+        // CCW triangle: area = 1/2 * 4 * 3 = 6 -> twice area = 12.
+        let ccw_tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(4, 0), Point::nm(0, 3)]);
+        assert_eq!(ccw_tri.twice_signed_area_i128(), 12);
+        assert_eq!(ccw_tri.signed_area_sq_nm(), 6.0);
+
+        // CW triangle: twice area = -12.
+        let cw_tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(0, 3), Point::nm(4, 0)]);
+        assert_eq!(cw_tri.twice_signed_area_i128(), -12);
+        assert_eq!(cw_tri.signed_area_sq_nm(), -6.0);
+
+        // Concave L-shape: 10x10 minus 5x5 = 75 -> twice area = 150.
+        let l_poly = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(10, 5),
+            Point::nm(5, 5),
+            Point::nm(5, 10),
+            Point::nm(0, 10),
+        ]);
+        assert_eq!(l_poly.twice_signed_area_i128(), 150);
+        assert_eq!(l_poly.signed_area_sq_nm(), 75.0);
+
+        // Exact i128 collinear check at large coordinates (> 2^53) where f64 shoelace loses precision.
+        let base: i64 = 1_000_000_000_000_000;
+        let collinear = Polygon::new(vec![
+            Point::nm(base, base),
+            Point::nm(base + 3, base + 6),
+            Point::nm(base + 7, base + 14),
+        ]);
+        assert_eq!(collinear.twice_signed_area_i128(), 0);
+
+        // Shifting one vertex by 1 nm off the line yields exact non-zero area.
+        let thin_tri = Polygon::new(vec![
+            Point::nm(base, base),
+            Point::nm(base + 3, base + 6),
+            Point::nm(base + 7, base + 15),
+        ]);
+        assert_eq!(thin_tri.twice_signed_area_i128(), 3);
     }
 }
