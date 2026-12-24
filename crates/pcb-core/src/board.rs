@@ -1572,7 +1572,7 @@ mod tests {
             assert_eq!(board.validate(), Ok(()));
         }
 
-        // Invalid pad shapes across all PadShape variants.
+        // Invalid pad shapes across all PadShape variants (both zero and negative dimensions).
         let invalid_shapes = [
             PadShape::Circle { diameter: Nm::ZERO },
             PadShape::Circle { diameter: Nm(-1) },
@@ -1581,12 +1581,28 @@ mod tests {
                 height: Nm(100),
             },
             PadShape::Rect {
+                width: Nm(-1),
+                height: Nm(100),
+            },
+            PadShape::Rect {
                 width: Nm(100),
                 height: Nm::ZERO,
+            },
+            PadShape::Rect {
+                width: Nm(100),
+                height: Nm(-1),
+            },
+            PadShape::Oval {
+                width: Nm::ZERO,
+                height: Nm(100),
             },
             PadShape::Oval {
                 width: Nm(-1),
                 height: Nm(100),
+            },
+            PadShape::Oval {
+                width: Nm(100),
+                height: Nm::ZERO,
             },
             PadShape::Oval {
                 width: Nm(100),
@@ -1598,8 +1614,18 @@ mod tests {
                 corner_radius: Nm::ZERO,
             },
             PadShape::RoundRect {
+                width: Nm(-1),
+                height: Nm(100),
+                corner_radius: Nm::ZERO,
+            },
+            PadShape::RoundRect {
                 width: Nm(100),
                 height: Nm::ZERO,
+                corner_radius: Nm::ZERO,
+            },
+            PadShape::RoundRect {
+                width: Nm(100),
+                height: Nm(-1),
                 corner_radius: Nm::ZERO,
             },
             PadShape::RoundRect {
