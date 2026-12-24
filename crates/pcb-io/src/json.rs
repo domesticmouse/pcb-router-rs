@@ -80,6 +80,9 @@ impl JsonValue {
     }
 }
 
+/// Maximum allowed nesting depth for JSON arrays and objects (matches `serde_json`).
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -115,11 +118,11 @@ impl<'a> Parser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self) -> Result<JsonValue, JsonError> {
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
             Some(b'"') => self.parse_string().map(JsonValue::String),
             Some(b't') => self.parse_literal("true", JsonValue::Bool(true)),
             Some(b'f') => self.parse_literal("false", JsonValue::Bool(false)),
@@ -136,6 +139,47 @@ impl<'a> Parser<'a> {
             Ok(val)
         } else {
             Err(self.err(format!("expected '{lit}'")))
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, JsonError> {
+        let bytes = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| self.err("incomplete \\u escape"))?;
+        let mut code: u16 = 0;
+        for &b in bytes {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return Err(self.err("invalid \\u hex digits")),
+            };
+            code = (code << 4) | u16::from(digit);
+        }
+        self.pos += 4;
+        Ok(code)
+    }
+
+    fn parse_unicode_escape(&mut self) -> Result<char, JsonError> {
+        let code = self.parse_hex4()?;
+        match code {
+            0xD800..=0xDBFF => {
+                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                    return Err(self.err("unpaired high surrogate"));
+                }
+                self.pos += 2;
+                let low = self.parse_hex4()?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err(self.err("expected low surrogate after high surrogate"));
+                }
+                let combined =
+                    0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                char::from_u32(combined).ok_or_else(|| self.err("invalid Unicode scalar value"))
+            }
+            0xDC00..=0xDFFF => Err(self.err("unexpected lone low surrogate")),
+            _ => char::from_u32(u32::from(code))
+                .ok_or_else(|| self.err("invalid Unicode scalar value")),
         }
     }
 
@@ -167,18 +211,7 @@ impl<'a> Parser<'a> {
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
-                        b'u' => {
-                            let hex = self
-                                .src
-                                .get(self.pos..self.pos + 4)
-                                .ok_or_else(|| self.err("incomplete \\u escape"))?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| self.err("invalid \\u hex digits"))?;
-                            self.pos += 4;
-                            if let Some(c) = char::from_u32(code) {
-                                out.push(c);
-                            }
-                        }
+                        b'u' => out.push(self.parse_unicode_escape()?),
                         other => {
                             return Err(self.err(format!("invalid escape \\{}", other as char)));
                         }
@@ -224,7 +257,11 @@ impl<'a> Parser<'a> {
         Ok(JsonValue::Number(n))
     }
 
-    fn parse_array(&mut self) -> Result<JsonValue, JsonError> {
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
+        let next_depth = depth + 1;
+        if next_depth > MAX_DEPTH {
+            return Err(self.err("maximum JSON nesting depth exceeded"));
+        }
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -233,7 +270,7 @@ impl<'a> Parser<'a> {
             return Ok(JsonValue::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(next_depth)?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -246,7 +283,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<JsonValue, JsonError> {
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
+        let next_depth = depth + 1;
+        if next_depth > MAX_DEPTH {
+            return Err(self.err("maximum JSON nesting depth exceeded"));
+        }
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -262,7 +303,7 @@ impl<'a> Parser<'a> {
                 return Err(self.err("expected ':' after object key"));
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = self.parse_value(next_depth)?;
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {
@@ -280,7 +321,7 @@ impl<'a> Parser<'a> {
 /// Parse a JSON document string into a `JsonValue`.
 pub fn parse_json(src: &str) -> Result<JsonValue, JsonError> {
     let mut parser = Parser::new(src);
-    let val = parser.parse_value()?;
+    let val = parser.parse_value(0)?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(parser.err("unexpected trailing content after JSON value"));
@@ -291,6 +332,14 @@ pub fn parse_json(src: &str) -> Result<JsonValue, JsonError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nested_arrays(depth: usize, inner: &str) -> String {
+        format!("{}{inner}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    fn nested_objects(depth: usize, inner: &str) -> String {
+        format!("{}{inner}{}", "{\"a\":".repeat(depth), "}".repeat(depth))
+    }
 
     #[test]
     fn parses_kicad_pro_snippet() {
@@ -313,5 +362,127 @@ mod tests {
             .and_then(JsonValue::as_f64);
         assert_eq!(w, Some(0.15));
         assert_eq!(val.get("enabled").and_then(JsonValue::as_bool), Some(true));
+    }
+
+    #[test]
+    fn nesting_depth_arrays_boundary() {
+        assert!(parse_json(&nested_arrays(MAX_DEPTH, "")).is_ok());
+        assert!(parse_json(&nested_arrays(MAX_DEPTH, "1")).is_ok());
+
+        let err = parse_json(&nested_arrays(MAX_DEPTH + 1, "")).unwrap_err();
+        assert_eq!(err.offset, MAX_DEPTH);
+        assert!(err.message.contains("depth"), "unexpected error: {err}");
+
+        assert!(parse_json(&nested_arrays(MAX_DEPTH + 1, "1")).is_err());
+        assert!(parse_json(&nested_arrays(10_000, "")).is_err());
+    }
+
+    #[test]
+    fn nesting_depth_objects_boundary() {
+        assert!(parse_json(&nested_objects(MAX_DEPTH - 1, "{}")).is_ok());
+        assert!(parse_json(&nested_objects(MAX_DEPTH, "1")).is_ok());
+
+        let err = parse_json(&nested_objects(MAX_DEPTH, "{}")).unwrap_err();
+        assert!(err.message.contains("depth"), "unexpected error: {err}");
+
+        assert!(parse_json(&nested_objects(MAX_DEPTH + 1, "1")).is_err());
+    }
+
+    #[test]
+    fn nesting_depth_mixed_and_siblings() {
+        // Alternating array/object nesting at exact MAX_DEPTH succeeds.
+        let mut open = String::new();
+        let mut close = String::new();
+        for i in 0..MAX_DEPTH {
+            if i % 2 == 0 {
+                open.push('[');
+                close.push(']');
+            } else {
+                open.push_str("{\"k\":");
+                close.push('}');
+            }
+        }
+        let close_rev: String = close.chars().rev().collect();
+        let exact = format!("{open}0{close_rev}");
+        assert!(parse_json(&exact).is_ok());
+
+        let too_deep_arr = format!("{open}[]{close_rev}");
+        assert!(parse_json(&too_deep_arr).is_err());
+
+        let too_deep_obj = format!("{open}{{}}{close_rev}");
+        assert!(parse_json(&too_deep_obj).is_err());
+
+        // Sibling subtrees each reaching MAX_DEPTH do not accumulate depth.
+        let branch = nested_arrays(MAX_DEPTH - 1, "0");
+        let siblings = format!("[{branch},{branch}]");
+        assert!(parse_json(&siblings).is_ok());
+    }
+
+    #[test]
+    fn decodes_valid_surrogate_pairs_and_bmp_escapes() {
+        assert_eq!(
+            parse_json(r#""\uD83D\uDE00""#).unwrap().as_str(),
+            Some("😀")
+        );
+        assert_eq!(parse_json(r#""\uD834\uDD1E""#).unwrap().as_str(), Some("𝄞"));
+        // Lowercase hex digits and surrounding text / escapes.
+        assert_eq!(
+            parse_json(r#""hi \ud83d\ude00\n\uD834\uDD1E!\u0041\u00e9""#)
+                .unwrap()
+                .as_str(),
+            Some("hi 😀\n𝄞!Aé")
+        );
+        // Exact surrogate pair boundaries (U+10000 and U+10FFFF) and adjacent BMP boundaries.
+        assert_eq!(
+            parse_json(r#""\uD800\uDC00\uDBFF\uDFFF\uD7FF\uE000""#)
+                .unwrap()
+                .as_str(),
+            Some("\u{10000}\u{10FFFF}\u{D7FF}\u{E000}")
+        );
+        // Surrogate pair inside an object key.
+        let obj = parse_json(r#"{"\uD83D\uDE00": "\uD834\uDD1E"}"#).unwrap();
+        assert_eq!(obj.get("😀").and_then(JsonValue::as_str), Some("𝄞"));
+    }
+
+    #[test]
+    fn rejects_invalid_and_unpaired_surrogates() {
+        let invalid_cases = [
+            // Unpaired high surrogate followed by ordinary characters.
+            r#""\uD83Dabc""#,
+            // High surrogate at end of string.
+            r#""\uD83D""#,
+            // High surrogate at end of input (unterminated).
+            r#""\uD83D"#,
+            // High surrogate followed by non-low-surrogate \uXXXX (BMP, high surrogate, boundary).
+            r#""\uD83D\u0041""#,
+            r#""\uD83D\uD83D\uDE00""#,
+            r#""\uD83D\uDBFF""#,
+            r#""\uD83D\uE000""#,
+            // High surrogate followed by backslash that is not \u.
+            r#""\uD83D\n""#,
+            r#""\uD83D\\uDE00""#,
+            r#""\uD83D\"#,
+            // High surrogate followed by truncated or invalid \u escape.
+            r#""\uD83D\u""#,
+            r#""\uD83D\uDE""#,
+            r#""\uD83D\uDE0""#,
+            r#""\uD83D\uZZZZ""#,
+            // Lone low surrogates (boundaries and middle) and reversed pair.
+            r#""\uDC00""#,
+            r#""\uDE00""#,
+            r#""\uDFFF""#,
+            r#""\uDE00\uD83D""#,
+            // Lone surrogate in object key.
+            r#"{"\uD83D": 1}"#,
+            // Leading '+' must not be accepted as a hex digit.
+            r#""\u+041""#,
+        ];
+
+        for case in invalid_cases {
+            assert!(
+                parse_json(case).is_err(),
+                "expected error for invalid JSON string: {case}"
+            );
+        }
     }
 }
