@@ -479,6 +479,11 @@ impl Board {
     }
 
     pub fn net(&self, id: NetId) -> Option<&Net> {
+        if let Some(idx) = id.0.checked_sub(1)
+            && let Some(net) = self.nets.get(idx as usize).filter(|n| n.id == id)
+        {
+            return Some(net);
+        }
         self.nets.iter().find(|n| n.id == id)
     }
 
@@ -2039,5 +2044,71 @@ mod tests {
                 "Display should not include 'invalid board:' prefix: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn board_net_lookup_handles_dense_zero_based_sparse_out_of_order_and_missing_ids() {
+        // Dense 1-based (BoardBuilder default)
+        let mut builder = Board::builder("dense", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let n1 = builder.add_net("N1");
+        let n2 = builder.add_net("N2");
+        let n3 = builder.add_net("N3");
+        let dense = builder.build();
+        assert_eq!(dense.net(n1).map(|n| n.name.as_str()), Some("N1"));
+        assert_eq!(dense.net(n2).map(|n| n.name.as_str()), Some("N2"));
+        assert_eq!(dense.net(n3).map(|n| n.name.as_str()), Some("N3"));
+        assert_eq!(dense.net(NetId(0)), None);
+        assert_eq!(dense.net(NetId(4)), None);
+        assert_eq!(dense.net(NetId(u32::MAX)), None);
+
+        // 0-based NetIds
+        let mut zero_based = minimal_valid_board();
+        zero_based.nets = vec![Net::new(NetId(0), "ZERO"), Net::new(NetId(1), "ONE")];
+        assert_eq!(
+            zero_based.net(NetId(0)).map(|n| n.name.as_str()),
+            Some("ZERO")
+        );
+        assert_eq!(
+            zero_based.net(NetId(1)).map(|n| n.name.as_str()),
+            Some("ONE")
+        );
+        assert_eq!(zero_based.net(NetId(2)), None);
+
+        // Sparse NetIds
+        let mut sparse = minimal_valid_board();
+        sparse.nets = vec![
+            Net::new(NetId(1), "FIRST"),
+            Net::new(NetId(10), "TEN"),
+            Net::new(NetId(1000), "THOUSAND"),
+        ];
+        assert_eq!(sparse.net(NetId(1)).map(|n| n.name.as_str()), Some("FIRST"));
+        assert_eq!(sparse.net(NetId(10)).map(|n| n.name.as_str()), Some("TEN"));
+        assert_eq!(
+            sparse.net(NetId(1000)).map(|n| n.name.as_str()),
+            Some("THOUSAND")
+        );
+        assert_eq!(sparse.net(NetId(2)), None);
+        assert_eq!(sparse.net(NetId(500)), None);
+
+        // Out-of-order NetIds (fast path index points to a different NetId, must fall back)
+        let mut reordered = minimal_valid_board();
+        reordered.nets = vec![
+            Net::new(NetId(3), "THREE"),
+            Net::new(NetId(1), "ONE"),
+            Net::new(NetId(2), "TWO"),
+        ];
+        assert_eq!(
+            reordered.net(NetId(1)).map(|n| n.name.as_str()),
+            Some("ONE")
+        );
+        assert_eq!(
+            reordered.net(NetId(2)).map(|n| n.name.as_str()),
+            Some("TWO")
+        );
+        assert_eq!(
+            reordered.net(NetId(3)).map(|n| n.name.as_str()),
+            Some("THREE")
+        );
+        assert_eq!(reordered.net(NetId(4)), None);
     }
 }
