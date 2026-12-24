@@ -507,4 +507,20 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn json_numbers_arrays_and_error_display() {
+        let v = parse_json(r#"[-42, 3.5e+2, -1.25E-1, 0]"#).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0].as_f64(), Some(-42.0));
+        assert_eq!(arr[1].as_f64(), Some(350.0));
+        assert!((arr[2].as_f64().unwrap() + 0.125).abs() < 1e-12);
+        assert_eq!(arr[3].as_f64(), Some(0.0));
+        assert!(arr[0].as_array().is_none());
+
+        let err = parse_json("{").unwrap_err();
+        let rendered = format!("{err}");
+        assert!(rendered.contains("JSON parse error"));
+    }
 }

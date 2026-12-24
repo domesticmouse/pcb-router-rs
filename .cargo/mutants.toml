@@ -16,6 +16,13 @@ exclude_globs = [
     "crates/pcb-harness/**",
 ]
 
+exclude_re = [
+    # Heap footprint telemetry estimates (RouteStats.estimated_heap_bytes); not routing correctness.
+    "in (GridEngine<'a>|PadObstacleGrid)::heap_bytes$",
+    # SVG debug overlay builder for visual diagnostics; not routing or DRC correctness.
+    "in GridEngine<'a>::build_debug_overlay$",
+]
+
 # Skip only the two disk-heavy 10-fixture KiCad tests while keeping all unit tests,
 # doc-tests, and pcb-router-grid's fast 9 canonical scenarios active.
 additional_cargo_test_args = [

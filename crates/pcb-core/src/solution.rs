@@ -276,4 +276,39 @@ mod tests {
         assert!(!make_via(3, 2).is_through(LayerId(0), LayerId(3)));
         assert!(!make_via(1, 1).is_through(LayerId(0), LayerId(3)));
     }
+
+    #[test]
+    fn via_spans_layer_and_debug_overlay() {
+        let buried = Via {
+            net: NetId(1),
+            position: Point::mm(1.0, 1.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(2),
+            end_layer: LayerId(1),
+        };
+        assert!(!buried.spans_layer(LayerId(0)));
+        assert!(buried.spans_layer(LayerId(1)));
+        assert!(buried.spans_layer(LayerId(2)));
+        assert!(!buried.spans_layer(LayerId(3)));
+
+        let mut overlay = DebugOverlay::new();
+        assert!(overlay.is_empty());
+
+        // Empty layer must not be pushed.
+        overlay.push_layer(DebugLayer::new("empty"));
+        assert!(overlay.layers.is_empty());
+        assert!(overlay.is_empty());
+
+        let mut layer = DebugLayer::new("congestion");
+        layer.primitives.push(DebugPrimitive::Circle {
+            center: Point::nm(0, 0),
+            radius: Nm(100),
+            color: "#fff".to_string(),
+            opacity: 0.5,
+        });
+        overlay.push_layer(layer);
+        assert_eq!(overlay.layers.len(), 1);
+        assert!(!overlay.is_empty());
+    }
 }

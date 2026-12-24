@@ -2345,4 +2345,90 @@ mod tests {
         assert!(loaded_ov_true.board.rules.allow_blind_buried_vias);
         assert_eq!(loaded_ov_true.metadata.rule_source, RuleSource::Override);
     }
+
+    #[test]
+    fn transform_fp_point_dedup_and_arc_tessellation() {
+        // Zero rotation fast path.
+        let p0 = transform_fp_point(10.0, 20.0, 0.0, 3.0, 4.0);
+        assert!((p0.0 - 13.0).abs() < 1e-9 && (p0.1 - 24.0).abs() < 1e-9);
+
+        // 30-degree rotation exercises both cos and sin terms with distinct signs.
+        let p30 = transform_fp_point(10.0, 20.0, 30.0, 4.0, 2.0);
+        let rad = 30.0_f64.to_radians();
+        let ex = 10.0 + 4.0 * rad.cos() + 2.0 * rad.sin();
+        let ey = 20.0 - 4.0 * rad.sin() + 2.0 * rad.cos();
+        assert!((p30.0 - ex).abs() < 1e-9);
+        assert!((p30.1 - ey).abs() < 1e-9);
+
+        // push_dedup_mm drops near-duplicates (< 1e-5) and keeps distinct points.
+        let mut pts = Vec::new();
+        push_dedup_mm(&mut pts, (1.0, 2.0));
+        push_dedup_mm(&mut pts, (1.0 + 1e-6, 2.0));
+        push_dedup_mm(&mut pts, (1.01, 2.0));
+        assert_eq!(pts.len(), 2);
+
+        // Collinear arc returns 3-point polyline directly.
+        let col = tessellate_arc_mm((0.0, 0.0), (5.0, 0.0), (10.0, 0.0), 0.05);
+        assert_eq!(col, vec![(0.0, 0.0), (5.0, 0.0), (10.0, 0.0)]);
+
+        // Quarter-circle arc (both CCW and CW) stays on radius 10.0 within tol_mm.
+        let r = 10.0_f64;
+        let mid_ccw = (
+            r * std::f64::consts::FRAC_PI_4.cos(),
+            r * std::f64::consts::FRAC_PI_4.sin(),
+        );
+        let arc_ccw = tessellate_arc_mm((r, 0.0), mid_ccw, (0.0, r), 0.02);
+        assert!(arc_ccw.len() >= 5);
+        for &(x, y) in &arc_ccw {
+            assert!((x.hypot(y) - r).abs() < 1e-6);
+        }
+        let arc_cw = tessellate_arc_mm((0.0, r), mid_ccw, (r, 0.0), 0.02);
+        assert_eq!(arc_cw.len(), arc_ccw.len());
+    }
+
+    #[test]
+    fn fallback_bounds_without_edge_cuts_and_open_segment_chaining() {
+        // Board with no Edge.Cuts exercises compute_fallback_bounds_mm across pads, tracks, vias.
+        let no_edge_pcb = r#"
+        (kicad_pcb (version 20240108) (generator pcbnew)
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+          )
+          (net 0 "")
+          (net 1 "SIG")
+          (footprint "R_0603" (layer "F.Cu") (at 10 10 90)
+            (property "Reference" "R1")
+            (pad "1" thru_hole oval (at 1 0) (size 1.6 1.2) (drill oval 0.8 0.6) (layers "*.Cu") (net 1 "SIG"))
+            (pad "2" smd roundrect (at -1 0) (size 1.0 0.8) (roundrect_rratio 0.25) (layers "F.Cu") (net 1 "SIG"))
+          )
+          (segment (start 10 10) (end 20 15) (width 0.25) (layer "F.Cu") (net 1))
+          (via (at 20 15) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+        )
+        "#;
+        let loaded = parse_kicad_pcb_str(no_edge_pcb, None, &KicadLoadOptions::default()).unwrap();
+        assert!(loaded.board.outline.width() > Nm::from_mm(10.0));
+        assert!(loaded.board.outline.height() > Nm::from_mm(5.0));
+        assert_eq!(loaded.board.pads.len(), 2);
+        assert_eq!(loaded.board.pads[0].drill, Some(Nm::from_mm(0.8)));
+
+        // Board with Edge.Cuts formed from 4 unordered gr_line segments exercises chain_open_segments_mm.
+        let chained_edge_pcb = r#"
+        (kicad_pcb (version 20240108) (generator pcbnew)
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+          )
+          (net 0 "")
+          (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+          (gr_line (start 20 10) (end 0 10) (layer "Edge.Cuts"))
+          (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+          (gr_line (start 0 10) (end 0 0) (layer "Edge.Cuts"))
+        )
+        "#;
+        let chained =
+            parse_kicad_pcb_str(chained_edge_pcb, None, &KicadLoadOptions::default()).unwrap();
+        assert_eq!(chained.board.outline.width(), Nm::from_mm(20.0));
+        assert_eq!(chained.board.outline.height(), Nm::from_mm(10.0));
+    }
 }

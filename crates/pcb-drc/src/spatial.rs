@@ -887,7 +887,49 @@ mod tests {
         let poly_64 = make_circle_polygon(Point::mm(10.0, 10.0), 5.0, 64);
         let ipoly_64 = IndexedPolygon::new(&poly_64);
         assert!(ipoly_64.edge_tree.is_some());
+        assert!(!ipoly_63.is_indexed());
+        assert!(ipoly_64.is_indexed());
         assert!(ipoly_64.contains_point(Point::mm(10.0, 10.0)));
         assert!(!ipoly_64.contains_point(Point::mm(20.0, 10.0)));
+    }
+
+    #[test]
+    fn net_index_zone_excess_clearance_and_ray_cast_edge_step() {
+        let mut b = Board::builder("z_excess", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n1 = b.add_net_with_rules("N1", None, Some(Nm::from_mm(0.3)));
+        let board = b.build();
+        let idx = NetIndex::new(&board);
+        // zone_excess_clearance = max(net_clearance, zone_override) - default board clearance (0.2 mm)
+        assert_eq!(
+            idx.zone_excess_clearance(n1, Some(Nm::from_mm(0.5))),
+            Nm::from_mm(0.3)
+        );
+        assert_eq!(
+            idx.zone_excess_clearance(n1, Some(Nm::from_mm(0.15))),
+            Nm::from_mm(0.1)
+        );
+        assert_eq!(idx.zone_excess_clearance(n1, None), Nm::from_mm(0.1));
+
+        // ray_cast_edge_step: upward edge, downward edge, collinear boundary, collinear outside
+        let up = Segment::new(Point::nm(0, 0), Point::nm(10, 10));
+        let mut inside = false;
+        assert!(ray_cast_edge_step(Point::nm(5, 5), up, &mut inside));
+        inside = false;
+        assert!(!ray_cast_edge_step(Point::nm(15, 15), up, &mut inside));
+        assert!(!inside);
+        inside = false;
+        assert!(!ray_cast_edge_step(Point::nm(2, 5), up, &mut inside));
+        assert!(inside);
+        inside = false;
+        assert!(!ray_cast_edge_step(Point::nm(8, 5), up, &mut inside));
+        assert!(!inside);
+
+        let down = Segment::new(Point::nm(10, 10), Point::nm(0, 0));
+        inside = false;
+        assert!(!ray_cast_edge_step(Point::nm(2, 5), down, &mut inside));
+        assert!(inside);
+        inside = false;
+        assert!(!ray_cast_edge_step(Point::nm(8, 5), down, &mut inside));
+        assert!(!inside);
     }
 }

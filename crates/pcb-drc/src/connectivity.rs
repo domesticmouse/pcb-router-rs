@@ -496,3 +496,333 @@ pub(crate) fn check_connectivity_with_index(
 
     results
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcb_core::{Board, FilledZone, Polygon};
+
+    #[test]
+    fn contact_predicates_enforce_layer_bbox_and_distance() {
+        let layers = [LayerId(0), LayerId(1), LayerId(2)];
+        let mut b = Board::builder("conn_pred", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(3);
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        let board = b.build();
+        let pad = &board.pads[0];
+        let pad_bbox = pad.bbox();
+
+        // pad_touches_track: same layer touching vs wrong layer vs too far
+        let tr_touch = Track {
+            net: n1,
+            layer: LayerId(0),
+            start: Point::mm(5.6, 5.0),
+            end: Point::mm(9.0, 5.0),
+            width: Nm::from_mm(0.3), // half = 0.15; pad edge at 5.5, gap = 0.1 <= 0.15
+        };
+        let tr_wrong_layer = Track {
+            layer: LayerId(1),
+            ..tr_touch.clone()
+        };
+        let tr_far = Track {
+            start: Point::mm(6.0, 5.0), // gap = 0.5 > 0.15
+            ..tr_touch.clone()
+        };
+        let t_bbox = |t: &Track| t.segment().bbox().expand(t.width.half() + Nm(100));
+        assert!(pad_touches_track(
+            pad,
+            pad_bbox,
+            &tr_touch,
+            t_bbox(&tr_touch)
+        ));
+        assert!(!pad_touches_track(
+            pad,
+            pad_bbox,
+            &tr_wrong_layer,
+            t_bbox(&tr_wrong_layer)
+        ));
+        assert!(!pad_touches_track(pad, pad_bbox, &tr_far, t_bbox(&tr_far)));
+
+        // pad_touches_via: touching, wrong layer span, too far
+        let v_touch = Via {
+            net: n1,
+            position: Point::mm(5.7, 5.0),
+            diameter: Nm::from_mm(0.5), // r = 0.25; pad edge at 5.5, gap = 0.2 <= 0.25
+            drill: Nm::from_mm(0.2),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+        let v_wrong_span = Via {
+            start_layer: LayerId(1),
+            end_layer: LayerId(2),
+            ..v_touch.clone()
+        };
+        let v_far = Via {
+            position: Point::mm(6.0, 5.0),
+            ..v_touch.clone()
+        };
+        let v_bbox =
+            |v: &Via| Rect::from_center_size(v.position, v.diameter, v.diameter).expand(Nm(100));
+        assert!(pad_touches_via(
+            pad,
+            pad_bbox,
+            &v_touch,
+            v_bbox(&v_touch),
+            &layers
+        ));
+        assert!(!pad_touches_via(
+            pad,
+            pad_bbox,
+            &v_wrong_span,
+            v_bbox(&v_wrong_span),
+            &layers
+        ));
+        assert!(!pad_touches_via(
+            pad,
+            pad_bbox,
+            &v_far,
+            v_bbox(&v_far),
+            &layers
+        ));
+
+        // track_touches_track: touching, wrong layer, too far
+        let tr_b = Track {
+            net: n1,
+            layer: LayerId(0),
+            start: Point::mm(9.2, 5.0), // gap 0.2 <= 0.15 + 0.15 = 0.30
+            end: Point::mm(12.0, 5.0),
+            width: Nm::from_mm(0.3),
+        };
+        let tr_b_far = Track {
+            start: Point::mm(9.5, 5.0), // gap 0.5 > 0.30
+            ..tr_b.clone()
+        };
+        assert!(track_touches_track(
+            &tr_touch,
+            t_bbox(&tr_touch),
+            &tr_b,
+            t_bbox(&tr_b)
+        ));
+        assert!(!track_touches_track(
+            &tr_wrong_layer,
+            t_bbox(&tr_wrong_layer),
+            &tr_b,
+            t_bbox(&tr_b)
+        ));
+        assert!(!track_touches_track(
+            &tr_touch,
+            t_bbox(&tr_touch),
+            &tr_b_far,
+            t_bbox(&tr_b_far)
+        ));
+
+        // track_touches_via: touching, wrong span, too far
+        assert!(track_touches_via(
+            &tr_touch,
+            t_bbox(&tr_touch),
+            &v_touch,
+            v_bbox(&v_touch)
+        ));
+        assert!(!track_touches_via(
+            &tr_touch,
+            t_bbox(&tr_touch),
+            &v_wrong_span,
+            v_bbox(&v_wrong_span)
+        ));
+        let v_far_tr = Via {
+            position: Point::mm(5.7, 6.0),
+            ..v_touch.clone()
+        };
+        assert!(!track_touches_via(
+            &tr_touch,
+            t_bbox(&tr_touch),
+            &v_far_tr,
+            v_bbox(&v_far_tr)
+        ));
+
+        // via_touches_via: touching, disjoint span, too far
+        let v2 = Via {
+            net: n1,
+            position: Point::mm(6.1, 5.0), // dist = 0.4 <= 0.25 + 0.25 = 0.5
+            diameter: Nm::from_mm(0.5),
+            drill: Nm::from_mm(0.2),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+        let v2_disjoint = Via {
+            start_layer: LayerId(2),
+            end_layer: LayerId(2),
+            ..v2.clone()
+        };
+        let v2_far = Via {
+            position: Point::mm(6.5, 5.0), // dist = 0.8 > 0.5
+            ..v2.clone()
+        };
+        assert!(via_touches_via(
+            &v_touch,
+            v_bbox(&v_touch),
+            &v2,
+            v_bbox(&v2),
+            &layers
+        ));
+        assert!(!via_touches_via(
+            &v_touch,
+            v_bbox(&v_touch),
+            &v2_disjoint,
+            v_bbox(&v2_disjoint),
+            &layers
+        ));
+        assert!(!via_touches_via(
+            &v_touch,
+            v_bbox(&v_touch),
+            &v2_far,
+            v_bbox(&v2_far),
+            &layers
+        ));
+
+        // zone poly contact predicates (edge touch + outside + wrong layer)
+        let poly = Polygon::from_rect(Rect::from_mm(10.0, 4.0, 15.0, 6.0));
+        let ipoly = IndexedPolygon::new(&poly);
+        let poly_bbox = poly.bbox().unwrap();
+        let tr_zone_edge = Track {
+            net: n1,
+            layer: LayerId(0),
+            start: Point::mm(8.0, 5.0),
+            end: Point::mm(9.9, 5.0), // gap 0.1 <= 0.15
+            width: Nm::from_mm(0.3),
+        };
+        let tr_zone_far = Track {
+            end: Point::mm(9.5, 5.0), // gap 0.5 > 0.15
+            ..tr_zone_edge.clone()
+        };
+        assert!(track_touches_zone_poly(
+            &tr_zone_edge,
+            t_bbox(&tr_zone_edge),
+            LayerId(0),
+            &ipoly,
+            poly_bbox
+        ));
+        assert!(!track_touches_zone_poly(
+            &tr_zone_edge,
+            t_bbox(&tr_zone_edge),
+            LayerId(1),
+            &ipoly,
+            poly_bbox
+        ));
+        assert!(!track_touches_zone_poly(
+            &tr_zone_far,
+            t_bbox(&tr_zone_far),
+            LayerId(0),
+            &ipoly,
+            poly_bbox
+        ));
+
+        let v_zone_edge = Via {
+            net: n1,
+            position: Point::mm(9.8, 5.0), // gap 0.2 <= 0.25
+            diameter: Nm::from_mm(0.5),
+            drill: Nm::from_mm(0.2),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+        let v_zone_far = Via {
+            position: Point::mm(9.5, 5.0),
+            ..v_zone_edge.clone()
+        };
+        assert!(via_touches_zone_poly(
+            &v_zone_edge,
+            v_bbox(&v_zone_edge),
+            LayerId(0),
+            &ipoly,
+            poly_bbox
+        ));
+        assert!(!via_touches_zone_poly(
+            &v_zone_edge,
+            v_bbox(&v_zone_edge),
+            LayerId(2),
+            &ipoly,
+            poly_bbox
+        ));
+        assert!(!via_touches_zone_poly(
+            &v_zone_far,
+            v_bbox(&v_zone_far),
+            LayerId(0),
+            &ipoly,
+            poly_bbox
+        ));
+    }
+
+    #[test]
+    fn check_connectivity_chains_tracks_vias_and_zones() {
+        let mut b = Board::builder("chain", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(2);
+        let n1 = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(25.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(n1),
+        );
+        let board = b.build();
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId(0),
+                    start: Point::mm(2.0, 5.0),
+                    end: Point::mm(8.0, 5.0),
+                    width: Nm::from_mm(0.3),
+                },
+                Track {
+                    net: n1,
+                    layer: LayerId(0),
+                    start: Point::mm(8.0, 5.0),
+                    end: Point::mm(12.0, 5.0),
+                    width: Nm::from_mm(0.3),
+                },
+            ],
+            vias: vec![
+                Via {
+                    net: n1,
+                    position: Point::mm(12.0, 5.0),
+                    diameter: Nm::from_mm(0.6),
+                    drill: Nm::from_mm(0.3),
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(1),
+                },
+                Via {
+                    net: n1,
+                    position: Point::mm(12.5, 5.0),
+                    diameter: Nm::from_mm(0.6),
+                    drill: Nm::from_mm(0.3),
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(1),
+                },
+            ],
+            zones: vec![FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(12.4, 3.0, 26.0, 7.0))],
+            }],
+        };
+        let res = check_connectivity(&board, &sol);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].component_count, 1);
+        assert!(res[0].missing_links.is_empty());
+    }
+}

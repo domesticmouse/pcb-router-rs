@@ -4678,4 +4678,130 @@ mod tests {
                 if item_a == "zone#0[2](N1)" && item_b == "zone#1[0](N2)" && *required_nm == 500_000
         )));
     }
+
+    #[test]
+    fn route_metrics_completion_ratio_handles_zero_partial_and_full() {
+        let mut m = RouteMetrics::default();
+        assert_eq!(m.completion_ratio(), 1.0);
+        m.total_nets = 5;
+        m.routed_nets = 2;
+        assert!((m.completion_ratio() - 0.4).abs() < 1e-12);
+        m.routed_nets = 5;
+        assert_eq!(m.completion_ratio(), 1.0);
+    }
+
+    #[test]
+    fn indexed_zone_helpers_catch_keepouts_board_edge_and_clearances() {
+        // 72-vertex circular copper pour triggers IndexedPolygon BVH fast paths (>= 64 verts).
+        let make_circle = |cx: f64, cy: f64, r: f64, n: usize| -> Polygon {
+            let verts = (0..n)
+                .map(|i| {
+                    let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+                    Point::mm(cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect();
+            Polygon::new(verts)
+        };
+
+        let mut b = Board::builder("indexed_zone_drc", Rect::from_mm(0.0, 0.0, 40.0, 40.0));
+        let n1 = b.add_net("GND");
+        let n2 = b.add_net("SIG");
+        // Foreign pad near the edge of the circle pour at (20, 20), r=8 -> edge at x=28
+        b.add_smd_circle_pad(
+            "P_NEAR",
+            Point::mm(28.5, 20.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n2),
+        );
+        // Rectangular keepout overlapping the pour
+        b.add_keepout(
+            "KO_RECT",
+            Rect::from_mm(18.0, 18.0, 22.0, 22.0),
+            LayerSet::All,
+        );
+        // Polygonal keepout (CCW triangle) overlapping the pour
+        b.add_polygon_keepout(
+            "KO_POLY",
+            Polygon::new(vec![
+                Point::mm(13.0, 19.0),
+                Point::mm(16.0, 19.0),
+                Point::mm(14.5, 22.0),
+            ]),
+            LayerSet::All,
+        );
+        let board = b.build();
+
+        let big_circle = make_circle(20.0, 20.0, 8.0, 72);
+        let edge_circle = make_circle(3.0, 20.0, 2.9, 72); // 0.1 mm from left board edge (< 0.3 mm rule)
+        let foreign_circle = make_circle(20.0, 31.1, 3.0, 72); // 0.1 mm from big_circle at y=28.0..28.1
+
+        let sol = RoutingSolution {
+            tracks: vec![Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(20.0, 11.8), // 0.2 mm from big_circle bottom y=12.0, half-width 0.125 -> 0.075 mm gap
+                end: Point::mm(25.0, 11.8),
+                width: Nm::from_mm(0.25),
+            }],
+            vias: vec![Via {
+                net: n2,
+                position: Point::mm(11.6, 20.0), // 0.4 mm from x=12.0, radius 0.3 -> 0.1 mm gap
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            }],
+            zones: vec![
+                FilledZone {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    clearance: None,
+                    polygons: vec![big_circle, edge_circle],
+                },
+                FilledZone {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    clearance: None,
+                    polygons: vec![foreign_circle],
+                },
+            ],
+        };
+
+        let report = check_drc(&board, &sol);
+        assert!(report.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Keepout { keepout, .. } if keepout == "KO_RECT"
+        )));
+        assert!(report.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Keepout { keepout, .. } if keepout == "KO_POLY"
+        )));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| matches!(&v.kind, ViolationKind::BoardEdge { .. }))
+        );
+        assert!(report.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, .. }
+                if item_a.starts_with("zone#0") && item_b.contains("track#0")
+        )));
+        assert!(report.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, .. }
+                if item_a.starts_with("zone#0") && item_b.contains("P_NEAR")
+        )));
+        assert!(report.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, .. }
+                if item_a.starts_with("zone#0") && item_b.contains("via#0")
+        )));
+        assert!(report.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance { item_a, item_b, .. }
+                if item_a.starts_with("zone#0") && item_b.starts_with("zone#1")
+        )));
+    }
 }
