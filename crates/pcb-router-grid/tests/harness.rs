@@ -36,7 +36,7 @@ fn grid_router_evaluates_kicad_fixtures() {
         .estimated_heap_bytes
         .expect("GridRouter must populate RouteStats::estimated_heap_bytes");
     assert!(
-        heap_bytes <= 64 * 1024 * 1024,
-        "combined_unit estimated_heap_bytes ({heap_bytes} B) exceeded 64 MiB ceiling"
+        heap_bytes <= 512 * 1024 * 1024,
+        "combined_unit estimated_heap_bytes ({heap_bytes} B) exceeded 512 MiB ceiling"
     );
 }

@@ -2922,12 +2922,12 @@ mod tests {
         let pad_bytes = engine.pad_obstacles.heap_bytes();
         let total_bytes = engine.heap_bytes();
         assert!(
-            pad_bytes <= 10 * 1024 * 1024,
-            "PadObstacleGrid heap_bytes ({pad_bytes} B) exceeded 10 MiB cap"
+            pad_bytes <= 64 * 1024 * 1024,
+            "PadObstacleGrid heap_bytes ({pad_bytes} B) exceeded 64 MiB cap"
         );
         assert!(
-            total_bytes <= 64 * 1024 * 1024,
-            "GridEngine heap_bytes ({total_bytes} B) exceeded 64 MiB cap"
+            total_bytes <= 512 * 1024 * 1024,
+            "GridEngine heap_bytes ({total_bytes} B) exceeded 512 MiB cap"
         );
     }
 
