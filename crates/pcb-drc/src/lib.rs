@@ -109,6 +109,47 @@ impl DrcReport {
 }
 
 /// Run full geometric DRC, board-edge, keepout, width, and electrical connectivity checks.
+///
+/// # Examples
+///
+/// ```
+/// use pcb_core::{Board, LayerId, Nm, Point, Rect, RoutingSolution, Track};
+/// use pcb_drc::check_drc;
+///
+/// let mut builder = Board::builder("single_net", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+/// let n1 = builder.add_net("SIG1");
+/// builder.add_smd_circle_pad(
+///     "P1",
+///     Point::mm(3.0, 5.0),
+///     Nm::from_mm(1.0),
+///     LayerId::TOP,
+///     Some(n1),
+/// );
+/// builder.add_smd_circle_pad(
+///     "P2",
+///     Point::mm(17.0, 5.0),
+///     Nm::from_mm(1.0),
+///     LayerId::TOP,
+///     Some(n1),
+/// );
+/// let board = builder.build();
+///
+/// let solution = RoutingSolution {
+///     tracks: vec![Track {
+///         net: n1,
+///         layer: LayerId::TOP,
+///         start: Point::mm(3.0, 5.0),
+///         end: Point::mm(17.0, 5.0),
+///         width: board.rules.trace_width,
+///     }],
+///     vias: vec![],
+///     zones: vec![],
+/// };
+///
+/// let report = check_drc(&board, &solution);
+/// assert!(report.is_clean());
+/// assert_eq!(report.metrics.routed_nets, 1);
+/// ```
 pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
     let mut violations = Vec::new();
     let valid_layers: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();

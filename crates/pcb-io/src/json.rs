@@ -278,6 +278,19 @@ impl<'a> Parser<'a> {
 }
 
 /// Parse a JSON document string into a `JsonValue`.
+///
+/// # Examples
+///
+/// ```
+/// use pcb_io::{JsonValue, parse_json};
+///
+/// let value = parse_json(r#"{"rules": {"min_clearance": 0.15}, "strict": true}"#).unwrap();
+/// assert_eq!(
+///     value.get_path(&["rules", "min_clearance"]).and_then(JsonValue::as_f64),
+///     Some(0.15),
+/// );
+/// assert_eq!(value.get("strict").and_then(JsonValue::as_bool), Some(true));
+/// ```
 pub fn parse_json(src: &str) -> Result<JsonValue, JsonError> {
     let mut parser = Parser::new(src);
     let val = parser.parse_value()?;

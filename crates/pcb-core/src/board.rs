@@ -370,6 +370,33 @@ impl Board {
 }
 
 /// Fluent builder for constructing synthetic or programmatic `Board` fixtures.
+///
+/// # Examples
+///
+/// ```
+/// use pcb_core::{BoardBuilder, LayerId, Nm, Point, Rect};
+///
+/// let mut builder = BoardBuilder::new("minimal", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+/// let sig = builder.add_net("SIG1");
+/// builder.add_smd_circle_pad(
+///     "U1.1",
+///     Point::mm(4.0, 5.0),
+///     Nm::from_mm(1.0),
+///     LayerId::TOP,
+///     Some(sig),
+/// );
+/// builder.add_smd_circle_pad(
+///     "U2.1",
+///     Point::mm(16.0, 5.0),
+///     Nm::from_mm(1.0),
+///     LayerId::TOP,
+///     Some(sig),
+/// );
+///
+/// let board = builder.build();
+/// assert_eq!(board.layer_count(), 2);
+/// assert!(board.validate().is_ok());
+/// ```
 #[derive(Clone, Debug)]
 pub struct BoardBuilder {
     name: String,

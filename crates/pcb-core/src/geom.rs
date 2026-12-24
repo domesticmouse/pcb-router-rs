@@ -180,6 +180,25 @@ impl Segment {
 
 /// A closed simple 2D polygon defined by ordered vertices (implicitly closed
 /// from the last vertex back to the first).
+///
+/// # Examples
+///
+/// ```
+/// use pcb_core::{Point, Polygon, Rect};
+///
+/// let poly = Polygon::new(vec![
+///     Point::mm(0.0, 0.0),
+///     Point::mm(10.0, 0.0),
+///     Point::mm(10.0, 5.0),
+///     Point::mm(5.0, 5.0),
+///     Point::mm(5.0, 10.0),
+///     Point::mm(0.0, 10.0),
+/// ]);
+///
+/// assert_eq!(poly.bbox(), Some(Rect::from_mm(0.0, 0.0, 10.0, 10.0)));
+/// assert!(poly.contains_point(Point::mm(2.0, 8.0)));
+/// assert!(!poly.contains_point(Point::mm(8.0, 8.0)));
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Polygon {
     pub vertices: Vec<Point>,

@@ -6,6 +6,17 @@ use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 /// Using fixed-point integer nanometers avoids floating-point drift across
 /// routing engines, geometric DRC checks, and EDA interchange formats (KiCad,
 /// Specctra DSN/SES), while converting cleanly across FFI boundaries (PyO3).
+///
+/// # Examples
+///
+/// ```
+/// use pcb_core::Nm;
+///
+/// let trace_width = Nm::from_mm(0.25);
+/// assert_eq!(trace_width.as_nm(), 250_000);
+/// assert!((trace_width.as_mm() - 0.25).abs() < 1e-12);
+/// assert_eq!(Nm::from_nm(1_000_000), Nm::from_mm(1.0));
+/// ```
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Nm(pub i64);
 
