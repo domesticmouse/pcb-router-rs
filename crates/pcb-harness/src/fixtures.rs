@@ -153,6 +153,8 @@ pub struct FixtureOutcome {
     pub expect_pass: bool,
     pub budget_violations: Vec<String>,
     pub svg_path: Option<PathBuf>,
+    /// Path to the reference KiCad routing SVG written during this run, or `None` when
+    /// `cfg.output_dir` is `None` or `cfg.write_reference_svgs` is `false`.
     pub reference_svg_path: Option<PathBuf>,
     pub error: Option<String>,
 }
@@ -480,7 +482,11 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
         None
     };
 
-    let reference_svg_path = write_reference_svg(fixture, cfg);
+    let reference_svg_path = if cfg.write_reference_svgs {
+        write_reference_svg(fixture, cfg)
+    } else {
+        None
+    };
 
     FixtureOutcome {
         fixture_id: fixture.id.clone(),

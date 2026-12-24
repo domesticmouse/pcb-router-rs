@@ -1250,6 +1250,7 @@ fn main() -> ExitCode {
     let cfg = HarnessConfig {
         output_dir: Some(args.out_dir.clone()),
         svg_options: SvgOptions::default(),
+        write_reference_svgs: false,
     };
 
     for fx in &kicad_fixtures {

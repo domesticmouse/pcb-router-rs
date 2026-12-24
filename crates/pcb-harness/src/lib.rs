@@ -23,6 +23,10 @@ pub struct HarnessConfig {
     /// Set to `None` to disable disk output.
     pub output_dir: Option<PathBuf>,
     pub svg_options: SvgOptions,
+    /// Whether `run_kicad_fixture` / `run_kicad_suite` should render and write reference
+    /// KiCad routing SVGs (`<output_dir>/kicad-reference/<id>.svg`). Defaults to `true`;
+    /// set to `false` when callers write reference SVGs once upfront (e.g. `pcb-bench`).
+    pub write_reference_svgs: bool,
 }
 
 impl Default for HarnessConfig {
@@ -33,6 +37,7 @@ impl Default for HarnessConfig {
         Self {
             output_dir: Some(dir),
             svg_options: SvgOptions::default(),
+            write_reference_svgs: true,
         }
     }
 }
@@ -229,7 +234,23 @@ pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
     report
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String {
+    let router_name = escape_html(router_name);
     let mut html = String::with_capacity(4096);
     let _ = writeln!(
         html,
@@ -266,24 +287,22 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
         } else {
             ("fail", "FAIL")
         };
+        let scenario_id = escape_html(&o.scenario_id);
+        let description = escape_html(&o.description);
         let _ = writeln!(
             html,
             r#"  <div class="card">
-    <div class="card-head"><span>{}</span><span class="{badge_cls}">{badge_txt}</span></div>
-    <div class="desc">{}</div>
+    <div class="card-head"><span>{scenario_id}</span><span class="{badge_cls}">{badge_txt}</span></div>
+    <div class="desc">{description}</div>
     <div class="meta">nets {}/{} · len {:.2}mm · vias {} · drc {} · {:.2}ms</div>
-    <div class="svg-wrap"><img src="{}.svg" alt="{}"/></div>
+    <div class="svg-wrap"><img src="{scenario_id}.svg" alt="{scenario_id}"/></div>
   </div>"#,
-            o.scenario_id,
-            o.description,
             o.drc.metrics.routed_nets,
             o.drc.metrics.total_nets,
             o.drc.metrics.total_wirelength_mm,
             o.drc.metrics.via_count,
             o.drc.violations.len(),
             o.stats.elapsed_ms,
-            o.scenario_id,
-            o.scenario_id,
         );
     }
 
@@ -331,7 +350,9 @@ impl Router for NaiveStraightRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcb_core::{Board, LayerId, Nm, Point, Rect};
     use pcb_drc::ViolationKind;
+    use pcb_io::{KicadMetadata, RuleSource};
 
     #[test]
     fn harness_verifies_naive_router_and_writes_svg_gallery() {
@@ -378,5 +399,119 @@ mod tests {
         );
 
         assert!(report.gallery_path.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn build_gallery_html_escapes_special_html_characters() {
+        let outcome = ScenarioOutcome {
+            scenario_id: r#"sc<&>"'id"#.into(),
+            description: r#"Desc with <script>alert("x&'y'")</script>"#.into(),
+            router_name: r#"r<&>"'n"#.into(),
+            drc: DrcReport::default(),
+            stats: RouteStats::default(),
+            svg_path: None,
+            error: None,
+        };
+
+        let html = build_gallery_html(r#"router & <"best"> 'v1'"#, &[outcome]);
+
+        assert!(html.contains(
+            "<title>PCB Router Harness — router &amp; &lt;&quot;best&quot;&gt; &#39;v1&#39;</title>"
+        ));
+        assert!(html.contains("<code>router &amp; &lt;&quot;best&quot;&gt; &#39;v1&#39;</code>"));
+        assert!(html.contains("<span>sc&lt;&amp;&gt;&quot;&#39;id</span>"));
+        assert!(html.contains(
+            r#"<div class="desc">Desc with &lt;script&gt;alert(&quot;x&amp;&#39;y&#39;&quot;)&lt;/script&gt;</div>"#
+        ));
+        assert!(html.contains(
+            r#"<img src="sc&lt;&amp;&gt;&quot;&#39;id.svg" alt="sc&lt;&amp;&gt;&quot;&#39;id"/>"#
+        ));
+        assert!(!html.contains("<script>"));
+    }
+
+    fn minimal_test_fixture(id: &str) -> KicadFixture {
+        let mut b = Board::builder(id, Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let net = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(net),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(8.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(net),
+        );
+        let board = b.build();
+        let reference = RoutingSolution::new();
+        let reference_drc = check_drc(&board, &reference);
+        KicadFixture {
+            id: id.to_string(),
+            path: PathBuf::from(format!("{id}.kicad_pcb")),
+            description: "minimal test fixture".into(),
+            board,
+            reference,
+            reference_drc,
+            metadata: KicadMetadata {
+                format_version: None,
+                generator: None,
+                rule_source: RuleSource::Default,
+                footprints_count: 0,
+                segments_count: 0,
+                arcs_count: 0,
+                vias_count: 0,
+                copper_zones_count: 0,
+                filled_polygons_count: 0,
+                keepouts_count: 0,
+                edge_cuts_loops: 0,
+                original_origin_mm: (0.0, 0.0),
+            },
+            expectation: FixtureExpectation::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn run_kicad_fixture_respects_write_reference_svgs_toggle() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("pcb-harness-ref-svg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let fixture = minimal_test_fixture("mini_board");
+        let ref_svg = tmp_root.join("kicad-reference").join("mini_board.svg");
+
+        // 1. With write_reference_svgs = false, router SVG is written but reference SVG is skipped.
+        let cfg_skip = HarnessConfig {
+            output_dir: Some(tmp_root.clone()),
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+        };
+        let out_skip = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_skip);
+        assert!(out_skip.svg_path.as_ref().unwrap().exists());
+        assert!(out_skip.reference_svg_path.is_none());
+        assert!(!ref_svg.exists());
+
+        // Existing reference SVG is not overwritten when write_reference_svgs = false.
+        fs::create_dir_all(ref_svg.parent().unwrap()).unwrap();
+        fs::write(&ref_svg, "<!-- sentinel -->").unwrap();
+        let out_keep = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_skip);
+        assert!(out_keep.reference_svg_path.is_none());
+        assert_eq!(fs::read_to_string(&ref_svg).unwrap(), "<!-- sentinel -->");
+
+        // 2. With write_reference_svgs = true (the default), reference SVG is rendered and written.
+        let cfg_write = HarnessConfig {
+            output_dir: Some(tmp_root.clone()),
+            ..HarnessConfig::default()
+        };
+        assert!(cfg_write.write_reference_svgs);
+        let out_write = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_write);
+        assert_eq!(out_write.reference_svg_path.as_ref(), Some(&ref_svg));
+        let written = fs::read_to_string(&ref_svg).unwrap();
+        assert!(written.contains("<svg"));
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }
