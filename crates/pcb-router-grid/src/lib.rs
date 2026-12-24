@@ -2,9 +2,12 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::time::Instant;
 
+use pcb_core::distance::{
+    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
+};
 use pcb_core::{
-    Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, Pad, PadShape, Point,
-    Rect, RouteError, RouteOutput, RouteStats, Router, RoutingSolution, Track, Via,
+    Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, Pad, Point, Rect,
+    RouteError, RouteOutput, RouteStats, Router, RoutingSolution, Track, Via,
 };
 
 /// Configuration parameters for [`GridRouter`].
@@ -201,7 +204,7 @@ impl<'a> GridEngine<'a> {
         // Compute Euclidean halo offsets so center-to-center distance >= required clearance
         // even for parallel 45-degree segments.
         let req_tt = (max_trace_w.0 + max_clr.0) as f64;
-        let req_tv = (via_d.0 as f64 / 2.0) + (max_trace_w.0 as f64 / 2.0) + max_clr.0 as f64;
+        let req_tv = via_d.half_f64() + max_trace_w.half_f64() + max_clr.0 as f64;
         let req_vv = (via_d.0 + max_clr.0) as f64;
 
         let halo_tt = build_disk_halo(req_tt, pitch as f64);
@@ -268,18 +271,17 @@ impl<'a> GridEngine<'a> {
     }
 
     fn populate_static_obstacles(&mut self, max_trace_w: Nm, via_d: Nm) {
-        let half_t = max_trace_w.0 as f64 / 2.0;
-        let half_v = via_d.0 as f64 / 2.0;
+        let half_t = max_trace_w.half_f64();
+        let half_v = via_d.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
         let edge_v = self.board.rules.edge_clearance.0 as f64 + half_v;
-        let outline = self.board.outline;
 
         for y in 0..self.ny {
             for x in 0..self.nx {
                 let pt = self.cell_point(x, y);
 
                 // Compute signed margin to board outer boundary & cutouts once per (x, y).
-                let margin = board_point_margin_nm(pt, self.board, outline);
+                let margin = point_to_board_margin_nm(pt, self.board);
                 let edge_block_t = margin < edge_t;
                 let edge_block_v = margin < edge_v;
 
@@ -315,11 +317,7 @@ impl<'a> GridEngine<'a> {
                 for y in y0..=y1 {
                     for x in x0..=x1 {
                         let pt = self.cell_point(x, y);
-                        let d = if let Some(poly) = &ko.polygon {
-                            point_to_polygon_dist(pt, poly)
-                        } else {
-                            point_to_rect_dist(pt, ko.rect)
-                        };
+                        let d = point_to_keepout_distance_nm(pt, ko);
                         let id = self.idx(x, y, l);
                         if d < half_t {
                             self.static_track_blocked[id] = true;
@@ -338,8 +336,8 @@ impl<'a> GridEngine<'a> {
         let total = self.static_track_blocked.len();
         let mut pad_track = vec![false; total];
         let mut pad_via = vec![false; total];
-        let half_t = self.board.effective_trace_width(net_id).0 as f64 / 2.0;
-        let half_v = self.board.rules.via_diameter.0 as f64 / 2.0;
+        let half_t = self.board.effective_trace_width(net_id).half_f64();
+        let half_v = self.board.rules.via_diameter.half_f64();
 
         for pad in &self.board.pads {
             if pad.net == Some(net_id) {
@@ -363,7 +361,7 @@ impl<'a> GridEngine<'a> {
                         for y in y0..=y1 {
                             for x in x0..=x1 {
                                 let pt = self.cell_point(x, y);
-                                if pad_edge_dist(pad, pt) < half_v + 1.0 {
+                                if point_to_pad_distance_nm(pt, pad) < half_v + 1.0 {
                                     let id = self.idx(x, y, l);
                                     pad_via[id] = true;
                                 }
@@ -396,7 +394,7 @@ impl<'a> GridEngine<'a> {
                 for y in y0..=y1 {
                     for x in x0..=x1 {
                         let pt = self.cell_point(x, y);
-                        let d = pad_edge_dist(pad, pt);
+                        let d = point_to_pad_distance_nm(pt, pad);
                         let id = self.idx(x, y, l);
                         if d < req_t {
                             pad_track[id] = true;
@@ -1082,128 +1080,6 @@ fn build_disk_halo(required_nm: f64, pitch_nm: f64) -> Vec<(i32, i32)> {
         }
     }
     offsets
-}
-
-fn point_to_rect_dist(p: Point, r: Rect) -> f64 {
-    let cx = p.x.0.clamp(r.min.x.0, r.max.x.0);
-    let cy = p.y.0.clamp(r.min.y.0, r.max.y.0);
-    p.distance_nm(Point::nm(cx, cy))
-}
-
-fn point_to_seg_dist(p: Point, a: Point, b: Point) -> f64 {
-    let abx = (b.x.0 - a.x.0) as f64;
-    let aby = (b.y.0 - a.y.0) as f64;
-    let len_sq = abx * abx + aby * aby;
-    if len_sq == 0.0 {
-        return p.distance_nm(a);
-    }
-    let apx = (p.x.0 - a.x.0) as f64;
-    let apy = (p.y.0 - a.y.0) as f64;
-    let t = ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0);
-    let dx = p.x.0 as f64 - (a.x.0 as f64 + t * abx);
-    let dy = p.y.0 as f64 - (a.y.0 as f64 + t * aby);
-    (dx * dx + dy * dy).sqrt()
-}
-
-fn point_to_polygon_boundary_dist(p: Point, poly: &pcb_core::Polygon) -> f64 {
-    let mut best = f64::INFINITY;
-    for (a, b) in poly.edges() {
-        let d = point_to_seg_dist(p, a, b);
-        if d < best {
-            best = d;
-            if d == 0.0 {
-                break;
-            }
-        }
-    }
-    best
-}
-
-fn point_to_polygon_dist(p: Point, poly: &pcb_core::Polygon) -> f64 {
-    if poly.contains_point(p) {
-        0.0
-    } else {
-        point_to_polygon_boundary_dist(p, poly)
-    }
-}
-
-fn board_point_margin_nm(pt: Point, board: &Board, outline: Rect) -> f64 {
-    let mut margin = if let Some(poly) = &board.outline_polygon {
-        let d = point_to_polygon_boundary_dist(pt, poly);
-        if poly.contains_point(pt) { d } else { -d }
-    } else {
-        let margin_x = (pt.x.0 - outline.min.x.0).min(outline.max.x.0 - pt.x.0) as f64;
-        let margin_y = (pt.y.0 - outline.min.y.0).min(outline.max.y.0 - pt.y.0) as f64;
-        margin_x.min(margin_y)
-    };
-    for cutout in &board.cutouts {
-        let d = point_to_polygon_boundary_dist(pt, cutout);
-        let signed = if cutout.contains_point(pt) { -d } else { d };
-        if signed < margin {
-            margin = signed;
-        }
-    }
-    margin
-}
-
-fn pad_edge_dist(pad: &Pad, p: Point) -> f64 {
-    if let PadShape::Circle { diameter } = pad.shape {
-        return (pad.position.distance_nm(p) - diameter.0 as f64 / 2.0).max(0.0);
-    }
-    let local_p = if pad.rotation_mdeg % 360_000 == 0 {
-        p
-    } else {
-        let ang = -pad.rotation_rad();
-        let dx = (p.x.0 - pad.position.x.0) as f64;
-        let dy = (p.y.0 - pad.position.y.0) as f64;
-        let c = ang.cos();
-        let s = ang.sin();
-        Point::nm(
-            (pad.position.x.0 as f64 + dx * c - dy * s).round() as i64,
-            (pad.position.y.0 as f64 + dx * s + dy * c).round() as i64,
-        )
-    };
-    match pad.shape {
-        PadShape::Circle { diameter } => {
-            (pad.position.distance_nm(p) - diameter.0 as f64 / 2.0).max(0.0)
-        }
-        PadShape::Rect { width, height } => {
-            point_to_rect_dist(local_p, Rect::from_center_size(pad.position, width, height))
-        }
-        PadShape::RoundRect {
-            width,
-            height,
-            corner_radius,
-        } => {
-            let r = corner_radius.0.clamp(0, width.0.min(height.0) / 2);
-            let inner = Rect::from_center_size(
-                pad.position,
-                Nm((width.0 - 2 * r).max(0)),
-                Nm((height.0 - 2 * r).max(0)),
-            );
-            (point_to_rect_dist(local_p, inner) - r as f64).max(0.0)
-        }
-        PadShape::Oval { width, height } => {
-            let w = width.0;
-            let h = height.0;
-            let (a, b, r) = if w >= h {
-                let half_span = (w - h) / 2;
-                (
-                    Point::nm(pad.position.x.0 - half_span, pad.position.y.0),
-                    Point::nm(pad.position.x.0 + half_span, pad.position.y.0),
-                    h as f64 / 2.0,
-                )
-            } else {
-                let half_span = (h - w) / 2;
-                (
-                    Point::nm(pad.position.x.0, pad.position.y.0 - half_span),
-                    Point::nm(pad.position.x.0, pad.position.y.0 + half_span),
-                    w as f64 / 2.0,
-                )
-            };
-            (point_to_seg_dist(local_p, a, b) - r).max(0.0)
-        }
-    }
 }
 
 fn net_bbox_perimeter(board: &Board, net_id: NetId) -> i64 {

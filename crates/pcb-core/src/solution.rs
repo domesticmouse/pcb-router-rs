@@ -1,4 +1,4 @@
-use crate::geom::{Point, Polygon, Rect};
+use crate::geom::{Point, Polygon, Rect, Segment};
 use crate::ids::{LayerId, NetId};
 use crate::units::Nm;
 
@@ -13,6 +13,12 @@ pub struct Track {
 }
 
 impl Track {
+    /// Return this track's centerline as a `Segment`.
+    #[inline]
+    pub const fn segment(&self) -> Segment {
+        Segment::new(self.start, self.end)
+    }
+
     #[inline]
     pub fn length_nm(&self) -> f64 {
         self.start.distance_nm(self.end)
@@ -145,4 +151,25 @@ pub struct RouteOutput {
     pub solution: RoutingSolution,
     pub stats: RouteStats,
     pub debug: DebugOverlay,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_segment_matches_endpoints() {
+        let t = Track {
+            net: NetId(1),
+            layer: LayerId::TOP,
+            start: Point::mm(1.0, 2.0),
+            end: Point::mm(4.0, 6.0),
+            width: Nm::from_mm(0.25),
+        };
+        assert_eq!(
+            t.segment(),
+            Segment::new(Point::mm(1.0, 2.0), Point::mm(4.0, 6.0))
+        );
+        assert!((t.segment().length_nm() - t.length_nm()).abs() < 1e-9);
+    }
 }
