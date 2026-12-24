@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
 
 use pcb_core::distance::{
@@ -1173,6 +1173,7 @@ impl<'a> GridEngine<'a> {
 
         // Seed tree with the entire starting component's grid cells across valid copper layers.
         let mut tree_cells: Vec<usize> = self.component_cells(pads, &components[order[0]]);
+        let mut tree_set: HashSet<usize> = tree_cells.iter().copied().collect();
         let mut paths: Vec<Vec<Cell>> = Vec::new();
         let mut track_cells: Vec<usize> = Vec::new();
         let mut vias: Vec<(u32, u32, u8, u8)> = Vec::new();
@@ -1186,37 +1187,26 @@ impl<'a> GridEngine<'a> {
                 let a = w[0];
                 let b = w[1];
                 if a.l != b.l {
-                    let (mut merged_lo, mut merged_hi) = if self.board.rules.allow_blind_buried_vias
-                    {
+                    let span = if self.board.rules.allow_blind_buried_vias {
                         (a.l.min(b.l), a.l.max(b.l))
                     } else {
                         (0, self.geom.nl - 1)
                     };
-                    let mut already_stamped = [false; 256];
-                    // Merge with any existing coaxial via(s) at (a.x, a.y) whose Via Span
-                    // overlaps merged_lo..=merged_hi; keep disjoint blind/buried spans separate.
-                    loop {
-                        let mut changed = false;
-                        let mut i = 0;
-                        while i < vias.len() {
-                            let v = vias[i];
-                            if v.0 == a.x && v.1 == a.y && v.2 <= merged_hi && merged_lo <= v.3 {
-                                for l in v.2..=v.3 {
-                                    already_stamped[l as usize] = true;
-                                }
-                                merged_lo = merged_lo.min(v.2);
-                                merged_hi = merged_hi.max(v.3);
-                                vias.swap_remove(i);
-                                changed = true;
-                            } else {
-                                i += 1;
-                            }
-                        }
-                        if !changed {
-                            break;
+                    let (merged_lo, merged_hi, already_stamped) =
+                        merge_coaxial_via(&mut vias, a.x, a.y, span);
+
+                    // Seed every track-unblocked spanned cell `(a.x, a.y, sl)` in
+                    // `merged_lo..=merged_hi` into `tree_cells` so subsequent inner-layer pins
+                    // can tap this via barrel at `g = 0` with zero extra vias.
+                    for sl in merged_lo..=merged_hi {
+                        let sidx = self.idx(a.x, a.y, sl);
+                        if !self.static_track_blocked[sidx]
+                            && !self.pad_obstacles.is_track_blocked(sidx, track_override)
+                            && tree_set.insert(sidx)
+                        {
+                            tree_cells.push(sidx);
                         }
                     }
-                    vias.push((a.x, a.y, merged_lo, merged_hi));
 
                     // Block adjacent cells within drill diameter on the newly covered layers in
                     // `merged_lo..=merged_hi` so subsequent components cannot place an
@@ -1234,12 +1224,16 @@ impl<'a> GridEngine<'a> {
             }
             for &cell in &path {
                 let id = self.idx(cell.x, cell.y, cell.l);
-                tree_cells.push(id);
+                if tree_set.insert(id) {
+                    tree_cells.push(id);
+                }
                 track_cells.push(id);
             }
-            tree_cells.extend_from_slice(&targets);
-            tree_cells.sort_unstable();
-            tree_cells.dedup();
+            for &id in &targets {
+                if tree_set.insert(id) {
+                    tree_cells.push(id);
+                }
+            }
             paths.push(path);
         }
 
@@ -1309,6 +1303,9 @@ impl<'a> GridEngine<'a> {
 
         let mut heap = BinaryHeap::new();
         for &src in sources {
+            if self.seen_gen[src] == epoch {
+                continue;
+            }
             self.seen_gen[src] = epoch;
             self.g_score[src] = 0;
             self.parent[src] = usize::MAX;
@@ -1421,9 +1418,10 @@ impl<'a> GridEngine<'a> {
             }
 
             // 2. Layer transitions (vias) from `(c.x, c.y, c.l)` to another layer `next_l`.
-            // Do not place a via directly on top of a source pad cell unless the pad is THT
-            // (THT pads already appear in `sources` on all layers!).
-            if self.geom.nl >= 2 && !sources.contains(&item.idx) && !targets.contains(&item.idx) {
+            // Via legality (board edges, keepouts, THT drill barrels, `!allow_via_in_pad` SMD
+            // zones, foreign pad clearances, and same-net `temp_via_stamps` drill halos) is
+            // enforced uniformly by `evaluate_via_span` via `static_via_blocked` + `pad_occ_via`.
+            if self.geom.nl >= 2 {
                 enum ViaMode {
                     Through(u32),
                     BlindBuried,
@@ -1555,7 +1553,6 @@ impl<'a> GridEngine<'a> {
                             seg_start,
                             path[i],
                             width,
-                            pad_indices,
                         );
                         seg_start = path[i];
                         cur_dx = ndx;
@@ -1563,16 +1560,35 @@ impl<'a> GridEngine<'a> {
                         i += 1;
                     }
                 }
-                self.push_track_segment(
-                    solution,
-                    route.net_id,
-                    layer,
-                    seg_start,
-                    path[i],
-                    width,
-                    pad_indices,
-                );
+                self.push_track_segment(solution, route.net_id, layer, seg_start, path[i], width);
                 run_start = i;
+            }
+        }
+
+        // Emit deduplicated off-grid pad entry stubs once per visited `(pad.id, layer)` across
+        // all cells visited by this net (including via-only touches and 1-cell via-barrel taps).
+        for &pad_idx in pad_indices {
+            let pad = &self.board.pads[pad_idx];
+            let (gx, gy) = self.snap_point(pad.position);
+            let pt = self.cell_point(gx, gy);
+            if pad.position == pt {
+                continue;
+            }
+            for l in 0..self.geom.nl {
+                let layer = self.board.layers[l as usize].id;
+                if !pad.layers.contains(layer) {
+                    continue;
+                }
+                let cell_idx = self.idx(gx, gy, l);
+                if route.track_cells.binary_search(&cell_idx).is_ok() {
+                    solution.tracks.push(Track {
+                        net: route.net_id,
+                        layer,
+                        start: pt,
+                        end: pad.position,
+                        width,
+                    });
+                }
             }
         }
 
@@ -1588,7 +1604,6 @@ impl<'a> GridEngine<'a> {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn push_track_segment(
         &self,
         solution: &mut RoutingSolution,
@@ -1597,7 +1612,6 @@ impl<'a> GridEngine<'a> {
         a: Cell,
         b: Cell,
         width: Nm,
-        net_pad_indices: &[usize],
     ) {
         let pa = self.cell_point(a.x, a.y);
         let pb = self.cell_point(b.x, b.y);
@@ -1609,26 +1623,6 @@ impl<'a> GridEngine<'a> {
                 end: pb,
                 width,
             });
-        }
-
-        // If either endpoint snapped slightly away from an off-grid pad center,
-        // connect cleanly to the exact pad center.
-        for &(cell, pt) in &[(a, pa), (b, pb)] {
-            for &pad_idx in net_pad_indices {
-                let pad = &self.board.pads[pad_idx];
-                if pad.layers.contains(layer)
-                    && self.snap_point(pad.position) == (cell.x, cell.y)
-                    && pad.position != pt
-                {
-                    solution.tracks.push(Track {
-                        net,
-                        layer,
-                        start: pt,
-                        end: pad.position,
-                        width,
-                    });
-                }
-            }
         }
     }
 
@@ -1664,6 +1658,42 @@ impl<'a> GridEngine<'a> {
         overlay.push_layer(layer);
         overlay
     }
+}
+
+/// Merge a new coaxial via at `(x, y)` spanning `span` into `vias` only where existing coaxial
+/// spans overlap (`existing_lo <= merged_hi && merged_lo <= existing_hi`), cascading if the new
+/// span bridges two previously disjoint spans. Returns `(merged_lo, merged_hi, already_stamped)`.
+fn merge_coaxial_via(
+    vias: &mut Vec<(u32, u32, u8, u8)>,
+    x: u32,
+    y: u32,
+    span: (u8, u8),
+) -> (u8, u8, [bool; 256]) {
+    let (mut merged_lo, mut merged_hi) = span;
+    let mut already_stamped = [false; 256];
+    loop {
+        let mut changed = false;
+        let mut i = 0;
+        while i < vias.len() {
+            let v = vias[i];
+            if v.0 == x && v.1 == y && v.2 <= merged_hi && merged_lo <= v.3 {
+                for l in v.2..=v.3 {
+                    already_stamped[l as usize] = true;
+                }
+                merged_lo = merged_lo.min(v.2);
+                merged_hi = merged_hi.max(v.3);
+                vias.swap_remove(i);
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    vias.push((x, y, merged_lo, merged_hi));
+    (merged_lo, merged_hi, already_stamped)
 }
 
 /// Precompute all integer grid offsets `(dx, dy)` whose Euclidean distance in nm is
@@ -3223,5 +3253,587 @@ mod tests {
             "four_layer_crossbar must be DRC clean: {:?}",
             outcome.drc.violations
         );
+    }
+
+    #[test]
+    fn t_junction_via_lands_directly_on_routed_track_cell() {
+        // 3-pin net: Prim's MST routes P1(4,5) -> P2(12,5) first along a 1-cell-wide L0 corridor
+        // at y = 5.0 (keepouts block y <= 4.75 and y >= 5.25 for x in [5.5, 10.5]), then branches
+        // directly from the routed track cell (8.0, 5.0, L0) via a T-junction via to P3(8.0, 13.0)
+        // on L1 without any 1-cell planar dogleg.
+        let mut b = Board::builder("t_junction_via", Rect::from_mm(0.0, 0.0, 16.0, 16.0)).layers(2);
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(12.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "P3",
+            Point::mm(8.0, 13.0),
+            Nm::from_mm(0.8),
+            LayerId(1),
+            Some(sig),
+        );
+        b.add_keepout(
+            "K_L0_BOT",
+            Rect::from_mm(5.5, 0.0, 10.5, 4.65),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "K_L0_TOP",
+            Rect::from_mm(5.5, 5.35, 10.5, 16.0),
+            LayerSet::Single(LayerId(0)),
+        );
+        let board = b.build();
+
+        let router = GridRouter::default();
+        let out = router
+            .route(&board)
+            .expect("T-junction via board must route cleanly");
+        assert_eq!(
+            out.solution.vias.len(),
+            1,
+            "expected exactly 1 T-junction via, got: {:?}",
+            out.solution.vias
+        );
+        assert_eq!(
+            out.solution.vias[0].position,
+            Point::mm(8.0, 5.0),
+            "expected T-junction via directly on routed L0 track cell (8.0, 5.0), got: {:?}",
+            out.solution.vias[0].position
+        );
+        // All L0 tracks must stay strictly on y = 5.0 (zero planar dogleg off the trunk).
+        for t in out.solution.tracks.iter().filter(|t| t.layer == LayerId(0)) {
+            assert_eq!(
+                t.start.y,
+                Nm::from_mm(5.0),
+                "unexpected L0 dogleg track: {t:?}"
+            );
+            assert_eq!(
+                t.end.y,
+                Nm::from_mm(5.0),
+                "unexpected L0 dogleg track: {t:?}"
+            );
+        }
+
+        let outcome = run_scenario(
+            &router,
+            &Scenario {
+                id: "t_junction_via",
+                description: "T-junction via landing directly on a routed track cell",
+                board,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+        assert!(
+            outcome.drc.is_clean(),
+            "expected 0 DRC violations and 100% connectivity, got: {:?}",
+            outcome.drc.violations
+        );
+        assert_eq!(outcome.drc.metrics.routed_nets, 1);
+    }
+
+    #[test]
+    fn via_legality_refuses_tht_disallowed_smd_foreign_pad_and_same_net_halo() {
+        // Isolate a single source cell on L0 by blocking its 8 planar neighbors in
+        // `static_track_blocked` so the ONLY possible A* transition to `(x, y, L1)` is an
+        // in-place vertical via directly from `sources`.
+        let isolate_l0_cell = |engine: &mut GridEngine<'_>, x: u32, y: u32| {
+            for &(dx, dy) in &DIRS {
+                if let Some((nx, ny)) = engine.offset_xy(x, y, dx, dy) {
+                    let id = engine.idx(nx, ny, 0);
+                    engine.static_track_blocked[id] = true;
+                }
+            }
+        };
+
+        let cfg = GridConfig::default();
+
+        // 0. Positive control + (1) same-net THT drill + (3) foreign pad + (4) same-net via halo
+        //    under `allow_via_in_pad = true`.
+        let mut b = Board::builder("via_legality_a", Rect::from_mm(0.0, 0.0, 20.0, 14.0)).layers(2);
+        b = b.rules(pcb_core::DesignRules {
+            allow_via_in_pad: true,
+            ..Default::default()
+        });
+        let sig = b.add_net("SIG");
+        let foreign = b.add_net("FOREIGN");
+        b.add_pad(
+            "THT_SELF",
+            Point::mm(4.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(sig),
+            Some(Nm::from_mm(0.8)),
+        );
+        b.add_smd_circle_pad(
+            "FOREIGN_L1",
+            Point::mm(10.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(foreign),
+        );
+        let board_a = b.build();
+
+        let mut engine_a = GridEngine::new(&board_a, &cfg).expect("engine_a");
+        let track_override = engine_a
+            .pad_obstacles
+            .begin_net(engine_a.geom, &board_a, sig)
+            .expect("begin_net");
+
+        // Positive control: open cell at (16.0, 5.0) permits direct vertical via from `sources`.
+        let (ox, oy) = engine_a.snap_point(Point::mm(16.0, 5.0));
+        isolate_l0_cell(&mut engine_a, ox, oy);
+        let ok_path = engine_a
+            .astar_search(
+                &[engine_a.idx(ox, oy, 0)],
+                &[engine_a.idx(ox, oy, 1)],
+                track_override.as_deref(),
+                400,
+            )
+            .expect("open source cell must allow vertical via");
+        assert_eq!(
+            ok_path,
+            vec![Cell { x: ox, y: oy, l: 0 }, Cell { x: ox, y: oy, l: 1 }]
+        );
+
+        // (1) Same-net THT drill barrel must refuse via even with allow_via_in_pad = true.
+        let (tx, ty) = engine_a.snap_point(Point::mm(4.0, 5.0));
+        isolate_l0_cell(&mut engine_a, tx, ty);
+        assert!(
+            matches!(
+                engine_a.astar_search(
+                    &[engine_a.idx(tx, ty, 0)],
+                    &[engine_a.idx(tx, ty, 1)],
+                    track_override.as_deref(),
+                    400,
+                ),
+                Err(RouteError::RoutingFailed(_))
+            ),
+            "same-net THT drill must refuse in-place via"
+        );
+
+        // (3) Foreign pad clearance on L1 must refuse via from L0 source cell.
+        let (fx, fy) = engine_a.snap_point(Point::mm(10.0, 5.0));
+        isolate_l0_cell(&mut engine_a, fx, fy);
+        assert!(
+            matches!(
+                engine_a.astar_search(
+                    &[engine_a.idx(fx, fy, 0)],
+                    &[engine_a.idx(fx, fy, 1)],
+                    track_override.as_deref(),
+                    400,
+                ),
+                Err(RouteError::RoutingFailed(_))
+            ),
+            "foreign pad clearance must refuse in-place via"
+        );
+
+        // (4) Same-net via drill halo (`temp_via_stamps`) must refuse adjacent via within drill.
+        let (vx, vy) = engine_a.snap_point(Point::mm(16.0, 10.0));
+        let already = [false; 256];
+        engine_a
+            .pad_obstacles
+            .stamp_temp_via_halo(
+                engine_a.geom,
+                &engine_a.halo_via_drill,
+                (vx, vy),
+                (0, 1),
+                &already,
+            )
+            .expect("stamp_temp_via_halo");
+        let (dx, dy) = engine_a.halo_via_drill[0];
+        let (hx, hy) = engine_a
+            .offset_xy(vx, vy, dx, dy)
+            .expect("halo cell in bounds");
+        isolate_l0_cell(&mut engine_a, hx, hy);
+        assert!(
+            matches!(
+                engine_a.astar_search(
+                    &[engine_a.idx(hx, hy, 0)],
+                    &[engine_a.idx(hx, hy, 1)],
+                    track_override.as_deref(),
+                    400,
+                ),
+                Err(RouteError::RoutingFailed(_))
+            ),
+            "same-net via drill halo must refuse adjacent via"
+        );
+        engine_a.pad_obstacles.end_net(engine_a.geom, &board_a, sig);
+
+        // (2) Same-net SMD pad under `!allow_via_in_pad` must refuse via.
+        let mut b2 =
+            Board::builder("via_legality_smd", Rect::from_mm(0.0, 0.0, 14.0, 10.0)).layers(2);
+        let sig2 = b2.add_net("SIG");
+        b2.add_smd_circle_pad(
+            "SMD_SELF",
+            Point::mm(7.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(sig2),
+        );
+        let board_b = b2.build();
+        assert!(!board_b.rules.allow_via_in_pad);
+        let mut engine_b = GridEngine::new(&board_b, &cfg).expect("engine_b");
+        let track_override_b = engine_b
+            .pad_obstacles
+            .begin_net(engine_b.geom, &board_b, sig2)
+            .expect("begin_net");
+        let (sx, sy) = engine_b.snap_point(Point::mm(7.0, 5.0));
+        isolate_l0_cell(&mut engine_b, sx, sy);
+        assert!(
+            matches!(
+                engine_b.astar_search(
+                    &[engine_b.idx(sx, sy, 0)],
+                    &[engine_b.idx(sx, sy, 1)],
+                    track_override_b.as_deref(),
+                    400,
+                ),
+                Err(RouteError::RoutingFailed(_))
+            ),
+            "!allow_via_in_pad SMD pad must refuse in-place via"
+        );
+        engine_b
+            .pad_obstacles
+            .end_net(engine_b.geom, &board_b, sig2);
+    }
+
+    #[test]
+    fn symmetric_smd_via_in_pad_offgrid_stubs_and_converging_dedup() {
+        let router = GridRouter::default();
+
+        // Part A: Symmetric `allow_via_in_pad = true` off-grid source SMD via-only departure
+        // (N1: L0 -> L1) and off-grid target SMD via-only arrival (N2: L1 -> L0).
+        // Vertical runs on L1 avoid L0's horizontal layer bias, so both N1 and N2 use a
+        // via-only touch on L0 with zero planar L0 routing segments.
+        let mut b = Board::builder("offgrid_vip", Rect::from_mm(0.0, 0.0, 20.0, 14.0)).layers(2);
+        b = b.rules(pcb_core::DesignRules {
+            allow_via_in_pad: true,
+            ..Default::default()
+        });
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        let p_src = Point::mm(4.10, 5.10);
+        let p_dst = Point::mm(14.10, 9.10);
+        b.add_smd_circle_pad("P_SRC", p_src, Nm::from_mm(0.4), LayerId(0), Some(n1));
+        b.add_smd_circle_pad(
+            "P_END",
+            Point::mm(4.0, 9.0),
+            Nm::from_mm(0.8),
+            LayerId(1),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "Q_START",
+            Point::mm(14.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(1),
+            Some(n2),
+        );
+        b.add_smd_circle_pad("Q_DST", p_dst, Nm::from_mm(0.4), LayerId(0), Some(n2));
+        let board = b.build();
+
+        let out = router
+            .route(&board)
+            .expect("symmetric off-grid SMD via-in-pad must route");
+        assert!(
+            out.solution
+                .vias
+                .iter()
+                .any(|v| v.net == n1 && v.position == Point::mm(4.0, 5.0)),
+            "expected source SMD via-in-pad at (4.0, 5.0), got vias: {:?}",
+            out.solution.vias
+        );
+        assert!(
+            out.solution
+                .vias
+                .iter()
+                .any(|v| v.net == n2 && v.position == Point::mm(14.0, 9.0)),
+            "expected target SMD via-in-pad at (14.0, 9.0), got vias: {:?}",
+            out.solution.vias
+        );
+        let n1_l0_tracks: Vec<&Track> = out
+            .solution
+            .tracks
+            .iter()
+            .filter(|t| t.net == n1 && t.layer == LayerId(0))
+            .collect();
+        assert_eq!(
+            n1_l0_tracks.len(),
+            1,
+            "via-only off-grid source SMD departure must emit exactly 1 L0 stub, got: {n1_l0_tracks:?}"
+        );
+        assert_eq!(n1_l0_tracks[0].start, Point::mm(4.0, 5.0));
+        assert_eq!(n1_l0_tracks[0].end, p_src);
+
+        let n2_l0_tracks: Vec<&Track> = out
+            .solution
+            .tracks
+            .iter()
+            .filter(|t| t.net == n2 && t.layer == LayerId(0))
+            .collect();
+        assert_eq!(
+            n2_l0_tracks.len(),
+            1,
+            "via-only off-grid target SMD arrival must emit exactly 1 L0 stub, got: {n2_l0_tracks:?}"
+        );
+        assert_eq!(n2_l0_tracks[0].start, Point::mm(14.0, 9.0));
+        assert_eq!(n2_l0_tracks[0].end, p_dst);
+
+        let outcome = run_scenario(
+            &router,
+            &Scenario {
+                id: "offgrid_vip",
+                description: "symmetric allow_via_in_pad off-grid source & target SMD stubs",
+                board,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+        assert!(
+            outcome.drc.is_clean(),
+            "expected clean DRC + 100% connectivity, got: {:?}",
+            outcome.drc.violations
+        );
+
+        // Part B: Multiple converging segments meeting at an off-grid pad's snapped cell emit
+        // only a single deduplicated entry stub per `(pad.id, layer)`.
+        let mut b2 =
+            Board::builder("converging_stubs", Rect::from_mm(0.0, 0.0, 20.0, 16.0)).layers(2);
+        let sig = b2.add_net("SIG");
+        let p_mid = Point::mm(10.10, 5.10);
+        b2.add_smd_circle_pad("MID", p_mid, Nm::from_mm(0.8), LayerId(0), Some(sig));
+        b2.add_smd_circle_pad(
+            "LEFT",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(sig),
+        );
+        b2.add_smd_circle_pad(
+            "TOP",
+            Point::mm(10.0, 11.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(sig),
+        );
+        let board2 = b2.build();
+
+        let out2 = router
+            .route(&board2)
+            .expect("converging off-grid pad net must route");
+        let stub_count = out2
+            .solution
+            .tracks
+            .iter()
+            .filter(|t| {
+                t.layer == LayerId(0)
+                    && ((t.start == Point::mm(10.0, 5.0) && t.end == p_mid)
+                        || (t.end == Point::mm(10.0, 5.0) && t.start == p_mid))
+            })
+            .count();
+        assert_eq!(
+            stub_count, 1,
+            "converging segments must emit exactly 1 deduplicated stub, got {stub_count}: {:?}",
+            out2.solution.tracks
+        );
+        let outcome2 = run_scenario(
+            &router,
+            &Scenario {
+                id: "converging_stubs",
+                description: "converging segments emit a single deduplicated off-grid pad stub",
+                board: board2,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(
+            outcome2.drc.is_clean(),
+            "expected clean DRC, got: {:?}",
+            outcome2.drc.violations
+        );
+    }
+
+    #[test]
+    fn four_layer_intermediate_via_span_tap_uses_zero_extra_vias() {
+        // 4-layer board under default through-via-only (`L0..=L3`):
+        // MST routes P1(4,5,L0) -> P2(9,5,L3) [5mm] first, dropping a single L0..=L3 via whose
+        // intermediate L1/L2 cells are seeded into `tree_cells`; then P3(16,5,L1) [7mm] taps the
+        // existing via barrel on L1 at g = 0 with 0 extra vias.
+        let mut b =
+            Board::builder("four_layer_via_tap", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(4);
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(9.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(3),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "P3",
+            Point::mm(16.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(1),
+            Some(sig),
+        );
+        let board = b.build();
+
+        let router = GridRouter::default();
+        let out = router
+            .route(&board)
+            .expect("4-layer intermediate via-span tap must route");
+        assert_eq!(
+            out.solution.vias.len(),
+            1,
+            "expected inner-layer pin P3 to tap existing via with 0 extra vias, got: {:?}",
+            out.solution.vias
+        );
+        let via = &out.solution.vias[0];
+        assert!(
+            via.is_through(LayerId(0), LayerId(3)),
+            "expected L0..=L3 through-via, got: {via:?}"
+        );
+        assert!(
+            out.solution.tracks.iter().any(
+                |t| t.layer == LayerId(1) && (t.start == via.position || t.end == via.position)
+            ),
+            "expected L1 track tapping existing via barrel at {:?}, got tracks: {:?}",
+            via.position,
+            out.solution.tracks
+        );
+
+        let outcome = run_scenario(
+            &router,
+            &Scenario {
+                id: "four_layer_via_tap",
+                description: "4-layer inner-layer pin taps existing F.Cu..B.Cu via with 0 extra vias",
+                board,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+        assert!(
+            outcome.drc.is_clean(),
+            "expected 0 DRC violations and 100% connectivity, got: {:?}",
+            outcome.drc.violations
+        );
+        assert_eq!(outcome.drc.metrics.routed_nets, 1);
+    }
+
+    #[test]
+    fn tree_cells_dedup_defensive_seen_gen_and_cascading_coaxial_via_merge() {
+        // 1. Overlapping pad snaps deduplicate cleanly in `component_cells` and `astar_search`
+        //    handles duplicate entries in `sources` / `targets` via its defensive `seen_gen` guard.
+        let mut b = Board::builder("dedup_test", Rect::from_mm(0.0, 0.0, 14.0, 10.0)).layers(2);
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "A1",
+            Point::mm(3.02, 5.00),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "A2",
+            Point::mm(2.98, 5.00),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "B",
+            Point::mm(10.0, 5.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(sig),
+        );
+        let board = b.build();
+
+        let cfg = GridConfig::default();
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine init");
+        let pads: Vec<&Pad> = engine
+            .pad_obstacles
+            .pad_indices(sig)
+            .iter()
+            .map(|&i| &board.pads[i])
+            .collect();
+        let comp0_cells = engine.component_cells(&pads, &[0, 1]);
+        assert_eq!(
+            comp0_cells.len(),
+            1,
+            "overlapping pad snaps must deduplicate to 1 cell, got: {comp0_cells:?}"
+        );
+
+        let src = comp0_cells[0];
+        let (bx, by) = engine.snap_point(Point::mm(10.0, 5.0));
+        let dst = engine.idx(bx, by, 0);
+        let track_override = engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, sig)
+            .expect("begin_net");
+        let path = engine
+            .astar_search(
+                &[src, src, src],
+                &[dst, dst],
+                track_override.as_deref(),
+                400,
+            )
+            .expect("duplicate sources/targets must still route cleanly");
+        engine.pad_obstacles.end_net(engine.geom, &board, sig);
+        assert_eq!(path.first().copied(), Some(engine.cell_of(src)));
+        assert_eq!(path.last().copied(), Some(engine.cell_of(dst)));
+        assert_eq!(
+            path.len(),
+            (bx - engine.cell_of(src).x) as usize + 1,
+            "expected direct horizontal shortest path"
+        );
+
+        // 2. Overlap-only & cascading coaxial via merging on a 5-layer stackup (L0..=L4):
+        //    disjoint spans [0..=1] and [3..=4] at (10, 10) stay separate, non-coaxial (11, 10)
+        //    stays untouched, and a bridging [1..=3] cascades both into [0..=4] with accurate
+        //    `already_stamped` layer flags.
+        let mut vias: Vec<(u32, u32, u8, u8)> = Vec::new();
+        let (lo1, hi1, st1) = merge_coaxial_via(&mut vias, 10, 10, (0, 1));
+        assert_eq!((lo1, hi1), (0, 1));
+        assert!(st1[..5].iter().all(|&s| !s));
+
+        let (lo2, hi2, st2) = merge_coaxial_via(&mut vias, 10, 10, (3, 4));
+        assert_eq!((lo2, hi2), (3, 4));
+        assert!(st2[..5].iter().all(|&s| !s));
+        assert_eq!(vias.len(), 2, "disjoint coaxial spans must remain separate");
+
+        let _ = merge_coaxial_via(&mut vias, 11, 10, (0, 4));
+        assert_eq!(vias.len(), 3);
+
+        let (lo3, hi3, st3) = merge_coaxial_via(&mut vias, 10, 10, (1, 3));
+        assert_eq!((lo3, hi3), (0, 4));
+        assert_eq!(
+            &st3[..5],
+            &[true, true, false, true, true],
+            "only newly bridged intermediate layer L2 should be unstamped"
+        );
+        vias.sort_unstable();
+        assert_eq!(vias, vec![(10, 10, 0, 4), (11, 10, 0, 4)]);
     }
 }
