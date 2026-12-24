@@ -2871,5 +2871,204 @@ mod tests {
         let m_out = polygon_to_board_margin_closest_nm(&protruding, &board);
         assert!((polygon_to_board_margin_nm(&protruding, &board) + 500_000.0).abs() < 2.0);
         assert!((m_out.margin_nm + 500_000.0).abs() < 2.0);
+
+        // Empty polygon returns infinity.
+        let empty = Polygon::new(vec![]);
+        assert!(polygon_to_board_margin_nm(&empty, &board).is_infinite());
+        assert!(
+            polygon_to_board_margin_closest_nm(&empty, &board)
+                .margin_nm
+                .is_infinite()
+        );
+
+        // Non-rectangular (L-shaped) board outline where a pour crosses a re-entrant corner.
+        let lb = Board::builder("l_board", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).outline_polygon(
+            Polygon::new(vec![
+                Point::mm(0.0, 0.0),
+                Point::mm(20.0, 0.0),
+                Point::mm(20.0, 10.0),
+                Point::mm(10.0, 10.0),
+                Point::mm(10.0, 20.0),
+                Point::mm(0.0, 20.0),
+            ]),
+        );
+        let l_board = lb.build();
+        let inside_l = Polygon::from_rect(Rect::from_mm(2.0, 2.0, 8.0, 8.0));
+        assert!((polygon_to_board_margin_nm(&inside_l, &l_board) - 2_000_000.0).abs() < 2.0);
+        assert!(
+            (polygon_to_board_margin_closest_nm(&inside_l, &l_board).margin_nm - 2_000_000.0).abs()
+                < 2.0
+        );
+        // Pour crossing into the excluded upper-right quadrant (10..20, 10..20).
+        let outside_l = Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0));
+        assert!(polygon_to_board_margin_nm(&outside_l, &l_board) < 0.0);
+        assert!(polygon_to_board_margin_closest_nm(&outside_l, &l_board).margin_nm < 0.0);
+    }
+
+    #[test]
+    fn polygon_overlaps_keepout_covers_rect_and_poly_branches() {
+        // Invalid polygon never overlaps.
+        let rect_ko = Keepout {
+            name: "RK".to_string(),
+            rect: Rect::from_mm(10.0, 10.0, 20.0, 20.0),
+            polygon: None,
+            layers: LayerSet::All,
+        };
+        assert!(polygon_overlaps_keepout_nm(&Polygon::new(vec![]), &rect_ko, 10.0).is_none());
+
+        // Disjoint bbox returns None.
+        let far = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 5.0, 5.0));
+        assert!(polygon_overlaps_keepout_nm(&far, &rect_ko, 10.0).is_none());
+
+        // Flush touching at x == 10.0 mm does not penetrate by 10 nm.
+        let flush = Polygon::from_rect(Rect::from_mm(5.0, 10.0, 10.0, 20.0));
+        assert!(polygon_overlaps_keepout_nm(&flush, &rect_ko, 10.0).is_none());
+
+        // Rectangular keepout: thin strip crossing middle (no vertex inside, center inside poly).
+        let enclosing = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 30.0, 30.0));
+        assert!(polygon_overlaps_keepout_nm(&enclosing, &rect_ko, 10.0).is_some());
+
+        // Rectangular keepout: corner vertex inside inner rect (center outside poly).
+        let corner_in = Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0));
+        assert!(polygon_overlaps_keepout_nm(&corner_in, &rect_ko, 10.0).is_some());
+
+        // Rectangular keepout: thin vertical strip crossing through x=11..12 without containing center (15,15)
+        // and with vertices outside y=10..20.
+        let strip = Polygon::from_rect(Rect::from_mm(11.0, 5.0, 12.0, 25.0));
+        assert!(polygon_overlaps_keepout_nm(&strip, &rect_ko, 10.0).is_some());
+
+        // Polygonal keepout (CCW triangle) + CW triangle.
+        let tri_ccw = Polygon::new(vec![
+            Point::mm(10.0, 10.0),
+            Point::mm(20.0, 10.0),
+            Point::mm(15.0, 20.0),
+        ]);
+        let poly_ko_ccw = Keepout {
+            name: "PK_CCW".to_string(),
+            rect: tri_ccw.bbox().unwrap(),
+            polygon: Some(tri_ccw.clone()),
+            layers: LayerSet::All,
+        };
+        let tri_cw = Polygon::new(vec![
+            Point::mm(10.0, 10.0),
+            Point::mm(15.0, 20.0),
+            Point::mm(20.0, 10.0),
+        ]);
+        let poly_ko_cw = Keepout {
+            name: "PK_CW".to_string(),
+            rect: tri_cw.bbox().unwrap(),
+            polygon: Some(tri_cw),
+            layers: LayerSet::All,
+        };
+
+        // Branch 1: zone vertex strictly inside keepout.
+        let v_inside = Polygon::from_rect(Rect::from_mm(14.0, 12.0, 25.0, 15.0));
+        assert!(polygon_overlaps_keepout_nm(&v_inside, &poly_ko_ccw, 10.0).is_some());
+
+        // Branch 2: crossing chord (no zone vertex inside keepout).
+        let chord = Polygon::from_rect(Rect::from_mm(5.0, 13.0, 25.0, 14.0));
+        assert!(polygon_overlaps_keepout_nm(&chord, &poly_ko_ccw, 10.0).is_some());
+
+        // Branch 3: enclosing pour (no zone vertices or edges touch keepout) for both CCW and CW.
+        assert!(polygon_overlaps_keepout_nm(&enclosing, &poly_ko_ccw, 10.0).is_some());
+        assert!(polygon_overlaps_keepout_nm(&enclosing, &poly_ko_cw, 10.0).is_some());
+
+        // Disjoint from triangle even though inside triangle bbox (upper-left corner of bbox).
+        let bbox_only = Polygon::from_rect(Rect::from_mm(10.0, 18.0, 11.0, 20.0));
+        assert!(polygon_overlaps_keepout_nm(&bbox_only, &poly_ko_ccw, 10.0).is_none());
+
+        // Branch 4: tiny keepout where inward edge offset overshoots, caught by centroid fallback.
+        let tiny_tri = Polygon::new(vec![
+            Point::nm(10_000_000, 10_000_000),
+            Point::nm(10_000_020, 10_000_000),
+            Point::nm(10_000_010, 10_000_020),
+        ]);
+        let tiny_ko = Keepout {
+            name: "TINY".to_string(),
+            rect: tiny_tri.bbox().unwrap(),
+            polygon: Some(tiny_tri),
+            layers: LayerSet::All,
+        };
+        assert!(polygon_overlaps_keepout_nm(&enclosing, &tiny_ko, 2.0).is_some());
+    }
+
+    #[test]
+    fn polygon_to_keepout_and_segments_intersect_edge_cases() {
+        let rect_ko = Keepout {
+            name: "RK".to_string(),
+            rect: Rect::from_mm(10.0, 10.0, 20.0, 20.0),
+            polygon: None,
+            layers: LayerSet::All,
+        };
+        // Empty polygon -> infinity
+        assert!(polygon_to_keepout_distance_nm(&Polygon::new(vec![]), &rect_ko).is_infinite());
+        assert!(
+            polygon_to_keepout_closest_nm(&Polygon::new(vec![]), &rect_ko)
+                .distance_nm
+                .is_infinite()
+        );
+        // Disjoint polygon -> exact 2.0 mm distance
+        let left = Polygon::from_rect(Rect::from_mm(4.0, 12.0, 8.0, 18.0));
+        assert!((polygon_to_keepout_distance_nm(&left, &rect_ko) - 2_000_000.0).abs() < 1.0);
+        let cp = polygon_to_keepout_closest_nm(&left, &rect_ko);
+        assert!((cp.distance_nm - 2_000_000.0).abs() < 1.0);
+        // Polygon enclosing rect_ko -> 0.0
+        let big = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 30.0, 30.0));
+        assert_eq!(polygon_to_keepout_distance_nm(&big, &rect_ko), 0.0);
+        assert_eq!(
+            polygon_to_keepout_closest_nm(&big, &rect_ko).distance_nm,
+            0.0
+        );
+        // Polygon vertex inside rect_ko -> 0.0
+        let inside = Polygon::from_rect(Rect::from_mm(12.0, 12.0, 14.0, 14.0));
+        assert_eq!(polygon_to_keepout_distance_nm(&inside, &rect_ko), 0.0);
+        assert_eq!(
+            polygon_to_keepout_closest_nm(&inside, &rect_ko).distance_nm,
+            0.0
+        );
+
+        // segments_intersect: proper crossing, T-junction, collinear overlap, collinear disjoint, parallel
+        let s1 = Segment::new(Point::nm(0, 0), Point::nm(10, 10));
+        let s2 = Segment::new(Point::nm(0, 10), Point::nm(10, 0));
+        assert_eq!(segments_intersect(s1, s2), Some(Point::nm(5, 5)));
+        // T-junction at (5, 0)
+        let h = Segment::new(Point::nm(0, 0), Point::nm(10, 0));
+        let v_touch = Segment::new(Point::nm(5, 0), Point::nm(5, 10));
+        assert_eq!(segments_intersect(h, v_touch), Some(Point::nm(5, 0)));
+        assert_eq!(segments_intersect(v_touch, h), Some(Point::nm(5, 0)));
+        // Collinear overlapping vs disjoint
+        let h_overlap = Segment::new(Point::nm(6, 0), Point::nm(15, 0));
+        assert!(segments_intersect(h, h_overlap).is_some());
+        let h_disjoint = Segment::new(Point::nm(12, 0), Point::nm(20, 0));
+        assert!(segments_intersect(h, h_disjoint).is_none());
+        // Parallel non-collinear
+        let h_par = Segment::new(Point::nm(0, 2), Point::nm(10, 2));
+        assert!(segments_intersect(h, h_par).is_none());
+        // Non-crossing skew segments whose lines intersect outside the segments
+        let skew_a = Segment::new(Point::nm(0, 0), Point::nm(4, 0));
+        let skew_b = Segment::new(Point::nm(5, 1), Point::nm(5, 5));
+        assert!(segments_intersect(skew_a, skew_b).is_none());
+
+        // point_to_outline_margin_closest_nm on all 4 sides + outside
+        let outline = Rect::from_mm(0.0, 0.0, 20.0, 10.0);
+        assert_eq!(
+            point_to_outline_margin_closest_nm(Point::mm(1.0, 5.0), outline).boundary_point,
+            Point::mm(0.0, 5.0)
+        );
+        assert_eq!(
+            point_to_outline_margin_closest_nm(Point::mm(19.0, 5.0), outline).boundary_point,
+            Point::mm(20.0, 5.0)
+        );
+        assert_eq!(
+            point_to_outline_margin_closest_nm(Point::mm(10.0, 1.0), outline).boundary_point,
+            Point::mm(10.0, 0.0)
+        );
+        assert_eq!(
+            point_to_outline_margin_closest_nm(Point::mm(10.0, 9.0), outline).boundary_point,
+            Point::mm(10.0, 10.0)
+        );
+        let m_ext = point_to_outline_margin_closest_nm(Point::mm(-2.0, 5.0), outline);
+        assert!((m_ext.margin_nm + 2_000_000.0).abs() < 1.0);
+        assert_eq!(m_ext.boundary_point, Point::mm(0.0, 5.0));
     }
 }

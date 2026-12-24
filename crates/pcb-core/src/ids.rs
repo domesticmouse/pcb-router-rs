@@ -34,3 +34,16 @@ impl fmt::Display for PadId {
         write!(f, "P{}", self.0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_display_formats_prefix_and_index() {
+        assert_eq!(format!("{}", LayerId::TOP), "L0");
+        assert_eq!(format!("{}", LayerId(3)), "L3");
+        assert_eq!(format!("{}", NetId(42)), "N42");
+        assert_eq!(format!("{}", PadId(7)), "P7");
+    }
+}

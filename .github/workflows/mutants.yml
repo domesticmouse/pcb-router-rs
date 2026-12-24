@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   mutants-pr:
-    name: PR diff mutants (advisory)
+    name: PR diff mutants
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -49,7 +49,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: git diff "${BASE_SHA}...HEAD" > git.diff
 
-      - name: Run cargo-mutants on PR diff (Phase 1 advisory)
+      - name: Run cargo-mutants on PR diff
         run: |
           set +e
           cargo mutants --in-place --in-diff git.diff
@@ -58,8 +58,14 @@ jobs:
           echo "cargo-mutants exited with status ${status}"
           case "${status}" in
             0) ;;
-            2) echo "::notice::Advisory Phase 1: missed mutants detected (exit 2). Inspect mutants-pr artifact and step summary." ;;
-            3) echo "::notice::Advisory Phase 1: mutant test timeouts detected (exit 3). Inspect mutants-pr artifact and step summary." ;;
+            2)
+              echo "::error::Missed mutants detected (exit 2). Inspect mutants-pr artifact and step summary."
+              exit "${status}"
+              ;;
+            3)
+              echo "::error::Mutant test timeouts detected (exit 3). Inspect mutants-pr artifact and step summary."
+              exit "${status}"
+              ;;
             *) exit "${status}" ;;
           esac
 

@@ -2123,4 +2123,147 @@ mod tests {
         assert!(!rules.allow_blind_buried_vias);
         assert!(!rules.allow_via_in_pad);
     }
+
+    #[test]
+    fn layer_set_and_pad_shape_geometry() {
+        let layers = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(1), "In1.Cu"),
+            Layer::new(LayerId(2), "B.Cu"),
+        ];
+        assert!(LayerSet::Single(LayerId(1)).contains(LayerId(1)));
+        assert!(!LayerSet::Single(LayerId(1)).contains(LayerId(0)));
+        assert!(LayerSet::All.contains(LayerId(2)));
+        assert!(LayerSet::Some(vec![LayerId(0), LayerId(2)]).contains(LayerId(2)));
+        assert!(!LayerSet::Some(vec![LayerId(0), LayerId(2)]).contains(LayerId(1)));
+
+        assert!(LayerSet::Single(LayerId(1)).intersects(&LayerSet::All, &layers));
+        assert!(!LayerSet::Single(LayerId(0)).intersects(&LayerSet::Single(LayerId(2)), &layers));
+        assert!(
+            LayerSet::Some(vec![LayerId(1)])
+                .intersects(&LayerSet::Some(vec![LayerId(1), LayerId(2)]), &layers)
+        );
+
+        let center = Point::mm(10.0, 20.0);
+        let rect_shape = PadShape::Rect {
+            width: Nm::from_mm(4.0),
+            height: Nm::from_mm(2.0),
+        };
+        assert_eq!(
+            rect_shape.bbox(center),
+            Rect::from_mm(8.0, 19.0, 12.0, 21.0)
+        );
+        // 90 deg rotation swaps width and height.
+        assert_eq!(
+            rect_shape.rotated_bbox(center, 90_000),
+            Rect::from_mm(9.0, 18.0, 11.0, 22.0)
+        );
+        // 30 deg rotation: w*cos(30) + h*sin(30) = 4*0.8660254 + 2*0.5 = 4.4641016mm,
+        // w*sin(30) + h*cos(30) = 4*0.5 + 2*0.8660254 = 3.7320508mm.
+        let r30 = rect_shape.rotated_bbox(center, 30_000);
+        assert!((r30.width().as_mm() - 4.464102).abs() < 1e-4);
+        assert!((r30.height().as_mm() - 3.732051).abs() < 1e-4);
+        // 360 deg wraps to unrotated bbox.
+        assert_eq!(
+            rect_shape.rotated_bbox(center, 360_000),
+            rect_shape.bbox(center)
+        );
+
+        // Bounding radius: sqrt(2^2 + 1^2) = sqrt(5) mm for 4x2 rect; 1.5 mm for 3 mm circle.
+        assert!((rect_shape.bounding_radius_nm() - (5.0_f64).sqrt() * 1_000_000.0).abs() < 1.0);
+        let circle = PadShape::Circle {
+            diameter: Nm::from_mm(3.0),
+        };
+        assert!((circle.bounding_radius_nm() - 1_500_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn pad_accessors_and_board_builder_helpers() {
+        let mut b = BoardBuilder::new("helpers", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let n1 = b.add_net("SIG");
+        let n2 = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.5)), Some(Nm::from_mm(0.35)));
+        assert_eq!(n1, NetId(1));
+        assert_eq!(n2, NetId(2));
+
+        let p_smd = b.add_smd_rect_pad(
+            "U1.1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            LayerId::TOP,
+            Some(n1),
+        );
+        let p_tht = b.add_tht_pad(
+            "J1.1",
+            Point::mm(10.0, 5.0),
+            Nm::from_mm(1.6),
+            Nm::from_mm(0.8),
+            Some(n2),
+        );
+        let p_rot = b.add_pad(
+            "U1.2",
+            Point::mm(4.0, 2.0),
+            PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(1.0),
+            },
+            45_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(n1),
+            None,
+        );
+        assert_eq!(p_smd, PadId(1));
+        assert_eq!(p_tht, PadId(2));
+        assert_eq!(p_rot, PadId(3));
+
+        b.add_keepout("KO1", Rect::from_mm(6.0, 1.0, 8.0, 3.0), LayerSet::All);
+        b.add_polygon_keepout(
+            "KO_TRI",
+            Polygon::new(vec![
+                Point::mm(12.0, 1.0),
+                Point::mm(15.0, 1.0),
+                Point::mm(13.0, 4.0),
+            ]),
+            LayerSet::Single(LayerId::TOP),
+        );
+        b.add_zone(
+            n2,
+            LayerId::BOTTOM,
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 9.0)),
+            Nm::from_mm(0.25),
+        );
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(16.0, 6.0, 18.0, 8.0)));
+
+        let board = b.build();
+        assert_eq!(
+            board
+                .layers
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        );
+        assert!(board.pads[0].is_smd());
+        assert!(!board.pads[1].is_smd());
+        assert!((board.pads[2].rotation_deg() - 45.0).abs() < 1e-9);
+        assert!((board.pads[2].rotation_rad() - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+        assert_eq!(board.pads[0].bbox(), Rect::from_mm(1.4, 1.7, 2.6, 2.3));
+        assert_eq!(board.keepouts.len(), 2);
+        assert!(board.keepouts[0].polygon.is_none());
+        assert!(board.keepouts[1].polygon.is_some());
+        assert_eq!(board.zones.len(), 1);
+        assert_eq!(board.effective_trace_width(n1), board.rules.trace_width);
+        assert_eq!(board.effective_trace_width(n2), Nm::from_mm(0.5));
+        assert_eq!(
+            board.effective_clearance(Some(n1), None),
+            board.rules.clearance
+        );
+        assert_eq!(
+            board.effective_clearance(Some(n1), Some(n2)),
+            Nm::from_mm(0.35)
+        );
+        assert!(board.contains_point(Point::mm(5.0, 5.0)));
+        assert!(!board.contains_point(Point::mm(17.0, 7.0))); // inside cutout
+        assert!(!board.contains_point(Point::mm(25.0, 5.0))); // outside outline
+    }
 }

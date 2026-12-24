@@ -3836,4 +3836,69 @@ mod tests {
         vias.sort_unstable();
         assert_eq!(vias, vec![(10, 10, 0, 4), (11, 10, 0, 4)]);
     }
+
+    #[test]
+    fn grid_geom_helpers_halo_perimeter_and_router_name() {
+        assert_eq!(GridRouter::default().name(), "grid-pathfinder");
+
+        let geom = GridGeom {
+            origin_x: 1_000_000,
+            origin_y: 2_000_000,
+            pitch: 500_000,
+            nx: 20,
+            ny: 10,
+            nl: 2,
+        };
+        // snap_point rounds to nearest grid cell and clamps to [0, nx-1] x [0, ny-1]
+        assert_eq!(geom.snap_point(Point::nm(2_200_000, 3_600_000)), (2, 3));
+        assert_eq!(geom.snap_point(Point::nm(0, 0)), (0, 0));
+        assert_eq!(geom.snap_point(Point::nm(50_000_000, 50_000_000)), (19, 9));
+
+        // offset_xy checks all 4 boundary conditions
+        assert_eq!(geom.offset_xy(5, 4, 2, -1), Some((7, 3)));
+        assert_eq!(geom.offset_xy(0, 4, -1, 0), None);
+        assert_eq!(geom.offset_xy(5, 0, 0, -1), None);
+        assert_eq!(geom.offset_xy(19, 4, 1, 0), None);
+        assert_eq!(geom.offset_xy(5, 9, 0, 1), None);
+
+        // bbox_cell_range maps a non-origin Rect + reach into clamped half-open cell ranges
+        let rect = Rect::new(
+            Point::nm(3_000_000, 3_500_000),
+            Point::nm(5_000_000, 4_500_000),
+        );
+        let (x0, x1, y0, y1) = geom.bbox_cell_range(rect, 500_000.0);
+        assert_eq!((x0, x1, y0, y1), (2, 11, 1, 8));
+
+        // build_disk_halo returns symmetric Euclidean disk offsets with strict `< required_nm`
+        let halo_exact = build_disk_halo(1_000_000.0, 500_000.0);
+        assert!(halo_exact.contains(&(0, 0)));
+        assert!(halo_exact.contains(&(1, 1)));
+        assert!(!halo_exact.contains(&(2, 0)));
+        let halo = build_disk_halo(1_050_000.0, 500_000.0);
+        assert!(halo.contains(&(2, 0)));
+        assert!(halo.contains(&(-2, 0)));
+        assert!(halo.contains(&(0, 2)));
+        assert!(!halo.contains(&(2, 1)));
+
+        // net_bbox_perimeter computes half-perimeter (dx + dy) of pad positions
+        let mut b = Board::builder("perim", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 3.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n1),
+        );
+        let board = b.build();
+        assert_eq!(net_bbox_perimeter(&board, &[0, 1]), 13_000_000);
+        assert_eq!(net_bbox_perimeter(&board, &[]), 0);
+    }
 }

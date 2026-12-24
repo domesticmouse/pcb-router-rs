@@ -155,4 +155,23 @@ mod tests {
         assert_eq!(Nm(101).half_f64(), 50.5);
         assert_eq!(Nm(-101).half_f64(), -50.5);
     }
+
+    #[test]
+    fn nm_arithmetic_half_and_display() {
+        assert_eq!(Nm(10).half(), Nm(5));
+        assert_eq!(Nm(11).half(), Nm(5));
+        assert_eq!(format!("{}", Nm::from_mm(1.25)), "1.2500mm");
+
+        assert_eq!(Nm(10) + Nm(3), Nm(13));
+        assert_eq!(Nm(10) - Nm(3), Nm(7));
+        assert_eq!(-Nm(7), Nm(-7));
+        assert_eq!(Nm(6) * 4, Nm(24));
+        assert_eq!(Nm(25) / 4, Nm(6));
+
+        let mut x = Nm(10);
+        x += Nm(3);
+        assert_eq!(x, Nm(13));
+        x -= Nm(4);
+        assert_eq!(x, Nm(9));
+    }
 }

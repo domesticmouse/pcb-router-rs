@@ -493,4 +493,114 @@ mod tests {
         ]);
         assert_eq!(thin_tri.twice_signed_area_i128(), 3);
     }
+
+    #[test]
+    fn point_and_rect_helpers_cover_boundaries() {
+        assert_eq!(
+            Point::nm(10, 20).manhattan_distance(Point::nm(4, 35)),
+            Nm(21)
+        );
+        assert_eq!(
+            Point::nm(10, 20).manhattan_distance(Point::nm(10, 20)),
+            Nm(0)
+        );
+
+        let r = Rect::from_center_size(Point::nm(100, 200), Nm(40), Nm(60));
+        assert_eq!(r, Rect::new(Point::nm(80, 170), Point::nm(120, 230)));
+        assert_eq!(r.center(), Point::nm(100, 200));
+        let odd = Rect::new(Point::nm(10, 20), Point::nm(17, 31));
+        assert_eq!(odd.center(), Point::nm(13, 25));
+
+        let exp = r.expand(Nm(5));
+        assert_eq!(exp, Rect::new(Point::nm(75, 165), Point::nm(125, 235)));
+
+        // Inset exact boundary (collapsing to a line/point is still valid, 1 nm past is None).
+        let exact_x = Rect::new(Point::nm(0, 0), Point::nm(10, 20));
+        assert_eq!(
+            exact_x.inset(Nm(5)),
+            Some(Rect::new(Point::nm(5, 5), Point::nm(5, 15)))
+        );
+        assert!(exact_x.inset(Nm(6)).is_none());
+        let exact_y = Rect::new(Point::nm(0, 0), Point::nm(20, 10));
+        assert_eq!(
+            exact_y.inset(Nm(5)),
+            Some(Rect::new(Point::nm(5, 5), Point::nm(15, 5)))
+        );
+        assert!(exact_y.inset(Nm(6)).is_none());
+
+        // Rect::intersects separates along each of the 4 axes.
+        let a = Rect::new(Point::nm(10, 10), Point::nm(20, 20));
+        assert!(a.intersects(Rect::new(Point::nm(20, 20), Point::nm(30, 30))));
+        assert!(!a.intersects(Rect::new(Point::nm(21, 10), Point::nm(30, 20))));
+        assert!(!a.intersects(Rect::new(Point::nm(0, 10), Point::nm(9, 20))));
+        assert!(!a.intersects(Rect::new(Point::nm(10, 21), Point::nm(20, 30))));
+        assert!(!a.intersects(Rect::new(Point::nm(10, 0), Point::nm(20, 9))));
+    }
+
+    #[test]
+    fn polygon_validity_containment_and_rect_edge_cases() {
+        let two_pts = Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0)]);
+        assert!(!two_pts.is_valid());
+        assert!(!two_pts.contains_point(Point::nm(5, 0)));
+
+        // Triangle with both upward and downward sloped edges tests ray-cast crossing sign.
+        let tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 4), Point::nm(2, 10)]);
+        assert!(tri.is_valid());
+        assert!(tri.contains_point(Point::nm(4, 4)));
+        // Collinear with edge (0,0)->(10,4) but outside edge bbox on both sides.
+        assert!(!tri.contains_point(Point::nm(15, 6)));
+        assert!(!tri.contains_point(Point::nm(-5, -2)));
+        // Point on vertex and on horizontal ray aligned with vertex (y == 4).
+        assert!(tri.contains_point(Point::nm(10, 4)));
+        assert!(!tri.contains_point(Point::nm(11, 4)));
+        assert!(!tri.contains_point(Point::nm(-1, 4)));
+        // Point outside to the left of downward edge (2,10)->(0,0).
+        assert!(!tri.contains_point(Point::nm(0, 6)));
+        // Point outside to the right of upward edge (10,4)->(2,10).
+        assert!(!tri.contains_point(Point::nm(9, 8)));
+
+        // Degenerate 4-vertex polygon with zero width or zero height is not a rect.
+        let flat_x = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(0, 10),
+            Point::nm(0, 10),
+            Point::nm(0, 0),
+        ]);
+        assert!(flat_x.is_axis_aligned_rect(1).is_none());
+        let flat_y = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(10, 0),
+            Point::nm(0, 0),
+        ]);
+        assert!(flat_y.is_axis_aligned_rect(1).is_none());
+
+        // Slightly sheared diamond (4 vertices, diagonal edges > tol) is not an axis-aligned rect.
+        let diamond = Polygon::new(vec![
+            Point::nm(5, 0),
+            Point::nm(10, 5),
+            Point::nm(5, 10),
+            Point::nm(0, 5),
+        ]);
+        assert!(diamond.is_axis_aligned_rect(1).is_none());
+
+        // Self-intersecting bowtie with axis-aligned edges and zero/wrong area is not a rect.
+        let bowtie = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(0, 10),
+            Point::nm(10, 10),
+        ]);
+        assert!(bowtie.is_axis_aligned_rect(1).is_none());
+
+        // Tolerance boundary check on slightly perturbed rectangle.
+        let perturbed = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(100, 1),
+            Point::nm(100, 100),
+            Point::nm(0, 100),
+        ]);
+        assert!(perturbed.is_axis_aligned_rect(0).is_none());
+        assert!(perturbed.is_axis_aligned_rect(1).is_some());
+    }
 }
