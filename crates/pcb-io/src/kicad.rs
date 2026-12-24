@@ -373,7 +373,8 @@ pub fn parse_kicad_pcb_str(
             let clearance_mm = find_child_in(zone, "connect_pads")
                 .and_then(|cp| find_child_in(cp, "clearance"))
                 .and_then(|c| c.get(1)?.as_f64())
-                .unwrap_or(0.2);
+                .unwrap_or(0.2)
+                .max(0.0);
 
             if let Some(poly_expr) = find_child_in(zone, "polygon")
                 && let Some(pts_expr) = find_child_in(poly_expr, "pts")
@@ -607,6 +608,23 @@ pub fn parse_kicad_pcb_str(
         zones,
         rules,
     };
+
+    let mut outside_count = 0usize;
+    let mut outside_samples: Vec<&str> = Vec::new();
+    for pad in &board.pads {
+        if !board.contains_point(pad.position) {
+            outside_count += 1;
+            if outside_samples.len() < 5 {
+                outside_samples.push(&pad.name);
+            }
+        }
+    }
+    if outside_count > 0 {
+        warnings.push(format!(
+            "{outside_count} pad(s) lie outside the Edge.Cuts substrate (e.g. {})",
+            outside_samples.join(", ")
+        ));
+    }
 
     let reference = RoutingSolution {
         tracks,
@@ -1047,21 +1065,21 @@ fn parse_raw_pad(
             }
         }
         "roundrect" => {
+            let width = Nm::from_mm(w_mm);
+            let height = Nm::from_mm(h_mm);
             let rratio = find_child_in(pad, "roundrect_rratio")
                 .and_then(|r| r.get(1)?.as_f64())
                 .unwrap_or(0.25)
                 .clamp(0.0, 0.5);
             let corner_mm = w_mm.min(h_mm) * rratio;
             if corner_mm <= 1e-6 {
-                PadShape::Rect {
-                    width: Nm::from_mm(w_mm),
-                    height: Nm::from_mm(h_mm),
-                }
+                PadShape::Rect { width, height }
             } else {
+                let max_radius = Nm(width.min(height).0 / 2);
                 PadShape::RoundRect {
-                    width: Nm::from_mm(w_mm),
-                    height: Nm::from_mm(h_mm),
-                    corner_radius: Nm::from_mm(corner_mm),
+                    width,
+                    height,
+                    corner_radius: Nm::from_mm(corner_mm).min(max_radius),
                 }
             }
         }
@@ -1933,5 +1951,156 @@ mod tests {
                 loaded.metadata.filled_polygons_count,
             );
         }
+    }
+
+    #[test]
+    fn warns_once_when_pads_lie_outside_edge_cuts_substrate() {
+        // Baseline board with all pads inside substrate emits no substrate warning.
+        let clean = parse_kicad_pcb_str(SAMPLE_KICAD_8, None, &KicadLoadOptions::default())
+            .expect("clean sample should parse");
+        assert!(
+            !clean
+                .warnings
+                .iter()
+                .any(|w| w.contains("Edge.Cuts substrate")),
+            "unexpected substrate warning on clean board: {:?}",
+            clean.warnings
+        );
+
+        // Two pads outside substrate: one overhanging the Edge.Cuts outline, one inside a cutout.
+        let two_outside = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (net 1 "SIG1")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (gr_circle (center 10 5) (end 12 5) (layer "Edge.Cuts"))
+          (footprint "Test:J1"
+            (at 21 5)
+            (property "Reference" "J1")
+            (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+          )
+          (footprint "Test:MH1"
+            (at 10 5)
+            (property "Reference" "MH1")
+            (pad "" np_thru_hole circle (at 0 0) (size 2.0 2.0) (drill 2.0) (layers "*.Cu" "*.Mask"))
+          )
+          (footprint "Test:U1"
+            (at 4 5)
+            (property "Reference" "U1")
+            (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+          )
+        )"#;
+        let loaded = parse_kicad_pcb_str(two_outside, None, &KicadLoadOptions::default())
+            .expect("should parse board with overhanging and cutout-centered pads");
+        assert_eq!(loaded.board.validate(), Ok(()));
+        let sub_warnings: Vec<_> = loaded
+            .warnings
+            .iter()
+            .filter(|w| w.contains("Edge.Cuts substrate"))
+            .collect();
+        assert_eq!(sub_warnings.len(), 1);
+        assert_eq!(
+            sub_warnings[0],
+            "2 pad(s) lie outside the Edge.Cuts substrate (e.g. J1.1, MH1.NPTH)"
+        );
+
+        // Six pads outside substrate: single summary warning lists count 6 and caps samples at 5.
+        let six_outside = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (net 1 "SIG1")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "Test:J1"
+            (at 21 1)
+            (property "Reference" "J1")
+            (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "2" smd circle (at 0 1) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "3" smd circle (at 0 2) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "4" smd circle (at 0 3) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "5" smd circle (at 0 4) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "6" smd circle (at 0 5) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+          )
+        )"#;
+        let loaded6 = parse_kicad_pcb_str(six_outside, None, &KicadLoadOptions::default())
+            .expect("should parse board with 6 out-of-substrate pads");
+        assert_eq!(loaded6.board.validate(), Ok(()));
+        let sub_warnings6: Vec<_> = loaded6
+            .warnings
+            .iter()
+            .filter(|w| w.contains("Edge.Cuts substrate"))
+            .collect();
+        assert_eq!(sub_warnings6.len(), 1);
+        assert_eq!(
+            sub_warnings6[0],
+            "6 pad(s) lie outside the Edge.Cuts substrate (e.g. J1.1, J1.2, J1.3, J1.4, J1.5)"
+        );
+    }
+
+    #[test]
+    fn clamps_roundrect_corner_radius_in_nm_and_negative_zone_clearance() {
+        let src = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (net 1 "SIG1")
+          (net 2 "GND")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "Test:U1"
+            (at 5 5)
+            (property "Reference" "U1")
+            (pad "1" smd roundrect (at 0 0) (size 1.000001 2.0) (roundrect_rratio 0.5) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "2" smd roundrect (at 3 0) (size 2.0 1.000001) (roundrect_rratio 0.5) (layers "F.Cu") (net 1 "SIG1"))
+            (pad "3" smd roundrect (at 6 0) (size 1.0 2.0) (roundrect_rratio 0.25) (layers "F.Cu") (net 2 "GND"))
+          )
+          (zone
+            (net 2)
+            (layer "B.Cu")
+            (connect_pads (clearance -0.15))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+          )
+          (zone
+            (net 1)
+            (layer "F.Cu")
+            (connect_pads (clearance 0.25))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+          )
+        )"#;
+        let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+            .expect("should parse odd-nm roundrect and negative zone clearance");
+        assert_eq!(loaded.board.validate(), Ok(()));
+
+        // Odd-nm width/height with rratio=0.5 clamps corner_radius to floor(1_000_001 / 2) = 500_000 nm.
+        assert_eq!(
+            loaded.board.pads[0].shape,
+            PadShape::RoundRect {
+                width: Nm(1_000_001),
+                height: Nm(2_000_000),
+                corner_radius: Nm(500_000),
+            }
+        );
+        assert_eq!(
+            loaded.board.pads[1].shape,
+            PadShape::RoundRect {
+                width: Nm(2_000_000),
+                height: Nm(1_000_001),
+                corner_radius: Nm(500_000),
+            }
+        );
+        // Normal rratio=0.25 is preserved without clamping.
+        assert_eq!(
+            loaded.board.pads[2].shape,
+            PadShape::RoundRect {
+                width: Nm(1_000_000),
+                height: Nm(2_000_000),
+                corner_radius: Nm(250_000),
+            }
+        );
+
+        // Negative zone clearance is clamped to 0, positive clearance is preserved.
+        assert_eq!(loaded.board.zones.len(), 2);
+        assert_eq!(loaded.board.zones[0].clearance, Nm::ZERO);
+        assert_eq!(loaded.board.zones[1].clearance, Nm::from_mm(0.25));
     }
 }

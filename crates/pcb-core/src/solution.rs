@@ -152,6 +152,8 @@ impl DebugOverlay {
 pub struct RouteStats {
     pub elapsed_ms: f64,
     pub iterations: u32,
+    /// Optional estimated heap memory footprint of the router's working buffers, in bytes.
+    pub estimated_heap_bytes: Option<u64>,
     pub notes: Vec<String>,
 }
 
@@ -219,5 +221,14 @@ mod tests {
         assert!(through.spans_overlap(&mid_buried));
         assert!(through.spans_overlap(&bot_blind));
         assert!(through.spans_overlap(&through));
+    }
+
+    #[test]
+    fn route_stats_default_has_no_estimated_heap_bytes() {
+        let stats = RouteStats::default();
+        assert_eq!(stats.elapsed_ms, 0.0);
+        assert_eq!(stats.iterations, 0);
+        assert_eq!(stats.estimated_heap_bytes, None);
+        assert!(stats.notes.is_empty());
     }
 }
