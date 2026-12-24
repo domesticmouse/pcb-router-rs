@@ -468,7 +468,7 @@ impl BoardBuilder {
     }
 
     /// Add a pad with full geometry, rotation, layers, and optional drill.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn add_pad(
         &mut self,
         name: impl Into<String>,

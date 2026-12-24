@@ -988,7 +988,7 @@ impl<'a> GridEngine<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn push_track_segment(
         &self,
         solution: &mut RoutingSolution,
