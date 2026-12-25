@@ -1118,7 +1118,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         }
         track_valid[ti] = true;
 
-        let min_width = board.effective_trace_width(track.net);
+        let min_width = board.effective_min_trace_width(track.net);
         if track.width < min_width {
             violations.push(DrcViolation {
                 kind: ViolationKind::TrackWidthTooSmall {
@@ -1193,10 +1193,12 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         }
         via_valid[vi] = true;
 
-        let min_annular = (board.rules.via_diameter.0 - board.rules.via_drill.0) / 2;
+        let min_via_diam = board.rules.effective_min_via_diameter();
+        let min_via_drill = board.rules.effective_min_via_drill();
+        let min_annular = board.rules.effective_min_via_annular_ring().0;
         let actual_annular = (via.diameter.0 - via.drill.0) / 2;
-        if via.diameter < board.rules.via_diameter
-            || via.drill < board.rules.via_drill
+        if via.diameter < min_via_diam
+            || via.drill < min_via_drill
             || via.drill >= via.diameter
             || actual_annular < min_annular
         {
@@ -1204,8 +1206,8 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 "diameter {} / drill {} violates rules (min diam {}, min drill {}, min annular {:.3}mm)",
                 via.diameter,
                 via.drill,
-                board.rules.via_diameter,
-                board.rules.via_drill,
+                min_via_diam,
+                min_via_drill,
                 min_annular as f64 / 1e6
             );
             violations.push(DrcViolation {
@@ -4110,5 +4112,179 @@ fn empty_cutout_alongside_valid_cutout_preserves_zone_board_edge_checks() {
             .filter(|v| matches!(v.kind, ViolationKind::BoardEdge { .. }))
             .count(),
         1
+    );
+}
+
+#[test]
+fn drc_enforces_floors_separately_from_targets_and_matches_oracle_for_tighter_netclasses() {
+    let mut b = Board::builder("drc_floors", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(
+        pcb_core::DesignRules {
+            trace_width: Nm::from_mm(0.25),
+            clearance: Nm::from_mm(0.20),
+            via_diameter: Nm::from_mm(0.60),
+            via_drill: Nm::from_mm(0.30),
+            edge_clearance: Nm::from_mm(0.50),
+            min_trace_width: Some(Nm::from_mm(0.15)),
+            min_clearance: Some(Nm::from_mm(0.10)),
+            min_via_diameter: Some(Nm::from_mm(0.45)),
+            min_via_drill: Some(Nm::from_mm(0.20)),
+            min_via_annular_ring: Some(Nm::from_mm(0.10)),
+            ..Default::default()
+        },
+    );
+    let tight_a = b.add_net_with_rules("TIGHT_A", Some(Nm::from_mm(0.25)), Some(Nm::from_mm(0.12)));
+    let tight_b = b.add_net_with_rules("TIGHT_B", Some(Nm::from_mm(0.25)), Some(Nm::from_mm(0.12)));
+    let def_net = b.add_net("DEFAULT_NET");
+    let board = b.build();
+    assert!(board.validate().is_ok());
+
+    // Necked-down track (0.15mm >= min_trace_width, < target 0.25mm) and smaller via
+    // (0.45mm / 0.20mm -> annular 0.125mm >= 0.10mm) and tighter netclass pair separated by 0.13mm
+    // (>= 0.12mm, < Default 0.20mm) must all pass cleanly.
+    let clean_sol = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: tight_a,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(10.0, 5.0),
+                width: Nm::from_mm(0.15),
+            },
+            // Centerline spacing = 0.15/2 + 0.15/2 + 0.13 = 0.28 mm -> 0.13 mm edge-to-edge.
+            Track {
+                net: tight_b,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.28),
+                end: Point::mm(10.0, 5.28),
+                width: Nm::from_mm(0.15),
+            },
+            // Default net spaced 0.21 mm away from tight_b (0.15/2 + 0.20/2 + 0.21 = 0.385 mm).
+            Track {
+                net: def_net,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.665),
+                end: Point::mm(10.0, 5.665),
+                width: Nm::from_mm(0.20),
+            },
+        ],
+        vias: vec![Via {
+            net: tight_a,
+            position: Point::mm(14.0, 10.0),
+            diameter: Nm::from_mm(0.45),
+            drill: Nm::from_mm(0.20),
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+        }],
+        zones: vec![],
+    };
+
+    let clean_report = check_drc(&board, &clean_sol);
+    assert_eq!(clean_report, brute_force_check_drc(&board, &clean_sol));
+    assert!(
+        clean_report.is_clean(),
+        "expected clean DRC within floors: {:?}",
+        clean_report.violations
+    );
+
+    // Violate each floor: track width < 0.15mm, tight pair gap 0.10mm < 0.12mm,
+    // tight_b vs default gap 0.15mm < 0.20mm, via annular 0.075mm < 0.10mm (0.45 / 0.30).
+    let bad_sol = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: tight_a,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(10.0, 5.0),
+                width: Nm::from_mm(0.14),
+            },
+            // Edge-to-edge = 0.24 - 0.07 - 0.075 = 0.095mm < 0.12mm
+            Track {
+                net: tight_b,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.24),
+                end: Point::mm(10.0, 5.24),
+                width: Nm::from_mm(0.15),
+            },
+            // Edge-to-edge vs tight_b = 0.31 - 0.075 - 0.075 = 0.16mm < 0.20mm (Default wins!)
+            Track {
+                net: def_net,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.55),
+                end: Point::mm(10.0, 5.55),
+                width: Nm::from_mm(0.15),
+            },
+        ],
+        vias: vec![Via {
+            net: tight_a,
+            position: Point::mm(14.0, 10.0),
+            diameter: Nm::from_mm(0.45),
+            drill: Nm::from_mm(0.30), // annular = 0.075mm < 0.10mm
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+        }],
+        zones: vec![],
+    };
+
+    let bad_report = check_drc(&board, &bad_sol);
+    assert_eq!(bad_report, brute_force_check_drc(&board, &bad_sol));
+    assert!(
+        bad_report
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::TrackWidthTooSmall { .. }))
+    );
+    assert!(
+        bad_report
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::ViaGeometry { .. }))
+    );
+    let clr_count = bad_report
+        .violations
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::Clearance { .. }))
+        .count();
+    assert_eq!(
+        clr_count, 2,
+        "expected both tight-tight and tight-default clearance violations"
+    );
+
+    // Violate ONLY min_via_diameter (0.44 / 0.20 -> annular 0.12 >= 0.10, drill >= 0.20)
+    // and ONLY min_via_drill (0.45 / 0.19 -> annular 0.13 >= 0.10, diam >= 0.45).
+    let via_floor_sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![
+            Via {
+                net: tight_a,
+                position: Point::mm(6.0, 10.0),
+                diameter: Nm::from_mm(0.44),
+                drill: Nm::from_mm(0.20),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+            Via {
+                net: tight_a,
+                position: Point::mm(14.0, 10.0),
+                diameter: Nm::from_mm(0.45),
+                drill: Nm::from_mm(0.19),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+        ],
+        zones: vec![],
+    };
+    let via_floor_report = check_drc(&board, &via_floor_sol);
+    assert_eq!(
+        via_floor_report,
+        brute_force_check_drc(&board, &via_floor_sol)
+    );
+    let via_geom_count = via_floor_report
+        .violations
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::ViaGeometry { .. }))
+        .count();
+    assert_eq!(
+        via_geom_count, 2,
+        "expected separate ViaGeometry violations for min_via_diameter and min_via_drill"
     );
 }

@@ -111,9 +111,6 @@ pub(super) fn parse_keepout_zone(
     let poly_expr = find_child_in(zone, "polygon")?;
     let pts_expr = find_child_in(poly_expr, "pts")?;
     let pts = parse_pts_mm(pts_expr, arc_tol);
-    if pts.len() < 3 {
-        return None;
-    }
     let name = find_child_in(zone, "name")
         .and_then(|n| n.get(1)?.as_atom())
         .filter(|s| !s.is_empty())
@@ -135,6 +132,7 @@ pub(super) struct RawPad {
     pub(super) layers: LayerSet,
     pub(super) net: Option<NetId>,
     pub(super) drill: Option<Nm>,
+    pub(super) is_plated_tht: bool,
 }
 
 pub(super) struct RawTrack {
@@ -377,6 +375,7 @@ pub(super) fn parse_raw_pad(
             layers: LayerSet::All,
             net: None,
             drill: Some(d),
+            is_plated_tht: false,
         });
     }
 
@@ -442,6 +441,7 @@ pub(super) fn parse_raw_pad(
     } else {
         None
     };
+    let is_plated_tht = drill.is_some();
 
     let name = if pad_num.is_empty() {
         refdes.to_string()
@@ -457,6 +457,7 @@ pub(super) fn parse_raw_pad(
         layers,
         net,
         drill,
+        is_plated_tht,
     })
 }
 

@@ -15,7 +15,11 @@ pub(crate) struct NetIndex {
     trace_widths: Vec<Nm>,
     clearances: Vec<Nm>,
     base_trace_width: Nm,
+    /// BVH base floor (`board.rules.effective_min_clearance()`), guaranteeing
+    /// `excess_clearance >= 0` even for named netclasses tighter than `rules.clearance`.
     base_clearance: Nm,
+    /// Clearance for unconnected copper and nets without a per-net clearance override.
+    default_clearance: Nm,
 }
 
 enum NetSlotMap {
@@ -26,8 +30,9 @@ enum NetSlotMap {
 
 impl NetIndex {
     pub(crate) fn new(board: &Board) -> Self {
-        let base_trace_width = board.rules.trace_width;
-        let base_clearance = board.rules.clearance;
+        let base_trace_width = board.rules.effective_min_trace_width();
+        let base_clearance = board.rules.effective_min_clearance();
+        let default_clearance = board.rules.clearance.max(base_clearance);
         let n = board.nets.len();
 
         let is_dense = board
@@ -50,10 +55,11 @@ impl NetIndex {
         let mut trace_widths = Vec::with_capacity(n);
         let mut clearances = Vec::with_capacity(n);
         for net in &board.nets {
-            trace_widths.push(net.trace_width.unwrap_or(base_trace_width));
+            trace_widths.push(board.effective_min_trace_width(net.id));
             clearances.push(
                 net.clearance
-                    .map_or(base_clearance, |c| base_clearance.max(c)),
+                    .unwrap_or(board.rules.clearance)
+                    .max(base_clearance),
             );
         }
 
@@ -63,6 +69,7 @@ impl NetIndex {
             clearances,
             base_trace_width,
             base_clearance,
+            default_clearance,
         }
     }
 
@@ -86,7 +93,7 @@ impl NetIndex {
     #[inline]
     pub(crate) fn clearance(&self, id: Option<NetId>) -> Nm {
         id.and_then(|nid| self.slot(nid))
-            .map_or(self.base_clearance, |s| self.clearances[s])
+            .map_or(self.default_clearance, |s| self.clearances[s])
     }
 
     #[inline]
@@ -94,7 +101,7 @@ impl NetIndex {
         self.clearance(a).max(self.clearance(b))
     }
 
-    /// Excess clearance above `board.rules.clearance` (`0` for standard and unconnected items).
+    /// Excess clearance above `board.rules.effective_min_clearance()` (always `>= 0`).
     #[inline]
     pub(crate) fn excess_clearance(&self, id: Option<NetId>) -> Nm {
         Nm((self.clearance(id).0 - self.base_clearance.0).max(0))
@@ -107,7 +114,7 @@ impl NetIndex {
         zone_clearance.map_or(base, |zc| base.max(zc))
     }
 
-    /// Excess clearance above `board.rules.clearance` for a filled zone.
+    /// Excess clearance above `board.rules.effective_min_clearance()` for a filled zone.
     #[inline]
     pub(crate) fn zone_excess_clearance(&self, net: NetId, zone_clearance: Option<Nm>) -> Nm {
         Nm((self.zone_clearance(net, zone_clearance).0 - self.base_clearance.0).max(0))

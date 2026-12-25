@@ -9,11 +9,14 @@ use crate::units::Nm;
 /// Copper layer definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
+    /// Stackup layer identifier (ordered top-to-bottom).
     pub id: LayerId,
+    /// Human-readable layer name (e.g., `"F.Cu"`, `"In1.Cu"`, `"B.Cu"`).
     pub name: String,
 }
 
 impl Layer {
+    /// Construct a copper layer with the given identifier and name.
     pub fn new(id: LayerId, name: impl Into<String>) -> Self {
         Self {
             id,
@@ -25,12 +28,16 @@ impl Layer {
 /// Set of copper layers occupied by a pad or keepout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayerSet {
+    /// Present on a single copper layer.
     Single(LayerId),
+    /// Present on every copper layer in the board stackup.
     All,
+    /// Present on an explicit non-empty list of copper layers.
     Some(Vec<LayerId>),
 }
 
 impl LayerSet {
+    /// Returns `true` if this layer set includes `layer`.
     pub fn contains(&self, layer: LayerId) -> bool {
         match self {
             Self::Single(l) => *l == layer,
@@ -39,6 +46,7 @@ impl LayerSet {
         }
     }
 
+    /// Returns `true` if `self` and `other` share at least one copper layer in `all_layers`.
     pub fn intersects(&self, other: &Self, all_layers: &[Layer]) -> bool {
         all_layers
             .iter()
@@ -49,18 +57,26 @@ impl LayerSet {
 /// Electrical net with optional per-net rule overrides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Net {
+    /// Unique net identifier on the board.
     pub id: NetId,
+    /// Human-readable net name (e.g., `"GND"`, `"VCC"`, `"USB_D+"`).
     pub name: String,
+    /// Preferred **Routing Target** trace width for this net.
     pub trace_width: Option<Nm>,
+    /// Optional per-net **DRC Floor** minimum trace width.
+    pub min_trace_width: Option<Nm>,
+    /// Per-net **Edge-to-Edge Clearance** requirement.
     pub clearance: Option<Nm>,
 }
 
 impl Net {
+    /// Construct a net with no per-net rule overrides.
     pub fn new(id: NetId, name: impl Into<String>) -> Self {
         Self {
             id,
             name: name.into(),
             trace_width: None,
+            min_trace_width: None,
             clearance: None,
         }
     }
@@ -69,22 +85,32 @@ impl Net {
 /// Pad copper geometry (centered on `Pad::position`, in pad-local unrotated coordinates).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PadShape {
+    /// Circular pad with outer copper `diameter`.
     Circle {
+        /// Outer copper diameter.
         diameter: Nm,
     },
+    /// Axis-aligned rectangular pad of size `width x height`.
     Rect {
+        /// Pad width along the local X axis.
         width: Nm,
+        /// Pad height along the local Y axis.
         height: Nm,
     },
     /// Stadium / oblong / capsule shape inscribed in `width x height`.
     Oval {
+        /// Overall capsule width along the local X axis.
         width: Nm,
+        /// Overall capsule height along the local Y axis.
         height: Nm,
     },
     /// Rectangle with rounded corners of radius `corner_radius`.
     RoundRect {
+        /// Overall rectangle width along the local X axis.
         width: Nm,
+        /// Overall rectangle height along the local Y axis.
         height: Nm,
+        /// Corner fillet radius (`0 <= corner_radius <= min(width, height) / 2`).
         corner_radius: Nm,
     },
 }
@@ -122,6 +148,17 @@ impl PadShape {
         }
     }
 
+    /// Largest unrotated copper dimension (`diameter` for circles, `max(width, height)` otherwise).
+    #[inline]
+    pub fn max_extent(&self) -> Nm {
+        match *self {
+            Self::Circle { diameter } => diameter,
+            Self::Rect { width, height }
+            | Self::Oval { width, height }
+            | Self::RoundRect { width, height, .. } => width.max(height),
+        }
+    }
+
     /// Approximate outer radius (used for fast bounding checks).
     pub fn bounding_radius_nm(&self) -> f64 {
         match *self {
@@ -137,18 +174,25 @@ impl PadShape {
     }
 }
 
-/// A component pad (SMD or through-hole) on the board.
+/// A component pad (**Surface-Mount Pad (SMD)**, **Through-Hole Pad (THT)**, or **Non-Plated Through-Hole (NPTH)**) on the board.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pad {
+    /// Unique pad identifier on the board.
     pub id: PadId,
+    /// Human-readable pad reference (e.g., `"U1.1"`).
     pub name: String,
+    /// Center position of the pad in board coordinates.
     pub position: Point,
+    /// Unrotated pad copper geometry.
     pub shape: PadShape,
     /// Pad orientation in millidegrees CCW in mathematical (+Y up) coordinates,
     /// normalized to `[0, 360_000)`.
     pub rotation_mdeg: i32,
+    /// Copper layers on which this pad's copper is present.
     pub layers: LayerSet,
+    /// Assigned electrical net (`None` for unconnected pads and **Non-Plated Through-Holes (NPTH)**).
     pub net: Option<NetId>,
+    /// Optional drill hole diameter (`Some` for THT/NPTH pads, `None` for SMD pads).
     pub drill: Option<Nm>,
 }
 
@@ -213,33 +257,61 @@ impl Default for KeepoutRestrictions {
 /// A routing keepout / obstacle region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keepout {
+    /// Human-readable keepout label.
     pub name: String,
     /// Bounding rectangle (exact region when `polygon` is `None`).
     pub rect: Rect,
     /// Optional exact polygon boundary for non-rectangular keepout zones.
     pub polygon: Option<Polygon>,
+    /// Copper layers on which this **Keepout** applies.
     pub layers: LayerSet,
     /// Independent per-feature restriction flags (tracks/teardrops, vias, copper pours).
     pub restrictions: KeepoutRestrictions,
 }
 
-/// A copper pour / plane zone definition on a board (unfilled outline + rules).
+/// A **Zone Outline** definition on a board (unfilled boundary and clearance rules).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneOutline {
+    /// Electrical net assigned to this **Zone Outline**.
     pub net: NetId,
+    /// Copper layer on which this **Zone Outline** is defined.
     pub layer: LayerId,
+    /// Closed outer boundary polygon of the zone.
     pub outline: Polygon,
+    /// Minimum **Edge-to-Edge Clearance** required around this zone.
     pub clearance: Nm,
 }
 
 /// Global PCB manufacturing / routing design rules.
+///
+/// Separates preferred **Routing Targets** (`trace_width`, `clearance`,
+/// `via_diameter`, `via_drill`) from hard **DRC Floors** (`min_*`). When any
+/// `min_*` floor is `None`, it falls back to the corresponding routing target
+/// (or `(via_diameter - via_drill) / 2` for annular ring).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DesignRules {
+    /// Preferred **Routing Target** trace width.
     pub trace_width: Nm,
+    /// Default **Edge-to-Edge Clearance** (typically the `"Default"` netclass clearance).
     pub clearance: Nm,
+    /// Preferred **Routing Target** via outer diameter.
     pub via_diameter: Nm,
+    /// Preferred **Routing Target** via drill diameter.
     pub via_drill: Nm,
+    /// Hard minimum **Signed Board Margin** from copper to the board edge or cutouts.
     pub edge_clearance: Nm,
+    /// Hard **DRC Floor** minimum trace width (`None` falls back to `trace_width`).
+    pub min_trace_width: Option<Nm>,
+    /// Hard **DRC Floor** minimum copper-to-copper **Edge-to-Edge Clearance**
+    /// (`None` falls back to `clearance`).
+    pub min_clearance: Option<Nm>,
+    /// Hard **DRC Floor** minimum via outer diameter (`None` falls back to `via_diameter`).
+    pub min_via_diameter: Option<Nm>,
+    /// Hard **DRC Floor** minimum via drill diameter (`None` falls back to `via_drill`).
+    pub min_via_drill: Option<Nm>,
+    /// Hard **DRC Floor** minimum via annular ring (`None` falls back to
+    /// `(via_diameter - via_drill) / 2`).
+    pub min_via_annular_ring: Option<Nm>,
     /// When `false` (default), vias may not overlap same-net SMD pad copper
     /// (enforces dog-bone fanout instead of via-in-pad).
     pub allow_via_in_pad: bool,
@@ -247,6 +319,58 @@ pub struct DesignRules {
     /// the outermost top copper layer to the outermost bottom copper layer;
     /// **Blind/Buried Vias** are disallowed.
     pub allow_blind_buried_vias: bool,
+}
+
+impl DesignRules {
+    /// Effective **DRC Floor** minimum trace width (`min_trace_width.unwrap_or(trace_width)`).
+    #[inline]
+    pub const fn effective_min_trace_width(&self) -> Nm {
+        match self.min_trace_width {
+            Some(v) => v,
+            None => self.trace_width,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum copper-to-copper **Edge-to-Edge Clearance**
+    /// (`min_clearance.unwrap_or(clearance)`).
+    #[inline]
+    pub const fn effective_min_clearance(&self) -> Nm {
+        match self.min_clearance {
+            Some(v) => v,
+            None => self.clearance,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum via outer diameter (`min_via_diameter.unwrap_or(via_diameter)`).
+    #[inline]
+    pub const fn effective_min_via_diameter(&self) -> Nm {
+        match self.min_via_diameter {
+            Some(v) => v,
+            None => self.via_diameter,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum via drill diameter (`min_via_drill.unwrap_or(via_drill)`).
+    #[inline]
+    pub const fn effective_min_via_drill(&self) -> Nm {
+        match self.min_via_drill {
+            Some(v) => v,
+            None => self.via_drill,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum via annular ring (`min_via_annular_ring` or
+    /// `(via_diameter - via_drill) / 2`).
+    #[inline]
+    pub const fn effective_min_via_annular_ring(&self) -> Nm {
+        match self.min_via_annular_ring {
+            Some(v) => v,
+            None => {
+                let diff = self.via_diameter.0 - self.via_drill.0;
+                if diff <= 0 { Nm::ZERO } else { Nm(diff / 2) }
+            }
+        }
+    }
 }
 
 impl Default for DesignRules {
@@ -257,6 +381,11 @@ impl Default for DesignRules {
             via_diameter: Nm::from_um(600),   // 0.60 mm
             via_drill: Nm::from_um(300),      // 0.30 mm
             edge_clearance: Nm::from_um(500), // 0.50 mm
+            min_trace_width: None,
+            min_clearance: None,
+            min_via_diameter: None,
+            min_via_drill: None,
+            min_via_annular_ring: None,
             allow_via_in_pad: false,
             allow_blind_buried_vias: false,
         }
@@ -267,114 +396,179 @@ impl Default for DesignRules {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoardValidationError {
-    // Layers
+    /// Board has zero copper layers.
     EmptyLayers,
+    /// Board exceeds the maximum supported copper layer count (`u8::MAX`).
     TooManyLayers {
+        /// Number of copper layers provided.
         count: usize,
     },
+    /// Two layers in `Board::layers` share the same [`LayerId`].
     DuplicateLayerId {
+        /// Duplicated layer identifier.
         layer: LayerId,
     },
+    /// `Board::layers` is not in strictly increasing stackup order.
     UnsortedLayerIds {
+        /// Preceding layer identifier.
         prev: LayerId,
+        /// Out-of-order layer identifier.
         current: LayerId,
     },
 
-    // Outline & polygons
+    /// **Board Outline** rectangle has non-positive width or height.
     InvalidOutline {
+        /// Outline width.
         width: Nm,
+        /// Outline height.
         height: Nm,
     },
+    /// `Board::outline` bounding box does not enclose `Board::outline_polygon`.
     OutlineDoesNotEnclosePolygon,
+    /// Polygon has fewer than 3 vertices or zero exact shoelace area.
     DegeneratePolygon {
+        /// Human-readable subject naming the offending polygon.
         subject: String,
+        /// Number of vertices present on the polygon.
         vertex_count: usize,
     },
 
-    // Design rules
+    /// Global design rule field has an out-of-range or inconsistent value.
     InvalidDesignRule {
+        /// Name of the invalid `DesignRules` field.
         field: &'static str,
+        /// Invalid value observed.
         value: Nm,
     },
+    /// Via drill diameter is greater than or equal to via outer diameter.
     ViaDrillNotSmallerThanDiameter {
+        /// Via drill diameter.
         via_drill: Nm,
+        /// Via outer diameter.
         via_diameter: Nm,
     },
 
-    // Nets
+    /// Two nets in `Board::nets` share the same [`NetId`].
     DuplicateNetId {
+        /// Duplicated net identifier.
         net: NetId,
     },
+    /// Per-net rule override has an out-of-range or inconsistent value.
     InvalidNetRule {
+        /// Identifier of the offending net.
         net: NetId,
+        /// Name of the offending net.
         net_name: String,
+        /// Name of the invalid `Net` field.
         field: &'static str,
+        /// Invalid value observed.
         value: Nm,
     },
 
-    // Pads
+    /// Two pads in `Board::pads` share the same [`PadId`].
     DuplicatePadId {
+        /// Duplicated pad identifier.
         pad: PadId,
     },
+    /// Pad references a [`NetId`] not present in `Board::nets`.
     UnknownPadNet {
+        /// Name of the offending pad.
         pad: String,
+        /// Unknown net identifier.
         net: NetId,
     },
+    /// Pad has an empty `LayerSet::Some(vec![])`.
     EmptyPadLayers {
+        /// Name of the offending pad.
         pad: String,
     },
+    /// Pad references a [`LayerId`] not present in `Board::layers`.
     UnknownPadLayer {
+        /// Name of the offending pad.
         pad: String,
+        /// Unknown layer identifier.
         layer: LayerId,
     },
+    /// Pad center lies outside the axis-aligned **Board Outline** rectangle.
     PadOutsideOutline {
+        /// Name of the offending pad.
         pad: String,
+        /// Out-of-bounds pad center coordinate.
         position: Point,
     },
+    /// Pad copper shape has non-positive dimensions or invalid corner radius.
     InvalidPadShape {
+        /// Name of the offending pad.
         pad: String,
+        /// Explanation of the shape failure.
         reason: &'static str,
     },
+    /// Pad drill diameter is non-positive.
     InvalidPadDrill {
+        /// Name of the offending pad.
         pad: String,
+        /// Invalid drill diameter.
         drill: Nm,
     },
+    /// Pad rotation in millidegrees lies outside `[0, 360_000)`.
     InvalidPadRotation {
+        /// Name of the offending pad.
         pad: String,
+        /// Out-of-range rotation in millidegrees.
         rotation_mdeg: i32,
     },
 
-    // Keepouts
+    /// **Keepout** has an empty `LayerSet::Some(vec![])`.
     EmptyKeepoutLayers {
+        /// Name of the offending keepout.
         keepout: String,
     },
+    /// **Keepout** has all restriction flags set to `false`.
     EmptyKeepoutRestrictions {
+        /// Name of the offending keepout.
         keepout: String,
     },
+    /// **Keepout** references a [`LayerId`] not present in `Board::layers`.
     UnknownKeepoutLayer {
+        /// Name of the offending keepout.
         keepout: String,
+        /// Unknown layer identifier.
         layer: LayerId,
     },
+    /// **Keepout** bounding rectangle has non-positive width or height.
     InvalidKeepoutRect {
+        /// Name of the offending keepout.
         keepout: String,
+        /// Keepout rectangle width.
         width: Nm,
+        /// Keepout rectangle height.
         height: Nm,
     },
+    /// **Keepout** bounding rectangle does not enclose its polygon boundary.
     KeepoutRectDoesNotEnclosePolygon {
+        /// Name of the offending keepout.
         keepout: String,
     },
 
-    // Zones
+    /// **Zone Outline** references a [`NetId`] not present in `Board::nets`.
     UnknownZoneNet {
+        /// Zero-based index of the zone in `Board::zones`.
         index: usize,
+        /// Unknown net identifier.
         net: NetId,
     },
+    /// **Zone Outline** references a [`LayerId`] not present in `Board::layers`.
     UnknownZoneLayer {
+        /// Zero-based index of the zone in `Board::zones`.
         index: usize,
+        /// Unknown layer identifier.
         layer: LayerId,
     },
+    /// **Zone Outline** clearance is negative.
     InvalidZoneClearance {
+        /// Zero-based index of the zone in `Board::zones`.
         index: usize,
+        /// Invalid negative clearance.
         clearance: Nm,
     },
 }
@@ -495,20 +689,26 @@ impl std::error::Error for BoardValidationError {}
 /// internal lifetimes so it maps cleanly across FFI boundaries (such as PyO3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
+    /// Human-readable board name.
     pub name: String,
-    /// Axis-aligned bounding box of the board outline.
+    /// Axis-aligned bounding box of the **Board Outline**.
     pub outline: Rect,
     /// Exact outer boundary polygon when the board is non-rectangular (`Edge.Cuts`).
     /// When `None`, the outer boundary is the exact rectangle `outline`.
     pub outline_polygon: Option<Polygon>,
     /// Interior board cutouts / slots on `Edge.Cuts`.
     pub cutouts: Vec<Polygon>,
+    /// Copper layers in top-to-bottom stackup order.
     pub layers: Vec<Layer>,
+    /// Electrical nets defined on the board.
     pub nets: Vec<Net>,
+    /// Component pads (SMD, THT, and NPTH) placed on the board.
     pub pads: Vec<Pad>,
+    /// Routing **Keepout** regions restricting tracks, vias, and/or copper pours.
     pub keepouts: Vec<Keepout>,
-    /// Copper zone outlines defined on the board (e.g., GND/power pours).
+    /// Copper **Zone Outlines** defined on the board (e.g., GND/power pours).
     pub zones: Vec<ZoneOutline>,
+    /// Global **Routing Target** and **DRC Floor** design rules.
     pub rules: DesignRules,
 }
 
@@ -518,6 +718,7 @@ impl Board {
         BoardBuilder::new(name, outline)
     }
 
+    /// Number of copper layers in this board's stackup.
     #[inline]
     pub fn layer_count(&self) -> usize {
         self.layers.len()
@@ -535,6 +736,7 @@ impl Board {
         self.layers.last().map(|l| l.id)
     }
 
+    /// Look up a net by its [`NetId`].
     pub fn net(&self, id: NetId) -> Option<&Net> {
         if let Some(idx) = id.0.checked_sub(1)
             && let Some(net) = self.nets.get(idx as usize).filter(|n| n.id == id)
@@ -544,6 +746,7 @@ impl Board {
         self.nets.iter().find(|n| n.id == id)
     }
 
+    /// Iterate over all pads belonging to electrical net `id`.
     pub fn pads_on_net(&self, id: NetId) -> impl Iterator<Item = &Pad> {
         self.pads.iter().filter(move |p| p.net == Some(id))
     }
@@ -566,27 +769,40 @@ impl Board {
         true
     }
 
-    /// Effective trace width for a net (per-net override or global default).
+    /// Effective **Routing Target** trace width for a net (per-net override or global default).
     pub fn effective_trace_width(&self, id: NetId) -> Nm {
         self.net(id)
             .and_then(|n| n.trace_width)
             .unwrap_or(self.rules.trace_width)
     }
 
-    /// Effective clearance between two nets (maximum of global and per-net rules).
+    /// Effective **DRC Floor** minimum trace width for a net, resolved in three tiers:
+    /// `net.min_trace_width` -> `rules.min_trace_width` -> `net.trace_width.unwrap_or(rules.trace_width)`.
+    pub fn effective_min_trace_width(&self, id: NetId) -> Nm {
+        match self.net(id) {
+            Some(net) => net
+                .min_trace_width
+                .or(self.rules.min_trace_width)
+                .or(net.trace_width)
+                .unwrap_or(self.rules.trace_width),
+            None => self.rules.effective_min_trace_width(),
+        }
+    }
+
+    /// Effective **Edge-to-Edge Clearance** between two nets:
+    /// `max(effective_min_clearance, net_a_or_default, net_b_or_default)`.
+    ///
+    /// Tighter named netclasses at or above `rules.effective_min_clearance()` are
+    /// honored when both nets specify tighter clearances, while `None` (unconnected
+    /// or default-class copper) uses `rules.clearance`.
     pub fn effective_clearance(&self, a: Option<NetId>, b: Option<NetId>) -> Nm {
-        let mut c = self.rules.clearance;
-        if let Some(id) = a
-            && let Some(nc) = self.net(id).and_then(|n| n.clearance)
-        {
-            c = c.max(nc);
-        }
-        if let Some(id) = b
-            && let Some(nc) = self.net(id).and_then(|n| n.clearance)
-        {
-            c = c.max(nc);
-        }
-        c
+        let floor = self.rules.effective_min_clearance();
+        let net_clr = |id: Option<NetId>| {
+            id.and_then(|nid| self.net(nid))
+                .and_then(|n| n.clearance)
+                .unwrap_or(self.rules.clearance)
+        };
+        floor.max(net_clr(a)).max(net_clr(b))
     }
 
     /// Validate structural invariants on the board before routing.
@@ -601,11 +817,14 @@ impl Board {
     ///   and non-zero exact `i128` shoelace area; `outline` encloses
     ///   `outline_polygon.bbox()`, and each `keepout.rect` has positive dimensions
     ///   and encloses its `keepout.polygon.bbox()`.
-    /// - **Design rules & per-net overrides**: positive `trace_width`,
-    ///   `via_diameter`, and `via_drill` with `via_drill < via_diameter`;
-    ///   non-negative `clearance` and `edge_clearance`; unique `NetId`s with
-    ///   positive optional `trace_width` and non-negative optional `clearance`
-    ///   (neckdown overrides smaller than global defaults are permitted).
+    /// - **Design rules & per-net overrides**: positive **Routing Targets**
+    ///   (`trace_width`, `via_diameter`, `via_drill` with `via_drill < via_diameter`),
+    ///   non-negative `clearance` and `edge_clearance`, **DRC Floors** satisfying
+    ///   `min_* <= target` (permitting `0` for `min_trace_width`, `min_clearance`,
+    ///   and `min_via_annular_ring`), `effective_min_via_drill() < effective_min_via_diameter()`,
+    ///   and `(via_diameter - via_drill) / 2 >= effective_min_via_annular_ring()`;
+    ///   unique `NetId`s with positive optional `trace_width`, non-negative optional
+    ///   `min_trace_width <= net_target`, and non-negative optional `clearance`.
     /// - **Pads**: unique `PadId`s, valid `net` and non-empty `layers` references,
     ///   positive shape dimensions (with `0 <= corner_radius <= min(w, h) / 2` for
     ///   `RoundRect`), positive optional `drill` (allowing NPTH `drill == diameter`),
@@ -627,6 +846,8 @@ impl Board {
         if self.layers.is_empty() {
             return Err(BoardValidationError::EmptyLayers);
         }
+        // `LayerId` is a `u8` (0..=255), and `u8::MAX` (255) is the canonical copper layer
+        // count cap so downstream routers can reserve `255` as a sentinel slot if needed.
         if self.layers.len() > u8::MAX as usize {
             return Err(BoardValidationError::TooManyLayers {
                 count: self.layers.len(),
@@ -678,7 +899,7 @@ impl Board {
             validate_polygon(cutout, || format!("cutout[{i}]"))?;
         }
 
-        // 3. Global design rules.
+        // 3. Global design rules (Routing Targets + DRC Floors).
         if self.rules.trace_width <= Nm::ZERO {
             return Err(BoardValidationError::InvalidDesignRule {
                 field: "trace_width",
@@ -715,6 +936,63 @@ impl Board {
                 value: self.rules.edge_clearance,
             });
         }
+        // DRC Floors: min_* must be within bounds and <= their corresponding Routing Target.
+        if let Some(min_tw) = self.rules.min_trace_width
+            && (min_tw < Nm::ZERO || min_tw > self.rules.trace_width)
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_trace_width",
+                value: min_tw,
+            });
+        }
+        if let Some(min_clr) = self.rules.min_clearance
+            && (min_clr < Nm::ZERO || min_clr > self.rules.clearance)
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_clearance",
+                value: min_clr,
+            });
+        }
+        if let Some(min_vd) = self.rules.min_via_diameter
+            && (min_vd <= Nm::ZERO || min_vd > self.rules.via_diameter)
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_diameter",
+                value: min_vd,
+            });
+        }
+        if let Some(min_vdr) = self.rules.min_via_drill
+            && (min_vdr <= Nm::ZERO || min_vdr > self.rules.via_drill)
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_drill",
+                value: min_vdr,
+            });
+        }
+        let eff_min_vd = self.rules.effective_min_via_diameter();
+        let eff_min_vdr = self.rules.effective_min_via_drill();
+        if eff_min_vdr >= eff_min_vd {
+            return Err(BoardValidationError::ViaDrillNotSmallerThanDiameter {
+                via_drill: eff_min_vdr,
+                via_diameter: eff_min_vd,
+            });
+        }
+        if let Some(min_ar) = self.rules.min_via_annular_ring
+            && min_ar < Nm::ZERO
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_annular_ring",
+                value: min_ar,
+            });
+        }
+        let target_annular = Nm((self.rules.via_diameter.0 - self.rules.via_drill.0) / 2);
+        let eff_min_ar = self.rules.effective_min_via_annular_ring();
+        if target_annular < eff_min_ar {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_annular_ring",
+                value: eff_min_ar,
+            });
+        }
 
         // 4. Nets: unique NetId and valid per-net rule overrides.
         let mut net_ids = HashSet::with_capacity(self.nets.len());
@@ -730,6 +1008,17 @@ impl Board {
                     net_name: net.name.clone(),
                     field: "trace_width",
                     value: w,
+                });
+            }
+            let net_target_width = net.trace_width.unwrap_or(self.rules.trace_width);
+            if let Some(min_w) = net.min_trace_width
+                && (min_w < Nm::ZERO || min_w > net_target_width)
+            {
+                return Err(BoardValidationError::InvalidNetRule {
+                    net: net.id,
+                    net_name: net.name.clone(),
+                    field: "min_trace_width",
+                    value: min_w,
                 });
             }
             if let Some(c) = net.clearance
@@ -894,7 +1183,7 @@ fn validate_polygon(
     poly: &Polygon,
     subject: impl FnOnce() -> String,
 ) -> Result<(), BoardValidationError> {
-    if poly.vertices.len() < 3 || poly.twice_signed_area_i128() == 0 {
+    if poly.is_degenerate() {
         return Err(BoardValidationError::DegeneratePolygon {
             subject: subject(),
             vertex_count: poly.vertices.len(),
@@ -988,6 +1277,7 @@ pub struct BoardBuilder {
 }
 
 impl BoardBuilder {
+    /// Create a new 2-layer board builder with the given name and **Board Outline** rectangle.
     pub fn new(name: impl Into<String>, outline: Rect) -> Self {
         Self {
             name: name.into(),
@@ -1041,6 +1331,7 @@ impl BoardBuilder {
         self
     }
 
+    /// Set the global [`DesignRules`] for this board.
     pub fn rules(mut self, rules: DesignRules) -> Self {
         self.rules = rules;
         self
@@ -1065,6 +1356,7 @@ impl BoardBuilder {
             id,
             name: name.into(),
             trace_width,
+            min_trace_width: None,
             clearance,
         });
         id
@@ -1223,6 +1515,7 @@ impl BoardBuilder {
         });
     }
 
+    /// Consume this builder and produce the finished [`Board`].
     pub fn build(self) -> Board {
         Board {
             name: self.name,
@@ -2438,5 +2731,273 @@ mod tests {
             .any()
         );
         assert!(KeepoutRestrictions::ALL.any());
+    }
+
+    #[test]
+    fn drc_floor_helpers_and_three_tier_width_and_tighter_clearance() {
+        let mut b = Board::builder("floors", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n_default = b.add_net("DEFAULT_NET");
+        let n_power = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.5)), Some(Nm::from_mm(0.3)));
+        let n_tight_a = b.add_net_with_rules("TIGHT_A", None, Some(Nm::from_mm(0.12)));
+        let n_tight_b = b.add_net_with_rules("TIGHT_B", None, Some(Nm::from_mm(0.15)));
+        let n_below_floor = b.add_net_with_rules("BELOW", None, Some(Nm::from_mm(0.05)));
+        let mut board = b.build();
+
+        // With floors unset (None), effective floors equal Routing Targets.
+        assert_eq!(board.rules.effective_min_trace_width(), Nm::from_um(250));
+        assert_eq!(board.rules.effective_min_clearance(), Nm::from_um(200));
+        assert_eq!(board.rules.effective_min_via_diameter(), Nm::from_um(600));
+        assert_eq!(board.rules.effective_min_via_drill(), Nm::from_um(300));
+        assert_eq!(
+            board.rules.effective_min_via_annular_ring(),
+            Nm::from_um(150)
+        );
+        assert_eq!(board.effective_min_trace_width(n_default), Nm::from_um(250));
+        assert_eq!(board.effective_min_trace_width(n_power), Nm::from_mm(0.5));
+        assert_eq!(
+            board.effective_min_trace_width(NetId(999)),
+            Nm::from_um(250)
+        );
+        // Tighter netclass is clamped to global clearance when min_clearance is None.
+        assert_eq!(
+            board.effective_clearance(Some(n_tight_a), Some(n_tight_b)),
+            Nm::from_um(200)
+        );
+
+        // Set explicit DRC Floors below Routing Targets.
+        board.rules.min_trace_width = Some(Nm::from_mm(0.15));
+        board.rules.min_clearance = Some(Nm::from_mm(0.10));
+        board.rules.min_via_diameter = Some(Nm::from_mm(0.45));
+        board.rules.min_via_drill = Some(Nm::from_mm(0.20));
+        board.rules.min_via_annular_ring = Some(Nm::from_mm(0.10));
+        assert!(board.validate().is_ok());
+
+        // Tier 2: rules.min_trace_width applies when net.min_trace_width is None,
+        // even when net.trace_width is wider (KiCad Opt target vs Min floor).
+        assert_eq!(
+            board.effective_min_trace_width(n_default),
+            Nm::from_mm(0.15)
+        );
+        assert_eq!(board.effective_min_trace_width(n_power), Nm::from_mm(0.15));
+        assert_eq!(board.effective_trace_width(n_power), Nm::from_mm(0.5));
+
+        // Tier 1: net.min_trace_width overrides rules.min_trace_width.
+        board.nets[1].min_trace_width = Some(Nm::from_mm(0.30));
+        assert_eq!(board.effective_min_trace_width(n_power), Nm::from_mm(0.30));
+        assert!(board.validate().is_ok());
+
+        // Tighter named netclasses at or above rules.min_clearance are honored.
+        assert_eq!(
+            board.effective_clearance(Some(n_tight_a), Some(n_tight_b)),
+            Nm::from_mm(0.15)
+        );
+        // Below min_clearance is clamped up to min_clearance.
+        assert_eq!(
+            board.effective_clearance(Some(n_below_floor), Some(n_below_floor)),
+            Nm::from_mm(0.10)
+        );
+        // Against default/unconnected net, Default clearance (0.20mm) wins.
+        assert_eq!(
+            board.effective_clearance(Some(n_tight_a), Some(n_default)),
+            Nm::from_um(200)
+        );
+        assert_eq!(
+            board.effective_clearance(Some(n_tight_a), None),
+            Nm::from_um(200)
+        );
+        // Wider named netclass wins over Default.
+        assert_eq!(
+            board.effective_clearance(Some(n_power), Some(n_tight_a)),
+            Nm::from_mm(0.3)
+        );
+    }
+
+    #[test]
+    fn validate_enforces_drc_floor_invariants_and_permits_kicad_zero_defaults() {
+        let base = || Board::builder("valid", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+
+        // KiCad 7-9 unconstrained 0.0 mm defaults and exact equality (min_* == target) are valid.
+        let mut zero_floors = base();
+        zero_floors.rules.min_trace_width = Some(Nm::ZERO);
+        zero_floors.rules.min_clearance = Some(Nm::ZERO);
+        zero_floors.rules.min_via_annular_ring = Some(Nm::ZERO);
+        assert!(zero_floors.validate().is_ok());
+
+        let mut eq_floors = base();
+        eq_floors.rules.min_trace_width = Some(eq_floors.rules.trace_width);
+        eq_floors.rules.min_clearance = Some(eq_floors.rules.clearance);
+        eq_floors.rules.min_via_diameter = Some(eq_floors.rules.via_diameter);
+        eq_floors.rules.min_via_drill = Some(eq_floors.rules.via_drill);
+        eq_floors.rules.min_via_annular_ring = Some(Nm::from_um(150));
+        assert!(eq_floors.validate().is_ok());
+
+        // PadShape::max_extent covers all variants.
+        assert_eq!(
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.2)
+            }
+            .max_extent(),
+            Nm::from_mm(1.2)
+        );
+        assert_eq!(
+            PadShape::Rect {
+                width: Nm::from_mm(0.8),
+                height: Nm::from_mm(1.5)
+            }
+            .max_extent(),
+            Nm::from_mm(1.5)
+        );
+        assert_eq!(
+            PadShape::Oval {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(1.0)
+            }
+            .max_extent(),
+            Nm::from_mm(2.0)
+        );
+        assert_eq!(
+            PadShape::RoundRect {
+                width: Nm::from_mm(1.4),
+                height: Nm::from_mm(0.9),
+                corner_radius: Nm::from_mm(0.2)
+            }
+            .max_extent(),
+            Nm::from_mm(1.4)
+        );
+
+        // min_trace_width > trace_width or < 0 rejected.
+        let mut bad = base();
+        bad.rules.min_trace_width = Some(Nm::from_mm(0.30));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_trace_width",
+                value: Nm::from_mm(0.30),
+            })
+        );
+        bad.rules.min_trace_width = Some(Nm(-1));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_trace_width",
+                value: Nm(-1),
+            })
+        );
+
+        // min_clearance > clearance or < 0 rejected.
+        let mut bad = base();
+        bad.rules.min_clearance = Some(Nm::from_mm(0.25));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_clearance",
+                value: Nm::from_mm(0.25),
+            })
+        );
+        bad.rules.min_clearance = Some(Nm(-1));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_clearance",
+                value: Nm(-1),
+            })
+        );
+
+        // min_via_diameter <= 0 or > via_diameter rejected.
+        let mut bad = base();
+        bad.rules.min_via_diameter = Some(Nm::ZERO);
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_diameter",
+                value: Nm::ZERO,
+            })
+        );
+        bad.rules.min_via_diameter = Some(Nm::from_mm(0.70));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_diameter",
+                value: Nm::from_mm(0.70),
+            })
+        );
+
+        // min_via_drill <= 0 or > via_drill rejected.
+        let mut bad = base();
+        bad.rules.min_via_drill = Some(Nm::ZERO);
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_drill",
+                value: Nm::ZERO,
+            })
+        );
+        bad.rules.min_via_drill = Some(Nm::from_mm(0.35));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_drill",
+                value: Nm::from_mm(0.35),
+            })
+        );
+
+        // effective_min_via_drill >= effective_min_via_diameter rejected.
+        let mut bad = base();
+        bad.rules.min_via_diameter = Some(Nm::from_mm(0.30));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::ViaDrillNotSmallerThanDiameter {
+                via_drill: Nm::from_mm(0.30),
+                via_diameter: Nm::from_mm(0.30),
+            })
+        );
+
+        // min_via_annular_ring < 0 or > (via_diameter - via_drill) / 2 rejected.
+        let mut bad = base();
+        bad.rules.min_via_annular_ring = Some(Nm(-1));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_annular_ring",
+                value: Nm(-1),
+            })
+        );
+        bad.rules.min_via_annular_ring = Some(Nm::from_mm(0.20)); // target annular is 0.15mm
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_annular_ring",
+                value: Nm::from_mm(0.20),
+            })
+        );
+
+        // net.min_trace_width == 0 and == net target are valid; < 0 or > net target rejected.
+        let mut b = Board::builder("net_floor", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n1 = b.add_net_with_rules("N1", Some(Nm::from_mm(0.40)), None);
+        let mut bad = b.build();
+        bad.nets[0].min_trace_width = Some(Nm::ZERO);
+        assert!(bad.validate().is_ok());
+        bad.nets[0].min_trace_width = Some(Nm::from_mm(0.40));
+        assert!(bad.validate().is_ok());
+        bad.nets[0].min_trace_width = Some(Nm::from_mm(0.45));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidNetRule {
+                net: n1,
+                net_name: "N1".to_string(),
+                field: "min_trace_width",
+                value: Nm::from_mm(0.45),
+            })
+        );
+        bad.nets[0].min_trace_width = Some(Nm(-1));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidNetRule {
+                net: n1,
+                net_name: "N1".to_string(),
+                field: "min_trace_width",
+                value: Nm(-1),
+            })
+        );
     }
 }

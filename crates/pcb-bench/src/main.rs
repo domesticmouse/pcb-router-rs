@@ -14,6 +14,7 @@ use pcb_harness::{
 };
 use pcb_router_grid::GridRouter;
 use pcb_svg::{LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, SvgOptions};
+use serde::Serialize;
 
 const USAGE: &str = "Usage: pcb-bench [--out DIR] [--fixtures DIR | --no-fixtures] [--fixture ID]... [--no-scenarios] [--no-svg] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]";
 
@@ -247,31 +248,119 @@ fn registered_engines() -> Vec<RegisteredEngine> {
     ]
 }
 
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+fn round_decimals(value: f64, places: u32) -> f64 {
+    let scale = 10_f64.powi(places as i32);
+    (value * scale).round() / scale
 }
 
-fn format_optional_u64_json(val: Option<u64>) -> String {
-    match val {
-        Some(v) => v.to_string(),
-        None => "null".to_string(),
-    }
+#[derive(Serialize)]
+struct MetricsReport<'a> {
+    repository: &'a str,
+    commit: &'a str,
+    git_ref: &'a str,
+    generated_at: &'a str,
+    scenarios: Vec<MetricsScenario<'a>>,
+    engines: Vec<MetricsEngine<'a>>,
+    kicad_fixtures: Vec<MetricsKicadFixture<'a>>,
+}
+
+#[derive(Serialize)]
+struct MetricsScenario<'a> {
+    id: &'a str,
+    description: &'a str,
+    width_mm: f64,
+    height_mm: f64,
+    layers: usize,
+    nets: usize,
+    pads: usize,
+}
+
+#[derive(Serialize)]
+struct MetricsEngine<'a> {
+    name: &'a str,
+    slug: &'a str,
+    tagline: &'a str,
+    is_baseline: bool,
+    passed: usize,
+    total: usize,
+    total_wirelength_mm: f64,
+    total_vias: usize,
+    total_drc_violations: usize,
+    total_elapsed_ms: f64,
+    total_drc_elapsed_ms: f64,
+    outcomes: Vec<MetricsScenarioOutcome<'a>>,
+}
+
+#[derive(Serialize)]
+struct MetricsScenarioOutcome<'a> {
+    scenario_id: &'a str,
+    passed: bool,
+    routed_nets: usize,
+    total_nets: usize,
+    wirelength_mm: f64,
+    tracks: usize,
+    vias: usize,
+    drc_violations: usize,
+    iterations: u32,
+    elapsed_ms: f64,
+    drc_elapsed_ms: f64,
+    estimated_heap_bytes: Option<u64>,
+    svg: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MetricsKicadFixture<'a> {
+    id: &'a str,
+    file: &'a str,
+    description: &'a str,
+    width_mm: f64,
+    height_mm: f64,
+    layers: usize,
+    nets: usize,
+    pads: usize,
+    expect_pass: bool,
+    rule_source: String,
+    reference: MetricsKicadReference,
+    results: Vec<MetricsKicadResult<'a>>,
+}
+
+#[derive(Serialize)]
+struct MetricsKicadReference {
+    passed: bool,
+    routed_nets: usize,
+    total_nets: usize,
+    wirelength_mm: f64,
+    tracks: usize,
+    vias: usize,
+    zones: usize,
+    drc_violations: usize,
+    drc_elapsed_ms: f64,
+    svg: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MetricsKicadResult<'a> {
+    engine: &'a str,
+    slug: &'a str,
+    is_baseline: bool,
+    passed: bool,
+    status: &'a str,
+    routed_nets: usize,
+    total_nets: usize,
+    wirelength_mm: f64,
+    wirelength_delta_mm: f64,
+    wirelength_ratio: Option<f64>,
+    tracks: usize,
+    vias: usize,
+    via_delta: isize,
+    drc_violations: usize,
+    drc_delta: isize,
+    iterations: u32,
+    elapsed_ms: f64,
+    drc_elapsed_ms: f64,
+    estimated_heap_bytes: Option<u64>,
+    svg: Option<String>,
+    error: Option<&'a str>,
 }
 
 fn render_metrics_json(
@@ -281,213 +370,172 @@ fn render_metrics_json(
     kicad_fixtures: &[KicadFixture],
     runs: &[EngineRun],
 ) -> String {
-    let mut j = String::with_capacity(12 * 1024);
-    let _ = writeln!(j, "{{");
-    let _ = writeln!(j, "  \"repository\": {},", escape_json(&args.repo));
-    let _ = writeln!(j, "  \"commit\": {},", escape_json(&args.commit));
-    let _ = writeln!(j, "  \"git_ref\": {},", escape_json(&args.git_ref));
-    let _ = writeln!(j, "  \"generated_at\": {},", escape_json(generated_at));
+    let scenarios = scenarios_list
+        .iter()
+        .map(|sc| MetricsScenario {
+            id: sc.id,
+            description: sc.description,
+            width_mm: round_decimals(sc.board.outline.width().as_mm(), 2),
+            height_mm: round_decimals(sc.board.outline.height().as_mm(), 2),
+            layers: sc.board.layers.len(),
+            nets: sc.board.nets.len(),
+            pads: sc.board.pads.len(),
+        })
+        .collect();
 
-    let _ = writeln!(j, "  \"scenarios\": [");
-    for (si, sc) in scenarios_list.iter().enumerate() {
-        let comma = if si + 1 < scenarios_list.len() {
-            ","
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            j,
-            "    {{\"id\": {}, \"description\": {}, \"width_mm\": {:.2}, \"height_mm\": {:.2}, \"layers\": {}, \"nets\": {}, \"pads\": {}}}{comma}",
-            escape_json(sc.id),
-            escape_json(sc.description),
-            sc.board.outline.width().as_mm(),
-            sc.board.outline.height().as_mm(),
-            sc.board.layers.len(),
-            sc.board.nets.len(),
-            sc.board.pads.len(),
-        );
-    }
-    let _ = writeln!(j, "  ],");
+    let engines = runs
+        .iter()
+        .map(|run| {
+            let passed = run.report.outcomes.iter().filter(|o| o.passed()).count();
+            let total = run.report.outcomes.len();
+            let total_len: f64 = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.metrics.total_wirelength_mm)
+                .sum();
+            let total_vias: usize = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.metrics.via_count)
+                .sum();
+            let total_drc: usize = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.violations.len())
+                .sum();
+            let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
+            let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
 
-    let _ = writeln!(j, "  \"engines\": [");
-    for (ei, run) in runs.iter().enumerate() {
-        let e_comma = if ei + 1 < runs.len() { "," } else { "" };
-        let passed = run.report.outcomes.iter().filter(|o| o.passed()).count();
-        let total = run.report.outcomes.len();
-        let total_len: f64 = run
-            .report
-            .outcomes
-            .iter()
-            .map(|o| o.drc.metrics.total_wirelength_mm)
-            .sum();
-        let total_vias: usize = run
-            .report
-            .outcomes
-            .iter()
-            .map(|o| o.drc.metrics.via_count)
-            .sum();
-        let total_drc: usize = run
-            .report
-            .outcomes
-            .iter()
-            .map(|o| o.drc.violations.len())
-            .sum();
-        let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
-        let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
+            let outcomes = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| MetricsScenarioOutcome {
+                    scenario_id: &o.scenario_id,
+                    passed: o.passed(),
+                    routed_nets: o.drc.metrics.routed_nets,
+                    total_nets: o.drc.metrics.total_nets,
+                    wirelength_mm: round_decimals(o.drc.metrics.total_wirelength_mm, 3),
+                    tracks: o.drc.metrics.track_count,
+                    vias: o.drc.metrics.via_count,
+                    drc_violations: o.drc.violations.len(),
+                    iterations: o.stats.iterations,
+                    elapsed_ms: round_decimals(o.stats.elapsed_ms, 3),
+                    drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
+                    estimated_heap_bytes: o.stats.estimated_heap_bytes,
+                    svg: args
+                        .write_svgs
+                        .then(|| format!("{}/{}.svg", run.slug, o.scenario_id)),
+                })
+                .collect();
 
-        let _ = writeln!(j, "    {{");
-        let _ = writeln!(
-            j,
-            "      \"name\": {},",
-            escape_json(&run.report.router_name)
-        );
-        let _ = writeln!(j, "      \"slug\": {},", escape_json(&run.slug));
-        let _ = writeln!(j, "      \"tagline\": {},", escape_json(run.tagline));
-        let _ = writeln!(j, "      \"is_baseline\": {},", run.is_baseline);
-        let _ = writeln!(j, "      \"passed\": {passed},");
-        let _ = writeln!(j, "      \"total\": {total},");
-        let _ = writeln!(j, "      \"total_wirelength_mm\": {total_len:.3},");
-        let _ = writeln!(j, "      \"total_vias\": {total_vias},");
-        let _ = writeln!(j, "      \"total_drc_violations\": {total_drc},");
-        let _ = writeln!(j, "      \"total_elapsed_ms\": {total_ms:.3},");
-        let _ = writeln!(j, "      \"total_drc_elapsed_ms\": {total_drc_ms:.3},");
-        let _ = writeln!(j, "      \"outcomes\": [");
-        for (oi, o) in run.report.outcomes.iter().enumerate() {
-            let o_comma = if oi + 1 < run.report.outcomes.len() {
-                ","
-            } else {
-                ""
-            };
-            let svg_json = if args.write_svgs {
-                escape_json(&format!("{}/{}.svg", run.slug, o.scenario_id))
-            } else {
-                "null".to_string()
-            };
-            let heap_json = format_optional_u64_json(o.stats.estimated_heap_bytes);
-            let _ = writeln!(
-                j,
-                "        {{\"scenario_id\": {}, \"passed\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"tracks\": {}, \"vias\": {}, \"drc_violations\": {}, \"iterations\": {}, \"elapsed_ms\": {:.3}, \"drc_elapsed_ms\": {:.3}, \"estimated_heap_bytes\": {heap_json}, \"svg\": {svg_json}}}{o_comma}",
-                escape_json(&o.scenario_id),
-                o.passed(),
-                o.drc.metrics.routed_nets,
-                o.drc.metrics.total_nets,
-                o.drc.metrics.total_wirelength_mm,
-                o.drc.metrics.track_count,
-                o.drc.metrics.via_count,
-                o.drc.violations.len(),
-                o.stats.iterations,
-                o.stats.elapsed_ms,
-                o.drc_elapsed_ms,
-            );
-        }
-        let _ = writeln!(j, "      ]");
-        let _ = writeln!(j, "    }}{e_comma}");
-    }
-    let _ = writeln!(j, "  ],");
+            MetricsEngine {
+                name: &run.report.router_name,
+                slug: &run.slug,
+                tagline: run.tagline,
+                is_baseline: run.is_baseline,
+                passed,
+                total,
+                total_wirelength_mm: round_decimals(total_len, 3),
+                total_vias,
+                total_drc_violations: total_drc,
+                total_elapsed_ms: round_decimals(total_ms, 3),
+                total_drc_elapsed_ms: round_decimals(total_drc_ms, 3),
+                outcomes,
+            }
+        })
+        .collect();
 
-    let _ = writeln!(j, "  \"kicad_fixtures\": [");
-    for (fi, fx) in kicad_fixtures.iter().enumerate() {
-        let f_comma = if fi + 1 < kicad_fixtures.len() {
-            ","
-        } else {
-            ""
-        };
-        let file_name = fx
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("board.kicad_pcb");
-        let ref_svg_json = if args.write_svgs {
-            escape_json(&format!("kicad-reference/{}.svg", fx.id))
-        } else {
-            "null".to_string()
-        };
-        let _ = writeln!(j, "    {{");
-        let _ = writeln!(j, "      \"id\": {},", escape_json(&fx.id));
-        let _ = writeln!(j, "      \"file\": {},", escape_json(file_name));
-        let _ = writeln!(
-            j,
-            "      \"description\": {},",
-            escape_json(&fx.description)
-        );
-        let _ = writeln!(
-            j,
-            "      \"width_mm\": {:.2},",
-            fx.board.outline.width().as_mm()
-        );
-        let _ = writeln!(
-            j,
-            "      \"height_mm\": {:.2},",
-            fx.board.outline.height().as_mm()
-        );
-        let _ = writeln!(j, "      \"layers\": {},", fx.board.layers.len());
-        let _ = writeln!(j, "      \"nets\": {},", fx.board.nets.len());
-        let _ = writeln!(j, "      \"pads\": {},", fx.board.pads.len());
-        let _ = writeln!(j, "      \"expect_pass\": {},", fx.expectation.expect_pass);
-        let _ = writeln!(
-            j,
-            "      \"rule_source\": {},",
-            escape_json(&fx.metadata.rule_source.to_string())
-        );
-        let _ = writeln!(
-            j,
-            "      \"reference\": {{\"passed\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"tracks\": {}, \"vias\": {}, \"zones\": {}, \"drc_violations\": {}, \"drc_elapsed_ms\": {:.3}, \"svg\": {ref_svg_json}}},",
-            fx.reference_drc.is_clean(),
-            fx.reference_drc.metrics.routed_nets,
-            fx.reference_drc.metrics.total_nets,
-            fx.reference_drc.metrics.total_wirelength_mm,
-            fx.reference_drc.metrics.track_count,
-            fx.reference_drc.metrics.via_count,
-            fx.reference.zones.len(),
-            fx.reference_drc.violations.len(),
-            fx.reference_drc_elapsed_ms,
-        );
-        let _ = writeln!(j, "      \"results\": [");
-        for (ei, run) in runs.iter().enumerate() {
-            let r_comma = if ei + 1 < runs.len() { "," } else { "" };
-            let o = &run.fixture_report.outcomes[fi];
-            let svg_json = if args.write_svgs {
-                escape_json(&format!("kicad/{}/{}.svg", run.slug, fx.id))
-            } else {
-                "null".to_string()
-            };
-            let ratio_json = match o.comparison.wirelength_ratio {
-                Some(r) => format!("{r:.4}"),
-                None => "null".to_string(),
-            };
-            let heap_json = format_optional_u64_json(o.stats.estimated_heap_bytes);
-            let err_json = match &o.error {
-                Some(e) => escape_json(e),
-                None => "null".to_string(),
-            };
-            let _ = writeln!(
-                j,
-                "        {{\"engine\": {}, \"slug\": {}, \"is_baseline\": {}, \"passed\": {}, \"status\": {}, \"routed_nets\": {}, \"total_nets\": {}, \"wirelength_mm\": {:.3}, \"wirelength_delta_mm\": {:.3}, \"wirelength_ratio\": {ratio_json}, \"tracks\": {}, \"vias\": {}, \"via_delta\": {}, \"drc_violations\": {}, \"drc_delta\": {}, \"iterations\": {}, \"elapsed_ms\": {:.3}, \"drc_elapsed_ms\": {:.3}, \"estimated_heap_bytes\": {heap_json}, \"svg\": {svg_json}, \"error\": {err_json}}}{r_comma}",
-                escape_json(&run.report.router_name),
-                escape_json(&run.slug),
-                run.is_baseline,
-                o.passed(),
-                escape_json(o.status(args.strict).label()),
-                o.drc.metrics.routed_nets,
-                o.drc.metrics.total_nets,
-                o.drc.metrics.total_wirelength_mm,
-                o.comparison.wirelength_delta_mm,
-                o.drc.metrics.track_count,
-                o.drc.metrics.via_count,
-                o.comparison.via_delta,
-                o.drc.violations.len(),
-                o.comparison.drc_delta,
-                o.stats.iterations,
-                o.stats.elapsed_ms,
-                o.drc_elapsed_ms,
-            );
-        }
-        let _ = writeln!(j, "      ]");
-        let _ = writeln!(j, "    }}{f_comma}");
-    }
-    let _ = writeln!(j, "  ]");
-    let _ = writeln!(j, "}}");
-    j
+    let kicad_fixtures = kicad_fixtures
+        .iter()
+        .enumerate()
+        .map(|(fi, fx)| {
+            let file_name = fx
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("board.kicad_pcb");
+            let results = runs
+                .iter()
+                .map(|run| {
+                    let o = &run.fixture_report.outcomes[fi];
+                    MetricsKicadResult {
+                        engine: &run.report.router_name,
+                        slug: &run.slug,
+                        is_baseline: run.is_baseline,
+                        passed: o.passed(),
+                        status: o.status(args.strict).label(),
+                        routed_nets: o.drc.metrics.routed_nets,
+                        total_nets: o.drc.metrics.total_nets,
+                        wirelength_mm: round_decimals(o.drc.metrics.total_wirelength_mm, 3),
+                        wirelength_delta_mm: round_decimals(o.comparison.wirelength_delta_mm, 3),
+                        wirelength_ratio: o
+                            .comparison
+                            .wirelength_ratio
+                            .map(|r| round_decimals(r, 4)),
+                        tracks: o.drc.metrics.track_count,
+                        vias: o.drc.metrics.via_count,
+                        via_delta: o.comparison.via_delta,
+                        drc_violations: o.drc.violations.len(),
+                        drc_delta: o.comparison.drc_delta,
+                        iterations: o.stats.iterations,
+                        elapsed_ms: round_decimals(o.stats.elapsed_ms, 3),
+                        drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
+                        estimated_heap_bytes: o.stats.estimated_heap_bytes,
+                        svg: args
+                            .write_svgs
+                            .then(|| format!("kicad/{}/{}.svg", run.slug, fx.id)),
+                        error: o.error.as_deref(),
+                    }
+                })
+                .collect();
+
+            MetricsKicadFixture {
+                id: &fx.id,
+                file: file_name,
+                description: &fx.description,
+                width_mm: round_decimals(fx.board.outline.width().as_mm(), 2),
+                height_mm: round_decimals(fx.board.outline.height().as_mm(), 2),
+                layers: fx.board.layers.len(),
+                nets: fx.board.nets.len(),
+                pads: fx.board.pads.len(),
+                expect_pass: fx.expectation.expect_pass,
+                rule_source: fx.metadata.rule_source.to_string(),
+                reference: MetricsKicadReference {
+                    passed: fx.reference_drc.is_clean(),
+                    routed_nets: fx.reference_drc.metrics.routed_nets,
+                    total_nets: fx.reference_drc.metrics.total_nets,
+                    wirelength_mm: round_decimals(fx.reference_drc.metrics.total_wirelength_mm, 3),
+                    tracks: fx.reference_drc.metrics.track_count,
+                    vias: fx.reference_drc.metrics.via_count,
+                    zones: fx.reference.zones.len(),
+                    drc_violations: fx.reference_drc.violations.len(),
+                    drc_elapsed_ms: round_decimals(fx.reference_drc_elapsed_ms, 3),
+                    svg: args
+                        .write_svgs
+                        .then(|| format!("kicad-reference/{}.svg", fx.id)),
+                },
+                results,
+            }
+        })
+        .collect();
+
+    let report = MetricsReport {
+        repository: &args.repo,
+        commit: &args.commit,
+        git_ref: &args.git_ref,
+        generated_at,
+        scenarios,
+        engines,
+        kicad_fixtures,
+    };
+
+    let mut out = serde_json::to_string_pretty(&report).expect("metrics JSON serialization");
+    out.push('\n');
+    out
 }
 
 fn write_engine_filter_bar(html: &mut String, runs: &[EngineRun]) {
@@ -1553,22 +1601,6 @@ mod tests {
     }
 
     #[test]
-    fn escape_json_escapes_quotes_backslashes_whitespace_and_controls() {
-        assert_eq!(escape_json(""), "\"\"");
-        assert_eq!(escape_json("plain text 42"), "\"plain text 42\"");
-        assert_eq!(escape_json("say \"hi\""), "\"say \\\"hi\\\"\"");
-        assert_eq!(escape_json(r"a\b"), r#""a\\b""#);
-        assert_eq!(
-            escape_json("line1\nline2\r\tend"),
-            r#""line1\nline2\r\tend""#
-        );
-        assert_eq!(
-            escape_json("\u{0000}\u{0008}\u{001f} "),
-            r#""\u0000\u0008\u001f ""#
-        );
-    }
-
-    #[test]
     fn parse_args_from_defaults_preserve_ci_behavior() {
         let args = parse_args_from::<[&str; 0], &str>([]).unwrap();
         assert_eq!(args.out_dir, PathBuf::from("target/pcb-pages"));
@@ -1686,16 +1718,28 @@ mod tests {
         let fx_slice = std::slice::from_ref(&fixture);
 
         let json_no_svg = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        assert!(json_no_svg.contains("\"total_drc_elapsed_ms\": 0.750"));
-        assert!(json_no_svg.contains(
-            "\"drc_elapsed_ms\": 0.750, \"estimated_heap_bytes\": 4194304, \"svg\": null"
-        ));
-        assert!(json_no_svg.contains("\"drc_elapsed_ms\": 3.210, \"svg\": null"));
-        assert!(
-            json_no_svg.contains(
-                "\"drc_elapsed_ms\": 1.850, \"estimated_heap_bytes\": null, \"svg\": null"
-            )
+        let parsed_no_svg: serde_json::Value = serde_json::from_str(&json_no_svg).unwrap();
+        assert_eq!(parsed_no_svg["engines"][0]["total_drc_elapsed_ms"], 0.75);
+        assert_eq!(
+            parsed_no_svg["engines"][0]["outcomes"][0]["drc_elapsed_ms"],
+            0.75
         );
+        assert_eq!(
+            parsed_no_svg["engines"][0]["outcomes"][0]["estimated_heap_bytes"],
+            4_194_304
+        );
+        assert!(parsed_no_svg["engines"][0]["outcomes"][0]["svg"].is_null());
+        assert_eq!(
+            parsed_no_svg["kicad_fixtures"][0]["reference"]["drc_elapsed_ms"],
+            3.21
+        );
+        assert!(parsed_no_svg["kicad_fixtures"][0]["reference"]["svg"].is_null());
+        assert_eq!(
+            parsed_no_svg["kicad_fixtures"][0]["results"][0]["drc_elapsed_ms"],
+            1.85
+        );
+        assert!(parsed_no_svg["kicad_fixtures"][0]["results"][0]["estimated_heap_bytes"].is_null());
+        assert!(parsed_no_svg["kicad_fixtures"][0]["results"][0]["svg"].is_null());
 
         runs[0].fixture_report.outcomes[0]
             .stats
@@ -1722,10 +1766,23 @@ mod tests {
         args.write_svgs = true;
         let json_with_svg =
             render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        assert!(json_with_svg.contains("\"svg\": \"naive-straight/direct_two_pad.svg\""));
-        assert!(json_with_svg.contains("\"svg\": \"kicad-reference/sample_breakout.svg\""));
-        assert!(json_with_svg.contains("\"svg\": \"kicad/naive-straight/sample_breakout.svg\""));
-        assert!(json_with_svg.contains("\"estimated_heap_bytes\": 7864320"));
+        let parsed_with_svg: serde_json::Value = serde_json::from_str(&json_with_svg).unwrap();
+        assert_eq!(
+            parsed_with_svg["engines"][0]["outcomes"][0]["svg"],
+            "naive-straight/direct_two_pad.svg"
+        );
+        assert_eq!(
+            parsed_with_svg["kicad_fixtures"][0]["reference"]["svg"],
+            "kicad-reference/sample_breakout.svg"
+        );
+        assert_eq!(
+            parsed_with_svg["kicad_fixtures"][0]["results"][0]["svg"],
+            "kicad/naive-straight/sample_breakout.svg"
+        );
+        assert_eq!(
+            parsed_with_svg["kicad_fixtures"][0]["results"][0]["estimated_heap_bytes"],
+            7_864_320
+        );
 
         let html_with_svg =
             render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);

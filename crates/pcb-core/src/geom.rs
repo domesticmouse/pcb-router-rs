@@ -3,21 +3,26 @@ use crate::units::Nm;
 /// A 2D point on the PCB plane in canonical nanometer coordinates.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Point {
+    /// Horizontal coordinate in nanometers (+X right).
     pub x: Nm,
+    /// Vertical coordinate in nanometers (+Y up).
     pub y: Nm,
 }
 
 impl Point {
+    /// Construct a point from nanometer coordinates.
     #[inline]
     pub const fn new(x: Nm, y: Nm) -> Self {
         Self { x, y }
     }
 
+    /// Construct a point from raw integer nanometer values.
     #[inline]
     pub const fn nm(x: i64, y: i64) -> Self {
         Self { x: Nm(x), y: Nm(y) }
     }
 
+    /// Construct a point from millimeter coordinates (rounded to the nearest nanometer).
     #[inline]
     pub fn mm(x: f64, y: f64) -> Self {
         Self {
@@ -63,7 +68,9 @@ pub const fn orient2d(a: Point, b: Point, c: Point) -> i128 {
 /// An axis-aligned rectangle normalized so `min.x <= max.x` and `min.y <= max.y`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
+    /// Lower-left corner `(min_x, min_y)`.
     pub min: Point,
+    /// Upper-right corner `(max_x, max_y)`.
     pub max: Point,
 }
 
@@ -91,16 +98,19 @@ impl Rect {
         }
     }
 
+    /// Horizontal extent (`max.x - min.x`).
     #[inline]
     pub const fn width(&self) -> Nm {
         Nm(self.max.x.0 - self.min.x.0)
     }
 
+    /// Vertical extent (`max.y - min.y`).
     #[inline]
     pub const fn height(&self) -> Nm {
         Nm(self.max.y.0 - self.min.y.0)
     }
 
+    /// Geometric midpoint of the rectangle.
     #[inline]
     pub const fn center(&self) -> Point {
         Point::new(
@@ -109,6 +119,7 @@ impl Rect {
         )
     }
 
+    /// Returns `true` if `p` lies inside or on the boundary of `self`.
     #[inline]
     pub const fn contains_point(&self, p: Point) -> bool {
         p.x.0 >= self.min.x.0
@@ -166,21 +177,26 @@ impl Rect {
 /// A line segment between two points.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Segment {
+    /// Segment start endpoint.
     pub start: Point,
+    /// Segment end endpoint.
     pub end: Point,
 }
 
 impl Segment {
+    /// Construct a line segment from `start` to `end`.
     #[inline]
     pub const fn new(start: Point, end: Point) -> Self {
         Self { start, end }
     }
 
+    /// Euclidean length of the segment in nanometers.
     #[inline]
     pub fn length_nm(&self) -> f64 {
         self.start.distance_nm(self.end)
     }
 
+    /// Axis-aligned bounding rectangle of the segment.
     #[inline]
     pub fn bbox(&self) -> Rect {
         Rect::new(self.start, self.end)
@@ -210,6 +226,7 @@ impl Segment {
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Polygon {
+    /// Ordered ring of polygon vertices (implicitly closed from last to first).
     pub vertices: Vec<Point>,
 }
 
@@ -234,9 +251,16 @@ impl Polygon {
         }
     }
 
+    /// Returns `true` when the polygon has at least 3 vertices.
     #[inline]
     pub fn is_valid(&self) -> bool {
         self.vertices.len() >= 3
+    }
+
+    /// Returns `true` when the polygon has fewer than 3 vertices or zero exact shoelace area.
+    #[inline]
+    pub fn is_degenerate(&self) -> bool {
+        self.vertices.len() < 3 || self.twice_signed_area_i128() == 0
     }
 
     /// Axis-aligned bounding rectangle of all vertices, or `None` if empty.

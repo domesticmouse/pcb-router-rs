@@ -456,6 +456,9 @@ fn board_inner_rect(outline: Rect, margin_nm: f64) -> Option<Rect> {
     }
 }
 
+/// Compute the **Signed Board Margin** from an indexed polygon `ipoly` to `board`
+/// (outer boundary and cutouts), returning `Some(SignedMargin)` only when the margin
+/// is strictly within `max_margin_nm` (or `None` when safely farther inside the **Board Substrate**).
 pub fn indexed_polygon_to_board_margin_closest_within_nm(
     ipoly: &IndexedPolygon<'_>,
     board: &Board,

@@ -1,8 +1,11 @@
-pub mod json;
+//! KiCad (`.kicad_pcb` / `.kicad_pro`) board, design rule, and reference-routing importer.
+
+#![warn(missing_docs)]
+
 pub mod kicad;
+/// Non-recursive KiCad S-expression parser and AST helpers.
 pub mod sexpr;
 
-pub use json::{JsonError, JsonValue, parse_json};
 pub use kicad::{
     DesignRulesOverride, KicadError, KicadLoadOptions, KicadMetadata, LoadedKicadBoard, RuleSource,
     load_kicad_pcb_file, parse_kicad_pcb_str, tessellate_arc_mm,

@@ -12,8 +12,8 @@ use std::fs;
 use std::path::Path;
 
 use pcb_core::{
-    Board, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad, PadId, Point, Polygon, Rect,
-    RoutingSolution, Track, Via, ZoneOutline,
+    Board, BoardValidationError, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad, PadId, Point,
+    Polygon, Rect, RoutingSolution, Track, Via, ZoneOutline,
 };
 
 use crate::sexpr::{SExpr, SExprError, children_in, find_child_in, parse_sexpr};
@@ -32,10 +32,15 @@ use self::rules::resolve_design_rules;
 /// Source of the active `DesignRules` used for a loaded KiCad board.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleSource {
+    /// Explicit caller overrides (for example, from `manifest.json`).
     Override,
+    /// Sibling `.kicad_pro` JSON rules and netclasses.
     KicadPro,
+    /// Legacy `.kicad_pcb` `(setup ...)` block.
     KicadPcbSetup,
+    /// Conservative minimums inferred from the board's existing reference copper.
     InferredFromCopper,
+    /// Built-in [`pcb_core::DesignRules::default`] fallback.
     Default,
 }
 
@@ -54,12 +59,29 @@ impl fmt::Display for RuleSource {
 /// Optional per-rule overrides when loading a KiCad board.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesignRulesOverride {
+    /// Preferred **Routing Target** trace width override.
     pub trace_width: Option<Nm>,
+    /// Default **Edge-to-Edge Clearance** override.
     pub clearance: Option<Nm>,
+    /// Preferred **Routing Target** via outer diameter override.
     pub via_diameter: Option<Nm>,
+    /// Preferred **Routing Target** via drill diameter override.
     pub via_drill: Option<Nm>,
+    /// Hard minimum **Signed Board Margin** override.
     pub edge_clearance: Option<Nm>,
+    /// Optional **DRC Floor** minimum trace width override.
+    pub min_trace_width: Option<Nm>,
+    /// Optional **DRC Floor** minimum copper-to-copper **Edge-to-Edge Clearance** override.
+    pub min_clearance: Option<Nm>,
+    /// Optional **DRC Floor** minimum via outer diameter override.
+    pub min_via_diameter: Option<Nm>,
+    /// Optional **DRC Floor** minimum via drill diameter override.
+    pub min_via_drill: Option<Nm>,
+    /// Optional **DRC Floor** minimum via annular ring override.
+    pub min_via_annular_ring: Option<Nm>,
+    /// Override for allowing vias inside same-net SMD pads.
     pub allow_via_in_pad: Option<bool>,
+    /// Override for allowing **Blind/Buried Vias**.
     pub allow_blind_buried_vias: Option<bool>,
 }
 
@@ -79,17 +101,29 @@ pub struct KicadLoadOptions {
 /// Metadata collected while importing a `.kicad_pcb` file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KicadMetadata {
+    /// Integer format version from `(version ...)`, if present.
     pub format_version: Option<u32>,
+    /// Generator string from `(generator ...)`, if present.
     pub generator: Option<String>,
+    /// Provenance of the resolved [`pcb_core::DesignRules`].
     pub rule_source: RuleSource,
+    /// Number of footprints encountered in the board file.
     pub footprints_count: usize,
+    /// Number of straight copper `(segment ...)` records imported.
     pub segments_count: usize,
+    /// Number of curved copper `(arc ...)` records tessellated into tracks.
     pub arcs_count: usize,
+    /// Number of reference vias imported.
     pub vias_count: usize,
+    /// Number of non-teardrop copper pour zones encountered.
     pub copper_zones_count: usize,
+    /// Number of filled copper polygons imported across all zones.
     pub filled_polygons_count: usize,
+    /// Number of valid **Keepout** regions imported onto the board.
     pub keepouts_count: usize,
+    /// Number of closed `Edge.Cuts` loops parsed (outer boundary plus cutouts).
     pub edge_cuts_loops: usize,
+    /// Original KiCad top-left `(min_x, min_y)` origin in millimeters before normalization.
     pub original_origin_mm: (f64, f64),
 }
 
@@ -97,18 +131,27 @@ pub struct KicadMetadata {
 /// `RoutingSolution` as a reference baseline.
 #[derive(Clone, Debug)]
 pub struct LoadedKicadBoard {
+    /// Validated unrouted [`Board`] input ready for routing and DRC.
     pub board: Board,
+    /// Existing copper tracks, vias, and **Filled Copper Zones** extracted from the file.
     pub reference: RoutingSolution,
+    /// Import counts, format metadata, and rule provenance.
     pub metadata: KicadMetadata,
+    /// Non-fatal import diagnostics (such as dropped degenerate polygons or oversized THT drills).
     pub warnings: Vec<String>,
 }
 
 /// Error returned when reading or importing a KiCad board fails.
 #[derive(Clone, Debug)]
 pub enum KicadError {
+    /// Filesystem I/O error while reading a `.kicad_pcb` file.
     Io(String),
+    /// S-expression syntax error while parsing a `.kicad_pcb` file.
     SExpr(SExprError),
+    /// Structural `.kicad_pcb` format error (e.g., missing root `(kicad_pcb ...)`).
     InvalidFormat(String),
+    /// Imported board failed [`Board::validate`] structural invariants.
+    Validation(BoardValidationError),
 }
 
 impl fmt::Display for KicadError {
@@ -117,6 +160,7 @@ impl fmt::Display for KicadError {
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::SExpr(err) => write!(f, "{err}"),
             Self::InvalidFormat(msg) => write!(f, "invalid .kicad_pcb format: {msg}"),
+            Self::Validation(err) => write!(f, "board validation failed: {err}"),
         }
     }
 }
@@ -126,6 +170,12 @@ impl std::error::Error for KicadError {}
 impl From<SExprError> for KicadError {
     fn from(value: SExprError) -> Self {
         Self::SExpr(value)
+    }
+}
+
+impl From<BoardValidationError> for KicadError {
+    fn from(value: BoardValidationError) -> Self {
+        Self::Validation(value)
     }
 }
 
@@ -403,16 +453,14 @@ pub fn parse_kicad_pcb_str(
                 && let Some(pts_expr) = find_child_in(poly_expr, "pts")
             {
                 let pts = parse_pts_mm(pts_expr, arc_tol);
-                if pts.len() >= 3 {
-                    for l in &layers {
-                        if zone_layer_set.contains(l.id) {
-                            raw_zone_outlines.push(RawZoneOutline {
-                                net,
-                                layer: l.id,
-                                pts: pts.clone(),
-                                clearance_mm,
-                            });
-                        }
+                for l in &layers {
+                    if zone_layer_set.contains(l.id) {
+                        raw_zone_outlines.push(RawZoneOutline {
+                            net,
+                            layer: l.id,
+                            pts: pts.clone(),
+                            clearance_mm,
+                        });
                     }
                 }
             }
@@ -456,7 +504,7 @@ pub fn parse_kicad_pcb_str(
         }
     }
 
-    let (mut nets, net_name_map) = net_registry.into_parts();
+    let (mut nets, _net_name_map) = net_registry.into_parts();
 
     // 4. Chain Edge.Cuts segments into closed loops and determine coordinate bounds.
     let mut all_edge_loops = edge_closed_loops_mm;
@@ -532,50 +580,85 @@ pub fn parse_kicad_pcb_str(
     }
 
     // 5. Convert pads, keepouts, zones, tracks, and vias to canonical `Nm`.
+    let mut oversized_tht_count = 0usize;
+    let mut oversized_tht_samples: Vec<String> = Vec::new();
     let pads: Vec<Pad> = raw_pads
         .into_iter()
         .enumerate()
-        .map(|(i, rp)| Pad {
-            id: PadId(i as u32 + 1),
-            name: rp.name,
-            position: map_pt(rp.pos),
-            shape: rp.shape,
-            rotation_mdeg: rp.rotation_mdeg,
-            layers: rp.layers,
-            net: rp.net,
-            drill: rp.drill,
+        .map(|(i, rp)| {
+            if rp.is_plated_tht
+                && let Some(drill) = rp.drill
+                && drill > rp.shape.max_extent()
+            {
+                oversized_tht_count += 1;
+                if oversized_tht_samples.len() < 5 {
+                    oversized_tht_samples.push(rp.name.clone());
+                }
+            }
+            Pad {
+                id: PadId(i as u32 + 1),
+                name: rp.name,
+                position: map_pt(rp.pos),
+                shape: rp.shape,
+                rotation_mdeg: rp.rotation_mdeg,
+                layers: rp.layers,
+                net: rp.net,
+                drill: rp.drill,
+            }
         })
         .collect();
+    if oversized_tht_count > 0 {
+        warnings.push(format!(
+            "{oversized_tht_count} plated THT pad(s) have drill diameter larger than pad size (e.g. {})",
+            oversized_tht_samples.join(", ")
+        ));
+    }
 
-    let keepouts: Vec<Keepout> = raw_keepouts
-        .into_iter()
-        .filter_map(|rk| {
-            let poly = Polygon::new(rk.pts.into_iter().map(&map_pt).collect());
-            let rect = poly.bbox()?;
-            let polygon = if poly.is_axis_aligned_rect(2_000).is_some() {
-                None
-            } else {
-                Some(poly)
-            };
-            Some(Keepout {
-                name: rk.name,
-                rect,
-                polygon,
-                layers: rk.layers,
-                restrictions: rk.restrictions,
-            })
-        })
-        .collect();
+    let mut keepouts: Vec<Keepout> = Vec::with_capacity(raw_keepouts.len());
+    for rk in raw_keepouts {
+        let poly = Polygon::new(rk.pts.into_iter().map(&map_pt).collect());
+        if poly.is_degenerate() {
+            warnings.push(format!(
+                "dropped degenerate keepout '{}' (vertices: {})",
+                rk.name,
+                poly.vertices.len()
+            ));
+            continue;
+        }
+        let rect = poly.bbox().expect("non-degenerate polygon has bbox");
+        let polygon = if poly.is_axis_aligned_rect(2_000).is_some() {
+            None
+        } else {
+            Some(poly)
+        };
+        keepouts.push(Keepout {
+            name: rk.name,
+            rect,
+            polygon,
+            layers: rk.layers,
+            restrictions: rk.restrictions,
+        });
+    }
 
-    let zones: Vec<ZoneOutline> = raw_zone_outlines
-        .into_iter()
-        .map(|rz| ZoneOutline {
+    let mut zones: Vec<ZoneOutline> = Vec::with_capacity(raw_zone_outlines.len());
+    for rz in raw_zone_outlines {
+        let outline = Polygon::new(rz.pts.into_iter().map(&map_pt).collect());
+        if outline.is_degenerate() {
+            warnings.push(format!(
+                "dropped degenerate zone outline on {} for {} (vertices: {})",
+                rz.layer,
+                rz.net,
+                outline.vertices.len()
+            ));
+            continue;
+        }
+        zones.push(ZoneOutline {
             net: rz.net,
             layer: rz.layer,
-            outline: Polygon::new(rz.pts.into_iter().map(&map_pt).collect()),
+            outline,
             clearance: Nm::from_mm(rz.clearance_mm),
-        })
-        .collect();
+        });
+    }
 
     let tracks: Vec<Track> = raw_tracks
         .iter()
@@ -625,7 +708,6 @@ pub fn parse_kicad_pcb_str(
         &tracks,
         &vias,
         &mut nets,
-        &net_name_map,
         &mut warnings,
     );
 
@@ -663,6 +745,8 @@ pub fn parse_kicad_pcb_str(
             outside_samples.join(", ")
         ));
     }
+
+    board.validate()?;
 
     let reference = RoutingSolution {
         tracks,

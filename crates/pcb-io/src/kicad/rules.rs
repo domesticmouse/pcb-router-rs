@@ -1,11 +1,92 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use pcb_core::{DesignRules, Layer, Net, NetId, Nm, Track, Via};
+use pcb_core::{DesignRules, Layer, Net, Nm, Track, Via};
+use serde::Deserialize;
 
-use crate::json::{JsonValue, parse_json};
 use crate::sexpr::{SExpr, find_child_in};
 
 use super::{DesignRulesOverride, RuleSource};
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadPro {
+    #[serde(default)]
+    board: Option<KicadProBoard>,
+    #[serde(default)]
+    net_settings: Option<KicadProNetSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProBoard {
+    #[serde(default)]
+    design_settings: Option<KicadProDesignSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProDesignSettings {
+    #[serde(default)]
+    rules: Option<KicadProRules>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProRules {
+    #[serde(default)]
+    min_track_width: Option<f64>,
+    #[serde(default)]
+    min_clearance: Option<f64>,
+    #[serde(default)]
+    min_via_diameter: Option<f64>,
+    #[serde(default)]
+    min_through_hole_diameter: Option<f64>,
+    #[serde(default)]
+    min_via_annular_width: Option<f64>,
+    #[serde(default)]
+    min_copper_edge_clearance: Option<f64>,
+    #[serde(default)]
+    allow_blind_buried_vias: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProNetSettings {
+    #[serde(default)]
+    classes: Option<Vec<KicadProNetClass>>,
+    #[serde(default)]
+    netclass_assignments: Option<HashMap<String, Option<KicadProNetclassAssignment>>>,
+    #[serde(default)]
+    netclass_patterns: Option<Vec<KicadProNetclassPattern>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProNetClass {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
+    track_width: Option<f64>,
+    #[serde(default)]
+    clearance: Option<f64>,
+    #[serde(default)]
+    via_diameter: Option<f64>,
+    #[serde(default)]
+    via_drill: Option<f64>,
+    #[serde(default)]
+    nets: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProNetclassPattern {
+    #[serde(default)]
+    pattern: Option<String>,
+    #[serde(default)]
+    netclass: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum KicadProNetclassAssignment {
+    Single(String),
+    Multiple(Vec<String>),
+}
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn resolve_design_rules(
@@ -16,7 +97,6 @@ pub(super) fn resolve_design_rules(
     tracks: &[Track],
     vias: &[Via],
     nets: &mut [Net],
-    net_name_map: &HashMap<String, NetId>,
     warnings: &mut Vec<String>,
 ) -> (DesignRules, RuleSource) {
     let mut rules = DesignRules::default();
@@ -68,9 +148,9 @@ pub(super) fn resolve_design_rules(
 
     // 2. Sibling `.kicad_pro` JSON rules & netclasses (KiCad 6-10 canonical location).
     if let Some(pro_str) = kicad_pro_json {
-        match parse_json(pro_str) {
-            Ok(json) => {
-                if apply_kicad_pro_rules(&json, &mut rules, nets, net_name_map) {
+        match serde_json::from_str::<KicadPro>(pro_str) {
+            Ok(pro) => {
+                if apply_kicad_pro_rules(&pro, &mut rules, nets) {
                     source = RuleSource::KicadPro;
                 }
             }
@@ -128,24 +208,44 @@ pub(super) fn resolve_design_rules(
 
     // 4. Explicit user overrides (e.g., from manifest.json).
     let mut has_override = false;
-    if let Some(w) = overrides.trace_width {
-        rules.trace_width = w;
-        has_override = true;
-    }
-    if let Some(c) = overrides.clearance {
-        rules.clearance = c;
-        has_override = true;
-    }
-    if let Some(vd) = overrides.via_diameter {
-        rules.via_diameter = vd;
-        has_override = true;
-    }
-    if let Some(vdr) = overrides.via_drill {
-        rules.via_drill = vdr;
-        has_override = true;
-    }
+    apply_target_and_floor(
+        overrides.trace_width,
+        overrides.min_trace_width,
+        &mut rules.trace_width,
+        &mut rules.min_trace_width,
+        &mut has_override,
+    );
+    apply_target_and_floor(
+        overrides.clearance,
+        overrides.min_clearance,
+        &mut rules.clearance,
+        &mut rules.min_clearance,
+        &mut has_override,
+    );
+    apply_target_and_floor(
+        overrides.via_diameter,
+        overrides.min_via_diameter,
+        &mut rules.via_diameter,
+        &mut rules.min_via_diameter,
+        &mut has_override,
+    );
+    apply_target_and_floor(
+        overrides.via_drill,
+        overrides.min_via_drill,
+        &mut rules.via_drill,
+        &mut rules.min_via_drill,
+        &mut has_override,
+    );
     if let Some(ec) = overrides.edge_clearance {
         rules.edge_clearance = ec;
+        has_override = true;
+    }
+    if let Some(min_ar) = overrides.min_via_annular_ring {
+        rules.min_via_annular_ring = Some(min_ar);
+        if overrides.via_diameter.is_none() {
+            let min_diam = Nm(rules.via_drill.0 + 2 * min_ar.0);
+            rules.via_diameter = rules.via_diameter.max(min_diam);
+        }
         has_override = true;
     }
     if let Some(vip) = overrides.allow_via_in_pad {
@@ -160,150 +260,304 @@ pub(super) fn resolve_design_rules(
         source = RuleSource::Override;
     }
 
-    // Keep via drill strictly smaller than via diameter so Board::validate() always passes.
+    // Keep via drill strictly smaller than via diameter (both targets and effective floors)
+    // so Board::validate() always passes on real-world boards.
     if rules.via_drill >= rules.via_diameter {
         rules.via_drill = Nm((rules.via_diameter.0 / 2).max(10_000));
+        if let Some(min_vdr) = rules.min_via_drill {
+            rules.min_via_drill = Some(min_vdr.min(rules.via_drill));
+        }
+    }
+    let eff_min_vd = rules.effective_min_via_diameter();
+    if rules.effective_min_via_drill() >= eff_min_vd {
+        rules.min_via_drill = Some(Nm((eff_min_vd.0 / 2).max(10_000)));
+    }
+    // Clamp imported annular ring floor if target via overrides narrowed the target annular ring.
+    if (overrides.via_diameter.is_some() || overrides.via_drill.is_some())
+        && overrides.min_via_annular_ring.is_none()
+        && let Some(min_ar) = rules.min_via_annular_ring
+    {
+        let target_ar = Nm((rules.via_diameter.0 - rules.via_drill.0) / 2);
+        rules.min_via_annular_ring = Some(min_ar.min(target_ar));
     }
 
     (rules, source)
 }
 
-fn apply_kicad_pro_rules(
-    json: &JsonValue,
-    rules: &mut DesignRules,
-    nets: &mut [Net],
-    net_name_map: &HashMap<String, NetId>,
-) -> bool {
+fn apply_target_and_floor(
+    target_ov: Option<Nm>,
+    floor_ov: Option<Nm>,
+    target: &mut Nm,
+    floor: &mut Option<Nm>,
+    has_override: &mut bool,
+) {
+    if let Some(t) = target_ov {
+        *target = t;
+        if floor_ov.is_none()
+            && let Some(f) = *floor
+        {
+            *floor = Some(f.min(t));
+        }
+        *has_override = true;
+    }
+    if let Some(f) = floor_ov {
+        *floor = Some(f);
+        *target = (*target).max(f);
+        *has_override = true;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ParsedNetClass {
+    priority: i64,
+    track_width: Option<Nm>,
+    clearance: Option<Nm>,
+}
+
+fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Net]) -> bool {
     let mut applied = false;
 
-    if let Some(dr) = json.get_path(&["board", "design_settings", "rules"]) {
-        if let Some(v) = dr.get("min_track_width").and_then(JsonValue::as_f64)
-            && v > 0.0
-        {
-            rules.trace_width = Nm::from_mm(v);
-            applied = true;
-        }
-        if let Some(v) = dr.get("min_clearance").and_then(JsonValue::as_f64)
+    // 1. `board.design_settings.rules` -> hard DRC Floors (+ edge_clearance + KiCad 6.0 via flag).
+    if let Some(dr) = pro
+        .board
+        .as_ref()
+        .and_then(|b| b.design_settings.as_ref())
+        .and_then(|ds| ds.rules.as_ref())
+    {
+        if let Some(v) = dr.min_track_width
             && v >= 0.0
         {
-            rules.clearance = Nm::from_mm(v);
+            rules.min_trace_width = Some(Nm::from_mm(v));
             applied = true;
         }
-        if let Some(v) = dr.get("min_via_diameter").and_then(JsonValue::as_f64)
+        if let Some(v) = dr.min_clearance
+            && v >= 0.0
+        {
+            rules.min_clearance = Some(Nm::from_mm(v));
+            applied = true;
+        }
+        if let Some(v) = dr.min_via_diameter
             && v > 0.0
         {
-            rules.via_diameter = Nm::from_mm(v);
+            rules.min_via_diameter = Some(Nm::from_mm(v));
             applied = true;
         }
-        if let Some(v) = dr
-            .get("min_through_hole_diameter")
-            .and_then(JsonValue::as_f64)
+        if let Some(v) = dr.min_through_hole_diameter
             && v > 0.0
         {
-            rules.via_drill = Nm::from_mm(v);
+            rules.min_via_drill = Some(Nm::from_mm(v));
             applied = true;
         }
-        if let Some(v) = dr
-            .get("min_copper_edge_clearance")
-            .and_then(JsonValue::as_f64)
+        if let Some(v) = dr.min_via_annular_width
+            && v >= 0.0
+        {
+            rules.min_via_annular_ring = Some(Nm::from_mm(v));
+            applied = true;
+        }
+        if let Some(v) = dr.min_copper_edge_clearance
             && v >= 0.0
         {
             rules.edge_clearance = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(allow) = dr
-            .get("allow_blind_buried_vias")
-            .and_then(JsonValue::as_bool)
-        {
+        if let Some(allow) = dr.allow_blind_buried_vias {
             rules.allow_blind_buried_vias = allow;
             applied = true;
-        } else {
-            let allow_blind = dr.get("allow_blind_vias").and_then(JsonValue::as_bool);
-            let allow_buried = dr.get("allow_buried_vias").and_then(JsonValue::as_bool);
-            if allow_blind.is_some() || allow_buried.is_some() {
-                rules.allow_blind_buried_vias =
-                    allow_blind.unwrap_or(false) || allow_buried.unwrap_or(false);
+        }
+    }
+
+    // 2. Read netclasses (`Default` + named classes) with explicit presence tracking
+    //    so larger `Default` values are never clamped down to `DesignRules::default()`.
+    let mut named_classes: HashMap<String, ParsedNetClass> = HashMap::new();
+    let mut kicad6_net_classes: HashMap<String, Vec<String>> = HashMap::new();
+
+    if let Some(classes) = pro
+        .net_settings
+        .as_ref()
+        .and_then(|ns| ns.classes.as_deref())
+    {
+        for cls in classes {
+            let Some(name) = cls.name.as_deref() else {
+                continue;
+            };
+            let tw = cls.track_width.filter(|&v| v > 0.0).map(Nm::from_mm);
+            let clr = cls.clearance.filter(|&v| v >= 0.0).map(Nm::from_mm);
+            let vd = cls.via_diameter.filter(|&v| v > 0.0).map(Nm::from_mm);
+            let vdr = cls.via_drill.filter(|&v| v > 0.0).map(Nm::from_mm);
+
+            if name == "Default" {
+                if let Some(w) = tw {
+                    rules.trace_width = w;
+                    applied = true;
+                }
+                if let Some(c) = clr {
+                    rules.clearance = c;
+                    applied = true;
+                }
+                if let Some(d) = vd {
+                    rules.via_diameter = d;
+                    applied = true;
+                }
+                if let Some(dr) = vdr {
+                    rules.via_drill = dr;
+                    applied = true;
+                }
+            } else {
+                named_classes.insert(
+                    name.to_string(),
+                    ParsedNetClass {
+                        priority: cls.priority.unwrap_or(i64::MAX),
+                        track_width: tw,
+                        clearance: clr,
+                    },
+                );
+                if let Some(class_nets) = &cls.nets {
+                    for net_name in class_nets {
+                        kicad6_net_classes
+                            .entry(net_name.clone())
+                            .or_default()
+                            .push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure Routing Targets satisfy any explicit DRC Floors (e.g. `max(min_clearance, Default.clearance)`).
+    if let Some(min_w) = rules.min_trace_width {
+        rules.trace_width = rules.trace_width.max(min_w);
+    }
+    if let Some(min_c) = rules.min_clearance {
+        rules.clearance = rules.clearance.max(min_c);
+    }
+    if let Some(min_vd) = rules.min_via_diameter {
+        rules.via_diameter = rules.via_diameter.max(min_vd);
+    }
+    if let Some(min_vdr) = rules.min_via_drill {
+        rules.via_drill = rules.via_drill.max(min_vdr);
+    }
+    if let Some(min_ar) = rules.min_via_annular_ring {
+        let min_diam_for_annular = Nm(rules.via_drill.0 + 2 * min_ar.0);
+        rules.via_diameter = rules.via_diameter.max(min_diam_for_annular);
+    }
+
+    // 3. Resolve composite effective netclass per net across:
+    //    - KiCad 6 `classes[].nets`
+    //    - KiCad 7-10 `netclass_patterns` (glob/wildcard matching)
+    //    - KiCad 8-10 `netclass_assignments` (string or array of strings)
+    //    Sorted by ascending `priority` (lower integer = higher priority, name tie-break),
+    //    with `"Default"` fallback per unset field (`None`).
+    let assignments = pro
+        .net_settings
+        .as_ref()
+        .and_then(|ns| ns.netclass_assignments.as_ref());
+    let patterns = pro
+        .net_settings
+        .as_ref()
+        .and_then(|ns| ns.netclass_patterns.as_deref());
+
+    if !named_classes.is_empty() {
+        let mut matched: Vec<(&str, &ParsedNetClass)> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+
+        for net in nets.iter_mut() {
+            matched.clear();
+            seen.clear();
+            let mut push_class = |cname: &str| {
+                if let Some((k, cls)) = named_classes.get_key_value(cname)
+                    && seen.insert(k.as_str())
+                {
+                    matched.push((k.as_str(), cls));
+                }
+            };
+
+            if let Some(k6_classes) = kicad6_net_classes.get(&net.name) {
+                for cname in k6_classes {
+                    push_class(cname);
+                }
+            }
+
+            if let Some(assign_map) = assignments
+                && let Some(Some(assign)) = assign_map.get(&net.name)
+            {
+                match assign {
+                    KicadProNetclassAssignment::Single(cname) => push_class(cname),
+                    KicadProNetclassAssignment::Multiple(cnames) => {
+                        for cname in cnames {
+                            push_class(cname);
+                        }
+                    }
+                }
+            }
+
+            if let Some(pats) = patterns {
+                for pat in pats {
+                    if let (Some(pattern_str), Some(cname)) =
+                        (pat.pattern.as_deref(), pat.netclass.as_deref())
+                        && glob_match(pattern_str, &net.name)
+                    {
+                        push_class(cname);
+                    }
+                }
+            }
+
+            if !matched.is_empty() {
+                matched.sort_by(|(name_a, cls_a), (name_b, cls_b)| {
+                    cls_a
+                        .priority
+                        .cmp(&cls_b.priority)
+                        .then_with(|| name_a.cmp(name_b))
+                });
+                let mut eff_tw = None;
+                let mut eff_clr = None;
+                for &(_, cls) in &matched {
+                    if eff_tw.is_none() {
+                        eff_tw = cls.track_width;
+                    }
+                    if eff_clr.is_none() {
+                        eff_clr = cls.clearance;
+                    }
+                }
+                net.trace_width = eff_tw;
+                net.clearance = eff_clr;
                 applied = true;
             }
         }
     }
 
-    // Read netclasses (`Default` + named classes).
-    let mut class_rules: HashMap<String, (Option<Nm>, Option<Nm>)> = HashMap::new();
-    if let Some(classes) = json
-        .get_path(&["net_settings", "classes"])
-        .and_then(JsonValue::as_array)
-    {
-        for cls in classes {
-            let Some(name) = cls.get("name").and_then(JsonValue::as_str) else {
-                continue;
-            };
-            let tw = cls
-                .get("track_width")
-                .and_then(JsonValue::as_f64)
-                .filter(|&v| v > 0.0)
-                .map(Nm::from_mm);
-            let clr = cls
-                .get("clearance")
-                .and_then(JsonValue::as_f64)
-                .filter(|&v| v >= 0.0)
-                .map(Nm::from_mm);
-            let vd = cls
-                .get("via_diameter")
-                .and_then(JsonValue::as_f64)
-                .filter(|&v| v > 0.0)
-                .map(Nm::from_mm);
-            let vdr = cls
-                .get("via_drill")
-                .and_then(JsonValue::as_f64)
-                .filter(|&v| v > 0.0)
-                .map(Nm::from_mm);
-
-            if name == "Default" {
-                if let Some(w) = tw {
-                    rules.trace_width = rules.trace_width.min(w);
-                    applied = true;
-                }
-                if let Some(c) = clr {
-                    rules.clearance = rules.clearance.min(c);
-                    applied = true;
-                }
-                if let Some(d) = vd {
-                    rules.via_diameter = rules.via_diameter.min(d);
-                    applied = true;
-                }
-                if let Some(dr) = vdr {
-                    rules.via_drill = rules.via_drill.min(dr);
-                    applied = true;
-                }
-            } else {
-                class_rules.insert(name.to_string(), (tw, clr));
-            }
-        }
-    }
-
-    // Apply per-netclass assignments if present (`net_settings.netclass_assignments`).
-    if let Some(assignments) = json
-        .get_path(&["net_settings", "netclass_assignments"])
-        .and_then(JsonValue::as_object)
-    {
-        for (net_name, class_val) in assignments {
-            let class_name = class_val.as_str().or_else(|| {
-                class_val
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(JsonValue::as_str)
-            });
-            if let Some(cname) = class_name
-                && let Some(&(tw, clr)) = class_rules.get(cname)
-                && let Some(&nid) = net_name_map.get(net_name)
-                && let Some(net) = nets.iter_mut().find(|n| n.id == nid)
-            {
-                net.trace_width = tw;
-                net.clearance = clr;
-            }
-        }
-    }
-
     applied
+}
+
+/// Match a KiCad `netclass_patterns` wildcard pattern (`*` = 0+ chars, `?` = 1 char).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let t_chars: Vec<char> = text.chars().collect();
+    let mut p = p_chars.as_slice();
+    let mut t = t_chars.as_slice();
+    let mut star: Option<(&[char], &[char])> = None;
+
+    while let Some((&tc, t_rest)) = t.split_first() {
+        match p.split_first() {
+            Some((&'*', p_rest)) => {
+                star = Some((p_rest, t));
+                p = p_rest;
+            }
+            Some((&pc, p_rest)) if pc == '?' || pc == tc => {
+                p = p_rest;
+                t = t_rest;
+            }
+            _ => {
+                if let Some((star_p, star_t)) = star
+                    && let Some((_, next_t)) = star_t.split_first()
+                {
+                    star = Some((star_p, next_t));
+                    p = star_p;
+                    t = next_t;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    p.iter().all(|&c| c == '*')
 }

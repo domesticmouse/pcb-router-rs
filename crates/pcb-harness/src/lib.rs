@@ -742,6 +742,105 @@ mod tests {
     }
 
     #[test]
+    fn manifest_supports_floor_overrides_and_clamps_stricter_imported_floors() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcb-harness-manifest-floors-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "") (net 1 "SIG")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "R" (at 4 5) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")))
+          (footprint "R" (at 16 5) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")))
+          (segment (start 4 5) (end 16 5) (width 0.25) (layer "F.Cu") (net 1))
+        )"#;
+        let pro = r#"{
+          "board": {
+            "design_settings": {
+              "rules": {
+                "min_track_width": 0.2,
+                "min_clearance": 0.2,
+                "min_via_diameter": 0.5,
+                "min_through_hole_diameter": 0.25,
+                "min_via_annular_width": 0.125
+              }
+            }
+          }
+        }"#;
+        fs::write(dir.join("clamp_target.kicad_pcb"), pcb).unwrap();
+        fs::write(dir.join("clamp_target.kicad_pro"), pro).unwrap();
+        fs::write(dir.join("explicit_floors.kicad_pcb"), pcb).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+              "fixtures": {
+                "clamp_target": {
+                  "rules": {
+                    "trace_width_mm": 0.15,
+                    "clearance_mm": 0.15,
+                    "via_diameter_mm": 0.4,
+                    "via_drill_mm": 0.2
+                  }
+                },
+                "explicit_floors": {
+                  "rules": {
+                    "trace_width_mm": 0.25,
+                    "min_trace_width_mm": 0.12,
+                    "min_clearance_mm": 0.1,
+                    "min_via_diameter_mm": 0.45,
+                    "min_via_drill_mm": 0.2,
+                    "min_via_annular_ring_mm": 0.1
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let fixtures = load_kicad_fixtures(&dir).unwrap();
+        let clamped = fixtures.iter().find(|f| f.id == "clamp_target").unwrap();
+        assert!(clamped.board.validate().is_ok());
+        assert_eq!(clamped.board.rules.trace_width, Nm::from_mm(0.15));
+        assert_eq!(clamped.board.rules.min_trace_width, Some(Nm::from_mm(0.15)));
+        assert_eq!(clamped.board.rules.clearance, Nm::from_mm(0.15));
+        assert_eq!(clamped.board.rules.min_clearance, Some(Nm::from_mm(0.15)));
+        assert_eq!(clamped.board.rules.via_diameter, Nm::from_mm(0.4));
+        assert_eq!(clamped.board.rules.min_via_diameter, Some(Nm::from_mm(0.4)));
+        assert_eq!(clamped.board.rules.via_drill, Nm::from_mm(0.2));
+        assert_eq!(clamped.board.rules.min_via_drill, Some(Nm::from_mm(0.2)));
+        assert_eq!(
+            clamped.board.rules.min_via_annular_ring,
+            Some(Nm::from_mm(0.1))
+        );
+
+        let explicit = fixtures.iter().find(|f| f.id == "explicit_floors").unwrap();
+        assert!(explicit.board.validate().is_ok());
+        assert_eq!(explicit.board.rules.trace_width, Nm::from_mm(0.25));
+        assert_eq!(
+            explicit.board.rules.min_trace_width,
+            Some(Nm::from_mm(0.12))
+        );
+        assert_eq!(explicit.board.rules.min_clearance, Some(Nm::from_mm(0.1)));
+        assert_eq!(
+            explicit.board.rules.min_via_diameter,
+            Some(Nm::from_mm(0.45))
+        );
+        assert_eq!(explicit.board.rules.min_via_drill, Some(Nm::from_mm(0.2)));
+        assert_eq!(
+            explicit.board.rules.min_via_annular_ring,
+            Some(Nm::from_mm(0.1))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn naive_straight_router_uses_board_top_layer() {
         let mut b = Board::builder("custom_top", Rect::from_mm(0.0, 0.0, 20.0, 10.0))
             .custom_layers(vec![

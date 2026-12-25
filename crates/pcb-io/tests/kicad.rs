@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use pcb_core::{LayerId, Nm, PadShape};
+use pcb_core::{LayerId, Nm, PadId, PadShape};
 use pcb_drc::check_drc;
-use pcb_io::{KicadLoadOptions, RuleSource, load_kicad_pcb_file, parse_kicad_pcb_str};
+use pcb_io::{KicadError, KicadLoadOptions, RuleSource, load_kicad_pcb_file, parse_kicad_pcb_str};
 
 const SAMPLE_KICAD_8: &str = r#"(kicad_pcb
   (version 20240108)
@@ -102,19 +102,42 @@ fn kicad_pro_rules_override_defaults() {
                     "min_clearance": 0.127,
                     "min_via_diameter": 0.45,
                     "min_through_hole_diameter": 0.2,
+                    "min_via_annular_width": 0.1,
                     "min_copper_edge_clearance": 0.3
                 }
             }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "track_width": 0.35,
+                    "clearance": 0.25,
+                    "via_diameter": 0.8,
+                    "via_drill": 0.4
+                }
+            ]
         }
     }"#;
     let loaded =
         parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &KicadLoadOptions::default()).unwrap();
     assert_eq!(loaded.metadata.rule_source, RuleSource::KicadPro);
-    assert_eq!(loaded.board.rules.trace_width, Nm::from_mm(0.127));
-    assert_eq!(loaded.board.rules.clearance, Nm::from_mm(0.127));
-    assert_eq!(loaded.board.rules.via_diameter, Nm::from_mm(0.45));
-    assert_eq!(loaded.board.rules.via_drill, Nm::from_mm(0.2));
+    // DRC Floors come from `board.design_settings.rules`.
+    assert_eq!(loaded.board.rules.min_trace_width, Some(Nm::from_mm(0.127)));
+    assert_eq!(loaded.board.rules.min_clearance, Some(Nm::from_mm(0.127)));
+    assert_eq!(loaded.board.rules.min_via_diameter, Some(Nm::from_mm(0.45)));
+    assert_eq!(loaded.board.rules.min_via_drill, Some(Nm::from_mm(0.2)));
+    assert_eq!(
+        loaded.board.rules.min_via_annular_ring,
+        Some(Nm::from_mm(0.1))
+    );
     assert_eq!(loaded.board.rules.edge_clearance, Nm::from_mm(0.3));
+    // Larger `Default` netclass Routing Targets are preserved (never clamped to DesignRules::default()).
+    assert_eq!(loaded.board.rules.trace_width, Nm::from_mm(0.35));
+    assert_eq!(loaded.board.rules.clearance, Nm::from_mm(0.25));
+    assert_eq!(loaded.board.rules.via_diameter, Nm::from_mm(0.8));
+    assert_eq!(loaded.board.rules.via_drill, Nm::from_mm(0.4));
+    assert!(loaded.board.validate().is_ok());
 }
 
 #[test]
@@ -566,47 +589,17 @@ fn allow_blind_buried_vias_rule_resolution_precedence() {
         RuleSource::KicadPro
     );
 
-    // Level 2b: `.kicad_pro` KiCad 10 fallback `allow_blind_vias || allow_buried_vias`
-    // (including partial KiCad 10 JSON with only one key present).
-    let pro_k10_blind = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":true,"allow_buried_vias":false}}}}"#;
-    let loaded_k10_blind = parse_kicad_pcb_str(
+    // Nonexistent `allow_blind_vias`/`allow_buried_vias` keys are ignored (KiCad 6.0 only had
+    // `allow_blind_buried_vias`, and KiCad 7-10 moved via-type disallowance to `.kicad_dru`).
+    let pro_nonexistent_keys = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":true,"allow_buried_vias":true}}}}"#;
+    let loaded_nonexistent = parse_kicad_pcb_str(
         &through_only,
-        Some(pro_k10_blind),
+        Some(pro_nonexistent_keys),
         &KicadLoadOptions::default(),
     )
     .unwrap();
-    assert!(loaded_k10_blind.board.rules.allow_blind_buried_vias);
-    assert_eq!(loaded_k10_blind.metadata.rule_source, RuleSource::KicadPro);
-
-    let pro_k10_buried_only =
-        r#"{"board":{"design_settings":{"rules":{"allow_buried_vias":true}}}}"#;
-    let loaded_k10_buried = parse_kicad_pcb_str(
-        &through_only,
-        Some(pro_k10_buried_only),
-        &KicadLoadOptions::default(),
-    )
-    .unwrap();
-    assert!(loaded_k10_buried.board.rules.allow_blind_buried_vias);
-    assert_eq!(loaded_k10_buried.metadata.rule_source, RuleSource::KicadPro);
-
-    let pro_k10_neither = r#"{"board":{"design_settings":{"rules":{"allow_blind_vias":false,"allow_buried_vias":false}}}}"#;
-    let loaded_k10_neither = parse_kicad_pcb_str(
-        &setup_yes,
-        Some(pro_k10_neither),
-        &KicadLoadOptions::default(),
-    )
-    .unwrap();
-    assert!(!loaded_k10_neither.board.rules.allow_blind_buried_vias);
-    assert_eq!(
-        loaded_k10_neither.metadata.rule_source,
-        RuleSource::KicadPro
-    );
-
-    // Unified key takes precedence over KiCad 10 split keys if both are present.
-    let pro_both = r#"{"board":{"design_settings":{"rules":{"allow_blind_buried_vias":false,"allow_blind_vias":true}}}}"#;
-    let loaded_both =
-        parse_kicad_pcb_str(&through_only, Some(pro_both), &KicadLoadOptions::default()).unwrap();
-    assert!(!loaded_both.board.rules.allow_blind_buried_vias);
+    assert!(!loaded_nonexistent.board.rules.allow_blind_buried_vias);
+    assert_eq!(loaded_nonexistent.metadata.rule_source, RuleSource::Default);
 
     // When `.kicad_pro` is present, copper inference does NOT override it.
     let pro_other_rule = r#"{"board":{"design_settings":{"rules":{"min_track_width":0.2}}}}"#;
@@ -757,4 +750,473 @@ fn multi_layer_filled_copper_zone_emits_layers_in_deterministic_order() {
         assert_eq!(actual_layers, expected_layers);
         assert_eq!(actual_poly_counts, expected_poly_counts);
     }
+}
+
+#[test]
+fn kicad_pro_rejects_rfc8259_invalid_json_edge_cases() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "SIG")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+    )
+    "#;
+
+    let deep_arrays = format!("{}1{}", "[".repeat(129), "]".repeat(129));
+    let invalid_cases: &[(&str, &str)] = &[
+        (
+            "trailing decimal point",
+            r#"{"board":{"design_settings":{"rules":{"min_track_width":1.}}}}"#,
+        ),
+        (
+            "leading zero number",
+            r#"{"board":{"design_settings":{"rules":{"min_track_width":00}}}}"#,
+        ),
+        (
+            "non-finite exponent overflow",
+            r#"{"board":{"design_settings":{"rules":{"min_track_width":1e9999}}}}"#,
+        ),
+        (
+            "raw control char in string",
+            "{\"net_settings\":{\"classes\":[{\"name\":\"Bad\u{0001}Name\"}]}}",
+        ),
+        ("nesting depth > 128", &deep_arrays),
+    ];
+
+    for (label, pro_json) in invalid_cases {
+        let loaded =
+            parse_kicad_pcb_str(pcb, Some(pro_json), &KicadLoadOptions::default()).unwrap();
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("failed to parse sibling .kicad_pro")),
+            "expected RFC 8259 parse warning for {label}, got warnings: {:?}",
+            loaded.warnings
+        );
+        assert_eq!(
+            loaded.metadata.rule_source,
+            RuleSource::Default,
+            "invalid .kicad_pro ({label}) must not apply rules"
+        );
+    }
+}
+
+#[test]
+fn kicad_pro_resolves_zero_min_clearance_patterns_kicad6_nets_and_priority_composite_classes() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "SIG_A")
+      (net 2 "PWR_5V")
+      (net 3 "USB_D+")
+      (net 4 "HV_BUS")
+      (net 5 "LEGACY_CLK")
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+    )
+    "#;
+
+    let pro = r#"{
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_clearance": 0.0,
+                    "min_track_width": 0.0,
+                    "min_via_diameter": 0.45,
+                    "min_through_hole_diameter": 0.25,
+                    "min_via_annular_width": 0.1
+                }
+            }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "clearance": 0.2,
+                    "track_width": 0.25,
+                    "via_diameter": 0.6,
+                    "via_drill": 0.3
+                },
+                {
+                    "name": "WideTrack",
+                    "priority": 1,
+                    "track_width": 0.5
+                },
+                {
+                    "name": "HighClearance",
+                    "priority": 2,
+                    "track_width": 0.3,
+                    "clearance": 0.4
+                },
+                {
+                    "name": "TightDiff",
+                    "priority": 0,
+                    "clearance": 0.12
+                },
+                {
+                    "name": "LegacyClass",
+                    "priority": 5,
+                    "track_width": 0.35,
+                    "nets": ["LEGACY_CLK"]
+                }
+            ],
+            "netclass_assignments": {
+                "HV_BUS": ["HighClearance", "WideTrack"],
+                "PWR_5V": "WideTrack"
+            },
+            "netclass_patterns": [
+                { "pattern": "USB_D?", "netclass": "TightDiff" },
+                { "pattern": "PWR_*", "netclass": "HighClearance" }
+            ]
+        }
+    }"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, Some(pro), &KicadLoadOptions::default()).unwrap();
+    let board = &loaded.board;
+    assert!(board.validate().is_ok());
+
+    // min_clearance = 0.0 does NOT zero clearance; max(0.0, 0.2) = 0.2mm.
+    assert_eq!(board.rules.min_clearance, Some(Nm::ZERO));
+    assert_eq!(board.rules.clearance, Nm::from_mm(0.2));
+    assert_eq!(board.rules.min_trace_width, Some(Nm::ZERO));
+    assert_eq!(board.rules.trace_width, Nm::from_mm(0.25));
+    assert_eq!(board.rules.min_via_annular_ring, Some(Nm::from_mm(0.1)));
+
+    let net_by_name = |name: &str| board.nets.iter().find(|n| n.name == name).unwrap();
+
+    // Unmatched net inherits Default (None overrides).
+    let sig = net_by_name("SIG_A");
+    assert_eq!(sig.trace_width, None);
+    assert_eq!(sig.clearance, None);
+
+    // Composite `HV_BUS`: WideTrack (prio 1, tw=0.5, clr=None) + HighClearance (prio 2, tw=0.3, clr=0.4)
+    // -> tw=0.5 (from prio 1), clr=0.4 (from prio 2).
+    let hv = net_by_name("HV_BUS");
+    assert_eq!(hv.trace_width, Some(Nm::from_mm(0.5)));
+    assert_eq!(hv.clearance, Some(Nm::from_mm(0.4)));
+
+    // `PWR_5V`: assigned WideTrack (prio 1) AND matched pattern `PWR_*` -> HighClearance (prio 2).
+    let pwr = net_by_name("PWR_5V");
+    assert_eq!(pwr.trace_width, Some(Nm::from_mm(0.5)));
+    assert_eq!(pwr.clearance, Some(Nm::from_mm(0.4)));
+
+    // `USB_D+`: matched pattern `USB_D?` -> TightDiff (clr=0.12, tw=None -> Default).
+    let usb = net_by_name("USB_D+");
+    assert_eq!(usb.trace_width, None);
+    assert_eq!(usb.clearance, Some(Nm::from_mm(0.12)));
+
+    // `LEGACY_CLK`: KiCad 6 `classes[].nets` -> LegacyClass (tw=0.35, clr=None -> Default).
+    let legacy = net_by_name("LEGACY_CLK");
+    assert_eq!(legacy.trace_width, Some(Nm::from_mm(0.35)));
+    assert_eq!(legacy.clearance, None);
+}
+
+#[test]
+fn drops_degenerate_keepouts_and_zone_outlines_with_warnings() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (zone
+        (net 0) (net_name "") (layer "F.Cu") (name "KO_TWO_PTS")
+        (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed))
+        (polygon (pts (xy 1 1) (xy 5 1)))
+      )
+      (zone
+        (net 0) (net_name "") (layer "F.Cu") (name "KO_COLLINEAR")
+        (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed))
+        (polygon (pts (xy 1 2) (xy 3 2) (xy 5 2)))
+      )
+      (zone
+        (net 0) (net_name "") (layer "F.Cu") (name "KO_VALID")
+        (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed))
+        (polygon (pts (xy 2 2) (xy 6 2) (xy 6 6) (xy 2 6)))
+      )
+      (zone
+        (net 1) (net_name "GND") (layer "F.Cu")
+        (polygon (pts (xy 1 1) (xy 5 1)))
+      )
+      (zone
+        (net 1) (net_name "GND") (layer "F.Cu")
+        (polygon (pts (xy 1 3) (xy 4 3) (xy 7 3)))
+      )
+      (zone
+        (net 1) (net_name "GND") (layer "F.Cu")
+        (polygon (pts (xy 10 2) (xy 18 2) (xy 18 8) (xy 10 8)))
+      )
+    )
+    "#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded.board.keepouts.len(), 1);
+    assert_eq!(loaded.board.keepouts[0].name, "KO_VALID");
+    assert_eq!(loaded.board.zones.len(), 1);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("KO_TWO_PTS") && w.contains("degenerate")),
+        "expected warning for 2-pt keepout: {:?}",
+        loaded.warnings
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("KO_COLLINEAR") && w.contains("degenerate")),
+        "expected warning for collinear keepout: {:?}",
+        loaded.warnings
+    );
+    let zone_drop_warnings = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("degenerate zone outline"))
+        .count();
+    assert_eq!(
+        zone_drop_warnings, 2,
+        "expected 2 degenerate zone outline warnings: {:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn enforces_board_validate_postcondition_on_import() {
+    let malformed_pad_pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "SIG")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "Test:Bad"
+        (at 10 5)
+        (property "Reference" "U1")
+        (pad "1" smd rect (at 0 0) (size 0 0) (layers "F.Cu") (net 1 "SIG"))
+      )
+    )
+    "#;
+
+    let err = parse_kicad_pcb_str(malformed_pad_pcb, None, &KicadLoadOptions::default())
+        .expect_err("zero-size pad must fail Board::validate() on import");
+    assert!(
+        matches!(err, KicadError::Validation(_)),
+        "expected KicadError::Validation, got: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("board validation failed"),
+        "expected Display formatting for KicadError::Validation, got: {err}"
+    );
+}
+
+#[test]
+fn warns_on_oversized_plated_tht_drill_while_passing_validation() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "SIG")
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Test:Conn"
+        (at 2 5)
+        (property "Reference" "J1")
+        (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 1.4) (layers "*.Cu") (net 1 "SIG"))
+        (pad "2" thru_hole circle (at 2 0) (size 1.0 1.0) (drill 1.0) (layers "*.Cu") (net 1 "SIG"))
+        (pad "3" thru_hole oval (at 4 0) (size 1.2 1.6) (drill 1.5) (layers "*.Cu") (net 1 "SIG"))
+        (pad "4" np_thru_hole circle (at 6 0) (size 2.0 2.0) (drill 2.0) (layers "*.Cu"))
+        (pad "5" thru_hole circle (at 8 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+        (pad "6" thru_hole circle (at 10 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+        (pad "7" thru_hole circle (at 12 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+        (pad "8" thru_hole circle (at 14 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+        (pad "9" thru_hole circle (at 16 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+      )
+    )
+    "#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+    assert!(loaded.board.validate().is_ok());
+    // Sequential 1-based PadIds.
+    assert_eq!(loaded.board.pads[0].id, PadId(1));
+    assert_eq!(loaded.board.pads[1].id, PadId(2));
+    // 6 oversized plated THT pads (J1.1, J1.5..J1.9); J1.2 (drill == size), J1.3, and NPTH J1.4 excluded;
+    // sample list capped at 5 names (includes J1.8, omits J1.9).
+    let warn = loaded
+        .warnings
+        .iter()
+        .find(|w| w.contains("plated THT"))
+        .expect("expected summary warning for oversized plated THT pads");
+    assert!(warn.contains("6 plated THT"), "unexpected warning: {warn}");
+    assert!(warn.contains("J1.1") && warn.contains("J1.8"));
+    assert!(!warn.contains("J1.2") && !warn.contains("J1.9"));
+
+    // Clean board with no oversized plated THT pads emits no THT drill warning.
+    let clean = parse_kicad_pcb_str(SAMPLE_KICAD_8, None, &KicadLoadOptions::default()).unwrap();
+    assert!(!clean.warnings.iter().any(|w| w.contains("plated THT")));
+}
+
+#[test]
+fn kicad_pro_edge_cases_min_via_diam_without_drill_named_only_and_annular_override() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "PWR")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (segment (start 2 5) (end 18 5) (width 0.1) (layer "F.Cu") (net 1))
+    )
+    "#;
+
+    // 1. min_via_diameter <= default via_drill (0.30 mm) with min_through_hole_diameter omitted
+    //    must clamp min_via_drill below min_via_diameter and pass Board::validate().
+    let pro_small_via = r#"{"board":{"design_settings":{"rules":{"min_via_diameter":0.25}}}}"#;
+    let loaded_small =
+        parse_kicad_pcb_str(pcb, Some(pro_small_via), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(
+        loaded_small.board.rules.min_via_diameter,
+        Some(Nm::from_mm(0.25))
+    );
+    assert_eq!(
+        loaded_small.board.rules.min_via_drill,
+        Some(Nm::from_mm(0.125))
+    );
+
+    // 2. Named-netclass-only `.kicad_pro` marks RuleSource::KicadPro so copper inference
+    //    does not overwrite global rules.
+    let pro_named_only = r#"{
+        "net_settings": {
+            "classes": [{ "name": "Power", "track_width": 0.5 }],
+            "netclass_assignments": { "PWR": ["Power"] }
+        }
+    }"#;
+    let loaded_named =
+        parse_kicad_pcb_str(pcb, Some(pro_named_only), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded_named.metadata.rule_source, RuleSource::KicadPro);
+    assert_eq!(loaded_named.board.rules.trace_width, Nm::from_um(250));
+    assert_eq!(
+        loaded_named.board.nets[0].trace_width,
+        Some(Nm::from_mm(0.5))
+    );
+
+    // 3. Overriding min_via_annular_ring above (via_diameter - via_drill)/2 raises via_diameter
+    //    so Board::validate() passes cleanly.
+    let mut opts = KicadLoadOptions::default();
+    opts.rules_override.min_via_annular_ring = Some(Nm::from_mm(0.25));
+    let loaded_ar = parse_kicad_pcb_str(pcb, None, &opts).unwrap();
+    assert_eq!(
+        loaded_ar.board.rules.min_via_annular_ring,
+        Some(Nm::from_mm(0.25))
+    );
+    assert_eq!(loaded_ar.board.rules.via_diameter, Nm::from_mm(0.8));
+
+    // 4. `.kicad_pro` min_via_annular_width raises Default via_diameter to `via_drill + 2 * annular`,
+    //    and floor > Default raises target to floor.
+    let pro_annular = r#"{
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_clearance": 0.3,
+                    "min_via_annular_width": 0.2
+                }
+            }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "clearance": 0.2,
+                    "via_diameter": 0.5,
+                    "via_drill": 0.3
+                }
+            ]
+        }
+    }"#;
+    let loaded_ann =
+        parse_kicad_pcb_str(pcb, Some(pro_annular), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded_ann.board.rules.clearance, Nm::from_mm(0.3));
+    assert_eq!(loaded_ann.board.rules.via_diameter, Nm::from_mm(0.7));
+
+    // 5. Wildcard backtracking (`*W*` and `PWR*` match `PWR`; `*X*` and `PWR*X` do not).
+    let pro_glob = r#"{
+        "net_settings": {
+            "classes": [
+                { "name": "Hit", "track_width": 0.45 },
+                { "name": "HitTrailing", "clearance": 0.35 },
+                { "name": "Miss", "clearance": 0.9 }
+            ],
+            "netclass_patterns": [
+                { "pattern": "*W*", "netclass": "Hit" },
+                { "pattern": "PWR*", "netclass": "HitTrailing" },
+                { "pattern": "*X*", "netclass": "Miss" },
+                { "pattern": "PWR*X", "netclass": "Miss" }
+            ]
+        }
+    }"#;
+    let loaded_glob =
+        parse_kicad_pcb_str(pcb, Some(pro_glob), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(
+        loaded_glob.board.nets[0].trace_width,
+        Some(Nm::from_mm(0.45))
+    );
+    assert_eq!(loaded_glob.board.nets[0].clearance, Some(Nm::from_mm(0.35)));
+
+    // 6. Zero values in Default netclass track_width / via_diameter / via_drill are ignored
+    //    (must stay strictly positive; board validates cleanly).
+    let pro_zero_default = r#"{
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "clearance": 0.2,
+                    "track_width": 0.0,
+                    "via_diameter": 0.0,
+                    "via_drill": 0.0
+                }
+            ]
+        }
+    }"#;
+    let loaded_zero =
+        parse_kicad_pcb_str(pcb, Some(pro_zero_default), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded_zero.board.rules.trace_width, Nm::from_um(250));
+    assert_eq!(loaded_zero.board.rules.via_diameter, Nm::from_um(600));
+    assert_eq!(loaded_zero.board.rules.via_drill, Nm::from_um(300));
+
+    // 7. Direct DesignRulesOverride clamping (including single via_diameter override clamping
+    //    imported min_via_annular_ring down to (via_diameter - via_drill) / 2).
+    let mut ov_opts = KicadLoadOptions::default();
+    ov_opts.rules_override.trace_width = Some(Nm::from_mm(0.18));
+    ov_opts.rules_override.via_diameter = Some(Nm::from_mm(0.40));
+    let loaded_ov = parse_kicad_pcb_str(pcb, Some(pro_annular), &ov_opts).unwrap();
+    assert_eq!(loaded_ov.board.rules.trace_width, Nm::from_mm(0.18));
+    assert_eq!(loaded_ov.board.rules.via_diameter, Nm::from_mm(0.40));
+    assert_eq!(loaded_ov.board.rules.via_drill, Nm::from_mm(0.30));
+    assert_eq!(
+        loaded_ov.board.rules.min_via_annular_ring,
+        Some(Nm::from_mm(0.05))
+    );
 }
