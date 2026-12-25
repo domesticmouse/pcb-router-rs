@@ -3,7 +3,7 @@ use std::path::Path;
 
 use pcb_core::{LayerId, Nm, PadShape};
 use pcb_drc::check_drc;
-use pcb_io::{KicadLoadOptions, RuleSource, load_kicad_pcb_file, parse_kicad_pcb_str};
+use pcb_io::{KicadError, KicadLoadOptions, RuleSource, load_kicad_pcb_file, parse_kicad_pcb_str};
 
 const SAMPLE_KICAD_8: &str = r#"(kicad_pcb
   (version 20240108)
@@ -919,4 +919,140 @@ fn kicad_pro_resolves_zero_min_clearance_patterns_kicad6_nets_and_priority_compo
     let legacy = net_by_name("LEGACY_CLK");
     assert_eq!(legacy.trace_width, Some(Nm::from_mm(0.35)));
     assert_eq!(legacy.clearance, None);
+}
+
+#[test]
+fn drops_degenerate_keepouts_and_zone_outlines_with_warnings() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (zone
+        (net 0) (net_name "") (layer "F.Cu") (name "KO_TWO_PTS")
+        (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed))
+        (polygon (pts (xy 1 1) (xy 5 1)))
+      )
+      (zone
+        (net 0) (net_name "") (layer "F.Cu") (name "KO_COLLINEAR")
+        (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed))
+        (polygon (pts (xy 1 2) (xy 3 2) (xy 5 2)))
+      )
+      (zone
+        (net 0) (net_name "") (layer "F.Cu") (name "KO_VALID")
+        (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed))
+        (polygon (pts (xy 2 2) (xy 6 2) (xy 6 6) (xy 2 6)))
+      )
+      (zone
+        (net 1) (net_name "GND") (layer "F.Cu")
+        (polygon (pts (xy 1 1) (xy 5 1)))
+      )
+      (zone
+        (net 1) (net_name "GND") (layer "F.Cu")
+        (polygon (pts (xy 1 3) (xy 4 3) (xy 7 3)))
+      )
+      (zone
+        (net 1) (net_name "GND") (layer "F.Cu")
+        (polygon (pts (xy 10 2) (xy 18 2) (xy 18 8) (xy 10 8)))
+      )
+    )
+    "#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded.board.keepouts.len(), 1);
+    assert_eq!(loaded.board.keepouts[0].name, "KO_VALID");
+    assert_eq!(loaded.board.zones.len(), 1);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("KO_TWO_PTS") && w.contains("degenerate")),
+        "expected warning for 2-pt keepout: {:?}",
+        loaded.warnings
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("KO_COLLINEAR") && w.contains("degenerate")),
+        "expected warning for collinear keepout: {:?}",
+        loaded.warnings
+    );
+    let zone_drop_warnings = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("degenerate zone outline"))
+        .count();
+    assert_eq!(
+        zone_drop_warnings, 2,
+        "expected 2 degenerate zone outline warnings: {:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn enforces_board_validate_postcondition_on_import() {
+    let malformed_pad_pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "SIG")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "Test:Bad"
+        (at 10 5)
+        (property "Reference" "U1")
+        (pad "1" smd rect (at 0 0) (size 0 0) (layers "F.Cu") (net 1 "SIG"))
+      )
+    )
+    "#;
+
+    let err = parse_kicad_pcb_str(malformed_pad_pcb, None, &KicadLoadOptions::default())
+        .expect_err("zero-size pad must fail Board::validate() on import");
+    assert!(
+        matches!(err, KicadError::Validation(_)),
+        "expected KicadError::Validation, got: {err:?}"
+    );
+}
+
+#[test]
+fn warns_on_oversized_plated_tht_drill_while_passing_validation() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "SIG")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "Test:Conn"
+        (at 5 5)
+        (property "Reference" "J1")
+        (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 1.4) (layers "*.Cu") (net 1 "SIG"))
+        (pad "2" thru_hole oval (at 4 0) (size 1.2 1.6) (drill 1.5) (layers "*.Cu") (net 1 "SIG"))
+        (pad "3" np_thru_hole circle (at 8 0) (size 2.0 2.0) (drill 2.0) (layers "*.Cu"))
+      )
+    )
+    "#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+    assert!(loaded.board.validate().is_ok());
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 plated THT") && w.contains("J1.1")),
+        "expected summary warning for oversized plated THT pad J1.1 only (not J1.2 or NPTH J1.3): {:?}",
+        loaded.warnings
+    );
 }

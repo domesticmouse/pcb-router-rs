@@ -12,8 +12,8 @@ use std::fs;
 use std::path::Path;
 
 use pcb_core::{
-    Board, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad, PadId, Point, Polygon, Rect,
-    RoutingSolution, Track, Via, ZoneOutline,
+    Board, BoardValidationError, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad, PadId, PadShape,
+    Point, Polygon, Rect, RoutingSolution, Track, Via, ZoneOutline,
 };
 
 use crate::sexpr::{SExpr, SExprError, children_in, find_child_in, parse_sexpr};
@@ -123,9 +123,14 @@ pub struct LoadedKicadBoard {
 /// Error returned when reading or importing a KiCad board fails.
 #[derive(Clone, Debug)]
 pub enum KicadError {
+    /// Filesystem I/O error while reading a `.kicad_pcb` file.
     Io(String),
+    /// S-expression syntax error while parsing a `.kicad_pcb` file.
     SExpr(SExprError),
+    /// Structural `.kicad_pcb` format error (e.g., missing root `(kicad_pcb ...)`).
     InvalidFormat(String),
+    /// Imported board failed [`Board::validate`] structural invariants.
+    Validation(BoardValidationError),
 }
 
 impl fmt::Display for KicadError {
@@ -134,6 +139,7 @@ impl fmt::Display for KicadError {
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::SExpr(err) => write!(f, "{err}"),
             Self::InvalidFormat(msg) => write!(f, "invalid .kicad_pcb format: {msg}"),
+            Self::Validation(err) => write!(f, "board validation failed: {err}"),
         }
     }
 }
@@ -143,6 +149,12 @@ impl std::error::Error for KicadError {}
 impl From<SExprError> for KicadError {
     fn from(value: SExprError) -> Self {
         Self::SExpr(value)
+    }
+}
+
+impl From<BoardValidationError> for KicadError {
+    fn from(value: BoardValidationError) -> Self {
+        Self::Validation(value)
     }
 }
 
@@ -420,16 +432,14 @@ pub fn parse_kicad_pcb_str(
                 && let Some(pts_expr) = find_child_in(poly_expr, "pts")
             {
                 let pts = parse_pts_mm(pts_expr, arc_tol);
-                if pts.len() >= 3 {
-                    for l in &layers {
-                        if zone_layer_set.contains(l.id) {
-                            raw_zone_outlines.push(RawZoneOutline {
-                                net,
-                                layer: l.id,
-                                pts: pts.clone(),
-                                clearance_mm,
-                            });
-                        }
+                for l in &layers {
+                    if zone_layer_set.contains(l.id) {
+                        raw_zone_outlines.push(RawZoneOutline {
+                            net,
+                            layer: l.id,
+                            pts: pts.clone(),
+                            clearance_mm,
+                        });
                     }
                 }
             }
@@ -549,50 +559,95 @@ pub fn parse_kicad_pcb_str(
     }
 
     // 5. Convert pads, keepouts, zones, tracks, and vias to canonical `Nm`.
+    let mut oversized_tht_count = 0usize;
+    let mut oversized_tht_samples: Vec<String> = Vec::new();
     let pads: Vec<Pad> = raw_pads
         .into_iter()
         .enumerate()
-        .map(|(i, rp)| Pad {
-            id: PadId(i as u32 + 1),
-            name: rp.name,
-            position: map_pt(rp.pos),
-            shape: rp.shape,
-            rotation_mdeg: rp.rotation_mdeg,
-            layers: rp.layers,
-            net: rp.net,
-            drill: rp.drill,
+        .map(|(i, rp)| {
+            if rp.is_plated_tht
+                && let Some(drill) = rp.drill
+            {
+                let max_pad_dim = match rp.shape {
+                    PadShape::Circle { diameter } => diameter,
+                    PadShape::Rect { width, height }
+                    | PadShape::Oval { width, height }
+                    | PadShape::RoundRect { width, height, .. } => width.max(height),
+                };
+                if drill > max_pad_dim {
+                    oversized_tht_count += 1;
+                    if oversized_tht_samples.len() < 5 {
+                        oversized_tht_samples.push(rp.name.clone());
+                    }
+                }
+            }
+            Pad {
+                id: PadId(i as u32 + 1),
+                name: rp.name,
+                position: map_pt(rp.pos),
+                shape: rp.shape,
+                rotation_mdeg: rp.rotation_mdeg,
+                layers: rp.layers,
+                net: rp.net,
+                drill: rp.drill,
+            }
         })
         .collect();
+    if oversized_tht_count > 0 {
+        warnings.push(format!(
+            "{oversized_tht_count} plated THT pad(s) have drill diameter larger than pad size (e.g. {})",
+            oversized_tht_samples.join(", ")
+        ));
+    }
 
-    let keepouts: Vec<Keepout> = raw_keepouts
-        .into_iter()
-        .filter_map(|rk| {
-            let poly = Polygon::new(rk.pts.into_iter().map(&map_pt).collect());
-            let rect = poly.bbox()?;
-            let polygon = if poly.is_axis_aligned_rect(2_000).is_some() {
-                None
-            } else {
-                Some(poly)
-            };
-            Some(Keepout {
-                name: rk.name,
-                rect,
-                polygon,
-                layers: rk.layers,
-                restrictions: rk.restrictions,
-            })
-        })
-        .collect();
+    let mut keepouts: Vec<Keepout> = Vec::with_capacity(raw_keepouts.len());
+    for rk in raw_keepouts {
+        let poly = Polygon::new(rk.pts.into_iter().map(&map_pt).collect());
+        let is_degenerate = poly.vertices.len() < 3 || poly.twice_signed_area_i128() == 0;
+        let rect = poly.bbox();
+        let has_positive_rect = rect.is_some_and(|r| r.width() > Nm::ZERO && r.height() > Nm::ZERO);
+        if is_degenerate || !has_positive_rect {
+            warnings.push(format!(
+                "dropped degenerate keepout '{}' (vertices: {})",
+                rk.name,
+                poly.vertices.len()
+            ));
+            continue;
+        }
+        let rect = rect.expect("checked positive rect above");
+        let polygon = if poly.is_axis_aligned_rect(2_000).is_some() {
+            None
+        } else {
+            Some(poly)
+        };
+        keepouts.push(Keepout {
+            name: rk.name,
+            rect,
+            polygon,
+            layers: rk.layers,
+            restrictions: rk.restrictions,
+        });
+    }
 
-    let zones: Vec<ZoneOutline> = raw_zone_outlines
-        .into_iter()
-        .map(|rz| ZoneOutline {
+    let mut zones: Vec<ZoneOutline> = Vec::with_capacity(raw_zone_outlines.len());
+    for rz in raw_zone_outlines {
+        let outline = Polygon::new(rz.pts.into_iter().map(&map_pt).collect());
+        if outline.vertices.len() < 3 || outline.twice_signed_area_i128() == 0 {
+            warnings.push(format!(
+                "dropped degenerate zone outline on {} for {} (vertices: {})",
+                rz.layer,
+                rz.net,
+                outline.vertices.len()
+            ));
+            continue;
+        }
+        zones.push(ZoneOutline {
             net: rz.net,
             layer: rz.layer,
-            outline: Polygon::new(rz.pts.into_iter().map(&map_pt).collect()),
+            outline,
             clearance: Nm::from_mm(rz.clearance_mm),
-        })
-        .collect();
+        });
+    }
 
     let tracks: Vec<Track> = raw_tracks
         .iter()
@@ -680,6 +735,8 @@ pub fn parse_kicad_pcb_str(
             outside_samples.join(", ")
         ));
     }
+
+    board.validate()?;
 
     let reference = RoutingSolution {
         tracks,

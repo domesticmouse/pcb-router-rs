@@ -724,6 +724,8 @@ impl Board {
         if self.layers.is_empty() {
             return Err(BoardValidationError::EmptyLayers);
         }
+        // `LayerId` is a `u8` (0..=255), and `u8::MAX` (255) is the canonical copper layer
+        // count cap so downstream routers can reserve `255` as a sentinel slot if needed.
         if self.layers.len() > u8::MAX as usize {
             return Err(BoardValidationError::TooManyLayers {
                 count: self.layers.len(),
