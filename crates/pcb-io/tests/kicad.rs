@@ -713,3 +713,48 @@ fn via_layers_default_to_stackup_outer_layers_on_four_layer_board() {
     assert_eq!(loaded.reference.vias[1].start_layer, LayerId(1));
     assert_eq!(loaded.reference.vias[1].end_layer, LayerId(3));
 }
+
+#[test]
+fn multi_layer_filled_copper_zone_emits_layers_in_deterministic_order() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (1 "In1.Cu" signal)
+        (2 "In2.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (zone
+        (net 1)
+        (net_name "GND")
+        (layers "*.Cu")
+        (connect_pads (clearance 0.2))
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+        (filled_polygon (layer "B.Cu") (pts (xy 13 1) (xy 16 1) (xy 16 4) (xy 13 4)))
+        (filled_polygon (layer "In1.Cu") (pts (xy 5 1) (xy 8 1) (xy 8 4) (xy 5 4)))
+        (filled_polygon (layer "F.Cu") (pts (xy 1 1) (xy 4 1) (xy 4 4) (xy 1 4)))
+        (filled_polygon (layer "In2.Cu") (pts (xy 9 1) (xy 12 1) (xy 12 4) (xy 9 4)))
+        (filled_polygon (layer "In1.Cu") (pts (xy 5 5) (xy 8 5) (xy 8 8) (xy 5 8)))
+      )
+    )
+    "#;
+
+    let expected_layers = vec![LayerId(0), LayerId(1), LayerId(2), LayerId(3)];
+    let expected_poly_counts = vec![1, 2, 1, 1];
+    for _ in 0..20 {
+        let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+        let actual_layers: Vec<LayerId> = loaded.reference.zones.iter().map(|z| z.layer).collect();
+        let actual_poly_counts: Vec<usize> = loaded
+            .reference
+            .zones
+            .iter()
+            .map(|z| z.polygons.len())
+            .collect();
+        assert_eq!(actual_layers, expected_layers);
+        assert_eq!(actual_poly_counts, expected_poly_counts);
+    }
+}

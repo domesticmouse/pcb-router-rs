@@ -6,7 +6,7 @@ mod rules;
 
 pub use self::geometry::tessellate_arc_mm;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -418,8 +418,8 @@ pub fn parse_kicad_pcb_str(
             }
         }
 
-        // Group filled polygons by layer.
-        let mut fills_by_layer: HashMap<LayerId, Vec<Vec<(f64, f64)>>> = HashMap::new();
+        // Group filled polygons by layer in deterministic stackup order.
+        let mut fills_by_layer: BTreeMap<LayerId, Vec<Vec<(f64, f64)>>> = BTreeMap::new();
         for fp in children_in(zone, "filled_polygon") {
             let fill_layer = find_child_in(fp, "layer")
                 .and_then(|l| l.get(1)?.as_atom())
