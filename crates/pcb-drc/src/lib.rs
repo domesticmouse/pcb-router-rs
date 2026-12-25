@@ -350,8 +350,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
     let mut via_valid: Vec<bool> = vec![false; solution.vias.len()];
 
     // 2. Validate vias: layers, geometry, board edge, keepouts.
-    let top_layer = board.layers.first().map(|l| l.id);
-    let bottom_layer = board.layers.last().map(|l| l.id);
+    let top_layer = board.top_layer();
+    let bottom_layer = board.bottom_layer();
 
     for (vi, via) in solution.vias.iter().enumerate() {
         let label = format!("via#{vi}({})", via.net);
@@ -2743,8 +2743,8 @@ mod tests {
         }
 
         // 2. Vias
-        let top_layer = board.layers.first().map(|l| l.id);
-        let bottom_layer = board.layers.last().map(|l| l.id);
+        let top_layer = board.top_layer();
+        let bottom_layer = board.bottom_layer();
 
         for (vi, via) in solution.vias.iter().enumerate() {
             let label = format!("via#{vi}({})", via.net);

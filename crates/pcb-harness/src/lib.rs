@@ -355,13 +355,16 @@ impl Router for NaiveStraightRouter {
 
     fn route(&self, board: &pcb_core::Board) -> Result<RouteOutput, pcb_core::RouteError> {
         board.validate()?;
+        let top_layer = board
+            .top_layer()
+            .expect("validated board has at least one copper layer");
         let mut sol = RoutingSolution::new();
         for net in &board.nets {
             let pads: Vec<_> = board.pads_on_net(net.id).collect();
             for pair in pads.windows(2) {
                 sol.tracks.push(pcb_core::Track {
                     net: net.id,
-                    layer: pcb_core::LayerId::TOP,
+                    layer: top_layer,
                     start: pair[0].position,
                     end: pair[1].position,
                     width: board.effective_trace_width(net.id),
@@ -735,5 +738,42 @@ mod tests {
         assert_eq!(f_false.metadata.rule_source, RuleSource::Override);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn naive_straight_router_uses_board_top_layer() {
+        let mut b = Board::builder("custom_top", Rect::from_mm(0.0, 0.0, 20.0, 10.0))
+            .custom_layers(vec![
+                pcb_core::Layer::new(LayerId(1), "F.Cu"),
+                pcb_core::Layer::new(LayerId(3), "B.Cu"),
+            ]);
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(16.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(n1),
+        );
+        let board = b.build();
+        assert_eq!(board.top_layer(), Some(LayerId(1)));
+
+        let out = NaiveStraightRouter.route(&board).unwrap();
+        assert_eq!(out.solution.tracks.len(), 1);
+        assert_eq!(out.solution.tracks[0].layer, LayerId(1));
+
+        let report = check_drc(&board, &out.solution);
+        assert!(
+            report.is_clean(),
+            "expected clean DRC on custom stackup, got: {:?}",
+            report.violations
+        );
     }
 }

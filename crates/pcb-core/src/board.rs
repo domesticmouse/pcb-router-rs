@@ -483,6 +483,18 @@ impl Board {
         self.layers.len()
     }
 
+    /// Outermost top copper layer in this board's stackup, if any.
+    #[inline]
+    pub fn top_layer(&self) -> Option<LayerId> {
+        self.layers.first().map(|l| l.id)
+    }
+
+    /// Outermost bottom copper layer in this board's stackup, if any.
+    #[inline]
+    pub fn bottom_layer(&self) -> Option<LayerId> {
+        self.layers.last().map(|l| l.id)
+    }
+
     pub fn net(&self, id: NetId) -> Option<&Net> {
         if let Some(idx) = id.0.checked_sub(1)
             && let Some(net) = self.nets.get(idx as usize).filter(|n| n.id == id)
@@ -2265,5 +2277,36 @@ mod tests {
         assert!(board.contains_point(Point::mm(5.0, 5.0)));
         assert!(!board.contains_point(Point::mm(17.0, 7.0))); // inside cutout
         assert!(!board.contains_point(Point::mm(25.0, 5.0))); // outside outline
+    }
+
+    #[test]
+    fn top_and_bottom_layer_follow_stackup_order() {
+        let outline = Rect::from_mm(0.0, 0.0, 10.0, 10.0);
+
+        let one = Board::builder("one", outline).layers(1).build();
+        assert_eq!(one.top_layer(), Some(LayerId(0)));
+        assert_eq!(one.bottom_layer(), Some(LayerId(0)));
+
+        let two = Board::builder("two", outline).layers(2).build();
+        assert_eq!(two.top_layer(), Some(LayerId::TOP));
+        assert_eq!(two.bottom_layer(), Some(LayerId::BOTTOM));
+
+        let four = Board::builder("four", outline).layers(4).build();
+        assert_eq!(four.top_layer(), Some(LayerId(0)));
+        assert_eq!(four.bottom_layer(), Some(LayerId(3)));
+
+        let custom = Board::builder("custom", outline)
+            .custom_layers(vec![
+                Layer::new(LayerId(1), "F.Cu"),
+                Layer::new(LayerId(4), "In1.Cu"),
+                Layer::new(LayerId(7), "B.Cu"),
+            ])
+            .build();
+        assert_eq!(custom.top_layer(), Some(LayerId(1)));
+        assert_eq!(custom.bottom_layer(), Some(LayerId(7)));
+
+        let empty = Board::builder("empty", outline).layers(0).build();
+        assert_eq!(empty.top_layer(), None);
+        assert_eq!(empty.bottom_layer(), None);
     }
 }

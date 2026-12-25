@@ -12,7 +12,7 @@ use pcb_harness::{
     run_kicad_suite, run_suite, sanitize_path_segment, scenarios, write_reference_svg,
 };
 use pcb_router_grid::GridRouter;
-use pcb_svg::SvgOptions;
+use pcb_svg::{LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, SvgOptions};
 
 const USAGE: &str = "Usage: pcb-bench [--out DIR] [--fixtures DIR | --no-fixtures] [--fixture ID]... [--no-scenarios] [--no-svg] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]";
 
@@ -812,10 +812,10 @@ fn render_dashboard_html(
       </div>
     </div>
     <div class="legend" aria-label="Layer color legend">
-      <span class="swatch"><span class="dot" style="background:#ef4444"></span>F.Cu (L0)</span>
-      <span class="swatch"><span class="dot" style="background:#3b82f6"></span>B.Cu (L1)</span>
-      <span class="swatch"><span class="dot" style="background:#eab308"></span>In1.Cu (L2)</span>
-      <span class="swatch"><span class="dot" style="background:#a855f7"></span>In2.Cu (L3)</span>
+      <span class="swatch"><span class="dot" style="background:{color_top}"></span>F.Cu (Top)</span>
+      <span class="swatch"><span class="dot" style="background:{color_bottom}"></span>B.Cu (Bottom)</span>
+      <span class="swatch"><span class="dot" style="background:{color_in1}"></span>In1.Cu</span>
+      <span class="swatch"><span class="dot" style="background:{color_in2}"></span>In2.Cu</span>
       <span class="swatch"><span class="dot" style="background:#d4a017"></span>THT Pad</span>
       <span class="swatch"><span class="dot" style="background:#e2e8f0"></span>Via</span>
       <span class="swatch"><span class="dot" style="background:#f97316"></span>Keepout</span>
@@ -829,6 +829,10 @@ fn render_dashboard_html(
         git_ref = escape_html(&args.git_ref),
         commit_link = commit_link,
         generated_at = escape_html(generated_at),
+        color_top = LAYER_COLOR_TOP,
+        color_bottom = LAYER_COLOR_BOTTOM,
+        color_in1 = LAYER_COLOR_INNER[0],
+        color_in2 = LAYER_COLOR_INNER[1],
     );
 
     // 1–3. Canonical Scenario Sections (omitted when --no-scenarios is passed)
@@ -1755,5 +1759,23 @@ mod tests {
         let html_with_svg =
             render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
         assert!(html_with_svg.contains(r#"class="svg-btn""#));
+    }
+
+    #[test]
+    fn dashboard_legend_uses_role_based_labels_and_svg_palette() {
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &[], &[], &[]);
+
+        assert!(html.contains(r##"style="background:#ef4444"></span>F.Cu (Top)</span>"##));
+        assert!(html.contains(r##"style="background:#3b82f6"></span>B.Cu (Bottom)</span>"##));
+        assert!(html.contains(r##"style="background:#eab308"></span>In1.Cu</span>"##));
+        assert!(html.contains(r##"style="background:#a855f7"></span>In2.Cu</span>"##));
+        assert!(!html.contains("F.Cu (L0)"));
+        assert!(!html.contains("B.Cu (L1)"));
+        assert!(!html.contains("In1.Cu (L2)"));
+        assert!(!html.contains("In2.Cu (L3)"));
     }
 }
