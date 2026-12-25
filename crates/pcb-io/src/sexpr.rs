@@ -367,54 +367,48 @@ pub fn skip_sexpr<'a>(input: &mut &'a str) -> Result<&'a str, SExprError> {
     let mut rest = full;
     skip_ws_and_comments(&mut rest);
     let expr_start = rest;
-    let Some(ch) = rest.as_bytes().first().copied() else {
+    if rest.is_empty() {
         return Err(SExprError {
             line: 1,
             message: "empty S-expression input".into(),
         });
-    };
+    }
 
-    match ch {
-        b')' => {
+    let mut depth = 0usize;
+    loop {
+        if depth > 0 {
+            skip_ws_and_comments(&mut rest);
+        }
+        let Some(ch) = rest.as_bytes().first().copied() else {
             return Err(SExprError {
-                line: line_number(full, expr_start),
-                message: "unexpected closing ')'".into(),
+                line: line_number(full, rest),
+                message: format!("{depth} unclosed '(' at end of file"),
             });
-        }
-        b'"' => {
-            skip_quoted_string(full, &mut rest)?;
-        }
-        b'(' => {
-            let _ = any::<&str, ContextError>.parse_next(&mut rest);
-            let mut depth = 1usize;
-            while depth > 0 {
-                skip_ws_and_comments(&mut rest);
-                let Some(inner_ch) = rest.as_bytes().first().copied() else {
+        };
+        match ch {
+            b'(' => {
+                let _ = any::<&str, ContextError>.parse_next(&mut rest);
+                depth += 1;
+            }
+            b')' => {
+                if depth == 0 {
                     return Err(SExprError {
                         line: line_number(full, rest),
-                        message: format!("{depth} unclosed '(' at end of file"),
+                        message: "unexpected closing ')'".into(),
                     });
-                };
-                match inner_ch {
-                    b'(' => {
-                        let _ = any::<&str, ContextError>.parse_next(&mut rest);
-                        depth += 1;
-                    }
-                    b')' => {
-                        let _ = any::<&str, ContextError>.parse_next(&mut rest);
-                        depth -= 1;
-                    }
-                    b'"' => {
-                        skip_quoted_string(full, &mut rest)?;
-                    }
-                    _ => {
-                        let _ = parse_bare_atom(&mut rest);
-                    }
                 }
+                let _ = any::<&str, ContextError>.parse_next(&mut rest);
+                depth -= 1;
+            }
+            b'"' => {
+                skip_quoted_string(full, &mut rest)?;
+            }
+            _ => {
+                let _ = parse_bare_atom(&mut rest);
             }
         }
-        _ => {
-            let _ = parse_bare_atom(&mut rest);
+        if depth == 0 {
+            break;
         }
     }
 
