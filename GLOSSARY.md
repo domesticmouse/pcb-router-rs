@@ -72,6 +72,18 @@ _Avoid_: Short (reserved for different-net copper contact)
 
 ### Copper Zones
 
+**Layer Role**:
+The declared stackup purpose of a copper layer — `Signal`, `Power`, `Mixed`, or `Jumper` — indicating whether it is intended for general routing or reserved by default for pours and planes.
+_Avoid_: Layer type, routing class
+
+**Power Layer**:
+A copper layer with a `Power` **Layer Role**, reserved by default for a **Copper Plane** or split power-rail pours rather than general signal routing.
+_Avoid_: Plane layer, inner layer
+
+**Copper Plane**:
+A continuous, single-net **Filled Copper Zone** spanning a board area on a **Power Layer**, uninterrupted by general signal tracks.
+_Avoid_: Ground plane, solid layer
+
 **Zone Outline**:
 The unfilled target boundary and clearance specification on a board declaring where copper may be poured for a net on a copper layer.
 _Avoid_: Filled zone, copper pour, copper island
@@ -79,6 +91,22 @@ _Avoid_: Filled zone, copper pour, copper island
 **Filled Copper Zone**:
 The actual solid copper polygons present on a single copper layer for a net (such as poured planes or **Teardrops**), forming **Electrical Contact** with same-net features and subject to clearance, **Keepout**, and board-edge rules.
 _Avoid_: Zone outline, pour region
+
+**Thermal Relief**:
+A spoke-and-gap connection joining a same-net pad to a surrounding **Filled Copper Zone** through narrow copper bridges that limit heat dissipation during soldering.
+_Avoid_: Thermal pad, wagon wheel, spoked connection
+
+**Anti-Pad**:
+The copper-free clearance void cut out of a **Filled Copper Zone** around a different-net pad, **Through-Via**, or **Non-Plated Through-Hole (NPTH)** barrel.
+_Avoid_: Clearance hole, pad void, knockout
+
+**Dead Copper**:
+An isolated polygon of a **Filled Copper Zone** that has no **Electrical Contact** with any same-net pad, track, or via.
+_Avoid_: Orphan copper, floating island, isolated pour
+
+**Stitching Via**:
+A **Through-Via** placed to form **Electrical Contact** between same-net **Filled Copper Zones** on different copper layers, either to connect isolated islands or to provide low-impedance return paths.
+_Avoid_: Ground via, plane via, tie via
 
 **Teardrop**:
 A tapered **Filled Copper Zone** bridging a pad or via barrel into an adjoining copper track; unlike copper pours, it is governed by track-level **Keepout** restrictions rather than copper-pour **Keepout** restrictions.
