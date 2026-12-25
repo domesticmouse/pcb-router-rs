@@ -572,7 +572,14 @@ pub fn offset_shapes_inward_conservative(
 /// (outer boundary inset by `board.rules.edge_clearance`, minus all interior cutouts
 /// inflated outward by `board.rules.edge_clearance`).
 pub fn board_substrate_inset(board: &Board) -> Result<IntShapes<i64>, PourError> {
-    let edge_clr = board.rules.edge_clearance.0.max(0);
+    board_substrate_inset_by(board, board.rules.edge_clearance.0.max(0))
+}
+
+/// Compute the inward-conservative region inside the board's **Board Substrate** inset by an
+/// arbitrary non-negative Euclidean `margin_nm` (outer boundary eroded by `margin_nm`, minus
+/// all interior cutouts inflated outward by `margin_nm`).
+pub fn board_substrate_inset_by(board: &Board, margin_nm: i64) -> Result<IntShapes<i64>, PourError> {
+    let edge_clr = margin_nm.max(0);
 
     let outer_inset: IntShapes<i64> = if let Some(ref poly) = board.outline_polygon {
         let Some(contour) = polygon_to_ccw_contour(poly) else {
@@ -727,4 +734,235 @@ pub fn thermal_spokes_for_pad(
         // -Y spoke
         make_rect(-half_w, -reach_y, half_w, half_w),
     ]
+}
+
+/// Convert a [`FilledPolygon`] into an `i_overlay` `IntShape<i64>` (index 0 = CCW outer,
+/// indices `1..` = CW interior holes).
+pub fn filled_polygon_to_int_shape(poly: &FilledPolygon) -> Option<IntShape<i64>> {
+    let outer = polygon_to_ccw_contour(&poly.outer)?;
+    let mut shape = Vec::with_capacity(1 + poly.holes.len());
+    shape.push(outer);
+    for hole in &poly.holes {
+        if let Some(mut cw) = polygon_to_ccw_contour(hole) {
+            cw.reverse();
+            shape.push(cw);
+        }
+    }
+    Some(shape)
+}
+
+/// Signed Euclidean distance (in nm) from `pt` to an indexed [`FilledPolygon`]'s boundary:
+/// positive when strictly inside `outer \ union(holes)`, zero on boundary, negative outside.
+///
+/// Uses `IndexedFilledPolygon`'s AABB tree with an expanding search window (`O(log V)`).
+fn signed_distance_to_indexed_poly(
+    pt: Point,
+    indexed: &pcb_core::spatial::IndexedFilledPolygon<'_>,
+    initial_radius_nm: i64,
+    bbox_diag_nm: i64,
+) -> f64 {
+    use std::ops::ControlFlow;
+    use pcb_core::distance::point_to_segment_distance_nm;
+
+    let inside = indexed.contains_point(pt);
+
+    let mut min_dist = f64::INFINITY;
+    let mut radius = initial_radius_nm.max(250_000);
+    let max_radius = bbox_diag_nm.max(radius).saturating_add(1);
+
+    loop {
+        let query = Rect::new(
+            Point::nm(pt.x.0.saturating_sub(radius), pt.y.0.saturating_sub(radius)),
+            Point::nm(pt.x.0.saturating_add(radius), pt.y.0.saturating_add(radius)),
+        );
+        let _ = indexed.query_all_edges_while(query, |edge| {
+            let d = point_to_segment_distance_nm(pt, edge);
+            if d < min_dist {
+                min_dist = d;
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        if min_dist <= (radius as f64) || radius >= max_radius {
+            break;
+        }
+        radius = radius.saturating_mul(2).min(max_radius);
+    }
+
+    if inside { min_dist } else { -min_dist }
+}
+
+/// Find the approximate maximum-margin interior point (pole of inaccessibility) across all
+/// shapes in `shapes`, returning `(point, margin_nm)` with `margin_nm >= 0.0`, or `None` if
+/// `shapes` has no interior.
+///
+/// Uses a deterministic Polylabel-style quadtree search over exact `i64` coordinates backed
+/// by [`IndexedFilledPolygon`](pcb_core::spatial::IndexedFilledPolygon) with `50 µm`
+/// convergence precision.
+pub fn max_margin_interior_point(shapes: &IntShapes<i64>) -> Option<(Point, f64)> {
+    let mut best: Option<(Point, f64)> = None;
+    for shape in shapes {
+        if let Some((pt, margin)) = max_margin_interior_point_for_shape(shape) {
+            let is_better = match best {
+                None => true,
+                Some((bp, bm)) => {
+                    margin > bm + 1.0
+                        || ((margin - bm).abs() <= 1.0 && (pt.x, pt.y) < (bp.x, bp.y))
+                }
+            };
+            if is_better {
+                best = Some((pt, margin));
+            }
+        }
+    }
+    best
+}
+
+fn max_margin_interior_point_for_shape(shape: &IntShape<i64>) -> Option<(Point, f64)> {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    let filled = int_shape_to_filled_polygon(shape)?;
+    let indexed = pcb_core::spatial::IndexedFilledPolygon::new(&filled);
+    let bb = indexed.bbox()?;
+    let min_x = bb.min.x.0;
+    let min_y = bb.min.y.0;
+    let max_x = bb.max.x.0;
+    let max_y = bb.max.y.0;
+
+    let width = max_x.saturating_sub(min_x);
+    let height = max_y.saturating_sub(min_y);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let bbox_diag = ((width as f64).hypot(height as f64).ceil() as i64).max(1);
+
+    let outer = shape.first()?;
+    let mut sum_x: i128 = 0;
+    let mut sum_y: i128 = 0;
+    for p in outer {
+        sum_x += i128::from(p.x);
+        sum_y += i128::from(p.y);
+    }
+
+    #[derive(Copy, Clone)]
+    struct Cell {
+        cx: i64,
+        cy: i64,
+        h: i64,
+        dist: f64,
+        max_dist: f64,
+    }
+
+    impl PartialEq for Cell {
+        fn eq(&self, other: &Self) -> bool {
+            self.cx == other.cx && self.cy == other.cy && self.h == other.h
+        }
+    }
+    impl Eq for Cell {}
+    impl PartialOrd for Cell {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Cell {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.max_dist
+                .total_cmp(&other.max_dist)
+                .then_with(|| other.cx.cmp(&self.cx))
+                .then_with(|| other.cy.cmp(&self.cy))
+        }
+    }
+
+    let make_cell = |cx: i64, cy: i64, h: i64, hint_r: i64| -> Cell {
+        let dist = signed_distance_to_indexed_poly(
+            Point::nm(cx, cy),
+            &indexed,
+            hint_r.max(h.saturating_mul(2)),
+            bbox_diag,
+        );
+        let max_dist = dist + (h as f64) * std::f64::consts::SQRT_2;
+        Cell {
+            cx,
+            cy,
+            h,
+            dist,
+            max_dist,
+        }
+    };
+
+    // Start with bbox center and vertex centroid as initial guesses.
+    let bbox_center = Point::nm(min_x + width / 2, min_y + height / 2);
+    let mut best_pt = bbox_center;
+    let mut best_dist =
+        signed_distance_to_indexed_poly(bbox_center, &indexed, width.min(height) / 2, bbox_diag);
+
+    let centroid = Point::nm(
+        (sum_x / (outer.len() as i128)) as i64,
+        (sum_y / (outer.len() as i128)) as i64,
+    );
+    let centroid_dist =
+        signed_distance_to_indexed_poly(centroid, &indexed, width.min(height) / 2, bbox_diag);
+    if centroid_dist > best_dist {
+        best_pt = centroid;
+        best_dist = centroid_dist;
+    }
+
+    // Seed quadtree with a bounded initial grid covering the bounding box (at most ~64 cells).
+    let cell_size = width.min(height).max(width.max(height) / 8).max(4);
+    let half = (cell_size / 2).max(1);
+    let mut heap = BinaryHeap::new();
+
+    let mut x = min_x;
+    while x < max_x {
+        let mut y = min_y;
+        while y < max_y {
+            let hint_r = (best_dist.max(0.0) as i64).max(half);
+            let cell = make_cell(x.saturating_add(half), y.saturating_add(half), half, hint_r);
+            if cell.dist > best_dist {
+                best_dist = cell.dist;
+                best_pt = Point::nm(cell.cx, cell.cy);
+            }
+            heap.push(cell);
+            y = y.saturating_add(cell_size);
+        }
+        x = x.saturating_add(cell_size);
+    }
+
+    const PRECISION_NM: f64 = 50_000.0; // 50 um
+    const MAX_POPS: usize = 400;
+    let mut pops = 0usize;
+
+    while let Some(cell) = heap.pop() {
+        if cell.max_dist - best_dist <= PRECISION_NM || pops >= MAX_POPS {
+            break;
+        }
+        pops += 1;
+
+        let nh = cell.h / 2;
+        if nh == 0 {
+            continue;
+        }
+        let hint_r = (best_dist.max(0.0) as i64).max(nh.saturating_mul(2));
+        for &(dx, dy) in &[(-nh, -nh), (nh, -nh), (-nh, nh), (nh, nh)] {
+            let child = make_cell(
+                cell.cx.saturating_add(dx),
+                cell.cy.saturating_add(dy),
+                nh,
+                hint_r,
+            );
+            if child.dist > best_dist {
+                best_dist = child.dist;
+                best_pt = Point::nm(child.cx, child.cy);
+            }
+            if child.max_dist - best_dist > PRECISION_NM {
+                heap.push(child);
+            }
+        }
+    }
+
+    if best_dist > 0.0 {
+        Some((best_pt, best_dist))
+    } else {
+        None
+    }
 }

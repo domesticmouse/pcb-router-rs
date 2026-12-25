@@ -115,6 +115,11 @@ dependencies = [
  "i_overlay",
  "pcb-core",
  "pcb-drc",
+ "pcb-harness",
+ "pcb-io",
+ "pcb-router-grid",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -9,15 +9,26 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod config;
 mod connectivity;
 mod filler;
 pub mod geom;
+mod pipeline;
+mod recovery;
+mod stitch;
 
 use std::fmt;
 
 use pcb_core::{Board, FilledPolygon, FilledZone, LayerId, NetId, RoutingSolution};
 
+pub use crate::config::{
+    DEFAULT_ISLAND_STITCH_SPACING_NM, DEFAULT_MAX_RECOVERY_ITERATIONS,
+    DEFAULT_MIN_RESCUE_ISLAND_AREA_NM2, DEFAULT_RETURN_PATH_MAX_DISTANCE_NM,
+    DEFAULT_STITCH_GRID_PITCH_NM, DEFAULT_VIA_FENCE_SPACING_NM, EmiStitchingConfig, GridPattern,
+    PourPipelineConfig, ReturnPathStitchConfig, StitchGridConfig, ViaFenceConfig,
+};
 pub use crate::filler::fill_zones;
+pub use crate::pipeline::{PostPourRouter, PourPipeline};
 
 /// Errors returned when pouring a board's **Zone Outlines**.
 #[derive(Clone, Debug, PartialEq, Eq)]

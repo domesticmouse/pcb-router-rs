@@ -11,8 +11,8 @@ use pcb_core::{
 
 use crate::grid::{Cell, GridEngine, GridGeom, NetRoute, ResolvedPadEntry, net_bbox_perimeter};
 use crate::seed::{
-    FixedTrackOverride, SeededComponent, build_net_components, filled_polygon_contains_point,
-    resolve_layer_index, resolve_via_span_indices,
+    FixedTrackOverride, SeededComponent, build_net_components, resolve_layer_index,
+    resolve_via_span_indices,
 };
 
 /// Contact tolerance (10 nm) matching `pcb_drc::connectivity::CONTACT_EPS_NM` for
@@ -795,46 +795,58 @@ impl<'a> GridEngine<'a> {
             }
         }
 
-        // 3. Plane Trunks (stamp legal drop-via cells `(x, y, trunk_l)` inside `trunk.polygons`).
+        // 3. Plane Trunks (stamp legal drop-via cells, plus track-reachable cells on non-Power
+        //    layers, `(x, y, trunk_l)` inside `trunk.polygons`).
         let allow_bb = self.board.rules.allow_blind_buried_vias;
         let nl = self.geom.nl;
+        let mut trunk_cells: Vec<usize> = Vec::new();
         for &ti in &comp.trunk_indices {
             let trunk_l = self.plane_trunks[ti].layer_idx;
-            let poly_count = self.plane_trunks[ti].trunk.polygons.len();
-            for pi in 0..poly_count {
-                let Some(bbox) = self.plane_trunks[ti].trunk.polygons[pi].bbox() else {
+            let trunk_track_allowed = !self.layer_track_disallowed[trunk_l as usize];
+            let active_w = self.board.effective_trace_width(self.plane_trunks[ti].trunk.net);
+            for poly in &self.plane_trunks[ti].trunk.polygons {
+                if !poly.is_valid() {
+                    continue;
+                }
+                let indexed = pcb_core::spatial::IndexedFilledPolygon::new(poly);
+                let Some(bbox) = indexed.bbox() else {
                     continue;
                 };
                 let (x0, x1, y0, y1) = self.geom.bbox_cell_range(bbox, 0.0);
                 for y in y0..=y1 {
                     for x in x0..=x1 {
-                        let pt = self.cell_point(x, y);
-                        if !filled_polygon_contains_point(
-                            &self.plane_trunks[ti].trunk.polygons[pi],
-                            pt,
-                        ) {
-                            continue;
-                        }
+                        let id = self.idx(x, y, trunk_l);
                         let via_ok = if allow_bb {
-                            let id = self.idx(x, y, trunk_l);
                             !self.is_static_via_blocked(id)
                                 && !self.pad_obstacles.is_via_blocked(id)
                                 && !self.fixed_copper.is_via_blocked(id)
                         } else {
                             (0..nl).all(|sl| {
-                                let id = self.idx(x, y, sl);
-                                !self.is_static_via_blocked(id)
-                                    && !self.pad_obstacles.is_via_blocked(id)
-                                    && !self.fixed_copper.is_via_blocked(id)
+                                let sid = self.idx(x, y, sl);
+                                !self.is_static_via_blocked(sid)
+                                    && !self.pad_obstacles.is_via_blocked(sid)
+                                    && !self.fixed_copper.is_via_blocked(sid)
                             })
                         };
-                        if via_ok {
-                            let id = self.idx(x, y, trunk_l);
-                            self.stamp_tree_cell(id, tree_epoch, tree_bboxes);
+                        let track_ok = trunk_track_allowed
+                            && !self.is_track_cell_statically_blocked(x, y, trunk_l, id, active_w)
+                            && !self.pad_obstacles.is_track_blocked(id, None)
+                            && !self.fixed_copper.is_track_blocked(id, None);
+                        if !via_ok && !track_ok {
+                            continue;
+                        }
+                        let pt = self.cell_point(x, y);
+                        if indexed.outer().contains_point(pt)
+                            && !indexed.holes().iter().any(|h| h.contains_point(pt))
+                        {
+                            trunk_cells.push(id);
                         }
                     }
                 }
             }
+        }
+        for id in trunk_cells {
+            self.stamp_tree_cell(id, tree_epoch, tree_bboxes);
         }
     }
 

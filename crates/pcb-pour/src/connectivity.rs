@@ -553,3 +553,279 @@ pub(crate) fn extract_and_prune_dead_copper(
 
     PourResult { zones, dead_copper }
 }
+
+/// Reference to a single copper island (live poured polygon or pruned **Dead Copper** island)
+/// belonging to a net on a specific copper layer.
+pub(crate) struct NetIslandRef<'a> {
+    pub(crate) layer: LayerId,
+    pub(crate) polygon: &'a FilledPolygon,
+    pub(crate) area_nm2: u128,
+}
+
+/// Result of multi-layer electrical connectivity analysis for a single net across its pads,
+/// tracks, vias, and copper islands.
+pub(crate) struct NetComponentAnalysis {
+    /// Compact component ID (`0..component_count`) for each same-net pad (in `board.pads` order).
+    pub(crate) pad_comp: Vec<usize>,
+    /// Compact component ID (`0..component_count`) for each island in the input `islands` slice.
+    pub(crate) island_comp: Vec<usize>,
+    /// Whether each component (`0..component_count`) contains at least one same-net pad.
+    pub(crate) comp_has_pad: Vec<bool>,
+    /// Number of distinct components (`>= 0`).
+    pub(crate) component_count: usize,
+    /// Number of distinct pad-bearing components.
+    pub(crate) pad_bearing_count: usize,
+}
+
+/// Analyze multi-layer **Electrical Contact** for `net_id` across its pads, tracks, vias,
+/// and `islands` (using the exact same `CONTACT_EPS_NM` contact rules as `pcb-drc`).
+pub(crate) fn analyze_net_components(
+    board: &Board,
+    net_id: NetId,
+    tracks: &[Track],
+    vias: &[Via],
+    islands: &[NetIslandRef<'_>],
+) -> NetComponentAnalysis {
+    let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
+    let layer_ids: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
+
+    let pads: Vec<&Pad> = board
+        .pads
+        .iter()
+        .filter(|p| p.net == Some(net_id))
+        .collect();
+    let net_tracks: Vec<&Track> = tracks.iter().filter(|t| t.net == net_id).collect();
+    let net_vias: Vec<&Via> = vias.iter().filter(|v| v.net == net_id).collect();
+
+    let pad_bboxes: Vec<Rect> = pads.iter().map(|p| pad_connectivity_bbox(p, eps)).collect();
+    let track_bboxes: Vec<Rect> = net_tracks
+        .iter()
+        .map(|t| Rect::new(t.start, t.end).expand(Nm(t.width.half().0 + eps.0 + 1)))
+        .collect();
+    let via_bboxes: Vec<Rect> = net_vias
+        .iter()
+        .map(|v| {
+            let size = v.diameter.max(v.drill);
+            Rect::from_center_size(v.position, size, size).expand(eps)
+        })
+        .collect();
+
+    let indexed_islands: Vec<(Option<IndexedFilledPolygon<'_>>, Option<Rect>)> = islands
+        .iter()
+        .map(|isl| {
+            if isl.polygon.is_valid() {
+                let idx = IndexedFilledPolygon::new(isl.polygon);
+                let bb = idx.bbox().map(|r| r.expand(eps));
+                (Some(idx), bb)
+            } else {
+                (None, None)
+            }
+        })
+        .collect();
+
+    let p_off = 0usize;
+    let t_off = pads.len();
+    let v_off = t_off + net_tracks.len();
+    let z_off = v_off + net_vias.len();
+    let total = z_off + islands.len();
+    let mut uf = UnionFind::new(total);
+
+    let pad_tree = AabbTree::build(
+        pad_bboxes
+            .iter()
+            .enumerate()
+            .map(|(i, &bbox)| AabbEntry {
+                bbox,
+                index: i as u32,
+            })
+            .collect(),
+    );
+    let track_tree = AabbTree::build(
+        track_bboxes
+            .iter()
+            .enumerate()
+            .map(|(i, &bbox)| AabbEntry {
+                bbox,
+                index: i as u32,
+            })
+            .collect(),
+    );
+    let via_tree = AabbTree::build(
+        via_bboxes
+            .iter()
+            .enumerate()
+            .map(|(i, &bbox)| AabbEntry {
+                bbox,
+                index: i as u32,
+            })
+            .collect(),
+    );
+    let zone_tree = AabbTree::build(
+        indexed_islands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, bb))| {
+                bb.map(|bbox| AabbEntry {
+                    bbox,
+                    index: i as u32,
+                })
+            })
+            .collect(),
+    );
+
+    // Pad <-> Pad, Track, Via, Island
+    for (i, &pa) in pads.iter().enumerate() {
+        let abb = pad_bboxes[i];
+        pad_tree.query(abb, |j_u32| {
+            let j = j_u32 as usize;
+            if j > i
+                && uf.find(p_off + i) != uf.find(p_off + j)
+                && pad_touches_pad(pa, abb, pads[j], pad_bboxes[j], &layer_ids)
+            {
+                uf.union(p_off + i, p_off + j);
+            }
+        });
+        track_tree.query(abb, |ti_u32| {
+            let ti = ti_u32 as usize;
+            if uf.find(p_off + i) != uf.find(t_off + ti)
+                && pad_touches_track(pa, abb, net_tracks[ti], track_bboxes[ti])
+            {
+                uf.union(p_off + i, t_off + ti);
+            }
+        });
+        via_tree.query(abb, |vi_u32| {
+            let vi = vi_u32 as usize;
+            if uf.find(p_off + i) != uf.find(v_off + vi)
+                && pad_touches_via(pa, abb, net_vias[vi], via_bboxes[vi], &layer_ids)
+            {
+                uf.union(p_off + i, v_off + vi);
+            }
+        });
+        zone_tree.query(abb, |zi_u32| {
+            let zi = zi_u32 as usize;
+            if uf.find(p_off + i) != uf.find(z_off + zi)
+                && let (Some(idx), Some(zbb)) = &indexed_islands[zi]
+                && pad_touches_zone_poly(pa, abb, islands[zi].layer, idx, *zbb)
+            {
+                uf.union(p_off + i, z_off + zi);
+            }
+        });
+    }
+
+    // Track <-> Track, Via, Island
+    for (i, &ta) in net_tracks.iter().enumerate() {
+        let abb = track_bboxes[i];
+        track_tree.query(abb, |j_u32| {
+            let j = j_u32 as usize;
+            if j > i
+                && uf.find(t_off + i) != uf.find(t_off + j)
+                && track_touches_track(ta, abb, net_tracks[j], track_bboxes[j])
+            {
+                uf.union(t_off + i, t_off + j);
+            }
+        });
+        via_tree.query(abb, |vi_u32| {
+            let vi = vi_u32 as usize;
+            if uf.find(t_off + i) != uf.find(v_off + vi)
+                && track_touches_via(ta, abb, net_vias[vi], via_bboxes[vi])
+            {
+                uf.union(t_off + i, v_off + vi);
+            }
+        });
+        zone_tree.query(abb, |zi_u32| {
+            let zi = zi_u32 as usize;
+            if uf.find(t_off + i) != uf.find(z_off + zi)
+                && let (Some(idx), Some(zbb)) = &indexed_islands[zi]
+                && track_touches_zone_poly(ta, abb, islands[zi].layer, idx, *zbb)
+            {
+                uf.union(t_off + i, z_off + zi);
+            }
+        });
+    }
+
+    // Via <-> Via, Island
+    for (i, &va) in net_vias.iter().enumerate() {
+        let abb = via_bboxes[i];
+        via_tree.query(abb, |j_u32| {
+            let j = j_u32 as usize;
+            if j > i
+                && uf.find(v_off + i) != uf.find(v_off + j)
+                && via_touches_via(va, abb, net_vias[j], via_bboxes[j], &layer_ids)
+            {
+                uf.union(v_off + i, v_off + j);
+            }
+        });
+        zone_tree.query(abb, |zi_u32| {
+            let zi = zi_u32 as usize;
+            if uf.find(v_off + i) != uf.find(z_off + zi)
+                && let (Some(idx), Some(zbb)) = &indexed_islands[zi]
+                && via_touches_zone_poly(va, abb, islands[zi].layer, idx, *zbb)
+            {
+                uf.union(v_off + i, z_off + zi);
+            }
+        });
+    }
+
+    // Island <-> Island (same layer)
+    for (i, (idx_a, bb_a)) in indexed_islands.iter().enumerate() {
+        let (Some(idx_a), Some(bb_a)) = (idx_a, bb_a) else {
+            continue;
+        };
+        zone_tree.query(*bb_a, |j_u32| {
+            let j = j_u32 as usize;
+            if j > i
+                && uf.find(z_off + i) != uf.find(z_off + j)
+                && islands[i].layer == islands[j].layer
+                && let (Some(idx_b), Some(bb_b)) = &indexed_islands[j]
+                && bb_a.intersects(*bb_b)
+                && indexed_filled_polygons_within_distance_nm(idx_a, idx_b, CONTACT_EPS_NM)
+            {
+                uf.union(z_off + i, z_off + j);
+            }
+        });
+    }
+
+    // Assign compact component IDs to all roots referenced by pads or islands.
+    let mut root_to_comp: Vec<Option<usize>> = vec![None; total];
+    let mut comp_has_pad: Vec<bool> = Vec::new();
+    let mut pad_comp = Vec::with_capacity(pads.len());
+
+    for i in 0..pads.len() {
+        let r = uf.find(p_off + i);
+        let cid = if let Some(cid) = root_to_comp[r] {
+            comp_has_pad[cid] = true;
+            cid
+        } else {
+            let cid = comp_has_pad.len();
+            root_to_comp[r] = Some(cid);
+            comp_has_pad.push(true);
+            cid
+        };
+        pad_comp.push(cid);
+    }
+
+    let mut island_comp = Vec::with_capacity(islands.len());
+    for i in 0..islands.len() {
+        let r = uf.find(z_off + i);
+        let cid = if let Some(cid) = root_to_comp[r] {
+            cid
+        } else {
+            let cid = comp_has_pad.len();
+            root_to_comp[r] = Some(cid);
+            comp_has_pad.push(false);
+            cid
+        };
+        island_comp.push(cid);
+    }
+
+    let component_count = comp_has_pad.len();
+    let pad_bearing_count = comp_has_pad.iter().filter(|&&has| has).count();
+
+    NetComponentAnalysis {
+        pad_comp,
+        island_comp,
+        comp_has_pad,
+        component_count,
+        pad_bearing_count,
+    }
+}
