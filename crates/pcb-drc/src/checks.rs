@@ -138,10 +138,12 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
         via_valid[vi] = true;
 
-        let min_annular = (board.rules.via_diameter.0 - board.rules.via_drill.0) / 2;
+        let min_via_diam = board.rules.effective_min_via_diameter();
+        let min_via_drill = board.rules.effective_min_via_drill();
+        let min_annular = board.rules.effective_min_via_annular_ring().0;
         let actual_annular = (via.diameter.0 - via.drill.0) / 2;
-        if via.diameter < board.rules.via_diameter
-            || via.drill < board.rules.via_drill
+        if via.diameter < min_via_diam
+            || via.drill < min_via_drill
             || via.drill >= via.diameter
             || actual_annular < min_annular
         {
@@ -149,8 +151,8 @@ pub(crate) fn check_tracks_vias_and_pads(
                 "diameter {} / drill {} violates rules (min diam {}, min drill {}, min annular {:.3}mm)",
                 via.diameter,
                 via.drill,
-                board.rules.via_diameter,
-                board.rules.via_drill,
+                min_via_diam,
+                min_via_drill,
                 min_annular as f64 / 1e6
             );
             violations.push(DrcViolation {

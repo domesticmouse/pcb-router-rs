@@ -54,12 +54,29 @@ impl fmt::Display for RuleSource {
 /// Optional per-rule overrides when loading a KiCad board.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesignRulesOverride {
+    /// Preferred **Routing Target** trace width override.
     pub trace_width: Option<Nm>,
+    /// Default **Edge-to-Edge Clearance** override.
     pub clearance: Option<Nm>,
+    /// Preferred **Routing Target** via outer diameter override.
     pub via_diameter: Option<Nm>,
+    /// Preferred **Routing Target** via drill diameter override.
     pub via_drill: Option<Nm>,
+    /// Hard minimum **Signed Board Margin** override.
     pub edge_clearance: Option<Nm>,
+    /// Optional **DRC Floor** minimum trace width override.
+    pub min_trace_width: Option<Nm>,
+    /// Optional **DRC Floor** minimum copper-to-copper **Edge-to-Edge Clearance** override.
+    pub min_clearance: Option<Nm>,
+    /// Optional **DRC Floor** minimum via outer diameter override.
+    pub min_via_diameter: Option<Nm>,
+    /// Optional **DRC Floor** minimum via drill diameter override.
+    pub min_via_drill: Option<Nm>,
+    /// Optional **DRC Floor** minimum via annular ring override.
+    pub min_via_annular_ring: Option<Nm>,
+    /// Override for allowing vias inside same-net SMD pads.
     pub allow_via_in_pad: Option<bool>,
+    /// Override for allowing **Blind/Buried Vias**.
     pub allow_blind_buried_vias: Option<bool>,
 }
 

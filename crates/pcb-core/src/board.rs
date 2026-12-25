@@ -51,7 +51,11 @@ impl LayerSet {
 pub struct Net {
     pub id: NetId,
     pub name: String,
+    /// Preferred **Routing Target** trace width for this net.
     pub trace_width: Option<Nm>,
+    /// Optional per-net **DRC Floor** minimum trace width.
+    pub min_trace_width: Option<Nm>,
+    /// Per-net **Edge-to-Edge Clearance** requirement.
     pub clearance: Option<Nm>,
 }
 
@@ -61,6 +65,7 @@ impl Net {
             id,
             name: name.into(),
             trace_width: None,
+            min_trace_width: None,
             clearance: None,
         }
     }
@@ -233,13 +238,35 @@ pub struct ZoneOutline {
 }
 
 /// Global PCB manufacturing / routing design rules.
+///
+/// Separates preferred **Routing Targets** (`trace_width`, `clearance`,
+/// `via_diameter`, `via_drill`) from hard **DRC Floors** (`min_*`). When any
+/// `min_*` floor is `None`, it falls back to the corresponding routing target
+/// (or `(via_diameter - via_drill) / 2` for annular ring).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DesignRules {
+    /// Preferred **Routing Target** trace width.
     pub trace_width: Nm,
+    /// Default **Edge-to-Edge Clearance** (typically the `"Default"` netclass clearance).
     pub clearance: Nm,
+    /// Preferred **Routing Target** via outer diameter.
     pub via_diameter: Nm,
+    /// Preferred **Routing Target** via drill diameter.
     pub via_drill: Nm,
+    /// Hard minimum **Signed Board Margin** from copper to the board edge or cutouts.
     pub edge_clearance: Nm,
+    /// Hard **DRC Floor** minimum trace width (`None` falls back to `trace_width`).
+    pub min_trace_width: Option<Nm>,
+    /// Hard **DRC Floor** minimum copper-to-copper **Edge-to-Edge Clearance**
+    /// (`None` falls back to `clearance`).
+    pub min_clearance: Option<Nm>,
+    /// Hard **DRC Floor** minimum via outer diameter (`None` falls back to `via_diameter`).
+    pub min_via_diameter: Option<Nm>,
+    /// Hard **DRC Floor** minimum via drill diameter (`None` falls back to `via_drill`).
+    pub min_via_drill: Option<Nm>,
+    /// Hard **DRC Floor** minimum via annular ring (`None` falls back to
+    /// `(via_diameter - via_drill) / 2`).
+    pub min_via_annular_ring: Option<Nm>,
     /// When `false` (default), vias may not overlap same-net SMD pad copper
     /// (enforces dog-bone fanout instead of via-in-pad).
     pub allow_via_in_pad: bool,
@@ -247,6 +274,58 @@ pub struct DesignRules {
     /// the outermost top copper layer to the outermost bottom copper layer;
     /// **Blind/Buried Vias** are disallowed.
     pub allow_blind_buried_vias: bool,
+}
+
+impl DesignRules {
+    /// Effective **DRC Floor** minimum trace width (`min_trace_width.unwrap_or(trace_width)`).
+    #[inline]
+    pub const fn effective_min_trace_width(&self) -> Nm {
+        match self.min_trace_width {
+            Some(v) => v,
+            None => self.trace_width,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum copper-to-copper **Edge-to-Edge Clearance**
+    /// (`min_clearance.unwrap_or(clearance)`).
+    #[inline]
+    pub const fn effective_min_clearance(&self) -> Nm {
+        match self.min_clearance {
+            Some(v) => v,
+            None => self.clearance,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum via outer diameter (`min_via_diameter.unwrap_or(via_diameter)`).
+    #[inline]
+    pub const fn effective_min_via_diameter(&self) -> Nm {
+        match self.min_via_diameter {
+            Some(v) => v,
+            None => self.via_diameter,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum via drill diameter (`min_via_drill.unwrap_or(via_drill)`).
+    #[inline]
+    pub const fn effective_min_via_drill(&self) -> Nm {
+        match self.min_via_drill {
+            Some(v) => v,
+            None => self.via_drill,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum via annular ring (`min_via_annular_ring` or
+    /// `(via_diameter - via_drill) / 2`).
+    #[inline]
+    pub const fn effective_min_via_annular_ring(&self) -> Nm {
+        match self.min_via_annular_ring {
+            Some(v) => v,
+            None => {
+                let diff = self.via_diameter.0 - self.via_drill.0;
+                if diff > 0 { Nm(diff / 2) } else { Nm::ZERO }
+            }
+        }
+    }
 }
 
 impl Default for DesignRules {
@@ -257,6 +336,11 @@ impl Default for DesignRules {
             via_diameter: Nm::from_um(600),   // 0.60 mm
             via_drill: Nm::from_um(300),      // 0.30 mm
             edge_clearance: Nm::from_um(500), // 0.50 mm
+            min_trace_width: None,
+            min_clearance: None,
+            min_via_diameter: None,
+            min_via_drill: None,
+            min_via_annular_ring: None,
             allow_via_in_pad: false,
             allow_blind_buried_vias: false,
         }
@@ -566,27 +650,40 @@ impl Board {
         true
     }
 
-    /// Effective trace width for a net (per-net override or global default).
+    /// Effective **Routing Target** trace width for a net (per-net override or global default).
     pub fn effective_trace_width(&self, id: NetId) -> Nm {
         self.net(id)
             .and_then(|n| n.trace_width)
             .unwrap_or(self.rules.trace_width)
     }
 
-    /// Effective clearance between two nets (maximum of global and per-net rules).
+    /// Effective **DRC Floor** minimum trace width for a net, resolved in three tiers:
+    /// `net.min_trace_width` -> `rules.min_trace_width` -> `net.trace_width.unwrap_or(rules.trace_width)`.
+    pub fn effective_min_trace_width(&self, id: NetId) -> Nm {
+        match self.net(id) {
+            Some(net) => net
+                .min_trace_width
+                .or(self.rules.min_trace_width)
+                .or(net.trace_width)
+                .unwrap_or(self.rules.trace_width),
+            None => self.rules.effective_min_trace_width(),
+        }
+    }
+
+    /// Effective **Edge-to-Edge Clearance** between two nets:
+    /// `max(effective_min_clearance, net_a_or_default, net_b_or_default)`.
+    ///
+    /// Tighter named netclasses at or above `rules.effective_min_clearance()` are
+    /// honored when both nets specify tighter clearances, while `None` (unconnected
+    /// or default-class copper) uses `rules.clearance`.
     pub fn effective_clearance(&self, a: Option<NetId>, b: Option<NetId>) -> Nm {
-        let mut c = self.rules.clearance;
-        if let Some(id) = a
-            && let Some(nc) = self.net(id).and_then(|n| n.clearance)
-        {
-            c = c.max(nc);
-        }
-        if let Some(id) = b
-            && let Some(nc) = self.net(id).and_then(|n| n.clearance)
-        {
-            c = c.max(nc);
-        }
-        c
+        let floor = self.rules.effective_min_clearance();
+        let net_clr = |id: Option<NetId>| {
+            id.and_then(|nid| self.net(nid))
+                .and_then(|n| n.clearance)
+                .unwrap_or(self.rules.clearance)
+        };
+        floor.max(net_clr(a)).max(net_clr(b))
     }
 
     /// Validate structural invariants on the board before routing.
@@ -678,7 +775,7 @@ impl Board {
             validate_polygon(cutout, || format!("cutout[{i}]"))?;
         }
 
-        // 3. Global design rules.
+        // 3. Global design rules (Routing Targets + DRC Floors).
         if self.rules.trace_width <= Nm::ZERO {
             return Err(BoardValidationError::InvalidDesignRule {
                 field: "trace_width",
@@ -715,6 +812,63 @@ impl Board {
                 value: self.rules.edge_clearance,
             });
         }
+        // DRC Floors: min_* must be within bounds and <= their corresponding Routing Target.
+        if let Some(min_tw) = self.rules.min_trace_width
+            && (min_tw < Nm::ZERO || min_tw > self.rules.trace_width)
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_trace_width",
+                value: min_tw,
+            });
+        }
+        if let Some(min_clr) = self.rules.min_clearance
+            && (min_clr < Nm::ZERO || min_clr > self.rules.clearance)
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_clearance",
+                value: min_clr,
+            });
+        }
+        if let Some(min_vd) = self.rules.min_via_diameter
+            && (min_vd <= Nm::ZERO || min_vd > self.rules.via_diameter)
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_diameter",
+                value: min_vd,
+            });
+        }
+        if let Some(min_vdr) = self.rules.min_via_drill
+            && (min_vdr <= Nm::ZERO || min_vdr > self.rules.via_drill)
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_drill",
+                value: min_vdr,
+            });
+        }
+        let eff_min_vd = self.rules.effective_min_via_diameter();
+        let eff_min_vdr = self.rules.effective_min_via_drill();
+        if eff_min_vdr >= eff_min_vd {
+            return Err(BoardValidationError::ViaDrillNotSmallerThanDiameter {
+                via_drill: eff_min_vdr,
+                via_diameter: eff_min_vd,
+            });
+        }
+        if let Some(min_ar) = self.rules.min_via_annular_ring
+            && min_ar < Nm::ZERO
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_annular_ring",
+                value: min_ar,
+            });
+        }
+        let target_annular = Nm((self.rules.via_diameter.0 - self.rules.via_drill.0) / 2);
+        let eff_min_ar = self.rules.effective_min_via_annular_ring();
+        if target_annular < eff_min_ar {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_annular_ring",
+                value: eff_min_ar,
+            });
+        }
 
         // 4. Nets: unique NetId and valid per-net rule overrides.
         let mut net_ids = HashSet::with_capacity(self.nets.len());
@@ -730,6 +884,17 @@ impl Board {
                     net_name: net.name.clone(),
                     field: "trace_width",
                     value: w,
+                });
+            }
+            let net_target_width = net.trace_width.unwrap_or(self.rules.trace_width);
+            if let Some(min_w) = net.min_trace_width
+                && (min_w < Nm::ZERO || min_w > net_target_width)
+            {
+                return Err(BoardValidationError::InvalidNetRule {
+                    net: net.id,
+                    net_name: net.name.clone(),
+                    field: "min_trace_width",
+                    value: min_w,
                 });
             }
             if let Some(c) = net.clearance
@@ -1065,6 +1230,7 @@ impl BoardBuilder {
             id,
             name: name.into(),
             trace_width,
+            min_trace_width: None,
             clearance,
         });
         id
@@ -2438,5 +2604,227 @@ mod tests {
             .any()
         );
         assert!(KeepoutRestrictions::ALL.any());
+    }
+
+    #[test]
+    fn drc_floor_helpers_and_three_tier_width_and_tighter_clearance() {
+        let mut b = Board::builder("floors", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n_default = b.add_net("DEFAULT_NET");
+        let n_power = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.5)), Some(Nm::from_mm(0.3)));
+        let n_tight_a = b.add_net_with_rules("TIGHT_A", None, Some(Nm::from_mm(0.12)));
+        let n_tight_b = b.add_net_with_rules("TIGHT_B", None, Some(Nm::from_mm(0.15)));
+        let n_below_floor = b.add_net_with_rules("BELOW", None, Some(Nm::from_mm(0.05)));
+        let mut board = b.build();
+
+        // With floors unset (None), effective floors equal Routing Targets.
+        assert_eq!(board.rules.effective_min_trace_width(), Nm::from_um(250));
+        assert_eq!(board.rules.effective_min_clearance(), Nm::from_um(200));
+        assert_eq!(board.rules.effective_min_via_diameter(), Nm::from_um(600));
+        assert_eq!(board.rules.effective_min_via_drill(), Nm::from_um(300));
+        assert_eq!(
+            board.rules.effective_min_via_annular_ring(),
+            Nm::from_um(150)
+        );
+        assert_eq!(board.effective_min_trace_width(n_default), Nm::from_um(250));
+        assert_eq!(board.effective_min_trace_width(n_power), Nm::from_mm(0.5));
+        assert_eq!(
+            board.effective_min_trace_width(NetId(999)),
+            Nm::from_um(250)
+        );
+        // Tighter netclass is clamped to global clearance when min_clearance is None.
+        assert_eq!(
+            board.effective_clearance(Some(n_tight_a), Some(n_tight_b)),
+            Nm::from_um(200)
+        );
+
+        // Set explicit DRC Floors below Routing Targets.
+        board.rules.min_trace_width = Some(Nm::from_mm(0.15));
+        board.rules.min_clearance = Some(Nm::from_mm(0.10));
+        board.rules.min_via_diameter = Some(Nm::from_mm(0.45));
+        board.rules.min_via_drill = Some(Nm::from_mm(0.20));
+        board.rules.min_via_annular_ring = Some(Nm::from_mm(0.10));
+        assert!(board.validate().is_ok());
+
+        // Tier 2: rules.min_trace_width applies when net.min_trace_width is None,
+        // even when net.trace_width is wider (KiCad Opt target vs Min floor).
+        assert_eq!(
+            board.effective_min_trace_width(n_default),
+            Nm::from_mm(0.15)
+        );
+        assert_eq!(board.effective_min_trace_width(n_power), Nm::from_mm(0.15));
+        assert_eq!(board.effective_trace_width(n_power), Nm::from_mm(0.5));
+
+        // Tier 1: net.min_trace_width overrides rules.min_trace_width.
+        board.nets[1].min_trace_width = Some(Nm::from_mm(0.30));
+        assert_eq!(board.effective_min_trace_width(n_power), Nm::from_mm(0.30));
+        assert!(board.validate().is_ok());
+
+        // Tighter named netclasses at or above rules.min_clearance are honored.
+        assert_eq!(
+            board.effective_clearance(Some(n_tight_a), Some(n_tight_b)),
+            Nm::from_mm(0.15)
+        );
+        // Below min_clearance is clamped up to min_clearance.
+        assert_eq!(
+            board.effective_clearance(Some(n_below_floor), Some(n_below_floor)),
+            Nm::from_mm(0.10)
+        );
+        // Against default/unconnected net, Default clearance (0.20mm) wins.
+        assert_eq!(
+            board.effective_clearance(Some(n_tight_a), Some(n_default)),
+            Nm::from_um(200)
+        );
+        assert_eq!(
+            board.effective_clearance(Some(n_tight_a), None),
+            Nm::from_um(200)
+        );
+        // Wider named netclass wins over Default.
+        assert_eq!(
+            board.effective_clearance(Some(n_power), Some(n_tight_a)),
+            Nm::from_mm(0.3)
+        );
+    }
+
+    #[test]
+    fn validate_enforces_drc_floor_invariants_and_permits_kicad_zero_defaults() {
+        let base = || Board::builder("valid", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+
+        // KiCad 7-9 unconstrained 0.0 mm defaults are valid.
+        let mut zero_floors = base();
+        zero_floors.rules.min_trace_width = Some(Nm::ZERO);
+        zero_floors.rules.min_clearance = Some(Nm::ZERO);
+        zero_floors.rules.min_via_annular_ring = Some(Nm::ZERO);
+        assert!(zero_floors.validate().is_ok());
+
+        // min_trace_width > trace_width or < 0 rejected.
+        let mut bad = base();
+        bad.rules.min_trace_width = Some(Nm::from_mm(0.30));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_trace_width",
+                value: Nm::from_mm(0.30),
+            })
+        );
+        bad.rules.min_trace_width = Some(Nm(-1));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_trace_width",
+                value: Nm(-1),
+            })
+        );
+
+        // min_clearance > clearance or < 0 rejected.
+        let mut bad = base();
+        bad.rules.min_clearance = Some(Nm::from_mm(0.25));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_clearance",
+                value: Nm::from_mm(0.25),
+            })
+        );
+        bad.rules.min_clearance = Some(Nm(-1));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_clearance",
+                value: Nm(-1),
+            })
+        );
+
+        // min_via_diameter <= 0 or > via_diameter rejected.
+        let mut bad = base();
+        bad.rules.min_via_diameter = Some(Nm::ZERO);
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_diameter",
+                value: Nm::ZERO,
+            })
+        );
+        bad.rules.min_via_diameter = Some(Nm::from_mm(0.70));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_diameter",
+                value: Nm::from_mm(0.70),
+            })
+        );
+
+        // min_via_drill <= 0 or > via_drill rejected.
+        let mut bad = base();
+        bad.rules.min_via_drill = Some(Nm::ZERO);
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_drill",
+                value: Nm::ZERO,
+            })
+        );
+        bad.rules.min_via_drill = Some(Nm::from_mm(0.35));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_drill",
+                value: Nm::from_mm(0.35),
+            })
+        );
+
+        // effective_min_via_drill >= effective_min_via_diameter rejected.
+        let mut bad = base();
+        bad.rules.min_via_diameter = Some(Nm::from_mm(0.30));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::ViaDrillNotSmallerThanDiameter {
+                via_drill: Nm::from_mm(0.30),
+                via_diameter: Nm::from_mm(0.30),
+            })
+        );
+
+        // min_via_annular_ring < 0 or > (via_diameter - via_drill) / 2 rejected.
+        let mut bad = base();
+        bad.rules.min_via_annular_ring = Some(Nm(-1));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_annular_ring",
+                value: Nm(-1),
+            })
+        );
+        bad.rules.min_via_annular_ring = Some(Nm::from_mm(0.20)); // target annular is 0.15mm
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidDesignRule {
+                field: "min_via_annular_ring",
+                value: Nm::from_mm(0.20),
+            })
+        );
+
+        // net.min_trace_width < 0 or > net target rejected.
+        let mut b = Board::builder("net_floor", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n1 = b.add_net_with_rules("N1", Some(Nm::from_mm(0.40)), None);
+        let mut bad = b.build();
+        bad.nets[0].min_trace_width = Some(Nm::from_mm(0.45));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidNetRule {
+                net: n1,
+                net_name: "N1".to_string(),
+                field: "min_trace_width",
+                value: Nm::from_mm(0.45),
+            })
+        );
+        bad.nets[0].min_trace_width = Some(Nm(-1));
+        assert_eq!(
+            bad.validate(),
+            Err(BoardValidationError::InvalidNetRule {
+                net: n1,
+                net_name: "N1".to_string(),
+                field: "min_trace_width",
+                value: Nm(-1),
+            })
+        );
     }
 }

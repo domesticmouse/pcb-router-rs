@@ -685,6 +685,16 @@ struct RawManifestRules {
     #[serde(default)]
     edge_clearance_mm: Option<f64>,
     #[serde(default)]
+    min_trace_width_mm: Option<f64>,
+    #[serde(default)]
+    min_clearance_mm: Option<f64>,
+    #[serde(default)]
+    min_via_diameter_mm: Option<f64>,
+    #[serde(default)]
+    min_via_drill_mm: Option<f64>,
+    #[serde(default)]
+    min_via_annular_ring_mm: Option<f64>,
+    #[serde(default)]
     allow_via_in_pad: Option<bool>,
     #[serde(default)]
     allow_blind_buried_vias: Option<bool>,
@@ -722,6 +732,11 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                 via_diameter: rules_val.via_diameter_mm.map(Nm::from_mm),
                 via_drill: rules_val.via_drill_mm.map(Nm::from_mm),
                 edge_clearance: rules_val.edge_clearance_mm.map(Nm::from_mm),
+                min_trace_width: rules_val.min_trace_width_mm.map(Nm::from_mm),
+                min_clearance: rules_val.min_clearance_mm.map(Nm::from_mm),
+                min_via_diameter: rules_val.min_via_diameter_mm.map(Nm::from_mm),
+                min_via_drill: rules_val.min_via_drill_mm.map(Nm::from_mm),
+                min_via_annular_ring: rules_val.min_via_annular_ring_mm.map(Nm::from_mm),
                 allow_via_in_pad: rules_val.allow_via_in_pad,
                 allow_blind_buried_vias: rules_val.allow_blind_buried_vias,
             };
