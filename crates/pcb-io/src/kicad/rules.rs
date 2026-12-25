@@ -244,9 +244,7 @@ pub(super) fn resolve_design_rules(
         rules.min_via_annular_ring = Some(min_ar);
         if overrides.via_diameter.is_none() {
             let min_diam = Nm(rules.via_drill.0 + 2 * min_ar.0);
-            if rules.via_diameter < min_diam {
-                rules.via_diameter = min_diam;
-            }
+            rules.via_diameter = rules.via_diameter.max(min_diam);
         }
         has_override = true;
     }
@@ -266,10 +264,8 @@ pub(super) fn resolve_design_rules(
     // so Board::validate() always passes on real-world boards.
     if rules.via_drill >= rules.via_diameter {
         rules.via_drill = Nm((rules.via_diameter.0 / 2).max(10_000));
-        if let Some(min_vdr) = rules.min_via_drill
-            && min_vdr > rules.via_drill
-        {
-            rules.min_via_drill = Some(rules.via_drill);
+        if let Some(min_vdr) = rules.min_via_drill {
+            rules.min_via_drill = Some(min_vdr.min(rules.via_drill));
         }
     }
     let eff_min_vd = rules.effective_min_via_diameter();
@@ -282,9 +278,7 @@ pub(super) fn resolve_design_rules(
         && let Some(min_ar) = rules.min_via_annular_ring
     {
         let target_ar = Nm((rules.via_diameter.0 - rules.via_drill.0) / 2);
-        if min_ar > target_ar {
-            rules.min_via_annular_ring = Some(target_ar);
-        }
+        rules.min_via_annular_ring = Some(min_ar.min(target_ar));
     }
 
     (rules, source)

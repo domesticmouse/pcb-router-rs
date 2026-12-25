@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use pcb_core::{LayerId, Nm, PadShape};
+use pcb_core::{LayerId, Nm, PadId, PadShape};
 use pcb_drc::check_drc;
 use pcb_io::{KicadError, KicadLoadOptions, RuleSource, load_kicad_pcb_file, parse_kicad_pcb_str};
 
@@ -1021,6 +1021,10 @@ fn enforces_board_validate_postcondition_on_import() {
         matches!(err, KicadError::Validation(_)),
         "expected KicadError::Validation, got: {err:?}"
     );
+    assert!(
+        err.to_string().contains("board validation failed"),
+        "expected Display formatting for KicadError::Validation, got: {err}"
+    );
 }
 
 #[test]
@@ -1034,27 +1038,42 @@ fn warns_on_oversized_plated_tht_drill_while_passing_validation() {
       )
       (net 0 "")
       (net 1 "SIG")
-      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
       (footprint "Test:Conn"
-        (at 5 5)
+        (at 2 5)
         (property "Reference" "J1")
         (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 1.4) (layers "*.Cu") (net 1 "SIG"))
-        (pad "2" thru_hole oval (at 4 0) (size 1.2 1.6) (drill 1.5) (layers "*.Cu") (net 1 "SIG"))
-        (pad "3" np_thru_hole circle (at 8 0) (size 2.0 2.0) (drill 2.0) (layers "*.Cu"))
+        (pad "2" thru_hole circle (at 2 0) (size 1.0 1.0) (drill 1.0) (layers "*.Cu") (net 1 "SIG"))
+        (pad "3" thru_hole oval (at 4 0) (size 1.2 1.6) (drill 1.5) (layers "*.Cu") (net 1 "SIG"))
+        (pad "4" np_thru_hole circle (at 6 0) (size 2.0 2.0) (drill 2.0) (layers "*.Cu"))
+        (pad "5" thru_hole circle (at 8 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+        (pad "6" thru_hole circle (at 10 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+        (pad "7" thru_hole circle (at 12 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+        (pad "8" thru_hole circle (at 14 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
+        (pad "9" thru_hole circle (at 16 0) (size 1.0 1.0) (drill 1.2) (layers "*.Cu") (net 1 "SIG"))
       )
     )
     "#;
 
     let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
     assert!(loaded.board.validate().is_ok());
-    assert!(
-        loaded
-            .warnings
-            .iter()
-            .any(|w| w.contains("1 plated THT") && w.contains("J1.1")),
-        "expected summary warning for oversized plated THT pad J1.1 only (not J1.2 or NPTH J1.3): {:?}",
-        loaded.warnings
-    );
+    // Sequential 1-based PadIds.
+    assert_eq!(loaded.board.pads[0].id, PadId(1));
+    assert_eq!(loaded.board.pads[1].id, PadId(2));
+    // 6 oversized plated THT pads (J1.1, J1.5..J1.9); J1.2 (drill == size), J1.3, and NPTH J1.4 excluded;
+    // sample list capped at 5 names (includes J1.8, omits J1.9).
+    let warn = loaded
+        .warnings
+        .iter()
+        .find(|w| w.contains("plated THT"))
+        .expect("expected summary warning for oversized plated THT pads");
+    assert!(warn.contains("6 plated THT"), "unexpected warning: {warn}");
+    assert!(warn.contains("J1.1") && warn.contains("J1.8"));
+    assert!(!warn.contains("J1.2") && !warn.contains("J1.9"));
+
+    // Clean board with no oversized plated THT pads emits no THT drill warning.
+    let clean = parse_kicad_pcb_str(SAMPLE_KICAD_8, None, &KicadLoadOptions::default()).unwrap();
+    assert!(!clean.warnings.iter().any(|w| w.contains("plated THT")));
 }
 
 #[test]
@@ -1082,9 +1101,9 @@ fn kicad_pro_edge_cases_min_via_diam_without_drill_named_only_and_annular_overri
         loaded_small.board.rules.min_via_diameter,
         Some(Nm::from_mm(0.25))
     );
-    assert!(
-        loaded_small.board.rules.effective_min_via_drill()
-            < loaded_small.board.rules.effective_min_via_diameter()
+    assert_eq!(
+        loaded_small.board.rules.min_via_drill,
+        Some(Nm::from_mm(0.125))
     );
 
     // 2. Named-netclass-only `.kicad_pro` marks RuleSource::KicadPro so copper inference
@@ -1165,4 +1184,39 @@ fn kicad_pro_edge_cases_min_via_diam_without_drill_named_only_and_annular_overri
         Some(Nm::from_mm(0.45))
     );
     assert_eq!(loaded_glob.board.nets[0].clearance, Some(Nm::from_mm(0.35)));
+
+    // 6. Zero values in Default netclass track_width / via_diameter / via_drill are ignored
+    //    (must stay strictly positive; board validates cleanly).
+    let pro_zero_default = r#"{
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "clearance": 0.2,
+                    "track_width": 0.0,
+                    "via_diameter": 0.0,
+                    "via_drill": 0.0
+                }
+            ]
+        }
+    }"#;
+    let loaded_zero =
+        parse_kicad_pcb_str(pcb, Some(pro_zero_default), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded_zero.board.rules.trace_width, Nm::from_um(250));
+    assert_eq!(loaded_zero.board.rules.via_diameter, Nm::from_um(600));
+    assert_eq!(loaded_zero.board.rules.via_drill, Nm::from_um(300));
+
+    // 7. Direct DesignRulesOverride clamping (including single via_diameter override clamping
+    //    imported min_via_annular_ring down to (via_diameter - via_drill) / 2).
+    let mut ov_opts = KicadLoadOptions::default();
+    ov_opts.rules_override.trace_width = Some(Nm::from_mm(0.18));
+    ov_opts.rules_override.via_diameter = Some(Nm::from_mm(0.40));
+    let loaded_ov = parse_kicad_pcb_str(pcb, Some(pro_annular), &ov_opts).unwrap();
+    assert_eq!(loaded_ov.board.rules.trace_width, Nm::from_mm(0.18));
+    assert_eq!(loaded_ov.board.rules.via_diameter, Nm::from_mm(0.40));
+    assert_eq!(loaded_ov.board.rules.via_drill, Nm::from_mm(0.30));
+    assert_eq!(
+        loaded_ov.board.rules.min_via_annular_ring,
+        Some(Nm::from_mm(0.05))
+    );
 }

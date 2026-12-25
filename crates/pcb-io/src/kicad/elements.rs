@@ -441,7 +441,7 @@ pub(super) fn parse_raw_pad(
     } else {
         None
     };
-    let is_plated_tht = pad_type == "thru_hole" && drill.is_some();
+    let is_plated_tht = drill.is_some();
 
     let name = if pad_num.is_empty() {
         refdes.to_string()

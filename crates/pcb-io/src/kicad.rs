@@ -617,9 +617,7 @@ pub fn parse_kicad_pcb_str(
     let mut keepouts: Vec<Keepout> = Vec::with_capacity(raw_keepouts.len());
     for rk in raw_keepouts {
         let poly = Polygon::new(rk.pts.into_iter().map(&map_pt).collect());
-        let rect = poly.bbox();
-        let has_positive_rect = rect.is_some_and(|r| r.width() > Nm::ZERO && r.height() > Nm::ZERO);
-        if poly.is_degenerate() || !has_positive_rect {
+        if poly.is_degenerate() {
             warnings.push(format!(
                 "dropped degenerate keepout '{}' (vertices: {})",
                 rk.name,
@@ -627,7 +625,7 @@ pub fn parse_kicad_pcb_str(
             ));
             continue;
         }
-        let rect = rect.expect("checked positive rect above");
+        let rect = poly.bbox().expect("non-degenerate polygon has bbox");
         let polygon = if poly.is_axis_aligned_rect(2_000).is_some() {
             None
         } else {
