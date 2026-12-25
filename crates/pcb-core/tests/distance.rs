@@ -1877,4 +1877,33 @@ fn indexed_polygon_and_board_margin_boundary_and_tie_break_coverage() {
         polygon_overlaps_keepout_nm(&big_pour, &tiny_ko, 30.5)
     );
     assert!(indexed_polygon_overlaps_keepout_nm(&i_big, &tiny_ko, 31.0).is_none());
+
+    // Polygon completely outside a non-rectangular outline_polygon (`rect_all_verts == false`,
+    // `rect_cand_verts.is_empty()`, `edge_hits.is_empty()`, `!v0_in_outline == true`):
+    // kills `may_have_outside_vertex` `|| rect_all_verts -> && rect_all_verts`.
+    let hex_outline = Polygon::new(vec![
+        Point::mm(2.0, 0.0),
+        Point::mm(8.0, 0.0),
+        Point::mm(10.0, 5.0),
+        Point::mm(8.0, 10.0),
+        Point::mm(2.0, 10.0),
+        Point::mm(0.0, 5.0),
+    ]);
+    let poly_board = Board::builder("hex_out", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+        .outline_polygon(hex_outline.clone())
+        .build();
+    let hex_oi = IndexedPolygon::new(&hex_outline);
+    let far_out = Polygon::from_rect(Rect::from_mm(20.0, 4.0, 22.0, 6.0));
+    let i_far_out = IndexedPolygon::new(&far_out);
+    let expected_out = polygon_to_board_margin_closest_nm(&far_out, &poly_board);
+    assert!(expected_out.margin_nm < -9_000_000.0);
+    let got_out = indexed_polygon_to_board_margin_closest_within_nm(
+        &i_far_out,
+        &poly_board,
+        Some(&hex_oi),
+        &[],
+        0.0,
+    )
+    .expect("polygon completely outside non-rectangular outline must return negative margin");
+    assert!((got_out.margin_nm - expected_out.margin_nm).abs() < 1e-6);
 }

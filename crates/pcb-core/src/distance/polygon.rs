@@ -22,14 +22,14 @@ const CLAMP_MAX_NM: i64 = 4_000_000_000_000_000_000;
 /// infinite or overflow-prone bounds.
 #[inline]
 pub(super) fn expand_rect_by_nm(rect: Rect, max_dist_nm: f64) -> Rect {
-    if !max_dist_nm.is_finite() || max_dist_nm >= MAX_SAFE_EXPAND_NM {
+    if max_dist_nm <= MAX_SAFE_EXPAND_NM {
+        let pad = Nm((max_dist_nm.ceil() as i64).max(0).saturating_add(2));
+        rect.expand(pad)
+    } else {
         Rect {
             min: Point::nm(CLAMP_MIN_NM, CLAMP_MIN_NM),
             max: Point::nm(CLAMP_MAX_NM, CLAMP_MAX_NM),
         }
-    } else {
-        let pad = Nm((max_dist_nm.ceil() as i64).max(0).saturating_add(2));
-        rect.expand(pad)
     }
 }
 
@@ -901,4 +901,27 @@ pub fn indexed_polygons_within_distance_nm(
             })
         })
         .is_break()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_rect_by_nm_handles_finite_negative_and_non_finite_bounds() {
+        let r = Rect::from_mm(1.0, 2.0, 3.0, 4.0);
+        let finite = expand_rect_by_nm(r, 500_000.0);
+        assert_eq!(finite, r.expand(Nm(500_002)));
+
+        let neg = expand_rect_by_nm(r, -50.0);
+        assert_eq!(neg, r.expand(Nm(2)));
+
+        let clamped = Rect {
+            min: Point::nm(CLAMP_MIN_NM, CLAMP_MIN_NM),
+            max: Point::nm(CLAMP_MAX_NM, CLAMP_MAX_NM),
+        };
+        assert_eq!(expand_rect_by_nm(r, f64::INFINITY), clamped);
+        assert_eq!(expand_rect_by_nm(r, f64::NAN), clamped);
+        assert_eq!(expand_rect_by_nm(r, MAX_SAFE_EXPAND_NM * 2.0), clamped);
+    }
 }

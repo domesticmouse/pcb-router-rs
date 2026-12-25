@@ -1490,12 +1490,13 @@ mod tests {
                 copper_pours: false,
             },
         );
-        // Tracks-only keepout near corner (4.5, 3.0) inside square (8, 6) = [4.0..4.5, 3.0..3.5]:
+        // Tracks-only keepout near top-left corner (4.0, 3.5) inside square (8, 6) = [4.0..4.5, 3.0..3.5]:
         // `\` goes (4.5, 3.0)->(4.0, 3.5) (d=0 < 0.1mm -> BSLASH BLOCKED);
-        // `/` goes (4.0, 3.0)->(4.5, 3.5) (closest corner (4.36, 3.13) is 0.163mm > 0.1mm -> CLEAR).
+        // `/` goes (4.0, 3.0)->(4.5, 3.5) (closest corner (4.13, 3.36) is 0.163mm > 0.1mm -> CLEAR);
+        // bottom horizontal edge y=3.0 is 0.36mm away (> 0.1mm -> catches `y + 1 -> y * 1`).
         b.add_keepout_with_restrictions(
             "KO_BSLASH",
-            Rect::from_mm(4.36, 3.08, 4.42, 3.13),
+            Rect::from_mm(4.08, 3.36, 4.13, 3.42),
             LayerSet::Single(LayerId(0)),
             KeepoutRestrictions {
                 tracks: true,
@@ -1544,9 +1545,6 @@ mod tests {
         assert!(!engine.is_static_via_blocked(engine.idx(2, 10, 0)));
 
         // 2. Cutout directional diagonal flags around [5.0..6.0, 5.0..6.0] (edge_t = 0.5mm):
-        // Square (8, 8) = [4.0..4.5, 4.0..4.5]:
-        //   `/` goes (4.0, 4.0)->(4.5, 4.5): closest to (5.0, 5.0) is (4.5, 4.5) at sqrt(0.5)=0.707mm >= 0.5mm (CLEAR)
-        //   `\` goes (4.5, 4.0)->(4.0, 4.5): farther (CLEAR)
         // Square (9, 9) = [4.5..5.0, 4.5..5.0]:
         //   `/` goes (4.5, 4.5)->(5.0, 5.0): touches cutout corner (d=0 < 0.5) -> SLASH BLOCKED!
         //   `\` goes (5.0, 4.5)->(4.5, 5.0): midpoint (4.75, 4.75) is 0.353mm from (5.0, 5.0) < 0.5mm -> BSLASH BLOCKED!
@@ -1555,10 +1553,12 @@ mod tests {
         assert!(engine.is_static_diag_blocked(sq_cut_sw, false));
         // Square (9, 8) = [4.5..5.0, 4.0..4.5]:
         //   `/` goes (4.5, 4.0)->(5.0, 4.5): endpoint (5.0, 4.5) is 0.5mm from (5.0, 5.0) == edge_t (CLEAR!)
-        //   `\` goes (5.0, 4.0)->(4.5, 4.5): closest is sqrt(0.5)=0.707mm (CLEAR!)
         let sq_cut_s = engine.idx(9, 8, 0);
         assert!(!engine.is_static_diag_blocked(sq_cut_s, true));
         assert!(!engine.is_static_diag_blocked(sq_cut_s, false));
+        // Square (12, 8) = [6.0..6.5, 4.0..4.5]:
+        //   `\` goes (6.5, 4.0)->(6.0, 4.5): endpoint (6.0, 4.5) is 0.5mm from (6.0, 5.0) == edge_t (CLEAR!)
+        assert!(!engine.is_static_diag_blocked(engine.idx(12, 8, 0), false));
 
         // 3. Asymmetric keepout diagonal flags:
         let sq_s = engine.idx(6, 6, 0);
@@ -1583,10 +1583,14 @@ mod tests {
         assert!(!engine.is_static_diag_blocked(engine.idx(6, 6, 1), true));
         assert!(!engine.is_static_diag_blocked(engine.idx(8, 6, 1), false));
 
-        // 4. Exact boundary keepouts for tracks (d == half_t) and vias (d == half_v):
+        // 4. Exact boundary keepouts for tracks (d == half_t), vias (d == half_v), and both diagonals:
         assert!(!engine.is_static_track_blocked(engine.idx(16, 4, 0)));
         assert!(engine.is_static_track_blocked(engine.idx(17, 4, 0)));
         assert!(!engine.is_static_via_blocked(engine.idx(16, 16, 0)));
         assert!(engine.is_static_via_blocked(engine.idx(17, 16, 0)));
+        // Square (15, 4) = [7.5..8.0, 2.0..2.5]: both `/` (endpoint (8.0, 2.5)) and `\` (endpoint (8.0, 2.0))
+        // sit at exact d == 0.1mm == half_t from KO_TRACK_BOUNDARY [8.1..8.5, 2.0..2.5] -> both CLEAR!
+        assert!(!engine.is_static_diag_blocked(engine.idx(15, 4, 0), true));
+        assert!(!engine.is_static_diag_blocked(engine.idx(15, 4, 0), false));
     }
 }

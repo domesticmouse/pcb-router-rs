@@ -446,6 +446,16 @@ fn collect_outside_inner_vertex_indices(
 /// Uses BVH acceleration over `ipoly`, `outline_indexed`, and `cutouts_indexed` with
 /// deterministic tie-breaking for bit-for-bit parity with
 /// [`polygon_to_board_margin_closest_nm`] and zero `O(V)` scan on passing zones.
+#[inline]
+fn board_inner_rect(outline: Rect, margin_nm: f64) -> Option<Rect> {
+    if margin_nm <= MAX_SAFE_EXPAND_NM {
+        let inset_nm = (margin_nm.floor() as i64).max(0).saturating_add(1);
+        outline.inset(Nm(inset_nm))
+    } else {
+        None
+    }
+}
+
 pub fn indexed_polygon_to_board_margin_closest_within_nm(
     ipoly: &IndexedPolygon<'_>,
     board: &Board,
@@ -461,12 +471,7 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
 
     // Fast path: rectangular board with no cutouts.
     if board.outline_polygon.is_none() && board.cutouts.is_empty() {
-        let inner = if max_margin_nm.is_finite() && max_margin_nm <= MAX_SAFE_EXPAND_NM {
-            let inset_nm = (max_margin_nm.floor() as i64).max(0).saturating_add(1);
-            board.outline.inset(Nm(inset_nm))
-        } else {
-            None
-        };
+        let inner = board_inner_rect(board.outline, max_margin_nm);
         if let Some(inner_rect) = inner
             && inner_rect.contains_rect(poly_bbox)
         {
@@ -518,12 +523,7 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
     let mut rect_cand_verts = Vec::new();
     let mut rect_all_verts = false;
     if outline_indexed.is_none() {
-        let inner = if search_dist.is_finite() && search_dist <= MAX_SAFE_EXPAND_NM {
-            let inset_nm = (search_dist.floor() as i64).saturating_add(1);
-            board.outline.inset(Nm(inset_nm))
-        } else {
-            None
-        };
+        let inner = board_inner_rect(board.outline, search_dist);
         match inner {
             Some(inner_rect) => {
                 if !inner_rect.contains_rect(poly_bbox) {
@@ -713,4 +713,22 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
     }
 
     best.filter(|b| b.margin_nm <= max_margin_nm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_inner_rect_handles_finite_negative_and_non_finite_margins() {
+        let outline = Rect::from_mm(0.0, 0.0, 20.0, 20.0);
+        assert_eq!(
+            board_inner_rect(outline, 1_000_000.5),
+            outline.inset(Nm(1_000_001))
+        );
+        assert_eq!(board_inner_rect(outline, -50.0), outline.inset(Nm(1)));
+        assert_eq!(board_inner_rect(outline, f64::INFINITY), None);
+        assert_eq!(board_inner_rect(outline, f64::NAN), None);
+        assert_eq!(board_inner_rect(outline, MAX_SAFE_EXPAND_NM * 2.0), None);
+    }
 }
