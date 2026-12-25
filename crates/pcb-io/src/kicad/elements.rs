@@ -89,11 +89,23 @@ pub(super) fn parse_keepout_zone(
 ) -> Option<RawKeepout> {
     let ko = find_child_in(zone, "keepout")?;
     let zone_layer_set = parse_zone_layers(zone, layer_map, total_layers)?;
-    let blocks_tracks =
-        find_child_in(ko, "tracks").and_then(|v| v.get(1)?.as_atom()) == Some("not_allowed");
-    let blocks_vias =
-        find_child_in(ko, "vias").and_then(|v| v.get(1)?.as_atom()) == Some("not_allowed");
-    if !(blocks_tracks || blocks_vias) {
+    // KiCad 6-10 asymmetric omitted-flag defaults (ADR-0003):
+    // tracks/vias default to not_allowed (true); copperpour defaults to allowed (false).
+    let tracks = find_child_in(ko, "tracks")
+        .and_then(|v| v.get(1)?.as_atom())
+        .is_none_or(|val| val == "not_allowed");
+    let vias = find_child_in(ko, "vias")
+        .and_then(|v| v.get(1)?.as_atom())
+        .is_none_or(|val| val == "not_allowed");
+    let copper_pours = find_child_in(ko, "copperpour")
+        .and_then(|v| v.get(1)?.as_atom())
+        .is_some_and(|val| val == "not_allowed");
+    let restrictions = pcb_core::KeepoutRestrictions {
+        tracks,
+        vias,
+        copper_pours,
+    };
+    if !restrictions.any() {
         return None;
     }
     let poly_expr = find_child_in(zone, "polygon")?;
@@ -111,6 +123,7 @@ pub(super) fn parse_keepout_zone(
         name,
         pts,
         layers: zone_layer_set,
+        restrictions,
     })
 }
 
@@ -145,6 +158,7 @@ pub(super) struct RawKeepout {
     pub(super) name: String,
     pub(super) pts: Vec<(f64, f64)>,
     pub(super) layers: LayerSet,
+    pub(super) restrictions: pcb_core::KeepoutRestrictions,
 }
 
 pub(super) struct RawZoneOutline {
@@ -157,6 +171,7 @@ pub(super) struct RawZoneOutline {
 pub(super) struct RawFilledZone {
     pub(super) net: NetId,
     pub(super) layer: LayerId,
+    pub(super) kind: pcb_core::FilledZoneKind,
     pub(super) clearance_mm: Option<f64>,
     pub(super) polys: Vec<Vec<(f64, f64)>>,
 }

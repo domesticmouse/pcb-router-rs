@@ -3,10 +3,11 @@ pub mod connectivity;
 mod spatial;
 mod zones;
 
+use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
 use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
 
 use crate::connectivity::check_connectivity_with_index;
-use crate::spatial::{AabbEntry, AabbTree, IndexedPolygon, IndexedZonePoly, NetIndex};
+use crate::spatial::{IndexedZonePoly, NetIndex};
 
 /// Tolerance (in nanometers) below which a floating-point clearance shortfall is
 /// treated as exact touch / passing rather than a rounding artifact.
@@ -247,8 +248,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 net: zone.net,
                 layer: zone.layer,
                 layer_slot: l_slot,
+                kind: zone.kind,
                 clearance: zone.clearance,
-                poly,
                 indexed,
                 bbox,
             });

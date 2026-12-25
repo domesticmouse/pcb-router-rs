@@ -1,7 +1,23 @@
-use pcb_core::{Board, NetId, Nm, Point, Rect, RouteError};
+use std::collections::BinaryHeap;
+use std::ops::ControlFlow;
+
+use pcb_core::distance::{
+    point_to_indexed_board_margin_closest_nm, point_to_keepout_distance_nm,
+    point_to_outline_margin_nm, point_to_segment_distance_nm, segment_to_keepout_distance_nm,
+    segment_to_outline_margin_nm, segment_to_segment_distance_nm,
+};
+use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
+use pcb_core::{Board, NetId, Nm, Point, Rect, RouteError, Segment};
 
 use crate::GridConfig;
+use crate::astar::HeapItem;
 use crate::obstacles::PadObstacleGrid;
+
+/// Bit flags packed into [`GridEngine::static_flags`].
+pub(crate) const STATIC_TRACK_BLOCKED: u8 = 1 << 0;
+pub(crate) const STATIC_VIA_BLOCKED: u8 = 1 << 1;
+pub(crate) const STATIC_DIAG_SLASH_BLOCKED: u8 = 1 << 2;
+pub(crate) const STATIC_DIAG_BSLASH_BLOCKED: u8 = 1 << 3;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cell {
@@ -10,15 +26,200 @@ pub(crate) struct Cell {
     pub(crate) l: u8,
 }
 
+/// A resolved pad entry cell recorded during net routing for contact-only off-grid stub emission.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedPadEntry {
+    pub(crate) pad_idx: usize,
+    pub(crate) cell_idx: usize,
+    /// True when the cell center lies strictly on/inside the pad copper (`d <= CONTACT_EPS_NM`).
+    pub(crate) is_tier1a: bool,
+    pub(crate) is_tier3: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NetRoute {
     pub(crate) net_id: NetId,
+    /// Index into `GridEngine::rule_halos` for this net's `(trace_width, clearance)`.
+    pub(crate) rule_idx: usize,
     /// Routed segment polylines: each polyline is a sequence of cells on paths connecting pads.
     pub(crate) paths: Vec<Vec<Cell>>,
     /// All cells occupied by tracks of this net (deduplicated).
     pub(crate) track_cells: Vec<usize>,
+    /// All unit squares `(min_x, min_y, l)` occupied by `/` diagonal steps of this net (deduplicated).
+    pub(crate) diag_slash_cells: Vec<usize>,
+    /// All unit squares `(min_x, min_y, l)` occupied by `\` diagonal steps of this net (deduplicated).
+    pub(crate) diag_bslash_cells: Vec<usize>,
     /// All `(x, y)` columns where this net placed a via (spanning layers).
     pub(crate) vias: Vec<(u32, u32, u8, u8)>,
+    /// Contact-only off-grid pad stub segments `(segment, layer_idx)` emitted for this net.
+    pub(crate) stub_segments: Vec<(Segment, u8)>,
+    /// Snapped interior grid cells along `stub_segments` for symmetric PathFinder conflict checks.
+    pub(crate) stub_check_cells: Vec<usize>,
+}
+
+/// Shared 12-table directional & circular halo offset bundle used by both base-anchored
+/// [`NetRuleHalos`] and pairwise outer [`PairwiseAnnulusHalos`].
+pub(crate) struct HaloTable {
+    pub(crate) tt: Vec<(i32, i32)>,
+    pub(crate) tv: Vec<(i32, i32)>,
+    pub(crate) vt: Vec<(i32, i32)>,
+    pub(crate) vv: Vec<(i32, i32)>,
+    pub(crate) slash_to_track: Vec<(i32, i32)>,
+    pub(crate) track_to_slash: Vec<(i32, i32)>,
+    pub(crate) bslash_to_track: Vec<(i32, i32)>,
+    pub(crate) track_to_bslash: Vec<(i32, i32)>,
+    pub(crate) slash_to_via: Vec<(i32, i32)>,
+    pub(crate) via_to_slash: Vec<(i32, i32)>,
+    pub(crate) bslash_to_via: Vec<(i32, i32)>,
+    pub(crate) via_to_bslash: Vec<(i32, i32)>,
+}
+
+impl HaloTable {
+    fn from_annuli(inner: (f64, f64, f64, f64), outer: (f64, f64, f64, f64), pitch_f: f64) -> Self {
+        let (in_tt, in_tv, in_vt, in_vv) = inner;
+        let (out_tt, out_tv, out_vt, out_vv) = outer;
+
+        let tt = build_disk_annulus(in_tt, out_tt, pitch_f);
+        let tv = build_disk_annulus(in_tv, out_tv, pitch_f);
+        let vt = build_disk_annulus(in_vt, out_vt, pitch_f);
+        let vv = build_disk_annulus(in_vv, out_vv, pitch_f);
+
+        let slash_to_track = build_diag_to_point_annulus(in_tt, out_tt, pitch_f, true);
+        let track_to_slash = invert_halo(&slash_to_track);
+        let bslash_to_track = build_diag_to_point_annulus(in_tt, out_tt, pitch_f, false);
+        let track_to_bslash = invert_halo(&bslash_to_track);
+
+        let slash_to_via = build_diag_to_point_annulus(in_tv, out_tv, pitch_f, true);
+        let bslash_to_via = build_diag_to_point_annulus(in_tv, out_tv, pitch_f, false);
+        let via_to_slash = invert_halo(&build_diag_to_point_annulus(in_vt, out_vt, pitch_f, true));
+        let via_to_bslash =
+            invert_halo(&build_diag_to_point_annulus(in_vt, out_vt, pitch_f, false));
+
+        Self {
+            tt,
+            tv,
+            vt,
+            vv,
+            slash_to_track,
+            track_to_slash,
+            bslash_to_track,
+            track_to_bslash,
+            slash_to_via,
+            via_to_slash,
+            bslash_to_via,
+            via_to_bslash,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tt.is_empty()
+            && self.tv.is_empty()
+            && self.vt.is_empty()
+            && self.vv.is_empty()
+            && self.slash_to_track.is_empty()
+            && self.bslash_to_track.is_empty()
+            && self.slash_to_via.is_empty()
+            && self.bslash_to_via.is_empty()
+            && self.via_to_slash.is_empty()
+            && self.via_to_bslash.is_empty()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let entry = std::mem::size_of::<(i32, i32)>();
+        (self.tt.capacity()
+            + self.tv.capacity()
+            + self.vt.capacity()
+            + self.vv.capacity()
+            + self.slash_to_track.capacity()
+            + self.track_to_slash.capacity()
+            + self.bslash_to_track.capacity()
+            + self.track_to_bslash.capacity()
+            + self.slash_to_via.capacity()
+            + self.via_to_slash.capacity()
+            + self.bslash_to_via.capacity()
+            + self.via_to_bslash.capacity())
+            * entry
+    }
+}
+
+/// Precomputed base-anchored halo tables for a single distinct `(trace_width, clearance)` rule class.
+///
+/// Net `A` with `(w_A, c_A)` stamps against the board-minimum base rule `(base_w, base_c)`:
+/// - `r_tt = w_A/2 + base_w/2 + c_A`
+/// - `r_tv = w_A/2 + via_d/2 + c_A`
+/// - `r_vt = via_d/2 + base_w/2 + c_A`
+/// - `r_vv = via_d + c_A`
+pub(crate) struct NetRuleHalos {
+    pub(crate) trace_width: Nm,
+    pub(crate) clearance: Nm,
+    pub(crate) r_tt: f64,
+    pub(crate) r_tv: f64,
+    pub(crate) r_vt: f64,
+    pub(crate) r_vv: f64,
+    pub(crate) table: HaloTable,
+}
+
+impl NetRuleHalos {
+    fn new(trace_width: Nm, clearance: Nm, base_w: Nm, via_d: Nm, pitch_f: f64) -> Self {
+        let r_tt = trace_width.half_f64() + base_w.half_f64() + clearance.0 as f64;
+        let r_tv = trace_width.half_f64() + via_d.half_f64() + clearance.0 as f64;
+        let r_vt = via_d.half_f64() + base_w.half_f64() + clearance.0 as f64;
+        let r_vv = via_d.0 as f64 + clearance.0 as f64;
+        let table = HaloTable::from_annuli((0.0, 0.0, 0.0, 0.0), (r_tt, r_tv, r_vt, r_vv), pitch_f);
+        Self {
+            trace_width,
+            clearance,
+            r_tt,
+            r_tv,
+            r_vt,
+            r_vv,
+            table,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.table.heap_bytes()
+    }
+}
+
+/// Positive outer annular halo offsets `[r_base(A), r_exact(A, B))` temporarily stamped
+/// from already-routed net `A` when routing a net `B` whose rule exceeds `(base_w, base_c)`.
+pub(crate) struct PairwiseAnnulusHalos {
+    pub(crate) is_empty: bool,
+    pub(crate) inner_tt: f64,
+    pub(crate) outer_tt: f64,
+    pub(crate) inner_tv: f64,
+    pub(crate) outer_tv: f64,
+    pub(crate) table: HaloTable,
+}
+
+impl PairwiseAnnulusHalos {
+    fn new(a: &NetRuleHalos, b: &NetRuleHalos, via_d: Nm, pitch_f: f64) -> Self {
+        let eff_c = a.clearance.max(b.clearance).0 as f64;
+        let req_tt = a.trace_width.half_f64() + b.trace_width.half_f64() + eff_c;
+        let req_tv = a.trace_width.half_f64() + via_d.half_f64() + eff_c;
+        let req_vt = via_d.half_f64() + b.trace_width.half_f64() + eff_c;
+        let req_vv = via_d.0 as f64 + eff_c;
+
+        let table = HaloTable::from_annuli(
+            (a.r_tt, a.r_tv, a.r_vt, a.r_vv),
+            (req_tt, req_tv, req_vt, req_vv),
+            pitch_f,
+        );
+        let is_empty = table.is_empty() && req_tt <= a.r_tt + 1e-6 && req_tv <= a.r_tv + 1e-6;
+        Self {
+            is_empty,
+            inner_tt: a.r_tt,
+            outer_tt: req_tt,
+            inner_tv: a.r_tv,
+            outer_tv: req_tv,
+            table,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.table.heap_bytes()
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -81,6 +282,19 @@ impl GridGeom {
         }
     }
 
+    /// Offset `(x, y)` to a valid diagonal unit square lower-left corner `(sx, sy)`
+    /// requiring `sx + 1 < nx` and `sy + 1 < ny`.
+    #[inline]
+    pub(crate) fn offset_diag_xy(self, x: u32, y: u32, dx: i32, dy: i32) -> Option<(u32, u32)> {
+        let sx = x as i32 + dx;
+        let sy = y as i32 + dy;
+        if sx >= 0 && sy >= 0 && (sx as u32) + 1 < self.nx && (sy as u32) + 1 < self.ny {
+            Some((sx as u32, sy as u32))
+        } else {
+            None
+        }
+    }
+
     #[inline]
     pub(crate) fn bbox_cell_range(self, bbox: Rect, reach_nm: f64) -> (u32, u32, u32, u32) {
         let max_reach = (reach_nm + self.pitch as f64).ceil() as i64;
@@ -104,30 +318,65 @@ pub(crate) struct GridEngine<'a> {
     pub(crate) geom: GridGeom,
     /// Shared reference-counted pad obstacles and pre-indexed net pad lists.
     pub(crate) pad_obstacles: PadObstacleGrid,
-    /// Static obstacles (board edge + keepouts) blocking track centers.
-    pub(crate) static_track_blocked: Vec<bool>,
-    /// Static obstacles (board edge, keepouts, drilled THT barrels, and disallowed SMD via-in-pad zones)
-    /// blocking via centers at `(x, y, l)`.
-    pub(crate) static_via_blocked: Vec<bool>,
-    /// Precomputed halo offsets `(dx, dy)` for track-to-track clearance.
-    pub(crate) halo_tt: Vec<(i32, i32)>,
-    /// Precomputed halo offsets `(dx, dy)` for track-to-via clearance.
-    pub(crate) halo_tv: Vec<(i32, i32)>,
-    /// Precomputed halo offsets `(dx, dy)` for via-to-via clearance.
-    pub(crate) halo_vv: Vec<(i32, i32)>,
+    /// Bit-packed static obstacle flags populated at base `board.rules.trace_width`.
+    pub(crate) static_flags: Vec<u8>,
+    /// Per-layer BVH of `tracks`-blocking keepouts for on-demand override & Tier-2 stub checks.
+    pub(crate) track_keepout_trees: Vec<AabbTree>,
+    /// Per-layer BVH of board pads for Tier-2 stub foreign-pad verification.
+    pub(crate) pad_trees: Vec<AabbTree>,
+    /// Pre-indexed non-rectangular outer board outline polygon (if any).
+    pub(crate) outline_indexed: Option<IndexedPolygon<'a>>,
+    /// Pre-indexed interior board cutouts (if any).
+    pub(crate) cutouts_indexed: Vec<IndexedPolygon<'a>>,
+    /// Minimum net trace width across all nets (anchor for asymmetric inter-net stamping).
+    pub(crate) base_w: Nm,
+    /// Minimum net clearance across all nets (anchor for asymmetric inter-net stamping).
+    pub(crate) base_c: Nm,
+    /// Maximum clearance across all nets (for conservative Tier-2 foreign-pad BVH query padding).
+    pub(crate) max_clr: Nm,
+    /// Cached base-anchored halos per distinct `(trace_width, clearance)` rule class.
+    pub(crate) rule_halos: Vec<NetRuleHalos>,
+    /// Cached pairwise outer annular deltas indexed `[rule_a][rule_b]`.
+    pub(crate) pairwise_annuli: Vec<Vec<PairwiseAnnulusHalos>>,
     /// Precomputed halo offsets `(dx, dy)` (excluding `(0, 0)`) for same-net via drill overlap.
     pub(crate) halo_via_drill: Vec<(i32, i32)>,
     /// Present occupancy count for track placement at `idx`.
     pub(crate) occ_track: Vec<u16>,
     /// Present occupancy count for via placement at `idx`.
     pub(crate) occ_via: Vec<u16>,
-    /// Accumulated PathFinder history cost at `idx`.
+    /// Present occupancy count for `/` diagonal steps in unit square `sq`.
+    pub(crate) occ_diag_slash: Vec<u16>,
+    /// Present occupancy count for `\` diagonal steps in unit square `sq`.
+    pub(crate) occ_diag_bslash: Vec<u16>,
+    /// Temporary wide/HV outer-ring stamps recorded for exact rollback on net exit.
+    pub(crate) temp_net_occ_t: Vec<u32>,
+    pub(crate) temp_net_occ_v: Vec<u32>,
+    pub(crate) temp_net_occ_slash: Vec<u32>,
+    pub(crate) temp_net_occ_bslash: Vec<u32>,
+    /// Reusable per-net stamping and congestion scratch buffers (`Vec<u32>`).
+    pub(crate) stamped_t: Vec<u32>,
+    pub(crate) stamped_v: Vec<u32>,
+    pub(crate) stamped_slash: Vec<u32>,
+    pub(crate) stamped_bslash: Vec<u32>,
+    pub(crate) congested_cells: Vec<u32>,
+    pub(crate) congested_diag: Vec<u32>,
+    /// Accumulated PathFinder history cost at `idx` (tracks and vias).
     pub(crate) history: Vec<u32>,
-    /// Reusable A* scratch buffers.
+    /// Accumulated PathFinder history cost for diagonal steps in unit square `sq`.
+    pub(crate) history_diag: Vec<u32>,
+    /// Reusable A* open-set binary heap (`HeapItem` packed to 16 B with `idx: u32`).
+    pub(crate) heap: BinaryHeap<HeapItem>,
+    /// Reusable A* scratch buffers (`parent` packed to `u32`, sentinel `u32::MAX`).
     pub(crate) g_score: Vec<u32>,
-    pub(crate) parent: Vec<usize>,
+    pub(crate) parent: Vec<u32>,
     pub(crate) seen_gen: Vec<u32>,
     pub(crate) cur_gen: u32,
+    /// Generation-stamped multi-pin tree membership table (`tree_gen[id] == tree_epoch`).
+    pub(crate) tree_gen: Vec<u32>,
+    pub(crate) tree_epoch: u32,
+    /// Deterministic counter of initial A* heap seeds pushed across `astar_search_to_tree` calls.
+    #[cfg(test)]
+    pub(crate) total_astar_heap_seeds: u64,
 }
 
 impl<'a> GridEngine<'a> {
@@ -156,29 +405,83 @@ impl<'a> GridEngine<'a> {
             )));
         }
 
-        let max_trace_w = board
-            .nets
-            .iter()
-            .filter_map(|n| n.trace_width)
-            .fold(board.rules.trace_width, Nm::max);
-        let max_clr = board
-            .nets
-            .iter()
-            .filter_map(|n| n.clearance)
-            .fold(board.rules.clearance, Nm::max);
+        // Minimum-base anchor across all nets so every net satisfies w_A >= base_w, c_A >= base_c.
+        let mut base_w = board.rules.trace_width;
+        let mut base_c = board.rules.clearance;
+        let mut max_clr = board.rules.clearance;
+        let mut distinct_rules: Vec<(Nm, Nm)> =
+            vec![(board.rules.trace_width, board.rules.clearance)];
+        for net in &board.nets {
+            let w = board.effective_trace_width(net.id);
+            let c = board.effective_clearance(Some(net.id), None);
+            base_w = base_w.min(w);
+            base_c = base_c.min(c);
+            max_clr = max_clr.max(c);
+            if !distinct_rules.contains(&(w, c)) {
+                distinct_rules.push((w, c));
+            }
+        }
         let via_d = board.rules.via_diameter;
+        let pitch_f = pitch as f64;
 
-        // Compute Euclidean halo offsets so center-to-center distance >= required clearance
-        // even for parallel 45-degree segments.
-        let req_tt = (max_trace_w.0 + max_clr.0) as f64;
-        let req_tv = via_d.half_f64() + max_trace_w.half_f64() + max_clr.0 as f64;
-        let req_vv = (via_d.0 + max_clr.0) as f64;
+        let rule_halos: Vec<NetRuleHalos> = distinct_rules
+            .iter()
+            .map(|&(w, c)| NetRuleHalos::new(w, c, base_w, via_d, pitch_f))
+            .collect();
+        let pairwise_annuli: Vec<Vec<PairwiseAnnulusHalos>> = rule_halos
+            .iter()
+            .map(|a| {
+                rule_halos
+                    .iter()
+                    .map(|b| PairwiseAnnulusHalos::new(a, b, via_d, pitch_f))
+                    .collect()
+            })
+            .collect();
 
-        let halo_tt = build_disk_halo(req_tt, pitch as f64);
-        let halo_tv = build_disk_halo(req_tv, pitch as f64);
-        let halo_vv = build_disk_halo(req_vv, pitch as f64);
-        let mut halo_via_drill = build_disk_halo(board.rules.via_drill.0 as f64, pitch as f64);
+        let mut halo_via_drill = build_disk_halo(board.rules.via_drill.0 as f64, pitch_f);
         halo_via_drill.retain(|&(dx, dy)| dx != 0 || dy != 0);
+
+        // Build per-layer BVHs for tracks-blocking keepouts and pads (for on-demand override & Tier-2 stub checks).
+        let mut ko_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl as usize];
+        for (ki, ko) in board.keepouts.iter().enumerate() {
+            if !ko.restrictions.tracks {
+                continue;
+            }
+            let entry = AabbEntry {
+                bbox: ko.rect,
+                index: ki as u32,
+            };
+            for l in 0..nl {
+                if ko.layers.contains(board.layers[l as usize].id) {
+                    ko_entries_by_layer[l as usize].push(entry);
+                }
+            }
+        }
+        let track_keepout_trees: Vec<AabbTree> = ko_entries_by_layer
+            .into_iter()
+            .map(AabbTree::build)
+            .collect();
+
+        let mut pad_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl as usize];
+        for (pi, pad) in board.pads.iter().enumerate() {
+            let entry = AabbEntry {
+                bbox: pad.bbox(),
+                index: pi as u32,
+            };
+            for l in 0..nl {
+                if pad.layers.contains(board.layers[l as usize].id) {
+                    pad_entries_by_layer[l as usize].push(entry);
+                }
+            }
+        }
+        let pad_trees: Vec<AabbTree> = pad_entries_by_layer
+            .into_iter()
+            .map(AabbTree::build)
+            .collect();
+
+        let outline_indexed = board.outline_polygon.as_ref().map(IndexedPolygon::new);
+        let cutouts_indexed: Vec<IndexedPolygon<'a>> =
+            board.cutouts.iter().map(IndexedPolygon::new).collect();
 
         let pad_obstacles = PadObstacleGrid::new(geom, board)?;
 
@@ -187,40 +490,320 @@ impl<'a> GridEngine<'a> {
             cfg,
             geom,
             pad_obstacles,
-            static_track_blocked: vec![false; total],
-            static_via_blocked: vec![false; total],
-            halo_tt,
-            halo_tv,
-            halo_vv,
+            static_flags: vec![0; total],
+            track_keepout_trees,
+            pad_trees,
+            outline_indexed,
+            cutouts_indexed,
+            base_w,
+            base_c,
+            max_clr,
+            rule_halos,
+            pairwise_annuli,
             halo_via_drill,
             occ_track: vec![0; total],
             occ_via: vec![0; total],
+            occ_diag_slash: vec![0; total],
+            occ_diag_bslash: vec![0; total],
+            temp_net_occ_t: Vec::new(),
+            temp_net_occ_v: Vec::new(),
+            temp_net_occ_slash: Vec::new(),
+            temp_net_occ_bslash: Vec::new(),
+            stamped_t: Vec::new(),
+            stamped_v: Vec::new(),
+            stamped_slash: Vec::new(),
+            stamped_bslash: Vec::new(),
+            congested_cells: Vec::new(),
+            congested_diag: Vec::new(),
             history: vec![0; total],
+            history_diag: vec![0; total],
+            heap: BinaryHeap::new(),
             g_score: vec![u32::MAX; total],
-            parent: vec![usize::MAX; total],
+            parent: vec![u32::MAX; total],
             seen_gen: vec![0; total],
             cur_gen: 0,
+            tree_gen: vec![0; total],
+            tree_epoch: 0,
+            #[cfg(test)]
+            total_astar_heap_seeds: 0,
         };
 
-        engine.populate_static_obstacles(max_trace_w, via_d);
+        // Populate static_flags at base `board.rules.trace_width` (not global max_trace_w).
+        engine.populate_static_obstacles(board.rules.trace_width, via_d);
         Ok(engine)
+    }
+
+    #[inline]
+    pub(crate) fn next_tree_epoch(&mut self) -> u32 {
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+        if self.tree_epoch == 0 {
+            self.tree_gen.fill(0);
+            self.tree_epoch = 1;
+        }
+        self.tree_epoch
+    }
+
+    #[inline]
+    pub(crate) fn rule_index_for_net(&self, net_id: NetId) -> usize {
+        let w = self.board.effective_trace_width(net_id);
+        let c = self.board.effective_clearance(Some(net_id), None);
+        self.rule_halos
+            .iter()
+            .position(|r| r.trace_width == w && r.clearance == c)
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn exceeds_base_rule(&self, rule_idx: usize) -> bool {
+        let r = &self.rule_halos[rule_idx];
+        r.trace_width > self.base_w || r.clearance > self.base_c
+    }
+
+    #[inline]
+    pub(crate) fn is_static_track_blocked(&self, idx: usize) -> bool {
+        (self.static_flags[idx] & STATIC_TRACK_BLOCKED) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_static_via_blocked(&self, idx: usize) -> bool {
+        (self.static_flags[idx] & STATIC_VIA_BLOCKED) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_static_diag_blocked(&self, sq: usize, is_slash: bool) -> bool {
+        let mask = if is_slash {
+            STATIC_DIAG_SLASH_BLOCKED
+        } else {
+            STATIC_DIAG_BSLASH_BLOCKED
+        };
+        (self.static_flags[sq] & mask) != 0
+    }
+
+    /// Per-net static track-cell blocking check (board edges/cutouts + `tracks`-blocking keepouts).
+    ///
+    /// Uses `static_flags` in `O(1)` when `active_w == board.rules.trace_width`, and runs
+    /// monotonicity-filtered on-demand `pcb_core::spatial` checks for wider or neckdown nets.
+    #[inline]
+    pub(crate) fn is_track_cell_statically_blocked(
+        &self,
+        x: u32,
+        y: u32,
+        l: u8,
+        idx: usize,
+        active_w: Nm,
+    ) -> bool {
+        let base_flag = self.is_static_track_blocked(idx);
+        let base_w = self.board.rules.trace_width;
+        if active_w == base_w {
+            return base_flag;
+        }
+        if active_w > base_w {
+            if base_flag {
+                return true;
+            }
+        } else if !base_flag {
+            return false;
+        }
+        let pt = self.cell_point(x, y);
+        let half_t = active_w.half_f64();
+        let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
+        let margin = if self.outline_indexed.is_none() && self.cutouts_indexed.is_empty() {
+            point_to_outline_margin_nm(pt, self.board.outline)
+        } else {
+            point_to_indexed_board_margin_closest_nm(
+                pt,
+                self.board,
+                self.outline_indexed.as_ref(),
+                &self.cutouts_indexed,
+            )
+            .margin_nm
+        };
+        if margin < edge_t {
+            return true;
+        }
+        let q = Rect::from_center_size(pt, active_w + Nm(4), active_w + Nm(4));
+        self.track_keepout_trees[l as usize]
+            .query_while(q, |ki| {
+                let ko = &self.board.keepouts[ki as usize];
+                if point_to_keepout_distance_nm(pt, ko) < half_t {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+    }
+
+    /// Per-net static diagonal-edge blocking check (non-rectangular board edges/cutouts +
+    /// `tracks`-blocking keepouts).
+    #[inline]
+    pub(crate) fn is_diag_statically_blocked(
+        &self,
+        sx: u32,
+        sy: u32,
+        l: u8,
+        sq: usize,
+        is_slash: bool,
+        active_w: Nm,
+    ) -> bool {
+        let base_flag = self.is_static_diag_blocked(sq, is_slash);
+        let base_w = self.board.rules.trace_width;
+        if active_w == base_w {
+            return base_flag;
+        }
+        if active_w > base_w {
+            if base_flag {
+                return true;
+            }
+        } else if !base_flag {
+            return false;
+        }
+        let seg = if is_slash {
+            Segment::new(self.cell_point(sx, sy), self.cell_point(sx + 1, sy + 1))
+        } else {
+            Segment::new(self.cell_point(sx + 1, sy), self.cell_point(sx, sy + 1))
+        };
+        let half_t = active_w.half_f64();
+        let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
+        if (self.outline_indexed.is_some() || !self.cutouts_indexed.is_empty())
+            && !self.is_segment_board_margin_at_least(seg, edge_t)
+        {
+            return true;
+        }
+        let q = seg.bbox().expand(Nm(active_w.half().0 + 4));
+        self.track_keepout_trees[l as usize]
+            .query_while(q, |ki| {
+                let ko = &self.board.keepouts[ki as usize];
+                if segment_to_keepout_distance_nm(seg, ko) < half_t {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+    }
+
+    /// BVH-accelerated check that `segment_to_board_margin_nm(seg, board) >= min_margin_nm`.
+    pub(crate) fn is_segment_board_margin_at_least(
+        &self,
+        seg: Segment,
+        min_margin_nm: f64,
+    ) -> bool {
+        if self.outline_indexed.is_none() && self.cutouts_indexed.is_empty() {
+            return segment_to_outline_margin_nm(seg, self.board.outline) >= min_margin_nm;
+        }
+        let ma = point_to_indexed_board_margin_closest_nm(
+            seg.start,
+            self.board,
+            self.outline_indexed.as_ref(),
+            &self.cutouts_indexed,
+        )
+        .margin_nm;
+        if ma < min_margin_nm {
+            return false;
+        }
+        let mb = point_to_indexed_board_margin_closest_nm(
+            seg.end,
+            self.board,
+            self.outline_indexed.as_ref(),
+            &self.cutouts_indexed,
+        )
+        .margin_nm;
+        if mb < min_margin_nm {
+            return false;
+        }
+        let pad = Nm((min_margin_nm.ceil() as i64).max(0).saturating_add(2));
+        let q = seg.bbox().expand(pad);
+        for bpoly in self.outline_indexed.iter().chain(&self.cutouts_indexed) {
+            let hit = bpoly
+                .query_edges_while(q, |edge| {
+                    if segment_to_segment_distance_nm(seg, edge) < min_margin_nm {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+            if hit {
+                return false;
+            }
+        }
+        true
     }
 
     /// Deterministic structural heap usage across all owned buffers in bytes.
     pub(crate) fn heap_bytes(&self) -> usize {
+        let rule_halos_bytes: usize = self.rule_halos.iter().map(NetRuleHalos::heap_bytes).sum();
+        let annuli_outer_bytes: usize = self.pairwise_annuli.capacity()
+            * std::mem::size_of::<Vec<PairwiseAnnulusHalos>>()
+            + self
+                .pairwise_annuli
+                .iter()
+                .map(|row| row.capacity() * std::mem::size_of::<PairwiseAnnulusHalos>())
+                .sum::<usize>();
+        let annuli_bytes: usize = self
+            .pairwise_annuli
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(PairwiseAnnulusHalos::heap_bytes)
+            .sum();
+        let keepout_trees_bytes: usize = self.track_keepout_trees.capacity()
+            * std::mem::size_of::<AabbTree>()
+            + self
+                .track_keepout_trees
+                .iter()
+                .map(AabbTree::heap_bytes)
+                .sum::<usize>();
+        let pad_trees_bytes: usize = self.pad_trees.capacity() * std::mem::size_of::<AabbTree>()
+            + self
+                .pad_trees
+                .iter()
+                .map(AabbTree::heap_bytes)
+                .sum::<usize>();
+        let outline_bytes = self
+            .outline_indexed
+            .as_ref()
+            .map_or(0, IndexedPolygon::heap_bytes);
+        let cutouts_bytes: usize = self.cutouts_indexed.capacity()
+            * std::mem::size_of::<IndexedPolygon<'a>>()
+            + self
+                .cutouts_indexed
+                .iter()
+                .map(IndexedPolygon::heap_bytes)
+                .sum::<usize>();
+
         self.pad_obstacles.heap_bytes()
-            + self.static_track_blocked.capacity() * std::mem::size_of::<bool>()
-            + self.static_via_blocked.capacity() * std::mem::size_of::<bool>()
-            + self.halo_tt.capacity() * std::mem::size_of::<(i32, i32)>()
-            + self.halo_tv.capacity() * std::mem::size_of::<(i32, i32)>()
-            + self.halo_vv.capacity() * std::mem::size_of::<(i32, i32)>()
+            + self.static_flags.capacity() * std::mem::size_of::<u8>()
+            + self.rule_halos.capacity() * std::mem::size_of::<NetRuleHalos>()
+            + rule_halos_bytes
+            + annuli_outer_bytes
+            + annuli_bytes
+            + keepout_trees_bytes
+            + pad_trees_bytes
+            + outline_bytes
+            + cutouts_bytes
             + self.halo_via_drill.capacity() * std::mem::size_of::<(i32, i32)>()
             + self.occ_track.capacity() * std::mem::size_of::<u16>()
             + self.occ_via.capacity() * std::mem::size_of::<u16>()
+            + self.occ_diag_slash.capacity() * std::mem::size_of::<u16>()
+            + self.occ_diag_bslash.capacity() * std::mem::size_of::<u16>()
+            + self.temp_net_occ_t.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_occ_v.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_occ_slash.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_occ_bslash.capacity() * std::mem::size_of::<u32>()
+            + self.stamped_t.capacity() * std::mem::size_of::<u32>()
+            + self.stamped_v.capacity() * std::mem::size_of::<u32>()
+            + self.stamped_slash.capacity() * std::mem::size_of::<u32>()
+            + self.stamped_bslash.capacity() * std::mem::size_of::<u32>()
+            + self.congested_cells.capacity() * std::mem::size_of::<u32>()
+            + self.congested_diag.capacity() * std::mem::size_of::<u32>()
             + self.history.capacity() * std::mem::size_of::<u32>()
+            + self.history_diag.capacity() * std::mem::size_of::<u32>()
+            + self.heap.capacity() * std::mem::size_of::<HeapItem>()
             + self.g_score.capacity() * std::mem::size_of::<u32>()
-            + self.parent.capacity() * std::mem::size_of::<usize>()
+            + self.parent.capacity() * std::mem::size_of::<u32>()
             + self.seen_gen.capacity() * std::mem::size_of::<u32>()
+            + self.tree_gen.capacity() * std::mem::size_of::<u32>()
     }
 
     #[inline]
@@ -243,7 +826,8 @@ impl<'a> GridEngine<'a> {
         self.geom.snap_point(p)
     }
 
-    /// Stamp (+1) or unstamp (-1) a routed net's clearance halos into the PathFinder occupancy grids.
+    /// Stamp (+1) or unstamp (-1) a routed net's base-anchored clearance halos into the
+    /// PathFinder occupancy grids using its per-net `(trace_width, clearance)` halo table.
     pub(crate) fn stamp_net(&mut self, route: &NetRoute, delta: i32) {
         let apply = |grid: &mut [u16], idx: usize, delta: i32| {
             if delta > 0 {
@@ -253,50 +837,114 @@ impl<'a> GridEngine<'a> {
             }
         };
 
-        // Mark track occupancy using deduplicated cell stamps per net so a net
-        // doesn't double-count its own halo cells.
-        let mut stamped_t = Vec::new();
-        let mut stamped_v = Vec::new();
+        let geom = self.geom;
+        let halos = &self.rule_halos[route.rule_idx];
+        collect_route_halo_cells(
+            geom,
+            route,
+            &halos.table,
+            true,
+            (0.0, halos.r_tt, 0.0, halos.r_tv),
+            &mut self.stamped_t,
+            &mut self.stamped_v,
+            &mut self.stamped_slash,
+            &mut self.stamped_bslash,
+        );
 
-        for &idx in &route.track_cells {
-            let c = self.cell_of(idx);
-            for &(dx, dy) in &self.halo_tt {
-                if let Some((nx, ny)) = self.offset_xy(c.x, c.y, dx, dy) {
-                    stamped_t.push(self.idx(nx, ny, c.l));
-                }
-            }
-            for &(dx, dy) in &self.halo_tv {
-                if let Some((nx, ny)) = self.offset_xy(c.x, c.y, dx, dy) {
-                    stamped_v.push(self.idx(nx, ny, c.l));
-                }
-            }
+        for &id in &self.stamped_t {
+            apply(&mut self.occ_track, id as usize, delta);
+        }
+        for &id in &self.stamped_v {
+            apply(&mut self.occ_via, id as usize, delta);
+        }
+        for &sq in &self.stamped_slash {
+            apply(&mut self.occ_diag_slash, sq as usize, delta);
+        }
+        for &sq in &self.stamped_bslash {
+            apply(&mut self.occ_diag_bslash, sq as usize, delta);
+        }
+    }
+
+    /// Temporarily stamp the positive outer annular deltas `[r_base(A), r_exact(A, B))`
+    /// from all currently routed nets `A != skip_slot` into `occ_*` before checking conflicts
+    /// or routing a net `B` (`active_rule_idx`) whose rule exceeds `(base_w, base_c)`.
+    ///
+    /// Must be paired with [`Self::rollback_annular_net_deltas`] on every exit path.
+    pub(crate) fn apply_annular_net_deltas(
+        &mut self,
+        routes: &[Option<NetRoute>],
+        skip_slot: usize,
+        active_rule_idx: usize,
+    ) {
+        debug_assert!(self.temp_net_occ_t.is_empty());
+        debug_assert!(self.temp_net_occ_v.is_empty());
+        debug_assert!(self.temp_net_occ_slash.is_empty());
+        debug_assert!(self.temp_net_occ_bslash.is_empty());
+
+        if !self.exceeds_base_rule(active_rule_idx) {
+            return;
         }
 
-        for &(vx, vy, l_lo, l_hi) in &route.vias {
-            for l in l_lo..=l_hi {
-                for &(dx, dy) in &self.halo_tv {
-                    if let Some((nx, ny)) = self.offset_xy(vx, vy, dx, dy) {
-                        stamped_t.push(self.idx(nx, ny, l));
-                    }
-                }
-                for &(dx, dy) in &self.halo_vv {
-                    if let Some((nx, ny)) = self.offset_xy(vx, vy, dx, dy) {
-                        stamped_v.push(self.idx(nx, ny, l));
-                    }
-                }
+        let geom = self.geom;
+
+        for (slot, maybe_route) in routes.iter().enumerate() {
+            if slot == skip_slot {
+                continue;
+            }
+            let Some(other) = maybe_route else {
+                continue;
+            };
+            let ann = &self.pairwise_annuli[other.rule_idx][active_rule_idx];
+            if ann.is_empty {
+                continue;
+            }
+
+            collect_route_halo_cells(
+                geom,
+                other,
+                &ann.table,
+                false,
+                (ann.inner_tt, ann.outer_tt, ann.inner_tv, ann.outer_tv),
+                &mut self.stamped_t,
+                &mut self.stamped_v,
+                &mut self.stamped_slash,
+                &mut self.stamped_bslash,
+            );
+
+            for &id in &self.stamped_t {
+                self.occ_track[id as usize] = self.occ_track[id as usize].saturating_add(1);
+                self.temp_net_occ_t.push(id);
+            }
+            for &id in &self.stamped_v {
+                self.occ_via[id as usize] = self.occ_via[id as usize].saturating_add(1);
+                self.temp_net_occ_v.push(id);
+            }
+            for &sq in &self.stamped_slash {
+                self.occ_diag_slash[sq as usize] =
+                    self.occ_diag_slash[sq as usize].saturating_add(1);
+                self.temp_net_occ_slash.push(sq);
+            }
+            for &sq in &self.stamped_bslash {
+                self.occ_diag_bslash[sq as usize] =
+                    self.occ_diag_bslash[sq as usize].saturating_add(1);
+                self.temp_net_occ_bslash.push(sq);
             }
         }
+    }
 
-        stamped_t.sort_unstable();
-        stamped_t.dedup();
-        for id in stamped_t {
-            apply(&mut self.occ_track, id, delta);
+    /// Exact rollback of all temporary stamps applied by [`Self::apply_annular_net_deltas`].
+    pub(crate) fn rollback_annular_net_deltas(&mut self) {
+        for id in self.temp_net_occ_t.drain(..) {
+            self.occ_track[id as usize] = self.occ_track[id as usize].saturating_sub(1);
         }
-
-        stamped_v.sort_unstable();
-        stamped_v.dedup();
-        for id in stamped_v {
-            apply(&mut self.occ_via, id, delta);
+        for id in self.temp_net_occ_v.drain(..) {
+            self.occ_via[id as usize] = self.occ_via[id as usize].saturating_sub(1);
+        }
+        for sq in self.temp_net_occ_slash.drain(..) {
+            self.occ_diag_slash[sq as usize] = self.occ_diag_slash[sq as usize].saturating_sub(1);
+        }
+        for sq in self.temp_net_occ_bslash.drain(..) {
+            self.occ_diag_bslash[sq as usize] = self.occ_diag_bslash[sq as usize].saturating_sub(1);
         }
     }
 
@@ -311,6 +959,21 @@ impl<'a> GridEngine<'a> {
                 return true;
             }
         }
+        for &idx in &route.stub_check_cells {
+            if self.occ_track[idx] > 1 {
+                return true;
+            }
+        }
+        for &sq in &route.diag_slash_cells {
+            if self.occ_diag_slash[sq] > 1 {
+                return true;
+            }
+        }
+        for &sq in &route.diag_bslash_cells {
+            if self.occ_diag_bslash[sq] > 1 {
+                return true;
+            }
+        }
         for &(vx, vy, l_lo, l_hi) in &route.vias {
             for l in l_lo..=l_hi {
                 if self.occ_via[self.idx(vx, vy, l)] > 1 {
@@ -322,21 +985,230 @@ impl<'a> GridEngine<'a> {
     }
 }
 
+/// Expand a routed net's track cells, diagonal edges, vias, and off-grid pad stubs through
+/// `table` (and continuous stub clearance bounds `stub_radii = (in_tt, out_tt, in_tv, out_tv)`)
+/// into sorted, deduplicated `stamped_*` cell lists.
+#[allow(clippy::too_many_arguments)]
+fn collect_route_halo_cells(
+    geom: GridGeom,
+    route: &NetRoute,
+    table: &HaloTable,
+    include_self_diag: bool,
+    stub_radii: (f64, f64, f64, f64),
+    stamped_t: &mut Vec<u32>,
+    stamped_v: &mut Vec<u32>,
+    stamped_slash: &mut Vec<u32>,
+    stamped_bslash: &mut Vec<u32>,
+) {
+    stamped_t.clear();
+    stamped_v.clear();
+    stamped_slash.clear();
+    stamped_bslash.clear();
+
+    for &idx in &route.track_cells {
+        let c = geom.cell_of(idx);
+        for &(dx, dy) in &table.tt {
+            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                stamped_t.push(geom.idx(nx, ny, c.l) as u32);
+            }
+        }
+        for &(dx, dy) in &table.tv {
+            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                stamped_v.push(geom.idx(nx, ny, c.l) as u32);
+            }
+        }
+        for &(dx, dy) in &table.track_to_slash {
+            if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
+                stamped_slash.push(geom.idx(sx, sy, c.l) as u32);
+            }
+        }
+        for &(dx, dy) in &table.track_to_bslash {
+            if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
+                stamped_bslash.push(geom.idx(sx, sy, c.l) as u32);
+            }
+        }
+    }
+
+    for &sq in &route.diag_slash_cells {
+        if include_self_diag {
+            stamped_slash.push(sq as u32);
+            stamped_bslash.push(sq as u32);
+        }
+        let c = geom.cell_of(sq);
+        for &(dx, dy) in &table.slash_to_track {
+            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                stamped_t.push(geom.idx(nx, ny, c.l) as u32);
+            }
+        }
+        for &(dx, dy) in &table.slash_to_via {
+            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                stamped_v.push(geom.idx(nx, ny, c.l) as u32);
+            }
+        }
+    }
+
+    for &sq in &route.diag_bslash_cells {
+        if include_self_diag {
+            stamped_slash.push(sq as u32);
+            stamped_bslash.push(sq as u32);
+        }
+        let c = geom.cell_of(sq);
+        for &(dx, dy) in &table.bslash_to_track {
+            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                stamped_t.push(geom.idx(nx, ny, c.l) as u32);
+            }
+        }
+        for &(dx, dy) in &table.bslash_to_via {
+            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                stamped_v.push(geom.idx(nx, ny, c.l) as u32);
+            }
+        }
+    }
+
+    for &(vx, vy, l_lo, l_hi) in &route.vias {
+        for l in l_lo..=l_hi {
+            for &(dx, dy) in &table.vt {
+                if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                    stamped_t.push(geom.idx(nx, ny, l) as u32);
+                }
+            }
+            for &(dx, dy) in &table.vv {
+                if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                    stamped_v.push(geom.idx(nx, ny, l) as u32);
+                }
+            }
+            for &(dx, dy) in &table.via_to_slash {
+                if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
+                    stamped_slash.push(geom.idx(sx, sy, l) as u32);
+                }
+            }
+            for &(dx, dy) in &table.via_to_bslash {
+                if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
+                    stamped_bslash.push(geom.idx(sx, sy, l) as u32);
+                }
+            }
+        }
+    }
+
+    // Stamp exact continuous clearance halos around emitted off-grid Tier-2/Tier-3 pad stubs
+    // so foreign tracks, vias, and diagonals cannot cut across multi-pitch stubs.
+    let (in_tt, out_tt, in_tv, out_tv) = stub_radii;
+    let max_stub_r = out_tt.max(out_tv);
+    if !route.stub_segments.is_empty() && max_stub_r > 0.0 {
+        let diag_pad = (geom.pitch as f64) * std::f64::consts::SQRT_2;
+        for &(seg, l) in &route.stub_segments {
+            let (x0, x1, y0, y1) = geom.bbox_cell_range(seg.bbox(), max_stub_r + diag_pad);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let pt = geom.cell_point(x, y);
+                    let d = point_to_segment_distance_nm(pt, seg);
+                    if (in_tt <= 0.0 || d >= in_tt) && d < out_tt {
+                        stamped_t.push(geom.idx(x, y, l) as u32);
+                    }
+                    if (in_tv <= 0.0 || d >= in_tv) && d < out_tv {
+                        stamped_v.push(geom.idx(x, y, l) as u32);
+                    }
+                    if x + 1 < geom.nx && y + 1 < geom.ny && d < out_tt + diag_pad {
+                        let p11 = geom.cell_point(x + 1, y + 1);
+                        let p10 = geom.cell_point(x + 1, y);
+                        let p01 = geom.cell_point(x, y + 1);
+                        let ds = segment_to_segment_distance_nm(Segment::new(pt, p11), seg);
+                        if (in_tt <= 0.0 || ds >= in_tt) && ds < out_tt {
+                            stamped_slash.push(geom.idx(x, y, l) as u32);
+                        }
+                        let db = segment_to_segment_distance_nm(Segment::new(p10, p01), seg);
+                        if (in_tt <= 0.0 || db >= in_tt) && db < out_tt {
+                            stamped_bslash.push(geom.idx(x, y, l) as u32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    stamped_t.sort_unstable();
+    stamped_t.dedup();
+    stamped_v.sort_unstable();
+    stamped_v.dedup();
+    stamped_slash.sort_unstable();
+    stamped_slash.dedup();
+    stamped_bslash.sort_unstable();
+    stamped_bslash.dedup();
+}
+
 /// Precompute all integer grid offsets `(dx, dy)` whose Euclidean distance in nm is
 /// strictly less than `required_nm`.
 pub(crate) fn build_disk_halo(required_nm: f64, pitch_nm: f64) -> Vec<(i32, i32)> {
-    let r = (required_nm / pitch_nm).ceil() as i32;
-    let req_sq = required_nm * required_nm;
+    build_disk_annulus(0.0, required_nm, pitch_nm)
+}
+
+/// Precompute integer grid offsets `(dx, dy)` lying strictly in the outer annulus
+/// `[inner_nm, outer_nm)` such that `build_disk_halo(inner) ⊔ build_disk_annulus(inner, outer)
+/// == build_disk_halo(outer)`.
+pub(crate) fn build_disk_annulus(inner_nm: f64, outer_nm: f64, pitch_nm: f64) -> Vec<(i32, i32)> {
+    if outer_nm <= inner_nm + 1e-6 {
+        return Vec::new();
+    }
+    let r = (outer_nm / pitch_nm).ceil() as i32;
+    let inner_sq = inner_nm * inner_nm;
+    let outer_sq = outer_nm * outer_nm;
     let mut offsets = Vec::new();
     for dy in -r..=r {
         for dx in -r..=r {
             let dist_sq = ((dx as f64) * pitch_nm).powi(2) + ((dy as f64) * pitch_nm).powi(2);
-            if dist_sq + 1.0 < req_sq {
+            let above_inner = inner_nm <= 0.0 || dist_sq + 1.0 >= inner_sq;
+            if above_inner && dist_sq + 1.0 < outer_sq {
                 offsets.push((dx, dy));
             }
         }
     }
     offsets
+}
+
+/// Precompute integer offsets `(dx, dy)` from a diagonal unit square `(sx, sy)` to a grid point
+/// `(sx + dx, sy + dy)` whose exact Euclidean distance to the unit diagonal segment lies in
+/// `[inner_nm, outer_nm)`.
+pub(crate) fn build_diag_to_point_annulus(
+    inner_nm: f64,
+    outer_nm: f64,
+    pitch_nm: f64,
+    is_slash: bool,
+) -> Vec<(i32, i32)> {
+    if outer_nm <= inner_nm + 1e-6 {
+        return Vec::new();
+    }
+    let r = (outer_nm / pitch_nm).ceil() as i32 + 1;
+    let inner_sq = inner_nm * inner_nm;
+    let outer_sq = outer_nm * outer_nm;
+    let pitch_sq = pitch_nm * pitch_nm;
+    let mut offsets = Vec::new();
+    for dy in -r..=(r + 1) {
+        for dx in -r..=(r + 1) {
+            let u = dx as f64;
+            let v = dy as f64;
+            let dist_sq_units = if is_slash {
+                let t = (0.5 * (u + v)).clamp(0.0, 1.0);
+                (u - t) * (u - t) + (v - t) * (v - t)
+            } else {
+                let t = (0.5 * (1.0 - u + v)).clamp(0.0, 1.0);
+                let cx = 1.0 - t;
+                let cy = t;
+                (u - cx) * (u - cx) + (v - cy) * (v - cy)
+            };
+            let dist_sq = dist_sq_units * pitch_sq;
+            let above_inner = inner_nm <= 0.0 || dist_sq + 1.0 >= inner_sq;
+            if above_inner && dist_sq + 1.0 < outer_sq {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    offsets
+}
+
+/// Negate offsets to invert a `diag-square -> point` halo into the exact symmetric
+/// `point -> diag-square` halo.
+pub(crate) fn invert_halo(halo: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    halo.iter().map(|&(dx, dy)| (-dx, -dy)).collect()
 }
 
 pub(crate) fn net_bbox_perimeter(board: &Board, pad_indices: &[usize]) -> i64 {
@@ -539,5 +1411,69 @@ mod tests {
         let board = b.build();
         assert_eq!(net_bbox_perimeter(&board, &[0, 1]), 13_000_000);
         assert_eq!(net_bbox_perimeter(&board, &[]), 0);
+    }
+
+    #[test]
+    fn diag_halo_symmetry_and_x_crossing_conflict_detection() {
+        // Pitch = 0.50 mm, trace_width = 0.15 mm, clearance = 0.15 mm -> req_tt = 0.30 mm < 0.353 mm (pitch / sqrt(2)).
+        // Endpoints do NOT conflict across the square, so only same-square X-crossing catches it!
+        let mut b = Board::builder("diag_x", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(1);
+        b = b.rules(pcb_core::DesignRules {
+            trace_width: Nm::from_mm(0.15),
+            clearance: Nm::from_mm(0.15),
+            ..Default::default()
+        });
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.5),
+            ..Default::default()
+        };
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine");
+
+        let sq = engine.idx(6, 6, 0);
+        let r_slash = NetRoute {
+            net_id: n1,
+            rule_idx: engine.rule_index_for_net(n1),
+            paths: vec![],
+            track_cells: vec![engine.idx(6, 6, 0), engine.idx(7, 7, 0)],
+            diag_slash_cells: vec![sq],
+            diag_bslash_cells: vec![],
+            vias: vec![],
+            stub_segments: vec![],
+            stub_check_cells: vec![],
+        };
+        let r_bslash = NetRoute {
+            net_id: n2,
+            rule_idx: engine.rule_index_for_net(n2),
+            paths: vec![],
+            track_cells: vec![engine.idx(7, 6, 0), engine.idx(6, 7, 0)],
+            diag_slash_cells: vec![],
+            diag_bslash_cells: vec![sq],
+            vias: vec![],
+            stub_segments: vec![],
+            stub_check_cells: vec![],
+        };
+
+        engine.stamp_net(&r_slash, 1);
+        assert!(!engine.has_conflict(&r_slash));
+        assert_eq!(engine.occ_diag_slash[sq], 1);
+        assert_eq!(engine.occ_diag_bslash[sq], 1);
+
+        engine.stamp_net(&r_bslash, 1);
+        assert!(
+            engine.has_conflict(&r_slash),
+            "slash route must detect X-crossing"
+        );
+        assert!(
+            engine.has_conflict(&r_bslash),
+            "bslash route must detect X-crossing"
+        );
+
+        engine.stamp_net(&r_bslash, -1);
+        engine.stamp_net(&r_slash, -1);
+        assert_eq!(engine.occ_diag_slash[sq], 0);
+        assert_eq!(engine.occ_diag_bslash[sq], 0);
     }
 }

@@ -1,15 +1,14 @@
+use crate::{
+    CLEARANCE_EPS_NM, DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees,
+    ViolationKind, flush_sorted_violations,
+};
 use pcb_core::distance::{
     point_to_board_margin_closest_nm, point_to_keepout_closest_nm, point_to_pad_closest_nm,
     point_to_segment_closest_nm, segment_to_board_margin_closest_nm, segment_to_keepout_closest_nm,
     segment_to_pad_closest_nm, segment_to_segment_closest_nm,
 };
+use pcb_core::spatial::{AabbEntry, AabbTree};
 use pcb_core::{Nm, Point};
-
-use crate::spatial::{AabbEntry, AabbTree};
-use crate::{
-    CLEARANCE_EPS_NM, DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees,
-    ViolationKind, flush_sorted_violations,
-};
 
 pub(crate) fn check_tracks_vias_and_pads(
     ctx: &DrcContext<'_>,
@@ -94,7 +93,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
         for &ki in &hit_indices {
             let ko = &board.keepouts[ki as usize];
-            if !tbb.intersects(ko.rect) {
+            if !ko.restrictions.tracks || !tbb.intersects(ko.rect) {
                 continue;
             }
             let cp = segment_to_keepout_closest_nm(track.segment(), ko);
@@ -219,6 +218,9 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
         for &ki in &hit_indices {
             let ko = &board.keepouts[ki as usize];
+            if !ko.restrictions.vias {
+                continue;
+            }
             if let Some(&shared_layer) = valid_layers
                 .iter()
                 .find(|&&l| via.spans_layer(l) && ko.layers.contains(l))

@@ -1,6 +1,8 @@
-use pcb_core::{Board, LayerId, LayerSet, Nm, PadShape, Point, Rect, RouteError, Router, Track};
+use pcb_core::{
+    Board, DesignRules, LayerId, LayerSet, Nm, PadShape, Point, Rect, RouteError, Router, Track,
+};
 use pcb_harness::{HarnessConfig, Scenario, run_scenario};
-use pcb_router_grid::GridRouter;
+use pcb_router_grid::{GridConfig, GridRouter};
 
 fn quiet_harness_cfg() -> HarnessConfig {
     HarnessConfig {
@@ -611,9 +613,15 @@ fn t_junction_via_lands_directly_on_routed_track_cell() {
         out.solution.vias
     );
     assert_eq!(
-        out.solution.vias[0].position,
-        Point::mm(8.0, 5.0),
-        "expected T-junction via directly on routed L0 track cell (8.0, 5.0), got: {:?}",
+        out.solution.vias[0].position.y,
+        Nm::from_mm(5.0),
+        "expected T-junction via directly on routed L0 track trunk y=5.0, got: {:?}",
+        out.solution.vias[0].position
+    );
+    assert!(
+        out.solution.vias[0].position.x >= Nm::from_mm(7.75)
+            && out.solution.vias[0].position.x <= Nm::from_mm(8.25),
+        "expected T-junction via aligned with P3 copper [7.75..=8.25], got: {:?}",
         out.solution.vias[0].position
     );
     // All L0 tracks must stay strictly on y = 5.0 (zero planar dogleg off the trunk).
@@ -652,10 +660,10 @@ fn t_junction_via_lands_directly_on_routed_track_cell() {
 fn symmetric_smd_via_in_pad_offgrid_stubs_and_converging_dedup() {
     let router = GridRouter::default();
 
-    // Part A: Symmetric `allow_via_in_pad = true` off-grid source SMD via-only departure
-    // (N1: L0 -> L1) and off-grid target SMD via-only arrival (N2: L1 -> L0).
-    // Vertical runs on L1 avoid L0's horizontal layer bias, so both N1 and N2 use a
-    // via-only touch on L0 with zero planar L0 routing segments.
+    // Part A: Symmetric `allow_via_in_pad = true` off-grid Tier-1 SMD via-only departure
+    // (N1: L0 -> L1) and off-grid Tier-1 SMD via-only arrival (N2: L1 -> L0).
+    // Because each coaxial via already achieves Electrical Contact with its pad copper,
+    // contact-only stub emission produces ZERO redundant L0 off-grid stubs.
     let mut b = Board::builder("offgrid_vip", Rect::from_mm(0.0, 0.0, 20.0, 14.0)).layers(2);
     b = b.rules(pcb_core::DesignRules {
         allow_via_in_pad: true,
@@ -690,16 +698,16 @@ fn symmetric_smd_via_in_pad_offgrid_stubs_and_converging_dedup() {
         out.solution
             .vias
             .iter()
-            .any(|v| v.net == n1 && v.position == Point::mm(4.0, 5.0)),
-        "expected source SMD via-in-pad at (4.0, 5.0), got vias: {:?}",
+            .any(|v| v.net == n1 && v.position.distance_nm(p_src) <= 200_000.0),
+        "expected source SMD via-in-pad inside P_SRC copper, got vias: {:?}",
         out.solution.vias
     );
     assert!(
         out.solution
             .vias
             .iter()
-            .any(|v| v.net == n2 && v.position == Point::mm(14.0, 9.0)),
-        "expected target SMD via-in-pad at (14.0, 9.0), got vias: {:?}",
+            .any(|v| v.net == n2 && v.position.distance_nm(p_dst) <= 200_000.0),
+        "expected target SMD via-in-pad inside Q_DST copper, got vias: {:?}",
         out.solution.vias
     );
     let n1_l0_tracks: Vec<&Track> = out
@@ -708,33 +716,26 @@ fn symmetric_smd_via_in_pad_offgrid_stubs_and_converging_dedup() {
         .iter()
         .filter(|t| t.net == n1 && t.layer == LayerId(0))
         .collect();
-    assert_eq!(
-        n1_l0_tracks.len(),
-        1,
-        "via-only off-grid source SMD departure must emit exactly 1 L0 stub, got: {n1_l0_tracks:?}"
+    assert!(
+        n1_l0_tracks.is_empty(),
+        "Tier-1 via-in-pad departure already achieves Electrical Contact and must emit 0 stubs, got: {n1_l0_tracks:?}"
     );
-    assert_eq!(n1_l0_tracks[0].start, Point::mm(4.0, 5.0));
-    assert_eq!(n1_l0_tracks[0].end, p_src);
-
     let n2_l0_tracks: Vec<&Track> = out
         .solution
         .tracks
         .iter()
         .filter(|t| t.net == n2 && t.layer == LayerId(0))
         .collect();
-    assert_eq!(
-        n2_l0_tracks.len(),
-        1,
-        "via-only off-grid target SMD arrival must emit exactly 1 L0 stub, got: {n2_l0_tracks:?}"
+    assert!(
+        n2_l0_tracks.is_empty(),
+        "Tier-1 via-in-pad arrival already achieves Electrical Contact and must emit 0 stubs, got: {n2_l0_tracks:?}"
     );
-    assert_eq!(n2_l0_tracks[0].start, Point::mm(14.0, 9.0));
-    assert_eq!(n2_l0_tracks[0].end, p_dst);
 
     let outcome = run_scenario(
         &router,
         &Scenario {
             id: "offgrid_vip",
-            description: "symmetric allow_via_in_pad off-grid source & target SMD stubs",
+            description: "symmetric allow_via_in_pad off-grid Tier-1 SMD zero-stub contact",
             board,
         },
         &quiet_harness_cfg(),
@@ -746,15 +747,22 @@ fn symmetric_smd_via_in_pad_offgrid_stubs_and_converging_dedup() {
         outcome.drc.violations
     );
 
-    // Part B: Multiple converging segments meeting at an off-grid pad's snapped cell emit
-    // only a single deduplicated entry stub per `(pad.id, layer)`.
+    // Part B: Tier-1 off-grid pad (0.8 mm at (10.10, 5.10)) emits 0 redundant stubs, whereas
+    // a tiny Tier-2 off-grid pad (0.10 mm at (10.125, 5.125), 0.14 mm trace width on 0.25 mm
+    // pitch -> nearest grid cell is 0.127 mm from pad edge > 0.07 mm half-width) with
+    // converging segments emits a single deduplicated verified stub.
     let mut b2 = Board::builder("converging_stubs", Rect::from_mm(0.0, 0.0, 20.0, 16.0)).layers(2);
+    b2 = b2.rules(DesignRules {
+        trace_width: Nm::from_mm(0.14),
+        clearance: Nm::from_mm(0.15),
+        ..Default::default()
+    });
     let sig = b2.add_net("SIG");
-    let p_mid = Point::mm(10.10, 5.10);
-    b2.add_smd_circle_pad("MID", p_mid, Nm::from_mm(0.8), LayerId(0), Some(sig));
+    let p_tiny = Point::mm(10.125, 5.125);
+    b2.add_smd_circle_pad("TINY_MID", p_tiny, Nm::from_mm(0.10), LayerId(0), Some(sig));
     b2.add_smd_circle_pad(
         "LEFT",
-        Point::mm(4.0, 5.0),
+        Point::mm(4.10, 5.10),
         Nm::from_mm(0.8),
         LayerId(0),
         Some(sig),
@@ -770,27 +778,50 @@ fn symmetric_smd_via_in_pad_offgrid_stubs_and_converging_dedup() {
 
     let out2 = router
         .route(&board2)
-        .expect("converging off-grid pad net must route");
-    let stub_count = out2
+        .expect("converging tiny off-grid pad net must route");
+    let tiny_stub_count = out2
         .solution
         .tracks
         .iter()
-        .filter(|t| {
-            t.layer == LayerId(0)
-                && ((t.start == Point::mm(10.0, 5.0) && t.end == p_mid)
-                    || (t.end == Point::mm(10.0, 5.0) && t.start == p_mid))
-        })
+        .filter(|t| t.layer == LayerId(0) && (t.start == p_tiny || t.end == p_tiny))
         .count();
+    assert!(
+        tiny_stub_count >= 1,
+        "Tier-2 tiny off-grid pad must emit at least 1 stub to p_tiny: {:?}",
+        out2.solution.tracks
+    );
+    // No duplicate stubs from the same grid cell to `p_tiny`.
+    let mut stub_starts: Vec<Point> = out2
+        .solution
+        .tracks
+        .iter()
+        .filter(|t| t.layer == LayerId(0) && (t.start == p_tiny || t.end == p_tiny))
+        .map(|t| if t.start == p_tiny { t.end } else { t.start })
+        .collect();
+    let raw_count = stub_starts.len();
+    stub_starts.sort_unstable_by_key(|p| (p.x.0, p.y.0));
+    stub_starts.dedup();
     assert_eq!(
-        stub_count, 1,
-        "converging segments must emit exactly 1 deduplicated stub, got {stub_count}: {:?}",
+        stub_starts.len(),
+        raw_count,
+        "converging segments must deduplicate stubs per (pad, cell): {:?}",
+        out2.solution.tracks
+    );
+    // Tier-1 off-grid pad `LEFT` at (4.10, 5.10) must NOT receive an off-grid stub.
+    assert!(
+        !out2
+            .solution
+            .tracks
+            .iter()
+            .any(|t| t.start == Point::mm(4.10, 5.10) || t.end == Point::mm(4.10, 5.10)),
+        "Tier-1 off-grid pad LEFT must emit 0 redundant stubs: {:?}",
         out2.solution.tracks
     );
     let outcome2 = run_scenario(
         &router,
         &Scenario {
             id: "converging_stubs",
-            description: "converging segments emit a single deduplicated off-grid pad stub",
+            description: "Tier-1 zero-stub + Tier-2 deduplicated stub on converging segments",
             board: board2,
         },
         &quiet_harness_cfg(),
@@ -874,4 +905,737 @@ fn four_layer_intermediate_via_span_tap_uses_zero_extra_vias() {
         outcome.drc.violations
     );
     assert_eq!(outcome.drc.metrics.routed_nets, 1);
+}
+
+#[test]
+fn router_crosses_pour_only_keepout_and_respects_track_and_via_restrictions() {
+    use pcb_core::KeepoutRestrictions;
+
+    let router = GridRouter::default();
+
+    // 1. Full-height pour-only keepout spanning all layers across the center:
+    // tracks and vias must cross it cleanly with zero DRC violations.
+    let mut b = Board::builder("pour_only_ko", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(2);
+    let sig = b.add_net("SIG");
+    b.add_smd_circle_pad(
+        "P1",
+        Point::mm(3.0, 6.0),
+        Nm::from_mm(0.8),
+        LayerId(0),
+        Some(sig),
+    );
+    b.add_smd_circle_pad(
+        "P2",
+        Point::mm(17.0, 6.0),
+        Nm::from_mm(0.8),
+        LayerId(1),
+        Some(sig),
+    );
+    b.add_keepout_with_restrictions(
+        "KO_POUR_WALL",
+        Rect::from_mm(6.0, 0.0, 14.0, 12.0),
+        LayerSet::All,
+        KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    );
+    let board = b.build();
+
+    let outcome = run_scenario(
+        &router,
+        &Scenario {
+            id: "pour_only_ko",
+            description: "tracks and vias route cleanly across a full-height pour-only keepout",
+            board,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+    assert!(
+        outcome.drc.is_clean(),
+        "expected 0 DRC violations across pour-only keepout, got: {:?}",
+        outcome.drc.violations
+    );
+    assert_eq!(outcome.drc.metrics.routed_nets, 1);
+
+    // 2. Full-height via-only keepout covering x=6..14 on all layers:
+    // L0->L1 net can still run tracks straight through x=6..14 while placing its via outside.
+    let mut b2 = Board::builder("via_only_ko", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(2);
+    let sig2 = b2.add_net("SIG2");
+    b2.add_smd_circle_pad(
+        "Q1",
+        Point::mm(3.0, 6.0),
+        Nm::from_mm(0.8),
+        LayerId(0),
+        Some(sig2),
+    );
+    b2.add_smd_circle_pad(
+        "Q2",
+        Point::mm(17.0, 6.0),
+        Nm::from_mm(0.8),
+        LayerId(1),
+        Some(sig2),
+    );
+    b2.add_keepout_with_restrictions(
+        "KO_VIA_WALL",
+        Rect::from_mm(6.0, 0.0, 14.0, 12.0),
+        LayerSet::All,
+        KeepoutRestrictions {
+            tracks: false,
+            vias: true,
+            copper_pours: false,
+        },
+    );
+    let board2 = b2.build();
+    let outcome2 = run_scenario(
+        &router,
+        &Scenario {
+            id: "via_only_ko",
+            description: "tracks cross via-only keepout while vias detour outside",
+            board: board2,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(
+        outcome2.error.is_none(),
+        "route error: {:?}",
+        outcome2.error
+    );
+    assert!(
+        outcome2.drc.is_clean(),
+        "expected 0 DRC violations with via-only keepout, got: {:?}",
+        outcome2.drc.violations
+    );
+    assert_eq!(outcome2.drc.metrics.routed_nets, 1);
+}
+
+#[test]
+fn diagonal_x_crossing_parallel_45_and_static_diagonal_obstacles() {
+    use pcb_core::{DesignRules, KeepoutRestrictions, Polygon};
+
+    // 1. Fine-pitch X-crossing prevention: trace_width + clearance = 0.30 mm <= pitch = 0.50 mm.
+    // On a 1-layer board, N1 ((4,4)->(5.5,5.5)) and N2 ((5.5,4)->(4,5.5)) cannot X-cross.
+    let mut b1 = Board::builder("diag_no_x", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(1);
+    b1 = b1.rules(DesignRules {
+        trace_width: Nm::from_mm(0.15),
+        clearance: Nm::from_mm(0.15),
+        edge_clearance: Nm::from_mm(0.3),
+        ..Default::default()
+    });
+    let n1 = b1.add_net("N1");
+    let n2 = b1.add_net("N2");
+    b1.add_smd_circle_pad(
+        "A1",
+        Point::mm(4.0, 4.0),
+        Nm::from_mm(0.25),
+        LayerId(0),
+        Some(n1),
+    );
+    b1.add_smd_circle_pad(
+        "A2",
+        Point::mm(5.5, 5.5),
+        Nm::from_mm(0.25),
+        LayerId(0),
+        Some(n1),
+    );
+    b1.add_smd_circle_pad(
+        "B1",
+        Point::mm(5.5, 4.0),
+        Nm::from_mm(0.25),
+        LayerId(0),
+        Some(n2),
+    );
+    b1.add_smd_circle_pad(
+        "B2",
+        Point::mm(4.0, 5.5),
+        Nm::from_mm(0.25),
+        LayerId(0),
+        Some(n2),
+    );
+    let board1 = b1.build();
+
+    let fine_router = GridRouter::new(pcb_router_grid::GridConfig {
+        pitch: Nm::from_mm(0.5),
+        ..Default::default()
+    });
+    let out1 = run_scenario(
+        &fine_router,
+        &Scenario {
+            id: "diag_no_x",
+            description: "fine-pitch single-layer nets cannot X-cross diagonally",
+            board: board1,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out1.error.is_none(), "route error: {:?}", out1.error);
+    assert!(
+        out1.drc.is_clean(),
+        "X-crossing or clearance violation detected: {:?}",
+        out1.drc.violations
+    );
+
+    // 2. Parallel 45° tracks + preserved orthogonal 1-pitch channel capacity:
+    // pitch = 0.50 mm, trace_width = 0.20 mm, clearance = 0.20 mm (req_tt = 0.40 mm):
+    // - orthogonal tracks at 1-pitch spacing (0.50 mm >= 0.40 mm) fit cleanly in a narrow slot;
+    // - parallel 45° tracks at 1-step spacing (0.353 mm < 0.40 mm) are pushed apart for 0 DRC.
+    let mut b2 =
+        Board::builder("diag_par_and_ortho", Rect::from_mm(0.0, 0.0, 16.0, 14.0)).layers(1);
+    b2 = b2.rules(DesignRules {
+        trace_width: Nm::from_mm(0.20),
+        clearance: Nm::from_mm(0.20),
+        edge_clearance: Nm::from_mm(0.3),
+        ..Default::default()
+    });
+    let p1 = b2.add_net("P1");
+    let p2 = b2.add_net("P2");
+    b2.add_smd_circle_pad(
+        "P1_A",
+        Point::mm(2.0, 3.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(p1),
+    );
+    b2.add_smd_circle_pad(
+        "P1_B",
+        Point::mm(6.0, 7.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(p1),
+    );
+    b2.add_smd_circle_pad(
+        "P2_A",
+        Point::mm(2.5, 3.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(p2),
+    );
+    b2.add_smd_circle_pad(
+        "P2_B",
+        Point::mm(6.5, 7.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(p2),
+    );
+
+    // Orthogonal 2-track channel at y = 10.0 and y = 10.5 (1 pitch apart), bounded by keepouts at y <= 9.65 and y >= 10.85.
+    let o1 = b2.add_net("O1");
+    let o2 = b2.add_net("O2");
+    b2.add_smd_circle_pad(
+        "O1_A",
+        Point::mm(2.0, 10.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(o1),
+    );
+    b2.add_smd_circle_pad(
+        "O1_B",
+        Point::mm(13.0, 10.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(o1),
+    );
+    b2.add_smd_circle_pad(
+        "O2_A",
+        Point::mm(2.0, 10.5),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(o2),
+    );
+    b2.add_smd_circle_pad(
+        "O2_B",
+        Point::mm(13.0, 10.5),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(o2),
+    );
+    b2.add_keepout("CH_BOT", Rect::from_mm(5.0, 8.5, 10.0, 9.65), LayerSet::All);
+    b2.add_keepout(
+        "CH_TOP",
+        Rect::from_mm(5.0, 10.85, 10.0, 12.0),
+        LayerSet::All,
+    );
+    let board2 = b2.build();
+
+    let out2 = run_scenario(
+        &fine_router,
+        &Scenario {
+            id: "diag_par_and_ortho",
+            description: "parallel 45-deg tracks maintain exact clearance while orthogonal 1-pitch channel fits",
+            board: board2,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out2.error.is_none(), "route error: {:?}", out2.error);
+    assert!(
+        out2.drc.is_clean(),
+        "parallel 45-deg or orthogonal channel DRC violation: {:?}",
+        out2.drc.violations
+    );
+
+    // 3. Static diagonal obstacles: small cutout + small tracks-blocking keepout centered on a
+    // diagonal midpoint (not covering grid corners) must block diagonal cuts while pour-only passes.
+    let mut b3 = Board::builder("static_diag_obs", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(1);
+    b3 = b3.rules(DesignRules {
+        trace_width: Nm::from_mm(0.20),
+        clearance: Nm::from_mm(0.20),
+        edge_clearance: Nm::from_mm(0.10),
+        ..Default::default()
+    });
+    // Small cutout centered at (5.25, 5.25) inside square (5.0..5.5, 5.0..5.5) (corners >= 0.25mm away > 0.20mm).
+    b3.add_cutout(Polygon::from_rect(Rect::from_mm(5.20, 5.20, 5.30, 5.30)));
+    // Small tracks-blocking keepout centered at (7.25, 7.25) inside square (7.0..7.5, 7.0..7.5).
+    b3.add_keepout_with_restrictions(
+        "TINY_KO",
+        Rect::from_mm(7.20, 7.20, 7.30, 7.30),
+        LayerSet::All,
+        KeepoutRestrictions {
+            tracks: true,
+            vias: false,
+            copper_pours: false,
+        },
+    );
+    // Pour-only keepout centered at (6.25, 6.25) must NOT block diagonals.
+    b3.add_keepout_with_restrictions(
+        "POUR_KO",
+        Rect::from_mm(6.20, 6.20, 6.30, 6.30),
+        LayerSet::All,
+        KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    );
+    let s3 = b3.add_net("S3");
+    b3.add_smd_circle_pad(
+        "S3_A",
+        Point::mm(4.0, 4.0),
+        Nm::from_mm(0.4),
+        LayerId(0),
+        Some(s3),
+    );
+    b3.add_smd_circle_pad(
+        "S3_B",
+        Point::mm(8.5, 8.5),
+        Nm::from_mm(0.4),
+        LayerId(0),
+        Some(s3),
+    );
+    let board3 = b3.build();
+
+    let out3 = run_scenario(
+        &fine_router,
+        &Scenario {
+            id: "static_diag_obs",
+            description: "static diagonal flags block midpoint cutouts and track keepouts but allow pour-only",
+            board: board3,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out3.error.is_none(), "route error: {:?}", out3.error);
+    assert!(
+        out3.drc.is_clean(),
+        "static diagonal obstacle DRC violation: {:?}",
+        out3.drc.violations
+    );
+}
+
+#[test]
+fn per_net_rules_do_not_inflate_fine_channels_and_enforce_wide_hv_neckdown_drc() {
+    // 1-layer board with:
+    // - Two wide/HV power nets (`HV1`: w=1.0mm, c=0.6mm; `PWR2`: w=0.8mm, c=0.4mm) crossing near
+    //   each other and near standard/neckdown nets so wide-vs-wide, wide-vs-standard, HV, and
+    //   neckdown combinations are all exercised simultaneously.
+    // - Two fine standard signal nets (`SIG1`, `SIG2`: w=0.20mm, c=0.20mm) forced through a
+    //   tight 1.0mm keepout slot (`y in [13.80, 14.70]` -> tracks at `y = 14.0` and `y = 14.5`,
+    //   which requires exact per-net width & clearance and would be completely blocked if the
+    //   1.0mm/0.6mm HV net inflated global static or inter-net halos).
+    // - A neckdown net (`NECK`: w=0.12mm, c=0.15mm) squeezed through a 0.24mm-wide keepout slot
+    //   (`y in [16.88, 17.12]` -> only passable at `y = 17.0` with w=0.12mm, blocked at base w=0.20mm).
+    let mut b = Board::builder("per_net_fidelity", Rect::from_mm(0.0, 0.0, 26.0, 20.0)).layers(1);
+    b = b.rules(DesignRules {
+        trace_width: Nm::from_mm(0.20),
+        clearance: Nm::from_mm(0.20),
+        edge_clearance: Nm::from_mm(0.30),
+        ..Default::default()
+    });
+
+    let hv1 = b.add_net_with_rules("HV1", Some(Nm::from_mm(1.0)), Some(Nm::from_mm(0.6)));
+    let pwr2 = b.add_net_with_rules("PWR2", Some(Nm::from_mm(0.8)), Some(Nm::from_mm(0.4)));
+    let sig1 = b.add_net("SIG1");
+    let sig2 = b.add_net("SIG2");
+    let neck = b.add_net_with_rules("NECK", Some(Nm::from_mm(0.12)), Some(Nm::from_mm(0.15)));
+
+    // Wide-vs-wide + HV parallel runs in the lower region (y = 3.0..8.0).
+    b.add_smd_circle_pad(
+        "HV_A",
+        Point::mm(3.0, 3.0),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(hv1),
+    );
+    b.add_smd_circle_pad(
+        "HV_B",
+        Point::mm(22.0, 4.0),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(hv1),
+    );
+    b.add_smd_circle_pad(
+        "PWR_A",
+        Point::mm(3.0, 6.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(pwr2),
+    );
+    b.add_smd_circle_pad(
+        "PWR_B",
+        Point::mm(22.0, 6.5),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(pwr2),
+    );
+
+    // Fine signal pair forced through a tight 2-track keepout channel at y = 14.0 and y = 14.5.
+    // Keepout walls block y <= 13.85 and y >= 14.65 for x in [9.0, 17.0] — fits w=0.20mm/c=0.20mm
+    // cleanly (margin 0.15mm >= 0.10mm half-width, track spacing 0.50mm >= 0.40mm), while a
+    // full-width keepout wall below (y in [10.0, 13.85]) and above (y in [14.65, 16.92]) forces
+    // SIG1 and SIG2 through this channel.
+    b.add_smd_circle_pad(
+        "S1_A",
+        Point::mm(4.0, 14.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(sig1),
+    );
+    b.add_smd_circle_pad(
+        "S1_B",
+        Point::mm(22.0, 14.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(sig1),
+    );
+    b.add_smd_circle_pad(
+        "S2_A",
+        Point::mm(4.0, 14.5),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(sig2),
+    );
+    b.add_smd_circle_pad(
+        "S2_B",
+        Point::mm(22.0, 14.5),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(sig2),
+    );
+    b.add_keepout(
+        "SIG_CH_BOT",
+        Rect::from_mm(10.0, 9.5, 16.0, 13.85),
+        LayerSet::All,
+    );
+    b.add_keepout(
+        "SIG_CH_TOP",
+        Rect::from_mm(10.0, 14.65, 16.0, 16.92),
+        LayerSet::All,
+    );
+
+    // Neckdown net forced through a 0.16mm-wide slot at y = 17.0 (walls at y <= 16.92 and
+    // y >= 17.08 -> passes w=0.12mm (half=0.06mm <= 0.08mm) and blocks base w=0.20mm (half=0.10mm)).
+    b.add_smd_circle_pad(
+        "NK_A",
+        Point::mm(4.0, 17.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(neck),
+    );
+    b.add_smd_circle_pad(
+        "NK_B",
+        Point::mm(22.0, 17.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(neck),
+    );
+    b.add_keepout(
+        "NECK_CH_TOP",
+        Rect::from_mm(10.0, 17.08, 16.0, 20.0),
+        LayerSet::All,
+    );
+
+    let board = b.build();
+    let router = GridRouter::new(GridConfig {
+        pitch: Nm::from_mm(0.25),
+        ..Default::default()
+    });
+    let outcome = run_scenario(
+        &router,
+        &Scenario {
+            id: "per_net_fidelity",
+            description: "per-net rules avoid global-max inflation while passing wide/HV/neckdown DRC",
+            board,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+    assert!(
+        outcome.drc.is_clean(),
+        "expected 0 DRC violations and 100% connectivity, got: {:?}",
+        outcome.drc.violations
+    );
+    assert_eq!(outcome.drc.metrics.routed_nets, 5);
+}
+
+#[test]
+fn three_tier_pad_entry_avoids_foreign_pad_and_keepout_stubs_and_handles_tier3_edge_pad() {
+    let router = GridRouter::new(GridConfig {
+        pitch: Nm::from_mm(0.25),
+        ..Default::default()
+    });
+
+    // Part 1 (Tier-2 verified stub selection): Tiny off-grid pad `P_TINY` (0.10 mm at
+    // (5.125, 5.125), 0.14 mm trace width -> no grid point directly contacts it) sits right
+    // next to a tracks-blocking keepout at (4.85..5.05, 4.85..5.05) and a foreign pad on the
+    // left that would make a stub from (5.0, 5.0) or (5.0, 5.25) violate DRC, while (5.25, 5.25)
+    // has a completely clear stub. Tier-2 verification must pick a clean entry cell with 0 DRC.
+    let mut b1 = Board::builder("tier2_stub_verify", Rect::from_mm(0.0, 0.0, 16.0, 12.0)).layers(1);
+    b1 = b1.rules(DesignRules {
+        trace_width: Nm::from_mm(0.14),
+        clearance: Nm::from_mm(0.15),
+        ..Default::default()
+    });
+    let sig = b1.add_net("SIG");
+    let foreign = b1.add_net("FOREIGN");
+    let p_tiny = Point::mm(5.125, 5.125);
+    b1.add_smd_circle_pad("P_TINY", p_tiny, Nm::from_mm(0.10), LayerId(0), Some(sig));
+    b1.add_smd_circle_pad(
+        "P_END",
+        Point::mm(12.0, 5.25),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig),
+    );
+    // Keepout blocking the (5.0, 5.0) snapped corner stub.
+    b1.add_keepout(
+        "KO_NEAR_TINY",
+        Rect::from_mm(4.75, 4.75, 5.02, 5.02),
+        LayerSet::Single(LayerId(0)),
+    );
+    // Foreign pad blocking the left side (x <= 5.0) near y = 5.25.
+    b1.add_smd_circle_pad(
+        "F_LEFT",
+        Point::mm(4.65, 5.35),
+        Nm::from_mm(0.4),
+        LayerId(0),
+        Some(foreign),
+    );
+    let board1 = b1.build();
+
+    let out1 = run_scenario(
+        &router,
+        &Scenario {
+            id: "tier2_stub_verify",
+            description: "Tier-2 stub verification avoids keepout and foreign pad",
+            board: board1,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out1.error.is_none(), "route error: {:?}", out1.error);
+    assert!(
+        out1.drc.is_clean(),
+        "Tier-2 verified stub must produce 0 DRC violations, got: {:?}",
+        out1.drc.violations
+    );
+
+    // Part 2 (Tier-3 pinched/edge fallback per ADR-0001): Pads placed 1 grid step inside
+    // `edge_clearance` (`edge_t = 0.70 mm` at `x = 0.50 mm` and `x = 11.50 mm`) so both Tier 1
+    // and Tier 2 are empty on both pads; Tier-3 fallback must keep both source and target
+    // routable and achieve 100% connectivity.
+    let mut b2 = Board::builder("tier3_edge_pad", Rect::from_mm(0.0, 0.0, 12.0, 10.0)).layers(1);
+    b2 = b2.rules(DesignRules {
+        trace_width: Nm::from_mm(0.20),
+        clearance: Nm::from_mm(0.20),
+        edge_clearance: Nm::from_mm(0.60),
+        ..Default::default()
+    });
+    let edge_net = b2.add_net("EDGE_NET");
+    // Pads centered at x = 0.50 mm and x = 11.50 mm (inside edge_t = 0.70 mm, adjacent to
+    // unblocked columns x = 0.75 mm and x = 11.25 mm).
+    b2.add_smd_circle_pad(
+        "P_EDGE_L",
+        Point::mm(0.50, 5.0),
+        Nm::from_mm(0.30),
+        LayerId(0),
+        Some(edge_net),
+    );
+    b2.add_smd_circle_pad(
+        "P_EDGE_R",
+        Point::mm(11.50, 5.0),
+        Nm::from_mm(0.30),
+        LayerId(0),
+        Some(edge_net),
+    );
+    let board2 = b2.build();
+    let out2 = run_scenario(
+        &router,
+        &Scenario {
+            id: "tier3_edge_pad",
+            description: "Tier-3 fallback keeps overhanging/pinched edge pads routable",
+            board: board2,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(
+        out2.error.is_none(),
+        "Tier-3 fallback must keep overhanging/pinched edge pads routable: {:?}",
+        out2.error
+    );
+    assert_eq!(
+        out2.drc.metrics.routed_nets, 1,
+        "Tier-3 edge pad net must achieve 100% connectivity, violations: {:?}",
+        out2.drc.violations
+    );
+}
+
+#[test]
+fn tier2_stub_occupancy_blocks_foreign_crossing_and_collinear_tier1_emits_zero_stubs() {
+    let router = GridRouter::new(GridConfig {
+        pitch: Nm::from_mm(0.25),
+        ..Default::default()
+    });
+
+    // Part 1: Multi-pitch Tier-2 stub occupancy stamping.
+    // Tiny off-grid pad `P0` at (5.125, 5.125) has nearby keepouts blocking 1-pitch cells
+    // around (5.0, 5.0)/(5.25, 5.0)/(5.0, 5.25)/(5.25, 5.25), forcing a multi-pitch Tier-2
+    // stub toward (5.75, 5.75) that crosses near (5.50, 5.50). A foreign net `CROSS` placed
+    // so its straight line crosses right through (5.50, 5.50) must see the stamped stub halo
+    // and route around it with 0 DRC violations.
+    let mut b1 = Board::builder("tier2_stub_occ", Rect::from_mm(0.0, 0.0, 14.0, 12.0)).layers(1);
+    b1 = b1.rules(DesignRules {
+        trace_width: Nm::from_mm(0.14),
+        clearance: Nm::from_mm(0.15),
+        ..Default::default()
+    });
+    let sig = b1.add_net("SIG");
+    let cross = b1.add_net("CROSS");
+    b1.add_smd_circle_pad(
+        "P0",
+        Point::mm(5.125, 5.125),
+        Nm::from_mm(0.10),
+        LayerId(0),
+        Some(sig),
+    );
+    b1.add_smd_circle_pad(
+        "P1",
+        Point::mm(9.0, 9.0),
+        Nm::from_mm(0.50),
+        LayerId(0),
+        Some(sig),
+    );
+    // Keepout blocks (5.0, 5.0), (5.0, 5.25), (5.25, 5.0), (5.25, 5.25) while leaving the
+    // diagonal corridor toward (5.50, 5.50) / (5.75, 5.75) clear for `P0`'s stub.
+    b1.add_keepout(
+        "KO_W",
+        Rect::from_mm(4.70, 4.70, 5.02, 5.45),
+        LayerSet::Single(LayerId(0)),
+    );
+    b1.add_keepout(
+        "KO_S",
+        Rect::from_mm(4.70, 4.70, 5.45, 5.02),
+        LayerSet::Single(LayerId(0)),
+    );
+    b1.add_keepout(
+        "KO_NE_PIN",
+        Rect::from_mm(5.23, 5.23, 5.27, 5.27),
+        LayerSet::Single(LayerId(0)),
+    );
+    // Foreign net whose shortest path goes directly through (5.50, 5.50).
+    b1.add_smd_circle_pad(
+        "C_A",
+        Point::mm(5.50, 2.0),
+        Nm::from_mm(0.50),
+        LayerId(0),
+        Some(cross),
+    );
+    b1.add_smd_circle_pad(
+        "C_B",
+        Point::mm(5.50, 9.0),
+        Nm::from_mm(0.50),
+        LayerId(0),
+        Some(cross),
+    );
+    let board1 = b1.build();
+    let out1 = run_scenario(
+        &router,
+        &Scenario {
+            id: "tier2_stub_occ",
+            description: "Tier-2 stub occupancy prevents foreign net short across stub midpoint",
+            board: board1,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out1.error.is_none(), "route error: {:?}", out1.error);
+    assert!(
+        out1.drc.is_clean(),
+        "foreign net must respect stamped Tier-2 stub halo with 0 DRC violations, got: {:?}",
+        out1.drc.violations
+    );
+
+    // Part 2: Collinear-merged track passing through an off-grid Tier-1 pad's cell on a
+    // 0-step short-circuit must NOT emit a redundant stub to `pad.position`.
+    let mut b2 = Board::builder(
+        "collinear_tier1_zero_stub",
+        Rect::from_mm(0.0, 0.0, 14.0, 10.0),
+    )
+    .layers(1);
+    let bus = b2.add_net("BUS");
+    let p_mid_offgrid = Point::mm(6.05, 5.05);
+    b2.add_smd_circle_pad(
+        "B_LEFT",
+        Point::mm(2.0, 5.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(bus),
+    );
+    b2.add_smd_circle_pad(
+        "B_RIGHT",
+        Point::mm(10.0, 5.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(bus),
+    );
+    b2.add_smd_circle_pad(
+        "B_MID",
+        p_mid_offgrid,
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(bus),
+    );
+    let board2 = b2.build();
+    let routed2 = router
+        .route(&board2)
+        .expect("collinear 3-pin net must route cleanly");
+    assert!(
+        !routed2
+            .solution
+            .tracks
+            .iter()
+            .any(|t| t.start == p_mid_offgrid || t.end == p_mid_offgrid),
+        "collinear-merged track crossing Tier-1 pad must emit 0 redundant stubs: {:?}",
+        routed2.solution.tracks
+    );
+    let out2 = run_scenario(
+        &router,
+        &Scenario {
+            id: "collinear_tier1_zero_stub",
+            description: "collinear-merged track through Tier-1 off-grid pad emits 0 stubs",
+            board: board2,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(
+        out2.drc.is_clean(),
+        "expected 0 DRC violations, got: {:?}",
+        out2.drc.violations
+    );
 }

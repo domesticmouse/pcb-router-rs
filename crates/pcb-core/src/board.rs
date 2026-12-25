@@ -178,6 +178,38 @@ impl Pad {
     }
 }
 
+/// Independent per-feature restriction flags for a [`Keepout`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KeepoutRestrictions {
+    /// Disallow copper tracks and **Teardrops** inside the keepout.
+    pub tracks: bool,
+    /// Disallow vias whose **Via Span** overlaps the keepout's layers.
+    pub vias: bool,
+    /// Disallow poured **Filled Copper Zones** inside the keepout.
+    pub copper_pours: bool,
+}
+
+impl KeepoutRestrictions {
+    /// Disallow tracks, vias, and copper pours (default for synthetic keepouts).
+    pub const ALL: Self = Self {
+        tracks: true,
+        vias: true,
+        copper_pours: true,
+    };
+
+    /// Returns `true` when at least one modeled feature type is restricted.
+    #[inline]
+    pub const fn any(self) -> bool {
+        self.tracks || self.vias || self.copper_pours
+    }
+}
+
+impl Default for KeepoutRestrictions {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// A routing keepout / obstacle region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keepout {
@@ -187,6 +219,8 @@ pub struct Keepout {
     /// Optional exact polygon boundary for non-rectangular keepout zones.
     pub polygon: Option<Polygon>,
     pub layers: LayerSet,
+    /// Independent per-feature restriction flags (tracks/teardrops, vias, copper pours).
+    pub restrictions: KeepoutRestrictions,
 }
 
 /// A copper pour / plane zone definition on a board (unfilled outline + rules).
@@ -314,6 +348,9 @@ pub enum BoardValidationError {
     EmptyKeepoutLayers {
         keepout: String,
     },
+    EmptyKeepoutRestrictions {
+        keepout: String,
+    },
     UnknownKeepoutLayer {
         keepout: String,
         layer: LayerId,
@@ -418,6 +455,9 @@ impl fmt::Display for BoardValidationError {
             ),
             Self::EmptyKeepoutLayers { keepout } => {
                 write!(f, "keepout '{keepout}' has an empty layer set")
+            }
+            Self::EmptyKeepoutRestrictions { keepout } => {
+                write!(f, "keepout '{keepout}' has no active restrictions")
             }
             Self::UnknownKeepoutLayer { keepout, layer } => {
                 write!(f, "keepout '{keepout}' references unknown layer {layer}")
@@ -752,7 +792,7 @@ impl Board {
             }
         }
 
-        // 6. Keepouts: layer references, positive rect, polygon validity & rect enclosure.
+        // 6. Keepouts: layer references, active restrictions, positive rect, polygon validity & rect enclosure.
         for keepout in &self.keepouts {
             if let Err(err) = validate_layer_set(&keepout.layers, &layer_ids) {
                 return Err(match err {
@@ -763,6 +803,11 @@ impl Board {
                         keepout: keepout.name.clone(),
                         layer,
                     },
+                });
+            }
+            if !keepout.restrictions.any() {
+                return Err(BoardValidationError::EmptyKeepoutRestrictions {
+                    keepout: keepout.name.clone(),
                 });
             }
             let kw = keepout.rect.width();
@@ -1112,22 +1157,45 @@ impl BoardBuilder {
         )
     }
 
-    /// Add a rectangular keepout zone.
+    /// Add a rectangular keepout disallowing tracks, vias, and copper pours.
     pub fn add_keepout(&mut self, name: impl Into<String>, rect: Rect, layers: LayerSet) {
+        self.add_keepout_with_restrictions(name, rect, layers, KeepoutRestrictions::ALL);
+    }
+
+    /// Add a rectangular keepout with explicit per-feature restriction flags.
+    pub fn add_keepout_with_restrictions(
+        &mut self,
+        name: impl Into<String>,
+        rect: Rect,
+        layers: LayerSet,
+        restrictions: KeepoutRestrictions,
+    ) {
         self.keepouts.push(Keepout {
             name: name.into(),
             rect,
             polygon: None,
             layers,
+            restrictions,
         });
     }
 
-    /// Add a polygonal keepout zone.
+    /// Add a polygonal keepout disallowing tracks, vias, and copper pours.
     pub fn add_polygon_keepout(
         &mut self,
         name: impl Into<String>,
         poly: Polygon,
         layers: LayerSet,
+    ) {
+        self.add_polygon_keepout_with_restrictions(name, poly, layers, KeepoutRestrictions::ALL);
+    }
+
+    /// Add a polygonal keepout with explicit per-feature restriction flags.
+    pub fn add_polygon_keepout_with_restrictions(
+        &mut self,
+        name: impl Into<String>,
+        poly: Polygon,
+        layers: LayerSet,
+        restrictions: KeepoutRestrictions,
     ) {
         if let Some(rect) = poly.bbox() {
             let polygon = if poly.is_axis_aligned_rect(1_000).is_some() {
@@ -1140,6 +1208,7 @@ impl BoardBuilder {
                 rect,
                 polygon,
                 layers,
+                restrictions,
             });
         }
     }
@@ -1781,6 +1850,7 @@ mod tests {
                 rect: poly.bbox().unwrap(),
                 polygon: Some(poly),
                 layers,
+                restrictions: KeepoutRestrictions::ALL,
             });
             assert_eq!(board.validate(), Ok(()));
         }
@@ -1792,11 +1862,32 @@ mod tests {
             rect: Rect::from_mm(6.0, 2.0, 10.0, 6.0),
             polygon: None,
             layers: LayerSet::Some(vec![]),
+            restrictions: KeepoutRestrictions::ALL,
         });
         assert_eq!(
             board.validate(),
             Err(BoardValidationError::EmptyKeepoutLayers {
                 keepout: "KO_EMPTY".into(),
+            })
+        );
+
+        // Empty keepout restrictions (all flags false).
+        let mut board = minimal_valid_board();
+        board.keepouts.push(Keepout {
+            name: "KO_NO_FLAGS".into(),
+            rect: Rect::from_mm(6.0, 2.0, 10.0, 6.0),
+            polygon: None,
+            layers: LayerSet::All,
+            restrictions: KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: false,
+            },
+        });
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::EmptyKeepoutRestrictions {
+                keepout: "KO_NO_FLAGS".into(),
             })
         );
 
@@ -1811,6 +1902,7 @@ mod tests {
                 rect: Rect::from_mm(6.0, 2.0, 10.0, 6.0),
                 polygon: None,
                 layers,
+                restrictions: KeepoutRestrictions::ALL,
             });
             assert_eq!(
                 board.validate(),
@@ -1835,6 +1927,7 @@ mod tests {
                 rect,
                 polygon: None,
                 layers: LayerSet::All,
+                restrictions: KeepoutRestrictions::ALL,
             });
             assert_eq!(
                 board.validate(),
@@ -1857,6 +1950,7 @@ mod tests {
                 Point::mm(10.0, 6.0),
             ])),
             layers: LayerSet::All,
+            restrictions: KeepoutRestrictions::ALL,
         });
         assert_eq!(
             board.validate(),
@@ -1877,6 +1971,7 @@ mod tests {
                 Point::mm(6.0, 6.0),
             )),
             layers: LayerSet::All,
+            restrictions: KeepoutRestrictions::ALL,
         });
         assert_eq!(
             board.validate(),

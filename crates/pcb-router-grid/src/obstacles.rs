@@ -1,9 +1,13 @@
 use pcb_core::distance::{
     point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
+    segment_to_board_margin_nm, segment_to_keepout_distance_nm,
 };
-use pcb_core::{Board, NetId, Nm, Pad, Rect, RouteError};
+use pcb_core::{Board, NetId, Nm, Pad, Rect, RouteError, Segment};
 
-use crate::grid::{GridEngine, GridGeom};
+use crate::grid::{
+    GridEngine, GridGeom, STATIC_DIAG_BSLASH_BLOCKED, STATIC_DIAG_SLASH_BLOCKED,
+    STATIC_TRACK_BLOCKED, STATIC_VIA_BLOCKED,
+};
 
 #[inline]
 fn inc_refcount(grid: &mut [u16], idx: usize, kind: &str) -> Result<(), RouteError> {
@@ -459,11 +463,14 @@ impl PadObstacleGrid {
 }
 
 impl<'a> GridEngine<'a> {
-    pub(crate) fn populate_static_obstacles(&mut self, max_trace_w: Nm, via_d: Nm) {
-        let half_t = max_trace_w.half_f64();
+    pub(crate) fn populate_static_obstacles(&mut self, base_trace_w: Nm, via_d: Nm) {
+        let half_t = base_trace_w.half_f64();
         let half_v = via_d.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
         let edge_v = self.board.rules.edge_clearance.0 as f64 + half_v;
+        let non_rect_substrate =
+            self.board.outline_polygon.is_some() || !self.board.cutouts.is_empty();
+        let diag_len = (self.geom.pitch as f64) * std::f64::consts::SQRT_2;
 
         for y in 0..self.geom.ny {
             for x in 0..self.geom.nx {
@@ -471,41 +478,90 @@ impl<'a> GridEngine<'a> {
 
                 // Compute signed margin to board outer boundary & cutouts once per (x, y).
                 let margin = point_to_board_margin_nm(pt, self.board);
-                let edge_block_t = margin < edge_t;
-                let edge_block_v = margin < edge_v;
-
-                for l in 0..self.geom.nl {
-                    let id = self.idx(x, y, l);
-                    if edge_block_t {
-                        self.static_track_blocked[id] = true;
+                let mut flags = 0u8;
+                if margin < edge_t {
+                    flags |= STATIC_TRACK_BLOCKED;
+                }
+                if margin < edge_v {
+                    flags |= STATIC_VIA_BLOCKED;
+                }
+                if non_rect_substrate
+                    && x + 1 < self.geom.nx
+                    && y + 1 < self.geom.ny
+                    && margin < edge_t + diag_len
+                {
+                    let p11 = self.cell_point(x + 1, y + 1);
+                    let p10 = self.cell_point(x + 1, y);
+                    let p01 = self.cell_point(x, y + 1);
+                    if segment_to_board_margin_nm(Segment::new(pt, p11), self.board) < edge_t {
+                        flags |= STATIC_DIAG_SLASH_BLOCKED;
                     }
-                    if edge_block_v {
-                        self.static_via_blocked[id] = true;
+                    if segment_to_board_margin_nm(Segment::new(p10, p01), self.board) < edge_t {
+                        flags |= STATIC_DIAG_BSLASH_BLOCKED;
+                    }
+                }
+
+                if flags != 0 {
+                    for l in 0..self.geom.nl {
+                        let id = self.idx(x, y, l);
+                        self.static_flags[id] |= flags;
                     }
                 }
             }
         }
 
         // Stamp keepouts only within their bounding box for speed on large boards.
-        let keepout_reach = half_v.max(half_t);
+        let mut ko_layers = [0u8; 256];
         for ko in &self.board.keepouts {
+            if !(ko.restrictions.tracks || ko.restrictions.vias) {
+                continue;
+            }
+            let mut ko_layer_count = 0usize;
+            for l in 0..self.geom.nl {
+                if ko.layers.contains(self.board.layers[l as usize].id) {
+                    ko_layers[ko_layer_count] = l;
+                    ko_layer_count += 1;
+                }
+            }
+            if ko_layer_count == 0 {
+                continue;
+            }
+            let keepout_reach =
+                (if ko.restrictions.vias { half_v } else { 0.0 }).max(if ko.restrictions.tracks {
+                    half_t + diag_len
+                } else {
+                    0.0
+                });
             let (x0, x1, y0, y1) = self.geom.bbox_cell_range(ko.rect, keepout_reach);
 
-            for l in 0..self.geom.nl {
-                let layer_id = self.board.layers[l as usize].id;
-                if !ko.layers.contains(layer_id) {
-                    continue;
-                }
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let pt = self.cell_point(x, y);
-                        let d = point_to_keepout_distance_nm(pt, ko);
-                        let id = self.idx(x, y, l);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let pt = self.cell_point(x, y);
+                    let d = point_to_keepout_distance_nm(pt, ko);
+                    let mut flags = 0u8;
+                    if ko.restrictions.tracks {
                         if d < half_t {
-                            self.static_track_blocked[id] = true;
+                            flags |= STATIC_TRACK_BLOCKED;
                         }
-                        if d < half_v {
-                            self.static_via_blocked[id] = true;
+                        if x + 1 < self.geom.nx && y + 1 < self.geom.ny && d < half_t + diag_len {
+                            let p11 = self.cell_point(x + 1, y + 1);
+                            let p10 = self.cell_point(x + 1, y);
+                            let p01 = self.cell_point(x, y + 1);
+                            if segment_to_keepout_distance_nm(Segment::new(pt, p11), ko) < half_t {
+                                flags |= STATIC_DIAG_SLASH_BLOCKED;
+                            }
+                            if segment_to_keepout_distance_nm(Segment::new(p10, p01), ko) < half_t {
+                                flags |= STATIC_DIAG_BSLASH_BLOCKED;
+                            }
+                        }
+                    }
+                    if ko.restrictions.vias && d < half_v {
+                        flags |= STATIC_VIA_BLOCKED;
+                    }
+                    if flags != 0 {
+                        for &l in &ko_layers[..ko_layer_count] {
+                            let id = self.idx(x, y, l);
+                            self.static_flags[id] |= flags;
                         }
                     }
                 }
@@ -530,7 +586,7 @@ impl<'a> GridEngine<'a> {
                     if pt.distance_nm(pad.position) < block_dist {
                         for l in 0..self.geom.nl {
                             let id = self.idx(x, y, l);
-                            self.static_via_blocked[id] = true;
+                            self.static_flags[id] |= STATIC_VIA_BLOCKED;
                         }
                     }
                 }
@@ -558,7 +614,7 @@ impl<'a> GridEngine<'a> {
                         if point_to_pad_distance_nm(pt, pad) < smd_via_block {
                             for &l in &layer_indices[..layer_count] {
                                 let id = self.idx(x, y, l);
-                                self.static_via_blocked[id] = true;
+                                self.static_flags[id] |= STATIC_VIA_BLOCKED;
                             }
                         }
                     }
@@ -638,11 +694,11 @@ mod tests {
         for l in 0..4u8 {
             let id = engine.idx(sx, sy, l);
             assert!(
-                engine.static_via_blocked[id],
+                engine.is_static_via_blocked(id),
                 "same-net THT drill must block via on layer {l}"
             );
             assert!(
-                !engine.static_track_blocked[id]
+                !engine.is_static_track_blocked(id)
                     && !engine
                         .pad_obstacles
                         .is_track_blocked(id, track_override.as_deref()),
@@ -655,7 +711,7 @@ mod tests {
         for l in 0..4u8 {
             let id = engine.idx(fx, fy, l);
             assert!(
-                engine.static_via_blocked[id],
+                engine.is_static_via_blocked(id),
                 "foreign partial-layer THT drill must block via on layer {l}"
             );
         }
@@ -693,16 +749,10 @@ mod tests {
         let mut track = vec![false; total];
         let mut via = vec![false; total];
 
-        let max_trace_w = board
-            .nets
-            .iter()
-            .filter_map(|n| n.trace_width)
-            .fold(board.rules.trace_width, Nm::max);
-        let max_half_t = max_trace_w.half_f64();
         let active_half_t = board.effective_trace_width(net_id).half_f64();
         let half_v = board.rules.via_diameter.half_f64();
         let half_via_drill = board.rules.via_drill.half_f64();
-        let edge_t = board.rules.edge_clearance.0 as f64 + max_half_t;
+        let edge_t = board.rules.edge_clearance.0 as f64 + active_half_t;
         let edge_v = board.rules.edge_clearance.0 as f64 + half_v;
         let drill_halo = build_disk_halo(board.rules.via_drill.0 as f64, geom.pitch as f64);
 
@@ -721,12 +771,14 @@ mod tests {
                     let mut vb = edge_block_v;
 
                     for ko in &board.keepouts {
-                        if ko.layers.contains(layer_id) {
+                        if ko.layers.contains(layer_id)
+                            && (ko.restrictions.tracks || ko.restrictions.vias)
+                        {
                             let d = point_to_keepout_distance_nm(pt, ko);
-                            if d < max_half_t {
+                            if ko.restrictions.tracks && d < active_half_t {
                                 tb = true;
                             }
-                            if d < half_v {
+                            if ko.restrictions.vias && d < half_v {
                                 vb = true;
                             }
                         }
@@ -901,7 +953,8 @@ mod tests {
             Some(n_single_hi),
         );
 
-        // Unconnected SMD pad (`pad.net == None`) and unconnected NPTH (`drill == diameter`).
+        // Unconnected SMD pad (`pad.net == None`), unconnected NPTH, and a tracks-blocking keepout
+        // so the oracle verifies exact per-net static track clearance for normal, wide, and neckdown nets.
         b.add_smd_circle_pad(
             "UNCONN_SMD",
             Point::mm(7.0, 4.75),
@@ -919,6 +972,11 @@ mod tests {
             LayerSet::All,
             None,
             Some(Nm::from_mm(1.0)),
+        );
+        b.add_keepout(
+            "KO_TRACKS",
+            Rect::from_mm(3.6, 4.1, 4.4, 4.9),
+            LayerSet::Single(LayerId(0)),
         );
 
         let board = b.build();
@@ -946,6 +1004,7 @@ mod tests {
             let total = engine.geom.total_cells();
 
             for &(label, net_id) in &nets {
+                let active_w = board.effective_trace_width(net_id);
                 let track_override = engine
                     .pad_obstacles
                     .begin_net(engine.geom, &board, net_id)
@@ -955,23 +1014,23 @@ mod tests {
                     brute_force_obstacle_masks(&board, engine.geom, net_id, &[]);
 
                 for id in 0..total {
-                    let got_track = engine.static_track_blocked[id]
+                    let c = engine.cell_of(id);
+                    let got_track = engine
+                        .is_track_cell_statically_blocked(c.x, c.y, c.l, id, active_w)
                         || engine
                             .pad_obstacles
                             .is_track_blocked(id, track_override.as_deref());
                     let got_via =
-                        engine.static_via_blocked[id] || engine.pad_obstacles.is_via_blocked(id);
+                        engine.is_static_via_blocked(id) || engine.pad_obstacles.is_via_blocked(id);
                     assert_eq!(
-                        got_track,
-                        ref_track[id],
+                        got_track, ref_track[id],
                         "track mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
-                        engine.cell_of(id)
+                        c
                     );
                     assert_eq!(
-                        got_via,
-                        ref_via[id],
+                        got_via, ref_via[id],
                         "via mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
-                        engine.cell_of(id)
+                        c
                     );
                 }
 
@@ -1025,12 +1084,12 @@ mod tests {
                 let placed = [(vx, vy, 0, 2), (vx + 4, vy, 2, 3)];
                 let (_ref_track_v, ref_via_v) =
                     brute_force_obstacle_masks(&board, engine.geom, net_id, &placed);
-                for id in 0..total {
+                for (id, &expected_via) in ref_via_v.iter().enumerate().take(total) {
                     let got_via =
-                        engine.static_via_blocked[id] || engine.pad_obstacles.is_via_blocked(id);
+                        engine.is_static_via_blocked(id) || engine.pad_obstacles.is_via_blocked(id);
                     assert_eq!(
                         got_via,
-                        ref_via_v[id],
+                        expected_via,
                         "via-halo mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
                         engine.cell_of(id)
                     );

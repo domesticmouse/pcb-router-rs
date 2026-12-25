@@ -171,16 +171,82 @@ fn loads_kicad_10_name_based_nets_footprint_keepouts_and_teardrops() {
     assert_eq!(loaded.board.pads.len(), 4);
     assert_eq!(loaded.board.keepouts.len(), 1);
     assert_eq!(loaded.board.keepouts[0].name, "J1_KEEPOUT_1");
+    assert_eq!(
+        loaded.board.keepouts[0].restrictions,
+        pcb_core::KeepoutRestrictions::ALL
+    );
     // Only the GND copper pour is a Board.zones outline; the teardrop zone is excluded.
     assert_eq!(loaded.board.zones.len(), 1);
     assert_eq!(loaded.metadata.copper_zones_count, 1);
     // Both filled polygons (teardrop + GND pour) are preserved in reference copper.
     assert_eq!(loaded.reference.zones.len(), 2);
-    // Teardrop has clearance=None; non-teardrop GND pour carries its connect_pads clearance (0.2mm).
+    // Teardrop has kind=Teardrop and clearance=None; GND pour has kind=Pour and clearance=0.2mm.
+    assert_eq!(
+        loaded.reference.zones[0].kind,
+        pcb_core::FilledZoneKind::Teardrop
+    );
     assert_eq!(loaded.reference.zones[0].clearance, None);
+    assert_eq!(
+        loaded.reference.zones[1].kind,
+        pcb_core::FilledZoneKind::Pour
+    );
     assert_eq!(loaded.reference.zones[1].clearance, Some(Nm::from_mm(0.2)));
     assert_eq!(loaded.reference.tracks.len(), 1);
     assert_eq!(loaded.reference.vias.len(), 1);
+    assert!(loaded.board.validate().is_ok());
+}
+
+#[test]
+fn parses_kicad_keepout_restriction_flags_and_omitted_defaults() {
+    let src = r#"(kicad_pcb
+      (version 20240108)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (zone
+        (name "POUR_ONLY")
+        (layer "F.Cu")
+        (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+        (polygon (pts (xy 2 2) (xy 6 2) (xy 6 6) (xy 2 6)))
+      )
+      (zone
+        (name "OMITTED_DEFAULTS")
+        (layer "F.Cu")
+        (keepout)
+        (polygon (pts (xy 10 2) (xy 14 2) (xy 14 6) (xy 10 6)))
+      )
+      (zone
+        (name "FOOTPRINT_ONLY")
+        (layer "F.Cu")
+        (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints not_allowed))
+        (polygon (pts (xy 18 2) (xy 22 2) (xy 22 6) (xy 18 6)))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+        .expect("should parse keepout flags");
+    assert_eq!(loaded.board.keepouts.len(), 2);
+    assert_eq!(loaded.board.keepouts[0].name, "POUR_ONLY");
+    assert_eq!(
+        loaded.board.keepouts[0].restrictions,
+        pcb_core::KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        }
+    );
+    assert_eq!(loaded.board.keepouts[1].name, "OMITTED_DEFAULTS");
+    assert_eq!(
+        loaded.board.keepouts[1].restrictions,
+        pcb_core::KeepoutRestrictions {
+            tracks: true,
+            vias: true,
+            copper_pours: false,
+        }
+    );
     assert!(loaded.board.validate().is_ok());
 }
 

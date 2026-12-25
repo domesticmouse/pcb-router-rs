@@ -65,11 +65,23 @@ impl Via {
     }
 }
 
+/// Classification of a [`FilledZone`] governing which **Keepout** restrictions apply.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum FilledZoneKind {
+    /// Poured copper plane/island governed by `KeepoutRestrictions::copper_pours`.
+    #[default]
+    Pour,
+    /// Tapered pad/via **Teardrop** governed by `KeepoutRestrictions::tracks`.
+    Teardrop,
+}
+
 /// A filled copper pour / plane island belonging to a net on a copper layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilledZone {
     pub net: NetId,
     pub layer: LayerId,
+    /// Classification distinguishing poured copper planes from **Teardrops**.
+    pub kind: FilledZoneKind,
     /// Optional per-zone minimum clearance override (e.g. from KiCad `(connect_pads (clearance c))`).
     /// When `None`, standard board/net effective clearance rules apply.
     pub clearance: Option<Nm>,
