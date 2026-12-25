@@ -298,9 +298,16 @@ struct MetricsScenarioOutcome<'a> {
     routed_nets: usize,
     total_nets: usize,
     wirelength_mm: f64,
+    signal_wirelength_mm: f64,
+    poured_net_wirelength_mm: f64,
     tracks: usize,
     vias: usize,
+    signal_via_count: usize,
+    stitching_via_count: usize,
+    zone_count: usize,
+    dead_copper_islands: usize,
     drc_violations: usize,
+    drc_warnings: usize,
     iterations: u32,
     elapsed_ms: f64,
     drc_elapsed_ms: f64,
@@ -330,10 +337,17 @@ struct MetricsKicadReference {
     routed_nets: usize,
     total_nets: usize,
     wirelength_mm: f64,
+    signal_wirelength_mm: f64,
+    poured_net_wirelength_mm: f64,
     tracks: usize,
     vias: usize,
+    signal_via_count: usize,
+    stitching_via_count: usize,
     zones: usize,
+    zone_count: usize,
+    dead_copper_islands: usize,
     drc_violations: usize,
+    drc_warnings: usize,
     drc_elapsed_ms: f64,
     svg: Option<String>,
 }
@@ -348,12 +362,19 @@ struct MetricsKicadResult<'a> {
     routed_nets: usize,
     total_nets: usize,
     wirelength_mm: f64,
+    signal_wirelength_mm: f64,
+    poured_net_wirelength_mm: f64,
     wirelength_delta_mm: f64,
     wirelength_ratio: Option<f64>,
     tracks: usize,
     vias: usize,
+    signal_via_count: usize,
+    stitching_via_count: usize,
     via_delta: isize,
+    zone_count: usize,
+    dead_copper_islands: usize,
     drc_violations: usize,
+    drc_warnings: usize,
     drc_delta: isize,
     iterations: u32,
     elapsed_ms: f64,
@@ -404,7 +425,7 @@ fn render_metrics_json(
                 .report
                 .outcomes
                 .iter()
-                .map(|o| o.drc.violations.len())
+                .map(|o| o.drc.error_count())
                 .sum();
             let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
             let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
@@ -419,9 +440,19 @@ fn render_metrics_json(
                     routed_nets: o.drc.metrics.routed_nets,
                     total_nets: o.drc.metrics.total_nets,
                     wirelength_mm: round_decimals(o.drc.metrics.total_wirelength_mm, 3),
+                    signal_wirelength_mm: round_decimals(o.drc.metrics.signal_wirelength_mm, 3),
+                    poured_net_wirelength_mm: round_decimals(
+                        o.drc.metrics.poured_net_wirelength_mm,
+                        3,
+                    ),
                     tracks: o.drc.metrics.track_count,
                     vias: o.drc.metrics.via_count,
-                    drc_violations: o.drc.violations.len(),
+                    signal_via_count: o.drc.metrics.signal_via_count,
+                    stitching_via_count: o.drc.metrics.stitching_via_count,
+                    zone_count: o.drc.metrics.zone_count,
+                    dead_copper_islands: o.drc.metrics.dead_copper_islands,
+                    drc_violations: o.drc.error_count(),
+                    drc_warnings: o.drc.metrics.drc_warnings,
                     iterations: o.stats.iterations,
                     elapsed_ms: round_decimals(o.stats.elapsed_ms, 3),
                     drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
@@ -471,6 +502,11 @@ fn render_metrics_json(
                         routed_nets: o.drc.metrics.routed_nets,
                         total_nets: o.drc.metrics.total_nets,
                         wirelength_mm: round_decimals(o.drc.metrics.total_wirelength_mm, 3),
+                        signal_wirelength_mm: round_decimals(o.drc.metrics.signal_wirelength_mm, 3),
+                        poured_net_wirelength_mm: round_decimals(
+                            o.drc.metrics.poured_net_wirelength_mm,
+                            3,
+                        ),
                         wirelength_delta_mm: round_decimals(o.comparison.wirelength_delta_mm, 3),
                         wirelength_ratio: o
                             .comparison
@@ -478,8 +514,13 @@ fn render_metrics_json(
                             .map(|r| round_decimals(r, 4)),
                         tracks: o.drc.metrics.track_count,
                         vias: o.drc.metrics.via_count,
+                        signal_via_count: o.drc.metrics.signal_via_count,
+                        stitching_via_count: o.drc.metrics.stitching_via_count,
                         via_delta: o.comparison.via_delta,
-                        drc_violations: o.drc.violations.len(),
+                        zone_count: o.drc.metrics.zone_count,
+                        dead_copper_islands: o.drc.metrics.dead_copper_islands,
+                        drc_violations: o.drc.error_count(),
+                        drc_warnings: o.drc.metrics.drc_warnings,
                         drc_delta: o.comparison.drc_delta,
                         iterations: o.stats.iterations,
                         elapsed_ms: round_decimals(o.stats.elapsed_ms, 3),
@@ -509,10 +550,23 @@ fn render_metrics_json(
                     routed_nets: fx.reference_drc.metrics.routed_nets,
                     total_nets: fx.reference_drc.metrics.total_nets,
                     wirelength_mm: round_decimals(fx.reference_drc.metrics.total_wirelength_mm, 3),
+                    signal_wirelength_mm: round_decimals(
+                        fx.reference_drc.metrics.signal_wirelength_mm,
+                        3,
+                    ),
+                    poured_net_wirelength_mm: round_decimals(
+                        fx.reference_drc.metrics.poured_net_wirelength_mm,
+                        3,
+                    ),
                     tracks: fx.reference_drc.metrics.track_count,
                     vias: fx.reference_drc.metrics.via_count,
+                    signal_via_count: fx.reference_drc.metrics.signal_via_count,
+                    stitching_via_count: fx.reference_drc.metrics.stitching_via_count,
                     zones: fx.reference.zones.len(),
-                    drc_violations: fx.reference_drc.violations.len(),
+                    zone_count: fx.reference_drc.metrics.zone_count,
+                    dead_copper_islands: fx.reference_drc.metrics.dead_copper_islands,
+                    drc_violations: fx.reference_drc.error_count(),
+                    drc_warnings: fx.reference_drc.metrics.drc_warnings,
                     drc_elapsed_ms: round_decimals(fx.reference_drc_elapsed_ms, 3),
                     svg: args
                         .write_svgs
@@ -852,8 +906,10 @@ fn render_dashboard_html(
       <span class="swatch"><span class="dot" style="background:{color_in2}"></span>In2.Cu</span>
       <span class="swatch"><span class="dot" style="background:#d4a017"></span>THT Pad</span>
       <span class="swatch"><span class="dot" style="background:#e2e8f0"></span>Via</span>
+      <span class="swatch"><span class="dot" style="background:#2dd4bf"></span>Stitching Via</span>
       <span class="swatch"><span class="dot" style="background:#f97316"></span>Keepout</span>
       <span class="swatch"><span class="dot" style="background:#f59e0b"></span>Congestion</span>
+      <span class="swatch"><span class="dot" style="background:#fbbf24"></span>DRC Warning</span>
       <span class="swatch"><span class="dot" style="background:#ff2a2a"></span>DRC Violation</span>
     </div>
   </div>
@@ -1024,7 +1080,7 @@ fn render_dashboard_html(
                     r#"            <td><span class="badge {cls}">{txt}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{:.1}mm · {}v · {} drc · {:.1}ms · drc {:.1}ms{heap_note}</span></td>"#,
                     o.drc.metrics.total_wirelength_mm,
                     o.drc.metrics.via_count,
-                    o.drc.violations.len(),
+                    o.drc.error_count(),
                     o.stats.elapsed_ms,
                     o.drc_elapsed_ms,
                 );
@@ -1191,7 +1247,7 @@ fn render_dashboard_html(
                 nets = fx.board.nets.len(),
                 rlen = fx.reference_drc.metrics.total_wirelength_mm,
                 rv = fx.reference_drc.metrics.via_count,
-                rdrc = fx.reference_drc.violations.len(),
+                rdrc = fx.reference_drc.error_count(),
                 rdrc_ms = fx.reference_drc_elapsed_ms,
             );
 
@@ -1222,7 +1278,7 @@ fn render_dashboard_html(
                     st.label(),
                     o.drc.metrics.total_wirelength_mm,
                     o.drc.metrics.via_count,
-                    o.drc.violations.len(),
+                    o.drc.error_count(),
                     o.stats.elapsed_ms,
                     o.drc_elapsed_ms,
                 );
@@ -1243,6 +1299,14 @@ fn render_dashboard_html(
             } else {
                 ("badge-warn", "DRC")
             };
+            let ref_pour_note = format!(
+                " · sig/pour {:.2}/{:.2}mm · stitch {} · dead {} · warn {}",
+                fx.reference_drc.metrics.signal_wirelength_mm,
+                fx.reference_drc.metrics.poured_net_wirelength_mm,
+                fx.reference_drc.metrics.stitching_via_count,
+                fx.reference_drc.metrics.dead_copper_islands,
+                fx.reference_drc.metrics.drc_warnings,
+            );
             let _ = writeln!(
                 html,
                 r#"    <div class="scenario-section" id="kicad-{id}">
@@ -1259,7 +1323,7 @@ fn render_dashboard_html(
             <span>kicad-reference<span class="badge badge-ref">existing</span></span>
             <span class="badge {r_cls}">{r_txt}</span>
           </div>
-          <div class="card-stats">nets {rrn}/{rtn} · len {rlen:.2}mm · tracks {rtr} · vias {rv} · zones {rz} · drc {rdrc} · drc {rdrc_ms:.2}ms</div>"#,
+          <div class="card-stats">nets {rrn}/{rtn} · len {rlen:.2}mm · tracks {rtr} · vias {rv} · zones {rz} · drc {rdrc} · drc {rdrc_ms:.2}ms{ref_pour_note}</div>"#,
                 id = escape_html(&fx.id),
                 desc = escape_html(&fx.description),
                 w = fx.board.outline.width().as_mm(),
@@ -1274,7 +1338,7 @@ fn render_dashboard_html(
                 rtr = fx.reference_drc.metrics.track_count,
                 rv = fx.reference_drc.metrics.via_count,
                 rz = fx.reference.zones.len(),
-                rdrc = fx.reference_drc.violations.len(),
+                rdrc = fx.reference_drc.error_count(),
                 rdrc_ms = fx.reference_drc_elapsed_ms,
             );
             if args.write_svgs {
@@ -1326,6 +1390,23 @@ fn render_dashboard_html(
                     .estimated_heap_bytes
                     .map(|b| format!(" · heap {}", format_heap_bytes(b)))
                     .unwrap_or_default();
+                let pour_note = if o.drc.metrics.zone_count > 0
+                    || o.drc.metrics.stitching_via_count > 0
+                    || o.drc.metrics.dead_copper_islands > 0
+                    || o.drc.metrics.drc_warnings > 0
+                {
+                    format!(
+                        " · sig/pour {:.2}/{:.2}mm · stitch {} · zones {} · dead {} · warn {}",
+                        o.drc.metrics.signal_wirelength_mm,
+                        o.drc.metrics.poured_net_wirelength_mm,
+                        o.drc.metrics.stitching_via_count,
+                        o.drc.metrics.zone_count,
+                        o.drc.metrics.dead_copper_islands,
+                        o.drc.metrics.drc_warnings,
+                    )
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     html,
                     r#"        <article class="card" data-engine="{slug}">
@@ -1333,7 +1414,7 @@ fn render_dashboard_html(
             <span>{name}</span>
             <span class="badge {cls}">{st_lbl}</span>
           </div>
-          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm ({pct}) · vias {v} ({vdelta}) · drc {drc} · iters {it} · {ms:.2}ms · drc {drc_ms:.2}ms{heap_note}</div>"#,
+          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm ({pct}) · vias {v} ({vdelta}) · drc {drc} · iters {it} · {ms:.2}ms · drc {drc_ms:.2}ms{heap_note}{pour_note}</div>"#,
                     slug = escape_html(&run.slug),
                     name = escape_html(&run.report.router_name),
                     st_lbl = st.label(),
@@ -1341,7 +1422,7 @@ fn render_dashboard_html(
                     tn = o.drc.metrics.total_nets,
                     len = o.drc.metrics.total_wirelength_mm,
                     v = o.drc.metrics.via_count,
-                    drc = o.drc.violations.len(),
+                    drc = o.drc.error_count(),
                     it = o.stats.iterations,
                     ms = o.stats.elapsed_ms,
                     drc_ms = o.drc_elapsed_ms,

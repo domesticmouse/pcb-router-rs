@@ -3,6 +3,7 @@
 use std::ops::ControlFlow;
 
 use crate::geom::{Point, Polygon, Rect, Segment, orient2d};
+use crate::solution::FilledPolygon;
 
 /// Maximum entries stored in a single `AabbTree` leaf before median splitting.
 const LEAF_SIZE: usize = 16;
@@ -306,20 +307,43 @@ impl<'a> IndexedPolygon<'a> {
         self.contains_point_counted_inner(p, &mut counter)
     }
 
+    /// Exact strict interior point-in-polygon test (excluding boundary edges),
+    /// 100% mathematically equivalent to [`Polygon::contains_point_strictly`].
+    pub fn contains_point_strictly(&self, p: Point) -> bool {
+        let mut counter = NoCounter;
+        let (inside, on_boundary) = self.classify_point_counted_inner(p, &mut counter);
+        !on_boundary && inside
+    }
+
     fn contains_point_counted_inner<C: VisitCounter>(&self, p: Point, counter: &mut C) -> bool {
+        let (inside, on_boundary) = self.classify_point_counted_inner(p, counter);
+        on_boundary || inside
+    }
+
+    fn classify_point_counted_inner<C: VisitCounter>(
+        &self,
+        p: Point,
+        counter: &mut C,
+    ) -> (bool, bool) {
         if self.poly.vertices.len() < 3 {
-            return false;
+            return (false, false);
         }
         let Some(poly_bbox) = self.bbox else {
-            return false;
+            return (false, false);
         };
         if !poly_bbox.contains_point(p) {
-            return false;
+            return (false, false);
         }
 
         let Some(tree) = &self.edge_tree else {
             counter.record_leaf(self.poly.vertices.len());
-            return self.poly.contains_point(p);
+            let mut inside = false;
+            for edge in self.poly.edges() {
+                if ray_cast_edge_step(p, edge, &mut inside) {
+                    return (false, true);
+                }
+            }
+            return (inside, false);
         };
 
         let ray_rect = Rect {
@@ -339,7 +363,7 @@ impl<'a> IndexedPolygon<'a> {
             }
         });
 
-        on_boundary || inside
+        (inside, on_boundary)
     }
 
     /// Visit perimeter edges whose bounding box intersects `rect`, stopping early on `Break`.
@@ -391,6 +415,139 @@ impl<'a> IndexedPolygon<'a> {
             }
             ControlFlow::Continue(())
         }
+    }
+}
+
+/// Spatially indexed wrapper around a hole-aware [`FilledPolygon`] (`outer \ union(holes)`).
+///
+/// Indexes `outer` and each valid interior hole ring via [`IndexedPolygon`]. When `holes` is
+/// empty (e.g., solid islands or legacy KiCad **Keyhole Seam** polygons), queries incur zero
+/// additional overhead beyond [`IndexedPolygon`].
+pub struct IndexedFilledPolygon<'a> {
+    filled: &'a FilledPolygon,
+    outer: IndexedPolygon<'a>,
+    holes: Vec<IndexedPolygon<'a>>,
+}
+
+impl<'a> IndexedFilledPolygon<'a> {
+    /// Wrap `filled`, building edge BVHs for `outer` and any valid hole ring with `>= 64` vertices.
+    pub fn new(filled: &'a FilledPolygon) -> Self {
+        let outer = IndexedPolygon::new(&filled.outer);
+        let holes = filled
+            .holes
+            .iter()
+            .filter(|h| h.is_valid())
+            .map(IndexedPolygon::new)
+            .collect();
+        Self {
+            filled,
+            outer,
+            holes,
+        }
+    }
+
+    /// Zero-allocation view around `filled` with no edge BVHs (except the hole wrapper `Vec`
+    /// when `holes` is non-empty).
+    pub fn unindexed(filled: &'a FilledPolygon) -> Self {
+        let outer = IndexedPolygon::unindexed(&filled.outer);
+        let holes = filled
+            .holes
+            .iter()
+            .filter(|h| h.is_valid())
+            .map(IndexedPolygon::unindexed)
+            .collect();
+        Self {
+            filled,
+            outer,
+            holes,
+        }
+    }
+
+    /// Borrow the underlying [`FilledPolygon`].
+    #[inline]
+    pub fn filled_polygon(&self) -> &'a FilledPolygon {
+        self.filled
+    }
+
+    /// Borrow the indexed outer ring.
+    #[inline]
+    pub fn outer(&self) -> &IndexedPolygon<'a> {
+        &self.outer
+    }
+
+    /// Borrow the indexed interior hole rings.
+    #[inline]
+    pub fn holes(&self) -> &[IndexedPolygon<'a>] {
+        &self.holes
+    }
+
+    /// Cached axis-aligned bounding box of the outer boundary ring.
+    #[inline]
+    pub fn bbox(&self) -> Option<Rect> {
+        self.outer.bbox()
+    }
+
+    /// Total number of boundary edges across `outer` and all valid `holes`.
+    #[inline]
+    pub fn total_edge_count(&self) -> usize {
+        self.outer.polygon().vertices.len()
+            + self
+                .holes
+                .iter()
+                .map(|h| h.polygon().vertices.len())
+                .sum::<usize>()
+    }
+
+    /// Structural heap allocation of all edge BVHs in bytes.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.outer.heap_bytes()
+            + self.holes.capacity() * std::mem::size_of::<IndexedPolygon<'a>>()
+            + self
+                .holes
+                .iter()
+                .map(IndexedPolygon::heap_bytes)
+                .sum::<usize>()
+    }
+
+    /// Exact point containment test for `outer \ union(holes)` (including outer and hole
+    /// boundaries, excluding strict hole interiors).
+    pub fn contains_point(&self, p: Point) -> bool {
+        if !self.outer.contains_point(p) {
+            return false;
+        }
+        for hole in &self.holes {
+            if hole.bbox().is_some_and(|bb| bb.contains_point(p)) && hole.contains_point_strictly(p)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Visit all boundary edges (both `outer` and `holes`) whose bounding box intersects `rect`,
+    /// stopping early on `Break`.
+    pub fn query_all_edges_while(
+        &self,
+        rect: Rect,
+        mut visit: impl FnMut(Segment) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.query_all_ring_edges_while(rect, |_, _, seg| visit(seg))
+    }
+
+    /// Visit `(ring_index, edge_index, segment)` across `outer` (`ring_index == 0`) and
+    /// `holes[i]` (`ring_index == i + 1`) whose bounding box intersects `rect`.
+    pub fn query_all_ring_edges_while(
+        &self,
+        rect: Rect,
+        mut visit: impl FnMut(usize, usize, Segment) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.outer
+            .query_edge_indices_while(rect, |idx, seg| visit(0, idx, seg))?;
+        for (hi, hole) in self.holes.iter().enumerate() {
+            hole.query_edge_indices_while(rect, |idx, seg| visit(hi + 1, idx, seg))?;
+        }
+        ControlFlow::Continue(())
     }
 }
 

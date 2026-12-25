@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use pcb_core::spatial::IndexedPolygon;
+use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{Board, LayerId, NetId, Nm, Rect};
 
 /// Fast `O(1)` lookup table for per-net rules and net-slot indices within `pcb-drc`.
@@ -130,7 +130,7 @@ pub(crate) struct IndexedZonePoly<'a> {
     pub(crate) layer_slot: u16,
     pub(crate) kind: pcb_core::FilledZoneKind,
     pub(crate) clearance: Option<Nm>,
-    pub(crate) indexed: IndexedPolygon<'a>,
+    pub(crate) indexed: IndexedFilledPolygon<'a>,
     pub(crate) bbox: Rect,
 }
 

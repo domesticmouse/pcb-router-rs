@@ -128,6 +128,34 @@ impl FilledPolygon {
     pub fn bbox(&self) -> Option<Rect> {
         self.outer.bbox()
     }
+
+    /// Test whether `p` lies inside or on the boundary of `outer \ union(holes)`.
+    ///
+    /// Points strictly inside any interior hole return `false`, while points on the
+    /// outer boundary or on a hole boundary return `true`. Retains **Keyhole Seam**
+    /// compatibility when `holes` is empty.
+    pub fn contains_point(&self, p: Point) -> bool {
+        if !self.outer.contains_point(p) {
+            return false;
+        }
+        for hole in &self.holes {
+            if hole.contains_point_strictly(p) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Net unsigned copper area of `outer \ union(holes)` in `nm²` using exact `i128` shoelace math.
+    pub fn area_nm2(&self) -> u128 {
+        let outer_twice = self.outer.twice_signed_area_i128().unsigned_abs();
+        let holes_twice: u128 = self
+            .holes
+            .iter()
+            .map(|h| h.twice_signed_area_i128().unsigned_abs())
+            .fold(0u128, u128::saturating_add);
+        outer_twice.saturating_sub(holes_twice) / 2
+    }
 }
 
 /// A filled copper pour / plane island belonging to a net on a copper layer.

@@ -8,10 +8,15 @@ pub mod connectivity;
 mod spatial;
 mod zones;
 
-use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
-use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
+use std::collections::HashSet;
 
-use crate::connectivity::check_connectivity_with_index;
+use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
+use pcb_core::{Board, FilledZoneKind, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
+
+pub use crate::connectivity::classify_stitching_vias;
+use crate::connectivity::{
+    check_connectivity_and_dead_copper_with_index, classify_stitching_vias_with_index,
+};
 use crate::spatial::{IndexedZonePoly, NetIndex};
 
 /// Tolerance (in nanometers) below which a floating-point clearance shortfall is
@@ -45,7 +50,17 @@ pub(crate) struct LayerFeatureTrees {
     pub(crate) via_trees: Vec<AabbTree>,
 }
 
-/// Classification of a single DRC or connectivity failure.
+/// Severity level of a [`DrcViolation`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Severity {
+    /// Hard DRC or connectivity failure that causes [`DrcReport::is_clean`] to return `false`.
+    #[default]
+    Error,
+    /// Advisory diagnostic that does not fail [`DrcReport::is_clean`].
+    Warning,
+}
+
+/// Classification of a single DRC or connectivity diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViolationKind {
     /// Copper-to-copper **Edge-to-Edge Clearance** shortfall between different nets (or unconnected pads).
@@ -135,11 +150,34 @@ pub enum ViolationKind {
         /// Number of missing MST links required to join all pad components.
         missing_connections: usize,
     },
+    /// Isolated poured **Filled Copper Zone** island (**Dead Copper**) with no electrical path to
+    /// any same-net pad.
+    DeadCopperIsland {
+        /// Electrical net of the dead copper island.
+        net: NetId,
+        /// Copper layer of the dead copper island.
+        layer: LayerId,
+        /// Label identifying the offending zone island.
+        item: String,
+        /// Net copper area (`outer \ union(holes)`) in `nm²`.
+        area_nm2: u128,
+    },
+    /// Advisory warning for a non-poured-net track routed on a `LayerRole::Power` layer.
+    LayerRoleViolation {
+        /// **Power Layer** where the foreign track was routed.
+        layer: LayerId,
+        /// Electrical net of the foreign track.
+        net: NetId,
+        /// Label identifying the offending track.
+        item: String,
+    },
 }
 
-/// A single DRC violation anchored at a geometric `location` for SVG callouts.
+/// A single DRC diagnostic anchored at a geometric `location` for SVG callouts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrcViolation {
+    /// Whether this diagnostic is a hard [`Severity::Error`] or an advisory [`Severity::Warning`].
+    pub severity: Severity,
     /// Structured violation category and measured parameters.
     pub kind: ViolationKind,
     /// Representative board coordinate for highlighting the violation in SVG output.
@@ -153,10 +191,24 @@ pub struct DrcViolation {
 pub struct RouteMetrics {
     /// Total routed track centerline length in millimeters.
     pub total_wirelength_mm: f64,
+    /// Routed track centerline length on non-poured (signal) nets in millimeters.
+    pub signal_wirelength_mm: f64,
+    /// Routed track centerline length on poured nets in millimeters.
+    pub poured_net_wirelength_mm: f64,
     /// Number of routed track segments.
     pub track_count: usize,
-    /// Number of routed vias.
+    /// Total number of routed vias (`signal_via_count + stitching_via_count`).
     pub via_count: usize,
+    /// Number of signal / fanout vias (vias not classified as **Stitching Vias**).
+    pub signal_via_count: usize,
+    /// Number of **Stitching Vias** classified geometrically by [`classify_stitching_vias`].
+    pub stitching_via_count: usize,
+    /// Number of **Filled Copper Zones** in the solution.
+    pub zone_count: usize,
+    /// Number of **Dead Copper** islands detected (both `Error` and `Warning`).
+    pub dead_copper_islands: usize,
+    /// Number of advisory `Severity::Warning` diagnostics in the DRC report.
+    pub drc_warnings: usize,
     /// Number of multi-pad nets that are fully electrically connected.
     pub routed_nets: usize,
     /// Total number of multi-pad nets requiring routing.
@@ -177,18 +229,34 @@ impl RouteMetrics {
 /// Complete independent verification report for a `RoutingSolution` on a `Board`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DrcReport {
-    /// All geometric DRC, rule, and connectivity violations found.
+    /// All geometric DRC, rule, connectivity, and advisory diagnostics found.
     pub violations: Vec<DrcViolation>,
     /// Unconnected net links `(net, p1, p2)` suitable for SVG ratsnest display.
     pub ratsnest: Vec<(NetId, Point, Point)>,
-    /// Summary wirelength, via, and net completion metrics.
+    /// Summary wirelength, via, zone, and net completion metrics.
     pub metrics: RouteMetrics,
 }
 
 impl DrcReport {
-    /// Returns `true` when zero DRC or connectivity violations were reported.
+    /// Returns `true` when zero [`Severity::Error`] violations were reported.
     pub fn is_clean(&self) -> bool {
-        self.violations.is_empty()
+        self.error_count() == 0
+    }
+
+    /// Number of hard [`Severity::Error`] violations in this report.
+    pub fn error_count(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|v| v.severity == Severity::Error)
+            .count()
+    }
+
+    /// Number of advisory [`Severity::Warning`] diagnostics in this report.
+    pub fn warning_count(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|v| v.severity == Severity::Warning)
+            .count()
     }
 }
 
@@ -278,8 +346,9 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         })
         .collect();
 
-    // Build IndexedPolygons for all valid-layer filled-zone islands (>= 3 vertices) once,
-    // shared across zone DRC phases and electrical connectivity.
+    // Build IndexedFilledPolygons for all valid-layer filled-zone islands (>= 3 outer vertices)
+    // once, shared across zone DRC phases, electrical connectivity, dead-copper, and stitching-via
+    // classification.
     let mut zone_layer_slots: Vec<u16> = vec![INVALID_LAYER_SLOT; solution.zones.len()];
     let mut indexed_zones: Vec<IndexedZonePoly<'_>> = Vec::new();
     let mut zone_poly_ranges: Vec<(usize, usize)> = vec![(0, 0); solution.zones.len()];
@@ -294,7 +363,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             if !poly.is_valid() {
                 continue;
             }
-            let indexed = IndexedPolygon::new(&poly.outer);
+            let indexed = IndexedFilledPolygon::new(poly);
             let Some(bbox) = indexed.bbox() else {
                 continue;
             };
@@ -357,8 +426,13 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         &mut violations,
     );
 
-    // 8. Electrical connectivity check & ratsnest generation (reusing pre-indexed zone polygons).
-    let conn = check_connectivity_with_index(board, solution, &ctx.net_index, Some(&indexed_zones));
+    // 8. Electrical connectivity, ratsnest, and Dead Copper island detection.
+    let (conn, dead_islands) = check_connectivity_and_dead_copper_with_index(
+        board,
+        solution,
+        &ctx.net_index,
+        Some(&indexed_zones),
+    );
     let mut ratsnest = Vec::new();
     let mut routed_nets = 0usize;
     let total_nets = conn.len();
@@ -373,6 +447,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 ratsnest.push((nc.net, p1, p2));
             }
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::UnconnectedNet {
                     net: nc.net,
                     net_name: nc.net_name.clone(),
@@ -387,19 +462,72 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         }
     }
 
-    let total_wirelength_mm = solution
-        .tracks
+    let dead_copper_islands = dead_islands.len();
+    for island in dead_islands {
+        let label = format!("zone#{}[{}]({})", island.zone_idx, island.poly_idx, island.net);
+        let area_mm2 = island.area_nm2 as f64 / 1e12;
+        violations.push(DrcViolation {
+            severity: island.severity,
+            kind: ViolationKind::DeadCopperIsland {
+                net: island.net,
+                layer: island.layer,
+                item: label.clone(),
+                area_nm2: island.area_nm2,
+            },
+            location: island.location,
+            message: format!(
+                "{label} on {} is dead copper ({area_mm2:.3} mm^2, no path to any same-net pad)",
+                island.layer
+            ),
+        });
+    }
+
+    // 9. Poured-board metrics breakdown (wirelength split + geometric Stitching Via classification).
+    let mut poured_nets: HashSet<NetId> = HashSet::new();
+    for zo in &board.zones {
+        poured_nets.insert(zo.net);
+    }
+    for fz in &solution.zones {
+        if fz.kind == FilledZoneKind::Pour {
+            poured_nets.insert(fz.net);
+        }
+    }
+
+    let mut signal_wirelength_mm = 0.0;
+    let mut poured_net_wirelength_mm = 0.0;
+    for track in &solution.tracks {
+        let len_mm = track.length_nm() / 1_000_000.0;
+        if poured_nets.contains(&track.net) {
+            poured_net_wirelength_mm += len_mm;
+        } else {
+            signal_wirelength_mm += len_mm;
+        }
+    }
+    let total_wirelength_mm = signal_wirelength_mm + poured_net_wirelength_mm;
+
+    let stitching_flags =
+        classify_stitching_vias_with_index(board, solution, &ctx.net_index, Some(&indexed_zones));
+    let stitching_via_count = stitching_flags.iter().filter(|&&is_s| is_s).count();
+    let signal_via_count = solution.vias.len().saturating_sub(stitching_via_count);
+    let drc_warnings = violations
         .iter()
-        .map(|t| t.length_nm() / 1_000_000.0)
-        .sum();
+        .filter(|v| v.severity == Severity::Warning)
+        .count();
 
     DrcReport {
         violations,
         ratsnest,
         metrics: RouteMetrics {
             total_wirelength_mm,
+            signal_wirelength_mm,
+            poured_net_wirelength_mm,
             track_count: solution.tracks.len(),
             via_count: solution.vias.len(),
+            signal_via_count,
+            stitching_via_count,
+            zone_count: solution.zones.len(),
+            dead_copper_islands,
+            drc_warnings,
             routed_nets,
             total_nets,
         },

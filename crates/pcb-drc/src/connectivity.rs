@@ -1,12 +1,17 @@
 use std::ops::ControlFlow;
 
 use pcb_core::distance::{
-    indexed_polygons_within_distance_nm, pad_to_pad_distance_nm, point_to_pad_distance_nm,
-    point_to_segment_distance_nm, segment_to_pad_distance_nm, segment_to_segment_distance_nm,
+    indexed_filled_polygon_within_polygon_nm, indexed_filled_polygons_within_distance_nm,
+    pad_to_pad_distance_nm, point_to_pad_distance_nm, point_to_segment_distance_nm,
+    segment_to_pad_distance_nm, segment_to_segment_distance_nm,
 };
-use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
-use pcb_core::{Board, LayerId, NetId, Nm, Pad, Point, Rect, RoutingSolution, Track, Via};
+use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
+use pcb_core::{
+    Board, FilledZoneKind, IslandRemoval, LayerId, NetId, Nm, Pad, Point, Rect, RoutingSolution,
+    Track, Via,
+};
 
+use crate::Severity;
 use crate::spatial::{IndexedZonePoly, NetIndex};
 
 /// Contact tolerance (10 nm = 0.00001 mm) for electrical connectivity checks.
@@ -134,33 +139,54 @@ fn pad_touches_zone_poly(
     pad: &Pad,
     pad_bbox: Rect,
     layer: LayerId,
-    poly: &IndexedPolygon<'_>,
+    poly: &IndexedFilledPolygon<'_>,
     poly_bbox: Rect,
 ) -> bool {
-    if !pad.layers.contains(layer) || !pad_bbox.intersects(poly_bbox) {
+    if !pad_bbox.intersects(poly_bbox) {
         return false;
     }
-    // Check if pad center lies inside the filled copper island, or if any polygon edge
-    // reaches the pad copper (covers thermal-relief spokes and edge touches).
-    if poly.contains_point(pad.position) {
-        return true;
-    }
-    let edge_query = pad_bbox.expand(Nm(1));
-    poly.query_edges_while(edge_query, |edge| {
-        if segment_to_pad_distance_nm(edge, pad) <= CONTACT_EPS_NM {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
+    if pad.layers.contains(layer) {
+        // Check if pad center lies inside the filled copper island, or if any outer/hole edge
+        // reaches the pad copper (covers thermal-relief spokes and edge touches).
+        if poly.contains_point(pad.position) {
+            return true;
         }
-    })
-    .is_break()
+        let edge_query = pad_bbox.expand(Nm(1));
+        return poly
+            .query_all_edges_while(edge_query, |edge| {
+                if segment_to_pad_distance_nm(edge, pad) <= CONTACT_EPS_NM {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break();
+    }
+    // Solid-flooded unflashed Through-Hole Pad (THT) plated barrel pierces all layers.
+    if let Some(drill) = pad.drill {
+        if poly.contains_point(pad.position) {
+            return true;
+        }
+        let threshold = drill.half_f64() + CONTACT_EPS_NM;
+        let edge_query = pad_bbox.expand(Nm(1));
+        return poly
+            .query_all_edges_while(edge_query, |edge| {
+                if point_to_segment_distance_nm(pad.position, edge) <= threshold {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break();
+    }
+    false
 }
 
 fn track_touches_zone_poly(
     track: &Track,
     track_bbox: Rect,
     layer: LayerId,
-    poly: &IndexedPolygon<'_>,
+    poly: &IndexedFilledPolygon<'_>,
     poly_bbox: Rect,
 ) -> bool {
     if track.layer != layer || !track_bbox.intersects(poly_bbox) {
@@ -171,7 +197,7 @@ fn track_touches_zone_poly(
         return true;
     }
     let threshold = track.width.half_f64() + CONTACT_EPS_NM;
-    poly.query_edges_while(track_bbox, |edge| {
+    poly.query_all_edges_while(track_bbox, |edge| {
         if segment_to_segment_distance_nm(seg, edge) <= threshold {
             ControlFlow::Break(())
         } else {
@@ -185,7 +211,7 @@ fn via_touches_zone_poly(
     via: &Via,
     via_bbox: Rect,
     layer: LayerId,
-    poly: &IndexedPolygon<'_>,
+    poly: &IndexedFilledPolygon<'_>,
     poly_bbox: Rect,
 ) -> bool {
     if !via.spans_layer(layer) || !via_bbox.intersects(poly_bbox) {
@@ -196,7 +222,7 @@ fn via_touches_zone_poly(
     }
     let threshold = via.diameter.half_f64() + CONTACT_EPS_NM;
     let edge_query = via_bbox.expand(Nm(1));
-    poly.query_edges_while(edge_query, |edge| {
+    poly.query_all_edges_while(edge_query, |edge| {
         if point_to_segment_distance_nm(via.position, edge) <= threshold {
             ControlFlow::Break(())
         } else {
@@ -204,6 +230,69 @@ fn via_touches_zone_poly(
         }
     })
     .is_break()
+}
+
+fn pad_connectivity_bbox(pad: &Pad, eps: Nm) -> Rect {
+    let mut bb = pad.bbox();
+    if let Some(drill) = pad.drill {
+        let drill_bb = Rect::from_center_size(pad.position, drill, drill);
+        bb = Rect {
+            min: Point::new(bb.min.x.min(drill_bb.min.x), bb.min.y.min(drill_bb.min.y)),
+            max: Point::new(bb.max.x.max(drill_bb.max.x), bb.max.y.max(drill_bb.max.y)),
+        };
+    }
+    bb.expand(eps)
+}
+
+/// Detected isolated **Dead Copper** island with its resolved severity and witness point.
+pub(crate) struct DeadCopperIslandInfo {
+    pub(crate) zone_idx: usize,
+    pub(crate) poly_idx: usize,
+    pub(crate) net: NetId,
+    pub(crate) layer: LayerId,
+    pub(crate) area_nm2: u128,
+    pub(crate) location: Point,
+    pub(crate) severity: Severity,
+}
+
+fn classify_dead_island_severity(
+    board: &Board,
+    net: NetId,
+    layer: LayerId,
+    poly: &IndexedFilledPolygon<'_>,
+    area_nm2: u128,
+) -> Severity {
+    for zo in &board.zones {
+        if zo.layer != layer || zo.net != net {
+            continue;
+        }
+        if !indexed_filled_polygon_within_polygon_nm(poly, &zo.outline, CONTACT_EPS_NM) {
+            continue;
+        }
+        let permitted = match zo.island_removal {
+            IslandRemoval::Always => false,
+            IslandRemoval::Never => true,
+            IslandRemoval::MinArea(min_area_nm2) => area_nm2 >= min_area_nm2,
+        };
+        if permitted {
+            return Severity::Warning;
+        }
+    }
+    Severity::Error
+}
+
+fn island_witness_point(poly: &IndexedFilledPolygon<'_>, bbox: Rect) -> Point {
+    let center = bbox.center();
+    if poly.contains_point(center) {
+        center
+    } else {
+        poly.outer()
+            .polygon()
+            .vertices
+            .first()
+            .copied()
+            .unwrap_or(center)
+    }
 }
 
 fn build_bbox_tree(bboxes: &[Rect]) -> AabbTree {
@@ -221,15 +310,26 @@ fn build_bbox_tree(bboxes: &[Rect]) -> AabbTree {
 /// Verify electrical connectivity for every multi-pin net on `board`.
 pub fn check_connectivity(board: &Board, solution: &RoutingSolution) -> Vec<NetConnectivity> {
     let net_index = NetIndex::new(board);
-    check_connectivity_with_index(board, solution, &net_index, None)
+    check_connectivity_and_dead_copper_with_index(board, solution, &net_index, None).0
 }
 
-pub(crate) fn check_connectivity_with_index(
+#[derive(Copy, Clone)]
+struct ZonePolyRef<'a> {
+    zone_idx: usize,
+    poly_idx: usize,
+    layer: LayerId,
+    kind: FilledZoneKind,
+    poly: &'a IndexedFilledPolygon<'a>,
+    bbox: Rect,
+    raw_bbox: Rect,
+}
+
+pub(crate) fn check_connectivity_and_dead_copper_with_index(
     board: &Board,
     solution: &RoutingSolution,
     net_index: &NetIndex,
     preindexed_zones: Option<&[IndexedZonePoly<'_>]>,
-) -> Vec<NetConnectivity> {
+) -> (Vec<NetConnectivity>, Vec<DeadCopperIslandInfo>) {
     let layer_ids: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
     let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
     let num_nets = board.nets.len();
@@ -244,10 +344,36 @@ pub(crate) fn check_connectivity_with_index(
         }
     }
 
+    // Track which 1-pad nets have at least one poured FilledZone so Dead Copper detection
+    // covers 1-pad nets while skipping 0-pad nets.
+    let mut net_has_pour: Vec<bool> = vec![false; num_nets];
+    if let Some(pre) = preindexed_zones {
+        for z in pre {
+            if z.kind == FilledZoneKind::Pour
+                && let Some(slot) = net_index.slot(z.net)
+            {
+                net_has_pour[slot] = true;
+            }
+        }
+    } else {
+        for fz in &solution.zones {
+            if fz.kind == FilledZoneKind::Pour
+                && layer_ids.contains(&fz.layer)
+                && let Some(slot) = net_index.slot(fz.net)
+            {
+                net_has_pour[slot] = true;
+            }
+        }
+    }
+
+    let should_analyze_net = |slot: usize| -> bool {
+        pads_by_net[slot].len() >= 2 || (pads_by_net[slot].len() == 1 && net_has_pour[slot])
+    };
+
     let mut tracks_by_net: Vec<Vec<&Track>> = vec![Vec::new(); num_nets];
     for track in &solution.tracks {
         if let Some(slot) = net_index.slot(track.net)
-            && pads_by_net[slot].len() >= 2
+            && should_analyze_net(slot)
         {
             tracks_by_net[slot].push(track);
         }
@@ -256,30 +382,37 @@ pub(crate) fn check_connectivity_with_index(
     let mut vias_by_net: Vec<Vec<&Via>> = vec![Vec::new(); num_nets];
     for via in &solution.vias {
         if let Some(slot) = net_index.slot(via.net)
-            && pads_by_net[slot].len() >= 2
+            && should_analyze_net(slot)
         {
             vias_by_net[slot].push(via);
         }
     }
 
-    // Build owned IndexedPolygons only when called standalone (outside `check_drc`).
-    let owned_zones: Vec<(LayerId, NetId, IndexedPolygon<'_>, Rect)> = if preindexed_zones.is_some()
-    {
+    // Build owned IndexedFilledPolygons only when called standalone (outside `check_drc`).
+    let owned_zones: Vec<(
+        usize,
+        usize,
+        LayerId,
+        NetId,
+        FilledZoneKind,
+        IndexedFilledPolygon<'_>,
+        Rect,
+    )> = if preindexed_zones.is_some() {
         Vec::new()
     } else {
         let mut out = Vec::new();
-        for fz in &solution.zones {
+        for (zi, fz) in solution.zones.iter().enumerate() {
             if !layer_ids.contains(&fz.layer) {
                 continue;
             }
             if let Some(slot) = net_index.slot(fz.net)
-                && pads_by_net[slot].len() >= 2
+                && should_analyze_net(slot)
             {
-                for poly in &fz.polygons {
+                for (pi, poly) in fz.polygons.iter().enumerate() {
                     if poly.is_valid() {
-                        let ipoly = IndexedPolygon::new(&poly.outer);
+                        let ipoly = IndexedFilledPolygon::new(poly);
                         if let Some(zbb) = ipoly.bbox() {
-                            out.push((fz.layer, fz.net, ipoly, zbb.expand(eps)));
+                            out.push((zi, pi, fz.layer, fz.net, fz.kind, ipoly, zbb));
                         }
                     }
                 }
@@ -288,38 +421,57 @@ pub(crate) fn check_connectivity_with_index(
         out
     };
 
-    let mut zones_by_net: Vec<Vec<(LayerId, &IndexedPolygon<'_>, Rect)>> =
-        vec![Vec::new(); num_nets];
+    let mut zones_by_net: Vec<Vec<ZonePolyRef<'_>>> = vec![Vec::new(); num_nets];
     if let Some(pre) = preindexed_zones {
         for z in pre {
             if let Some(slot) = net_index.slot(z.net)
-                && pads_by_net[slot].len() >= 2
+                && should_analyze_net(slot)
             {
-                zones_by_net[slot].push((z.layer, &z.indexed, z.bbox.expand(eps)));
+                zones_by_net[slot].push(ZonePolyRef {
+                    zone_idx: z.zone_idx,
+                    poly_idx: z.poly_idx,
+                    layer: z.layer,
+                    kind: z.kind,
+                    poly: &z.indexed,
+                    bbox: z.bbox.expand(eps),
+                    raw_bbox: z.bbox,
+                });
             }
         }
     } else {
-        for (layer, net, ipoly, zbb) in &owned_zones {
+        for (zi, pi, layer, net, kind, ipoly, raw_bb) in &owned_zones {
             if let Some(slot) = net_index.slot(*net)
-                && pads_by_net[slot].len() >= 2
+                && should_analyze_net(slot)
             {
-                zones_by_net[slot].push((*layer, ipoly, *zbb));
+                zones_by_net[slot].push(ZonePolyRef {
+                    zone_idx: *zi,
+                    poly_idx: *pi,
+                    layer: *layer,
+                    kind: *kind,
+                    poly: ipoly,
+                    bbox: raw_bb.expand(eps),
+                    raw_bbox: *raw_bb,
+                });
             }
         }
     }
 
     let mut results = Vec::new();
+    let mut dead_islands = Vec::new();
 
     for (slot, net) in board.nets.iter().enumerate() {
-        let pads = &pads_by_net[slot];
-        if pads.len() < 2 {
+        if !should_analyze_net(slot) {
             continue;
         }
+        let pads = &pads_by_net[slot];
         let tracks = &tracks_by_net[slot];
         let vias = &vias_by_net[slot];
         let zone_polys = &zones_by_net[slot];
 
-        let pad_bboxes: Vec<Rect> = pads.iter().map(|p| p.bbox().expand(eps)).collect();
+        let pad_bboxes: Vec<Rect> = pads
+            .iter()
+            .map(|p| pad_connectivity_bbox(p, eps))
+            .collect();
         let track_bboxes: Vec<Rect> = tracks
             .iter()
             .map(|t| Rect::new(t.start, t.end).expand(Nm(t.width.half().0 + eps.0 + 1)))
@@ -331,8 +483,8 @@ pub(crate) fn check_connectivity_with_index(
         let zone_entries: Vec<AabbEntry> = zone_polys
             .iter()
             .enumerate()
-            .map(|(i, &(_, _, bbox))| AabbEntry {
-                bbox,
+            .map(|(i, z)| AabbEntry {
+                bbox: z.bbox,
                 index: i as u32,
             })
             .collect();
@@ -380,8 +532,8 @@ pub(crate) fn check_connectivity_with_index(
             zone_tree.query(pbb, |zi_u32| {
                 let zi = zi_u32 as usize;
                 if uf.find(p_off + pi) != uf.find(z_off + zi) {
-                    let (zlayer, zpoly, zbb) = zone_polys[zi];
-                    if pad_touches_zone_poly(pad, pbb, zlayer, zpoly, zbb) {
+                    let zp = &zone_polys[zi];
+                    if pad_touches_zone_poly(pad, pbb, zp.layer, zp.poly, zp.bbox) {
                         uf.union(p_off + pi, z_off + zi);
                     }
                 }
@@ -411,8 +563,8 @@ pub(crate) fn check_connectivity_with_index(
             zone_tree.query(abb, |zi_u32| {
                 let zi = zi_u32 as usize;
                 if uf.find(t_off + i) != uf.find(z_off + zi) {
-                    let (zlayer, zpoly, zbb) = zone_polys[zi];
-                    if track_touches_zone_poly(ta, abb, zlayer, zpoly, zbb) {
+                    let zp = &zone_polys[zi];
+                    if track_touches_zone_poly(ta, abb, zp.layer, zp.poly, zp.bbox) {
                         uf.union(t_off + i, z_off + zi);
                     }
                 }
@@ -434,8 +586,8 @@ pub(crate) fn check_connectivity_with_index(
             zone_tree.query(abb, |zi_u32| {
                 let zi = zi_u32 as usize;
                 if uf.find(v_off + i) != uf.find(z_off + zi) {
-                    let (zlayer, zpoly, zbb) = zone_polys[zi];
-                    if via_touches_zone_poly(va, abb, zlayer, zpoly, zbb) {
+                    let zp = &zone_polys[zi];
+                    if via_touches_zone_poly(va, abb, zp.layer, zp.poly, zp.bbox) {
                         uf.union(v_off + i, z_off + zi);
                     }
                 }
@@ -443,16 +595,20 @@ pub(crate) fn check_connectivity_with_index(
         }
 
         // Zone <-> Zone (same-net, same-layer Electrical Contact within CONTACT_EPS_NM)
-        for (zi, &(layer_a, poly_a, bb_a)) in zone_polys.iter().enumerate() {
+        for (zi, za) in zone_polys.iter().enumerate() {
             let na = z_off + zi;
-            zone_tree.query(bb_a, |zj_u32| {
+            zone_tree.query(za.bbox, |zj_u32| {
                 let zj = zj_u32 as usize;
                 let nb = z_off + zj;
                 if uf.find(na) != uf.find(nb) {
-                    let (layer_b, poly_b, bb_b) = zone_polys[zj];
-                    if layer_a == layer_b
-                        && bb_a.intersects(bb_b)
-                        && indexed_polygons_within_distance_nm(poly_a, poly_b, CONTACT_EPS_NM)
+                    let zb = &zone_polys[zj];
+                    if za.layer == zb.layer
+                        && za.bbox.intersects(zb.bbox)
+                        && indexed_filled_polygons_within_distance_nm(
+                            za.poly,
+                            zb.poly,
+                            CONTACT_EPS_NM,
+                        )
                     {
                         uf.union(na, nb);
                     }
@@ -475,6 +631,34 @@ pub(crate) fn check_connectivity_with_index(
                 root_to_comp[root]
             };
             pad_comp.push(cid);
+        }
+
+        // Dead Copper island detection: poured zone islands whose multi-layer component
+        // contains no same-net pad (excludes Teardrops; 0-pad nets already skipped).
+        for (zi, zp) in zone_polys.iter().enumerate() {
+            if zp.kind != FilledZoneKind::Pour {
+                continue;
+            }
+            let root = uf.find(z_off + zi);
+            if root_to_comp[root] == usize::MAX {
+                let area_nm2 = zp.poly.filled_polygon().area_nm2();
+                let severity =
+                    classify_dead_island_severity(board, net.id, zp.layer, zp.poly, area_nm2);
+                let location = island_witness_point(zp.poly, zp.raw_bbox);
+                dead_islands.push(DeadCopperIslandInfo {
+                    zone_idx: zp.zone_idx,
+                    poly_idx: zp.poly_idx,
+                    net: net.id,
+                    layer: zp.layer,
+                    area_nm2,
+                    location,
+                    severity,
+                });
+            }
+        }
+
+        if pads.len() < 2 {
+            continue;
         }
 
         let mut missing_links = Vec::new();
@@ -518,7 +702,239 @@ pub(crate) fn check_connectivity_with_index(
         });
     }
 
-    results
+    dead_islands.sort_unstable_by_key(|d| (d.zone_idx, d.poly_idx));
+    (results, dead_islands)
+}
+
+/// Classify each via in `solution.vias` as a **Stitching Via** (`true`) or signal/fanout via
+/// (`false`).
+///
+/// A via is classified as a **Stitching Via** when:
+/// 1. It belongs to a poured net (has a same-net poured **Filled Copper Zone**),
+/// 2. It makes no **Electrical Contact** with any same-net track or pad on any valid layer, and
+/// 3. It makes **Electrical Contact** with same-net poured **Filled Copper Zones**
+///    (`FilledZoneKind::Pour`) on at least two distinct valid copper layers.
+///
+/// Returns a `Vec<bool>` parallel to `solution.vias`.
+pub fn classify_stitching_vias(board: &Board, solution: &RoutingSolution) -> Vec<bool> {
+    if solution.vias.is_empty() || solution.zones.is_empty() {
+        return vec![false; solution.vias.len()];
+    }
+    let net_index = NetIndex::new(board);
+    classify_stitching_vias_with_index(board, solution, &net_index, None)
+}
+
+pub(crate) fn classify_stitching_vias_with_index(
+    board: &Board,
+    solution: &RoutingSolution,
+    net_index: &NetIndex,
+    preindexed_zones: Option<&[IndexedZonePoly<'_>]>,
+) -> Vec<bool> {
+    let mut is_stitching = vec![false; solution.vias.len()];
+    if solution.vias.is_empty() || solution.zones.is_empty() {
+        return is_stitching;
+    }
+
+    let layer_ids: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
+    let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
+    let num_nets = board.nets.len();
+
+    // Determine which nets have poured zones on >= 2 distinct valid layers AND at least one via.
+    let mut pour_layers_by_net: Vec<Vec<LayerId>> = vec![Vec::new(); num_nets];
+    if let Some(pre) = preindexed_zones {
+        for z in pre {
+            if z.kind == FilledZoneKind::Pour
+                && let Some(slot) = net_index.slot(z.net)
+                && !pour_layers_by_net[slot].contains(&z.layer)
+            {
+                pour_layers_by_net[slot].push(z.layer);
+            }
+        }
+    } else {
+        for fz in &solution.zones {
+            if fz.kind == FilledZoneKind::Pour
+                && layer_ids.contains(&fz.layer)
+                && !fz.polygons.is_empty()
+                && let Some(slot) = net_index.slot(fz.net)
+                && !pour_layers_by_net[slot].contains(&fz.layer)
+            {
+                pour_layers_by_net[slot].push(fz.layer);
+            }
+        }
+    }
+
+    let mut vias_by_net: Vec<Vec<usize>> = vec![Vec::new(); num_nets];
+    let mut any_candidate = false;
+    for (vi, via) in solution.vias.iter().enumerate() {
+        if !layer_ids.contains(&via.start_layer) || !layer_ids.contains(&via.end_layer) {
+            continue;
+        }
+        if let Some(slot) = net_index.slot(via.net)
+            && pour_layers_by_net[slot].len() >= 2
+        {
+            vias_by_net[slot].push(vi);
+            any_candidate = true;
+        }
+    }
+    if !any_candidate {
+        return is_stitching;
+    }
+
+    let active_net = |slot: usize| -> bool { !vias_by_net[slot].is_empty() };
+
+    let mut pads_by_net: Vec<Vec<&Pad>> = vec![Vec::new(); num_nets];
+    for pad in &board.pads {
+        if let Some(net_id) = pad.net
+            && let Some(slot) = net_index.slot(net_id)
+            && active_net(slot)
+        {
+            pads_by_net[slot].push(pad);
+        }
+    }
+
+    let mut tracks_by_net: Vec<Vec<&Track>> = vec![Vec::new(); num_nets];
+    for track in &solution.tracks {
+        if layer_ids.contains(&track.layer)
+            && let Some(slot) = net_index.slot(track.net)
+            && active_net(slot)
+        {
+            tracks_by_net[slot].push(track);
+        }
+    }
+
+    let owned_pours: Vec<(LayerId, NetId, IndexedFilledPolygon<'_>, Rect)> =
+        if preindexed_zones.is_some() {
+            Vec::new()
+        } else {
+            let mut out = Vec::new();
+            for fz in &solution.zones {
+                if fz.kind != FilledZoneKind::Pour || !layer_ids.contains(&fz.layer) {
+                    continue;
+                }
+                if let Some(slot) = net_index.slot(fz.net)
+                    && active_net(slot)
+                {
+                    for poly in &fz.polygons {
+                        if poly.is_valid() {
+                            let ipoly = IndexedFilledPolygon::new(poly);
+                            if let Some(zbb) = ipoly.bbox() {
+                                out.push((fz.layer, fz.net, ipoly, zbb.expand(eps)));
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+    let mut pours_by_net: Vec<Vec<(LayerId, &IndexedFilledPolygon<'_>, Rect)>> =
+        vec![Vec::new(); num_nets];
+    if let Some(pre) = preindexed_zones {
+        for z in pre {
+            if z.kind == FilledZoneKind::Pour
+                && let Some(slot) = net_index.slot(z.net)
+                && active_net(slot)
+            {
+                pours_by_net[slot].push((z.layer, &z.indexed, z.bbox.expand(eps)));
+            }
+        }
+    } else {
+        for (layer, net, ipoly, zbb) in &owned_pours {
+            if let Some(slot) = net_index.slot(*net)
+                && active_net(slot)
+            {
+                pours_by_net[slot].push((*layer, ipoly, *zbb));
+            }
+        }
+    }
+
+    for slot in 0..num_nets {
+        if vias_by_net[slot].is_empty() {
+            continue;
+        }
+        let pads = &pads_by_net[slot];
+        let tracks = &tracks_by_net[slot];
+        let pours = &pours_by_net[slot];
+
+        let pad_bboxes: Vec<Rect> = pads
+            .iter()
+            .map(|p| pad_connectivity_bbox(p, eps))
+            .collect();
+        let track_bboxes: Vec<Rect> = tracks
+            .iter()
+            .map(|t| Rect::new(t.start, t.end).expand(Nm(t.width.half().0 + eps.0 + 1)))
+            .collect();
+        let pour_entries: Vec<AabbEntry> = pours
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, bbox))| AabbEntry {
+                bbox,
+                index: i as u32,
+            })
+            .collect();
+
+        let pad_tree = build_bbox_tree(&pad_bboxes);
+        let track_tree = build_bbox_tree(&track_bboxes);
+        let pour_tree = AabbTree::build(pour_entries);
+
+        for &vi in &vias_by_net[slot] {
+            let via = &solution.vias[vi];
+            let vbb = Rect::from_center_size(via.position, via.diameter, via.diameter).expand(eps);
+
+            // Must not touch any same-net pad on any valid layer.
+            let touches_pad = pad_tree
+                .query_while(vbb, |pi_u32| {
+                    let pi = pi_u32 as usize;
+                    if pad_touches_via(pads[pi], pad_bboxes[pi], via, vbb, &layer_ids) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+            if touches_pad {
+                continue;
+            }
+
+            // Must not touch any same-net track on any valid layer.
+            let touches_track = track_tree
+                .query_while(vbb, |ti_u32| {
+                    let ti = ti_u32 as usize;
+                    if track_touches_via(tracks[ti], track_bboxes[ti], via, vbb) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+            if touches_track {
+                continue;
+            }
+
+            // Must form Electrical Contact with same-net poured zones on >= 2 distinct layers.
+            let mut first_layer: Option<LayerId> = None;
+            let touches_two_layers = pour_tree
+                .query_while(vbb, |zi_u32| {
+                    let (zlayer, zpoly, zbb) = pours[zi_u32 as usize];
+                    if first_layer == Some(zlayer) {
+                        return ControlFlow::Continue(());
+                    }
+                    if via_touches_zone_poly(via, vbb, zlayer, zpoly, zbb) {
+                        if first_layer.is_some() {
+                            return ControlFlow::Break(());
+                        }
+                        first_layer = Some(zlayer);
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_break();
+            if touches_two_layers {
+                is_stitching[vi] = true;
+            }
+        }
+    }
+
+    is_stitching
 }
 
 #[cfg(test)]
@@ -711,8 +1127,8 @@ mod tests {
         ));
 
         // zone poly contact predicates (edge touch + outside + wrong layer)
-        let poly = Polygon::from_rect(Rect::from_mm(10.0, 4.0, 15.0, 6.0));
-        let ipoly = IndexedPolygon::new(&poly);
+        let poly = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(10.0, 4.0, 15.0, 6.0)));
+        let ipoly = IndexedFilledPolygon::new(&poly);
         let poly_bbox = poly.bbox().unwrap();
         let tr_zone_edge = Track {
             net: n1,

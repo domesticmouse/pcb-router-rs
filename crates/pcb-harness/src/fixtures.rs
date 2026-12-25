@@ -25,6 +25,8 @@ pub struct FixtureExpectation {
     pub max_via_delta: Option<isize>,
     /// Optional upper bound on solve time in milliseconds.
     pub max_elapsed_ms: Option<f64>,
+    /// Optional upper bound on advisory `Severity::Warning` count in `DrcReport`.
+    pub max_drc_warnings: Option<usize>,
     /// Options passed to `pcb_io::load_kicad_pcb_file`.
     pub load_options: KicadLoadOptions,
 }
@@ -56,6 +58,7 @@ pub struct ReferenceComparison {
     pub ref_vias: usize,
     pub ref_zones: usize,
     pub ref_drc_violations: usize,
+    pub ref_drc_warnings: usize,
     pub ref_routed_nets: usize,
     pub ref_total_nets: usize,
     /// `router_wirelength_mm - ref_wirelength_mm` (negative means shorter than reference).
@@ -85,7 +88,8 @@ impl ReferenceComparison {
             ref_tracks: reference_drc.metrics.track_count,
             ref_vias: reference_drc.metrics.via_count,
             ref_zones,
-            ref_drc_violations: reference_drc.violations.len(),
+            ref_drc_violations: reference_drc.error_count(),
+            ref_drc_warnings: reference_drc.warning_count(),
             ref_routed_nets: reference_drc.metrics.routed_nets,
             ref_total_nets: reference_drc.metrics.total_nets,
             wirelength_delta_mm: cur_len - ref_len,
@@ -94,8 +98,8 @@ impl ReferenceComparison {
                 - reference_drc.metrics.via_count as isize,
             track_delta: router_drc.metrics.track_count as isize
                 - reference_drc.metrics.track_count as isize,
-            drc_delta: router_drc.violations.len() as isize
-                - reference_drc.violations.len() as isize,
+            drc_delta: router_drc.error_count() as isize
+                - reference_drc.error_count() as isize,
         }
     }
 
@@ -247,9 +251,26 @@ impl FixtureSuiteReport {
                 .estimated_heap_bytes
                 .map(|b| format!("  heap={}", crate::format_heap_bytes(b)))
                 .unwrap_or_default();
+            let mut pour_str = String::new();
+            if o.drc.metrics.zone_count > 0
+                || o.drc.metrics.stitching_via_count > 0
+                || o.drc.metrics.dead_copper_islands > 0
+                || o.drc.metrics.drc_warnings > 0
+            {
+                let _ = write!(
+                    pour_str,
+                    "  [sig={:.2}mm pour={:.2}mm stitch={} zones={} dead={} warn={}]",
+                    o.drc.metrics.signal_wirelength_mm,
+                    o.drc.metrics.poured_net_wirelength_mm,
+                    o.drc.metrics.stitching_via_count,
+                    o.drc.metrics.zone_count,
+                    o.drc.metrics.dead_copper_islands,
+                    o.drc.metrics.drc_warnings,
+                );
+            }
             let _ = writeln!(
                 out,
-                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}",
+                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}{pour_str}",
                 o.fixture_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
@@ -259,7 +280,7 @@ impl FixtureSuiteReport {
                 o.drc.metrics.via_count,
                 o.comparison.ref_vias,
                 vdelta,
-                o.drc.violations.len(),
+                o.drc.error_count(),
                 o.comparison.ref_drc_violations,
                 o.stats.elapsed_ms,
                 o.drc_elapsed_ms,
@@ -543,6 +564,14 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             output.stats.elapsed_ms, max_ms
         ));
     }
+    if let Some(max_warn) = fixture.expectation.max_drc_warnings
+        && drc.warning_count() > max_warn
+    {
+        budget_violations.push(format!(
+            "DRC warnings {} > max {max_warn}",
+            drc.warning_count()
+        ));
+    }
 
     let svg_path = if let Some(base_dir) = &cfg.output_dir {
         let mut svg_opts = cfg.svg_options.clone();
@@ -667,6 +696,8 @@ struct RawFixtureEntry {
     #[serde(default)]
     max_elapsed_ms: Option<f64>,
     #[serde(default)]
+    max_drc_warnings: Option<usize>,
+    #[serde(default)]
     ignore_nets: Vec<String>,
     #[serde(default)]
     rules: Option<RawManifestRules>,
@@ -719,6 +750,7 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
             max_wirelength_ratio: val.max_wirelength_ratio,
             max_via_delta: val.max_via_delta.map(|v| v.round() as isize),
             max_elapsed_ms: val.max_elapsed_ms,
+            max_drc_warnings: val.max_drc_warnings,
             load_options: KicadLoadOptions {
                 ignore_nets: val.ignore_nets,
                 ..KicadLoadOptions::default()

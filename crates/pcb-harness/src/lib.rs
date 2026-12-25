@@ -131,7 +131,7 @@ impl SuiteReport {
                 o.drc.metrics.total_nets,
                 o.drc.metrics.total_wirelength_mm,
                 o.drc.metrics.via_count,
-                o.drc.violations.len(),
+                o.drc.error_count(),
                 o.stats.iterations,
                 o.stats.elapsed_ms,
                 o.drc_elapsed_ms,
@@ -334,7 +334,7 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
             o.drc.metrics.total_nets,
             o.drc.metrics.total_wirelength_mm,
             o.drc.metrics.via_count,
-            o.drc.violations.len(),
+            o.drc.error_count(),
             o.stats.elapsed_ms,
             o.drc_elapsed_ms,
         );
@@ -890,5 +890,95 @@ mod tests {
             escape_html(r#"<a title="a&b">'x'</a>"#),
             "&lt;a title=&quot;a&amp;b&quot;&gt;&#39;x&#39;&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn all_ten_kicad_reference_boards_pass_upgraded_drc_and_svg_rendering() {
+        let dir = default_fixtures_dir();
+        let fixtures = load_kicad_fixtures(&dir).expect("load all 10 KiCad fixtures");
+        assert_eq!(
+            fixtures.len(),
+            10,
+            "expected all 10 KiCad reference boards in fixtures/kicad"
+        );
+
+        for fx in &fixtures {
+            let errs_by_kind: Vec<_> = fx
+                .reference_drc
+                .violations
+                .iter()
+                .filter(|v| v.severity == pcb_drc::Severity::Error)
+                .collect();
+            let dead_errs = errs_by_kind
+                .iter()
+                .filter(|v| matches!(v.kind, ViolationKind::DeadCopperIsland { .. }))
+                .count();
+            let conn_errs = errs_by_kind
+                .iter()
+                .filter(|v| matches!(v.kind, ViolationKind::UnconnectedNet { .. }))
+                .count();
+            let zone_errs = errs_by_kind
+                .iter()
+                .filter(|v| {
+                    matches!(
+                        v.kind,
+                        ViolationKind::Clearance { .. }
+                            | ViolationKind::Keepout { .. }
+                            | ViolationKind::BoardEdge { .. }
+                            | ViolationKind::DeadCopperIsland { .. }
+                            | ViolationKind::UnconnectedNet { .. }
+                    )
+                })
+                .count();
+            println!(
+                "  {:<22} errs={} (zone/conn={zone_errs}, dead={dead_errs}, conn={conn_errs}) warns={} nets={}/{} vias={} (sig={}, stitch={}) zones={} sig_len={:.1}mm pour_len={:.1}mm",
+                fx.id,
+                fx.reference_drc.error_count(),
+                fx.reference_drc.warning_count(),
+                fx.reference_drc.metrics.routed_nets,
+                fx.reference_drc.metrics.total_nets,
+                fx.reference_drc.metrics.via_count,
+                fx.reference_drc.metrics.signal_via_count,
+                fx.reference_drc.metrics.stitching_via_count,
+                fx.reference_drc.metrics.zone_count,
+                fx.reference_drc.metrics.signal_wirelength_mm,
+                fx.reference_drc.metrics.poured_net_wirelength_mm,
+            );
+            assert_eq!(
+                zone_errs, 0,
+                "KiCad reference '{}' had unexpected zone/clearance/keepout/edge/dead/connectivity errors: {:?}",
+                fx.id,
+                errs_by_kind.iter().take(5).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                fx.reference_drc.metrics.signal_via_count
+                    + fx.reference_drc.metrics.stitching_via_count,
+                fx.reference_drc.metrics.via_count
+            );
+            assert!(
+                (fx.reference_drc.metrics.signal_wirelength_mm
+                    + fx.reference_drc.metrics.poured_net_wirelength_mm
+                    - fx.reference_drc.metrics.total_wirelength_mm)
+                    .abs()
+                    < 1e-6
+            );
+
+            let svg = render_svg(
+                &fx.board,
+                Some(&fx.reference),
+                Some(&fx.reference_drc),
+                None,
+                &SvgOptions::default(),
+            );
+            assert!(svg.starts_with("<svg "));
+            assert!(svg.ends_with("</svg>\n"));
+            if !fx.reference.zones.is_empty() {
+                assert!(
+                    svg.contains(r#"fill-rule="evenodd""#),
+                    "poured reference '{}' SVG must render zones with even-odd paths",
+                    fx.id
+                );
+            }
+        }
     }
 }

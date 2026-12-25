@@ -1,14 +1,17 @@
 use pcb_core::Nm;
 use pcb_core::distance::{
-    indexed_polygon_overlaps_keepout_nm, indexed_polygon_to_board_margin_closest_within_nm,
-    indexed_polygon_to_indexed_polygon_closest_within_nm, pad_to_indexed_polygon_closest_within_nm,
-    point_to_indexed_polygon_closest_within_nm, segment_to_indexed_polygon_closest_within_nm,
+    indexed_filled_polygon_overlaps_keepout_nm,
+    indexed_filled_polygon_to_board_margin_closest_within_nm,
+    indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm,
+    pad_to_indexed_filled_polygon_closest_within_nm,
+    point_to_indexed_filled_polygon_closest_within_nm,
+    segment_to_indexed_filled_polygon_closest_within_nm,
 };
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
 
 use crate::spatial::IndexedZonePoly;
 use crate::{
-    CLEARANCE_EPS_NM, DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees,
+    CLEARANCE_EPS_NM, DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees, Severity,
     ViolationKind, ZONE_KEEPOUT_EPS_NM, flush_sorted_violations,
 };
 
@@ -70,6 +73,7 @@ pub(crate) fn check_filled_zones(
                     .find_map(|p| p.outer.vertices.first().copied())
                     .unwrap_or_default();
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::InvalidLayer {
                         layer: zone.layer,
                         item: label.clone(),
@@ -83,8 +87,8 @@ pub(crate) fn check_filled_zones(
             for za in &indexed_zones[start..end] {
                 let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
 
-                // Board edge & cutout clearance (Jordan-complete: catches enclosed cutouts).
-                if let Some(margin) = indexed_polygon_to_board_margin_closest_within_nm(
+                // Board edge & cutout clearance (hole-aware and Jordan-complete).
+                if let Some(margin) = indexed_filled_polygon_to_board_margin_closest_within_nm(
                     &za.indexed,
                     board,
                     outline_indexed.as_ref(),
@@ -93,6 +97,7 @@ pub(crate) fn check_filled_zones(
                 ) && margin.margin_nm + CLEARANCE_EPS_NM < req_edge as f64
                 {
                     violations.push(DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::BoardEdge {
                             actual_nm: margin.margin_nm.round() as i64,
                             required_nm: req_edge,
@@ -108,7 +113,7 @@ pub(crate) fn check_filled_zones(
                     });
                 }
 
-                // Keepout checks via 10 nm eroded-interior overlap (ADR-0002).
+                // Keepout checks via 10 nm eroded-interior overlap (ADR-0002, hole-aware).
                 keepout_trees[za.layer_slot as usize].query(za.bbox, |ki| hit_indices.push(ki));
                 if hit_indices.len() > 1 {
                     hit_indices.sort_unstable();
@@ -122,10 +127,13 @@ pub(crate) fn check_filled_zones(
                     if !restricted || !za.bbox.intersects(ko.rect) {
                         continue;
                     }
-                    if let Some(hit_pt) =
-                        indexed_polygon_overlaps_keepout_nm(&za.indexed, ko, ZONE_KEEPOUT_EPS_NM)
-                    {
+                    if let Some(hit_pt) = indexed_filled_polygon_overlaps_keepout_nm(
+                        &za.indexed,
+                        ko,
+                        ZONE_KEEPOUT_EPS_NM,
+                    ) {
                         violations.push(DrcViolation {
+                            severity: Severity::Error,
                             kind: ViolationKind::Keepout {
                                 layer: za.layer,
                                 keepout: ko.name.clone(),
@@ -156,7 +164,7 @@ pub(crate) fn check_filled_zones(
                     .max(za.clearance.unwrap_or(Nm::ZERO))
                     .0 as f64;
                 let half_w = track.width.half_f64();
-                if let Some(cp) = segment_to_indexed_polygon_closest_within_nm(
+                if let Some(cp) = segment_to_indexed_filled_polygon_closest_within_nm(
                     track.segment(),
                     &za.indexed,
                     (half_w + req).max(0.0),
@@ -166,6 +174,7 @@ pub(crate) fn check_filled_zones(
                         item_violations.push((
                             ti_u32,
                             DrcViolation {
+                                severity: Severity::Error,
                                 kind: ViolationKind::Clearance {
                                     actual_nm: actual.round() as i64,
                                     required_nm: req.round() as i64,
@@ -205,13 +214,14 @@ pub(crate) fn check_filled_zones(
                     .max(za.clearance.unwrap_or(Nm::ZERO))
                     .0 as f64;
                 if let Some(cp) =
-                    pad_to_indexed_polygon_closest_within_nm(pad, &za.indexed, req.max(0.0))
+                    pad_to_indexed_filled_polygon_closest_within_nm(pad, &za.indexed, req.max(0.0))
                 {
                     let actual = cp.distance_nm;
                     if actual + CLEARANCE_EPS_NM < req {
                         item_violations.push((
                             pi_u32,
                             DrcViolation {
+                                severity: Severity::Error,
                                 kind: ViolationKind::Clearance {
                                     actual_nm: actual.round() as i64,
                                     required_nm: req.round() as i64,
@@ -251,7 +261,7 @@ pub(crate) fn check_filled_zones(
                     .max(za.clearance.unwrap_or(Nm::ZERO))
                     .0 as f64;
                 let half_d = via.diameter.half_f64();
-                if let Some(cp) = point_to_indexed_polygon_closest_within_nm(
+                if let Some(cp) = point_to_indexed_filled_polygon_closest_within_nm(
                     via.position,
                     &za.indexed,
                     (half_d + req).max(0.0),
@@ -261,6 +271,7 @@ pub(crate) fn check_filled_zones(
                         item_violations.push((
                             vi_u32,
                             DrcViolation {
+                                severity: Severity::Error,
                                 kind: ViolationKind::Clearance {
                                     actual_nm: actual.round() as i64,
                                     required_nm: req.round() as i64,
@@ -303,7 +314,7 @@ pub(crate) fn check_filled_zones(
                     .max(za.clearance.unwrap_or(Nm::ZERO))
                     .max(zb.clearance.unwrap_or(Nm::ZERO))
                     .0 as f64;
-                if let Some(cp) = indexed_polygon_to_indexed_polygon_closest_within_nm(
+                if let Some(cp) = indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(
                     &za.indexed,
                     &zb.indexed,
                     req.max(0.0),
@@ -314,6 +325,7 @@ pub(crate) fn check_filled_zones(
                         item_violations.push((
                             flat_b_u32,
                             DrcViolation {
+                                severity: Severity::Error,
                                 kind: ViolationKind::Clearance {
                                     actual_nm: actual.round() as i64,
                                     required_nm: req.round() as i64,

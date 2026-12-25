@@ -8,7 +8,7 @@ use pcb_core::{
     Board, DebugOverlay, DebugPrimitive, LayerId, LayerSet, PadShape, Point, Polygon,
     RoutingSolution,
 };
-use pcb_drc::DrcReport;
+use pcb_drc::{DrcReport, Severity, classify_stitching_vias};
 
 /// Policy controlling when pad name labels are rendered in SVG output.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -214,21 +214,23 @@ pub fn render_svg(
     // Header banner
     let title = options.title.as_deref().unwrap_or(&board.name);
     let status_badge = match drc {
-        Some(r) if r.is_clean() => format!(
-            "PASS | nets {}/{} | len {:.2}mm | vias {}",
-            r.metrics.routed_nets,
-            r.metrics.total_nets,
-            r.metrics.total_wirelength_mm,
-            r.metrics.via_count
-        ),
-        Some(r) => format!(
-            "FAIL ({} DRC) | nets {}/{} | len {:.2}mm | vias {}",
-            r.violations.len(),
-            r.metrics.routed_nets,
-            r.metrics.total_nets,
-            r.metrics.total_wirelength_mm,
-            r.metrics.via_count
-        ),
+        Some(r) => {
+            let errs = r.error_count();
+            let warns = r.warning_count();
+            let prefix = match (errs, warns) {
+                (0, 0) => "PASS".to_string(),
+                (0, w) => format!("PASS ({w} warn)"),
+                (e, 0) => format!("FAIL ({e} DRC)"),
+                (e, w) => format!("FAIL ({e} err, {w} warn)"),
+            };
+            format!(
+                "{prefix} | nets {}/{} | len {:.2}mm | vias {}",
+                r.metrics.routed_nets,
+                r.metrics.total_nets,
+                r.metrics.total_wirelength_mm,
+                r.metrics.via_count
+            )
+        }
         None => format!(
             "{} layers | {} nets | {} pads",
             board.layers.len(),
@@ -237,7 +239,8 @@ pub fn render_svg(
         ),
     };
     let badge_color = match drc {
-        Some(r) if r.is_clean() => "#4ade80",
+        Some(r) if r.error_count() == 0 && r.warning_count() == 0 => "#4ade80",
+        Some(r) if r.error_count() == 0 => "#fbbf24",
         Some(_) => "#f87171",
         None => "#94a3b8",
     };
@@ -636,20 +639,29 @@ pub fn render_svg(
     }
     let _ = writeln!(svg, "  </g>");
 
-    // Vias
+    // Vias (style Stitching Vias distinctly via pcb_drc::classify_stitching_vias even when drc: None)
     if let Some(sol) = solution
         && !sol.vias.is_empty()
     {
+        let stitching_flags = classify_stitching_vias(board, sol);
         let _ = writeln!(svg, r#"  <g id="vias">"#);
-        for via in &sol.vias {
+        for (vi, via) in sol.vias.iter().enumerate() {
             let (cx, cy) = map_pt(via.position);
             let outer_r = (via.diameter.as_mm() * scale) / 2.0;
             let inner_r = (via.drill.as_mm() * scale) / 2.0;
-            let _ = writeln!(
-                svg,
-                r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{outer_r:.2}" fill="#e2e8f0" stroke="#0f172a" stroke-width="0.7"><title>Via {} ({}..={})</title></circle>"##,
-                via.net, via.start_layer, via.end_layer
-            );
+            if stitching_flags.get(vi).copied().unwrap_or(false) {
+                let _ = writeln!(
+                    svg,
+                    r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{outer_r:.2}" fill="#2dd4bf" stroke="#0f172a" stroke-width="0.7" data-via-kind="stitching"><title>Stitching Via {} ({}..={})</title></circle>"##,
+                    via.net, via.start_layer, via.end_layer
+                );
+            } else {
+                let _ = writeln!(
+                    svg,
+                    r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{outer_r:.2}" fill="#e2e8f0" stroke="#0f172a" stroke-width="0.7" data-via-kind="signal"><title>Via {} ({}..={})</title></circle>"##,
+                    via.net, via.start_layer, via.end_layer
+                );
+            }
             let _ = writeln!(
                 svg,
                 r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{inner_r:.2}" fill="#0f172a"/>"##
@@ -677,32 +689,66 @@ pub fn render_svg(
         let _ = writeln!(svg, "  </g>");
     }
 
-    // DRC violation markers
-    if let Some(report) = drc
-        && !report.violations.is_empty()
-    {
-        let _ = writeln!(svg, r#"  <g id="drc-violations">"#);
-        for v in &report.violations {
-            let (cx, cy) = map_pt(v.location);
-            let _ = writeln!(
-                svg,
-                r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="7" fill="#ef4444" fill-opacity="0.28" stroke="#ff2a2a" stroke-width="1.8"><title>{}</title></circle>"##,
-                escape_xml(&v.message)
-            );
-            let _ = writeln!(
-                svg,
-                r##"    <path d="M {:.2} {:.2} L {:.2} {:.2} M {:.2} {:.2} L {:.2} {:.2}" stroke="#ffffff" stroke-width="1.4"/>"##,
-                cx - 3.0,
-                cy - 3.0,
-                cx + 3.0,
-                cy + 3.0,
-                cx + 3.0,
-                cy - 3.0,
-                cx - 3.0,
-                cy + 3.0
-            );
+    // DRC warning markers (drawn underneath hard error markers)
+    if let Some(report) = drc {
+        let warnings: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.severity == Severity::Warning)
+            .collect();
+        if !warnings.is_empty() {
+            let _ = writeln!(svg, r#"  <g id="drc-warnings">"#);
+            for v in warnings {
+                let (cx, cy) = map_pt(v.location);
+                let _ = writeln!(
+                    svg,
+                    r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="6.5" fill="#fbbf24" fill-opacity="0.28" stroke="#f59e0b" stroke-width="1.6"><title>WARNING: {}</title></circle>"##,
+                    escape_xml(&v.message)
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"    <path d="M {cx:.2} {:.2} L {cx:.2} {:.2}" stroke="#fef3c7" stroke-width="1.5" stroke-linecap="round"/>"##,
+                    cy - 3.2,
+                    cy + 0.6
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"    <circle cx="{cx:.2}" cy="{:.2}" r="0.9" fill="#fef3c7"/>"##,
+                    cy + 2.8
+                );
+            }
+            let _ = writeln!(svg, "  </g>");
         }
-        let _ = writeln!(svg, "  </g>");
+
+        let errors: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.severity == Severity::Error)
+            .collect();
+        if !errors.is_empty() {
+            let _ = writeln!(svg, r#"  <g id="drc-violations">"#);
+            for v in errors {
+                let (cx, cy) = map_pt(v.location);
+                let _ = writeln!(
+                    svg,
+                    r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="7" fill="#ef4444" fill-opacity="0.28" stroke="#ff2a2a" stroke-width="1.8"><title>{}</title></circle>"##,
+                    escape_xml(&v.message)
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"    <path d="M {:.2} {:.2} L {:.2} {:.2} M {:.2} {:.2} L {:.2} {:.2}" stroke="#ffffff" stroke-width="1.4"/>"##,
+                    cx - 3.0,
+                    cy - 3.0,
+                    cx + 3.0,
+                    cy + 3.0,
+                    cx + 3.0,
+                    cy - 3.0,
+                    cx - 3.0,
+                    cy + 3.0
+                );
+            }
+            let _ = writeln!(svg, "  </g>");
+        }
     }
 
     svg.push_str("</svg>\n");
@@ -979,5 +1025,148 @@ mod tests {
         assert!(svg.contains(r#"fill-rule="evenodd"><title>Zone GND on B.Cu</title></path>"#));
         assert!(svg.contains(r#"id="debug-dead-copper""#));
         assert!(svg.contains(r##"fill-rule="evenodd" fill="none" fill-opacity="0.75" stroke="#f59e0b" stroke-opacity="0.75" stroke-width="1.2" stroke-dasharray="4 3"/>"##));
+    }
+
+    #[test]
+    fn renders_stitching_vias_without_drc_and_distinguishes_warning_vs_error_markers() {
+        use pcb_core::{FilledPolygon, FilledZone, FilledZoneKind, Layer, LayerRole, Via};
+        use pcb_drc::{DrcViolation, ViolationKind};
+
+        let mut b = Board::builder("stitch_warn_svg", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(3.0, 3.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "G2",
+            Point::mm(17.0, 3.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "S1",
+            Point::mm(3.0, 17.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "S2",
+            Point::mm(17.0, 17.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(sig),
+        );
+        let mut board = b.build();
+        board.layers[1] = Layer::with_role(LayerId(1), "B.Cu", LayerRole::Power);
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: sig,
+                    layer: LayerId(0),
+                    start: Point::mm(3.0, 17.0),
+                    end: Point::mm(10.0, 17.0),
+                    width: board.rules.trace_width,
+                },
+                Track {
+                    net: sig,
+                    layer: LayerId(1),
+                    start: Point::mm(10.0, 17.0),
+                    end: Point::mm(17.0, 17.0),
+                    width: board.rules.trace_width,
+                },
+            ],
+            vias: vec![
+                // Signal via for SIG at (10, 17)
+                Via {
+                    net: sig,
+                    position: Point::mm(10.0, 17.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(1),
+                },
+                // Stitching via for GND at (10, 5) touching both F.Cu and B.Cu GND pours
+                Via {
+                    net: gnd,
+                    position: Point::mm(10.0, 5.0),
+                    diameter: board.rules.via_diameter,
+                    drill: board.rules.via_drill,
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(1),
+                },
+            ],
+            zones: vec![
+                FilledZone {
+                    net: gnd,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                        2.0, 2.0, 18.0, 10.0,
+                    )))],
+                },
+                FilledZone {
+                    net: gnd,
+                    layer: LayerId(1),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                        2.0, 2.0, 18.0, 10.0,
+                    )))],
+                },
+            ],
+        };
+
+        // 1. Even with drc: None, stitching via is styled distinctly from signal via.
+        let svg_no_drc = render_svg(&board, Some(&sol), None, None, &SvgOptions::default());
+        assert!(svg_no_drc.contains(r#"data-via-kind="stitching"><title>Stitching Via"#));
+        assert!(svg_no_drc.contains(r#"data-via-kind="signal"><title>Via"#));
+
+        // 2. Warning-only DRC report -> PASS (1 warn) header + drc-warnings group (no drc-violations).
+        let report_warn = check_drc(&board, &sol);
+        assert!(report_warn.is_clean());
+        assert_eq!(report_warn.warning_count(), 1);
+        let svg_warn = render_svg(
+            &board,
+            Some(&sol),
+            Some(&report_warn),
+            None,
+            &SvgOptions::default(),
+        );
+        assert!(svg_warn.contains("PASS (1 warn)"));
+        assert!(svg_warn.contains(r#"id="drc-warnings""#));
+        assert!(!svg_warn.contains(r#"id="drc-violations""#));
+
+        // 3. Mixed Error + Warning report -> FAIL (1 err, 1 warn) + both marker groups.
+        let mut report_mixed = report_warn.clone();
+        report_mixed.violations.push(DrcViolation {
+            severity: Severity::Error,
+            kind: ViolationKind::BoardEdge {
+                actual_nm: 0,
+                required_nm: 500_000,
+                layer: LayerId(0),
+                item: "track#0".into(),
+            },
+            location: Point::mm(1.0, 1.0),
+            message: "synthetic error".into(),
+        });
+        let svg_mixed = render_svg(
+            &board,
+            Some(&sol),
+            Some(&report_mixed),
+            None,
+            &SvgOptions::default(),
+        );
+        assert!(svg_mixed.contains("FAIL (1 err, 1 warn)"));
+        assert!(svg_mixed.contains(r#"id="drc-warnings""#));
+        assert!(svg_mixed.contains(r#"id="drc-violations""#));
     }
 }

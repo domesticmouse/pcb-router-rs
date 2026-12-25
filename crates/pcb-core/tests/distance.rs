@@ -1933,3 +1933,152 @@ fn indexed_polygon_and_board_margin_boundary_and_tie_break_coverage() {
     .expect("polygon strictly inside cutout must return negative margin");
     assert!((got_cut.margin_nm - expected_cut.margin_nm).abs() < 1e-6);
 }
+
+#[test]
+fn indexed_filled_polygon_hole_aware_distances_keepout_and_cutout_margin() {
+    use pcb_core::distance::{
+        indexed_filled_polygon_overlaps_keepout_nm,
+        indexed_filled_polygon_to_board_margin_closest_within_nm,
+        indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm,
+        pad_to_indexed_filled_polygon_closest_within_nm,
+        point_to_indexed_filled_polygon_closest_within_nm,
+        segment_to_indexed_filled_polygon_closest_within_nm,
+    };
+    use pcb_core::spatial::{IndexedFilledPolygon, IndexedPolygon};
+    use pcb_core::FilledPolygon;
+
+    // 20x20 mm outer with a 6x6 mm interior hole [7..13, 7..13].
+    let outer = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    let mut hole_verts = Polygon::from_rect(Rect::from_mm(7.0, 7.0, 13.0, 13.0)).vertices;
+    hole_verts.reverse(); // CW hole convention
+    let hole = Polygon::new(hole_verts);
+    let fp = FilledPolygon::new(outer, vec![hole]);
+    let ifp = IndexedFilledPolygon::new(&fp);
+
+    // Area = 400 mm^2 - 36 mm^2 = 364 mm^2.
+    assert_eq!(fp.area_nm2(), 364_000_000_000_000u128);
+
+    // Containment: strictly inside hole is false; on hole boundary is true; in copper is true.
+    assert!(!fp.contains_point(Point::mm(10.0, 10.0)));
+    assert!(!ifp.contains_point(Point::mm(10.0, 10.0)));
+    assert!(fp.contains_point(Point::mm(7.0, 10.0)));
+    assert!(ifp.contains_point(Point::mm(7.0, 10.0)));
+    assert!(ifp.contains_point(Point::mm(3.0, 3.0)));
+
+    // Point at hole center (10, 10) is 3.0 mm from the hole boundary.
+    let cp_pt = point_to_indexed_filled_polygon_closest_within_nm(
+        Point::mm(10.0, 10.0),
+        &ifp,
+        4_000_000.0,
+    )
+    .expect("point inside hole should measure distance to hole edge");
+    assert!((cp_pt.distance_nm - 3_000_000.0).abs() < 1.0);
+    assert!(
+        point_to_indexed_filled_polygon_closest_within_nm(Point::mm(10.0, 10.0), &ifp, 2_000_000.0)
+            .is_none()
+    );
+
+    // Segment inside hole [9..11, 10..10] is 2.0 mm from the hole boundary.
+    let cp_seg = segment_to_indexed_filled_polygon_closest_within_nm(
+        Segment::new(Point::mm(9.0, 10.0), Point::mm(11.0, 10.0)),
+        &ifp,
+        3_000_000.0,
+    )
+    .expect("segment inside hole should measure distance to hole edge");
+    assert!((cp_seg.distance_nm - 2_000_000.0).abs() < 1.0);
+
+    // Pad of diameter 2.0 mm centered at (10, 10) has 2.0 mm edge-to-edge clearance to hole [7..13].
+    let mut b_pad = Board::builder("pad_hole", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    let n1 = b_pad.add_net("N1");
+    b_pad.add_smd_circle_pad(
+        "P1",
+        Point::mm(10.0, 10.0),
+        Nm::from_mm(2.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    let pad_board = b_pad.build();
+    let cp_pad =
+        pad_to_indexed_filled_polygon_closest_within_nm(&pad_board.pads[0], &ifp, 3_000_000.0)
+            .expect("pad inside hole should measure clearance to hole edge");
+    assert!((cp_pad.distance_nm - 2_000_000.0).abs() < 1.0);
+
+    // Solid island [9..11, 9..11] inside the hole [7..13] has 2.0 mm clearance (not 0.0!).
+    let inner_island = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(9.0, 9.0, 11.0, 11.0)));
+    let i_inner = IndexedFilledPolygon::new(&inner_island);
+    let cp_poly = indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(
+        &ifp,
+        &i_inner,
+        3_000_000.0,
+    )
+    .expect("island inside hole should measure distance to hole edge");
+    assert!((cp_poly.distance_nm - 2_000_000.0).abs() < 1.0);
+    assert!(
+        indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(
+            &ifp,
+            &i_inner,
+            1_500_000.0
+        )
+        .is_none()
+    );
+
+    // Keepout flush with hole [7..13] passes 10 nm eroded-interior check; wider keepout [6.5..13.5] fails.
+    let flush_ko = Keepout {
+        name: "FLUSH".into(),
+        rect: Rect::from_mm(7.0, 7.0, 13.0, 13.0),
+        polygon: None,
+        layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
+    };
+    assert!(indexed_filled_polygon_overlaps_keepout_nm(&ifp, &flush_ko, 10.0).is_none());
+    let flush_poly_ko = Keepout {
+        name: "FLUSH_POLY".into(),
+        rect: Rect::from_mm(7.0, 7.0, 13.0, 13.0),
+        polygon: Some(Polygon::from_rect(Rect::from_mm(7.0, 7.0, 13.0, 13.0))),
+        layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
+    };
+    assert!(indexed_filled_polygon_overlaps_keepout_nm(&ifp, &flush_poly_ko, 10.0).is_none());
+
+    let wider_ko = Keepout {
+        name: "WIDER".into(),
+        rect: Rect::from_mm(6.5, 6.5, 13.5, 13.5),
+        polygon: None,
+        layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
+    };
+    assert!(indexed_filled_polygon_overlaps_keepout_nm(&ifp, &wider_ko, 10.0).is_some());
+
+    // Board cutout [8..12, 8..12] inside hole [7..13, 7..13] has 1.0 mm margin (not 0.0 enclosed!).
+    let cutout = Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0));
+    let mut cut_b = Board::builder("hole_cutout", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    cut_b.add_cutout(cutout.clone());
+    let cut_board = cut_b.build();
+    let i_cut = IndexedPolygon::new(&cutout);
+    // Inset outer by 2mm so outer edge margin is 2.0mm and cutout-to-hole margin is 1.0mm.
+    let fp_inset = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 18.0, 18.0)),
+        vec![Polygon::from_rect(Rect::from_mm(7.0, 7.0, 13.0, 13.0))],
+    );
+    let ifp_inset = IndexedFilledPolygon::new(&fp_inset);
+    assert!(
+        indexed_filled_polygon_to_board_margin_closest_within_nm(
+            &ifp_inset,
+            &cut_board,
+            None,
+            std::slice::from_ref(&i_cut),
+            500_000.0,
+        )
+        .is_none(),
+        "1.0 mm hole-to-cutout margin must pass 0.5 mm requirement"
+    );
+    let tight = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_inset,
+        &cut_board,
+        None,
+        std::slice::from_ref(&i_cut),
+        1_500_000.0,
+    )
+    .expect("1.0 mm hole-to-cutout margin must be detected within 1.5 mm");
+    assert!((tight.margin_nm - 1_000_000.0).abs() < 1.0);
+}
