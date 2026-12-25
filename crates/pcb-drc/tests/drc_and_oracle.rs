@@ -3993,3 +3993,122 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
         "expected both zero-clearance copper overlaps (track + via) to be flagged"
     );
 }
+
+#[test]
+fn empty_cutout_alongside_valid_cutout_preserves_zone_board_edge_checks() {
+    use pcb_core::{DesignRules, FilledZoneKind};
+
+    let cutout_a = Polygon::from_rect(Rect::from_mm(10.0, 10.0, 14.0, 14.0));
+    let cutout_b = Polygon::from_rect(Rect::from_mm(26.0, 10.0, 30.0, 14.0));
+
+    let make_board = |cutouts: Vec<Polygon>| {
+        let mut b = Board::builder("empty_cutout_zone", Rect::from_mm(0.0, 0.0, 40.0, 40.0))
+            .layers(2)
+            .rules(DesignRules {
+                edge_clearance: Nm::from_mm(0.5),
+                ..DesignRules::default()
+            });
+        let net = b.add_net("N1");
+        let mut board = b.build();
+        board.cutouts = cutouts;
+        (board, net)
+    };
+
+    // Case 1: valid cutout A, empty cutout, valid cutout B, trailing empty cutout.
+    let (board, net) = make_board(vec![
+        cutout_a.clone(),
+        Polygon::new(Vec::new()),
+        cutout_b.clone(),
+        Polygon::new(Vec::new()),
+    ]);
+
+    let island_clean = Polygon::from_rect(Rect::from_mm(2.0, 20.0, 38.0, 36.0));
+    // 0.2 mm from cutout_b (x=30.0) < 0.5 mm required edge clearance.
+    let island_near_b = Polygon::from_rect(Rect::from_mm(30.2, 10.0, 35.0, 14.0));
+    // Encloses cutout_a [10,14]x[10,14] completely (0 nm signed board margin).
+    let island_enclosing_a = Polygon::from_rect(Rect::from_mm(8.0, 8.0, 16.0, 16.0));
+
+    let sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![FilledZone {
+            net,
+            layer: LayerId(0),
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![
+                island_clean.clone(),
+                island_near_b.clone(),
+                island_enclosing_a,
+            ],
+        }],
+    };
+
+    let report = check_drc(&board, &sol);
+    assert_eq!(report, brute_force_check_drc(&board, &sol));
+
+    let edge_viols: Vec<_> = report
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::BoardEdge {
+                item, actual_nm, ..
+            } => Some((item.as_str(), *actual_nm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        edge_viols.len(),
+        2,
+        "expected exactly 2 BoardEdge violations (near cutout_b + enclosing cutout_a), got {edge_viols:?}"
+    );
+    assert!(
+        !edge_viols
+            .iter()
+            .any(|(item, _)| item.starts_with("zone#0[0]")),
+        "clean island must not be falsely flagged when empty cutouts are present: {edge_viols:?}"
+    );
+    assert!(
+        edge_viols
+            .iter()
+            .any(|(item, actual)| item.starts_with("zone#0[1]") && *actual == 200_000),
+        "island near valid cutout after empty cutout must report 0.2 mm margin: {edge_viols:?}"
+    );
+    assert!(
+        edge_viols
+            .iter()
+            .any(|(item, actual)| item.starts_with("zone#0[2]") && *actual == 0),
+        "island enclosing valid cutout before empty cutout must report 0 nm margin: {edge_viols:?}"
+    );
+
+    // Case 2: leading empty cutout before a valid cutout.
+    let (board_leading, net_leading) = make_board(vec![
+        Polygon::new(Vec::new()),
+        cutout_b,
+        Polygon::new(Vec::new()),
+    ]);
+    let sol_leading = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![FilledZone {
+            net: net_leading,
+            layer: LayerId(0),
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![island_clean, island_near_b],
+        }],
+    };
+    let report_leading = check_drc(&board_leading, &sol_leading);
+    assert_eq!(
+        report_leading,
+        brute_force_check_drc(&board_leading, &sol_leading)
+    );
+    assert_eq!(
+        report_leading
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::BoardEdge { .. }))
+            .count(),
+        1
+    );
+}
