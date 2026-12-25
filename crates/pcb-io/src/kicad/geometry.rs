@@ -2,14 +2,14 @@ use crate::sexpr::{SExpr, children_in, find_child_in};
 
 use super::elements::{RawPad, RawTrack, RawVia};
 
-pub(super) fn parse_xy(expr: Option<&[SExpr]>) -> Option<(f64, f64)> {
+pub(super) fn parse_xy(expr: Option<&[SExpr<'_>]>) -> Option<(f64, f64)> {
     let list = expr?;
     let x = list.get(1)?.as_f64()?;
     let y = list.get(2)?.as_f64()?;
     Some((x, y))
 }
 
-pub(super) fn parse_at_opt_rot(expr: Option<&[SExpr]>) -> Option<(f64, f64, f64)> {
+pub(super) fn parse_at_opt_rot(expr: Option<&[SExpr<'_>]>) -> Option<(f64, f64, f64)> {
     let list = expr?;
     let x = list.get(1)?.as_f64()?;
     let y = list.get(2)?.as_f64()?;
@@ -33,7 +33,7 @@ type PtMm = (f64, f64);
 type SegMm = (PtMm, PtMm);
 
 pub(super) fn collect_graphic_edge_cuts(
-    root: &SExpr,
+    root: &SExpr<'_>,
     prefix: &str,
     fp_pose: Option<(f64, f64, f64)>,
     arc_tol: f64,
@@ -46,7 +46,7 @@ pub(super) fn collect_graphic_edge_cuts(
 }
 
 pub(super) fn collect_graphic_edge_cuts_slice(
-    items: &[SExpr],
+    items: &[SExpr<'_>],
     prefix: &str,
     fp_pose: Option<(f64, f64, f64)>,
     arc_tol: f64,
@@ -61,7 +61,7 @@ pub(super) fn collect_graphic_edge_cuts_slice(
         }
     };
 
-    let is_edge_cuts = |node: &[SExpr]| -> bool {
+    let is_edge_cuts = |node: &[SExpr<'_>]| -> bool {
         find_child_in(node, "layer").and_then(|l| l.get(1)?.as_atom()) == Some("Edge.Cuts")
     };
 
@@ -157,7 +157,7 @@ pub(super) fn collect_graphic_edge_cuts_slice(
 }
 
 /// Parse a KiCad `(pts (xy x y) ... (arc (start ...) (mid ...) (end ...)) ...)` list.
-pub(super) fn parse_pts_mm(pts_expr: &[SExpr], arc_tol: f64) -> Vec<(f64, f64)> {
+pub(super) fn parse_pts_mm(pts_expr: &[SExpr<'_>], arc_tol: f64) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
     for item in pts_expr.iter().skip(1) {
         match item.tag() {

@@ -47,7 +47,7 @@ impl<'a> NetRegistry<'a> {
 
     /// Resolve a `(net ...)` node from either KiCad 6-9 (`(net <u32>)` / `(net <u32> "<name>")`)
     /// or KiCad 10 (`(net "<name>")`).
-    pub(super) fn resolve_expr(&mut self, net_expr: Option<&[SExpr]>) -> Option<NetId> {
+    pub(super) fn resolve_expr(&mut self, net_expr: Option<&[SExpr<'_>]>) -> Option<NetId> {
         let expr = net_expr?;
         let first = expr.get(1)?;
         if let Some(k_num) = first.as_u32() {
@@ -74,14 +74,14 @@ impl<'a> NetRegistry<'a> {
     }
 }
 
-pub(super) fn is_teardrop_zone(zone: &[SExpr]) -> bool {
+pub(super) fn is_teardrop_zone(zone: &[SExpr<'_>]) -> bool {
     find_child_in(zone, "attr")
         .and_then(|attr| find_child_in(attr, "teardrop"))
         .is_some()
 }
 
 pub(super) fn parse_keepout_zone(
-    zone: &[SExpr],
+    zone: &[SExpr<'_>],
     fallback_name: String,
     layer_map: &HashMap<String, LayerId>,
     total_layers: usize,
@@ -175,7 +175,7 @@ pub(super) struct RawFilledZone {
 }
 
 pub(super) fn parse_copper_layers(
-    root: &SExpr,
+    root: &SExpr<'_>,
     warnings: &mut Vec<String>,
 ) -> (Vec<Layer>, HashMap<String, LayerId>) {
     let mut raw_copper: Vec<(u32, String)> = Vec::new();
@@ -264,7 +264,7 @@ fn parse_layer_names_to_set(
 }
 
 pub(super) fn parse_zone_layers(
-    zone: &[SExpr],
+    zone: &[SExpr<'_>],
     layer_map: &HashMap<String, LayerId>,
     total_layers: usize,
 ) -> Option<LayerSet> {
@@ -285,7 +285,7 @@ pub(super) fn parse_zone_layers(
 }
 
 pub(super) fn parse_via_layers(
-    via: &[SExpr],
+    via: &[SExpr<'_>],
     layer_map: &HashMap<String, LayerId>,
     layers: &[Layer],
 ) -> (LayerId, LayerId) {
@@ -307,7 +307,7 @@ pub(super) fn parse_via_layers(
     (default_lo, default_hi)
 }
 
-pub(super) fn extract_footprint_ref(fp: &[SExpr], index: usize) -> String {
+pub(super) fn extract_footprint_ref(fp: &[SExpr<'_>], index: usize) -> String {
     // KiCad 8/9: `(property "Reference" "U1" ...)`
     for prop in children_in(fp, "property") {
         if prop.get(1).and_then(SExpr::as_atom) == Some("Reference")
@@ -330,7 +330,7 @@ pub(super) fn extract_footprint_ref(fp: &[SExpr], index: usize) -> String {
 }
 
 pub(super) fn parse_raw_pad(
-    pad: &[SExpr],
+    pad: &[SExpr<'_>],
     refdes: &str,
     fp_pose: (f64, f64, f64),
     layer_map: &HashMap<String, LayerId>,
@@ -461,7 +461,7 @@ pub(super) fn parse_raw_pad(
     })
 }
 
-fn parse_pad_drill_mm(drill_expr: Option<&[SExpr]>) -> Option<f64> {
+fn parse_pad_drill_mm(drill_expr: Option<&[SExpr<'_>]>) -> Option<f64> {
     let list = drill_expr?;
     let first = list.get(1)?;
     if first.as_atom() == Some("oval") {
