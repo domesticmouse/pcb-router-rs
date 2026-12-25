@@ -181,12 +181,11 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
                             'n' => '\n',
                             'r' => '\r',
                             't' => '\t',
-                            '"' => '"',
-                            '\\' => '\\',
+                            // `\"`, `\\`, and any unknown escape pass through literally.
                             other => other,
                         };
                         s.push(escaped);
-                        i += raw.len_utf8();
+                        i = i.saturating_add(raw.len_utf8());
                     } else if ch == b'"' {
                         i += 1;
                         closed = true;

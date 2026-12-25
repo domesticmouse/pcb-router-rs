@@ -237,9 +237,10 @@ impl GridGeom {
     pub(crate) fn try_new(
         outline: Rect,
         layer_count: usize,
-        pitch: i64,
+        pitch: Nm,
     ) -> Result<Self, RouteError> {
-        if pitch <= 0 {
+        let pitch_nm = pitch.0;
+        if pitch_nm <= 0 {
             return Err(RouteError::InvalidBoard(
                 "grid pitch must be positive".into(),
             ));
@@ -252,7 +253,7 @@ impl GridGeom {
             .map_err(|_| {
             RouteError::InvalidBoard("board outline height must be non-negative".into())
         })?;
-        let pitch_u128 = pitch as u128;
+        let pitch_u128 = pitch_nm as u128;
         let nx_u128 = (width_nm / pitch_u128) + 1;
         let ny_u128 = (height_nm / pitch_u128) + 1;
         let nl_u128 = layer_count as u128;
@@ -280,7 +281,7 @@ impl GridGeom {
             nl,
             origin_x: outline.min.x.0,
             origin_y: outline.min.y.0,
-            pitch,
+            pitch: pitch_nm,
         })
     }
 
@@ -432,7 +433,7 @@ pub(crate) struct GridEngine<'a> {
 
 impl<'a> GridEngine<'a> {
     pub(crate) fn new(board: &'a Board, cfg: &'a GridConfig) -> Result<Self, RouteError> {
-        let geom = GridGeom::try_new(board.outline, board.layers.len(), cfg.pitch.0)?;
+        let geom = GridGeom::try_new(board.outline, board.layers.len(), cfg.pitch)?;
         let pitch = geom.pitch;
         let nl = geom.nl;
         let total = geom.total_cells();
@@ -1976,7 +1977,8 @@ mod tests {
             Point::nm(100, 200),
             Point::nm(100 + 9_999 * 10, 200 + 999 * 10),
         );
-        let geom = GridGeom::try_new(exact_rect, 2, 10).expect("exact MAX_GRID_CELLS should fit");
+        let geom =
+            GridGeom::try_new(exact_rect, 2, Nm(10)).expect("exact MAX_GRID_CELLS should fit");
         assert_eq!(geom.nx, 10_000);
         assert_eq!(geom.ny, 1_000);
         assert_eq!(geom.nl, 2);
@@ -1991,37 +1993,37 @@ mod tests {
             Point::nm(100 + 10_000 * 10, 200 + 999 * 10),
         );
         assert!(matches!(
-            GridGeom::try_new(over_rect, 2, 10),
+            GridGeom::try_new(over_rect, 2, Nm(10)),
             Err(RouteError::Unsupported(_))
         ));
 
         // Zero layers -> total == 0 -> Unsupported.
         let unit_rect = Rect::new(Point::nm(0, 0), Point::nm(10, 10));
         assert!(matches!(
-            GridGeom::try_new(unit_rect, 0, 10),
+            GridGeom::try_new(unit_rect, 0, Nm(10)),
             Err(RouteError::Unsupported(_))
         ));
 
         // 256 layers exceeds u8::MAX even though total_cells (256 * 2 * 2) <= MAX_GRID_CELLS.
         assert!(matches!(
-            GridGeom::try_new(unit_rect, 256, 10),
+            GridGeom::try_new(unit_rect, 256, Nm(10)),
             Err(RouteError::Unsupported(_))
         ));
 
         // u128 multiplication overflow (nx ~ 2^63, ny ~ 2^63, nl = 4 -> > u128::MAX).
         let huge_rect = Rect::new(Point::nm(0, 0), Point::nm(i64::MAX, i64::MAX));
         assert!(matches!(
-            GridGeom::try_new(huge_rect, 4, 1),
+            GridGeom::try_new(huge_rect, 4, Nm(1)),
             Err(RouteError::Unsupported(_))
         ));
 
         // Non-positive pitch -> InvalidBoard.
         assert!(matches!(
-            GridGeom::try_new(unit_rect, 2, 0),
+            GridGeom::try_new(unit_rect, 2, Nm::ZERO),
             Err(RouteError::InvalidBoard(_))
         ));
         assert!(matches!(
-            GridGeom::try_new(unit_rect, 2, -10),
+            GridGeom::try_new(unit_rect, 2, Nm(-10)),
             Err(RouteError::InvalidBoard(_))
         ));
 
@@ -2035,11 +2037,11 @@ mod tests {
             max: Point::nm(10, 10),
         };
         assert!(matches!(
-            GridGeom::try_new(neg_w, 2, 10),
+            GridGeom::try_new(neg_w, 2, Nm(10)),
             Err(RouteError::InvalidBoard(_))
         ));
         assert!(matches!(
-            GridGeom::try_new(neg_h, 2, 10),
+            GridGeom::try_new(neg_h, 2, Nm(10)),
             Err(RouteError::InvalidBoard(_))
         ));
     }
