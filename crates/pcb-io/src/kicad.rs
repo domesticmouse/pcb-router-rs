@@ -29,6 +29,7 @@ use self::geometry::{
 };
 use self::rules::resolve_design_rules;
 
+/// Source of the active `DesignRules` used for a loaded KiCad board.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleSource {
     Override,

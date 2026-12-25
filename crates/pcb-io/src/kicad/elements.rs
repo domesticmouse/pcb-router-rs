@@ -32,7 +32,7 @@ impl<'a> NetRegistry<'a> {
         }
     }
 
-    pub(super) fn intern_name(&mut self, name: &str) -> Option<NetId> {
+    fn intern_name(&mut self, name: &str) -> Option<NetId> {
         if name.is_empty() || self.ignored.contains(name) {
             return None;
         }
