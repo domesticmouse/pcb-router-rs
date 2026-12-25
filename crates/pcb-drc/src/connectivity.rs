@@ -474,7 +474,7 @@ pub(crate) fn check_connectivity_and_dead_copper_with_index(
             .collect();
         let track_bboxes: Vec<Rect> = tracks
             .iter()
-            .map(|t| Rect::new(t.start, t.end).expand(Nm(t.width.half().0 + eps.0 + 1)))
+            .map(|t| Rect::new(t.start, t.end).expand(t.width.half()).expand(eps))
             .collect();
         let via_bboxes: Vec<Rect> = vias
             .iter()
@@ -717,7 +717,10 @@ pub(crate) fn check_connectivity_and_dead_copper_with_index(
 ///
 /// Returns a `Vec<bool>` parallel to `solution.vias`.
 pub fn classify_stitching_vias(board: &Board, solution: &RoutingSolution) -> Vec<bool> {
-    if solution.vias.is_empty() || solution.zones.is_empty() {
+    if solution.vias.is_empty() {
+        return Vec::new();
+    }
+    if solution.zones.is_empty() {
         return vec![false; solution.vias.len()];
     }
     let net_index = NetIndex::new(board);
@@ -731,7 +734,10 @@ pub(crate) fn classify_stitching_vias_with_index(
     preindexed_zones: Option<&[IndexedZonePoly<'_>]>,
 ) -> Vec<bool> {
     let mut is_stitching = vec![false; solution.vias.len()];
-    if solution.vias.is_empty() || solution.zones.is_empty() {
+    if solution.vias.is_empty() {
+        return is_stitching;
+    }
+    if solution.zones.is_empty() {
         return is_stitching;
     }
 
@@ -862,7 +868,7 @@ pub(crate) fn classify_stitching_vias_with_index(
             .collect();
         let track_bboxes: Vec<Rect> = tracks
             .iter()
-            .map(|t| Rect::new(t.start, t.end).expand(Nm(t.width.half().0 + eps.0 + 1)))
+            .map(|t| Rect::new(t.start, t.end).expand(t.width.half()).expand(eps))
             .collect();
         let pour_entries: Vec<AabbEntry> = pours
             .iter()
@@ -1267,5 +1273,43 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].component_count, 1);
         assert!(res[0].missing_links.is_empty());
+    }
+
+    #[test]
+    fn check_connectivity_and_dead_copper_standalone_detects_single_pad_pour_dead_island() {
+        let mut b = Board::builder("single_pad_dead_island", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .layers(2);
+        let n1 = b.add_net("SINGLE");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(3.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        let board = b.build();
+
+        let sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    12.0, 12.0, 16.0, 16.0,
+                )))],
+            }],
+        };
+        let net_index = NetIndex::new(&board);
+        let (conn, dead) =
+            check_connectivity_and_dead_copper_with_index(&board, &sol, &net_index, None);
+        assert!(conn.is_empty(), "1-pad net is not reported in NetConnectivity");
+        assert_eq!(
+            dead.len(),
+            1,
+            "standalone dead-copper check must detect isolated Pour island on 1-pad net"
+        );
     }
 }
