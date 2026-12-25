@@ -463,8 +463,8 @@ impl PadObstacleGrid {
 }
 
 impl<'a> GridEngine<'a> {
-    pub(crate) fn populate_static_obstacles(&mut self, max_trace_w: Nm, via_d: Nm) {
-        let half_t = max_trace_w.half_f64();
+    pub(crate) fn populate_static_obstacles(&mut self, base_trace_w: Nm, via_d: Nm) {
+        let half_t = base_trace_w.half_f64();
         let half_v = via_d.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
         let edge_v = self.board.rules.edge_clearance.0 as f64 + half_v;
@@ -749,16 +749,10 @@ mod tests {
         let mut track = vec![false; total];
         let mut via = vec![false; total];
 
-        let max_trace_w = board
-            .nets
-            .iter()
-            .filter_map(|n| n.trace_width)
-            .fold(board.rules.trace_width, Nm::max);
-        let max_half_t = max_trace_w.half_f64();
         let active_half_t = board.effective_trace_width(net_id).half_f64();
         let half_v = board.rules.via_diameter.half_f64();
         let half_via_drill = board.rules.via_drill.half_f64();
-        let edge_t = board.rules.edge_clearance.0 as f64 + max_half_t;
+        let edge_t = board.rules.edge_clearance.0 as f64 + active_half_t;
         let edge_v = board.rules.edge_clearance.0 as f64 + half_v;
         let drill_halo = build_disk_halo(board.rules.via_drill.0 as f64, geom.pitch as f64);
 
@@ -781,7 +775,7 @@ mod tests {
                             && (ko.restrictions.tracks || ko.restrictions.vias)
                         {
                             let d = point_to_keepout_distance_nm(pt, ko);
-                            if ko.restrictions.tracks && d < max_half_t {
+                            if ko.restrictions.tracks && d < active_half_t {
                                 tb = true;
                             }
                             if ko.restrictions.vias && d < half_v {
@@ -959,7 +953,8 @@ mod tests {
             Some(n_single_hi),
         );
 
-        // Unconnected SMD pad (`pad.net == None`) and unconnected NPTH (`drill == diameter`).
+        // Unconnected SMD pad (`pad.net == None`), unconnected NPTH, and a tracks-blocking keepout
+        // so the oracle verifies exact per-net static track clearance for normal, wide, and neckdown nets.
         b.add_smd_circle_pad(
             "UNCONN_SMD",
             Point::mm(7.0, 4.75),
@@ -977,6 +972,11 @@ mod tests {
             LayerSet::All,
             None,
             Some(Nm::from_mm(1.0)),
+        );
+        b.add_keepout(
+            "KO_TRACKS",
+            Rect::from_mm(3.6, 4.1, 4.4, 4.9),
+            LayerSet::Single(LayerId(0)),
         );
 
         let board = b.build();
@@ -1004,6 +1004,7 @@ mod tests {
             let total = engine.geom.total_cells();
 
             for &(label, net_id) in &nets {
+                let active_w = board.effective_trace_width(net_id);
                 let track_override = engine
                     .pad_obstacles
                     .begin_net(engine.geom, &board, net_id)
@@ -1013,23 +1014,23 @@ mod tests {
                     brute_force_obstacle_masks(&board, engine.geom, net_id, &[]);
 
                 for id in 0..total {
-                    let got_track = engine.is_static_track_blocked(id)
+                    let c = engine.cell_of(id);
+                    let got_track = engine
+                        .is_track_cell_statically_blocked(c.x, c.y, c.l, id, active_w)
                         || engine
                             .pad_obstacles
                             .is_track_blocked(id, track_override.as_deref());
                     let got_via =
                         engine.is_static_via_blocked(id) || engine.pad_obstacles.is_via_blocked(id);
                     assert_eq!(
-                        got_track,
-                        ref_track[id],
+                        got_track, ref_track[id],
                         "track mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
-                        engine.cell_of(id)
+                        c
                     );
                     assert_eq!(
-                        got_via,
-                        ref_via[id],
+                        got_via, ref_via[id],
                         "via mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
-                        engine.cell_of(id)
+                        c
                     );
                 }
 

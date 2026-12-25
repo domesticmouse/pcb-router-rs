@@ -1,14 +1,16 @@
+use pcb_core::distance::{point_to_pad_distance_nm, segment_to_pad_distance_nm};
 use pcb_core::{
     DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, Point, Rect, RoutingSolution,
-    Track, Via,
+    Segment, Track, Via,
 };
 
+use crate::astar::CONTACT_EPS_NM;
 use crate::grid::{Cell, GridEngine, NetRoute};
 
 impl<'a> GridEngine<'a> {
     pub(crate) fn emit_net_geometry(&self, route: &NetRoute, solution: &mut RoutingSolution) {
         let width = self.board.effective_trace_width(route.net_id);
-        let pad_indices = self.pad_obstacles.pad_indices(route.net_id);
+        let tracks_start = solution.tracks.len();
 
         for path in &route.paths {
             if path.len() < 2 {
@@ -52,33 +54,6 @@ impl<'a> GridEngine<'a> {
             }
         }
 
-        // Emit deduplicated off-grid pad entry stubs once per visited `(pad.id, layer)` across
-        // all cells visited by this net (including via-only touches and 1-cell via-barrel taps).
-        for &pad_idx in pad_indices {
-            let pad = &self.board.pads[pad_idx];
-            let (gx, gy) = self.snap_point(pad.position);
-            let pt = self.cell_point(gx, gy);
-            if pad.position == pt {
-                continue;
-            }
-            for l in 0..self.geom.nl {
-                let layer = self.board.layers[l as usize].id;
-                if !pad.layers.contains(layer) {
-                    continue;
-                }
-                let cell_idx = self.idx(gx, gy, l);
-                if route.track_cells.binary_search(&cell_idx).is_ok() {
-                    solution.tracks.push(Track {
-                        net: route.net_id,
-                        layer,
-                        start: pt,
-                        end: pad.position,
-                        width,
-                    });
-                }
-            }
-        }
-
         for &(vx, vy, l_lo, l_hi) in &route.vias {
             solution.vias.push(Via {
                 net: route.net_id,
@@ -87,6 +62,74 @@ impl<'a> GridEngine<'a> {
                 drill: self.board.rules.via_drill,
                 start_layer: self.board.layers[l_lo as usize].id,
                 end_layer: self.board.layers[l_hi as usize].id,
+            });
+        }
+
+        // Contact-only off-grid stub emission: collect deduplicated path endpoint cells and emit
+        // a single stub `pt -> pad.position` ONLY when neither an incident track segment nor a
+        // coaxial via at that endpoint already achieves Electrical Contact (`<= CONTACT_EPS_NM`).
+        let mut endpoint_cells: Vec<usize> = Vec::with_capacity(route.paths.len() * 2);
+        for path in &route.paths {
+            if let Some(&first) = path.first() {
+                endpoint_cells.push(self.idx(first.x, first.y, first.l));
+            }
+            if let Some(&last) = path.last() {
+                endpoint_cells.push(self.idx(last.x, last.y, last.l));
+            }
+        }
+        endpoint_cells.sort_unstable();
+        endpoint_cells.dedup();
+
+        let half_v = self.board.rules.via_diameter.half_f64();
+        let mut emitted_stubs: Vec<(usize, usize)> = Vec::new();
+        let net_tracks_end = solution.tracks.len();
+
+        for entry in &route.pad_entries {
+            if endpoint_cells.binary_search(&entry.cell_idx).is_err() {
+                continue;
+            }
+            if emitted_stubs.contains(&(entry.pad_idx, entry.cell_idx)) {
+                continue;
+            }
+            let pad = &self.board.pads[entry.pad_idx];
+            let c = self.cell_of(entry.cell_idx);
+            let pt = self.cell_point(c.x, c.y);
+            if pt == pad.position {
+                continue;
+            }
+            let layer = self.board.layers[c.l as usize].id;
+
+            let track_contacts = solution.tracks[tracks_start..net_tracks_end]
+                .iter()
+                .any(|t| {
+                    t.layer == layer
+                        && (t.start == pt || t.end == pt)
+                        && segment_to_pad_distance_nm(Segment::new(t.start, t.end), pad)
+                            - t.width.half_f64()
+                            <= CONTACT_EPS_NM
+                });
+            if track_contacts {
+                continue;
+            }
+
+            let via_contacts = route.vias.iter().any(|&(vx, vy, l_lo, l_hi)| {
+                vx == c.x
+                    && vy == c.y
+                    && c.l >= l_lo
+                    && c.l <= l_hi
+                    && point_to_pad_distance_nm(pt, pad) - half_v <= CONTACT_EPS_NM
+            });
+            if via_contacts {
+                continue;
+            }
+
+            emitted_stubs.push((entry.pad_idx, entry.cell_idx));
+            solution.tracks.push(Track {
+                net: route.net_id,
+                layer,
+                start: pt,
+                end: pad.position,
+                width,
             });
         }
     }

@@ -74,6 +74,13 @@ impl AabbTree {
         self.nodes.is_empty()
     }
 
+    /// Structural heap allocation of this BVH in bytes.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * std::mem::size_of::<BvhNode>()
+            + self.entries.capacity() * std::mem::size_of::<AabbEntry>()
+    }
+
     /// Visit the `index` of every entry whose bounding box intersects `rect`.
     pub fn query(&self, rect: Rect, mut visit: impl FnMut(u32)) {
         let _ = self.query_while(rect, |idx| {
@@ -270,6 +277,12 @@ impl<'a> IndexedPolygon<'a> {
     #[inline]
     pub fn polygon(&self) -> &'a Polygon {
         self.poly
+    }
+
+    /// Structural heap allocation of this polygon's optional edge BVH in bytes.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.edge_tree.as_ref().map_or(0, AabbTree::heap_bytes)
     }
 
     /// Return the `idx`-th directed perimeter edge `(vertices[idx], vertices[(idx + 1) % n])`.
