@@ -1376,6 +1376,167 @@ fn parses_layer_roles_zone_pour_rules_and_pad_zone_connect_overrides() {
     assert_eq!(loaded.reference.zones.len(), 1);
     assert_eq!(loaded.reference.zones[0].polygons.len(), 1);
     assert!(loaded.reference.zones[0].polygons[0].holes.is_empty());
+    assert!(
+        loaded.warnings.is_empty(),
+        "valid layers, pads, and zones should emit no warnings, got: {:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn warns_and_defaults_non_positive_zone_min_thickness_and_thermal_bridge_width() {
+    use pcb_core::ZoneOutline;
+
+    let src = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+      (zone
+        (net "GND")
+        (layer "F.Cu")
+        (min_thickness 0)
+        (fill yes (thermal_bridge_width 0))
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 11) (xy 1 11)))
+      )
+      (zone
+        (net "GND")
+        (layer "B.Cu")
+        (min_thickness -0.1)
+        (fill yes (thermal_bridge_width -0.2))
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 11) (xy 1 11)))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+        .expect("non-positive zone thicknesses must default with warnings");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert_eq!(loaded.board.zones.len(), 2);
+
+    for z in &loaded.board.zones {
+        assert_eq!(z.min_thickness, ZoneOutline::DEFAULT_MIN_THICKNESS);
+        assert_eq!(
+            z.thermal_bridge_width,
+            ZoneOutline::DEFAULT_THERMAL_BRIDGE_WIDTH
+        );
+    }
+
+    let mt_warnings = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("non-positive min_thickness"))
+        .count();
+    let tbw_warnings = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("non-positive thermal_bridge_width"))
+        .count();
+    assert_eq!(mt_warnings, 2, "warnings: {:?}", loaded.warnings);
+    assert_eq!(tbw_warnings, 2, "warnings: {:?}", loaded.warnings);
+}
+
+#[test]
+fn copper_layer_role_warnings_handle_unrecognized_and_omitted_roles() {
+    use pcb_core::LayerRole;
+
+    let src = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" bogus_role)
+        (2 "B.Cu")
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+        .expect("unrecognized and omitted copper layer roles must default to Signal");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert_eq!(loaded.board.layers.len(), 2);
+    assert_eq!(loaded.board.layers[0].name, "F.Cu");
+    assert_eq!(loaded.board.layers[0].role, LayerRole::Signal);
+    assert_eq!(loaded.board.layers[1].name, "B.Cu");
+    assert_eq!(loaded.board.layers[1].role, LayerRole::Signal);
+
+    let role_warnings: Vec<&String> = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("unrecognized role"))
+        .collect();
+    assert_eq!(role_warnings.len(), 1, "warnings: {:?}", loaded.warnings);
+    assert!(
+        role_warnings[0].contains("F.Cu") && role_warnings[0].contains("bogus_role"),
+        "unexpected warning: {}",
+        role_warnings[0]
+    );
+}
+
+#[test]
+fn pad_thermal_relief_override_warnings_cover_all_fields_and_cap_at_16() {
+    // 1. Individual thermal_bridge_angle and thermal_bridge_width overrides each warn,
+    //    while a normal pad without overrides produces no warnings.
+    let single_src = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+      (footprint "Test:U1"
+        (at 5 6)
+        (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (thermal_bridge_angle 45))
+        (pad "2" smd circle (at 2 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (thermal_bridge_width 0.3))
+        (pad "3" smd circle (at 4 0) (size 1.0 1.0) (layers "F.Cu") (net "GND"))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(single_src, None, &KicadLoadOptions::default())
+        .expect("per-pad thermal overrides must warn, not fail");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert_eq!(loaded.warnings.len(), 2, "warnings: {:?}", loaded.warnings);
+    assert!(loaded.warnings[0].contains("U1.1"));
+    assert!(loaded.warnings[1].contains("U1.2"));
+
+    // 2. More than 16 pads with thermal overrides caps warnings at 16.
+    let mut pads = String::new();
+    for i in 1..=18 {
+        use std::fmt::Write;
+        let x = f64::from(i) * 2.0;
+        let _ = writeln!(
+            pads,
+            r#"        (pad "{i}" smd circle (at {x} 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (thermal_gap 0.3))"#
+        );
+    }
+    let cap_src = format!(
+        r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 50 12) (layer "Edge.Cuts"))
+      (footprint "Test:U1"
+        (at 2 6)
+        (property "Reference" "U1")
+{pads}      )
+    )"#
+    );
+
+    let loaded_cap = parse_kicad_pcb_str(&cap_src, None, &KicadLoadOptions::default())
+        .expect("many per-pad thermal overrides must cap warnings");
+    assert_eq!(loaded_cap.board.validate(), Ok(()));
+    assert_eq!(
+        loaded_cap.warnings.len(),
+        16,
+        "expected warnings capped at 16, got: {:?}",
+        loaded_cap.warnings
+    );
 }
 
 #[test]
