@@ -11,6 +11,7 @@
 
 mod config;
 mod connectivity;
+mod fanout;
 mod filler;
 pub mod geom;
 mod pipeline;

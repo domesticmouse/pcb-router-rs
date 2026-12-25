@@ -1,16 +1,16 @@
 //! End-to-end integration tests for [`PourPipeline`] and [`PostPourRouter`] with [`GridRouter`].
 
 use pcb_core::{
-    Board, KeepoutRestrictions, LayerId, LayerSet, Nm, PadConnection, Point, Polygon, Rect, Router,
-    ZoneOutline,
+    Board, KeepoutRestrictions, Layer, LayerId, LayerRole, LayerSet, Nm, PadConnection, Point,
+    Polygon, Rect, Router, ZoneOutline,
 };
 use pcb_drc::check_drc;
-use pcb_harness::{default_fixtures_dir, load_kicad_fixtures, scenarios};
+use pcb_harness::{assert_pour_suite_clean, default_fixtures_dir, load_kicad_fixtures, scenarios};
 use pcb_pour::{PostPourRouter, PourPipeline, PourPipelineConfig};
 use pcb_router_grid::GridRouter;
 
 #[test]
-fn core_scenarios_remain_nine_unpoured_and_pour_scenarios_has_three() {
+fn core_scenarios_remain_nine_unpoured_and_pour_scenarios_has_six() {
     let core = scenarios::all_scenarios();
     assert_eq!(core.len(), 9, "all_scenarios() must remain the 9 core scenarios");
     for s in &core {
@@ -22,7 +22,11 @@ fn core_scenarios_remain_nine_unpoured_and_pour_scenarios_has_three() {
     }
 
     let poured = scenarios::pour_scenarios();
-    assert_eq!(poured.len(), 3, "pour_scenarios() must contain 3 scenarios in #126");
+    assert_eq!(
+        poured.len(),
+        6,
+        "pour_scenarios() must contain all 6 scenarios in #127"
+    );
     let ids: Vec<&str> = poured.iter().map(|s| s.id).collect();
     assert_eq!(
         ids,
@@ -30,6 +34,9 @@ fn core_scenarios_remain_nine_unpoured_and_pour_scenarios_has_three() {
             "single_layer_pour_thermals",
             "two_layer_gnd_stitching",
             "two_layer_stranded_pad_recovery",
+            "four_layer_inner_gnd_plane",
+            "four_layer_split_power_plane",
+            "four_layer_antipad_web_stress",
         ]
     );
 }
@@ -366,30 +373,350 @@ fn multi_poured_net_priority_order_and_intermediate_repour() {
 }
 
 #[test]
-fn all_two_layer_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
+fn pour_scenario_4_four_layer_inner_gnd_plane() {
+    let scenario = scenarios::four_layer_inner_gnd_plane();
+    let router = PourPipeline::new(GridRouter::default());
+    let out = router
+        .route(&scenario.board)
+        .expect("four_layer_inner_gnd_plane should route");
+    let drc = check_drc(&scenario.board, &out.solution);
+
+    assert!(
+        drc.is_clean(),
+        "expected 0 DRC errors, got: {:?}",
+        drc.violations
+    );
+    assert_eq!(
+        drc.warning_count(),
+        0,
+        "expected 0 DRC warnings, got: {:?}",
+        drc.violations
+    );
+
+    let in1 = scenario
+        .board
+        .layers
+        .iter()
+        .find(|l| l.name == "In1.Cu")
+        .expect("In1.Cu layer")
+        .id;
+    let gnd = scenario
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("GND net")
+        .id;
+
+    let in1_tracks = out.solution.tracks.iter().filter(|t| t.layer == in1).count();
+    assert_eq!(in1_tracks, 0, "expected 0 tracks on Power Layer In1.Cu");
+
+    let in1_zones = out.solution.zones.iter().filter(|z| z.layer == in1).count();
+    assert!(
+        in1_zones >= 1,
+        "expected zone_count >= 1 on In1.Cu, got {in1_zones}"
+    );
+
+    let gnd_vias = out.solution.vias.iter().filter(|v| v.net == gnd).count();
+    assert!(
+        gnd_vias >= 1,
+        "expected >= 1 Plane Fanout via on GND, got {gnd_vias}"
+    );
+}
+
+#[test]
+fn pour_scenario_5_four_layer_split_power_plane() {
+    let scenario = scenarios::four_layer_split_power_plane();
+    let router = PourPipeline::new(GridRouter::default());
+    let out = router
+        .route(&scenario.board)
+        .expect("four_layer_split_power_plane should route");
+    let drc = check_drc(&scenario.board, &out.solution);
+
+    assert!(
+        drc.is_clean(),
+        "expected 0 DRC errors, got: {:?}",
+        drc.violations
+    );
+    assert_eq!(
+        drc.warning_count(),
+        0,
+        "expected 0 DRC warnings, got: {:?}",
+        drc.violations
+    );
+
+    let in1 = scenario
+        .board
+        .layers
+        .iter()
+        .find(|l| l.name == "In1.Cu")
+        .expect("In1.Cu")
+        .id;
+    let in2 = scenario
+        .board
+        .layers
+        .iter()
+        .find(|l| l.name == "In2.Cu")
+        .expect("In2.Cu")
+        .id;
+    let v33 = scenario
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "+3V3")
+        .expect("+3V3 net")
+        .id;
+    let v5 = scenario
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "+5V")
+        .expect("+5V net")
+        .id;
+
+    assert_eq!(
+        out.solution.tracks.iter().filter(|t| t.layer == in1).count(),
+        0,
+        "expected 0 tracks on In1.Cu"
+    );
+    assert_eq!(
+        out.solution.tracks.iter().filter(|t| t.layer == in2).count(),
+        0,
+        "expected 0 tracks on In2.Cu"
+    );
+
+    let in2_v33: Vec<_> = out
+        .solution
+        .zones
+        .iter()
+        .filter(|z| z.layer == in2 && z.net == v33)
+        .collect();
+    let in2_v5: Vec<_> = out
+        .solution
+        .zones
+        .iter()
+        .filter(|z| z.layer == in2 && z.net == v5)
+        .collect();
+    assert!(!in2_v33.is_empty(), "expected filled +3V3 zone on In2.Cu");
+    assert!(!in2_v5.is_empty(), "expected filled +5V zone on In2.Cu");
+
+    // Verify +5V (priority 1) won the overlap point (16.0, 10.0) over +3V3 (priority 0).
+    let overlap_pt = Point::mm(16.0, 10.0);
+    assert!(
+        in2_v5
+            .iter()
+            .any(|z| z.polygons.iter().any(|p| p.contains_point(overlap_pt))),
+        "+5V must win the overlap region at (16, 10)"
+    );
+    assert!(
+        !in2_v33
+            .iter()
+            .any(|z| z.polygons.iter().any(|p| p.contains_point(overlap_pt))),
+        "+3V3 must yield the overlap region at (16, 10)"
+    );
+
+    // Out-of-zone +3V3 pad at (24, 14) must be connected by >= 1 signal-layer track.
+    let v33_sig_tracks = out
+        .solution
+        .tracks
+        .iter()
+        .filter(|t| t.net == v33 && t.layer != in1 && t.layer != in2)
+        .count();
+    assert!(
+        v33_sig_tracks >= 1,
+        "expected >= 1 signal-layer track connecting out-of-zone +3V3 pad"
+    );
+}
+
+#[test]
+fn pour_scenario_6_four_layer_antipad_web_stress() {
+    let scenario = scenarios::four_layer_antipad_web_stress();
+    let router = PourPipeline::new(GridRouter::default());
+    let out = router
+        .route(&scenario.board)
+        .expect("four_layer_antipad_web_stress should route");
+    let drc = check_drc(&scenario.board, &out.solution);
+
+    assert!(
+        drc.is_clean(),
+        "expected 0 DRC errors, got: {:?}",
+        drc.violations
+    );
+    assert_eq!(
+        drc.warning_count(),
+        0,
+        "expected 0 DRC warnings, got: {:?}",
+        drc.violations
+    );
+
+    let in1 = scenario
+        .board
+        .layers
+        .iter()
+        .find(|l| l.name == "In1.Cu")
+        .expect("In1.Cu")
+        .id;
+    let gnd = scenario
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("GND")
+        .id;
+
+    assert_eq!(
+        out.solution.tracks.iter().filter(|t| t.layer == in1).count(),
+        0,
+        "expected 0 tracks on In1.Cu"
+    );
+
+    let in1_gnd_poly_count: usize = out
+        .solution
+        .zones
+        .iter()
+        .filter(|z| z.layer == in1 && z.net == gnd)
+        .map(|z| z.polygons.len())
+        .sum();
+    assert_eq!(
+        in1_gnd_poly_count, 1,
+        "expected single connected GND Copper Plane polygon on In1.Cu, got {in1_gnd_poly_count}"
+    );
+}
+
+#[test]
+fn assert_pour_suite_clean_passes_all_six_scenarios() {
+    let router = PourPipeline::new(GridRouter::default());
+    let report = assert_pour_suite_clean(&router);
+    assert_eq!(report.outcomes.len(), 6);
+}
+
+#[test]
+fn n_layer_stitching_unifies_three_poured_layers_via_full_stackup_through_vias() {
+    // 4-layer board with GND pours on F.Cu, In1.Cu (Power), and B.Cu.
+    // F.Cu has a padless large island (> 10 mm²) on the right; B.Cu has a GND SMD pad on the
+    // right isolated by a B.Cu keepout bar from the left GND THT pad.
+    // Full-stackup Through-Vias must stitch all 3 poured layers cleanly with 0 tracks on In1.Cu.
+    let mut b = Board::builder("n_layer_stitch", Rect::from_mm(0.0, 0.0, 28.0, 18.0))
+        .custom_layers(vec![
+            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+            Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+        ]);
+    let gnd = b.add_net("GND");
+
+    b.add_tht_pad(
+        "G_THT",
+        Point::mm(4.0, 9.0),
+        Nm::from_mm(1.4),
+        Nm::from_mm(0.7),
+        Some(gnd),
+    );
+    b.add_smd_circle_pad(
+        "G_BOT",
+        Point::mm(24.0, 9.0),
+        Nm::from_mm(1.2),
+        LayerId(3),
+        Some(gnd),
+    );
+
+    // Large padless F.Cu island (x: 10..26, y: 3..15 => 16x12 = 192 mm²).
+    b.add_zone(
+        gnd,
+        LayerId(0),
+        Polygon::from_rect(Rect::from_mm(10.0, 3.0, 26.0, 15.0)),
+        Nm::from_um(250),
+    );
+    // Full In1.Cu Power plane.
+    b.add_zone(
+        gnd,
+        LayerId(1),
+        Polygon::from_rect(Rect::from_mm(0.5, 0.5, 27.5, 17.5)),
+        Nm::from_um(250),
+    );
+    // Full B.Cu pour split by a B.Cu pour keepout bar at x=12..14.
+    b.add_zone(
+        gnd,
+        LayerId(3),
+        Polygon::from_rect(Rect::from_mm(0.5, 0.5, 27.5, 17.5)),
+        Nm::from_um(250),
+    );
+    b.add_keepout_with_restrictions(
+        "B_SPLIT",
+        Rect::from_mm(12.0, 0.5, 14.0, 17.5),
+        LayerSet::Single(LayerId(3)),
+        KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    );
+
+    let board = b.build();
+    let router = PourPipeline::new(GridRouter::default());
+    let out = router.route(&board).expect("N-layer stitch should route");
+    let drc = check_drc(&board, &out.solution);
+
+    assert!(
+        drc.is_clean(),
+        "expected 0 DRC errors, got: {:?}",
+        drc.violations
+    );
+    assert_eq!(drc.warning_count(), 0);
+    assert_eq!(drc.metrics.dead_copper_islands, 0);
+    assert_eq!(
+        out.solution
+            .tracks
+            .iter()
+            .filter(|t| t.layer == LayerId(1))
+            .count(),
+        0,
+        "0 tracks allowed on In1.Cu Power Layer"
+    );
+    // All 3 poured layers must have live FilledZones in the final solution.
+    assert!(out.solution.zones.iter().any(|z| z.layer == LayerId(0)));
+    assert!(out.solution.zones.iter().any(|z| z.layer == LayerId(1)));
+    assert!(out.solution.zones.iter().any(|z| z.layer == LayerId(3)));
+    // Every placed via must be a full-stackup Through-Via (LayerId(0) .. LayerId(3)).
+    for v in &out.solution.vias {
+        assert_eq!(v.start_layer, LayerId(0));
+        assert_eq!(v.end_layer, LayerId(3));
+    }
+}
+
+#[test]
+fn all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
     let fixtures =
         load_kicad_fixtures(&default_fixtures_dir()).expect("KiCad fixtures should load");
-    let two_layer: Vec<_> = fixtures
-        .into_iter()
-        .filter(|fx| fx.board.layer_count() == 2)
-        .collect();
-    assert!(
-        !two_layer.is_empty(),
-        "expected at least one 2-layer KiCad fixture"
+    assert_eq!(
+        fixtures.len(),
+        10,
+        "expected all 10 KiCad fixtures to be present"
     );
+
+    const MAX_COMBINED_UNIT_HEAP_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 
     let router = PourPipeline::new(GridRouter::default());
     let mut failures = Vec::new();
-    for fx in &two_layer {
+    let mut saw_combined_unit = false;
+
+    for fx in &fixtures {
         let t0 = std::time::Instant::now();
         let out = router
             .route(&fx.board)
             .unwrap_or_else(|err| panic!("fixture '{}' failed to route: {err}", fx.id));
         let drc = check_drc(&fx.board, &out.solution);
+        let heap_mib = out
+            .stats
+            .estimated_heap_bytes
+            .map(|b| format!("{:.1}MiB", b as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "n/a".to_string());
         println!(
-            "  [{}] {:.1}ms  err={} warn={} zones={} dead={} stitch_vias={} notes={:?}",
+            "  [{}] ({}L) {:.1}ms  heap={}  err={} warn={} zones={} dead={} stitch_vias={} notes={:?}",
             fx.id,
+            fx.board.layer_count(),
             t0.elapsed().as_secs_f64() * 1000.0,
+            heap_mib,
             drc.error_count(),
             drc.warning_count(),
             drc.metrics.zone_count,
@@ -397,6 +724,7 @@ fn all_two_layer_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
             drc.metrics.stitching_via_count,
             out.stats.notes.last(),
         );
+
         if !drc.is_clean() || drc.warning_count() > 0 {
             let msgs: Vec<String> = drc
                 .violations
@@ -412,10 +740,44 @@ fn all_two_layer_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
                 drc.warning_count()
             ));
         }
+
+        if !fx.board.zones.is_empty() && drc.metrics.zone_count == 0 {
+            failures.push(format!(
+                "{}: declared {} ZoneOutlines but produced 0 FilledZones",
+                fx.id,
+                fx.board.zones.len()
+            ));
+        }
+
+        if fx.id == "combined_unit" {
+            saw_combined_unit = true;
+            let in1 = fx
+                .board
+                .layers
+                .iter()
+                .find(|l| l.name == "In1.Cu")
+                .expect("combined_unit must have In1.Cu")
+                .id;
+            let in1_tracks = out.solution.tracks.iter().filter(|t| t.layer == in1).count();
+            if in1_tracks != 0 {
+                failures.push(format!(
+                    "combined_unit: expected 0 tracks on In1.Cu, got {in1_tracks}"
+                ));
+            }
+            if let Some(heap) = out.stats.estimated_heap_bytes
+                && heap > MAX_COMBINED_UNIT_HEAP_BYTES
+            {
+                failures.push(format!(
+                    "combined_unit: estimated_heap_bytes {heap} exceeds 512 MiB ({MAX_COMBINED_UNIT_HEAP_BYTES})"
+                ));
+            }
+        }
     }
+
+    assert!(saw_combined_unit, "combined_unit fixture must be tested");
     assert!(
         failures.is_empty(),
-        "2-layer KiCad fixtures failed DRC:\n{}",
+        "KiCad fixtures failed DRC or assertions:\n{}",
         failures.join("\n")
     );
 }

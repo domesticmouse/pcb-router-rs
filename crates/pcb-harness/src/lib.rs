@@ -261,6 +261,27 @@ pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
     report
 }
 
+/// Convenience assertion for poured-board router integration tests: runs all canonical
+/// `pour_scenarios()`, emits SVGs + gallery, and panics with a formatted report if any fail
+/// (requiring `0` DRC errors and `0` DRC warnings).
+pub fn assert_pour_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
+    let report = run_suite(
+        router,
+        &scenarios::pour_scenarios(),
+        &HarnessConfig::default(),
+    );
+    let all_clean = report
+        .outcomes
+        .iter()
+        .all(|o| o.passed() && o.drc.warning_count() == 0);
+    assert!(
+        all_clean,
+        "Pour routing suite failed:\n{}",
+        report.summary_table()
+    );
+    report
+}
+
 /// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) for safe text and attribute embedding.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

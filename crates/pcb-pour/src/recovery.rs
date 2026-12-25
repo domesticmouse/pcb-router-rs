@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 
 use pcb_core::distance::{point_to_segment_distance_nm, segment_to_pad_distance_nm};
 use pcb_core::{
-    Board, LayerId, NetId, Pad, PlaneTrunk, Point, RouteSeed, SeededRouter, Track, Via,
+    Board, LayerId, LayerRole, NetId, Pad, PlaneTrunk, Point, RouteSeed, SeededRouter, Track, Via,
 };
 
 use crate::config::PourPipelineConfig;
@@ -96,14 +96,23 @@ fn plane_trunks_for_net(pour: &PourResult, net_id: NetId) -> Vec<PlaneTrunk> {
     trunks
 }
 
-/// Determine the primary copper layer on which a dog-bone stub can exit `pad`.
-fn pad_primary_layer(board: &Board, pad: &Pad) -> Option<LayerId> {
+/// Determine the primary routable copper layer on which a dog-bone stub can exit `pad`,
+/// respecting the `LayerRole::Power` / `LayerRole::Jumper` track ban (ADR-0009).
+fn pad_primary_layer(board: &Board, pad: &Pad, allow_power_layer_tracks: bool) -> Option<LayerId> {
     for layer in &board.layers {
-        if pad.layers.contains(layer.id) {
+        if !pad.layers.contains(layer.id) {
+            continue;
+        }
+        let routable = match layer.role {
+            LayerRole::Signal | LayerRole::Mixed => true,
+            LayerRole::Power => allow_power_layer_tracks,
+            LayerRole::Jumper => false,
+        };
+        if routable {
             return Some(layer.id);
         }
     }
-    board.top_layer()
+    None
 }
 
 /// Tier 1: Off-grid dog-bone fanout for stranded pads on `net_id`.
@@ -193,7 +202,7 @@ pub(crate) fn recover_tier1_dogbone(
             continue;
         }
 
-        let Some(pad_layer) = pad_primary_layer(board, pad) else {
+        let Some(pad_layer) = pad_primary_layer(board, pad, config.allow_power_layer_tracks) else {
             continue;
         };
 
@@ -476,6 +485,7 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
     pour: &mut PourResult,
     tracks: &mut Vec<Track>,
     vias: &mut Vec<Via>,
+    locked_fanout_tracks: &HashSet<(NetId, LayerId, Point, Point)>,
     higher_priority_nets: &HashSet<NetId>,
     config: &PourPipelineConfig,
     stats: &mut RecoveryStats,
@@ -514,7 +524,9 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
         let mut locked_tracks = Vec::new();
         let mut existing_tracks = Vec::new();
         for tr in &best_tracks {
-            if selected_blockers.contains(&tr.net) || tr.net == net_id {
+            let is_locked_fanout =
+                locked_fanout_tracks.contains(&(tr.net, tr.layer, tr.start, tr.end));
+            if !is_locked_fanout && (selected_blockers.contains(&tr.net) || tr.net == net_id) {
                 existing_tracks.push(tr.clone());
             } else {
                 locked_tracks.push(tr.clone());

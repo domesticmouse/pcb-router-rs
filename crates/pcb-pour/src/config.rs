@@ -123,6 +123,9 @@ pub struct PourPipelineConfig {
     pub island_stitch_spacing_nm: i64,
     /// Maximum outer Tier 3 targeted rip-up-and-reroute iterations (`3` default, ADR-0008).
     pub max_recovery_iterations: u32,
+    /// Optional maximum radial search distance for pre-route **Plane Fanout** escape vias, in
+    /// nanometers. When `None`, defaults to `2 * (via_diameter + effective_clearance)` (ADR-0009).
+    pub fanout_max_radius_nm: Option<i64>,
     /// Optional maximum radial search distance for Tier 1 off-grid dog-bone fanout vias, in
     /// nanometers. When `None`, defaults to `2 * (via_diameter + effective_clearance)`.
     pub dogbone_max_radius_nm: Option<i64>,
@@ -142,6 +145,7 @@ impl Default for PourPipelineConfig {
             min_rescue_island_area_nm2: DEFAULT_MIN_RESCUE_ISLAND_AREA_NM2,
             island_stitch_spacing_nm: DEFAULT_ISLAND_STITCH_SPACING_NM,
             max_recovery_iterations: DEFAULT_MAX_RECOVERY_ITERATIONS,
+            fanout_max_radius_nm: None,
             dogbone_max_radius_nm: None,
             allow_power_layer_tracks: false,
             emit_debug_overlay: true,
@@ -160,6 +164,7 @@ mod tests {
         assert_eq!(cfg.min_rescue_island_area_nm2, 10_000_000_000_000);
         assert_eq!(cfg.island_stitch_spacing_nm, 5_000_000);
         assert_eq!(cfg.max_recovery_iterations, 3);
+        assert_eq!(cfg.fanout_max_radius_nm, None);
         assert_eq!(cfg.dogbone_max_radius_nm, None);
         assert!(!cfg.allow_power_layer_tracks);
         assert!(cfg.emit_debug_overlay);

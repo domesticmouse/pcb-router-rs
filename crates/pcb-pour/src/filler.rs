@@ -30,8 +30,31 @@ pub fn fill_zones(
     tracks: &[Track],
     vias: &[Via],
 ) -> Result<PourResult, PourError> {
-    if board.zones.is_empty() {
+    let candidates = fill_candidate_zones(board, tracks, vias)?;
+    if candidates.is_empty() {
         return Ok(PourResult::default());
+    }
+
+    // Multi-layer connectivity check and Dead Copper extraction / pruning.
+    Ok(extract_and_prune_dead_copper(
+        board, tracks, vias, candidates,
+    ))
+}
+
+/// Fill all declared **Zone Outlines** (`board.zones`) into candidate **Filled Copper Zones**
+/// with `(Reverse(priority), zone_index)` precedence, board-edge/cutout insets, **Keepouts**,
+/// obstacle halos, morphological opening, and **Thermal Relief** spokes, *without* running
+/// **Dead Copper** pruning.
+///
+/// Used by pre-route **Plane Fanout** and **Split Plane** `PlaneTrunk` construction (ADR-0009),
+/// where inner planes have not yet received outer-layer fanout vias.
+pub(crate) fn fill_candidate_zones(
+    board: &Board,
+    tracks: &[Track],
+    vias: &[Via],
+) -> Result<Vec<CandidateZone>, PourError> {
+    if board.zones.is_empty() {
+        return Ok(Vec::new());
     }
 
     // 1. Validate zone outlines and layers upfront.
@@ -77,7 +100,7 @@ pub fn fill_zones(
     // 3. Compute the inward-conservative legal Board Substrate once (shared across all layers).
     let legal_substrate = board_substrate_inset(board)?;
     if legal_substrate.is_empty() {
-        return Ok(PourResult::default());
+        return Ok(Vec::new());
     }
 
     let net_clearances = NetClearanceLookup::new(board);
@@ -105,10 +128,7 @@ pub fn fill_zones(
         fill_layer_zones(&ctx, layer.id, &layer_zones, &mut candidates)?;
     }
 
-    // 5. Multi-layer connectivity check and Dead Copper extraction / pruning.
-    Ok(extract_and_prune_dead_copper(
-        board, tracks, vias, candidates,
-    ))
+    Ok(candidates)
 }
 
 /// Fast net-clearance resolver matching `pcb-drc::spatial::NetIndex`.

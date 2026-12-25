@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use pcb_core::{
-    Board, DebugLayer, DebugOverlay, DebugPrimitive, NetId, PadConnection, RouteError, RouteOutput,
-    RouteSeed, RouteStats, Router, SeededRouter,
+    Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection, Point,
+    RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter, Via,
 };
 
 use crate::config::PourPipelineConfig;
+use crate::fanout::run_plane_fanout;
 use crate::filler::fill_zones;
 use crate::recovery::{
     RecoveryStats, missing_pad_connections, recover_tier1_dogbone, recover_tier2_pour_aware,
@@ -185,6 +186,7 @@ fn classify_poured_nets(board: &Board) -> (Vec<NetId>, Vec<NetId>) {
 /// (gated by `emit_debug_overlay`).
 fn build_merged_overlay(
     inner_debug: DebugOverlay,
+    fanout_vias: &[Via],
     final_pour: &PourResult,
     emit_debug_overlay: bool,
 ) -> DebugOverlay {
@@ -193,6 +195,20 @@ fn build_merged_overlay(
     }
 
     let mut merged = inner_debug;
+    if !fanout_vias.is_empty() {
+        let mut fanout_layer = DebugLayer::new("plane-fanout");
+        for v in fanout_vias {
+            let r = Nm(v.diameter.0 / 2 + 120_000);
+            fanout_layer.primitives.push(DebugPrimitive::Circle {
+                center: v.position,
+                radius: r,
+                color: "#22d3ee".to_string(),
+                opacity: 0.75,
+            });
+        }
+        merged.push_layer(fanout_layer);
+    }
+
     let mut dead_layer = DebugLayer::new("dead-copper");
     for dc in &final_pour.dead_copper {
         if dc.pruned && dc.polygon.is_valid() {
@@ -227,9 +243,33 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
 
         let (ordered_poured, deferred_nets) = classify_poured_nets(board);
 
-        // Stage 1: Initial signal routing with fully covered poured nets deferred.
+        // Stage 0: Pre-route Plane Fanout and effective inner Power-layer PlaneTrunks (ADR-0009).
+        let fanout = run_plane_fanout(board, &self.config).map_err(pour_err_to_route_err)?;
+        let nets_with_plane_trunks: HashSet<NetId> =
+            fanout.plane_trunks.iter().map(|t| t.net).collect();
+        let locked_fanout_tracks: HashSet<(NetId, LayerId, Point, Point)> = fanout
+            .tracks
+            .iter()
+            .map(|tr| (tr.net, tr.layer, tr.start, tr.end))
+            .collect();
+
+        // Nets carrying inner Power-layer `plane_trunks` are NOT added to `skip_nets`:
+        // locked fanout stubs/vias + THT barrels already unify in-zone pads with the trunk so
+        // signal routing does zero work for fully-connected planes while routing only out-of-zone
+        // and un-fannable pads on Signal/Mixed layers (ADR-0009).
+        let stage1_skip_nets: Vec<NetId> = deferred_nets
+            .iter()
+            .copied()
+            .filter(|id| !nets_with_plane_trunks.contains(id))
+            .collect();
+
+        // Stage 1: Initial signal routing with locked Plane Fanout copper, PlaneTrunks, and
+        // deferred non-plane poured nets.
         let initial_seed = RouteSeed {
-            skip_nets: deferred_nets.clone(),
+            locked_tracks: fanout.tracks.clone(),
+            locked_vias: fanout.vias.clone(),
+            skip_nets: stage1_skip_nets.clone(),
+            plane_trunks: fanout.plane_trunks,
             allow_power_layer_tracks: self.config.allow_power_layer_tracks,
             ..RouteSeed::default()
         };
@@ -312,6 +352,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                     &mut pour,
                     &mut tracks,
                     &mut vias,
+                    &locked_fanout_tracks,
                     &higher_priority_nets,
                     &self.config,
                     &mut rec_stats,
@@ -347,13 +388,22 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
         }
 
-        let debug = build_merged_overlay(inner_out.debug, &pour, self.config.emit_debug_overlay);
+        let debug = build_merged_overlay(
+            inner_out.debug,
+            &fanout.vias,
+            &pour,
+            self.config.emit_debug_overlay,
+        );
         let dead_count = pour.dead_copper.len();
         let zone_count = pour.zones.len();
 
         notes.push(format!(
-            "pour-pipeline: deferred={} stitch_vias={} rescued_islands={} tier1_tracks={} tier1_vias={} tier2_runs={} tier3_iters={} zones={} dead_copper={}",
-            deferred_nets.len(),
+            "pour-pipeline: fanout_vias={} fanout_stubs={} fanout_shared={} fanout_unfanned={} deferred={} stitch_vias={} rescued_islands={} tier1_tracks={} tier1_vias={} tier2_runs={} tier3_iters={} zones={} dead_copper={}",
+            fanout.vias.len(),
+            fanout.tracks.len(),
+            fanout.shared_count,
+            fanout.unfanned_count,
+            stage1_skip_nets.len(),
             total_stitch_vias,
             total_rescued_islands,
             total_recovery_tracks,
@@ -451,7 +501,7 @@ impl<R: Router> Router for PostPourRouter<R> {
             pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
         }
 
-        let debug = build_merged_overlay(inner_out.debug, &pour, self.config.emit_debug_overlay);
+        let debug = build_merged_overlay(inner_out.debug, &[], &pour, self.config.emit_debug_overlay);
         let dead_count = pour.dead_copper.len();
         let zone_count = pour.zones.len();
 

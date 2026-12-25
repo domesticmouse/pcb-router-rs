@@ -1,6 +1,6 @@
 use pcb_core::{
-    Board, KeepoutRestrictions, LayerId, LayerSet, Nm, PadConnection, PadShape, Point, Polygon,
-    Rect, ZoneOutline,
+    Board, KeepoutRestrictions, Layer, LayerId, LayerRole, LayerSet, Nm, PadConnection, PadShape,
+    Point, Polygon, Rect, ZoneOutline,
 };
 
 /// A named canonical routing test scenario.
@@ -681,11 +681,319 @@ pub fn two_layer_stranded_pad_recovery() -> Scenario {
     }
 }
 
+/// 13 (Pour 4). 4-layer board (`F.Cu` Signal, `In1.Cu` **Power Layer** with `GND` **Copper Plane**,
+/// `In2.Cu` Signal, `B.Cu` Signal) with outer SMD `GND` pads and crossing signals.
+pub fn four_layer_inner_gnd_plane() -> Scenario {
+    let mut b = Board::builder(
+        "four_layer_inner_gnd_plane",
+        Rect::from_mm(0.0, 0.0, 28.0, 20.0),
+    )
+    .custom_layers(vec![
+        Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+        Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+        Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+        Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+    ]);
+    let gnd = b.add_net("GND");
+    let sig_a = b.add_net("SIG_A");
+    let sig_b = b.add_net("SIG_B");
+    let sig_c = b.add_net("SIG_C");
+
+    // Outer-layer SMD GND pads (F.Cu and B.Cu) fanned out to In1.Cu before signal routing.
+    b.add_smd_circle_pad(
+        "G_F1",
+        Point::mm(4.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(gnd),
+    );
+    b.add_smd_circle_pad(
+        "G_F2",
+        Point::mm(24.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(gnd),
+    );
+    b.add_smd_circle_pad(
+        "G_B1",
+        Point::mm(14.0, 16.0),
+        Nm::from_mm(1.0),
+        LayerId(3),
+        Some(gnd),
+    );
+
+    // Crossing signals on F.Cu (must route on Signal layers without leaking onto In1.Cu).
+    b.add_smd_circle_pad(
+        "A1",
+        Point::mm(4.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig_a),
+    );
+    b.add_smd_circle_pad(
+        "A2",
+        Point::mm(24.0, 15.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig_a),
+    );
+    b.add_smd_circle_pad(
+        "B1",
+        Point::mm(4.0, 15.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig_b),
+    );
+    b.add_smd_circle_pad(
+        "B2",
+        Point::mm(24.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig_b),
+    );
+    b.add_smd_circle_pad(
+        "C1",
+        Point::mm(8.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig_c),
+    );
+    b.add_smd_circle_pad(
+        "C2",
+        Point::mm(20.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig_c),
+    );
+
+    b.add_zone(
+        gnd,
+        LayerId(1),
+        Polygon::from_rect(Rect::from_mm(0.5, 0.5, 27.5, 19.5)),
+        Nm::from_um(250),
+    );
+
+    Scenario {
+        id: "four_layer_inner_gnd_plane",
+        description: "4-layer board with dedicated In1.Cu GND Power Layer, outer SMD GND fanout, and crossing signals.",
+        board: b.build(),
+    }
+}
+
+/// 14 (Pour 5). 4-layer board with `In1.Cu` `GND` **Copper Plane** and `In2.Cu` **Split Plane**
+/// (`+3V3` priority 0, `+5V` priority 1 overlapping, plus one out-of-zone `+3V3` SMD pad).
+pub fn four_layer_split_power_plane() -> Scenario {
+    let mut b = Board::builder(
+        "four_layer_split_power_plane",
+        Rect::from_mm(0.0, 0.0, 30.0, 20.0),
+    )
+    .custom_layers(vec![
+        Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+        Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+        Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Power),
+        Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+    ]);
+    let gnd = b.add_net("GND");
+    let v33 = b.add_net("+3V3");
+    let v5 = b.add_net("+5V");
+    let sig = b.add_net("SIG1");
+
+    // GND outer SMD pads.
+    b.add_smd_circle_pad(
+        "G1",
+        Point::mm(4.0, 4.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(gnd),
+    );
+    b.add_smd_circle_pad(
+        "G2",
+        Point::mm(26.0, 4.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(gnd),
+    );
+
+    // +3V3: two in-zone SMD pads + one out-of-zone SMD pad (sitting over +5V on the right).
+    b.add_smd_circle_pad(
+        "V33_1",
+        Point::mm(4.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(v33),
+    );
+    b.add_smd_circle_pad(
+        "V33_2",
+        Point::mm(8.0, 14.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(v33),
+    );
+    b.add_smd_circle_pad(
+        "V33_OUT",
+        Point::mm(24.0, 14.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(v33),
+    );
+
+    // +5V: one pad inside the overlap region (16, 10) and one on the right (26, 10).
+    b.add_smd_circle_pad(
+        "V5_OVERLAP",
+        Point::mm(16.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(v5),
+    );
+    b.add_smd_circle_pad(
+        "V5_R",
+        Point::mm(26.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(v5),
+    );
+
+    // Signal net on F.Cu.
+    b.add_smd_circle_pad(
+        "S1",
+        Point::mm(4.0, 17.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig),
+    );
+    b.add_smd_circle_pad(
+        "S2",
+        Point::mm(26.0, 17.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig),
+    );
+
+    // In1.Cu: unbroken GND Copper Plane.
+    b.add_zone(
+        gnd,
+        LayerId(1),
+        Polygon::from_rect(Rect::from_mm(0.5, 0.5, 29.5, 19.5)),
+        Nm::from_um(250),
+    );
+
+    // In2.Cu: Split Plane — +3V3 priority 0 (x: 0.5..20.0), +5V priority 1 (x: 12.0..29.5).
+    let mut z33 = ZoneOutline::new(
+        v33,
+        LayerId(2),
+        Polygon::from_rect(Rect::from_mm(0.5, 0.5, 20.0, 19.5)),
+        Nm::from_um(250),
+    );
+    z33.priority = 0;
+    b.add_zone_outline(z33);
+
+    let mut z5 = ZoneOutline::new(
+        v5,
+        LayerId(2),
+        Polygon::from_rect(Rect::from_mm(12.0, 0.5, 29.5, 19.5)),
+        Nm::from_um(250),
+    );
+    z5.priority = 1;
+    b.add_zone_outline(z5);
+
+    Scenario {
+        id: "four_layer_split_power_plane",
+        description: "4-layer board with In1.Cu GND plane and In2.Cu Split Plane (+3V3 prio 0, +5V prio 1 overlapping + out-of-zone +3V3 pad).",
+        board: b.build(),
+    }
+}
+
+/// 15 (Pour 6). 4-layer board with a dense row of signal **Through-Vias** / THT pads piercing
+/// an inner `Power` plane (`In1.Cu`), verifying the plane remains a single connected polygon.
+pub fn four_layer_antipad_web_stress() -> Scenario {
+    let mut b = Board::builder(
+        "four_layer_antipad_web_stress",
+        Rect::from_mm(0.0, 0.0, 28.0, 20.0),
+    )
+    .custom_layers(vec![
+        Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+        Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+        Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+        Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+    ]);
+    let gnd = b.add_net("GND");
+
+    // GND SMD pads on left and right sides so In1.Cu GND must stay continuous across the middle.
+    b.add_smd_circle_pad(
+        "G_L",
+        Point::mm(3.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(gnd),
+    );
+    b.add_smd_circle_pad(
+        "G_R",
+        Point::mm(25.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(gnd),
+    );
+
+    // 5 horizontal signal nets transitioning from F.Cu (left) to B.Cu (right), piercing In1.Cu
+    // with Through-Vias, plus a pair of THT pads near the center row.
+    for i in 0..5 {
+        let sig = b.add_net(format!("BUS_{i}"));
+        let y = 3.5 + (i as f64) * 3.25;
+        b.add_smd_circle_pad(
+            format!("L_{i}"),
+            Point::mm(6.5, y),
+            Nm::from_um(900),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            format!("R_{i}"),
+            Point::mm(21.5, y),
+            Nm::from_um(900),
+            LayerId(3),
+            Some(sig),
+        );
+    }
+
+    // Two THT signal pads near the center column piercing In1.Cu.
+    let tht_net = b.add_net("THT_SIG");
+    b.add_tht_pad(
+        "T1",
+        Point::mm(14.0, 5.2),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(tht_net),
+    );
+    b.add_tht_pad(
+        "T2",
+        Point::mm(14.0, 14.8),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(tht_net),
+    );
+
+    b.add_zone(
+        gnd,
+        LayerId(1),
+        Polygon::from_rect(Rect::from_mm(0.5, 0.5, 27.5, 19.5)),
+        Nm::from_um(250),
+    );
+
+    Scenario {
+        id: "four_layer_antipad_web_stress",
+        description: "4-layer board with dense signal Through-Vias and THT pads piercing In1.Cu GND Power Layer.",
+        board: b.build(),
+    }
+}
+
 /// Return the canonical copper-pour routing scenarios (kept separate from `all_scenarios()`).
 pub fn pour_scenarios() -> Vec<Scenario> {
     vec![
         single_layer_pour_thermals(),
         two_layer_gnd_stitching(),
         two_layer_stranded_pad_recovery(),
+        four_layer_inner_gnd_plane(),
+        four_layer_split_power_plane(),
+        four_layer_antipad_web_stress(),
     ]
 }
