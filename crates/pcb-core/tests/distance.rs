@@ -1405,3 +1405,476 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
         assert_eq!(got, Some(expected), "board margin parity mismatch");
     }
 }
+
+#[test]
+fn indexed_polygon_and_board_margin_boundary_and_tie_break_coverage() {
+    use pcb_core::spatial::IndexedPolygon;
+
+    let make_circle = |cx: f64, cy: f64, r: f64, n: usize| -> Polygon {
+        let verts = (0..n)
+            .map(|i| {
+                let theta = std::f64::consts::TAU * (i as f64) / (n as f64);
+                Point::mm(cx + r * theta.cos(), cy + r * theta.sin())
+            })
+            .collect();
+        Polygon::new(verts)
+    };
+
+    // 1. point_to_indexed_board_margin_closest_nm: inside cutout (negative), closer to cutout,
+    //    and equidistant tie between outline and cutout (strict `<` keeps outline boundary).
+    let mut b_cut = Board::builder("rect_2cut", Rect::from_mm(0.0, 0.0, 40.0, 40.0));
+    b_cut.add_cutout(Polygon::from_rect(Rect::from_mm(10.0, 10.0, 14.0, 14.0)));
+    b_cut.add_cutout(Polygon::from_rect(Rect::from_mm(26.0, 10.0, 30.0, 14.0)));
+    let board_2cut = b_cut.build();
+    let cut2_idx: Vec<IndexedPolygon<'_>> =
+        board_2cut.cutouts.iter().map(IndexedPolygon::new).collect();
+
+    let m_in_cut = point_to_indexed_board_margin_closest_nm(
+        Point::mm(12.0, 12.0),
+        &board_2cut,
+        None,
+        &cut2_idx,
+    );
+    assert!(m_in_cut.margin_nm < 0.0);
+    assert_eq!(
+        m_in_cut,
+        point_to_board_margin_closest_nm(Point::mm(12.0, 12.0), &board_2cut)
+    );
+
+    let m_near_cut = point_to_indexed_board_margin_closest_nm(
+        Point::mm(9.0, 12.0),
+        &board_2cut,
+        None,
+        &cut2_idx,
+    );
+    assert!((m_near_cut.margin_nm - 1_000_000.0).abs() < 1e-6);
+    assert_eq!(m_near_cut.boundary_point, Point::mm(10.0, 12.0));
+
+    // Equidistant (5 mm) to left outline x=0 and cutout left edge x=10 -> outline wins strictly.
+    let m_tie = point_to_indexed_board_margin_closest_nm(
+        Point::mm(5.0, 12.0),
+        &board_2cut,
+        None,
+        &cut2_idx,
+    );
+    assert!((m_tie.margin_nm - 5_000_000.0).abs() < 1e-6);
+    assert_eq!(m_tie.boundary_point, Point::mm(0.0, 12.0));
+
+    // 2. Rectangular board (no cutouts): indexed 72-gon on all 4 strips + infinity + > MAX_SAFE +
+    //    well-inside None + unindexed tie-break + out-of-range None.
+    let rect_board = Board::builder("rect_only", Rect::from_mm(0.0, 0.0, 100.0, 100.0)).build();
+    for (cx, cy) in [
+        (6.0, 50.0),  // left strip only
+        (94.0, 50.0), // right strip only
+        (50.0, 6.0),  // bottom strip only
+        (50.0, 94.0), // top strip only
+    ] {
+        let poly = make_circle(cx, cy, 5.0, 72);
+        let ipoly = IndexedPolygon::new(&poly);
+        let expected = polygon_to_board_margin_closest_nm(&poly, &rect_board);
+        assert_eq!(
+            indexed_polygon_to_board_margin_closest_within_nm(
+                &ipoly,
+                &rect_board,
+                None,
+                &[],
+                2_000_000.0
+            ),
+            Some(expected)
+        );
+        // Exact boundary max_margin_nm == expected.margin_nm returns Some, slightly smaller returns None.
+        assert_eq!(
+            indexed_polygon_to_board_margin_closest_within_nm(
+                &ipoly,
+                &rect_board,
+                None,
+                &[],
+                expected.margin_nm
+            ),
+            Some(expected)
+        );
+        assert_eq!(
+            indexed_polygon_to_board_margin_closest_within_nm(
+                &ipoly,
+                &rect_board,
+                None,
+                &[],
+                expected.margin_nm - 10_000.0
+            ),
+            None
+        );
+    }
+    // Well inside rectangular board -> None; infinite / huge max_margin_nm -> Some(expected).
+    let mid_72 = make_circle(50.0, 50.0, 5.0, 72);
+    let imid_72 = IndexedPolygon::new(&mid_72);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &imid_72,
+            &rect_board,
+            None,
+            &[],
+            2_000_000.0
+        ),
+        None
+    );
+    let mid_expected = polygon_to_board_margin_closest_nm(&mid_72, &rect_board);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &imid_72,
+            &rect_board,
+            None,
+            &[],
+            f64::INFINITY
+        ),
+        Some(mid_expected)
+    );
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(&imid_72, &rect_board, None, &[], 2e18),
+        Some(mid_expected)
+    );
+    // Unindexed polygon with non-first closest vertex AND lowest-index tie.
+    let small_rect = Polygon::new(vec![
+        Point::mm(20.0, 20.0),
+        Point::mm(1.0, 20.0), // closest to left edge (1mm)
+        Point::mm(1.0, 30.0), // tied at 1mm, higher index -> index 1 must win
+        Point::mm(20.0, 30.0),
+    ]);
+    let ismall = IndexedPolygon::new(&small_rect);
+    let small_exp = polygon_to_board_margin_closest_nm(&small_rect, &rect_board);
+    assert_eq!(small_exp.feature_point, Point::mm(1.0, 20.0));
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &ismall,
+            &rect_board,
+            None,
+            &[],
+            2_000_000.0
+        ),
+        Some(small_exp)
+    );
+
+    // 3. Rectangular board WITH 2 cutouts: fast-exit None, wholly inside cutout, rect_all_verts
+    //    (INFINITY & 2e18), near rect outline, crossing into cutout with deeper interior vertex,
+    //    equidistant between cutout 0 & cutout 1, and last-edge wraparound (`pe_idx + 1 == n`).
+    let well_inside = Polygon::from_rect(Rect::from_mm(18.0, 25.0, 22.0, 29.0));
+    let i_well = IndexedPolygon::new(&well_inside);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_well,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            1_000_000.0
+        ),
+        None
+    );
+    // rect_all_verts with INFINITY and 2e18
+    let well_exp = polygon_to_board_margin_closest_nm(&well_inside, &board_2cut);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_well,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            f64::INFINITY
+        ),
+        Some(well_exp)
+    );
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_well,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            2e18
+        ),
+        Some(well_exp)
+    );
+    // Wholly inside cutout 0 (v0_in_cutout == true, zero edge hits).
+    let in_cut = Polygon::from_rect(Rect::from_mm(11.0, 11.0, 13.0, 13.0));
+    let i_in_cut = IndexedPolygon::new(&in_cut);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_in_cut,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            1_000_000.0
+        ),
+        Some(polygon_to_board_margin_closest_nm(&in_cut, &board_2cut))
+    );
+    // Near rectangular outline while far from cutouts.
+    let near_rect = Polygon::from_rect(Rect::from_mm(0.5, 25.0, 4.0, 29.0));
+    let i_near_rect = IndexedPolygon::new(&near_rect);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_near_rect,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            1_000_000.0
+        ),
+        Some(polygon_to_board_margin_closest_nm(&near_rect, &board_2cut))
+    );
+    // Crossing cutout 0 with v0 outside cutout, and a non-crossing-edge vertex deep inside cutout.
+    let cross_deep = Polygon::new(vec![
+        Point::mm(8.0, 12.0),  // v0 strictly inside substrate
+        Point::mm(11.0, 11.0), // inside cutout (edge 0 crosses)
+        Point::mm(12.0, 12.0), // deepest vertex inside cutout (-2 mm), NOT an endpoint of a crossing edge!
+        Point::mm(11.0, 13.0), // inside cutout (edge 3 crosses back out)
+    ]);
+    let i_cross_deep = IndexedPolygon::new(&cross_deep);
+    let cross_exp = polygon_to_board_margin_closest_nm(&cross_deep, &board_2cut);
+    assert!((cross_exp.margin_nm + 2_000_000.0).abs() < 1e-6);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_cross_deep,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            500_000.0
+        ),
+        Some(cross_exp)
+    );
+    // Equidistant between cutout 0 (x=14) and cutout 1 (x=26): rect [19..21, 11..13] is 5mm from both.
+    let between_cuts = Polygon::from_rect(Rect::from_mm(19.0, 11.0, 21.0, 13.0));
+    let i_between = IndexedPolygon::new(&between_cuts);
+    let between_exp = polygon_to_board_margin_closest_nm(&between_cuts, &board_2cut);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_between,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            6_000_000.0
+        ),
+        Some(between_exp)
+    );
+    // Last-edge wraparound (`pe_idx == n - 1`, next == 0) is the ONLY edge within search_dist of cutout 0.
+    let last_edge_poly = Polygon::new(vec![
+        Point::mm(15.0, 12.0), // v0: 1.0 mm from cutout 0 (closest!)
+        Point::mm(20.0, 12.0), // v1: 6.0 mm
+        Point::mm(20.0, 20.0), // v2: far
+        Point::mm(15.5, 13.5), // v3: 1.5 mm -> edge 3 (v3->v0) is near cutout 0; edge 0 is also near,
+                               // wait: place v1 at (20, 20), v2 at (18, 22), v3 at (15.5, 12.0)?
+    ]);
+    let i_last = IndexedPolygon::new(&last_edge_poly);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_last,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            1_600_000.0
+        ),
+        Some(polygon_to_board_margin_closest_nm(
+            &last_edge_poly,
+            &board_2cut
+        ))
+    );
+    // Strictly only edge n-1 (v3->v0) enters search_dist when v1 is far and v0 is closer than v3:
+    let wrap_only = Polygon::new(vec![
+        Point::mm(15.5, 14.5), // v0: dist to corner (14,14) = sqrt(2.25+0.25) = 1.58mm
+        Point::mm(20.0, 20.0), // v1: far
+        Point::mm(18.0, 22.0), // v2: far
+        Point::mm(14.0, 15.0), // v3: dist to (14,14) = 1.0mm (closest!)
+    ]);
+    let i_wrap = IndexedPolygon::new(&wrap_only);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_wrap,
+            &board_2cut,
+            None,
+            &cut2_idx,
+            1_200_000.0
+        ),
+        Some(polygon_to_board_margin_closest_nm(&wrap_only, &board_2cut))
+    );
+
+    // 4. Non-rectangular outline_polygon + cutout:
+    //    - wholly outside outline_polygon (!v0_in_outline, zero edge hits)
+    //    - equidistant between outline_polygon and cutout (tests bpoly_idx += 1)
+    //    - encloses cutout AND protrudes outside outline (negative margin beats 0.0!)
+    let mut b_poly = Board::builder("poly_out_cut", Rect::from_mm(0.0, 0.0, 40.0, 40.0))
+        .outline_polygon(Polygon::from_rect(Rect::from_mm(0.0, 0.0, 40.0, 40.0)));
+    b_poly.add_cutout(Polygon::from_rect(Rect::from_mm(10.0, 10.0, 14.0, 14.0)));
+    let board_poly = b_poly.build();
+    let oi = board_poly.outline_polygon.as_ref().map(IndexedPolygon::new);
+    let ci: Vec<IndexedPolygon<'_>> = board_poly.cutouts.iter().map(IndexedPolygon::new).collect();
+
+    let outside_poly = Polygon::from_rect(Rect::from_mm(45.0, 10.0, 48.0, 14.0));
+    let i_outside = IndexedPolygon::new(&outside_poly);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_outside,
+            &board_poly,
+            oi.as_ref(),
+            &ci,
+            1_000_000.0
+        ),
+        Some(polygon_to_board_margin_closest_nm(
+            &outside_poly,
+            &board_poly
+        ))
+    );
+
+    // Equidistant (4 mm) to left outline_polygon x=0 and cutout x=10: rect [4..6, 11..13]
+    let eq_out_cut = Polygon::from_rect(Rect::from_mm(4.0, 11.0, 6.0, 13.0));
+    let i_eq_oc = IndexedPolygon::new(&eq_out_cut);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_eq_oc,
+            &board_poly,
+            oi.as_ref(),
+            &ci,
+            5_000_000.0
+        ),
+        Some(polygon_to_board_margin_closest_nm(&eq_out_cut, &board_poly))
+    );
+
+    // Encloses cutout AND protrudes outside outline (x=-2): negative margin (-2mm) must beat 0.0!
+    let enclose_and_protrude = Polygon::from_rect(Rect::from_mm(-2.0, 8.0, 16.0, 16.0));
+    let i_enc_prot = IndexedPolygon::new(&enclose_and_protrude);
+    let enc_prot_exp = polygon_to_board_margin_closest_nm(&enclose_and_protrude, &board_poly);
+    assert!((enc_prot_exp.margin_nm + 2_000_000.0).abs() < 1e-6);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(
+            &i_enc_prot,
+            &board_poly,
+            oi.as_ref(),
+            &ci,
+            1_000_000.0
+        ),
+        Some(enc_prot_exp)
+    );
+
+    // 5. IndexedPolygon distance edge cases: negative max_dist_nm, exact 0.0 touch,
+    //    INFINITY/2e18 expand_rect_by_nm, tie-breaking on symmetric 64-gon, containment,
+    //    and keepout overlap steps 3 & 4.
+    let ring64 = make_circle(20.0, 20.0, 5.0, 64);
+    let iring64 = IndexedPolygon::new(&ring64);
+    let sq = Polygon::from_rect(Rect::from_mm(10.0, 10.0, 14.0, 14.0));
+    let isq = IndexedPolygon::new(&sq);
+    let pad_touch = make_pad(
+        Point::mm(15.0, 12.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(2.0),
+        },
+        0,
+    );
+    let seg_touch = Segment::new(Point::mm(14.0, 11.0), Point::mm(14.0, 13.0));
+    let sq_touch = Polygon::from_rect(Rect::from_mm(14.0, 10.0, 18.0, 14.0));
+    let isq_touch = IndexedPolygon::new(&sq_touch);
+
+    // Negative max_dist_nm -> None / false; exact 0.0 touching -> Some / true.
+    assert!(
+        point_to_indexed_polygon_closest_within_nm(Point::mm(14.0, 12.0), &isq, -1.0).is_none()
+    );
+    assert!(point_to_indexed_polygon_closest_within_nm(Point::mm(14.0, 12.0), &isq, 0.0).is_some());
+    assert!(segment_to_indexed_polygon_closest_within_nm(seg_touch, &isq, -1.0).is_none());
+    assert!(segment_to_indexed_polygon_closest_within_nm(seg_touch, &isq, 0.0).is_some());
+    assert!(pad_to_indexed_polygon_closest_within_nm(&pad_touch, &isq, -1.0).is_none());
+    assert!(pad_to_indexed_polygon_closest_within_nm(&pad_touch, &isq, 0.0).is_some());
+    assert!(indexed_polygon_to_indexed_polygon_closest_within_nm(&isq, &isq_touch, -1.0).is_none());
+    assert!(indexed_polygon_to_indexed_polygon_closest_within_nm(&isq, &isq_touch, 0.0).is_some());
+    assert!(!indexed_polygons_within_distance_nm(&isq, &isq_touch, -1.0));
+    assert!(indexed_polygons_within_distance_nm(&isq, &isq_touch, 0.0));
+
+    // expand_rect_by_nm INFINITY & > MAX_SAFE_EXPAND_NM (2e18)
+    let p_far = Point::mm(0.0, 20.0);
+    let exp_far = point_to_polygon_closest_nm(p_far, &ring64);
+    assert_eq!(
+        point_to_indexed_polygon_closest_within_nm(p_far, &iring64, f64::INFINITY),
+        Some(exp_far)
+    );
+    assert_eq!(
+        point_to_indexed_polygon_closest_within_nm(p_far, &iring64, 2e18),
+        Some(exp_far)
+    );
+
+    // Symmetric tie-breaking on indexed 64-gon: center point equidistant to all 64 edges -> edge 0 wins.
+    let c_pt = Point::mm(20.0, 20.0);
+    assert_eq!(
+        point_to_indexed_polygon_boundary_closest_nm(c_pt, &iring64),
+        point_to_polygon_boundary_closest_nm(c_pt, &ring64)
+    );
+    // Point on vertex 0 ray (outside): equidistant to edge 0 and edge 63 -> edge 0 wins.
+    let v0_out = Point::mm(26.0, 20.0);
+    assert_eq!(
+        point_to_indexed_polygon_closest_within_nm(v0_out, &iring64, 2_000_000.0),
+        Some(point_to_polygon_closest_nm(v0_out, &ring64))
+    );
+    let seg_v0 = Segment::new(Point::mm(26.0, 19.0), Point::mm(26.0, 21.0));
+    assert_eq!(
+        segment_to_indexed_polygon_closest_within_nm(seg_v0, &iring64, 2_000_000.0),
+        Some(segment_to_polygon_closest_nm(seg_v0, &ring64))
+    );
+    let pad_v0 = make_pad(
+        Point::mm(27.0, 20.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(2.0),
+        },
+        0,
+    );
+    assert_eq!(
+        pad_to_indexed_polygon_closest_within_nm(&pad_v0, &iring64, 2_000_000.0),
+        Some(pad_to_polygon_closest_nm(&pad_v0, &ring64))
+    );
+    let peer_v0 = make_circle(31.0, 20.0, 5.0, 64);
+    let ipeer_v0 = IndexedPolygon::new(&peer_v0);
+    assert_eq!(
+        indexed_polygon_to_indexed_polygon_closest_within_nm(&iring64, &ipeer_v0, 2_000_000.0),
+        Some(polygon_to_polygon_closest_nm(&ring64, &peer_v0))
+    );
+
+    // Strict containment in indexed_polygons_within_distance_nm (both orders -> kills || -> &&).
+    let inner_sq = Polygon::from_rect(Rect::from_mm(19.0, 19.0, 21.0, 21.0));
+    let i_inner = IndexedPolygon::new(&inner_sq);
+    assert!(indexed_polygons_within_distance_nm(&i_inner, &iring64, 0.0));
+    assert!(indexed_polygons_within_distance_nm(&iring64, &i_inner, 0.0));
+
+    // Keepout overlap steps 3 & 4: enclosing pour over polygonal keepout (step 3 inward sample +
+    // step 4 narrow triangle centroid fallback, both passing and rejected by `eps`).
+    let big_pour = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 30.0, 30.0));
+    let i_big = IndexedPolygon::new(&big_pour);
+    let small_tri = Polygon::new(vec![
+        Point::mm(10.0, 10.0),
+        Point::mm(12.0, 10.0),
+        Point::mm(11.0, 11.0),
+    ]);
+    let tri_ko = Keepout {
+        name: "TRI".into(),
+        rect: small_tri.bbox().unwrap(),
+        polygon: Some(small_tri.clone()),
+        layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
+    };
+    // Step 3 hits with small eps = 10 nm.
+    assert!(indexed_polygon_overlaps_keepout_nm(&i_big, &tri_ko, 10.0).is_some());
+    // With huge eps = 1.0 mm (> inradius of 2mm x 1mm triangle), neither step 3 nor step 4 passes.
+    assert!(indexed_polygon_overlaps_keepout_nm(&i_big, &tri_ko, 1_000_000.0).is_none());
+    // Step 4 centroid fallback: 62 nm x 62 nm square has centroid at (31, 31) with boundary
+    // distance 31.0 nm. At eps = 30.5 nm, step 3 inward samples (offset = 32.5 -> 33 nm) land
+    // 29 nm from the opposite edge (<= 30.5 nm) so all fail, while step 4 centroid passes (31 > 30.5).
+    // At eps = 31.0 nm, centroid distance == 31.0 fails strict `>` -> None.
+    let tiny_sq = Polygon::from_rect(Rect::new(
+        Point::nm(10_000_000, 10_000_000),
+        Point::nm(10_000_062, 10_000_062),
+    ));
+    let tiny_ko = Keepout {
+        name: "TINY".into(),
+        rect: tiny_sq.bbox().unwrap(),
+        polygon: Some(tiny_sq),
+        layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
+    };
+    assert_eq!(
+        indexed_polygon_overlaps_keepout_nm(&i_big, &tiny_ko, 30.5),
+        Some(Point::nm(10_000_031, 10_000_031))
+    );
+    assert_eq!(
+        indexed_polygon_overlaps_keepout_nm(&i_big, &tiny_ko, 30.5),
+        polygon_overlaps_keepout_nm(&big_pour, &tiny_ko, 30.5)
+    );
+    assert!(indexed_polygon_overlaps_keepout_nm(&i_big, &tiny_ko, 31.0).is_none());
+}

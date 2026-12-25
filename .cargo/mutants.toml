@@ -18,7 +18,7 @@ exclude_globs = [
 
 exclude_re = [
     # Heap footprint telemetry estimates (RouteStats.estimated_heap_bytes); not routing correctness.
-    "in (GridEngine<'a>|PadObstacleGrid)::heap_bytes$",
+    "::heap_bytes\\b",
     # SVG debug overlay builder for visual diagnostics; not routing or DRC correctness.
     "in GridEngine<'a>::build_debug_overlay$",
 ]

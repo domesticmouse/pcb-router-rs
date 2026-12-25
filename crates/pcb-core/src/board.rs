@@ -2404,4 +2404,39 @@ mod tests {
         assert_eq!(empty.top_layer(), None);
         assert_eq!(empty.bottom_layer(), None);
     }
+
+    #[test]
+    fn keepout_restrictions_any_checks_each_flag_independently() {
+        let none = KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: false,
+        };
+        assert!(!none.any());
+        assert!(
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            }
+            .any()
+        );
+        assert!(
+            KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            }
+            .any()
+        );
+        assert!(
+            KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            }
+            .any()
+        );
+        assert!(KeepoutRestrictions::ALL.any());
+    }
 }

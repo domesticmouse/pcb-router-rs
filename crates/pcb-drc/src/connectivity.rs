@@ -441,7 +441,7 @@ pub(crate) fn check_connectivity_with_index(
         for (zi, &(layer_a, poly_a, bb_a)) in zone_polys.iter().enumerate() {
             zone_tree.query(bb_a, |zj_u32| {
                 let zj = zj_u32 as usize;
-                if zj > zi && uf.find(z_off + zi) != uf.find(z_off + zj) {
+                if uf.find(z_off + zi) != uf.find(z_off + zj) {
                     let (layer_b, poly_b, bb_b) = zone_polys[zj];
                     if layer_a == layer_b
                         && bb_a.intersects(bb_b)

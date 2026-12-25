@@ -13,14 +13,19 @@ use super::segment::{
 };
 use super::{ClosestPoints, Vec2};
 
+/// Maximum finite expansion distance (in nm) that can be safely converted to `i64` without overflow.
+pub(super) const MAX_SAFE_EXPAND_NM: f64 = 1e18;
+const CLAMP_MIN_NM: i64 = -4_000_000_000_000_000_000;
+const CLAMP_MAX_NM: i64 = 4_000_000_000_000_000_000;
+
 /// Expand `rect` by `max_dist_nm` (with a 2 nm rounding safety pad), clamping cleanly on
 /// infinite or overflow-prone bounds.
 #[inline]
 pub(super) fn expand_rect_by_nm(rect: Rect, max_dist_nm: f64) -> Rect {
-    if !max_dist_nm.is_finite() || max_dist_nm >= (i64::MAX / 4) as f64 {
+    if !max_dist_nm.is_finite() || max_dist_nm >= MAX_SAFE_EXPAND_NM {
         Rect {
-            min: Point::nm(i64::MIN / 2, i64::MIN / 2),
-            max: Point::nm(i64::MAX / 2, i64::MAX / 2),
+            min: Point::nm(CLAMP_MIN_NM, CLAMP_MIN_NM),
+            max: Point::nm(CLAMP_MAX_NM, CLAMP_MAX_NM),
         }
     } else {
         let pad = Nm((max_dist_nm.ceil() as i64).max(0).saturating_add(2));
@@ -438,9 +443,7 @@ pub fn indexed_polygon_overlaps_keepout_nm(
             cand_indices.push(idx);
             ControlFlow::Continue(())
         });
-        if ipoly.is_indexed() && cand_indices.len() > 1 {
-            cand_indices.sort_unstable();
-        }
+        cand_indices.sort_unstable();
         for &idx in &cand_indices {
             let v = poly.vertices[idx];
             if inner.contains_point(v) {
@@ -466,9 +469,7 @@ pub fn indexed_polygon_overlaps_keepout_nm(
         cand_indices.push(idx);
         ControlFlow::Continue(())
     });
-    if ipoly.is_indexed() && cand_indices.len() > 1 {
-        cand_indices.sort_unstable();
-    }
+    cand_indices.sort_unstable();
 
     // 1. Zone vertices strictly inside the eroded keepout interior.
     for &idx in &cand_indices {
@@ -595,9 +596,6 @@ pub fn point_to_indexed_polygon_boundary_closest_nm(
             point_b: p,
         };
     }
-    if !ipoly.is_indexed() {
-        return point_to_polygon_boundary_closest_nm(p, poly);
-    }
     let seed = point_to_segment_closest_nm(p, ipoly.edge(0));
     let mut best = (seed, 0usize);
     let q = expand_rect_by_nm(Rect::new(p, p), seed.distance_nm);
@@ -639,7 +637,6 @@ pub fn point_to_indexed_polygon_closest_within_nm(
         });
     }
     let mut best: Option<(ClosestPoints, usize)> = None;
-    let unindexed = !ipoly.is_indexed();
     let _ = ipoly.query_edge_indices_while(q, |idx, edge| {
         let cand = point_to_segment_closest_nm(p, edge);
         if cand.distance_nm <= max_dist_nm {
@@ -652,9 +649,6 @@ pub fn point_to_indexed_polygon_closest_within_nm(
             };
             if better {
                 best = Some((cand, idx));
-                if unindexed && cand.distance_nm == 0.0 {
-                    return ControlFlow::Break(());
-                }
             }
         }
         ControlFlow::Continue(())
@@ -695,7 +689,6 @@ pub fn segment_to_indexed_polygon_closest_within_nm(
         });
     }
     let mut best: Option<(ClosestPoints, usize)> = None;
-    let unindexed = !ipoly.is_indexed();
     let _ = ipoly.query_edge_indices_while(q, |idx, edge| {
         let cand = segment_to_segment_closest_nm(seg, edge);
         if cand.distance_nm <= max_dist_nm {
@@ -708,9 +701,6 @@ pub fn segment_to_indexed_polygon_closest_within_nm(
             };
             if better {
                 best = Some((cand, idx));
-                if unindexed && cand.distance_nm == 0.0 {
-                    return ControlFlow::Break(());
-                }
             }
         }
         ControlFlow::Continue(())
@@ -744,7 +734,6 @@ pub fn pad_to_indexed_polygon_closest_within_nm(
         });
     }
     let mut best: Option<(ClosestPoints, usize)> = None;
-    let unindexed = !ipoly.is_indexed();
     let _ = ipoly.query_edge_indices_while(q, |idx, edge| {
         let cand = segment_to_pad_closest_nm(edge, pad);
         if cand.distance_nm <= max_dist_nm {
@@ -764,9 +753,6 @@ pub fn pad_to_indexed_polygon_closest_within_nm(
                     },
                     idx,
                 ));
-                if unindexed && cand.distance_nm == 0.0 {
-                    return ControlFlow::Break(());
-                }
             }
         }
         ControlFlow::Continue(())
@@ -821,8 +807,12 @@ pub fn indexed_polygon_to_indexed_polygon_closest_within_nm(
     };
 
     let mut best: Option<(ClosestPoints, usize, usize)> = None;
-    let a_drives = a.polygon().vertices.len() <= b.polygon().vertices.len();
-    let both_unindexed = !a.is_indexed() && !b.is_indexed();
+    let a_drives = a
+        .polygon()
+        .vertices
+        .len()
+        .cmp(&b.polygon().vertices.len())
+        .is_le();
 
     let mut consider = |ia: usize, ea: Segment, ib: usize, eb: Segment| -> ControlFlow<()> {
         let cand = segment_to_segment_closest_nm(ea, eb);
@@ -836,9 +826,6 @@ pub fn indexed_polygon_to_indexed_polygon_closest_within_nm(
             };
             if better {
                 best = Some((cand, ia, ib));
-                if both_unindexed && a_drives && cand.distance_nm == 0.0 {
-                    return ControlFlow::Break(());
-                }
             }
         }
         ControlFlow::Continue(())
@@ -891,7 +878,13 @@ pub fn indexed_polygons_within_distance_nm(
         min: Point::new(a_exp.min.x.max(b_exp.min.x), a_exp.min.y.max(b_exp.min.y)),
         max: Point::new(a_exp.max.x.min(b_exp.max.x), a_exp.max.y.min(b_exp.max.y)),
     };
-    let (small, large) = if a.polygon().vertices.len() <= b.polygon().vertices.len() {
+    let (small, large) = if a
+        .polygon()
+        .vertices
+        .len()
+        .cmp(&b.polygon().vertices.len())
+        .is_le()
+    {
         (a, b)
     } else {
         (b, a)

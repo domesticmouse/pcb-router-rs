@@ -468,9 +468,6 @@ impl<'a> GridEngine<'a> {
         let half_v = via_d.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
         let edge_v = self.board.rules.edge_clearance.0 as f64 + half_v;
-        let non_rect_substrate =
-            self.board.outline_polygon.is_some() || !self.board.cutouts.is_empty();
-        let diag_len = (self.geom.pitch as f64) * std::f64::consts::SQRT_2;
 
         for y in 0..self.geom.ny {
             for x in 0..self.geom.nx {
@@ -485,26 +482,43 @@ impl<'a> GridEngine<'a> {
                 if margin < edge_v {
                     flags |= STATIC_VIA_BLOCKED;
                 }
-                if non_rect_substrate
-                    && x + 1 < self.geom.nx
-                    && y + 1 < self.geom.ny
-                    && margin < edge_t + diag_len
-                {
-                    let p11 = self.cell_point(x + 1, y + 1);
-                    let p10 = self.cell_point(x + 1, y);
-                    let p01 = self.cell_point(x, y + 1);
-                    if segment_to_board_margin_nm(Segment::new(pt, p11), self.board) < edge_t {
-                        flags |= STATIC_DIAG_SLASH_BLOCKED;
-                    }
-                    if segment_to_board_margin_nm(Segment::new(p10, p01), self.board) < edge_t {
-                        flags |= STATIC_DIAG_BSLASH_BLOCKED;
-                    }
-                }
 
                 if flags != 0 {
                     for l in 0..self.geom.nl {
                         let id = self.idx(x, y, l);
                         self.static_flags[id] |= flags;
+                    }
+                }
+            }
+        }
+
+        // Stamp diagonal clearance flags around non-rectangular board outline and cutout edges.
+        let diag_nx = self.geom.nx.saturating_sub(1);
+        let diag_ny = self.geom.ny.saturating_sub(1);
+        for bpoly in self.outline_indexed.iter().chain(&self.cutouts_indexed) {
+            for edge in bpoly.polygon().edges() {
+                let (x0, x1, y0, y1) = self.geom.bbox_cell_range(edge.bbox(), edge_t);
+                let x_end = x1.saturating_add(1).min(diag_nx);
+                let y_end = y1.saturating_add(1).min(diag_ny);
+                for y in y0..y_end {
+                    for x in x0..x_end {
+                        let p00 = self.cell_point(x, y);
+                        let p11 = self.cell_point(x + 1, y + 1);
+                        let p10 = self.cell_point(x + 1, y);
+                        let p01 = self.cell_point(x, y + 1);
+                        let mut dflags = 0u8;
+                        if segment_to_board_margin_nm(Segment::new(p00, p11), self.board) < edge_t {
+                            dflags |= STATIC_DIAG_SLASH_BLOCKED;
+                        }
+                        if segment_to_board_margin_nm(Segment::new(p10, p01), self.board) < edge_t {
+                            dflags |= STATIC_DIAG_BSLASH_BLOCKED;
+                        }
+                        if dflags != 0 {
+                            for l in 0..self.geom.nl {
+                                let id = self.idx(x, y, l);
+                                self.static_flags[id] |= dflags;
+                            }
+                        }
                     }
                 }
             }
@@ -526,12 +540,8 @@ impl<'a> GridEngine<'a> {
             if ko_layer_count == 0 {
                 continue;
             }
-            let keepout_reach =
-                (if ko.restrictions.vias { half_v } else { 0.0 }).max(if ko.restrictions.tracks {
-                    half_t + diag_len
-                } else {
-                    0.0
-                });
+            let keepout_reach = (if ko.restrictions.vias { half_v } else { 0.0 })
+                .max(if ko.restrictions.tracks { half_t } else { 0.0 });
             let (x0, x1, y0, y1) = self.geom.bbox_cell_range(ko.rect, keepout_reach);
 
             for y in y0..=y1 {
@@ -539,21 +549,8 @@ impl<'a> GridEngine<'a> {
                     let pt = self.cell_point(x, y);
                     let d = point_to_keepout_distance_nm(pt, ko);
                     let mut flags = 0u8;
-                    if ko.restrictions.tracks {
-                        if d < half_t {
-                            flags |= STATIC_TRACK_BLOCKED;
-                        }
-                        if x + 1 < self.geom.nx && y + 1 < self.geom.ny && d < half_t + diag_len {
-                            let p11 = self.cell_point(x + 1, y + 1);
-                            let p10 = self.cell_point(x + 1, y);
-                            let p01 = self.cell_point(x, y + 1);
-                            if segment_to_keepout_distance_nm(Segment::new(pt, p11), ko) < half_t {
-                                flags |= STATIC_DIAG_SLASH_BLOCKED;
-                            }
-                            if segment_to_keepout_distance_nm(Segment::new(p10, p01), ko) < half_t {
-                                flags |= STATIC_DIAG_BSLASH_BLOCKED;
-                            }
-                        }
+                    if ko.restrictions.tracks && d < half_t {
+                        flags |= STATIC_TRACK_BLOCKED;
                     }
                     if ko.restrictions.vias && d < half_v {
                         flags |= STATIC_VIA_BLOCKED;
@@ -562,6 +559,31 @@ impl<'a> GridEngine<'a> {
                         for &l in &ko_layers[..ko_layer_count] {
                             let id = self.idx(x, y, l);
                             self.static_flags[id] |= flags;
+                        }
+                    }
+                }
+            }
+            if ko.restrictions.tracks {
+                let x_end = x1.saturating_add(1).min(diag_nx);
+                let y_end = y1.saturating_add(1).min(diag_ny);
+                for y in y0..y_end {
+                    for x in x0..x_end {
+                        let p00 = self.cell_point(x, y);
+                        let p11 = self.cell_point(x + 1, y + 1);
+                        let p10 = self.cell_point(x + 1, y);
+                        let p01 = self.cell_point(x, y + 1);
+                        let mut dflags = 0u8;
+                        if segment_to_keepout_distance_nm(Segment::new(p00, p11), ko) < half_t {
+                            dflags |= STATIC_DIAG_SLASH_BLOCKED;
+                        }
+                        if segment_to_keepout_distance_nm(Segment::new(p10, p01), ko) < half_t {
+                            dflags |= STATIC_DIAG_BSLASH_BLOCKED;
+                        }
+                        if dflags != 0 {
+                            for &l in &ko_layers[..ko_layer_count] {
+                                let id = self.idx(x, y, l);
+                                self.static_flags[id] |= dflags;
+                            }
                         }
                     }
                 }
@@ -1437,5 +1459,134 @@ mod tests {
         assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track3);
         assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via3);
         assert!(engine.pad_obstacles.temp_via_stamps.is_empty());
+    }
+
+    #[test]
+    fn populate_static_obstacles_stamps_exact_track_via_and_diagonal_flags() {
+        use pcb_core::{DesignRules, KeepoutRestrictions, LayerId, LayerSet, Polygon};
+
+        let mut b = Board::builder("static_flags", Rect::from_mm(0.0, 0.0, 12.0, 12.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.2), // half_t = 0.1mm
+                clearance: Nm::from_mm(0.2),
+                via_diameter: Nm::from_mm(0.6), // half_v = 0.3mm
+                via_drill: Nm::from_mm(0.3),
+                edge_clearance: Nm::from_mm(0.4), // edge_t = 0.5mm, edge_v = 0.7mm
+                ..Default::default()
+            });
+        // Cutout [5.0..6.0, 5.0..6.0] (10..12 in 0.5mm grid)
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(5.0, 5.0, 6.0, 6.0)));
+        // Tracks-only keepout near corner (3.5, 3.5) inside square (6, 6) = [3.0..3.5, 3.0..3.5]:
+        // `/` goes (3.0, 3.0)->(3.5, 3.5) (d=0 < 0.1mm -> SLASH BLOCKED);
+        // `\` goes (3.5, 3.0)->(3.0, 3.5) (closest corner (3.36, 3.36) is 0.156mm > 0.1mm -> CLEAR).
+        b.add_keepout_with_restrictions(
+            "KO_SLASH",
+            Rect::from_mm(3.36, 3.36, 3.42, 3.42),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        // Tracks-only keepout near corner (4.5, 3.0) inside square (8, 6) = [4.0..4.5, 3.0..3.5]:
+        // `\` goes (4.5, 3.0)->(4.0, 3.5) (d=0 < 0.1mm -> BSLASH BLOCKED);
+        // `/` goes (4.0, 3.0)->(4.5, 3.5) (closest corner (4.36, 3.13) is 0.163mm > 0.1mm -> CLEAR).
+        b.add_keepout_with_restrictions(
+            "KO_BSLASH",
+            Rect::from_mm(4.36, 3.08, 4.42, 3.13),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        // Exact boundary tracks keepout at [8.1..8.5, 2.0..2.5] -> cell (16, 4) = (8.0, 2.0) has d == 0.1mm == half_t (NOT blocked)
+        // while cell (17, 4) = (8.5, 2.0) has d == 0 < half_t (BLOCKED)
+        b.add_keepout_with_restrictions(
+            "KO_TRACK_BOUNDARY",
+            Rect::from_mm(8.1, 2.0, 8.5, 2.5),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        // Exact boundary vias-only keepout at [8.3..8.8, 8.0..8.5] -> cell (16, 16) = (8.0, 8.0) has d == 0.3mm == half_v (NOT blocked)
+        // while cell (17, 16) = (8.5, 8.0) has d == 0 < half_v (BLOCKED)
+        b.add_keepout_with_restrictions(
+            "KO_VIA_BOUNDARY",
+            Rect::from_mm(8.3, 8.0, 8.8, 8.5),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.5),
+            ..Default::default()
+        };
+        let engine = GridEngine::new(&board, &cfg).expect("engine");
+
+        // 1. Exact board-edge margin boundary:
+        // Cell (1, 10) = (0.5mm, 5.0mm): margin == 0.5mm == edge_t (NOT track blocked), < edge_v = 0.7mm (VIA blocked!)
+        assert!(!engine.is_static_track_blocked(engine.idx(1, 10, 0)));
+        assert!(engine.is_static_via_blocked(engine.idx(1, 10, 0)));
+        // Cell (0, 10) = (0.0mm, 5.0mm): margin == 0 < edge_t (TRACK blocked!)
+        assert!(engine.is_static_track_blocked(engine.idx(0, 10, 0)));
+        // Cell (2, 10) = (1.0mm, 5.0mm): margin == 1.0mm >= edge_v (neither blocked)
+        assert!(!engine.is_static_via_blocked(engine.idx(2, 10, 0)));
+
+        // 2. Cutout directional diagonal flags around [5.0..6.0, 5.0..6.0] (edge_t = 0.5mm):
+        // Square (8, 8) = [4.0..4.5, 4.0..4.5]:
+        //   `/` goes (4.0, 4.0)->(4.5, 4.5): closest to (5.0, 5.0) is (4.5, 4.5) at sqrt(0.5)=0.707mm >= 0.5mm (CLEAR)
+        //   `\` goes (4.5, 4.0)->(4.0, 4.5): farther (CLEAR)
+        // Square (9, 9) = [4.5..5.0, 4.5..5.0]:
+        //   `/` goes (4.5, 4.5)->(5.0, 5.0): touches cutout corner (d=0 < 0.5) -> SLASH BLOCKED!
+        //   `\` goes (5.0, 4.5)->(4.5, 5.0): midpoint (4.75, 4.75) is 0.353mm from (5.0, 5.0) < 0.5mm -> BSLASH BLOCKED!
+        let sq_cut_sw = engine.idx(9, 9, 0);
+        assert!(engine.is_static_diag_blocked(sq_cut_sw, true));
+        assert!(engine.is_static_diag_blocked(sq_cut_sw, false));
+        // Square (9, 8) = [4.5..5.0, 4.0..4.5]:
+        //   `/` goes (4.5, 4.0)->(5.0, 4.5): endpoint (5.0, 4.5) is 0.5mm from (5.0, 5.0) == edge_t (CLEAR!)
+        //   `\` goes (5.0, 4.0)->(4.5, 4.5): closest is sqrt(0.5)=0.707mm (CLEAR!)
+        let sq_cut_s = engine.idx(9, 8, 0);
+        assert!(!engine.is_static_diag_blocked(sq_cut_s, true));
+        assert!(!engine.is_static_diag_blocked(sq_cut_s, false));
+
+        // 3. Asymmetric keepout diagonal flags:
+        let sq_s = engine.idx(6, 6, 0);
+        assert!(
+            engine.is_static_diag_blocked(sq_s, true),
+            "KO_SLASH must block `/` on square (6,6)"
+        );
+        assert!(
+            !engine.is_static_diag_blocked(sq_s, false),
+            "KO_SLASH must NOT block `\\` on square (6,6)"
+        );
+        let sq_b = engine.idx(8, 6, 0);
+        assert!(
+            !engine.is_static_diag_blocked(sq_b, true),
+            "KO_BSLASH must NOT block `/` on square (8,6)"
+        );
+        assert!(
+            engine.is_static_diag_blocked(sq_b, false),
+            "KO_BSLASH must block `\\` on square (8,6)"
+        );
+        // Layer 1 is unaffected by L0-only keepouts
+        assert!(!engine.is_static_diag_blocked(engine.idx(6, 6, 1), true));
+        assert!(!engine.is_static_diag_blocked(engine.idx(8, 6, 1), false));
+
+        // 4. Exact boundary keepouts for tracks (d == half_t) and vias (d == half_v):
+        assert!(!engine.is_static_track_blocked(engine.idx(16, 4, 0)));
+        assert!(engine.is_static_track_blocked(engine.idx(17, 4, 0)));
+        assert!(!engine.is_static_via_blocked(engine.idx(16, 16, 0)));
+        assert!(engine.is_static_via_blocked(engine.idx(17, 16, 0)));
     }
 }

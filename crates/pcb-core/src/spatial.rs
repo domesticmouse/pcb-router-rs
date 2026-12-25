@@ -61,7 +61,11 @@ impl AabbTree {
             entries.len() <= u32::MAX as usize,
             "AabbTree supports at most u32::MAX entries"
         );
-        let estimated_nodes = (entries.len() / LEAF_SIZE).saturating_mul(2).max(1) + 1;
+        let estimated_nodes = entries
+            .len()
+            .div_euclid(LEAF_SIZE)
+            .saturating_mul(2)
+            .saturating_add(2);
         let mut nodes = Vec::with_capacity(estimated_nodes);
         let len = entries.len();
         build_node(&mut nodes, &mut entries, 0, len);
@@ -117,7 +121,7 @@ impl AabbTree {
             sp -= 1;
             let node_idx = stack[sp];
             let node = self.nodes[node_idx];
-            if node.count > 0 {
+            if node.count != 0 {
                 let start = node.first as usize;
                 let count = node.count as usize;
                 counter.record_leaf(count);
@@ -127,7 +131,7 @@ impl AabbTree {
                     }
                 }
             } else {
-                let left = node_idx + 1;
+                let left = node_idx.saturating_add(1);
                 let right = node.first as usize;
                 if self.nodes[right].bbox.intersects(rect) {
                     stack[sp] = right;
@@ -417,7 +421,12 @@ fn ray_cast_edge_step(p: Point, edge: Segment, inside: &mut bool) -> bool {
         let dy = by - ay;
         let lhs = (px - ax) * dy;
         let rhs = (py - ay) * (bx - ax);
-        let crosses_right = if dy > 0 { lhs < rhs } else { lhs > rhs };
+        // `straddles` guarantees `dy != 0`, and the boundary check above guarantees `lhs != rhs`.
+        let crosses_right = if dy.is_positive() {
+            lhs.cmp(&rhs).is_lt()
+        } else {
+            lhs.cmp(&rhs).is_gt()
+        };
         if crosses_right {
             *inside = !*inside;
         }
@@ -766,5 +775,108 @@ mod tests {
         inside = false;
         assert!(!ray_cast_edge_step(Point::nm(8, 5), down, &mut inside));
         assert!(!inside);
+    }
+
+    #[test]
+    fn indexed_polygon_accepts_three_vertex_triangle() {
+        let tri = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(5.0, 10.0),
+        ]);
+        let itri = IndexedPolygon::new(&tri);
+        assert!(itri.contains_point(Point::mm(5.0, 3.0)));
+        assert!(!itri.contains_point(Point::mm(0.0, 9.0)));
+    }
+
+    #[test]
+    fn aabb_tree_build_node_splits_longest_axis_and_sorts_centroids() {
+        let count_visited = |tree: &AabbTree, q: Rect| -> usize {
+            let mut c = EntryCounter(0);
+            let _ = tree.query_while_counted(q, &mut c, |_| ControlFlow::Continue(()));
+            c.0
+        };
+
+        // Case 1: Wide X strip (x in [100..227], y in [500..502]) with box 0 at y=[502, 503].
+        // X centroid span (254mm) >> Y centroid span (6mm).
+        // Kills: first_cy (+->*), cx (+->-), cy (+->*), split_x (LHS - -> /, RHS - -> +).
+        let mut x_strip = Vec::with_capacity(128);
+        x_strip.push(AabbEntry {
+            bbox: Rect::from_mm(100.0, 502.0, 101.0, 503.0),
+            index: 0,
+        });
+        for i in 1..128usize {
+            let x = 100.0 + i as f64;
+            let y = 500.0 + (i % 3) as f64;
+            x_strip.push(AabbEntry {
+                bbox: Rect::from_mm(x, y, x + 1.0, y + 1.0),
+                index: i as u32,
+            });
+        }
+        let tx = AabbTree::build(x_strip);
+        assert!(
+            count_visited(&tx, Rect::from_mm(225.2, 500.0, 225.8, 504.0)) <= 16,
+            "X-strip BVH must split on X and visit <= 1 leaf"
+        );
+
+        // Case 2: Tall Y strip with box 0 driving the Y span (x in [0..40], y in [0..10] for 1..127,
+        // box 0 at y=[200, 201]). True Y span (401mm) > X span (80mm).
+        // Kills: first_cy (+->-).
+        let mut y_first_outlier = Vec::with_capacity(128);
+        y_first_outlier.push(AabbEntry {
+            bbox: Rect::from_mm(0.0, 200.0, 1.0, 201.0),
+            index: 0,
+        });
+        for i in 1..128usize {
+            let x = (i % 40) as f64;
+            let y = (i % 10) as f64;
+            y_first_outlier.push(AabbEntry {
+                bbox: Rect::from_mm(x, y, x + 1.0, y + 1.0),
+                index: i as u32,
+            });
+        }
+        let ty_first = AabbTree::build(y_first_outlier);
+        assert!(
+            count_visited(&ty_first, Rect::from_mm(0.0, 200.2, 41.0, 200.8)) <= 16,
+            "Y-outlier box 0 must make root split on Y"
+        );
+
+        // Case 3: Tall Y strip of equal-height boxes spanning y in [-64..63], x in [0..2].
+        // Symmetric around 0 so min.y * max.y interleaves negative and positive halves.
+        // Kills: cy (+->-) and Y select_nth_unstable_by_key (+->*).
+        let y_sym: Vec<AabbEntry> = (0..128usize)
+            .map(|i| {
+                let y = -64.0 + i as f64;
+                let x = (i % 3) as f64;
+                AabbEntry {
+                    bbox: Rect::from_mm(x, y, x + 1.0, y + 1.0),
+                    index: i as u32,
+                }
+            })
+            .collect();
+        let ty_sym = AabbTree::build(y_sym);
+        assert!(
+            count_visited(&ty_sym, Rect::from_mm(0.0, 62.2, 3.0, 62.8)) <= 16,
+            "Symmetric Y-strip BVH must sort by centroid sum, not product"
+        );
+
+        // Case 4: Wide X strip of equal-width boxes spanning x in [-64..63], y in [0..2].
+        // Symmetric around 0 so min.x * max.x interleaves negative and positive halves.
+        // Kills: X select_nth_unstable_by_key (+->*).
+        let x_sym: Vec<AabbEntry> = (0..128usize)
+            .map(|i| {
+                let x = -64.0 + i as f64;
+                let y = (i % 3) as f64;
+                AabbEntry {
+                    bbox: Rect::from_mm(x, y, x + 1.0, y + 1.0),
+                    index: i as u32,
+                }
+            })
+            .collect();
+        let tx_sym = AabbTree::build(x_sym);
+        assert!(
+            count_visited(&tx_sym, Rect::from_mm(62.2, 0.0, 62.8, 3.0)) <= 16,
+            "Symmetric X-strip BVH must sort by centroid sum, not product"
+        );
     }
 }
