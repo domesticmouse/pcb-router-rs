@@ -12,8 +12,8 @@ use std::fs;
 use std::path::Path;
 
 use pcb_core::{
-    Board, BoardValidationError, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad, PadId, PadShape,
-    Point, Polygon, Rect, RoutingSolution, Track, Via, ZoneOutline,
+    Board, BoardValidationError, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad, PadId, Point,
+    Polygon, Rect, RoutingSolution, Track, Via, ZoneOutline,
 };
 
 use crate::sexpr::{SExpr, SExprError, children_in, find_child_in, parse_sexpr};
@@ -504,7 +504,7 @@ pub fn parse_kicad_pcb_str(
         }
     }
 
-    let (mut nets, net_name_map) = net_registry.into_parts();
+    let (mut nets, _net_name_map) = net_registry.into_parts();
 
     // 4. Chain Edge.Cuts segments into closed loops and determine coordinate bounds.
     let mut all_edge_loops = edge_closed_loops_mm;
@@ -588,18 +588,11 @@ pub fn parse_kicad_pcb_str(
         .map(|(i, rp)| {
             if rp.is_plated_tht
                 && let Some(drill) = rp.drill
+                && drill > rp.shape.max_extent()
             {
-                let max_pad_dim = match rp.shape {
-                    PadShape::Circle { diameter } => diameter,
-                    PadShape::Rect { width, height }
-                    | PadShape::Oval { width, height }
-                    | PadShape::RoundRect { width, height, .. } => width.max(height),
-                };
-                if drill > max_pad_dim {
-                    oversized_tht_count += 1;
-                    if oversized_tht_samples.len() < 5 {
-                        oversized_tht_samples.push(rp.name.clone());
-                    }
+                oversized_tht_count += 1;
+                if oversized_tht_samples.len() < 5 {
+                    oversized_tht_samples.push(rp.name.clone());
                 }
             }
             Pad {
@@ -624,10 +617,9 @@ pub fn parse_kicad_pcb_str(
     let mut keepouts: Vec<Keepout> = Vec::with_capacity(raw_keepouts.len());
     for rk in raw_keepouts {
         let poly = Polygon::new(rk.pts.into_iter().map(&map_pt).collect());
-        let is_degenerate = poly.vertices.len() < 3 || poly.twice_signed_area_i128() == 0;
         let rect = poly.bbox();
         let has_positive_rect = rect.is_some_and(|r| r.width() > Nm::ZERO && r.height() > Nm::ZERO);
-        if is_degenerate || !has_positive_rect {
+        if poly.is_degenerate() || !has_positive_rect {
             warnings.push(format!(
                 "dropped degenerate keepout '{}' (vertices: {})",
                 rk.name,
@@ -653,7 +645,7 @@ pub fn parse_kicad_pcb_str(
     let mut zones: Vec<ZoneOutline> = Vec::with_capacity(raw_zone_outlines.len());
     for rz in raw_zone_outlines {
         let outline = Polygon::new(rz.pts.into_iter().map(&map_pt).collect());
-        if outline.vertices.len() < 3 || outline.twice_signed_area_i128() == 0 {
+        if outline.is_degenerate() {
             warnings.push(format!(
                 "dropped degenerate zone outline on {} for {} (vertices: {})",
                 rz.layer,
@@ -718,7 +710,6 @@ pub fn parse_kicad_pcb_str(
         &tracks,
         &vias,
         &mut nets,
-        &net_name_map,
         &mut warnings,
     );
 

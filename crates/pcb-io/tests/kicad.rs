@@ -1056,3 +1056,62 @@ fn warns_on_oversized_plated_tht_drill_while_passing_validation() {
         loaded.warnings
     );
 }
+
+#[test]
+fn kicad_pro_edge_cases_min_via_diam_without_drill_named_only_and_annular_override() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "PWR")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (segment (start 2 5) (end 18 5) (width 0.1) (layer "F.Cu") (net 1))
+    )
+    "#;
+
+    // 1. min_via_diameter <= default via_drill (0.30 mm) with min_through_hole_diameter omitted
+    //    must clamp min_via_drill below min_via_diameter and pass Board::validate().
+    let pro_small_via = r#"{"board":{"design_settings":{"rules":{"min_via_diameter":0.25}}}}"#;
+    let loaded_small =
+        parse_kicad_pcb_str(pcb, Some(pro_small_via), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(
+        loaded_small.board.rules.min_via_diameter,
+        Some(Nm::from_mm(0.25))
+    );
+    assert!(
+        loaded_small.board.rules.effective_min_via_drill()
+            < loaded_small.board.rules.effective_min_via_diameter()
+    );
+
+    // 2. Named-netclass-only `.kicad_pro` marks RuleSource::KicadPro so copper inference
+    //    does not overwrite global rules.
+    let pro_named_only = r#"{
+        "net_settings": {
+            "classes": [{ "name": "Power", "track_width": 0.5 }],
+            "netclass_assignments": { "PWR": ["Power"] }
+        }
+    }"#;
+    let loaded_named =
+        parse_kicad_pcb_str(pcb, Some(pro_named_only), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded_named.metadata.rule_source, RuleSource::KicadPro);
+    assert_eq!(loaded_named.board.rules.trace_width, Nm::from_um(250));
+    assert_eq!(
+        loaded_named.board.nets[0].trace_width,
+        Some(Nm::from_mm(0.5))
+    );
+
+    // 3. Overriding min_via_annular_ring above (via_diameter - via_drill)/2 raises via_diameter
+    //    so Board::validate() passes cleanly.
+    let mut opts = KicadLoadOptions::default();
+    opts.rules_override.min_via_annular_ring = Some(Nm::from_mm(0.25));
+    let loaded_ar = parse_kicad_pcb_str(pcb, None, &opts).unwrap();
+    assert_eq!(
+        loaded_ar.board.rules.min_via_annular_ring,
+        Some(Nm::from_mm(0.25))
+    );
+    assert!(loaded_ar.board.rules.via_diameter >= Nm::from_mm(0.8));
+}

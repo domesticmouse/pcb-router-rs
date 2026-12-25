@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use pcb_core::{DesignRules, Layer, Net, NetId, Nm, Track, Via};
+use pcb_core::{DesignRules, Layer, Net, Nm, Track, Via};
 use serde::Deserialize;
 
 use crate::sexpr::{SExpr, find_child_in};
@@ -97,7 +97,6 @@ pub(super) fn resolve_design_rules(
     tracks: &[Track],
     vias: &[Via],
     nets: &mut [Net],
-    net_name_map: &HashMap<String, NetId>,
     warnings: &mut Vec<String>,
 ) -> (DesignRules, RuleSource) {
     let mut rules = DesignRules::default();
@@ -151,7 +150,7 @@ pub(super) fn resolve_design_rules(
     if let Some(pro_str) = kicad_pro_json {
         match serde_json::from_str::<KicadPro>(pro_str) {
             Ok(pro) => {
-                if apply_kicad_pro_rules(&pro, &mut rules, nets, net_name_map) {
+                if apply_kicad_pro_rules(&pro, &mut rules, nets) {
                     source = RuleSource::KicadPro;
                 }
             }
@@ -209,80 +208,46 @@ pub(super) fn resolve_design_rules(
 
     // 4. Explicit user overrides (e.g., from manifest.json).
     let mut has_override = false;
-    if let Some(w) = overrides.trace_width {
-        rules.trace_width = w;
-        if overrides.min_trace_width.is_none()
-            && let Some(min_w) = rules.min_trace_width
-            && min_w > w
-        {
-            rules.min_trace_width = Some(w);
-        }
-        has_override = true;
-    }
-    if let Some(c) = overrides.clearance {
-        rules.clearance = c;
-        if overrides.min_clearance.is_none()
-            && let Some(min_c) = rules.min_clearance
-            && min_c > c
-        {
-            rules.min_clearance = Some(c);
-        }
-        has_override = true;
-    }
-    if let Some(vd) = overrides.via_diameter {
-        rules.via_diameter = vd;
-        if overrides.min_via_diameter.is_none()
-            && let Some(min_vd) = rules.min_via_diameter
-            && min_vd > vd
-        {
-            rules.min_via_diameter = Some(vd);
-        }
-        has_override = true;
-    }
-    if let Some(vdr) = overrides.via_drill {
-        rules.via_drill = vdr;
-        if overrides.min_via_drill.is_none()
-            && let Some(min_vdr) = rules.min_via_drill
-            && min_vdr > vdr
-        {
-            rules.min_via_drill = Some(vdr);
-        }
-        has_override = true;
-    }
+    apply_target_and_floor(
+        overrides.trace_width,
+        overrides.min_trace_width,
+        &mut rules.trace_width,
+        &mut rules.min_trace_width,
+        &mut has_override,
+    );
+    apply_target_and_floor(
+        overrides.clearance,
+        overrides.min_clearance,
+        &mut rules.clearance,
+        &mut rules.min_clearance,
+        &mut has_override,
+    );
+    apply_target_and_floor(
+        overrides.via_diameter,
+        overrides.min_via_diameter,
+        &mut rules.via_diameter,
+        &mut rules.min_via_diameter,
+        &mut has_override,
+    );
+    apply_target_and_floor(
+        overrides.via_drill,
+        overrides.min_via_drill,
+        &mut rules.via_drill,
+        &mut rules.min_via_drill,
+        &mut has_override,
+    );
     if let Some(ec) = overrides.edge_clearance {
         rules.edge_clearance = ec;
         has_override = true;
     }
-    if let Some(min_w) = overrides.min_trace_width {
-        rules.min_trace_width = Some(min_w);
-        if rules.trace_width < min_w {
-            rules.trace_width = min_w;
-        }
-        has_override = true;
-    }
-    if let Some(min_c) = overrides.min_clearance {
-        rules.min_clearance = Some(min_c);
-        if rules.clearance < min_c {
-            rules.clearance = min_c;
-        }
-        has_override = true;
-    }
-    if let Some(min_vd) = overrides.min_via_diameter {
-        rules.min_via_diameter = Some(min_vd);
-        if rules.via_diameter < min_vd {
-            rules.via_diameter = min_vd;
-        }
-        has_override = true;
-    }
-    if let Some(min_vdr) = overrides.min_via_drill {
-        rules.min_via_drill = Some(min_vdr);
-        if rules.via_drill < min_vdr {
-            rules.via_drill = min_vdr;
-        }
-        has_override = true;
-    }
     if let Some(min_ar) = overrides.min_via_annular_ring {
         rules.min_via_annular_ring = Some(min_ar);
+        if overrides.via_diameter.is_none() {
+            let min_diam = Nm(rules.via_drill.0 + 2 * min_ar.0);
+            if rules.via_diameter < min_diam {
+                rules.via_diameter = min_diam;
+            }
+        }
         has_override = true;
     }
     if let Some(vip) = overrides.allow_via_in_pad {
@@ -297,7 +262,8 @@ pub(super) fn resolve_design_rules(
         source = RuleSource::Override;
     }
 
-    // Keep via drill strictly smaller than via diameter so Board::validate() always passes.
+    // Keep via drill strictly smaller than via diameter (both targets and effective floors)
+    // so Board::validate() always passes on real-world boards.
     if rules.via_drill >= rules.via_diameter {
         rules.via_drill = Nm((rules.via_diameter.0 / 2).max(10_000));
         if let Some(min_vdr) = rules.min_via_drill
@@ -306,10 +272,9 @@ pub(super) fn resolve_design_rules(
             rules.min_via_drill = Some(rules.via_drill);
         }
     }
-    if let (Some(min_vd), Some(min_vdr)) = (rules.min_via_diameter, rules.min_via_drill)
-        && min_vdr >= min_vd
-    {
-        rules.min_via_drill = Some(Nm((min_vd.0 / 2).max(10_000)));
+    let eff_min_vd = rules.effective_min_via_diameter();
+    if rules.effective_min_via_drill() >= eff_min_vd {
+        rules.min_via_drill = Some(Nm((eff_min_vd.0 / 2).max(10_000)));
     }
     // Clamp imported annular ring floor if target via overrides narrowed the target annular ring.
     if (overrides.via_diameter.is_some() || overrides.via_drill.is_some())
@@ -325,6 +290,32 @@ pub(super) fn resolve_design_rules(
     (rules, source)
 }
 
+fn apply_target_and_floor(
+    target_ov: Option<Nm>,
+    floor_ov: Option<Nm>,
+    target: &mut Nm,
+    floor: &mut Option<Nm>,
+    has_override: &mut bool,
+) {
+    if let Some(t) = target_ov {
+        *target = t;
+        if floor_ov.is_none()
+            && let Some(f) = *floor
+            && f > t
+        {
+            *floor = Some(t);
+        }
+        *has_override = true;
+    }
+    if let Some(f) = floor_ov {
+        *floor = Some(f);
+        if *target < f {
+            *target = f;
+        }
+        *has_override = true;
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ParsedNetClass {
     priority: i64,
@@ -332,12 +323,7 @@ struct ParsedNetClass {
     clearance: Option<Nm>,
 }
 
-fn apply_kicad_pro_rules(
-    pro: &KicadPro,
-    rules: &mut DesignRules,
-    nets: &mut [Net],
-    _net_name_map: &HashMap<String, NetId>,
-) -> bool {
+fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Net]) -> bool {
     let mut applied = false;
 
     // 1. `board.design_settings.rules` -> hard DRC Floors (+ edge_clearance + KiCad 6.0 via flag).
@@ -496,14 +482,17 @@ fn apply_kicad_pro_rules(
         for net in nets.iter_mut() {
             matched.clear();
             seen.clear();
+            let mut push_class = |cname: &str| {
+                if let Some((k, cls)) = named_classes.get_key_value(cname)
+                    && seen.insert(k.as_str())
+                {
+                    matched.push((k.as_str(), cls));
+                }
+            };
 
             if let Some(k6_classes) = kicad6_net_classes.get(&net.name) {
                 for cname in k6_classes {
-                    if let Some((k, cls)) = named_classes.get_key_value(cname.as_str())
-                        && seen.insert(k.as_str())
-                    {
-                        matched.push((k.as_str(), cls));
-                    }
+                    push_class(cname);
                 }
             }
 
@@ -511,20 +500,10 @@ fn apply_kicad_pro_rules(
                 && let Some(Some(assign)) = assign_map.get(&net.name)
             {
                 match assign {
-                    KicadProNetclassAssignment::Single(cname) => {
-                        if let Some((k, cls)) = named_classes.get_key_value(cname.as_str())
-                            && seen.insert(k.as_str())
-                        {
-                            matched.push((k.as_str(), cls));
-                        }
-                    }
+                    KicadProNetclassAssignment::Single(cname) => push_class(cname),
                     KicadProNetclassAssignment::Multiple(cnames) => {
                         for cname in cnames {
-                            if let Some((k, cls)) = named_classes.get_key_value(cname.as_str())
-                                && seen.insert(k.as_str())
-                            {
-                                matched.push((k.as_str(), cls));
-                            }
+                            push_class(cname);
                         }
                     }
                 }
@@ -535,10 +514,8 @@ fn apply_kicad_pro_rules(
                     if let (Some(pattern_str), Some(cname)) =
                         (pat.pattern.as_deref(), pat.netclass.as_deref())
                         && glob_match(pattern_str, &net.name)
-                        && let Some((k, cls)) = named_classes.get_key_value(cname)
-                        && seen.insert(k.as_str())
                     {
-                        matched.push((k.as_str(), cls));
+                        push_class(cname);
                     }
                 }
             }
@@ -562,6 +539,7 @@ fn apply_kicad_pro_rules(
                 }
                 net.trace_width = eff_tw;
                 net.clearance = eff_clr;
+                applied = true;
             }
         }
     }

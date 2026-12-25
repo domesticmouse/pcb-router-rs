@@ -148,6 +148,17 @@ impl PadShape {
         }
     }
 
+    /// Largest unrotated copper dimension (`diameter` for circles, `max(width, height)` otherwise).
+    #[inline]
+    pub fn max_extent(&self) -> Nm {
+        match *self {
+            Self::Circle { diameter } => diameter,
+            Self::Rect { width, height }
+            | Self::Oval { width, height }
+            | Self::RoundRect { width, height, .. } => width.max(height),
+        }
+    }
+
     /// Approximate outer radius (used for fast bounding checks).
     pub fn bounding_radius_nm(&self) -> f64 {
         match *self {
@@ -258,7 +269,7 @@ pub struct Keepout {
     pub restrictions: KeepoutRestrictions,
 }
 
-/// A copper pour / plane **Zone Outline** definition on a board (unfilled outline + rules).
+/// A **Zone Outline** definition on a board (unfilled boundary and clearance rules).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneOutline {
     /// Electrical net assigned to this **Zone Outline**.
@@ -806,11 +817,14 @@ impl Board {
     ///   and non-zero exact `i128` shoelace area; `outline` encloses
     ///   `outline_polygon.bbox()`, and each `keepout.rect` has positive dimensions
     ///   and encloses its `keepout.polygon.bbox()`.
-    /// - **Design rules & per-net overrides**: positive `trace_width`,
-    ///   `via_diameter`, and `via_drill` with `via_drill < via_diameter`;
-    ///   non-negative `clearance` and `edge_clearance`; unique `NetId`s with
-    ///   positive optional `trace_width` and non-negative optional `clearance`
-    ///   (neckdown overrides smaller than global defaults are permitted).
+    /// - **Design rules & per-net overrides**: positive **Routing Targets**
+    ///   (`trace_width`, `via_diameter`, `via_drill` with `via_drill < via_diameter`),
+    ///   non-negative `clearance` and `edge_clearance`, **DRC Floors** satisfying
+    ///   `min_* <= target` (permitting `0` for `min_trace_width`, `min_clearance`,
+    ///   and `min_via_annular_ring`), `effective_min_via_drill() < effective_min_via_diameter()`,
+    ///   and `(via_diameter - via_drill) / 2 >= effective_min_via_annular_ring()`;
+    ///   unique `NetId`s with positive optional `trace_width`, non-negative optional
+    ///   `min_trace_width <= net_target`, and non-negative optional `clearance`.
     /// - **Pads**: unique `PadId`s, valid `net` and non-empty `layers` references,
     ///   positive shape dimensions (with `0 <= corner_radius <= min(w, h) / 2` for
     ///   `RoundRect`), positive optional `drill` (allowing NPTH `drill == diameter`),
@@ -1169,7 +1183,7 @@ fn validate_polygon(
     poly: &Polygon,
     subject: impl FnOnce() -> String,
 ) -> Result<(), BoardValidationError> {
-    if poly.vertices.len() < 3 || poly.twice_signed_area_i128() == 0 {
+    if poly.is_degenerate() {
         return Err(BoardValidationError::DegeneratePolygon {
             subject: subject(),
             vertex_count: poly.vertices.len(),

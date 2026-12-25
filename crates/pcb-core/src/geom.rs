@@ -257,6 +257,12 @@ impl Polygon {
         self.vertices.len() >= 3
     }
 
+    /// Returns `true` when the polygon has fewer than 3 vertices or zero exact shoelace area.
+    #[inline]
+    pub fn is_degenerate(&self) -> bool {
+        self.vertices.len() < 3 || self.twice_signed_area_i128() == 0
+    }
+
     /// Axis-aligned bounding rectangle of all vertices, or `None` if empty.
     pub fn bbox(&self) -> Option<Rect> {
         let first = *self.vertices.first()?;

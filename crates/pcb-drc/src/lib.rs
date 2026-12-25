@@ -74,7 +74,7 @@ pub enum ViolationKind {
     BoardEdge {
         /// Measured **Signed Board Margin** in nanometers.
         actual_nm: i64,
-        /// Required minimum board-edge clearance in nanometers.
+        /// Required minimum **Signed Board Margin** in nanometers.
         required_nm: i64,
         /// Copper layer of the violating feature.
         layer: LayerId,

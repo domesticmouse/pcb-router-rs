@@ -55,12 +55,7 @@ impl NetIndex {
         let mut trace_widths = Vec::with_capacity(n);
         let mut clearances = Vec::with_capacity(n);
         for net in &board.nets {
-            trace_widths.push(
-                net.min_trace_width
-                    .or(board.rules.min_trace_width)
-                    .or(net.trace_width)
-                    .unwrap_or(board.rules.trace_width),
-            );
+            trace_widths.push(board.effective_min_trace_width(net.id));
             clearances.push(
                 net.clearance
                     .unwrap_or(board.rules.clearance)
