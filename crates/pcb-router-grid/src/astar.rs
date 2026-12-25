@@ -175,7 +175,7 @@ fn history_increment(iter: u32) -> u32 {
 }
 
 impl<'a> GridEngine<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn collect_route_conflicts(
         geom: GridGeom,
         occ_track: &[u16],
@@ -392,7 +392,7 @@ impl<'a> GridEngine<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn route_net_components(
         &mut self,
         net_id: NetId,
@@ -543,7 +543,7 @@ impl<'a> GridEngine<'a> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn resolve_component_entries(
         &self,
         net_id: NetId,
@@ -762,7 +762,7 @@ impl<'a> GridEngine<'a> {
             .is_break()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn astar_search_to_tree(
         &mut self,
         sources: &[usize],

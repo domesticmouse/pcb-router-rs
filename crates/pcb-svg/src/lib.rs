@@ -1,3 +1,7 @@
+//! Standalone SVG visualizer for PCB boards, routed copper layers, debug overlays, and DRC violations.
+
+#![warn(missing_docs)]
+
 use std::fmt::Write as _;
 
 use pcb_core::{

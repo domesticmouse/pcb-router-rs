@@ -1,3 +1,7 @@
+//! Octilinear multi-layer grid A\* PCB router with PathFinder negotiated congestion.
+
+#![warn(missing_docs)]
+
 mod astar;
 mod emit;
 mod grid;
@@ -48,10 +52,12 @@ impl Default for GridConfig {
 /// Multi-layer octilinear grid A\* PCB router using PathFinder negotiated congestion.
 #[derive(Clone, Debug, Default)]
 pub struct GridRouter {
+    /// Grid spacing, PathFinder iteration cap, and routing cost weights.
     pub config: GridConfig,
 }
 
 impl GridRouter {
+    /// Create a new [`GridRouter`] with the given [`GridConfig`].
     pub fn new(config: GridConfig) -> Self {
         Self { config }
     }
