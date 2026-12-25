@@ -261,7 +261,8 @@ pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
     report
 }
 
-fn escape_html(s: &str) -> String {
+/// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) for safe text and attribute embedding.
+pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -774,6 +775,21 @@ mod tests {
             report.is_clean(),
             "expected clean DRC on custom stackup, got: {:?}",
             report.violations
+        );
+    }
+
+    #[test]
+    fn escape_html_escapes_special_chars_and_preserves_plain_text() {
+        assert_eq!(escape_html(""), "");
+        assert_eq!(escape_html("pcb-router-rs 123"), "pcb-router-rs 123");
+        assert_eq!(escape_html("&"), "&amp;");
+        assert_eq!(escape_html("<"), "&lt;");
+        assert_eq!(escape_html(">"), "&gt;");
+        assert_eq!(escape_html("\""), "&quot;");
+        assert_eq!(escape_html("'"), "&#39;");
+        assert_eq!(
+            escape_html(r#"<a title="a&b">'x'</a>"#),
+            "&lt;a title=&quot;a&amp;b&quot;&gt;&#39;x&#39;&lt;/a&gt;"
         );
     }
 }

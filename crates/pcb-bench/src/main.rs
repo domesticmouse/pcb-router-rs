@@ -8,8 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pcb_core::Router;
 use pcb_harness::{
     FixtureStatus, FixtureSuiteReport, HarnessConfig, KicadFixture, NaiveStraightRouter, Scenario,
-    SuiteReport, default_fixtures_dir, format_heap_bytes, load_kicad_fixtures_filtered,
-    run_kicad_suite, run_suite, sanitize_path_segment, scenarios, write_reference_svg,
+    SuiteReport, default_fixtures_dir, escape_html, format_heap_bytes,
+    load_kicad_fixtures_filtered, run_kicad_suite, run_suite, sanitize_path_segment, scenarios,
+    write_reference_svg,
 };
 use pcb_router_grid::GridRouter;
 use pcb_svg::{LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, SvgOptions};
@@ -244,21 +245,6 @@ fn registered_engines() -> Vec<RegisteredEngine> {
             is_baseline: true,
         },
     ]
-}
-
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn escape_json(s: &str) -> String {
@@ -1564,21 +1550,6 @@ mod tests {
 
         // Typical recent timestamp
         assert_eq!(format_unix_timestamp(1_776_262_929), "2026-04-15T14:22:09Z");
-    }
-
-    #[test]
-    fn escape_html_escapes_special_chars_and_preserves_plain_text() {
-        assert_eq!(escape_html(""), "");
-        assert_eq!(escape_html("pcb-router-rs 123"), "pcb-router-rs 123");
-        assert_eq!(escape_html("&"), "&amp;");
-        assert_eq!(escape_html("<"), "&lt;");
-        assert_eq!(escape_html(">"), "&gt;");
-        assert_eq!(escape_html("\""), "&quot;");
-        assert_eq!(escape_html("'"), "&#39;");
-        assert_eq!(
-            escape_html(r#"<a title="a&b">'x'</a>"#),
-            "&lt;a title=&quot;a&amp;b&quot;&gt;&#39;x&#39;&lt;/a&gt;"
-        );
     }
 
     #[test]

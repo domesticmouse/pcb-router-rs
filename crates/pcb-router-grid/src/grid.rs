@@ -986,7 +986,7 @@ impl<'a> GridEngine<'a> {
 /// Expand a routed net's track cells, diagonal edges, vias, and off-grid pad stubs through
 /// `table` (and continuous stub clearance bounds `stub_radii = (in_tt, out_tt, in_tv, out_tv)`)
 /// into sorted, deduplicated `stamped_*` cell lists.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn collect_route_halo_cells(
     geom: GridGeom,
     route: &NetRoute,

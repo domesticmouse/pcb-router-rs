@@ -20,7 +20,17 @@ repository = "https://github.com/domesticmouse/pcb-router-rs"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
-all = "warn"
+all = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+clone_on_ref_ptr = "warn"
+lossy_float_literal = "warn"
+inefficient_to_string = "warn"
+manual_assert = "warn"
+explicit_iter_loop = "warn"
+semicolon_if_nothing_returned = "warn"
 
 [profile.mutants]
 inherits = "test"
