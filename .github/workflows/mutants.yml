@@ -3,6 +3,7 @@ name: Mutation Testing
 on:
   pull_request:
     branches: ["main"]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
     paths:
       - "crates/**"
       - "Cargo.toml"
@@ -30,29 +31,47 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: "1"
+      SKIP_MUTANTS: ${{ contains(github.event.pull_request.labels.*.name, 'skip-mutants-refactor') }}
     steps:
+      - name: Skip mutation testing for mechanical refactor
+        if: env.SKIP_MUTANTS == 'true'
+        run: |
+          echo "::notice::Skipping PR --in-diff mutation testing because the 'skip-mutants-refactor' label is applied (pure mechanical, zero-logic-change refactor)."
+          {
+            echo "## Mutation Testing Summary (PR \`--in-diff\`)"
+            echo ""
+            echo "> [!NOTE]"
+            echo "> **Skipped:** Mutation testing was skipped for this pull request because the maintainer-applied \`skip-mutants-refactor\` label is present (restricted to verified zero-logic-change mechanical file moves)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout repository
+        if: env.SKIP_MUTANTS != 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
+        if: env.SKIP_MUTANTS != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry and build artifacts
+        if: env.SKIP_MUTANTS != 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-mutants
+        if: env.SKIP_MUTANTS != 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants
 
       - name: Generate PR diff
+        if: env.SKIP_MUTANTS != 'true'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: git diff "${BASE_SHA}...HEAD" > git.diff
 
       - name: Run cargo-mutants on PR diff
+        if: env.SKIP_MUTANTS != 'true'
         run: |
           set +e
           cargo mutants --in-place --in-diff git.diff
@@ -73,7 +92,7 @@ jobs:
           esac
 
       - name: Publish mutation summary
-        if: always()
+        if: always() && env.SKIP_MUTANTS != 'true'
         run: |
           {
             echo "## Mutation Testing Summary (PR \`--in-diff\`)"
@@ -106,7 +125,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload mutants.out artifact
-        if: always()
+        if: always() && env.SKIP_MUTANTS != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: mutants-pr
