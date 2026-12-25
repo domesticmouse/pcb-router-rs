@@ -27,6 +27,9 @@ jobs:
   mutants-pr:
     name: PR diff mutants
     if: github.event_name == 'pull_request'
+    concurrency:
+      group: mutants-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
