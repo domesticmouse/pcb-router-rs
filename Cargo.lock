@@ -68,6 +68,7 @@ version = "0.1.0"
 dependencies = [
  "pcb-core",
  "pcb-harness",
+ "pcb-pour",
  "pcb-router-grid",
  "pcb-svg",
  "serde",

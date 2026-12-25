@@ -259,9 +259,10 @@ impl FixtureSuiteReport {
             {
                 let _ = write!(
                     pour_str,
-                    "  [sig={:.2}mm pour={:.2}mm stitch={} zones={} dead={} warn={}]",
+                    "  [sig={:.2}mm pour={:.2}mm sig_vias={} stitch={} zones={} dead={} warn={}]",
                     o.drc.metrics.signal_wirelength_mm,
                     o.drc.metrics.poured_net_wirelength_mm,
+                    o.drc.metrics.signal_via_count,
                     o.drc.metrics.stitching_via_count,
                     o.drc.metrics.zone_count,
                     o.drc.metrics.dead_copper_islands,
@@ -455,6 +456,7 @@ pub fn load_kicad_fixtures_filtered(
             .cloned()
             .unwrap_or_else(|| FixtureExpectation {
                 expect_pass: manifest.default_expect_pass,
+                max_drc_warnings: manifest.default_max_drc_warnings,
                 ..Default::default()
             });
 
@@ -666,6 +668,7 @@ pub fn assert_kicad_fixtures<R: Router + ?Sized>(router: &R) -> FixtureSuiteRepo
 #[derive(Default)]
 struct FixtureManifest {
     default_expect_pass: bool,
+    default_max_drc_warnings: Option<usize>,
     entries: BTreeMap<String, FixtureExpectation>,
 }
 
@@ -681,6 +684,8 @@ struct RawFixtureManifest {
 struct RawManifestDefaults {
     #[serde(default)]
     expect_pass: bool,
+    #[serde(default)]
+    max_drc_warnings: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -742,6 +747,7 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
         .map_err(|e| format!("failed to parse {}: {e}", manifest_path.display()))?;
 
     let default_expect_pass = raw.defaults.expect_pass;
+    let default_max_drc_warnings = raw.defaults.max_drc_warnings;
     let mut entries = BTreeMap::new();
     for (key, val) in raw.fixtures {
         let mut exp = FixtureExpectation {
@@ -750,7 +756,7 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
             max_wirelength_ratio: val.max_wirelength_ratio,
             max_via_delta: val.max_via_delta.map(|v| v.round() as isize),
             max_elapsed_ms: val.max_elapsed_ms,
-            max_drc_warnings: val.max_drc_warnings,
+            max_drc_warnings: val.max_drc_warnings.or(default_max_drc_warnings),
             load_options: KicadLoadOptions {
                 ignore_nets: val.ignore_nets,
                 ..KicadLoadOptions::default()
@@ -779,6 +785,7 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
 
     Ok(FixtureManifest {
         default_expect_pass,
+        default_max_drc_warnings,
         entries,
     })
 }

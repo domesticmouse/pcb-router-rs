@@ -1,53 +1,84 @@
 {
   "defaults": {
-    "expect_pass": false
+    "expect_pass": false,
+    "max_drc_warnings": 0
   },
   "fixtures": {
     "sample_breakout": {
       "description": "Starter KiCad 8 smoke fixture (arc-corner Edge.Cuts, cutout, keepout, crossing signal pair, B.Cu GND pour)",
-      "expect_pass": true
+      "expect_pass": true,
+      "max_wirelength_ratio": 1.45,
+      "max_via_delta": 0,
+      "max_elapsed_ms": 2000
     },
     "EnvelopeFollower": {
       "description": "KiCad 10 Eurorack Envelope Follower (2-layer, 30.0x108.0mm, 62 footprints, 36 nets, oval drills, footprint keepouts)",
-      "expect_pass": true
+      "expect_pass": true,
+      "max_wirelength_ratio": 1.05,
+      "max_via_delta": 0,
+      "max_elapsed_ms": 8000
     },
     "combined_unit": {
       "description": "KiCad 10 Konstruct-8 Combined Unit 54 HP (4-layer, 270.0x108.0mm, 564 footprints, 312 nets, arcs, teardrops, keepouts)",
-      "expect_pass": true
+      "expect_pass": true,
+      "max_wirelength_ratio": 1.05,
+      "max_via_delta": -400,
+      "max_elapsed_ms": 600000
     },
     "drum_sequencer": {
       "description": "KiCad 10 Konstruct-8 Sequencer (2-layer, 170.4x108.0mm, 264 footprints, 188 nets, arcs, teardrop zones, keepouts)",
       "expect_pass": true,
+      "max_wirelength_ratio": 0.98,
+      "max_via_delta": -120,
+      "max_elapsed_ms": 180000,
       "rules": {
         "edge_clearance_mm": 0.4
       }
     },
     "drum_sequencer_riser": {
       "description": "KiCad 10 Konstruct-8 Sequencer MX Riser (2-layer, 97.8x27.6mm, 10 footprints, 11 nets, arcs, NPTH, keepout)",
-      "expect_pass": true
+      "expect_pass": true,
+      "max_wirelength_ratio": 1.15,
+      "max_via_delta": -5,
+      "max_elapsed_ms": 1000
     },
     "fm_drum": {
       "description": "KiCad 10 Konstruct-8 FM Drum (2-layer, 78.9x108.0mm, 163 footprints, 93 nets, arcs, teardrops, keepouts)",
-      "expect_pass": true
+      "expect_pass": true,
+      "max_wirelength_ratio": 1.05,
+      "max_via_delta": -30,
+      "max_elapsed_ms": 35000
     },
     "hi_hat": {
       "description": "KiCad 10 Konstruct-8 Hi-Hat (2-layer, 38.3x108.0mm, 126 footprints, 70 nets, arcs, teardrops, keepouts)",
       "expect_pass": true,
+      "max_wirelength_ratio": 0.98,
+      "max_via_delta": -20,
+      "max_elapsed_ms": 40000,
       "rules": {
         "edge_clearance_mm": 0.4
       }
     },
     "kick_drum": {
       "description": "KiCad 10 Konstruct-8 Kick Drum (2-layer, 48.5x108.0mm, 99 footprints, 52 nets, arcs, teardrops, keepouts)",
-      "expect_pass": true
+      "expect_pass": true,
+      "max_wirelength_ratio": 1.10,
+      "max_via_delta": -10,
+      "max_elapsed_ms": 20000
     },
     "output_mixer_2": {
       "description": "KiCad 10 Konstruct-8 Output Mixer 2 (2-layer, 58.6x108.0mm, 92 footprints, 52 nets, arcs, teardrops, keepouts)",
-      "expect_pass": true
+      "expect_pass": true,
+      "max_wirelength_ratio": 1.05,
+      "max_via_delta": -40,
+      "max_elapsed_ms": 25000
     },
     "snare_drum": {
       "description": "KiCad 10 Konstruct-8 Snare Drum (2-layer, 48.5x108.0mm, 118 footprints, 64 nets, arcs, teardrops, keepouts)",
-      "expect_pass": true
+      "expect_pass": true,
+      "max_wirelength_ratio": 1.02,
+      "max_via_delta": -25,
+      "max_elapsed_ms": 30000
     }
   }
 }

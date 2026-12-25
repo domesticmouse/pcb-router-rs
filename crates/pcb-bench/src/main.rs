@@ -12,11 +12,12 @@ use pcb_harness::{
     load_kicad_fixtures_filtered, run_kicad_suite, run_suite, sanitize_path_segment, scenarios,
     write_reference_svg,
 };
+use pcb_pour::{EmiStitchingConfig, PourPipeline, PourPipelineConfig};
 use pcb_router_grid::GridRouter;
 use pcb_svg::{LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, SvgOptions};
 use serde::Serialize;
 
-const USAGE: &str = "Usage: pcb-bench [--out DIR] [--fixtures DIR | --no-fixtures] [--fixture ID]... [--no-scenarios] [--no-svg] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]";
+const USAGE: &str = "Usage: pcb-bench [--out DIR] [--fixtures DIR | --no-fixtures] [--fixture ID]... [--no-scenarios] [--no-svg] [--no-pour] [--emi-stitch] [--pour-config PATH] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]";
 
 #[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
@@ -25,6 +26,9 @@ struct CliArgs {
     fixture_filters: Vec<String>,
     run_scenarios: bool,
     write_svgs: bool,
+    no_pour: bool,
+    emi_stitch: bool,
+    pour_config: Option<PathBuf>,
     commit: String,
     git_ref: String,
     repo: String,
@@ -56,6 +60,9 @@ where
     let mut fixture_filters = Vec::new();
     let mut run_scenarios = true;
     let mut write_svgs = true;
+    let mut no_pour = false;
+    let mut emi_stitch = false;
+    let mut pour_config = None;
     let mut commit = String::new();
     let mut git_ref = String::new();
     let mut repo = String::new();
@@ -89,6 +96,22 @@ where
             "--no-svg" => {
                 write_svgs = false;
             }
+            "--no-pour" => {
+                no_pour = true;
+            }
+            "--emi-stitch" => {
+                emi_stitch = true;
+            }
+            "--pour-config" => {
+                let val = args
+                    .next()
+                    .ok_or("--pour-config requires a JSON file path")?;
+                let path = val.as_ref();
+                if path.is_empty() {
+                    return Err("--pour-config requires a non-empty JSON file path".to_string());
+                }
+                pour_config = Some(PathBuf::from(path));
+            }
             "--commit" => {
                 commit = args
                     .next()
@@ -120,6 +143,9 @@ where
                     fixture_filters,
                     run_scenarios,
                     write_svgs,
+                    no_pour,
+                    emi_stitch,
+                    pour_config,
                     commit,
                     git_ref,
                     repo,
@@ -134,6 +160,12 @@ where
     if fixtures_dir.is_none() && !fixture_filters.is_empty() {
         return Err("--fixture cannot be used with --no-fixtures".to_string());
     }
+    if no_pour && emi_stitch {
+        return Err("--emi-stitch cannot be used with --no-pour".to_string());
+    }
+    if no_pour && pour_config.is_some() {
+        return Err("--pour-config cannot be used with --no-pour".to_string());
+    }
 
     Ok(CliArgs {
         out_dir,
@@ -141,6 +173,9 @@ where
         fixture_filters,
         run_scenarios,
         write_svgs,
+        no_pour,
+        emi_stitch,
+        pour_config,
         commit,
         git_ref,
         repo,
@@ -231,15 +266,43 @@ fn format_utc_timestamp() -> String {
     format_unix_timestamp(secs)
 }
 
+/// Load the effective [`PourPipelineConfig`] from CLI flags (`None` when `--no-pour` is set).
+fn load_pour_config(args: &CliArgs) -> Result<Option<PourPipelineConfig>, String> {
+    if args.no_pour {
+        return Ok(None);
+    }
+    let mut cfg = match &args.pour_config {
+        Some(path) => {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read --pour-config {}: {e}", path.display()))?;
+            serde_json::from_str::<PourPipelineConfig>(&raw)
+                .map_err(|e| format!("failed to parse --pour-config {}: {e}", path.display()))?
+        }
+        None => PourPipelineConfig::default(),
+    };
+    if args.emi_stitch {
+        cfg.emi = EmiStitchingConfig::recommended();
+    }
+    Ok(Some(cfg))
+}
+
 /// Register every routing engine to benchmark and compare on the evidence site.
 /// Add future crates (e.g. `pcb-router-shape`, `pcb-router-topo`) here.
-fn registered_engines() -> Vec<RegisteredEngine> {
-    vec![
-        RegisteredEngine {
-            router: Box::new(GridRouter::default()),
-            tagline: "Multi-layer octilinear A* with PathFinder negotiated congestion & dog-bone via fanout",
+fn registered_engines(pour_config: Option<PourPipelineConfig>) -> Vec<RegisteredEngine> {
+    let primary = match pour_config {
+        Some(cfg) => RegisteredEngine {
+            router: Box::new(PourPipeline::with_config(GridRouter::default(), cfg)),
+            tagline: "Multi-layer octilinear A* with PathFinder negotiated congestion, Plane Fanout & copper pour pipeline",
             is_baseline: false,
         },
+        None => RegisteredEngine {
+            router: Box::new(GridRouter::default()),
+            tagline: "Multi-layer octilinear A* with PathFinder negotiated congestion & dog-bone via fanout (un-poured)",
+            is_baseline: false,
+        },
+    };
+    vec![
+        primary,
         RegisteredEngine {
             router: Box::new(NaiveStraightRouter),
             tagline: "Unrouted straight-line reference baseline (intentionally triggers keepout/clearance DRC)",
@@ -970,7 +1033,7 @@ fn render_dashboard_html(
                 .report
                 .outcomes
                 .iter()
-                .map(|o| o.drc.violations.len())
+                .map(|o| o.drc.error_count())
                 .sum();
             let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
             let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
@@ -1134,6 +1197,24 @@ fn render_dashboard_html(
                     .estimated_heap_bytes
                     .map(|b| format!(" · heap {}", format_heap_bytes(b)))
                     .unwrap_or_default();
+                let pour_note = if o.drc.metrics.zone_count > 0
+                    || o.drc.metrics.stitching_via_count > 0
+                    || o.drc.metrics.dead_copper_islands > 0
+                    || o.drc.metrics.drc_warnings > 0
+                {
+                    format!(
+                        " · sig/pour {:.2}/{:.2}mm · sig_vias {} · stitch {} · zones {} · dead {} · warn {}",
+                        o.drc.metrics.signal_wirelength_mm,
+                        o.drc.metrics.poured_net_wirelength_mm,
+                        o.drc.metrics.signal_via_count,
+                        o.drc.metrics.stitching_via_count,
+                        o.drc.metrics.zone_count,
+                        o.drc.metrics.dead_copper_islands,
+                        o.drc.metrics.drc_warnings,
+                    )
+                } else {
+                    String::new()
+                };
 
                 let _ = writeln!(
                     html,
@@ -1142,7 +1223,7 @@ fn render_dashboard_html(
             <span>{name}</span>
             <span class="badge {cls}">{txt}</span>
           </div>
-          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm · tracks {tr} · vias {v} · drc {drc} · iters {it} · {ms:.2}ms · drc {drc_ms:.2}ms{heap_note}</div>"#,
+          <div class="card-stats">nets {rn}/{tn} · len {len:.2}mm · tracks {tr} · vias {v} · drc {drc} · iters {it} · {ms:.2}ms · drc {drc_ms:.2}ms{heap_note}{pour_note}</div>"#,
                     slug = escape_html(&run.slug),
                     name = escape_html(&run.report.router_name),
                     rn = o.drc.metrics.routed_nets,
@@ -1150,7 +1231,7 @@ fn render_dashboard_html(
                     len = o.drc.metrics.total_wirelength_mm,
                     tr = o.drc.metrics.track_count,
                     v = o.drc.metrics.via_count,
-                    drc = o.drc.violations.len(),
+                    drc = o.drc.error_count(),
                     it = o.stats.iterations,
                     ms = o.stats.elapsed_ms,
                     drc_ms = o.drc_elapsed_ms,
@@ -1300,9 +1381,10 @@ fn render_dashboard_html(
                 ("badge-warn", "DRC")
             };
             let ref_pour_note = format!(
-                " · sig/pour {:.2}/{:.2}mm · stitch {} · dead {} · warn {}",
+                " · sig/pour {:.2}/{:.2}mm · sig_vias {} · stitch {} · dead {} · warn {}",
                 fx.reference_drc.metrics.signal_wirelength_mm,
                 fx.reference_drc.metrics.poured_net_wirelength_mm,
+                fx.reference_drc.metrics.signal_via_count,
                 fx.reference_drc.metrics.stitching_via_count,
                 fx.reference_drc.metrics.dead_copper_islands,
                 fx.reference_drc.metrics.drc_warnings,
@@ -1396,9 +1478,10 @@ fn render_dashboard_html(
                     || o.drc.metrics.drc_warnings > 0
                 {
                     format!(
-                        " · sig/pour {:.2}/{:.2}mm · stitch {} · zones {} · dead {} · warn {}",
+                        " · sig/pour {:.2}/{:.2}mm · sig_vias {} · stitch {} · zones {} · dead {} · warn {}",
                         o.drc.metrics.signal_wirelength_mm,
                         o.drc.metrics.poured_net_wirelength_mm,
+                        o.drc.metrics.signal_via_count,
                         o.drc.metrics.stitching_via_count,
                         o.drc.metrics.zone_count,
                         o.drc.metrics.dead_copper_islands,
@@ -1538,13 +1621,23 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let pour_config = match load_pour_config(&args) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     if let Err(e) = fs::create_dir_all(&args.out_dir) {
         eprintln!("error: failed to create {}: {e}", args.out_dir.display());
         return ExitCode::FAILURE;
     }
 
     let scenarios_list = if args.run_scenarios {
-        scenarios::all_scenarios()
+        let mut list = scenarios::all_scenarios();
+        list.extend(scenarios::pour_scenarios());
+        list
     } else {
         Vec::new()
     };
@@ -1580,7 +1673,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let engines = registered_engines();
+    let engines = registered_engines(pour_config);
     let mut runs = Vec::with_capacity(engines.len());
     let mut any_non_baseline_failed = false;
 
@@ -1886,5 +1979,159 @@ mod tests {
         assert!(!html.contains("B.Cu (L1)"));
         assert!(!html.contains("In1.Cu (L2)"));
         assert!(!html.contains("In2.Cu (L3)"));
+    }
+
+    #[test]
+    fn parse_args_from_supports_pour_cli_switches_and_rejects_conflicts() {
+        let def = parse_args_from::<[&str; 0], &str>([]).unwrap();
+        assert!(!def.no_pour);
+        assert!(!def.emi_stitch);
+        assert!(def.pour_config.is_none());
+
+        let no_pour = parse_args_from(["--no-pour"]).unwrap();
+        assert!(no_pour.no_pour);
+
+        let emi = parse_args_from(["--emi-stitch"]).unwrap();
+        assert!(emi.emi_stitch);
+
+        let cfg = parse_args_from(["--pour-config", "pour.json"]).unwrap();
+        assert_eq!(cfg.pour_config, Some(PathBuf::from("pour.json")));
+
+        let both = parse_args_from(["--pour-config", "pour.json", "--emi-stitch"]).unwrap();
+        assert!(both.emi_stitch);
+        assert_eq!(both.pour_config, Some(PathBuf::from("pour.json")));
+
+        let missing = parse_args_from(["--pour-config"]).unwrap_err();
+        assert!(missing.contains("--pour-config"));
+
+        let empty = parse_args_from(["--pour-config", ""]).unwrap_err();
+        assert!(empty.contains("non-empty"));
+
+        let conflict_emi = parse_args_from(["--no-pour", "--emi-stitch"]).unwrap_err();
+        assert!(conflict_emi.contains("--no-pour"));
+
+        let conflict_cfg =
+            parse_args_from(["--no-pour", "--pour-config", "pour.json"]).unwrap_err();
+        assert!(conflict_cfg.contains("--no-pour"));
+    }
+
+    #[test]
+    fn load_pour_config_handles_default_emi_stitch_json_and_no_pour() {
+        let no_pour_args = parse_args_from(["--no-pour"]).unwrap();
+        assert!(load_pour_config(&no_pour_args).unwrap().is_none());
+
+        let default_args = parse_args_from::<[&str; 0], &str>([]).unwrap();
+        let default_cfg = load_pour_config(&default_args).unwrap().unwrap();
+        assert_eq!(default_cfg, PourPipelineConfig::default());
+        assert!(!default_cfg.emi.is_enabled());
+
+        let emi_args = parse_args_from(["--emi-stitch"]).unwrap();
+        let emi_cfg = load_pour_config(&emi_args).unwrap().unwrap();
+        assert_eq!(emi_cfg.emi, EmiStitchingConfig::recommended());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pcb-bench-pour-config-test-{}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &tmp,
+            r#"{ "max_recovery_iterations": 5, "emit_debug_overlay": false }"#,
+        )
+        .unwrap();
+        let cfg_args = parse_args_from(["--pour-config", tmp.to_str().unwrap()]).unwrap();
+        let loaded = load_pour_config(&cfg_args).unwrap().unwrap();
+        assert_eq!(loaded.max_recovery_iterations, 5);
+        assert!(!loaded.emit_debug_overlay);
+        assert!(!loaded.emi.is_enabled());
+
+        let cfg_emi_args =
+            parse_args_from(["--pour-config", tmp.to_str().unwrap(), "--emi-stitch"]).unwrap();
+        let loaded_emi = load_pour_config(&cfg_emi_args).unwrap().unwrap();
+        assert_eq!(loaded_emi.max_recovery_iterations, 5);
+        assert_eq!(loaded_emi.emi, EmiStitchingConfig::recommended());
+
+        let _ = fs::remove_file(&tmp);
+
+        let bad_args =
+            parse_args_from(["--pour-config", "/nonexistent/pour_config_129.json"]).unwrap();
+        assert!(load_pour_config(&bad_args).is_err());
+    }
+
+    #[test]
+    fn registered_engines_preserves_slug_and_keeps_naive_baseline_unpoured() {
+        let poured = registered_engines(Some(PourPipelineConfig::default()));
+        assert_eq!(poured.len(), 2);
+        assert_eq!(poured[0].router.name(), "grid-pathfinder");
+        assert!(!poured[0].is_baseline);
+        assert_eq!(poured[1].router.name(), "naive-straight");
+        assert!(poured[1].is_baseline);
+
+        // Verify PourPipeline produces filled zones on a poured scenario while NaiveStraightRouter stays un-poured.
+        let sc = scenarios::single_layer_pour_thermals();
+        let out_grid = poured[0].router.route(&sc.board).unwrap();
+        assert!(!out_grid.solution.zones.is_empty());
+        let out_naive = poured[1].router.route(&sc.board).unwrap();
+        assert!(out_naive.solution.zones.is_empty());
+
+        let unpoured = registered_engines(None);
+        assert_eq!(unpoured[0].router.name(), "grid-pathfinder");
+        let out_grid_nopour = unpoured[0].router.route(&sc.board).unwrap();
+        assert!(out_grid_nopour.solution.zones.is_empty());
+    }
+
+    #[test]
+    fn render_metrics_and_html_surface_poured_board_breakdowns() {
+        let sc = vec![scenarios::two_layer_gnd_stitching()];
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+        };
+        let router = PourPipeline::new(GridRouter::default());
+        let report = run_suite(&router, &sc, &cfg);
+        assert!(report.all_passed());
+        assert!(report.outcomes[0].drc.metrics.zone_count >= 1);
+        assert!(report.outcomes[0].drc.metrics.stitching_via_count >= 1);
+
+        let console = report.summary_table();
+        assert!(console.contains("sig_vias="));
+        assert!(console.contains("stitch="));
+        assert!(console.contains("zones="));
+        assert!(console.contains("dead="));
+        assert!(console.contains("warn="));
+
+        let runs = vec![EngineRun {
+            slug: "grid-pathfinder".into(),
+            tagline: "poured",
+            is_baseline: false,
+            report,
+            fixture_report: FixtureSuiteReport {
+                router_name: "grid-pathfinder".into(),
+                outcomes: Vec::new(),
+            },
+        }];
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+
+        let json_str = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let o = &parsed["engines"][0]["outcomes"][0];
+        assert!(o["signal_wirelength_mm"].is_number());
+        assert!(o["poured_net_wirelength_mm"].is_number());
+        assert!(o["signal_via_count"].is_number());
+        assert!(o["stitching_via_count"].as_u64().unwrap() >= 1);
+        assert!(o["zone_count"].as_u64().unwrap() >= 1);
+        assert_eq!(o["dead_copper_islands"], 0);
+        assert_eq!(o["drc_warnings"], 0);
+
+        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
+        assert!(html.contains("sig/pour "));
+        assert!(html.contains("sig_vias "));
+        assert!(html.contains("stitch "));
+        assert!(html.contains("zones "));
+        assert!(html.contains("dead 0"));
+        assert!(html.contains("warn 0"));
     }
 }
