@@ -1,3 +1,4 @@
+use std::collections::BinaryHeap;
 use std::ops::ControlFlow;
 
 use pcb_core::distance::{
@@ -9,6 +10,7 @@ use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
 use pcb_core::{Board, NetId, Nm, Point, Rect, RouteError, Segment};
 
 use crate::GridConfig;
+use crate::astar::HeapItem;
 use crate::obstacles::PadObstacleGrid;
 
 /// Bit flags packed into [`GridEngine::static_flags`].
@@ -356,19 +358,34 @@ pub(crate) struct GridEngine<'a> {
     /// Present occupancy count for `\` diagonal steps in unit square `sq`.
     pub(crate) occ_diag_bslash: Vec<u16>,
     /// Temporary wide/HV outer-ring stamps recorded for exact rollback on net exit.
-    pub(crate) temp_net_occ_t: Vec<usize>,
-    pub(crate) temp_net_occ_v: Vec<usize>,
-    pub(crate) temp_net_occ_slash: Vec<usize>,
-    pub(crate) temp_net_occ_bslash: Vec<usize>,
+    pub(crate) temp_net_occ_t: Vec<u32>,
+    pub(crate) temp_net_occ_v: Vec<u32>,
+    pub(crate) temp_net_occ_slash: Vec<u32>,
+    pub(crate) temp_net_occ_bslash: Vec<u32>,
+    /// Reusable per-net stamping and congestion scratch buffers (`Vec<u32>`).
+    pub(crate) stamped_t: Vec<u32>,
+    pub(crate) stamped_v: Vec<u32>,
+    pub(crate) stamped_slash: Vec<u32>,
+    pub(crate) stamped_bslash: Vec<u32>,
+    pub(crate) congested_cells: Vec<u32>,
+    pub(crate) congested_diag: Vec<u32>,
     /// Accumulated PathFinder history cost at `idx` (tracks and vias).
     pub(crate) history: Vec<u32>,
     /// Accumulated PathFinder history cost for diagonal steps in unit square `sq`.
     pub(crate) history_diag: Vec<u32>,
+    /// Reusable A* open-set binary heap (`HeapItem` packed to 16 B with `idx: u32`).
+    pub(crate) heap: BinaryHeap<HeapItem>,
     /// Reusable A* scratch buffers (`parent` packed to `u32`, sentinel `u32::MAX`).
     pub(crate) g_score: Vec<u32>,
     pub(crate) parent: Vec<u32>,
     pub(crate) seen_gen: Vec<u32>,
     pub(crate) cur_gen: u32,
+    /// Generation-stamped multi-pin tree membership table (`tree_gen[id] == tree_epoch`).
+    pub(crate) tree_gen: Vec<u32>,
+    pub(crate) tree_epoch: u32,
+    /// Deterministic counter of initial A* heap seeds pushed across `astar_search_to_tree` calls.
+    #[cfg(test)]
+    pub(crate) total_astar_heap_seeds: u64,
 }
 
 impl<'a> GridEngine<'a> {
@@ -501,17 +518,38 @@ impl<'a> GridEngine<'a> {
             temp_net_occ_v: Vec::new(),
             temp_net_occ_slash: Vec::new(),
             temp_net_occ_bslash: Vec::new(),
+            stamped_t: Vec::new(),
+            stamped_v: Vec::new(),
+            stamped_slash: Vec::new(),
+            stamped_bslash: Vec::new(),
+            congested_cells: Vec::new(),
+            congested_diag: Vec::new(),
             history: vec![0; total],
             history_diag: vec![0; total],
+            heap: BinaryHeap::new(),
             g_score: vec![u32::MAX; total],
             parent: vec![u32::MAX; total],
             seen_gen: vec![0; total],
             cur_gen: 0,
+            tree_gen: vec![0; total],
+            tree_epoch: 0,
+            #[cfg(test)]
+            total_astar_heap_seeds: 0,
         };
 
         // Populate static_flags at base `board.rules.trace_width` (not global max_trace_w).
         engine.populate_static_obstacles(board.rules.trace_width, via_d);
         Ok(engine)
+    }
+
+    #[inline]
+    pub(crate) fn next_tree_epoch(&mut self) -> u32 {
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+        if self.tree_epoch == 0 {
+            self.tree_gen.fill(0);
+            self.tree_epoch = 1;
+        }
+        self.tree_epoch
     }
 
     #[inline]
@@ -741,15 +779,23 @@ impl<'a> GridEngine<'a> {
             + self.occ_via.capacity() * std::mem::size_of::<u16>()
             + self.occ_diag_slash.capacity() * std::mem::size_of::<u16>()
             + self.occ_diag_bslash.capacity() * std::mem::size_of::<u16>()
-            + self.temp_net_occ_t.capacity() * std::mem::size_of::<usize>()
-            + self.temp_net_occ_v.capacity() * std::mem::size_of::<usize>()
-            + self.temp_net_occ_slash.capacity() * std::mem::size_of::<usize>()
-            + self.temp_net_occ_bslash.capacity() * std::mem::size_of::<usize>()
+            + self.temp_net_occ_t.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_occ_v.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_occ_slash.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_occ_bslash.capacity() * std::mem::size_of::<u32>()
+            + self.stamped_t.capacity() * std::mem::size_of::<u32>()
+            + self.stamped_v.capacity() * std::mem::size_of::<u32>()
+            + self.stamped_slash.capacity() * std::mem::size_of::<u32>()
+            + self.stamped_bslash.capacity() * std::mem::size_of::<u32>()
+            + self.congested_cells.capacity() * std::mem::size_of::<u32>()
+            + self.congested_diag.capacity() * std::mem::size_of::<u32>()
             + self.history.capacity() * std::mem::size_of::<u32>()
             + self.history_diag.capacity() * std::mem::size_of::<u32>()
+            + self.heap.capacity() * std::mem::size_of::<HeapItem>()
             + self.g_score.capacity() * std::mem::size_of::<u32>()
             + self.parent.capacity() * std::mem::size_of::<u32>()
             + self.seen_gen.capacity() * std::mem::size_of::<u32>()
+            + self.tree_gen.capacity() * std::mem::size_of::<u32>()
     }
 
     #[inline]
@@ -783,65 +829,66 @@ impl<'a> GridEngine<'a> {
             }
         };
 
+        let geom = self.geom;
         let halos = &self.rule_halos[route.rule_idx];
 
-        let mut stamped_t = Vec::new();
-        let mut stamped_v = Vec::new();
-        let mut stamped_slash = Vec::new();
-        let mut stamped_bslash = Vec::new();
+        self.stamped_t.clear();
+        self.stamped_v.clear();
+        self.stamped_slash.clear();
+        self.stamped_bslash.clear();
 
         for &idx in &route.track_cells {
-            let c = self.geom.cell_of(idx);
+            let c = geom.cell_of(idx);
             for &(dx, dy) in &halos.halo_tt {
-                if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                    stamped_t.push(self.geom.idx(nx, ny, c.l));
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    self.stamped_t.push(geom.idx(nx, ny, c.l) as u32);
                 }
             }
             for &(dx, dy) in &halos.halo_tv {
-                if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                    stamped_v.push(self.geom.idx(nx, ny, c.l));
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    self.stamped_v.push(geom.idx(nx, ny, c.l) as u32);
                 }
             }
             for &(dx, dy) in &halos.halo_track_to_slash {
-                if let Some((sx, sy)) = self.geom.offset_diag_xy(c.x, c.y, dx, dy) {
-                    stamped_slash.push(self.geom.idx(sx, sy, c.l));
+                if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
+                    self.stamped_slash.push(geom.idx(sx, sy, c.l) as u32);
                 }
             }
             for &(dx, dy) in &halos.halo_track_to_bslash {
-                if let Some((sx, sy)) = self.geom.offset_diag_xy(c.x, c.y, dx, dy) {
-                    stamped_bslash.push(self.geom.idx(sx, sy, c.l));
+                if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
+                    self.stamped_bslash.push(geom.idx(sx, sy, c.l) as u32);
                 }
             }
         }
 
         for &sq in &route.diag_slash_cells {
-            stamped_slash.push(sq);
-            stamped_bslash.push(sq);
-            let c = self.geom.cell_of(sq);
+            self.stamped_slash.push(sq as u32);
+            self.stamped_bslash.push(sq as u32);
+            let c = geom.cell_of(sq);
             for &(dx, dy) in &halos.halo_slash_to_track {
-                if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                    stamped_t.push(self.geom.idx(nx, ny, c.l));
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    self.stamped_t.push(geom.idx(nx, ny, c.l) as u32);
                 }
             }
             for &(dx, dy) in &halos.halo_slash_to_via {
-                if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                    stamped_v.push(self.geom.idx(nx, ny, c.l));
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    self.stamped_v.push(geom.idx(nx, ny, c.l) as u32);
                 }
             }
         }
 
         for &sq in &route.diag_bslash_cells {
-            stamped_slash.push(sq);
-            stamped_bslash.push(sq);
-            let c = self.geom.cell_of(sq);
+            self.stamped_slash.push(sq as u32);
+            self.stamped_bslash.push(sq as u32);
+            let c = geom.cell_of(sq);
             for &(dx, dy) in &halos.halo_bslash_to_track {
-                if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                    stamped_t.push(self.geom.idx(nx, ny, c.l));
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    self.stamped_t.push(geom.idx(nx, ny, c.l) as u32);
                 }
             }
             for &(dx, dy) in &halos.halo_bslash_to_via {
-                if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                    stamped_v.push(self.geom.idx(nx, ny, c.l));
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    self.stamped_v.push(geom.idx(nx, ny, c.l) as u32);
                 }
             }
         }
@@ -849,50 +896,50 @@ impl<'a> GridEngine<'a> {
         for &(vx, vy, l_lo, l_hi) in &route.vias {
             for l in l_lo..=l_hi {
                 for &(dx, dy) in &halos.halo_vt {
-                    if let Some((nx, ny)) = self.geom.offset_xy(vx, vy, dx, dy) {
-                        stamped_t.push(self.geom.idx(nx, ny, l));
+                    if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                        self.stamped_t.push(geom.idx(nx, ny, l) as u32);
                     }
                 }
                 for &(dx, dy) in &halos.halo_vv {
-                    if let Some((nx, ny)) = self.geom.offset_xy(vx, vy, dx, dy) {
-                        stamped_v.push(self.geom.idx(nx, ny, l));
+                    if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                        self.stamped_v.push(geom.idx(nx, ny, l) as u32);
                     }
                 }
                 for &(dx, dy) in &halos.halo_via_to_slash {
-                    if let Some((sx, sy)) = self.geom.offset_diag_xy(vx, vy, dx, dy) {
-                        stamped_slash.push(self.geom.idx(sx, sy, l));
+                    if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
+                        self.stamped_slash.push(geom.idx(sx, sy, l) as u32);
                     }
                 }
                 for &(dx, dy) in &halos.halo_via_to_bslash {
-                    if let Some((sx, sy)) = self.geom.offset_diag_xy(vx, vy, dx, dy) {
-                        stamped_bslash.push(self.geom.idx(sx, sy, l));
+                    if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
+                        self.stamped_bslash.push(geom.idx(sx, sy, l) as u32);
                     }
                 }
             }
         }
 
-        stamped_t.sort_unstable();
-        stamped_t.dedup();
-        for id in stamped_t {
-            apply(&mut self.occ_track, id, delta);
+        self.stamped_t.sort_unstable();
+        self.stamped_t.dedup();
+        for &id in &self.stamped_t {
+            apply(&mut self.occ_track, id as usize, delta);
         }
 
-        stamped_v.sort_unstable();
-        stamped_v.dedup();
-        for id in stamped_v {
-            apply(&mut self.occ_via, id, delta);
+        self.stamped_v.sort_unstable();
+        self.stamped_v.dedup();
+        for &id in &self.stamped_v {
+            apply(&mut self.occ_via, id as usize, delta);
         }
 
-        stamped_slash.sort_unstable();
-        stamped_slash.dedup();
-        for sq in stamped_slash {
-            apply(&mut self.occ_diag_slash, sq, delta);
+        self.stamped_slash.sort_unstable();
+        self.stamped_slash.dedup();
+        for &sq in &self.stamped_slash {
+            apply(&mut self.occ_diag_slash, sq as usize, delta);
         }
 
-        stamped_bslash.sort_unstable();
-        stamped_bslash.dedup();
-        for sq in stamped_bslash {
-            apply(&mut self.occ_diag_bslash, sq, delta);
+        self.stamped_bslash.sort_unstable();
+        self.stamped_bslash.dedup();
+        for &sq in &self.stamped_bslash {
+            apply(&mut self.occ_diag_bslash, sq as usize, delta);
         }
     }
 
@@ -916,10 +963,7 @@ impl<'a> GridEngine<'a> {
             return;
         }
 
-        let mut net_t = Vec::new();
-        let mut net_v = Vec::new();
-        let mut net_slash = Vec::new();
-        let mut net_bslash = Vec::new();
+        let geom = self.geom;
 
         for (slot, maybe_route) in routes.iter().enumerate() {
             if slot == skip_slot {
@@ -933,59 +977,60 @@ impl<'a> GridEngine<'a> {
                 continue;
             }
 
-            net_t.clear();
-            net_v.clear();
-            net_slash.clear();
-            net_bslash.clear();
+            // Reuse hoisted `stamped_*` scratch vectors for per-net deduplication.
+            self.stamped_t.clear();
+            self.stamped_v.clear();
+            self.stamped_slash.clear();
+            self.stamped_bslash.clear();
 
             for &idx in &other.track_cells {
-                let c = self.geom.cell_of(idx);
+                let c = geom.cell_of(idx);
                 for &(dx, dy) in &ann.tt {
-                    if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                        net_t.push(self.geom.idx(nx, ny, c.l));
+                    if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                        self.stamped_t.push(geom.idx(nx, ny, c.l) as u32);
                     }
                 }
                 for &(dx, dy) in &ann.tv {
-                    if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                        net_v.push(self.geom.idx(nx, ny, c.l));
+                    if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                        self.stamped_v.push(geom.idx(nx, ny, c.l) as u32);
                     }
                 }
                 for &(dx, dy) in &ann.track_to_slash {
-                    if let Some((sx, sy)) = self.geom.offset_diag_xy(c.x, c.y, dx, dy) {
-                        net_slash.push(self.geom.idx(sx, sy, c.l));
+                    if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
+                        self.stamped_slash.push(geom.idx(sx, sy, c.l) as u32);
                     }
                 }
                 for &(dx, dy) in &ann.track_to_bslash {
-                    if let Some((sx, sy)) = self.geom.offset_diag_xy(c.x, c.y, dx, dy) {
-                        net_bslash.push(self.geom.idx(sx, sy, c.l));
+                    if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
+                        self.stamped_bslash.push(geom.idx(sx, sy, c.l) as u32);
                     }
                 }
             }
 
             for &sq in &other.diag_slash_cells {
-                let c = self.geom.cell_of(sq);
+                let c = geom.cell_of(sq);
                 for &(dx, dy) in &ann.slash_to_track {
-                    if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                        net_t.push(self.geom.idx(nx, ny, c.l));
+                    if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                        self.stamped_t.push(geom.idx(nx, ny, c.l) as u32);
                     }
                 }
                 for &(dx, dy) in &ann.slash_to_via {
-                    if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                        net_v.push(self.geom.idx(nx, ny, c.l));
+                    if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                        self.stamped_v.push(geom.idx(nx, ny, c.l) as u32);
                     }
                 }
             }
 
             for &sq in &other.diag_bslash_cells {
-                let c = self.geom.cell_of(sq);
+                let c = geom.cell_of(sq);
                 for &(dx, dy) in &ann.bslash_to_track {
-                    if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                        net_t.push(self.geom.idx(nx, ny, c.l));
+                    if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                        self.stamped_t.push(geom.idx(nx, ny, c.l) as u32);
                     }
                 }
                 for &(dx, dy) in &ann.bslash_to_via {
-                    if let Some((nx, ny)) = self.geom.offset_xy(c.x, c.y, dx, dy) {
-                        net_v.push(self.geom.idx(nx, ny, c.l));
+                    if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                        self.stamped_v.push(geom.idx(nx, ny, c.l) as u32);
                     }
                 }
             }
@@ -993,53 +1038,55 @@ impl<'a> GridEngine<'a> {
             for &(vx, vy, l_lo, l_hi) in &other.vias {
                 for l in l_lo..=l_hi {
                     for &(dx, dy) in &ann.vt {
-                        if let Some((nx, ny)) = self.geom.offset_xy(vx, vy, dx, dy) {
-                            net_t.push(self.geom.idx(nx, ny, l));
+                        if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                            self.stamped_t.push(geom.idx(nx, ny, l) as u32);
                         }
                     }
                     for &(dx, dy) in &ann.vv {
-                        if let Some((nx, ny)) = self.geom.offset_xy(vx, vy, dx, dy) {
-                            net_v.push(self.geom.idx(nx, ny, l));
+                        if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                            self.stamped_v.push(geom.idx(nx, ny, l) as u32);
                         }
                     }
                     for &(dx, dy) in &ann.via_to_slash {
-                        if let Some((sx, sy)) = self.geom.offset_diag_xy(vx, vy, dx, dy) {
-                            net_slash.push(self.geom.idx(sx, sy, l));
+                        if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
+                            self.stamped_slash.push(geom.idx(sx, sy, l) as u32);
                         }
                     }
                     for &(dx, dy) in &ann.via_to_bslash {
-                        if let Some((sx, sy)) = self.geom.offset_diag_xy(vx, vy, dx, dy) {
-                            net_bslash.push(self.geom.idx(sx, sy, l));
+                        if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
+                            self.stamped_bslash.push(geom.idx(sx, sy, l) as u32);
                         }
                     }
                 }
             }
 
-            net_t.sort_unstable();
-            net_t.dedup();
-            for &id in &net_t {
-                self.occ_track[id] = self.occ_track[id].saturating_add(1);
+            self.stamped_t.sort_unstable();
+            self.stamped_t.dedup();
+            for &id in &self.stamped_t {
+                self.occ_track[id as usize] = self.occ_track[id as usize].saturating_add(1);
                 self.temp_net_occ_t.push(id);
             }
 
-            net_v.sort_unstable();
-            net_v.dedup();
-            for &id in &net_v {
-                self.occ_via[id] = self.occ_via[id].saturating_add(1);
+            self.stamped_v.sort_unstable();
+            self.stamped_v.dedup();
+            for &id in &self.stamped_v {
+                self.occ_via[id as usize] = self.occ_via[id as usize].saturating_add(1);
                 self.temp_net_occ_v.push(id);
             }
 
-            net_slash.sort_unstable();
-            net_slash.dedup();
-            for &sq in &net_slash {
-                self.occ_diag_slash[sq] = self.occ_diag_slash[sq].saturating_add(1);
+            self.stamped_slash.sort_unstable();
+            self.stamped_slash.dedup();
+            for &sq in &self.stamped_slash {
+                self.occ_diag_slash[sq as usize] =
+                    self.occ_diag_slash[sq as usize].saturating_add(1);
                 self.temp_net_occ_slash.push(sq);
             }
 
-            net_bslash.sort_unstable();
-            net_bslash.dedup();
-            for &sq in &net_bslash {
-                self.occ_diag_bslash[sq] = self.occ_diag_bslash[sq].saturating_add(1);
+            self.stamped_bslash.sort_unstable();
+            self.stamped_bslash.dedup();
+            for &sq in &self.stamped_bslash {
+                self.occ_diag_bslash[sq as usize] =
+                    self.occ_diag_bslash[sq as usize].saturating_add(1);
                 self.temp_net_occ_bslash.push(sq);
             }
         }
@@ -1048,16 +1095,16 @@ impl<'a> GridEngine<'a> {
     /// Exact rollback of all temporary stamps applied by [`Self::apply_wide_net_deltas`].
     pub(crate) fn rollback_wide_net_deltas(&mut self) {
         for id in self.temp_net_occ_t.drain(..) {
-            self.occ_track[id] = self.occ_track[id].saturating_sub(1);
+            self.occ_track[id as usize] = self.occ_track[id as usize].saturating_sub(1);
         }
         for id in self.temp_net_occ_v.drain(..) {
-            self.occ_via[id] = self.occ_via[id].saturating_sub(1);
+            self.occ_via[id as usize] = self.occ_via[id as usize].saturating_sub(1);
         }
         for sq in self.temp_net_occ_slash.drain(..) {
-            self.occ_diag_slash[sq] = self.occ_diag_slash[sq].saturating_sub(1);
+            self.occ_diag_slash[sq as usize] = self.occ_diag_slash[sq as usize].saturating_sub(1);
         }
         for sq in self.temp_net_occ_bslash.drain(..) {
-            self.occ_diag_bslash[sq] = self.occ_diag_bslash[sq].saturating_sub(1);
+            self.occ_diag_bslash[sq as usize] = self.occ_diag_bslash[sq as usize].saturating_sub(1);
         }
     }
 

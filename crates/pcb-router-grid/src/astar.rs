@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
 use std::ops::ControlFlow;
 
 use pcb_core::distance::{
@@ -27,12 +26,14 @@ const DIRS: [(i32, i32); 8] = [
 ];
 
 #[derive(Copy, Clone, Eq, PartialEq)]
-struct HeapItem {
-    f: u32,
-    g: u32,
-    idx: usize,
-    dir: u8, // 0..8 for planar direction, 8 for start/via
+pub(crate) struct HeapItem {
+    pub(crate) f: u32,
+    pub(crate) g: u32,
+    pub(crate) idx: u32,
+    pub(crate) dir: u8, // 0..8 for planar direction, 8 for start/via
 }
+
+const _: () = assert!(std::mem::size_of::<HeapItem>() == 16);
 
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -48,6 +49,128 @@ impl PartialOrd for HeapItem {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Per-layer grid-coordinate bounding box of the accumulated multi-pin net tree
+/// (`0 B/cell` permanent memory; enables an `O(nl)` admissible octile heuristic).
+#[derive(Copy, Clone, Debug)]
+struct LayerBbox {
+    min_x: u32,
+    max_x: u32,
+    min_y: u32,
+    max_y: u32,
+    populated: bool,
+}
+
+impl LayerBbox {
+    const EMPTY: Self = Self {
+        min_x: u32::MAX,
+        max_x: 0,
+        min_y: u32::MAX,
+        max_y: 0,
+        populated: false,
+    };
+
+    #[inline]
+    fn include(&mut self, x: u32, y: u32) {
+        if !self.populated {
+            self.min_x = x;
+            self.max_x = x;
+            self.min_y = y;
+            self.max_y = y;
+            self.populated = true;
+        } else {
+            self.min_x = self.min_x.min(x);
+            self.max_x = self.max_x.max(x);
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
+        }
+    }
+}
+
+#[inline]
+fn octile_dist_to_tree(
+    c: Cell,
+    tree_bboxes: &[LayerBbox],
+    ortho_cost: u32,
+    diag_cost: u32,
+    via_cost: u32,
+) -> u32 {
+    let mut best = u32::MAX;
+    for (l_idx, bb) in tree_bboxes.iter().enumerate() {
+        if !bb.populated {
+            continue;
+        }
+        let dx = if c.x < bb.min_x {
+            bb.min_x - c.x
+        } else {
+            c.x.saturating_sub(bb.max_x)
+        };
+        let dy = if c.y < bb.min_y {
+            bb.min_y - c.y
+        } else {
+            c.y.saturating_sub(bb.max_y)
+        };
+        let dmin = dx.min(dy);
+        let dmax = dx.max(dy);
+        let planar = dmin * diag_cost + (dmax - dmin) * ortho_cost;
+        let layer_pen = if c.l as usize == l_idx { 0 } else { via_cost };
+        best = best.min(planar + layer_pen);
+    }
+    best
+}
+
+/// Standard `O(C^2)` Prim's MST ordering of disconnected pad components using incremental
+/// `min_dist_to_tree` updates.
+fn prim_mst_component_order(pads: &[&Pad], components: &[Vec<usize>]) -> Vec<usize> {
+    let c = components.len();
+    if c <= 1 {
+        return (0..c).collect();
+    }
+    let comp_dist = |ci: usize, cj: usize| -> f64 {
+        let mut best = f64::INFINITY;
+        for &pi in &components[ci] {
+            for &pj in &components[cj] {
+                let d = pads[pi].position.distance_nm(pads[pj].position);
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+        best
+    };
+
+    let mut in_tree = vec![false; c];
+    let mut min_dist = vec![f64::INFINITY; c];
+    in_tree[0] = true;
+    let mut order = Vec::with_capacity(c);
+    order.push(0);
+
+    for (j, slot) in min_dist.iter_mut().enumerate().skip(1) {
+        *slot = comp_dist(0, j);
+    }
+
+    for _ in 1..c {
+        let mut best_j = 0usize;
+        let mut best_d = f64::INFINITY;
+        for j in 1..c {
+            if !in_tree[j] && min_dist[j] < best_d {
+                best_d = min_dist[j];
+                best_j = j;
+            }
+        }
+        in_tree[best_j] = true;
+        order.push(best_j);
+        for j in 1..c {
+            if !in_tree[j] {
+                let d = comp_dist(best_j, j);
+                if d < min_dist[j] {
+                    min_dist[j] = d;
+                }
+            }
+        }
+    }
+    order
 }
 
 impl<'a> GridEngine<'a> {
@@ -107,8 +230,9 @@ impl<'a> GridEngine<'a> {
             // Check convergence across all nets (cells and diagonal edges), temporarily
             // applying outer annular deltas for wide/HV nets so wide-vs-wide and HV conflicts
             // are detected and escalate PathFinder history symmetrically.
-            let mut congested_cells = Vec::new();
-            let mut congested_diag = Vec::new();
+            self.congested_cells.clear();
+            self.congested_diag.clear();
+            let geom = self.geom;
             for slot in 0..routes.len() {
                 let Some(rule_idx) = routes[slot].as_ref().map(|r| r.rule_idx) else {
                     continue;
@@ -120,24 +244,24 @@ impl<'a> GridEngine<'a> {
                 if let Some(route) = &routes[slot] {
                     for &idx in &route.track_cells {
                         if self.occ_track[idx] > 1 {
-                            congested_cells.push(idx);
+                            self.congested_cells.push(idx as u32);
                         }
                     }
                     for &sq in &route.diag_slash_cells {
                         if self.occ_diag_slash[sq] > 1 {
-                            congested_diag.push(sq);
+                            self.congested_diag.push(sq as u32);
                         }
                     }
                     for &sq in &route.diag_bslash_cells {
                         if self.occ_diag_bslash[sq] > 1 {
-                            congested_diag.push(sq);
+                            self.congested_diag.push(sq as u32);
                         }
                     }
                     for &(vx, vy, l_lo, l_hi) in &route.vias {
                         for l in l_lo..=l_hi {
-                            let id = self.idx(vx, vy, l);
+                            let id = geom.idx(vx, vy, l);
                             if self.occ_via[id] > 1 {
-                                congested_cells.push(id);
+                                self.congested_cells.push(id as u32);
                             }
                         }
                     }
@@ -147,20 +271,22 @@ impl<'a> GridEngine<'a> {
                 }
             }
 
-            if (congested_cells.is_empty() && congested_diag.is_empty()) || !any_rerouted {
+            if (self.congested_cells.is_empty() && self.congested_diag.is_empty()) || !any_rerouted
+            {
                 break;
             }
 
             let hist_inc = 250 + iter * 100;
-            congested_cells.sort_unstable();
-            congested_cells.dedup();
-            for idx in congested_cells {
-                self.history[idx] = self.history[idx].saturating_add(hist_inc);
+            self.congested_cells.sort_unstable();
+            self.congested_cells.dedup();
+            for &idx in &self.congested_cells {
+                self.history[idx as usize] = self.history[idx as usize].saturating_add(hist_inc);
             }
-            congested_diag.sort_unstable();
-            congested_diag.dedup();
-            for sq in congested_diag {
-                self.history_diag[sq] = self.history_diag[sq].saturating_add(hist_inc);
+            self.congested_diag.sort_unstable();
+            self.congested_diag.dedup();
+            for &sq in &self.congested_diag {
+                self.history_diag[sq as usize] =
+                    self.history_diag[sq as usize].saturating_add(hist_inc);
             }
         }
 
@@ -235,6 +361,15 @@ impl<'a> GridEngine<'a> {
         res
     }
 
+    #[inline]
+    fn stamp_tree_cell(&mut self, id: usize, epoch: u32, tree_bboxes: &mut [LayerBbox]) {
+        if self.tree_gen[id] != epoch {
+            self.tree_gen[id] = epoch;
+            let c = self.geom.cell_of(id);
+            tree_bboxes[c.l as usize].include(c.x, c.y);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn route_net_components(
         &mut self,
@@ -249,39 +384,16 @@ impl<'a> GridEngine<'a> {
         let active_w = self.rule_halos[rule_idx].trace_width;
         let active_clr = self.rule_halos[rule_idx].clearance;
 
-        // Build Prim's MST order of disconnected pad components so multi-pin nets connect cleanly.
-        let mut connected = vec![false; components.len()];
-        connected[0] = true;
-        let mut order: Vec<usize> = vec![0];
-        for _ in 1..components.len() {
-            let mut best_d = f64::INFINITY;
-            let mut best_j = 0;
-            for (ci, comp_i) in components.iter().enumerate() {
-                if !connected[ci] {
-                    continue;
-                }
-                for (cj, comp_j) in components.iter().enumerate() {
-                    if connected[cj] {
-                        continue;
-                    }
-                    for &pi in comp_i {
-                        for &pj in comp_j {
-                            let d = pads[pi].position.distance_nm(pads[pj].position);
-                            if d < best_d {
-                                best_d = d;
-                                best_j = cj;
-                            }
-                        }
-                    }
-                }
-            }
-            connected[best_j] = true;
-            order.push(best_j);
-        }
+        let order = prim_mst_component_order(pads, components);
 
+        let tree_epoch = self.next_tree_epoch();
+        let mut tree_bboxes = [LayerBbox::EMPTY; 256];
+        let nl_usize = self.geom.nl as usize;
+        let mut tier3_tree_cells: Vec<u32> = Vec::new();
         let mut pad_entries: Vec<ResolvedPadEntry> = Vec::new();
-        // Seed tree with the starting component's three-tier resolved legal entry cells.
-        let (mut tree_cells, _) = self.resolve_component_entries(
+
+        // Stamp starting component's resolved entry cells into `tree_gen` and `tree_bboxes`.
+        let (start_cells, start_tier3) = self.resolve_component_entries(
             net_id,
             active_w,
             active_clr,
@@ -290,7 +402,13 @@ impl<'a> GridEngine<'a> {
             track_override,
             &mut pad_entries,
         );
-        let mut tree_set: HashSet<usize> = tree_cells.iter().copied().collect();
+        for &id in &start_cells {
+            self.stamp_tree_cell(id, tree_epoch, &mut tree_bboxes[..nl_usize]);
+        }
+        for &t3 in &start_tier3 {
+            tier3_tree_cells.push(t3 as u32);
+        }
+
         let mut paths: Vec<Vec<Cell>> = Vec::new();
         let mut track_cells: Vec<usize> = Vec::new();
         let mut diag_slash_cells: Vec<usize> = Vec::new();
@@ -298,7 +416,7 @@ impl<'a> GridEngine<'a> {
         let mut vias: Vec<(u32, u32, u8, u8)> = Vec::new();
 
         for (step, &comp_idx) in order[1..].iter().enumerate() {
-            let (targets, tier3_targets) = self.resolve_component_entries(
+            let (comp_cells, comp_tier3) = self.resolve_component_entries(
                 net_id,
                 active_w,
                 active_clr,
@@ -308,10 +426,13 @@ impl<'a> GridEngine<'a> {
                 &mut pad_entries,
             );
             let has_more_components = step + 2 < order.len();
-            let path = self.astar_search(
-                &tree_cells,
-                &targets,
-                &tier3_targets,
+            // Reversed A*: seed heap only with `comp_cells` (~1–12 cells) and stop in `O(1)`
+            // upon hitting any cell stamped in `tree_gen == tree_epoch`.
+            let path = self.astar_search_to_tree(
+                &comp_cells,
+                tree_epoch,
+                &tree_bboxes[..nl_usize],
+                &tier3_tree_cells,
                 active_w,
                 track_override,
                 present_penalty,
@@ -329,16 +450,15 @@ impl<'a> GridEngine<'a> {
                     let (merged_lo, merged_hi, already_stamped) =
                         merge_coaxial_via(&mut vias, a.x, a.y, span);
 
-                    // Seed every track-unblocked spanned cell `(a.x, a.y, sl)` in
-                    // `merged_lo..=merged_hi` into `tree_cells` so subsequent inner-layer pins
+                    // Stamp every track-unblocked spanned cell `(a.x, a.y, sl)` in
+                    // `merged_lo..=merged_hi` into `tree_gen` so subsequent inner-layer pins
                     // can tap this via barrel at `g = 0` with zero extra vias.
                     for sl in merged_lo..=merged_hi {
                         let sidx = self.idx(a.x, a.y, sl);
                         if !self.is_track_cell_statically_blocked(a.x, a.y, sl, sidx, active_w)
                             && !self.pad_obstacles.is_track_blocked(sidx, track_override)
-                            && tree_set.insert(sidx)
                         {
-                            tree_cells.push(sidx);
+                            self.stamp_tree_cell(sidx, tree_epoch, &mut tree_bboxes[..nl_usize]);
                         }
                     }
 
@@ -367,14 +487,16 @@ impl<'a> GridEngine<'a> {
             }
             for &cell in &path {
                 let id = self.idx(cell.x, cell.y, cell.l);
-                if tree_set.insert(id) {
-                    tree_cells.push(id);
-                }
+                self.stamp_tree_cell(id, tree_epoch, &mut tree_bboxes[..nl_usize]);
                 track_cells.push(id);
             }
-            for &id in &targets {
-                if tree_set.insert(id) {
-                    tree_cells.push(id);
+            for &id in &comp_cells {
+                self.stamp_tree_cell(id, tree_epoch, &mut tree_bboxes[..nl_usize]);
+            }
+            for &t3 in &comp_tier3 {
+                let t3_u32 = t3 as u32;
+                if !tier3_tree_cells.contains(&t3_u32) {
+                    tier3_tree_cells.push(t3_u32);
                 }
             }
             paths.push(path);
@@ -607,15 +729,24 @@ impl<'a> GridEngine<'a> {
             .is_break()
     }
 
-    fn astar_search(
+    #[allow(clippy::too_many_arguments)]
+    fn astar_search_to_tree(
         &mut self,
         sources: &[usize],
-        targets: &[usize],
-        tier3_targets: &[usize],
+        tree_epoch: u32,
+        tree_bboxes: &[LayerBbox],
+        tier3_tree_cells: &[u32],
         active_w: Nm,
         track_override: Option<&[bool]>,
         present_penalty: u32,
     ) -> Result<Vec<Cell>, RouteError> {
+        // Immediate 0-step short-circuit if any source cell is already stamped in `tree_gen`.
+        for &src in sources {
+            if self.tree_gen[src] == tree_epoch {
+                return Ok(vec![self.cell_of(src)]);
+            }
+        }
+
         self.cur_gen = self.cur_gen.wrapping_add(1);
         if self.cur_gen == 0 {
             self.seen_gen.fill(0);
@@ -623,22 +754,11 @@ impl<'a> GridEngine<'a> {
         }
         let epoch = self.cur_gen;
 
-        let target_coords: Vec<Cell> = targets.iter().map(|&id| self.cell_of(id)).collect();
-        let heuristic = |c: Cell| -> u32 {
-            let mut best = u32::MAX;
-            for tc in &target_coords {
-                let dx = c.x.abs_diff(tc.x);
-                let dy = c.y.abs_diff(tc.y);
-                let dmin = dx.min(dy);
-                let dmax = dx.max(dy);
-                let planar = dmin * self.cfg.diag_cost + (dmax - dmin) * self.cfg.ortho_cost;
-                let layer_pen = if c.l == tc.l { 0 } else { self.cfg.via_cost };
-                best = best.min(planar + layer_pen);
-            }
-            best
-        };
+        let ortho_cost = self.cfg.ortho_cost;
+        let diag_cost = self.cfg.diag_cost;
+        let via_cost = self.cfg.via_cost;
 
-        let mut heap = BinaryHeap::new();
+        self.heap.clear();
         for &src in sources {
             if self.seen_gen[src] == epoch {
                 continue;
@@ -647,22 +767,28 @@ impl<'a> GridEngine<'a> {
             self.g_score[src] = 0;
             self.parent[src] = u32::MAX;
             let c = self.cell_of(src);
-            heap.push(HeapItem {
-                f: heuristic(c),
+            let h = octile_dist_to_tree(c, tree_bboxes, ortho_cost, diag_cost, via_cost);
+            self.heap.push(HeapItem {
+                f: h,
                 g: 0,
-                idx: src,
+                idx: src as u32,
                 dir: 8,
             });
+            #[cfg(test)]
+            {
+                self.total_astar_heap_seeds += 1;
+            }
         }
 
-        while let Some(item) = heap.pop() {
-            if item.g > self.g_score[item.idx] {
+        while let Some(item) = self.heap.pop() {
+            let item_idx = item.idx as usize;
+            if item.g > self.g_score[item_idx] {
                 continue;
             }
-            if targets.contains(&item.idx) {
-                // Reconstruct path from target back to source.
+            if self.tree_gen[item_idx] == tree_epoch {
+                // Reconstruct path from goal back to source.
                 let mut rev = Vec::new();
-                let mut cur = item.idx as u32;
+                let mut cur = item.idx;
                 while cur != u32::MAX {
                     let cur_usize = cur as usize;
                     rev.push(self.cell_of(cur_usize));
@@ -672,7 +798,7 @@ impl<'a> GridEngine<'a> {
                 return Ok(rev);
             }
 
-            let c = self.cell_of(item.idx);
+            let c = self.cell_of(item_idx);
 
             // 1. Planar octilinear moves on current layer `c.l`.
             for (dir_i, &(dx, dy)) in DIRS.iter().enumerate() {
@@ -680,11 +806,13 @@ impl<'a> GridEngine<'a> {
                     continue;
                 };
                 let nidx = self.idx(nx, ny, c.l);
-                let is_tier3_target = !tier3_targets.is_empty() && tier3_targets.contains(&nidx);
 
-                if !is_tier3_target
-                    && (self.is_track_cell_statically_blocked(nx, ny, c.l, nidx, active_w)
-                        || self.pad_obstacles.is_track_blocked(nidx, track_override))
+                let blocked = self.is_track_cell_statically_blocked(nx, ny, c.l, nidx, active_w)
+                    || self.pad_obstacles.is_track_blocked(nidx, track_override);
+                if blocked
+                    && !(self.tree_gen[nidx] == tree_epoch
+                        && !tier3_tree_cells.is_empty()
+                        && tier3_tree_cells.contains(&(nidx as u32)))
                 {
                     continue;
                 }
@@ -719,11 +847,7 @@ impl<'a> GridEngine<'a> {
                     }
                 }
 
-                let mut step_cost = if is_diag {
-                    self.cfg.diag_cost
-                } else {
-                    self.cfg.ortho_cost
-                };
+                let mut step_cost = if is_diag { diag_cost } else { ortho_cost };
 
                 // Bend penalty encourages clean, low-jog routes.
                 if item.dir < 8 && item.dir != dir_i as u8 {
@@ -773,16 +897,17 @@ impl<'a> GridEngine<'a> {
                 if ng < prev_g {
                     self.seen_gen[nidx] = epoch;
                     self.g_score[nidx] = ng;
-                    self.parent[nidx] = item.idx as u32;
+                    self.parent[nidx] = item.idx;
                     let nc = Cell {
                         x: nx,
                         y: ny,
                         l: c.l,
                     };
-                    heap.push(HeapItem {
-                        f: ng.saturating_add(heuristic(nc)),
+                    let h = octile_dist_to_tree(nc, tree_bboxes, ortho_cost, diag_cost, via_cost);
+                    self.heap.push(HeapItem {
+                        f: ng.saturating_add(h),
                         g: ng,
-                        idx: nidx,
+                        idx: nidx as u32,
                         dir: dir_i as u8,
                     });
                 }
@@ -826,7 +951,7 @@ impl<'a> GridEngine<'a> {
                         let nidx = self.idx(c.x, c.y, next_l);
                         let ng = item
                             .g
-                            .saturating_add(self.cfg.via_cost)
+                            .saturating_add(via_cost)
                             .saturating_add(via_congestion);
                         let prev_g = if self.seen_gen[nidx] == epoch {
                             self.g_score[nidx]
@@ -837,16 +962,23 @@ impl<'a> GridEngine<'a> {
                         if ng < prev_g {
                             self.seen_gen[nidx] = epoch;
                             self.g_score[nidx] = ng;
-                            self.parent[nidx] = item.idx as u32;
+                            self.parent[nidx] = item.idx;
                             let nc = Cell {
                                 x: c.x,
                                 y: c.y,
                                 l: next_l,
                             };
-                            heap.push(HeapItem {
-                                f: ng.saturating_add(heuristic(nc)),
+                            let h = octile_dist_to_tree(
+                                nc,
+                                tree_bboxes,
+                                ortho_cost,
+                                diag_cost,
+                                via_cost,
+                            );
+                            self.heap.push(HeapItem {
+                                f: ng.saturating_add(h),
                                 g: ng,
-                                idx: nidx,
+                                idx: nidx as u32,
                                 dir: 8,
                             });
                         }
@@ -856,10 +988,37 @@ impl<'a> GridEngine<'a> {
         }
 
         Err(RouteError::RoutingFailed(format!(
-            "A* found no path between {} source(s) and {} target(s)",
+            "A* found no path from {} source(s) to target tree",
             sources.len(),
-            targets.len()
         )))
+    }
+
+    #[cfg(test)]
+    fn astar_search(
+        &mut self,
+        sources: &[usize],
+        targets: &[usize],
+        tier3_targets: &[usize],
+        active_w: Nm,
+        track_override: Option<&[bool]>,
+        present_penalty: u32,
+    ) -> Result<Vec<Cell>, RouteError> {
+        let tree_epoch = self.next_tree_epoch();
+        let mut tree_bboxes = [LayerBbox::EMPTY; 256];
+        let nl_usize = self.geom.nl as usize;
+        for &t in targets {
+            self.stamp_tree_cell(t, tree_epoch, &mut tree_bboxes[..nl_usize]);
+        }
+        let tier3_u32: Vec<u32> = tier3_targets.iter().map(|&id| id as u32).collect();
+        self.astar_search_to_tree(
+            sources,
+            tree_epoch,
+            &tree_bboxes[..nl_usize],
+            &tier3_u32,
+            active_w,
+            track_override,
+            present_penalty,
+        )
     }
 
     /// Evaluate via legality (`static_flags` / `pad_occ_via`) and PathFinder congestion
@@ -1292,5 +1451,104 @@ mod tests {
         );
         vias.sort_unstable();
         assert_eq!(vias, vec![(10, 10, 0, 4), (11, 10, 0, 4)]);
+    }
+
+    #[test]
+    fn reversed_astar_seeds_linear_in_pins_on_100_pin_net_and_handles_tree_gen_wraparound() {
+        // 1. Synthetic 100-pin net on a 10x10 grid of 0.25mm SMD pads spaced 1.25mm apart:
+        //    each pad resolves to exactly 1 Tier-1 cell, so reversed A* must push exactly 99
+        //    initial heap seeds (`O(P)` = `sum(|comp_cells|)`) instead of `O(P * K)` tree re-seeding.
+        let mut b = Board::builder("hundred_pin", Rect::from_mm(0.0, 0.0, 16.0, 16.0)).layers(2);
+        let gnd = b.add_net("GND");
+        for row in 0..10usize {
+            for col in 0..10usize {
+                b.add_smd_circle_pad(
+                    format!("P_{row}_{col}"),
+                    Point::mm(2.0 + col as f64 * 1.25, 2.0 + row as f64 * 1.25),
+                    Nm::from_mm(0.25),
+                    LayerId(0),
+                    Some(gnd),
+                );
+            }
+        }
+        let board = b.build();
+        board.validate().expect("100-pin board must validate");
+
+        let cfg = GridConfig::default(); // 0.25 mm pitch
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine init");
+        assert_eq!(std::mem::size_of::<HeapItem>(), 16);
+
+        let route = engine.route_net(gnd, 400).expect("100-pin net must route");
+        assert_eq!(route.paths.len(), 99, "100 pins must connect via 99 paths");
+        assert_eq!(
+            engine.total_astar_heap_seeds, 99,
+            "reversed A* must seed exactly sum(|comp_cells|) = 99 heap entries on 100 1-cell pins, got {}",
+            engine.total_astar_heap_seeds
+        );
+
+        // 2. Verify 0-step short-circuit when a source cell is already stamped in `tree_gen`
+        //    (must return a 1-cell path with 0 additional heap pushes).
+        let seeds_before = engine.total_astar_heap_seeds;
+        let tree_epoch = engine.next_tree_epoch();
+        let mut bboxes = [LayerBbox::EMPTY; 256];
+        let nl = engine.geom.nl as usize;
+        let overlap_cell = engine.idx(12, 12, 0);
+        engine.stamp_tree_cell(overlap_cell, tree_epoch, &mut bboxes[..nl]);
+        let short_path = engine
+            .astar_search_to_tree(
+                &[overlap_cell],
+                tree_epoch,
+                &bboxes[..nl],
+                &[],
+                board.rules.trace_width,
+                None,
+                400,
+            )
+            .expect("already-in-tree source must short-circuit cleanly");
+        assert_eq!(short_path, vec![engine.cell_of(overlap_cell)]);
+        assert_eq!(
+            engine.total_astar_heap_seeds, seeds_before,
+            "0-step short-circuit must not push any heap items"
+        );
+
+        // 3. Verify `tree_gen` epoch wraparound (`u32::MAX -> 0 -> fill(0) -> 1`):
+        //    stale `u32::MAX` entries must be cleared so they cannot trigger false goal hits.
+        let decoy = engine.idx(16, 16, 0);
+        let real_goal = engine.idx(24, 16, 0);
+        let start = engine.idx(8, 16, 0);
+        engine.tree_epoch = u32::MAX;
+        engine.tree_gen[decoy] = u32::MAX;
+        engine.tree_gen[real_goal] = 1; // stale epoch-1 entry from before wraparound
+        let wrapped = engine.next_tree_epoch();
+        assert_eq!(wrapped, 1, "u32::MAX must wrap to epoch 1 after clearing");
+        assert_eq!(engine.tree_gen[decoy], 0, "stale u32::MAX must be zeroed");
+        assert_eq!(
+            engine.tree_gen[real_goal], 0,
+            "stale epoch-1 entry must be zeroed on wraparound"
+        );
+
+        let mut wrap_bboxes = [LayerBbox::EMPTY; 256];
+        engine.stamp_tree_cell(real_goal, wrapped, &mut wrap_bboxes[..nl]);
+        let track_override = engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, gnd)
+            .expect("begin_net");
+        let path = engine
+            .astar_search_to_tree(
+                &[start],
+                wrapped,
+                &wrap_bboxes[..nl],
+                &[],
+                board.rules.trace_width,
+                track_override.as_deref(),
+                400,
+            )
+            .expect("search after wraparound must reach real_goal");
+        engine.pad_obstacles.end_net(engine.geom, &board, gnd);
+        assert_eq!(
+            path.last().copied(),
+            Some(engine.cell_of(real_goal)),
+            "must reach real_goal and ignore cleared decoy"
+        );
     }
 }
