@@ -14,10 +14,10 @@ use crate::astar::HeapItem;
 use crate::obstacles::PadObstacleGrid;
 
 /// Bit flags packed into [`GridEngine::static_flags`].
-pub(crate) const STATIC_TRACK_BLOCKED: u8 = 1 << 0;
-pub(crate) const STATIC_VIA_BLOCKED: u8 = 1 << 1;
-pub(crate) const STATIC_DIAG_SLASH_BLOCKED: u8 = 1 << 2;
-pub(crate) const STATIC_DIAG_BSLASH_BLOCKED: u8 = 1 << 3;
+pub(crate) const STATIC_TRACK_BLOCKED: u8 = 0x01;
+pub(crate) const STATIC_VIA_BLOCKED: u8 = 0x02;
+pub(crate) const STATIC_DIAG_SLASH_BLOCKED: u8 = 0x04;
+pub(crate) const STATIC_DIAG_BSLASH_BLOCKED: u8 = 0x08;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cell {
@@ -31,8 +31,6 @@ pub(crate) struct Cell {
 pub(crate) struct ResolvedPadEntry {
     pub(crate) pad_idx: usize,
     pub(crate) cell_idx: usize,
-    /// True when the cell center lies strictly on/inside the pad copper (`d <= CONTACT_EPS_NM`).
-    pub(crate) is_tier1a: bool,
     pub(crate) is_tier3: bool,
 }
 
@@ -1146,10 +1144,10 @@ pub(crate) fn build_disk_halo(required_nm: f64, pitch_nm: f64) -> Vec<(i32, i32)
 /// `[inner_nm, outer_nm)` such that `build_disk_halo(inner) ⊔ build_disk_annulus(inner, outer)
 /// == build_disk_halo(outer)`.
 pub(crate) fn build_disk_annulus(inner_nm: f64, outer_nm: f64, pitch_nm: f64) -> Vec<(i32, i32)> {
-    if outer_nm <= inner_nm + 1e-6 {
+    if outer_nm <= inner_nm {
         return Vec::new();
     }
-    let r = (outer_nm / pitch_nm).ceil() as i32;
+    let r = outer_nm.div_euclid(pitch_nm) as i32;
     let inner_sq = inner_nm * inner_nm;
     let outer_sq = outer_nm * outer_nm;
     let mut offsets = Vec::new();
@@ -1174,10 +1172,10 @@ pub(crate) fn build_diag_to_point_annulus(
     pitch_nm: f64,
     is_slash: bool,
 ) -> Vec<(i32, i32)> {
-    if outer_nm <= inner_nm + 1e-6 {
+    if outer_nm <= inner_nm {
         return Vec::new();
     }
-    let r = (outer_nm / pitch_nm).ceil() as i32 + 1;
+    let r = outer_nm.div_euclid(pitch_nm) as i32;
     let inner_sq = inner_nm * inner_nm;
     let outer_sq = outer_nm * outer_nm;
     let pitch_sq = pitch_nm * pitch_nm;
@@ -1475,5 +1473,429 @@ mod tests {
         engine.stamp_net(&r_slash, -1);
         assert_eq!(engine.occ_diag_slash[sq], 0);
         assert_eq!(engine.occ_diag_bslash[sq], 0);
+
+        // Also check stub_check_cells conflict boundary (occ == 1 -> false, occ == 2 -> true)
+        // and diag_bslash_cells boundary (occ == 1 -> false, occ == 2 -> true).
+        let stub_c = engine.idx(2, 2, 0);
+        let r_stub = NetRoute {
+            net_id: n1,
+            rule_idx: 0,
+            paths: vec![],
+            track_cells: vec![],
+            diag_slash_cells: vec![],
+            diag_bslash_cells: vec![],
+            vias: vec![],
+            stub_segments: vec![],
+            stub_check_cells: vec![stub_c],
+        };
+        engine.occ_track[stub_c] = 1;
+        assert!(!engine.has_conflict(&r_stub));
+        engine.occ_track[stub_c] = 2;
+        assert!(engine.has_conflict(&r_stub));
+        engine.occ_track[stub_c] = 0;
+
+        engine.occ_diag_bslash[sq] = 1;
+        assert!(!engine.has_conflict(&r_bslash));
+        engine.occ_diag_bslash[sq] = 2;
+        assert!(engine.has_conflict(&r_bslash));
+        engine.occ_diag_bslash[sq] = 0;
+    }
+
+    #[test]
+    fn halo_table_is_empty_offset_diag_xy_and_invert_halo() {
+        let empty = HaloTable {
+            tt: vec![],
+            tv: vec![],
+            vt: vec![],
+            vv: vec![],
+            slash_to_track: vec![],
+            track_to_slash: vec![],
+            bslash_to_track: vec![],
+            track_to_bslash: vec![],
+            slash_to_via: vec![],
+            via_to_slash: vec![],
+            bslash_to_via: vec![],
+            via_to_bslash: vec![],
+        };
+        assert!(empty.is_empty());
+
+        let mut cases: Vec<HaloTable> = (0..10)
+            .map(|_| HaloTable {
+                tt: vec![],
+                tv: vec![],
+                vt: vec![],
+                vv: vec![],
+                slash_to_track: vec![],
+                track_to_slash: vec![],
+                bslash_to_track: vec![],
+                track_to_bslash: vec![],
+                slash_to_via: vec![],
+                via_to_slash: vec![],
+                bslash_to_via: vec![],
+                via_to_bslash: vec![],
+            })
+            .collect();
+        cases[0].tt.push((0, 0));
+        cases[1].tv.push((0, 0));
+        cases[2].vt.push((0, 0));
+        cases[3].vv.push((0, 0));
+        cases[4].slash_to_track.push((0, 0));
+        cases[5].bslash_to_track.push((0, 0));
+        cases[6].slash_to_via.push((0, 0));
+        cases[7].bslash_to_via.push((0, 0));
+        cases[8].via_to_slash.push((0, 0));
+        cases[9].via_to_bslash.push((0, 0));
+        for (i, t) in cases.iter().enumerate() {
+            assert!(
+                !t.is_empty(),
+                "HaloTable field {i} must make is_empty false"
+            );
+        }
+
+        // GridGeom::offset_diag_xy exact bounds on 4 x 5 grid (valid diag corners: x in 0..=2, y in 0..=3)
+        let geom = GridGeom {
+            nx: 4,
+            ny: 5,
+            nl: 1,
+            origin_x: 0,
+            origin_y: 0,
+            pitch: 100_000,
+        };
+        assert_eq!(geom.offset_diag_xy(1, 1, 1, 1), Some((2, 2)));
+        assert_eq!(geom.offset_diag_xy(2, 2, -1, -1), Some((1, 1)));
+        assert_eq!(geom.offset_diag_xy(0, 0, 0, 0), Some((0, 0)));
+        assert_eq!(geom.offset_diag_xy(2, 3, 0, 0), Some((2, 3)));
+        assert_eq!(geom.offset_diag_xy(0, 1, -1, 0), None);
+        assert_eq!(geom.offset_diag_xy(1, 0, 0, -1), None);
+        assert_eq!(geom.offset_diag_xy(2, 1, 1, 0), None);
+        assert_eq!(geom.offset_diag_xy(1, 3, 0, 1), None);
+
+        // invert_halo exact negation
+        assert_eq!(invert_halo(&[(2, -3), (-1, 4)]), vec![(-2, 3), (1, -4)]);
+    }
+
+    #[test]
+    fn annulus_builders_match_exact_euclidean_geometry() {
+        let pitch = 10.0f64;
+        assert!(build_disk_annulus(20.0, 10.0, pitch).is_empty());
+        assert!(build_disk_annulus(10.0, 10.0, pitch).is_empty());
+        assert_eq!(build_disk_annulus(0.0, 10.0, pitch), vec![(0, 0)]);
+        assert_eq!(
+            build_disk_annulus(0.0, 100.5f64.sqrt(), pitch),
+            vec![(0, 0)]
+        );
+        let mut ring = build_disk_annulus(100.5f64.sqrt(), 15.0, pitch);
+        ring.sort_unstable();
+        let mut expected_ring = vec![
+            (-1, -1),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+        ];
+        expected_ring.sort_unstable();
+        assert_eq!(ring, expected_ring);
+
+        // Brute-force oracle for build_diag_to_point_annulus on both `/` and `\`
+        assert!(build_diag_to_point_annulus(20.0, 10.0, pitch, true).is_empty());
+        assert!(build_diag_to_point_annulus(10.0, 10.0, pitch, false).is_empty());
+        for is_slash in [true, false] {
+            let seg = if is_slash {
+                Segment::new(Point::nm(0, 0), Point::nm(10, 10))
+            } else {
+                Segment::new(Point::nm(10, 0), Point::nm(0, 10))
+            };
+            for (inner, outer) in [(0.0, 15.0), (100.5f64.sqrt(), 22.0), (0.0, 100.5f64.sqrt())] {
+                let mut got = build_diag_to_point_annulus(inner, outer, pitch, is_slash);
+                got.sort_unstable();
+                let mut expected: Vec<(i32, i32)> = Vec::new();
+                for dy in -5i32..=6i32 {
+                    for dx in -5i32..=6i32 {
+                        let d = point_to_segment_distance_nm(
+                            Point::nm(dx as i64 * 10, dy as i64 * 10),
+                            seg,
+                        );
+                        let dist_sq = d * d;
+                        let above_inner = inner <= 0.0 || dist_sq + 1.0 >= inner * inner;
+                        if above_inner && dist_sq + 1.0 < outer * outer {
+                            expected.push((dx, dy));
+                        }
+                    }
+                }
+                expected.sort_unstable();
+                assert_eq!(
+                    got, expected,
+                    "diag annulus mismatch for is_slash={is_slash} [{inner}, {outer})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rule_halos_annular_deltas_static_checks_and_stub_halo_stamping() {
+        use pcb_core::{DesignRules, KeepoutRestrictions, LayerId, LayerSet, Polygon};
+
+        // 1. Multi-rule board with cutout + tracks keepout
+        let mut b = Board::builder("grid_unit", Rect::from_mm(0.0, 0.0, 12.0, 12.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.2),
+                clearance: Nm::from_mm(0.2),
+                via_diameter: Nm::from_mm(0.6),
+                via_drill: Nm::from_mm(0.3),
+                edge_clearance: Nm::from_mm(0.5),
+                ..Default::default()
+            });
+        let n_base = b.add_net("BASE");
+        let n_wide = b.add_net_with_rules("WIDE", Some(Nm::from_mm(0.6)), None);
+        let n_clr = b.add_net_with_rules("CLR", None, Some(Nm::from_mm(0.6)));
+        // Cutout [5.0..6.0, 5.0..6.0]
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(5.0, 5.0, 6.0, 6.0)));
+        // Tracks-only keepout [8.0..9.0, 2.0..3.0] on layer 0
+        b.add_keepout_with_restrictions(
+            "KO_T",
+            Rect::from_mm(8.0, 2.0, 9.0, 3.0),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.5),
+            ..Default::default()
+        };
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine");
+
+        // rule_index_for_net & exceeds_base_rule
+        let idx_base = engine.rule_index_for_net(n_base);
+        let idx_wide = engine.rule_index_for_net(n_wide);
+        let idx_clr = engine.rule_index_for_net(n_clr);
+        assert_ne!(idx_wide, idx_base);
+        assert_ne!(idx_clr, idx_base);
+        assert_ne!(idx_wide, idx_clr);
+        assert!(!engine.exceeds_base_rule(idx_base));
+        assert!(engine.exceeds_base_rule(idx_wide));
+        assert!(engine.exceeds_base_rule(idx_clr));
+
+        // apply_annular_net_deltas & rollback_annular_net_deltas
+        let r_base = NetRoute {
+            net_id: n_base,
+            rule_idx: idx_base,
+            paths: vec![],
+            track_cells: vec![engine.idx(4, 4, 0)],
+            diag_slash_cells: vec![],
+            diag_bslash_cells: vec![],
+            vias: vec![],
+            stub_segments: vec![],
+            stub_check_cells: vec![],
+        };
+        let routes = vec![Some(r_base), None];
+        engine.apply_annular_net_deltas(&routes, 1, idx_base);
+        assert!(engine.temp_net_occ_t.is_empty());
+        engine.apply_annular_net_deltas(&routes, 1, idx_clr);
+        assert!(!engine.temp_net_occ_t.is_empty());
+        let outer_cell = engine.idx(5, 4, 0);
+        assert!(engine.occ_track[outer_cell] >= 1);
+        engine.rollback_annular_net_deltas();
+        assert_eq!(engine.occ_track[outer_cell], 0);
+
+        // is_static_diag_blocked
+        let free_sq = engine.idx(2, 2, 0);
+        let saved = engine.static_flags[free_sq];
+        engine.static_flags[free_sq] = 0;
+        assert!(!engine.is_static_diag_blocked(free_sq, true));
+        assert!(!engine.is_static_diag_blocked(free_sq, false));
+        engine.static_flags[free_sq] = STATIC_DIAG_SLASH_BLOCKED;
+        assert!(engine.is_static_diag_blocked(free_sq, true));
+        assert!(!engine.is_static_diag_blocked(free_sq, false));
+        engine.static_flags[free_sq] = STATIC_DIAG_BSLASH_BLOCKED;
+        assert!(!engine.is_static_diag_blocked(free_sq, true));
+        assert!(engine.is_static_diag_blocked(free_sq, false));
+        engine.static_flags[free_sq] = saved;
+
+        // is_track_cell_statically_blocked:
+        // Cell (15, 5) = (7.5mm, 2.5mm) is 0.5mm from KO_T (x=8.0):
+        // base_w=0.2 (half=0.1) -> false; wide_w=1.2mm (half=0.6) -> true; exact w=1.0mm (half=0.5) -> false
+        let c_ko = engine.idx(15, 5, 0);
+        assert!(!engine.is_track_cell_statically_blocked(15, 5, 0, c_ko, Nm::from_mm(0.2)));
+        assert!(engine.is_track_cell_statically_blocked(15, 5, 0, c_ko, Nm::from_mm(1.2)));
+        assert!(!engine.is_track_cell_statically_blocked(15, 5, 0, c_ko, Nm::from_mm(1.0)));
+        // Cell (9, 11) = (4.5mm, 5.5mm) is 0.5mm from cutout (x=5.0); edge_clearance=0.5mm ->
+        // base edge_t = 0.6mm (blocked), neckdown w=0.0 -> edge_t=0.5mm -> margin == edge_t -> NOT blocked!
+        let c_cut = engine.idx(9, 11, 0);
+        assert!(engine.is_track_cell_statically_blocked(9, 11, 0, c_cut, Nm::from_mm(0.2)));
+        assert!(!engine.is_track_cell_statically_blocked(9, 11, 0, c_cut, Nm::ZERO));
+
+        // is_diag_statically_blocked: both `/` and `\`, base vs wide vs neckdown, cutout + keepout
+        // Square (15, 5) spans [7.5..8.0, 2.5..3.0], right edge x=8.0 touches KO_T [8..9, 2..3]:
+        // `/` goes (7.5,2.5)->(8.0,3.0) (d=0 -> blocked), `\` goes (8.0,2.5)->(7.5,3.0) (d=0 -> blocked).
+        // Square (14, 5) spans [7.0..7.5, 2.5..3.0] -> 0.5mm from KO_T:
+        // base (half=0.1) -> false, wide (w=1.2, half=0.6) -> true, exact (w=1.0, half=0.5) -> false!
+        let sq_ko = engine.idx(14, 5, 0);
+        for is_slash in [true, false] {
+            assert!(!engine.is_diag_statically_blocked(
+                14,
+                5,
+                0,
+                sq_ko,
+                is_slash,
+                Nm::from_mm(0.2)
+            ));
+            assert!(engine.is_diag_statically_blocked(14, 5, 0, sq_ko, is_slash, Nm::from_mm(1.2)));
+            assert!(!engine.is_diag_statically_blocked(
+                14,
+                5,
+                0,
+                sq_ko,
+                is_slash,
+                Nm::from_mm(1.0)
+            ));
+        }
+        // Square (8, 11) spans [4.0..4.5, 5.5..6.0] -> 0.5mm from cutout (x=5.0), edge_clearance=0.5:
+        // base (edge_t=0.6) -> blocked; neck (w=0.0, edge_t=0.5) -> NOT blocked!
+        let sq_cut = engine.idx(8, 11, 0);
+        for is_slash in [true, false] {
+            assert!(engine.is_diag_statically_blocked(
+                8,
+                11,
+                0,
+                sq_cut,
+                is_slash,
+                Nm::from_mm(0.2)
+            ));
+            assert!(!engine.is_diag_statically_blocked(8, 11, 0, sq_cut, is_slash, Nm::ZERO));
+        }
+
+        // is_segment_board_margin_at_least on cutout board:
+        // start fails, end fails, exact boundary passes, midpoint grazes cutout corner fails
+        assert!(!engine.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(4.6, 5.5), Point::mm(3.0, 5.5)),
+            500_000.0
+        ));
+        assert!(!engine.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(3.0, 5.5), Point::mm(4.6, 5.5)),
+            500_000.0
+        ));
+        assert!(engine.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(4.5, 5.5), Point::mm(4.5, 4.5)),
+            500_000.0
+        ));
+        // Diagonal whose endpoints are > 0.6mm from cutout [5..6, 5..6] but midpoint passes 0.35mm from (5,5)
+        assert!(!engine.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(4.0, 5.5), Point::mm(5.5, 4.0)),
+            600_000.0
+        ));
+        assert!(engine.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(4.0, 5.5), Point::mm(5.5, 4.0)),
+            200_000.0
+        ));
+
+        // Rect-only board branch of is_segment_board_margin_at_least and is_track_cell_statically_blocked
+        let rect_board = Board::builder("rect_seg", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(1)
+            .build();
+        let rect_eng = GridEngine::new(&rect_board, &cfg).expect("rect_eng");
+        assert!(rect_eng.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(2.0, 2.0), Point::mm(8.0, 2.0)),
+            1_000_000.0
+        ));
+        assert!(!rect_eng.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(0.2, 2.0), Point::mm(8.0, 2.0)),
+            1_000_000.0
+        ));
+
+        // collect_route_halo_cells stub_segments stamping (zero radius, full disk, and outer annulus)
+        let empty_table = HaloTable {
+            tt: vec![],
+            tv: vec![],
+            vt: vec![],
+            vv: vec![],
+            slash_to_track: vec![],
+            track_to_slash: vec![],
+            bslash_to_track: vec![],
+            track_to_bslash: vec![],
+            slash_to_via: vec![],
+            via_to_slash: vec![],
+            bslash_to_via: vec![],
+            via_to_bslash: vec![],
+        };
+        let stub_seg = Segment::new(engine.cell_point(4, 4), engine.cell_point(6, 4));
+        let stub_route = NetRoute {
+            net_id: n_base,
+            rule_idx: 0,
+            paths: vec![],
+            track_cells: vec![],
+            diag_slash_cells: vec![],
+            diag_bslash_cells: vec![],
+            vias: vec![],
+            stub_segments: vec![(stub_seg, 0)],
+            stub_check_cells: vec![],
+        };
+        let (mut st, mut sv, mut ss, mut sb) = (vec![], vec![], vec![], vec![]);
+        collect_route_halo_cells(
+            engine.geom,
+            &stub_route,
+            &empty_table,
+            false,
+            (0.0, 0.0, 0.0, 0.0),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        assert!(st.is_empty() && sv.is_empty() && ss.is_empty() && sb.is_empty());
+
+        let pitch_f = engine.geom.pitch as f64;
+        // Full disk: in = 0.0, out_tt = 1.2 * pitch, out_tv = 1.7 * pitch
+        collect_route_halo_cells(
+            engine.geom,
+            &stub_route,
+            &empty_table,
+            false,
+            (0.0, 1.2 * pitch_f, 0.0, 1.7 * pitch_f),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        assert!(st.contains(&(engine.idx(5, 4, 0) as u32)));
+        assert!(st.contains(&(engine.idx(5, 5, 0) as u32)));
+        assert!(!st.contains(&(engine.idx(5, 6, 0) as u32)));
+        assert!(sv.contains(&(engine.idx(5, 5, 0) as u32)));
+        assert!(ss.contains(&(engine.idx(4, 4, 0) as u32)));
+        assert!(sb.contains(&(engine.idx(4, 4, 0) as u32)));
+
+        // Proper annulus: in_tt = 0.8 * pitch, out_tt = 1.6 * pitch; in_tv = 1.2 * pitch, out_tv = 2.2 * pitch
+        collect_route_halo_cells(
+            engine.geom,
+            &stub_route,
+            &empty_table,
+            false,
+            (0.8 * pitch_f, 1.6 * pitch_f, 1.2 * pitch_f, 2.2 * pitch_f),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        // On-segment cell (5, 4) has d = 0 < in_tt -> excluded from annulus!
+        assert!(!st.contains(&(engine.idx(5, 4, 0) as u32)));
+        // Cell (5, 5) has d = 1.0 * pitch in [0.8, 1.6) -> included in st, excluded from sv (d < 1.2)!
+        assert!(st.contains(&(engine.idx(5, 5, 0) as u32)));
+        assert!(!sv.contains(&(engine.idx(5, 5, 0) as u32)));
+        // Cell (5, 6) has d = 2.0 * pitch in [1.2, 2.2) -> included in sv, excluded from st!
+        assert!(sv.contains(&(engine.idx(5, 6, 0) as u32)));
+        assert!(!st.contains(&(engine.idx(5, 6, 0) as u32)));
+        // Diagonal squares at y=5 (distance 1.0*pitch to stub at y=4) lie in [0.8, 1.6)
+        assert!(ss.contains(&(engine.idx(4, 5, 0) as u32)));
+        assert!(sb.contains(&(engine.idx(4, 5, 0) as u32)));
+        // Diagonal squares directly touching stub (y=4, d=0) excluded from annulus
+        assert!(!ss.contains(&(engine.idx(4, 4, 0) as u32)));
+        assert!(!sb.contains(&(engine.idx(4, 4, 0) as u32)));
     }
 }

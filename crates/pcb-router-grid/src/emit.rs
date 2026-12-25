@@ -95,11 +95,7 @@ impl<'a> GridEngine<'a> {
         pad_entries: &[ResolvedPadEntry],
     ) -> (Vec<(Segment, u8)>, Vec<usize>) {
         let mut endpoint_cells: Vec<usize> = Vec::with_capacity(paths.len() * 2);
-        let mut has_single_cell_path = false;
         for path in paths {
-            if path.len() == 1 {
-                has_single_cell_path = true;
-            }
             if let Some(&first) = path.first() {
                 endpoint_cells.push(self.idx(first.x, first.y, first.l));
             }
@@ -110,22 +106,10 @@ impl<'a> GridEngine<'a> {
         endpoint_cells.sort_unstable();
         endpoint_cells.dedup();
 
-        // Fast path: if every visited endpoint entry is a Tier-1a cell (strictly inside/on pad
-        // copper) and there are no 0-step single-cell paths, every pad endpoint already has an
-        // incident track segment or coaxial via achieving Electrical Contact.
-        let any_possible_stub = has_single_cell_path
-            || pad_entries
-                .iter()
-                .any(|e| !e.is_tier1a && endpoint_cells.binary_search(&e.cell_idx).is_ok());
-        if !any_possible_stub {
-            return (Vec::new(), Vec::new());
-        }
-
         let mut net_tracks = Vec::new();
         self.emit_path_tracks(net_id, width, paths, &mut net_tracks);
 
         let half_v = self.board.rules.via_diameter.half_f64();
-        let pitch_f = self.geom.pitch as f64;
         let mut seen_pairs: Vec<(usize, usize)> = Vec::new();
         let mut stub_segments: Vec<(Segment, u8)> = Vec::new();
         let mut stub_check_cells: Vec<usize> = Vec::new();
@@ -174,8 +158,8 @@ impl<'a> GridEngine<'a> {
 
             // Record snapped interior grid cells along the stub so PathFinder conflict checks
             // detect foreign tracks crossing a multi-pitch Tier-2 stub symmetrically.
-            let len_nm = pt.distance_nm(pad.position);
-            let steps = ((len_nm / (pitch_f * 0.5)).ceil() as usize).max(1);
+            let (px, py) = self.snap_point(pad.position);
+            let steps = px.abs_diff(c.x).saturating_add(py.abs_diff(c.y)).max(1) as usize;
             for s in 0..=steps {
                 let t = s as f64 / steps as f64;
                 let sample = Point::nm(
@@ -245,5 +229,169 @@ impl<'a> GridEngine<'a> {
         }
         overlay.push_layer(layer);
         overlay
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pcb_core::{Board, DesignRules, LayerId, LayerSet, Nm, PadShape, Point, Rect};
+
+    use crate::GridConfig;
+    use crate::grid::{Cell, GridEngine, ResolvedPadEntry};
+
+    #[test]
+    fn compute_contact_only_stubs_handles_via_contact_bounds_and_multipitch_check_cells() {
+        let mut b = Board::builder("emit_stubs", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(4)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.2),
+                clearance: Nm::from_mm(0.2),
+                via_diameter: Nm::from_mm(0.6), // half_v = 0.3mm = 300_000nm
+                via_drill: Nm::from_mm(0.3),
+                edge_clearance: Nm::from_mm(0.2),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        // Pad 0 at (3.25mm, 3.0mm), circle d=0.4mm (r=0.2mm):
+        // From grid cell (6, 6) = (3.0mm, 3.0mm), dist to pad copper = 0.25 - 0.20 = 0.05mm <= half_v (0.3mm)
+        b.add_pad(
+            "P0",
+            Point::mm(3.25, 3.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.4),
+            },
+            0,
+            LayerSet::All,
+            Some(n1),
+            None,
+        );
+        // Pad 1 at (4.0mm, 3.0mm), circle d=0.4mm (r=0.2mm):
+        // From grid cell (6, 6) = (3.0mm, 3.0mm), dist to pad copper = 1.0 - 0.2 = 0.8mm > half_v (0.3mm)
+        b.add_pad(
+            "P1",
+            Point::mm(4.0, 3.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.4),
+            },
+            0,
+            LayerSet::All,
+            Some(n1),
+            None,
+        );
+        // Pad 2 at (3.02mm, 3.01mm) (near (6,6) on 0.5mm pitch) for multi-pitch diagonal stub from (4,4)
+        b.add_pad(
+            "P2",
+            Point::mm(3.02, 3.01),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.2),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n1),
+            None,
+        );
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.5),
+            ..Default::default()
+        };
+        let engine = GridEngine::new(&board, &cfg).expect("engine");
+
+        // 1. Via contact tests at cell (6, 6, l=1):
+        let c1 = Cell { x: 6, y: 6, l: 1 };
+        let idx1 = engine.idx(6, 6, 1);
+        let paths = vec![vec![c1]];
+        let entry_p0 = vec![ResolvedPadEntry {
+            pad_idx: 0,
+            cell_idx: idx1,
+            is_tier3: false,
+        }];
+        // Matching via covering l=1 (exact lower bound l_lo=1 and exact upper bound l_hi=1) -> 0 stubs
+        for span in [(1, 2), (0, 1), (0, 2)] {
+            let (stubs, _) = engine.compute_contact_only_stubs(
+                n1,
+                board.rules.trace_width,
+                &paths,
+                &[(6, 6, span.0, span.1)],
+                &entry_p0,
+            );
+            assert!(stubs.is_empty(), "via span {span:?} should contact P0");
+        }
+        // Mismatched vx, mismatched vy, c.l < l_lo, c.l > l_hi -> each emits 1 stub
+        for bad_via in [(5, 6, 0, 3), (6, 5, 0, 3), (6, 6, 2, 3), (6, 6, 0, 0)] {
+            let (stubs, _) = engine.compute_contact_only_stubs(
+                n1,
+                board.rules.trace_width,
+                &paths,
+                &[bad_via],
+                &entry_p0,
+            );
+            assert_eq!(stubs.len(), 1, "bad via {bad_via:?} must not suppress stub");
+        }
+        // Coaxial via on P1 where dist - half_v > CONTACT_EPS_NM -> emits 1 stub
+        let entry_p1 = vec![ResolvedPadEntry {
+            pad_idx: 1,
+            cell_idx: idx1,
+            is_tier3: false,
+        }];
+        let (stubs_far, _) = engine.compute_contact_only_stubs(
+            n1,
+            board.rules.trace_width,
+            &paths,
+            &[(6, 6, 0, 3)],
+            &entry_p1,
+        );
+        assert_eq!(
+            stubs_far.len(),
+            1,
+            "too-far via must not suppress stub for P1"
+        );
+
+        // 2. Multi-pitch diagonal stub from (4,4,0) -> P2 near (6,6,0) and reverse (8,8,0) -> P2:
+        let c_lo = Cell { x: 4, y: 4, l: 0 };
+        let (stubs_diag, cells_diag) = engine.compute_contact_only_stubs(
+            n1,
+            board.rules.trace_width,
+            &[vec![c_lo]],
+            &[],
+            &[ResolvedPadEntry {
+                pad_idx: 2,
+                cell_idx: engine.idx(4, 4, 0),
+                is_tier3: false,
+            }],
+        );
+        assert_eq!(stubs_diag.len(), 1);
+        assert_eq!(
+            cells_diag,
+            vec![
+                engine.idx(4, 4, 0),
+                engine.idx(5, 5, 0),
+                engine.idx(6, 6, 0),
+            ],
+            "2-pitch diagonal stub must record all 3 interior/endpoint snapped cells"
+        );
+
+        let c_hi = Cell { x: 8, y: 8, l: 0 };
+        let (stubs_rev, cells_rev) = engine.compute_contact_only_stubs(
+            n1,
+            board.rules.trace_width,
+            &[vec![c_hi]],
+            &[],
+            &[ResolvedPadEntry {
+                pad_idx: 2,
+                cell_idx: engine.idx(8, 8, 0),
+                is_tier3: false,
+            }],
+        );
+        assert_eq!(stubs_rev.len(), 1);
+        assert_eq!(
+            cells_rev,
+            vec![
+                engine.idx(6, 6, 0),
+                engine.idx(7, 7, 0),
+                engine.idx(8, 8, 0),
+            ],
+            "reverse 2-pitch diagonal stub must record all 3 snapped cells"
+        );
     }
 }

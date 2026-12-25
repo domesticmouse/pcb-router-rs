@@ -6,7 +6,7 @@ use crate::spatial::IndexedPolygon;
 use crate::units::Nm;
 
 use super::polygon::{
-    expand_rect_by_nm, point_to_indexed_polygon_boundary_closest_nm,
+    MAX_SAFE_EXPAND_NM, expand_rect_by_nm, point_to_indexed_polygon_boundary_closest_nm,
     point_to_polygon_boundary_closest_nm, point_to_polygon_boundary_distance_nm,
 };
 use super::segment::{
@@ -405,29 +405,25 @@ fn collect_outside_inner_vertex_indices(
     out: &mut Vec<usize>,
 ) {
     let verts = &ipoly.polygon().vertices;
-    if !ipoly.is_indexed() {
-        for (idx, &v) in verts.iter().enumerate() {
-            if !inner.contains_point(v) {
-                out.push(idx);
-            }
-        }
-        return;
-    }
+    let left_edge = Nm(inner.min.x.0.saturating_sub(1));
+    let right_edge = Nm(inner.max.x.0.saturating_add(1));
+    let bottom_edge = Nm(inner.min.y.0.saturating_sub(1));
+    let top_edge = Nm(inner.max.y.0.saturating_add(1));
 
     let strips = [
-        (poly_bbox.min.x < inner.min.x).then_some(Rect {
+        (poly_bbox.min.x <= left_edge).then_some(Rect {
             min: poly_bbox.min,
             max: Point::new(inner.min.x, poly_bbox.max.y),
         }),
-        (poly_bbox.max.x > inner.max.x).then_some(Rect {
+        (poly_bbox.max.x >= right_edge).then_some(Rect {
             min: Point::new(inner.max.x, poly_bbox.min.y),
             max: poly_bbox.max,
         }),
-        (poly_bbox.min.y < inner.min.y).then_some(Rect {
+        (poly_bbox.min.y <= bottom_edge).then_some(Rect {
             min: poly_bbox.min,
             max: Point::new(poly_bbox.max.x, inner.min.y),
         }),
-        (poly_bbox.max.y > inner.max.y).then_some(Rect {
+        (poly_bbox.max.y >= top_edge).then_some(Rect {
             min: Point::new(poly_bbox.min.x, inner.max.y),
             max: poly_bbox.max,
         }),
@@ -440,10 +436,8 @@ fn collect_outside_inner_vertex_indices(
             ControlFlow::Continue(())
         });
     }
-    if out.len() > 1 {
-        out.sort_unstable();
-        out.dedup();
-    }
+    out.sort_unstable();
+    out.dedup();
 }
 
 /// Jordan-complete signed margin from filled [`IndexedPolygon`] `ipoly` to `board`'s
@@ -452,6 +446,16 @@ fn collect_outside_inner_vertex_indices(
 /// Uses BVH acceleration over `ipoly`, `outline_indexed`, and `cutouts_indexed` with
 /// deterministic tie-breaking for bit-for-bit parity with
 /// [`polygon_to_board_margin_closest_nm`] and zero `O(V)` scan on passing zones.
+#[inline]
+fn board_inner_rect(outline: Rect, margin_nm: f64) -> Option<Rect> {
+    if margin_nm <= MAX_SAFE_EXPAND_NM {
+        let inset_nm = (margin_nm.floor() as i64).max(0).saturating_add(1);
+        outline.inset(Nm(inset_nm))
+    } else {
+        None
+    }
+}
+
 pub fn indexed_polygon_to_board_margin_closest_within_nm(
     ipoly: &IndexedPolygon<'_>,
     board: &Board,
@@ -467,12 +471,7 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
 
     // Fast path: rectangular board with no cutouts.
     if board.outline_polygon.is_none() && board.cutouts.is_empty() {
-        let inner = if max_margin_nm.is_finite() && max_margin_nm < (i64::MAX / 4) as f64 {
-            let inset_nm = (max_margin_nm.floor() as i64).max(0).saturating_add(1);
-            board.outline.inset(Nm(inset_nm))
-        } else {
-            None
-        };
+        let inner = board_inner_rect(board.outline, max_margin_nm);
         if let Some(inner_rect) = inner
             && inner_rect.contains_rect(poly_bbox)
         {
@@ -510,9 +509,7 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
         Some(oi) => oi.contains_point(v0),
         None => board.outline.contains_point(v0),
     };
-    let v0_in_cutout = cutouts_indexed
-        .iter()
-        .any(|ci| ci.bbox().is_some_and(|bb| bb.contains_point(v0)) && ci.contains_point(v0));
+    let v0_in_cutout = cutouts_indexed.iter().any(|ci| ci.contains_point(v0));
 
     let enclosed_cutout_pt = cutouts_indexed.iter().find_map(|ci| {
         let &cv = ci.polygon().vertices.first()?;
@@ -526,12 +523,7 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
     let mut rect_cand_verts = Vec::new();
     let mut rect_all_verts = false;
     if outline_indexed.is_none() {
-        let inner = if search_dist.is_finite() && search_dist < (i64::MAX / 4) as f64 {
-            let inset_nm = (search_dist.floor() as i64).saturating_add(1);
-            board.outline.inset(Nm(inset_nm))
-        } else {
-            None
-        };
+        let inner = board_inner_rect(board.outline, search_dist);
         match inner {
             Some(inner_rect) => {
                 if !inner_rect.contains_rect(poly_bbox) {
@@ -577,7 +569,12 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
                 poly_exp.max.y.min(b_exp.max.y),
             ),
         };
-        if poly.vertices.len() <= bpoly.polygon().vertices.len() {
+        if poly
+            .vertices
+            .len()
+            .cmp(&bpoly.polygon().vertices.len())
+            .is_le()
+        {
             let _ = ipoly.query_edge_indices_while(overlap, |pe_idx, pe| {
                 let q = expand_rect_by_nm(pe.bbox(), search_dist);
                 let _ = bpoly.query_edge_indices_while(q, |be_idx, be| {
@@ -638,10 +635,7 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
     let may_have_outside_vertex = !v0_in_outline
         || v0_in_cutout
         || rect_all_verts
-        || edge_hits.iter().any(|h| h.cp.distance_nm == 0.0)
-        || rect_cand_verts
-            .iter()
-            .any(|&vi| !board.outline.contains_point(poly.vertices[vi]));
+        || edge_hits.iter().any(|h| h.cp.distance_nm == 0.0);
 
     let mut best: Option<SignedMargin> = None;
 
@@ -707,9 +701,7 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
         return (b.margin_nm <= max_margin_nm).then_some(b);
     }
 
-    if edge_hits.len() > 1 {
-        edge_hits.sort_unstable_by_key(|h| (h.bpoly_idx, h.pe_idx, h.be_idx));
-    }
+    edge_hits.sort_unstable_by_key(|h| (h.bpoly_idx, h.pe_idx, h.be_idx));
     for h in edge_hits {
         if best.is_none_or(|b| h.cp.distance_nm < b.margin_nm) {
             best = Some(SignedMargin {
@@ -717,11 +709,26 @@ pub fn indexed_polygon_to_board_margin_closest_within_nm(
                 feature_point: h.cp.point_a,
                 boundary_point: h.cp.point_b,
             });
-            if h.cp.distance_nm == 0.0 {
-                break;
-            }
         }
     }
 
     best.filter(|b| b.margin_nm <= max_margin_nm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_inner_rect_handles_finite_negative_and_non_finite_margins() {
+        let outline = Rect::from_mm(0.0, 0.0, 20.0, 20.0);
+        assert_eq!(
+            board_inner_rect(outline, 1_000_000.5),
+            outline.inset(Nm(1_000_001))
+        );
+        assert_eq!(board_inner_rect(outline, -50.0), outline.inset(Nm(1)));
+        assert_eq!(board_inner_rect(outline, f64::INFINITY), None);
+        assert_eq!(board_inner_rect(outline, f64::NAN), None);
+        assert_eq!(board_inner_rect(outline, MAX_SAFE_EXPAND_NM * 2.0), None);
+    }
 }

@@ -439,15 +439,17 @@ pub(crate) fn check_connectivity_with_index(
 
         // Zone <-> Zone (same-net, same-layer Electrical Contact within CONTACT_EPS_NM)
         for (zi, &(layer_a, poly_a, bb_a)) in zone_polys.iter().enumerate() {
+            let na = z_off + zi;
             zone_tree.query(bb_a, |zj_u32| {
                 let zj = zj_u32 as usize;
-                if zj > zi && uf.find(z_off + zi) != uf.find(z_off + zj) {
+                let nb = z_off + zj;
+                if uf.find(na) != uf.find(nb) {
                     let (layer_b, poly_b, bb_b) = zone_polys[zj];
                     if layer_a == layer_b
                         && bb_a.intersects(bb_b)
                         && indexed_polygons_within_distance_nm(poly_a, poly_b, CONTACT_EPS_NM)
                     {
-                        uf.union(z_off + zi, z_off + zj);
+                        uf.union(na, nb);
                     }
                 }
             });

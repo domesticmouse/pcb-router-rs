@@ -7,7 +7,7 @@ use pcb_core::distance::{
 };
 use pcb_core::{DebugOverlay, Layer, NetId, Nm, Pad, Rect, RouteError, RoutingSolution, Segment};
 
-use crate::grid::{Cell, GridEngine, NetRoute, ResolvedPadEntry, net_bbox_perimeter};
+use crate::grid::{Cell, GridEngine, GridGeom, NetRoute, ResolvedPadEntry, net_bbox_perimeter};
 
 /// Contact tolerance (10 nm) matching `pcb_drc::connectivity::CONTACT_EPS_NM` for
 /// direct same-net pad-to-pad **Electrical Contact** and contact-only stub emission.
@@ -132,9 +132,7 @@ fn prim_mst_component_order(pads: &[&Pad], components: &[Vec<usize>]) -> Vec<usi
         for &pi in &components[ci] {
             for &pj in &components[cj] {
                 let d = pads[pi].position.distance_nm(pads[pj].position);
-                if d < best {
-                    best = d;
-                }
+                best = best.min(d);
             }
         }
         best
@@ -164,16 +162,60 @@ fn prim_mst_component_order(pads: &[&Pad], components: &[Vec<usize>]) -> Vec<usi
         for j in 1..c {
             if !in_tree[j] {
                 let d = comp_dist(best_j, j);
-                if d < min_dist[j] {
-                    min_dist[j] = d;
-                }
+                min_dist[j] = min_dist[j].min(d);
             }
         }
     }
     order
 }
 
+#[inline]
+fn history_increment(iter: u32) -> u32 {
+    250 + iter * 100
+}
+
 impl<'a> GridEngine<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn collect_route_conflicts(
+        geom: GridGeom,
+        occ_track: &[u16],
+        occ_via: &[u16],
+        occ_diag_slash: &[u16],
+        occ_diag_bslash: &[u16],
+        route: &NetRoute,
+        congested_cells: &mut Vec<u32>,
+        congested_diag: &mut Vec<u32>,
+    ) {
+        for &idx in &route.track_cells {
+            if occ_track[idx] > 1 {
+                congested_cells.push(idx as u32);
+            }
+        }
+        for &idx in &route.stub_check_cells {
+            if occ_track[idx] > 1 {
+                congested_cells.push(idx as u32);
+            }
+        }
+        for &sq in &route.diag_slash_cells {
+            if occ_diag_slash[sq] > 1 {
+                congested_diag.push(sq as u32);
+            }
+        }
+        for &sq in &route.diag_bslash_cells {
+            if occ_diag_bslash[sq] > 1 {
+                congested_diag.push(sq as u32);
+            }
+        }
+        for &(vx, vy, l_lo, l_hi) in &route.vias {
+            for l in l_lo..=l_hi {
+                let id = geom.idx(vx, vy, l);
+                if occ_via[id] > 1 {
+                    congested_cells.push(id as u32);
+                }
+            }
+        }
+    }
+
     pub(crate) fn run(&mut self) -> Result<(RoutingSolution, u32, DebugOverlay), RouteError> {
         // Order nets by ascending bounding-box span (shorter nets first, longer nets adapt).
         let mut net_order: Vec<NetId> = self
@@ -242,34 +284,16 @@ impl<'a> GridEngine<'a> {
                     self.apply_annular_net_deltas(&routes, slot, rule_idx);
                 }
                 if let Some(route) = &routes[slot] {
-                    for &idx in &route.track_cells {
-                        if self.occ_track[idx] > 1 {
-                            self.congested_cells.push(idx as u32);
-                        }
-                    }
-                    for &idx in &route.stub_check_cells {
-                        if self.occ_track[idx] > 1 {
-                            self.congested_cells.push(idx as u32);
-                        }
-                    }
-                    for &sq in &route.diag_slash_cells {
-                        if self.occ_diag_slash[sq] > 1 {
-                            self.congested_diag.push(sq as u32);
-                        }
-                    }
-                    for &sq in &route.diag_bslash_cells {
-                        if self.occ_diag_bslash[sq] > 1 {
-                            self.congested_diag.push(sq as u32);
-                        }
-                    }
-                    for &(vx, vy, l_lo, l_hi) in &route.vias {
-                        for l in l_lo..=l_hi {
-                            let id = geom.idx(vx, vy, l);
-                            if self.occ_via[id] > 1 {
-                                self.congested_cells.push(id as u32);
-                            }
-                        }
-                    }
+                    Self::collect_route_conflicts(
+                        geom,
+                        &self.occ_track,
+                        &self.occ_via,
+                        &self.occ_diag_slash,
+                        &self.occ_diag_bslash,
+                        route,
+                        &mut self.congested_cells,
+                        &mut self.congested_diag,
+                    );
                 }
                 if exceeds_base {
                     self.rollback_annular_net_deltas();
@@ -281,7 +305,7 @@ impl<'a> GridEngine<'a> {
                 break;
             }
 
-            let hist_inc = 250 + iter * 100;
+            let hist_inc = history_increment(iter);
             self.congested_cells.sort_unstable();
             self.congested_cells.dedup();
             for &idx in &self.congested_cells {
@@ -413,7 +437,7 @@ impl<'a> GridEngine<'a> {
         let mut diag_bslash_cells: Vec<usize> = Vec::new();
         let mut vias: Vec<(u32, u32, u8, u8)> = Vec::new();
 
-        for (step, &comp_idx) in order[1..].iter().enumerate() {
+        for &comp_idx in &order[1..] {
             let (comp_cells, comp_tier3) = self.resolve_component_entries(
                 net_id,
                 active_w,
@@ -423,7 +447,6 @@ impl<'a> GridEngine<'a> {
                 track_override,
                 &mut pad_entries,
             );
-            let has_more_components = step + 2 < order.len();
             // Reversed A*: seed heap only with `comp_cells` (~1–12 cells) and stop in `O(1)`
             // upon hitting any cell stamped in `tree_gen == tree_epoch`.
             let path = self.astar_search_to_tree(
@@ -463,15 +486,13 @@ impl<'a> GridEngine<'a> {
                     // Block adjacent cells within drill diameter on the newly covered layers in
                     // `merged_lo..=merged_hi` so subsequent components cannot place an
                     // overlapping-span drill hole while still allowing disjoint blind/buried vias.
-                    if has_more_components {
-                        self.pad_obstacles.stamp_temp_via_halo(
-                            self.geom,
-                            &self.halo_via_drill,
-                            (a.x, a.y),
-                            (merged_lo, merged_hi),
-                            &already_stamped,
-                        )?;
-                    }
+                    self.pad_obstacles.stamp_temp_via_halo(
+                        self.geom,
+                        &self.halo_via_drill,
+                        (a.x, a.y),
+                        (merged_lo, merged_hi),
+                        &already_stamped,
+                    )?;
                 } else if a.x != b.x && a.y != b.y {
                     let sx = a.x.min(b.x);
                     let sy = a.y.min(b.y);
@@ -492,10 +513,7 @@ impl<'a> GridEngine<'a> {
                 self.stamp_tree_cell(id, tree_epoch, &mut tree_bboxes[..nl_usize]);
             }
             for &t3 in &comp_tier3 {
-                let t3_u32 = t3 as u32;
-                if !tier3_tree_cells.contains(&t3_u32) {
-                    tier3_tree_cells.push(t3_u32);
-                }
+                tier3_tree_cells.push(t3 as u32);
             }
             paths.push(path);
         }
@@ -615,7 +633,6 @@ impl<'a> GridEngine<'a> {
                         out.push(ResolvedPadEntry {
                             pad_idx,
                             cell_idx,
-                            is_tier1a: true,
                             is_tier3: false,
                         });
                     } else if d <= active_half_t
@@ -631,7 +648,6 @@ impl<'a> GridEngine<'a> {
                         tier1_endcap_entries.push(ResolvedPadEntry {
                             pad_idx,
                             cell_idx,
-                            is_tier1a: false,
                             is_tier3: false,
                         });
                     }
@@ -677,7 +693,6 @@ impl<'a> GridEngine<'a> {
                     out.push(ResolvedPadEntry {
                         pad_idx,
                         cell_idx,
-                        is_tier1a: false,
                         is_tier3: false,
                     });
                 }
@@ -692,7 +707,6 @@ impl<'a> GridEngine<'a> {
                     out.push(ResolvedPadEntry {
                         pad_idx,
                         cell_idx: self.idx(gx, gy, l),
-                        is_tier1a: false,
                         is_tier3: true,
                     });
                 }
@@ -788,10 +802,8 @@ impl<'a> GridEngine<'a> {
             let src_g = if occ > 0 {
                 occ.saturating_mul(present_penalty)
                     .saturating_add(self.history[src])
-            } else if self.history[src] > 0 {
-                self.history[src] / 4
             } else {
-                0
+                self.history[src] / 4
             };
             self.seen_gen[src] = epoch;
             self.g_score[src] = src_g;
@@ -812,7 +824,7 @@ impl<'a> GridEngine<'a> {
 
         while let Some(item) = self.heap.pop() {
             let item_idx = item.idx as usize;
-            if item.g > self.g_score[item_idx] {
+            if item.g != self.g_score[item_idx] {
                 continue;
             }
             if self.tree_gen[item_idx] == tree_epoch {
@@ -841,7 +853,6 @@ impl<'a> GridEngine<'a> {
                     || self.pad_obstacles.is_track_blocked(nidx, track_override);
                 if blocked
                     && !(self.tree_gen[nidx] == tree_epoch
-                        && !tier3_tree_cells.is_empty()
                         && tier3_tree_cells.contains(&(nidx as u32)))
                 {
                     continue;
@@ -897,7 +908,7 @@ impl<'a> GridEngine<'a> {
                     step_cost = step_cost
                         .saturating_add(occ.saturating_mul(present_penalty))
                         .saturating_add(self.history[nidx]);
-                } else if self.history[nidx] > 0 {
+                } else {
                     step_cost = step_cost.saturating_add(self.history[nidx] / 4);
                 }
 
@@ -912,7 +923,7 @@ impl<'a> GridEngine<'a> {
                         step_cost = step_cost
                             .saturating_add(diag_occ.saturating_mul(present_penalty))
                             .saturating_add(self.history_diag[diag_sq]);
-                    } else if self.history_diag[diag_sq] > 0 {
+                    } else {
                         step_cost = step_cost.saturating_add(self.history_diag[diag_sq] / 4);
                     }
                 }
@@ -1611,5 +1622,657 @@ mod tests {
             Some(engine.cell_of(c_free)),
             "reversed A* must depart from uncongested c_free instead of congested closer c_near"
         );
+    }
+
+    #[test]
+    fn layer_bbox_octile_heuristic_prim_mst_and_conflict_helpers() {
+        // 1. LayerBbox::include
+        let mut bb = LayerBbox::EMPTY;
+        assert!(!bb.populated);
+        bb.include(10, 20);
+        assert!(bb.populated);
+        assert_eq!((bb.min_x, bb.max_x, bb.min_y, bb.max_y), (10, 10, 20, 20));
+        bb.include(5, 25);
+        bb.include(15, 10);
+        assert_eq!((bb.min_x, bb.max_x, bb.min_y, bb.max_y), (5, 15, 10, 25));
+
+        // 2. octile_dist_to_tree: below/left, above/right, inside, same-layer vs other-layer
+        let mut bb1 = LayerBbox::EMPTY;
+        bb1.include(20, 30);
+        let bboxes = [bb, bb1];
+        // dx = 5 - 2 = 3, dy = 10 - 5 = 5 -> dmin = 3, dmax = 5 -> 3*141 + 2*100 = 623 (same layer)
+        assert_eq!(
+            octile_dist_to_tree(Cell { x: 2, y: 5, l: 0 }, &bboxes, 100, 141, 500),
+            623
+        );
+        // Same point on layer 1: to bb0 = 623 + 500 = 1123; to bb1: dx=18, dy=25 -> much larger
+        assert_eq!(
+            octile_dist_to_tree(Cell { x: 2, y: 5, l: 1 }, &bboxes, 100, 141, 500),
+            1123
+        );
+        // Strictly inside bb0 -> 0 on layer 0, via_cost=500 on layer 1
+        assert_eq!(
+            octile_dist_to_tree(Cell { x: 5, y: 10, l: 0 }, &bboxes, 100, 141, 500),
+            0
+        );
+        // Above/right of bb0: x=18 (dx=3), y=26 (dy=1) -> 1*141 + 2*100 = 341
+        assert_eq!(
+            octile_dist_to_tree(Cell { x: 18, y: 26, l: 0 }, &bboxes, 100, 141, 500),
+            341
+        );
+
+        // 3. prim_mst_component_order: c=0, c=1, equidistant tie, and 4-component chain
+        let mk_pad = |id: u32, x: f64, y: f64| Pad {
+            id: pcb_core::PadId(id),
+            name: format!("P{id}"),
+            position: Point::mm(x, y),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(0.5),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Single(LayerId(0)),
+            net: None,
+            drill: None,
+        };
+        let p0 = mk_pad(0, 0.0, 0.0);
+        let p1 = mk_pad(1, 10.0, 0.0);
+        let p2 = mk_pad(2, 1.0, 0.0);
+        let p3 = mk_pad(3, 2.0, 0.0);
+        let p4 = mk_pad(4, 3.0, 0.0);
+        let pads_chain = [&p0, &p1, &p2, &p3, &p4];
+        assert_eq!(
+            prim_mst_component_order(&pads_chain, &[]),
+            Vec::<usize>::new()
+        );
+        assert_eq!(prim_mst_component_order(&pads_chain, &[vec![0]]), vec![0]);
+        // Chain: comp 0=(0,0), comp 1=(10,0) far, comp 2=(1,0), comp 3=(2,0), comp 4=(3,0) -> [0,2,3,4,1]
+        assert_eq!(
+            prim_mst_component_order(&pads_chain, &[vec![0], vec![1], vec![2], vec![3], vec![4]]),
+            vec![0, 2, 3, 4, 1]
+        );
+        // Equidistant tie: comp 1 and comp 2 both at 5mm from comp 0 -> strict `<` picks 1 before 2
+        let q0 = mk_pad(0, 0.0, 0.0);
+        let q1 = mk_pad(1, 5.0, 0.0);
+        let q2 = mk_pad(2, -5.0, 0.0);
+        let pads_tie = [&q0, &q1, &q2];
+        assert_eq!(
+            prim_mst_component_order(&pads_tie, &[vec![0], vec![1], vec![2]]),
+            vec![0, 1, 2]
+        );
+
+        // 4. history_increment & collect_route_conflicts
+        assert_eq!(history_increment(2), 450);
+        assert_eq!(history_increment(3), 550);
+
+        let geom = GridGeom {
+            nx: 6,
+            ny: 6,
+            nl: 2,
+            origin_x: 0,
+            origin_y: 0,
+            pitch: 500_000,
+        };
+        let total = geom.total_cells();
+        let mut occ_t = vec![0u16; total];
+        let mut occ_v = vec![0u16; total];
+        let mut occ_s = vec![0u16; total];
+        let mut occ_b = vec![0u16; total];
+        let tc = geom.idx(1, 1, 0);
+        let sc = geom.idx(2, 2, 0);
+        let ds = geom.idx(3, 3, 0);
+        let db = geom.idx(4, 4, 0);
+        let vc0 = geom.idx(1, 4, 0);
+        let vc1 = geom.idx(1, 4, 1);
+        let route = NetRoute {
+            net_id: NetId(1),
+            rule_idx: 0,
+            paths: vec![],
+            track_cells: vec![tc],
+            diag_slash_cells: vec![ds],
+            diag_bslash_cells: vec![db],
+            vias: vec![(1, 4, 0, 1)],
+            stub_segments: vec![],
+            stub_check_cells: vec![sc],
+        };
+        // All occ == 1 -> ZERO conflicts
+        occ_t[tc] = 1;
+        occ_t[sc] = 1;
+        occ_s[ds] = 1;
+        occ_b[db] = 1;
+        occ_v[vc0] = 1;
+        occ_v[vc1] = 1;
+        let (mut cc, mut cd) = (vec![], vec![]);
+        GridEngine::collect_route_conflicts(
+            geom, &occ_t, &occ_v, &occ_s, &occ_b, &route, &mut cc, &mut cd,
+        );
+        assert!(cc.is_empty() && cd.is_empty());
+
+        // Each resource raised to 2 individually pushes its exact index
+        occ_t[tc] = 2;
+        occ_t[sc] = 2;
+        occ_s[ds] = 2;
+        occ_b[db] = 2;
+        occ_v[vc1] = 2;
+        GridEngine::collect_route_conflicts(
+            geom, &occ_t, &occ_v, &occ_s, &occ_b, &route, &mut cc, &mut cd,
+        );
+        assert_eq!(cc, vec![tc as u32, sc as u32, vc1 as u32]);
+        assert_eq!(cd, vec![ds as u32, db as u32]);
+    }
+
+    #[test]
+    fn pad_entry_tiers_stub_clear_and_astar_diag_and_seed_costs() {
+        use pcb_core::{DesignRules, KeepoutRestrictions};
+
+        // 1. Clean 1-net route breaks on iteration 1 (kills run() line 279 `|| !any_rerouted -> &&`)
+        let mut b1 = Board::builder("clean_iter1", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(2);
+        let n1 = b1.add_net("N1");
+        b1.add_pad(
+            "A",
+            Point::mm(2.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.8),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n1),
+            None,
+        );
+        b1.add_pad(
+            "B",
+            Point::mm(8.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.8),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n1),
+            None,
+        );
+        let board1 = b1.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.5),
+            ..Default::default()
+        };
+        let mut eng1 = GridEngine::new(&board1, &cfg).expect("eng1");
+        let (_, iters, _) = eng1.run().expect("run");
+        assert_eq!(iters, 1, "conflict-free board must break on iteration 1");
+
+        // 2. Test resolve_pad_entries_for_pad & is_stub_clear boundaries:
+        //    - Tier-1b endcap entry (no Tier-1a), one blocked & one clear
+        //    - Tier-2 in (-1, -1) quadrant only + nearest-ring cutoff (min_dist + 0.5 * pitch)
+        //    - is_stub_clear keepout exact half_t boundary and foreign-pad exact half_t + req_clr boundary
+        let mut b2 = Board::builder("entry_tiers", Rect::from_mm(0.0, 0.0, 12.0, 12.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.2), // half_t = 0.1mm
+                clearance: Nm::from_mm(0.2),
+                via_diameter: Nm::from_mm(0.6),
+                via_drill: Nm::from_mm(0.3),
+                edge_clearance: Nm::from_mm(0.4), // edge_t = 0.5mm
+                ..Default::default()
+            });
+        let na = b2.add_net("NA");
+        let nb = b2.add_net_with_rules("NB", None, Some(Nm::from_mm(0.4))); // elevates max_clr=0.4mm
+        // Pad 0 (NA): tiny 0.04mm circle at (3.25mm, 3.0mm), between x=3.0 and x=3.5:
+        //   cell (6,6)=(3.0,3.0) has d=0.23mm > half_t=0.1mm (Tier-2), NOT Tier-1!
+        //   Put keepout blocking x >= 3.0 & y >= 3.0 except (-1,-1) cell (5,5)=(2.5,2.5)!
+        // Pad 1 (NA): 0.24mm circle at (6.15mm, 6.0mm): r=0.12mm -> cell (12,12)=(6.0,6.0) has d=0.03mm <= half_t=0.1mm (Tier-1b!)
+        //   No cell inside pad (center at 6.15, r=0.12 -> [6.03..6.27]), so Tier-1a is empty and Tier-1b wins!
+        // Pad 2 (NB): foreign pad at (8.0mm, 6.0mm), circle d=0.4mm (r=0.2mm)
+        b2.add_pad(
+            "P_T2",
+            Point::mm(3.05, 3.05),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.04),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(na),
+            None,
+        );
+        b2.add_pad(
+            "P_T1B",
+            Point::mm(6.15, 6.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.24),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(na),
+            None,
+        );
+        b2.add_pad(
+            "P_FOREIGN",
+            Point::mm(8.0, 6.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.4),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(nb),
+            None,
+        );
+        // Pad 3 (NA): Tier-1b cell (12, 6)=(6.0, 3.0) is statically clear (d=0.12mm >= 0.10mm from KO_T1B_BLK),
+        //   and within endcap reach (d=0.03mm <= 0.10mm), but its stub to (6.15, 3.0) intersects KO_T1B_BLK!
+        b2.add_pad(
+            "P_T1B_BLK",
+            Point::mm(6.15, 3.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.24),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(na),
+            None,
+        );
+        b2.add_keepout_with_restrictions(
+            "KO_T1B_BLK",
+            Rect::from_mm(6.12, 2.95, 6.20, 3.05),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        // Tracks keepout [3.2..4.6, 1.8..4.6] blocks +x side of P_T2; [1.8..4.6, 3.2..4.6] blocks +y side.
+        b2.add_keepout_with_restrictions(
+            "KO_RIGHT",
+            Rect::from_mm(3.2, 1.8, 4.6, 4.6),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        b2.add_keepout_with_restrictions(
+            "KO_TOP",
+            Rect::from_mm(1.8, 3.2, 4.6, 4.6),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        // Keepout for is_stub_clear boundary test: [9.0..10.0, 9.0..10.0]
+        b2.add_keepout_with_restrictions(
+            "KO_STUB",
+            Rect::from_mm(9.0, 9.0, 10.0, 10.0),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        let board2 = b2.build();
+        let mut eng2 = GridEngine::new(&board2, &cfg).expect("eng2");
+        let w = board2.rules.trace_width; // 0.2mm (half_t = 0.1mm)
+        let clr = board2.rules.clearance; // 0.2mm
+        let edge_t = board2.rules.edge_clearance.0 as f64 + w.half_f64(); // 0.5mm
+
+        // Tier-1b test on P_T1B (pad_idx=1): only cell (12, 12) = (6.0, 6.0) is Tier-1b; no Tier-1a!
+        let ov = eng2
+            .pad_obstacles
+            .begin_net(eng2.geom, &board2, na)
+            .unwrap();
+        let mut entries = Vec::new();
+        eng2.resolve_pad_entries_for_pad(na, w, clr, 1, ov.as_deref(), &mut entries);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].cell_idx, eng2.idx(12, 12, 0));
+        assert!(!entries[0].is_tier3);
+
+        // Tier-1b stub-blocked test on P_T1B_BLK (pad_idx=3): cell (12, 6) has d <= half_t,
+        // is statically unblocked, yet is_stub_clear is false -> must NOT be accepted as non-tier3!
+        entries.clear();
+        eng2.resolve_pad_entries_for_pad(na, w, clr, 3, ov.as_deref(), &mut entries);
+        let c12_6 = eng2.idx(12, 6, 0);
+        assert!(
+            !entries.iter().any(|e| e.cell_idx == c12_6 && !e.is_tier3),
+            "Tier-1b cell with blocked stub must not be accepted as legal Tier-1b entry"
+        );
+
+        // Tier-2 test on P_T2 (pad_idx=0): block (6,6)=(3.0,3.0) statically so only (-x, -y) cells
+        // like (5,6), (6,5), (5,5) are clear! (5,6) and (6,5) are ~0.55mm; (4,4) is ~1.48mm > min_dist + 0.25mm -> excluded!
+        let c66 = eng2.idx(6, 6, 0);
+        eng2.static_flags[c66] |= crate::grid::STATIC_TRACK_BLOCKED;
+        // Also pad-block (6,5) via track_override to test pad_obstacles check in Tier-2 (`||` vs `&&`)
+        let c65 = eng2.idx(6, 5, 0);
+        let mut t2_ov = vec![false; eng2.geom.total_cells()];
+        t2_ov[c65] = true;
+        entries.clear();
+        eng2.resolve_pad_entries_for_pad(na, w, clr, 0, Some(&t2_ov), &mut entries);
+        eng2.static_flags[c66] &= !crate::grid::STATIC_TRACK_BLOCKED;
+        let resolved_cells: Vec<usize> = entries.iter().map(|e| e.cell_idx).collect();
+        assert!(resolved_cells.contains(&eng2.idx(5, 6, 0)));
+        assert!(!resolved_cells.contains(&c66));
+        assert!(!resolved_cells.contains(&c65));
+        assert!(
+            !resolved_cells.contains(&eng2.idx(4, 4, 0)),
+            "far 2-pitch corner must be excluded by nearest-ring cutoff"
+        );
+        eng2.pad_obstacles.end_net(eng2.geom, &board2, na);
+
+        // is_stub_clear exact boundaries:
+        // - Keepout KO_STUB [9..10, 9..10], active_half_t = 0.1mm:
+        //   seg at x=8.9 (d == 0.1mm == half_t) -> clear; seg at x=8.95 (d=0.05 < 0.1mm) -> blocked!
+        assert!(eng2.is_stub_clear(
+            Segment::new(Point::mm(8.9, 9.2), Point::mm(8.9, 9.8)),
+            0,
+            na,
+            w,
+            clr,
+            edge_t
+        ));
+        assert!(!eng2.is_stub_clear(
+            Segment::new(Point::mm(8.95, 9.2), Point::mm(8.95, 9.8)),
+            0,
+            na,
+            w,
+            clr,
+            edge_t
+        ));
+        // - Foreign pad P_FOREIGN (NB, clr=0.4mm) at (8.0, 6.0), r=0.2mm:
+        //   req_clr(NA, NB) = 0.4mm, active_half_t = 0.1mm -> threshold = 0.5mm from pad copper (x = 8.7mm).
+        assert!(eng2.is_stub_clear(
+            Segment::new(Point::mm(8.7, 5.8), Point::mm(8.7, 6.2)),
+            0,
+            na,
+            w,
+            clr,
+            edge_t
+        ));
+        assert!(!eng2.is_stub_clear(
+            Segment::new(Point::mm(8.65, 5.8), Point::mm(8.65, 6.2)),
+            0,
+            na,
+            w,
+            clr,
+            edge_t
+        ));
+        // - Edge clearance check (`edge_t = edge_clearance + active_half_t = 0.5mm`):
+        //   seg at x = 0.45mm (< 0.5mm, > 0.3mm = edge_clearance - half_t) -> blocked!
+        assert!(!eng2.is_stub_clear(
+            Segment::new(Point::mm(0.45, 5.0), Point::mm(0.45, 6.0)),
+            0,
+            na,
+            w,
+            clr,
+            edge_t
+        ));
+
+        // 3. A* reversed seed cost (`occ == 0` with `history[src] / 4`) + diagonal congestion
+        //    (`occ_diag_slash` / `history_diag / 4` / `diag_is_slash`) + diagonal side-cell `s2` guard!
+        //    Use a fresh GridEngine so all occ_track / occ_diag_* / history start at 0.
+        let mut eng_clean = GridEngine::new(&board1, &cfg).expect("eng_clean");
+        let nl = eng_clean.geom.nl as usize;
+        let epoch = eng_clean.next_tree_epoch();
+        let goal = eng_clean.idx(10, 10, 0);
+        let mut bboxes = [LayerBbox::EMPTY; 256];
+        eng_clean.stamp_tree_cell(goal, epoch, &mut bboxes[..nl]);
+
+        // Seed cost: c_near = (9,10) (left of goal, 1 step = 100), c_far = (12,10) (right of goal, 2 steps = 200).
+        // Give c_near occ=0, history=200 -> src_g = 200/4 = 50 -> total 150 < 200 -> picks c_near!
+        // (If `occ > 0` mutates to `occ >= 0`, src_g=200 -> total 300 > 200 -> picks c_far!
+        //  If `/ 4` mutates to `* 4`, src_g=800 -> picks c_far!)
+        let c_near = eng_clean.idx(9, 10, 0);
+        let c_far = eng_clean.idx(12, 10, 0);
+        eng_clean.history[c_near] = 200;
+        let p_low_h = eng_clean
+            .astar_search_to_tree(&[c_near, c_far], epoch, &bboxes[..nl], &[], w, None, 400)
+            .expect("search");
+        assert_eq!(p_low_h.first().copied(), Some(eng_clean.cell_of(c_near)));
+        // Raise c_near history to 800 -> src_g = 800/4 = 200 -> total 300 > 200 -> picks c_far!
+        // (If `/ 4` mutates to `% 4`, 800 % 4 = 0 -> total 100 < 200 -> picks c_near -> CAUGHT!)
+        eng_clean.history[c_near] = 800;
+        let p_hi_h = eng_clean
+            .astar_search_to_tree(&[c_near, c_far], epoch, &bboxes[..nl], &[], w, None, 400)
+            .expect("search");
+        assert_eq!(p_hi_h.first().copied(), Some(eng_clean.cell_of(c_far)));
+        eng_clean.history[c_near] = 0;
+
+        // Diagonal congestion & `diag_is_slash` & `history_diag / 4`:
+        // Start at (9, 9) -> goal (10, 10) is 1 `/` diagonal step (sq = (9,9), cost = 141) vs 2 ortho steps (200 + bend 20 + bias 15 = 235).
+        // Case A: occ_diag_slash[sq] = 0, history_diag[sq] = 200 -> diag cost = 141 + 50 = 191 < 235 -> takes diagonal!
+        //   (If `diag_occ > 0 -> >=`, adds 200 -> 341 > 235 -> avoids diagonal! If `/ 4 -> * 4`, adds 800 -> avoids!)
+        let sq99 = eng_clean.idx(9, 9, 0);
+        eng_clean.history_diag[sq99] = 200;
+        let p_diag_ok = eng_clean
+            .astar_search_to_tree(&[sq99], epoch, &bboxes[..nl], &[], w, None, 400)
+            .expect("diag ok");
+        assert_eq!(
+            p_diag_ok.len(),
+            2,
+            "low history_diag should keep diagonal step"
+        );
+        // Case B: history_diag[sq] = 800 -> diag cost = 141 + 200 = 341 > 235 -> takes 2 ortho steps!
+        //   (If `/ 4 -> % 4`, 800 % 4 = 0 -> takes diagonal -> CAUGHT!)
+        eng_clean.history_diag[sq99] = 800;
+        let p_diag_avoid = eng_clean
+            .astar_search_to_tree(&[sq99], epoch, &bboxes[..nl], &[], w, None, 400)
+            .expect("diag avoid");
+        assert_eq!(
+            p_diag_avoid.len(),
+            3,
+            "high history_diag should detour around diagonal"
+        );
+        eng_clean.history_diag[sq99] = 0;
+        // Case C: occ_diag_slash[sq99] = 1 (and occ_diag_bslash[sq99] = 0) -> detours around `/`!
+        //   (Kills `diag_is_slash: == -> !=` and `diag_occ > 0 -> ==, <`!)
+        eng_clean.occ_diag_slash[sq99] = 1;
+        let p_diag_occ = eng_clean
+            .astar_search_to_tree(&[sq99], epoch, &bboxes[..nl], &[], w, None, 400)
+            .expect("diag occ");
+        assert_eq!(
+            p_diag_occ.len(),
+            3,
+            "occ_diag_slash must deter `/` diagonal"
+        );
+        eng_clean.occ_diag_slash[sq99] = 0;
+        // Case D: foreign-pad side-cell `s2 = (c.x, c.y + dy)` = (9, 10) blocked (while (9, 8) is free):
+        //   blocks `/` diagonal from (9,9) to (10,10), forcing detour via (10,9)! (Kills `882: + -> -`!)
+        let mut s2_ov = vec![false; eng_clean.geom.total_cells()];
+        s2_ov[eng_clean.idx(9, 10, 0)] = true;
+        let p_side_block = eng_clean
+            .astar_search_to_tree(&[sq99], epoch, &bboxes[..nl], &[], w, Some(&s2_ov), 400)
+            .expect("side block");
+        assert_eq!(
+            p_side_block,
+            vec![
+                Cell { x: 9, y: 9, l: 0 },
+                Cell { x: 10, y: 9, l: 0 },
+                Cell { x: 10, y: 10, l: 0 },
+            ],
+            "pad-blocked side cell s2=(9,10) must forbid `/` diagonal"
+        );
+    }
+
+    #[test]
+    fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel() {
+        use pcb_core::DesignRules;
+
+        // 1. Verify diag_slash_cells vs diag_bslash_cells across ALL FOUR diagonal directions
+        //    (SW, NE for `/`, SE, NW for `\`) so `(a.x < b.x) == (a.y < b.y)` kills every `<`/`==` mutant.
+        let mut b = Board::builder("diag_dirs", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(3);
+        let n_slash_sw = b.add_net("SLASH_SW");
+        let n_slash_ne = b.add_net("SLASH_NE");
+        let n_bslash_se = b.add_net("BSLASH_SE");
+        let n_bslash_nw = b.add_net("BSLASH_NW");
+        let pad_circle = PadShape::Circle {
+            diameter: Nm::from_mm(0.4),
+        };
+        // SW: comp0=(2,2) tree, comp1=(4,4) source -> path steps have a.x > b.x && a.y > b.y
+        b.add_pad(
+            "SW0",
+            Point::mm(2.0, 2.0),
+            pad_circle,
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_slash_sw),
+            None,
+        );
+        b.add_pad(
+            "SW1",
+            Point::mm(4.0, 4.0),
+            pad_circle,
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_slash_sw),
+            None,
+        );
+        // NE: comp0=(4,8) tree, comp1=(2,6) source -> path steps have a.x < b.x && a.y < b.y
+        b.add_pad(
+            "NE0",
+            Point::mm(4.0, 8.0),
+            pad_circle,
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_slash_ne),
+            None,
+        );
+        b.add_pad(
+            "NE1",
+            Point::mm(2.0, 6.0),
+            pad_circle,
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_slash_ne),
+            None,
+        );
+        // SE: comp0=(8,2) tree, comp1=(6,4) source -> path steps have a.x < b.x && a.y > b.y
+        b.add_pad(
+            "SE0",
+            Point::mm(8.0, 2.0),
+            pad_circle,
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_bslash_se),
+            None,
+        );
+        b.add_pad(
+            "SE1",
+            Point::mm(6.0, 4.0),
+            pad_circle,
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_bslash_se),
+            None,
+        );
+        // NW: comp0=(6,8) tree, comp1=(8,6) source -> path steps have a.x > b.x && a.y < b.y
+        b.add_pad(
+            "NW0",
+            Point::mm(6.0, 8.0),
+            pad_circle,
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_bslash_nw),
+            None,
+        );
+        b.add_pad(
+            "NW1",
+            Point::mm(8.0, 6.0),
+            pad_circle,
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_bslash_nw),
+            None,
+        );
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.5),
+            ..Default::default()
+        };
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine");
+        for net in [n_slash_sw, n_slash_ne] {
+            let r = engine.route_net(net, 400).expect("route slash");
+            assert!(!r.diag_slash_cells.is_empty());
+            assert!(r.diag_bslash_cells.is_empty());
+        }
+        for net in [n_bslash_se, n_bslash_nw] {
+            let r = engine.route_net(net, 400).expect("route bslash");
+            assert!(!r.diag_bslash_cells.is_empty());
+            assert!(r.diag_slash_cells.is_empty());
+        }
+
+        // 2. Wide-trace net (active_w = 1.0mm > via_diameter = 0.4mm) with allow_via_in_pad=true
+        //    and M0/M2 co-located at (3.0, 6.0) on L0/L2, plus a foreign pad on L1 at (3.0, 5.2):
+        //    via at (6,12) is legal (needs 0.2 + 0.2 = 0.4mm <= 0.6mm), while L1 track is
+        //    pad-blocked (needs 0.5 + 0.2 = 0.7mm > 0.6mm) and NOT statically blocked.
+        //    Asserting `tree_gen[barrel_l1] != tree_epoch` kills `&& -> ||` and `!` deletion!
+        let mut b3 = Board::builder("via_barrel_pad", Rect::from_mm(0.0, 0.0, 12.0, 12.0))
+            .layers(3)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.2),
+                clearance: Nm::from_mm(0.2),
+                via_diameter: Nm::from_mm(0.4),
+                via_drill: Nm::from_mm(0.2),
+                edge_clearance: Nm::from_mm(0.3),
+                allow_via_in_pad: true,
+                ..Default::default()
+            });
+        let n_main = b3.add_net_with_rules("MAIN", Some(Nm::from_mm(1.0)), None);
+        let n_for = b3.add_net("FOR");
+        b3.add_pad(
+            "M0",
+            Point::mm(3.0, 6.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.5),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_main),
+            None,
+        );
+        b3.add_pad(
+            "M2",
+            Point::mm(3.0, 6.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.5),
+            },
+            0,
+            LayerSet::Single(LayerId(2)),
+            Some(n_main),
+            None,
+        );
+        // Foreign SMD pad on L1 below (3.0, 6.0) at (3.0, 5.2), r=0.2mm -> edge at y=5.4mm
+        // (0.6mm below via column x=3.0, y=6.0: via-clear, track-pad-blocked!)
+        b3.add_pad(
+            "F0",
+            Point::mm(3.0, 5.2),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.4),
+            },
+            0,
+            LayerSet::Single(LayerId(1)),
+            Some(n_for),
+            None,
+        );
+        let board3 = b3.build();
+        let mut eng3 = GridEngine::new(&board3, &cfg).expect("eng3");
+        let route_main = eng3.route_net(n_main, 400).expect("route_main");
+        assert_eq!(route_main.vias, vec![(6, 12, 0, 2)]);
+        let ov3 = eng3
+            .pad_obstacles
+            .begin_net(eng3.geom, &board3, n_main)
+            .expect("begin_net");
+        let (vx, vy, _, _) = route_main.vias[0];
+        let barrel_l1 = eng3.idx(vx, vy, 1);
+        assert!(
+            !eng3.is_track_cell_statically_blocked(vx, vy, 1, barrel_l1, Nm::from_mm(1.0)),
+            "barrel L1 cell must be statically unblocked"
+        );
+        assert!(
+            eng3.pad_obstacles
+                .is_track_blocked(barrel_l1, ov3.as_deref()),
+            "barrel L1 cell must be pad-blocked for wide trace"
+        );
+        assert_ne!(
+            eng3.tree_gen[barrel_l1], eng3.tree_epoch,
+            "pad-blocked L1 via barrel cell must NOT be stamped into tree_gen"
+        );
+        eng3.pad_obstacles.end_net(eng3.geom, &board3, n_main);
     }
 }

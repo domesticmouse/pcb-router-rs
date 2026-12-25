@@ -3645,3 +3645,351 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
         ]
     );
 }
+
+#[test]
+fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
+    use pcb_core::{FilledZoneKind, PadShape};
+
+    let mut b = Board::builder("z3_bridge", Rect::from_mm(0.0, 0.0, 40.0, 20.0)).layers(2);
+    let n1 = b.add_net("N1");
+    // Add 3 pads + a dummy track + a dummy via on N1 so z_off >= 5, exercising non-trivial
+    // `z_off + zi` / `z_off + zj` union-find indices across a 3-zone bridge.
+    let rect_pad = PadShape::Rect {
+        width: Nm::from_mm(1.0),
+        height: Nm::from_mm(1.0),
+    };
+    b.add_pad(
+        "P1",
+        Point::mm(5.0, 10.0),
+        rect_pad,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(n1),
+        None,
+    );
+    b.add_pad(
+        "P2",
+        Point::mm(25.0, 10.0),
+        rect_pad,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(n1),
+        None,
+    );
+    b.add_pad(
+        "P3",
+        Point::mm(5.0, 15.0),
+        rect_pad,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(n1),
+        None,
+    );
+    let board = b.build();
+
+    let sol = RoutingSolution {
+        tracks: vec![Track {
+            net: n1,
+            layer: LayerId(0),
+            start: Point::mm(5.0, 10.0),
+            end: Point::mm(5.0, 15.0),
+            width: Nm::from_mm(0.25),
+        }],
+        vias: vec![Via {
+            net: n1,
+            position: Point::mm(5.0, 13.0),
+            diameter: Nm::from_mm(0.6),
+            drill: Nm::from_mm(0.3),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        }],
+        zones: vec![
+            // Zone 0 touches P1
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 9.0, 11.0, 11.0))],
+            },
+            // Zone 1 bridges Zone 0 and Zone 2 (touches neither pad)
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(11.0, 9.0, 19.0, 11.0))],
+            },
+            // Zone 2 touches P2
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(19.0, 9.0, 26.0, 11.0))],
+            },
+        ],
+    };
+
+    let report = check_drc(&board, &sol);
+    let expected = brute_force_check_drc(&board, &sol);
+    assert_eq!(report, expected);
+    assert!(report.is_clean(), "3-zone bridge should connect N1 cleanly");
+
+    // 2-pad, 0-track, 0-via, 4-zone chain: `z_off = 2` while zone indices reach `3 > z_off`,
+    // so any `+ -> -` or `+ -> *` mutation in `z_off + zi` / `z_off + zj` immediately fails.
+    let mut b2 = Board::builder("z4_chain", Rect::from_mm(0.0, 0.0, 50.0, 20.0)).layers(2);
+    let m1 = b2.add_net("M1");
+    b2.add_pad(
+        "Q1",
+        Point::mm(5.0, 10.0),
+        rect_pad,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(m1),
+        None,
+    );
+    b2.add_pad(
+        "Q2",
+        Point::mm(35.0, 10.0),
+        rect_pad,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(m1),
+        None,
+    );
+    let board2 = b2.build();
+    let sol2 = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![
+            FilledZone {
+                net: m1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 9.0, 12.0, 11.0))],
+            },
+            FilledZone {
+                net: m1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(12.0, 9.0, 20.0, 11.0))],
+            },
+            FilledZone {
+                net: m1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(20.0, 9.0, 28.0, 11.0))],
+            },
+            FilledZone {
+                net: m1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(28.0, 9.0, 36.0, 11.0))],
+            },
+        ],
+    };
+    let report2 = check_drc(&board2, &sol2);
+    let expected2 = brute_force_check_drc(&board2, &sol2);
+    assert_eq!(report2, expected2);
+    assert!(report2.is_clean(), "4-zone chain should connect M1 cleanly");
+}
+
+#[test]
+fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
+    use pcb_core::{DesignRules, FilledZoneKind, PadShape};
+
+    // 1. Exact `actual == req - 1 nm` passes (0 violations), `actual == req - 2 nm` violates
+    //    across all 5 checks: board edge (7a), zone-track (7b), zone-pad (7c), zone-via (7d),
+    //    and zone-zone (7e).
+    let req = 200_000i64; // 0.2 mm
+    let edge_req = 500_000i64; // 0.5 mm
+    let mut b = Board::builder("eps_1nm", Rect::from_mm(0.0, 0.0, 30.0, 30.0))
+        .layers(2)
+        .rules(DesignRules {
+            trace_width: Nm(200_000),
+            clearance: Nm(req),
+            via_diameter: Nm(600_000),
+            via_drill: Nm(300_000),
+            edge_clearance: Nm(edge_req),
+            ..DesignRules::default()
+        });
+    let n1 = b.add_net("N1");
+    let n2 = b.add_net("N2");
+    // Pad on N2 (1mm x 1mm rect -> left edge at x = 15_000_000 - 500_000 = 14_500_000).
+    b.add_pad(
+        "P_N2",
+        Point::nm(15_000_000, 10_000_000),
+        PadShape::Rect {
+            width: Nm(1_000_000),
+            height: Nm(1_000_000),
+        },
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(n2),
+        None,
+    );
+    let board = b.build();
+
+    for (delta_nm, expect_violations) in [(1i64, 0usize), (2i64, 5usize)] {
+        let gap = req - delta_nm;
+        let edge_margin = edge_req - delta_nm;
+        let sol = RoutingSolution {
+            tracks: vec![Track {
+                // Track center at y = 5_000_000, half_w = 100_000 -> top copper at 5_100_000.
+                net: n2,
+                layer: LayerId(0),
+                start: Point::nm(6_000_000, 5_000_000),
+                end: Point::nm(8_000_000, 5_000_000),
+                width: Nm(200_000),
+            }],
+            vias: vec![Via {
+                // Via center at (10_000_000, 16_000_000), half_d = 300_000 -> bottom at 15_700_000.
+                net: n2,
+                position: Point::nm(10_000_000, 16_000_000),
+                diameter: Nm(600_000),
+                drill: Nm(300_000),
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            }],
+            zones: vec![
+                // Zone 0 (N1): board edge margin = edge_margin on left (x = edge_margin)
+                FilledZone {
+                    net: n1,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![Polygon::from_rect(Rect::new(
+                        Point::nm(edge_margin, 20_000_000),
+                        Point::nm(3_000_000, 22_000_000),
+                    ))],
+                },
+                // Zone 1 (N1): bottom edge at 5_100_000 + gap -> gap from track on N2
+                FilledZone {
+                    net: n1,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![Polygon::from_rect(Rect::new(
+                        Point::nm(6_000_000, 5_100_000 + gap),
+                        Point::nm(8_000_000, 7_000_000),
+                    ))],
+                },
+                // Zone 2 (N1): right edge at 14_500_000 - gap -> gap from pad P_N2
+                FilledZone {
+                    net: n1,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![Polygon::from_rect(Rect::new(
+                        Point::nm(12_000_000, 9_500_000),
+                        Point::nm(14_500_000 - gap, 10_500_000),
+                    ))],
+                },
+                // Zone 3 (N1): top edge at 15_700_000 - gap -> gap from via on N2
+                FilledZone {
+                    net: n1,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![Polygon::from_rect(Rect::new(
+                        Point::nm(9_000_000, 14_000_000),
+                        Point::nm(11_000_000, 15_700_000 - gap),
+                    ))],
+                },
+                // Zone 4 (N1) & Zone 5 (N2): separated by `gap`
+                FilledZone {
+                    net: n1,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![Polygon::from_rect(Rect::new(
+                        Point::nm(20_000_000, 20_000_000),
+                        Point::nm(22_000_000, 22_000_000),
+                    ))],
+                },
+                FilledZone {
+                    net: n2,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![Polygon::from_rect(Rect::new(
+                        Point::nm(22_000_000 + gap, 20_000_000),
+                        Point::nm(24_000_000, 22_000_000),
+                    ))],
+                },
+            ],
+        };
+        let report = check_drc(&board, &sol);
+        let expected = brute_force_check_drc(&board, &sol);
+        assert_eq!(report, expected);
+        let non_conn: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| !matches!(v.kind, ViolationKind::UnconnectedNet { .. }))
+            .collect();
+        assert_eq!(
+            non_conn.len(),
+            expect_violations,
+            "delta={delta_nm}nm expected {expect_violations} violations, got {non_conn:?}"
+        );
+    }
+
+    // 2. Zero-clearance (`req == 0`) board where track and via centers lie OUTSIDE the zone
+    //    but their copper half-width / half-diameter overlaps the zone -> must report shorts
+    //    (kills `(half_w + req)` `+ -> *` and `(half_d + req)` `+ -> *`).
+    let mut b0 = Board::builder("zero_clr_short", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .layers(2)
+        .rules(DesignRules {
+            trace_width: Nm(200_000),
+            clearance: Nm::ZERO,
+            via_diameter: Nm(600_000),
+            via_drill: Nm(300_000),
+            edge_clearance: Nm::ZERO,
+            ..DesignRules::default()
+        });
+    let z_n1 = b0.add_net("N1");
+    let z_n2 = b0.add_net("N2");
+    let board0 = b0.build();
+    let sol0 = RoutingSolution {
+        tracks: vec![Track {
+            // Center 50_000 nm outside zone edge (x=5_000_000), half_w=100_000 nm -> 50_000 nm overlap!
+            net: z_n2,
+            layer: LayerId(0),
+            start: Point::nm(5_050_000, 6_000_000),
+            end: Point::nm(5_050_000, 8_000_000),
+            width: Nm(200_000),
+        }],
+        vias: vec![Via {
+            // Center 100_000 nm outside zone edge (y=10_000_000), half_d=300_000 nm -> 200_000 nm overlap!
+            net: z_n2,
+            position: Point::nm(3_000_000, 10_100_000),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        }],
+        zones: vec![FilledZone {
+            net: z_n1,
+            layer: LayerId(0),
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![Polygon::from_rect(Rect::from_mm(2.0, 5.0, 5.0, 10.0))],
+        }],
+    };
+    let rep0 = check_drc(&board0, &sol0);
+    assert_eq!(rep0, brute_force_check_drc(&board0, &sol0));
+    let clr_count = rep0
+        .violations
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::Clearance { .. }))
+        .count();
+    assert_eq!(
+        clr_count, 2,
+        "expected both zero-clearance copper overlaps (track + via) to be flagged"
+    );
+}
