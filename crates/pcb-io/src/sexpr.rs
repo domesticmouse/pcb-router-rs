@@ -228,6 +228,12 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
                         _ => i += 1,
                     }
                 }
+                if i == start {
+                    return Err(SExprError {
+                        line,
+                        message: "unexpected delimiter while scanning atom".into(),
+                    });
+                }
                 let atom = input[start..i].to_string();
                 let node = SExpr::Atom(atom);
                 if let Some(parent) = stack.last_mut() {
