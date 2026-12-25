@@ -6,8 +6,11 @@ use crate::solution::RouteOutput;
 /// Error returned when a router cannot execute or fails fatally.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteError {
+    /// Input board failed structural validation.
     InvalidBoard(String),
+    /// Router failed to produce a valid routing result.
     RoutingFailed(String),
+    /// Input board uses a feature not supported by this router.
     Unsupported(String),
 }
 

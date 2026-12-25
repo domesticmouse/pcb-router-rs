@@ -13,7 +13,9 @@ const POLY_INDEX_THRESHOLD: usize = 64;
 /// Entry stored inside an [`AabbTree`].
 #[derive(Copy, Clone, Debug)]
 pub struct AabbEntry {
+    /// Axis-aligned bounding rectangle of the indexed item.
     pub bbox: Rect,
+    /// Caller-defined item index returned on query hits.
     pub index: u32,
 }
 

@@ -21,9 +21,13 @@ use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 pub struct Nm(pub i64);
 
 impl Nm {
+    /// Zero length (`0 nm`).
     pub const ZERO: Self = Self(0);
+    /// Number of nanometers in one micrometer (`1_000`).
     pub const NM_PER_UM: i64 = 1_000;
+    /// Number of nanometers in one millimeter (`1_000_000`).
     pub const NM_PER_MM: i64 = 1_000_000;
+    /// Number of nanometers in one mil (`25_400`).
     pub const NM_PER_MIL: i64 = 25_400;
 
     /// Construct from integer nanometers.

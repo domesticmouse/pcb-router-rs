@@ -3,14 +3,18 @@ use std::fmt;
 /// A single node in a KiCad S-expression tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SExpr {
+    /// Unquoted or quoted atomic token.
     Atom(String),
+    /// Parenthesized list of child S-expression nodes.
     List(Vec<SExpr>),
 }
 
 /// Error returned when parsing a KiCad S-expression fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SExprError {
+    /// 1-based line number where the syntax error occurred.
     pub line: usize,
+    /// Human-readable description of the parse error.
     pub message: String,
 }
 
@@ -27,6 +31,7 @@ impl fmt::Display for SExprError {
 impl std::error::Error for SExprError {}
 
 impl SExpr {
+    /// Return the underlying string if this node is an [`SExpr::Atom`].
     #[inline]
     pub fn as_atom(&self) -> Option<&str> {
         match self {
@@ -35,6 +40,7 @@ impl SExpr {
         }
     }
 
+    /// Return the child slice if this node is an [`SExpr::List`].
     #[inline]
     pub fn as_list(&self) -> Option<&[SExpr]> {
         match self {
@@ -43,11 +49,13 @@ impl SExpr {
         }
     }
 
+    /// Parse this atom as an `f64`, returning `None` for lists or non-numeric atoms.
     #[inline]
     pub fn as_f64(&self) -> Option<f64> {
         self.as_atom()?.parse::<f64>().ok()
     }
 
+    /// Parse this atom as a `u32`, returning `None` for lists or non-integer atoms.
     #[inline]
     pub fn as_u32(&self) -> Option<u32> {
         self.as_atom()?.parse::<u32>().ok()

@@ -9,11 +9,14 @@ use crate::units::Nm;
 /// Copper layer definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
+    /// Stackup layer identifier (ordered top-to-bottom).
     pub id: LayerId,
+    /// Human-readable layer name (e.g., `"F.Cu"`, `"In1.Cu"`, `"B.Cu"`).
     pub name: String,
 }
 
 impl Layer {
+    /// Construct a copper layer with the given identifier and name.
     pub fn new(id: LayerId, name: impl Into<String>) -> Self {
         Self {
             id,
@@ -25,12 +28,16 @@ impl Layer {
 /// Set of copper layers occupied by a pad or keepout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayerSet {
+    /// Present on a single copper layer.
     Single(LayerId),
+    /// Present on every copper layer in the board stackup.
     All,
+    /// Present on an explicit non-empty list of copper layers.
     Some(Vec<LayerId>),
 }
 
 impl LayerSet {
+    /// Returns `true` if this layer set includes `layer`.
     pub fn contains(&self, layer: LayerId) -> bool {
         match self {
             Self::Single(l) => *l == layer,
@@ -39,6 +46,7 @@ impl LayerSet {
         }
     }
 
+    /// Returns `true` if `self` and `other` share at least one copper layer in `all_layers`.
     pub fn intersects(&self, other: &Self, all_layers: &[Layer]) -> bool {
         all_layers
             .iter()
@@ -49,7 +57,9 @@ impl LayerSet {
 /// Electrical net with optional per-net rule overrides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Net {
+    /// Unique net identifier on the board.
     pub id: NetId,
+    /// Human-readable net name (e.g., `"GND"`, `"VCC"`, `"USB_D+"`).
     pub name: String,
     /// Preferred **Routing Target** trace width for this net.
     pub trace_width: Option<Nm>,
@@ -60,6 +70,7 @@ pub struct Net {
 }
 
 impl Net {
+    /// Construct a net with no per-net rule overrides.
     pub fn new(id: NetId, name: impl Into<String>) -> Self {
         Self {
             id,
@@ -74,22 +85,32 @@ impl Net {
 /// Pad copper geometry (centered on `Pad::position`, in pad-local unrotated coordinates).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PadShape {
+    /// Circular pad with outer copper `diameter`.
     Circle {
+        /// Outer copper diameter.
         diameter: Nm,
     },
+    /// Axis-aligned rectangular pad of size `width x height`.
     Rect {
+        /// Pad width along the local X axis.
         width: Nm,
+        /// Pad height along the local Y axis.
         height: Nm,
     },
     /// Stadium / oblong / capsule shape inscribed in `width x height`.
     Oval {
+        /// Overall capsule width along the local X axis.
         width: Nm,
+        /// Overall capsule height along the local Y axis.
         height: Nm,
     },
     /// Rectangle with rounded corners of radius `corner_radius`.
     RoundRect {
+        /// Overall rectangle width along the local X axis.
         width: Nm,
+        /// Overall rectangle height along the local Y axis.
         height: Nm,
+        /// Corner fillet radius (`0 <= corner_radius <= min(width, height) / 2`).
         corner_radius: Nm,
     },
 }
@@ -142,18 +163,25 @@ impl PadShape {
     }
 }
 
-/// A component pad (SMD or through-hole) on the board.
+/// A component pad (**Surface-Mount Pad (SMD)**, **Through-Hole Pad (THT)**, or **Non-Plated Through-Hole (NPTH)**) on the board.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pad {
+    /// Unique pad identifier on the board.
     pub id: PadId,
+    /// Human-readable pad reference (e.g., `"U1.1"`).
     pub name: String,
+    /// Center position of the pad in board coordinates.
     pub position: Point,
+    /// Unrotated pad copper geometry.
     pub shape: PadShape,
     /// Pad orientation in millidegrees CCW in mathematical (+Y up) coordinates,
     /// normalized to `[0, 360_000)`.
     pub rotation_mdeg: i32,
+    /// Copper layers on which this pad's copper is present.
     pub layers: LayerSet,
+    /// Assigned electrical net (`None` for unconnected pads and **Non-Plated Through-Holes (NPTH)**).
     pub net: Option<NetId>,
+    /// Optional drill hole diameter (`Some` for THT/NPTH pads, `None` for SMD pads).
     pub drill: Option<Nm>,
 }
 
@@ -218,22 +246,28 @@ impl Default for KeepoutRestrictions {
 /// A routing keepout / obstacle region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keepout {
+    /// Human-readable keepout label.
     pub name: String,
     /// Bounding rectangle (exact region when `polygon` is `None`).
     pub rect: Rect,
     /// Optional exact polygon boundary for non-rectangular keepout zones.
     pub polygon: Option<Polygon>,
+    /// Copper layers on which this **Keepout** applies.
     pub layers: LayerSet,
     /// Independent per-feature restriction flags (tracks/teardrops, vias, copper pours).
     pub restrictions: KeepoutRestrictions,
 }
 
-/// A copper pour / plane zone definition on a board (unfilled outline + rules).
+/// A copper pour / plane **Zone Outline** definition on a board (unfilled outline + rules).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneOutline {
+    /// Electrical net assigned to this **Zone Outline**.
     pub net: NetId,
+    /// Copper layer on which this **Zone Outline** is defined.
     pub layer: LayerId,
+    /// Closed outer boundary polygon of the zone.
     pub outline: Polygon,
+    /// Minimum **Edge-to-Edge Clearance** required around this zone.
     pub clearance: Nm,
 }
 
@@ -351,114 +385,179 @@ impl Default for DesignRules {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoardValidationError {
-    // Layers
+    /// Board has zero copper layers.
     EmptyLayers,
+    /// Board exceeds the maximum supported copper layer count (`u8::MAX`).
     TooManyLayers {
+        /// Number of copper layers provided.
         count: usize,
     },
+    /// Two layers in `Board::layers` share the same [`LayerId`].
     DuplicateLayerId {
+        /// Duplicated layer identifier.
         layer: LayerId,
     },
+    /// `Board::layers` is not in strictly increasing stackup order.
     UnsortedLayerIds {
+        /// Preceding layer identifier.
         prev: LayerId,
+        /// Out-of-order layer identifier.
         current: LayerId,
     },
 
-    // Outline & polygons
+    /// **Board Outline** rectangle has non-positive width or height.
     InvalidOutline {
+        /// Outline width.
         width: Nm,
+        /// Outline height.
         height: Nm,
     },
+    /// `Board::outline` bounding box does not enclose `Board::outline_polygon`.
     OutlineDoesNotEnclosePolygon,
+    /// Polygon has fewer than 3 vertices or zero exact shoelace area.
     DegeneratePolygon {
+        /// Human-readable subject naming the offending polygon.
         subject: String,
+        /// Number of vertices present on the polygon.
         vertex_count: usize,
     },
 
-    // Design rules
+    /// Global design rule field has an out-of-range or inconsistent value.
     InvalidDesignRule {
+        /// Name of the invalid `DesignRules` field.
         field: &'static str,
+        /// Invalid value observed.
         value: Nm,
     },
+    /// Via drill diameter is greater than or equal to via outer diameter.
     ViaDrillNotSmallerThanDiameter {
+        /// Via drill diameter.
         via_drill: Nm,
+        /// Via outer diameter.
         via_diameter: Nm,
     },
 
-    // Nets
+    /// Two nets in `Board::nets` share the same [`NetId`].
     DuplicateNetId {
+        /// Duplicated net identifier.
         net: NetId,
     },
+    /// Per-net rule override has an out-of-range or inconsistent value.
     InvalidNetRule {
+        /// Identifier of the offending net.
         net: NetId,
+        /// Name of the offending net.
         net_name: String,
+        /// Name of the invalid `Net` field.
         field: &'static str,
+        /// Invalid value observed.
         value: Nm,
     },
 
-    // Pads
+    /// Two pads in `Board::pads` share the same [`PadId`].
     DuplicatePadId {
+        /// Duplicated pad identifier.
         pad: PadId,
     },
+    /// Pad references a [`NetId`] not present in `Board::nets`.
     UnknownPadNet {
+        /// Name of the offending pad.
         pad: String,
+        /// Unknown net identifier.
         net: NetId,
     },
+    /// Pad has an empty `LayerSet::Some(vec![])`.
     EmptyPadLayers {
+        /// Name of the offending pad.
         pad: String,
     },
+    /// Pad references a [`LayerId`] not present in `Board::layers`.
     UnknownPadLayer {
+        /// Name of the offending pad.
         pad: String,
+        /// Unknown layer identifier.
         layer: LayerId,
     },
+    /// Pad center lies outside the axis-aligned **Board Outline** rectangle.
     PadOutsideOutline {
+        /// Name of the offending pad.
         pad: String,
+        /// Out-of-bounds pad center coordinate.
         position: Point,
     },
+    /// Pad copper shape has non-positive dimensions or invalid corner radius.
     InvalidPadShape {
+        /// Name of the offending pad.
         pad: String,
+        /// Explanation of the shape failure.
         reason: &'static str,
     },
+    /// Pad drill diameter is non-positive.
     InvalidPadDrill {
+        /// Name of the offending pad.
         pad: String,
+        /// Invalid drill diameter.
         drill: Nm,
     },
+    /// Pad rotation in millidegrees lies outside `[0, 360_000)`.
     InvalidPadRotation {
+        /// Name of the offending pad.
         pad: String,
+        /// Out-of-range rotation in millidegrees.
         rotation_mdeg: i32,
     },
 
-    // Keepouts
+    /// **Keepout** has an empty `LayerSet::Some(vec![])`.
     EmptyKeepoutLayers {
+        /// Name of the offending keepout.
         keepout: String,
     },
+    /// **Keepout** has all restriction flags set to `false`.
     EmptyKeepoutRestrictions {
+        /// Name of the offending keepout.
         keepout: String,
     },
+    /// **Keepout** references a [`LayerId`] not present in `Board::layers`.
     UnknownKeepoutLayer {
+        /// Name of the offending keepout.
         keepout: String,
+        /// Unknown layer identifier.
         layer: LayerId,
     },
+    /// **Keepout** bounding rectangle has non-positive width or height.
     InvalidKeepoutRect {
+        /// Name of the offending keepout.
         keepout: String,
+        /// Keepout rectangle width.
         width: Nm,
+        /// Keepout rectangle height.
         height: Nm,
     },
+    /// **Keepout** bounding rectangle does not enclose its polygon boundary.
     KeepoutRectDoesNotEnclosePolygon {
+        /// Name of the offending keepout.
         keepout: String,
     },
 
-    // Zones
+    /// **Zone Outline** references a [`NetId`] not present in `Board::nets`.
     UnknownZoneNet {
+        /// Zero-based index of the zone in `Board::zones`.
         index: usize,
+        /// Unknown net identifier.
         net: NetId,
     },
+    /// **Zone Outline** references a [`LayerId`] not present in `Board::layers`.
     UnknownZoneLayer {
+        /// Zero-based index of the zone in `Board::zones`.
         index: usize,
+        /// Unknown layer identifier.
         layer: LayerId,
     },
+    /// **Zone Outline** clearance is negative.
     InvalidZoneClearance {
+        /// Zero-based index of the zone in `Board::zones`.
         index: usize,
+        /// Invalid negative clearance.
         clearance: Nm,
     },
 }
@@ -579,20 +678,26 @@ impl std::error::Error for BoardValidationError {}
 /// internal lifetimes so it maps cleanly across FFI boundaries (such as PyO3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
+    /// Human-readable board name.
     pub name: String,
-    /// Axis-aligned bounding box of the board outline.
+    /// Axis-aligned bounding box of the **Board Outline**.
     pub outline: Rect,
     /// Exact outer boundary polygon when the board is non-rectangular (`Edge.Cuts`).
     /// When `None`, the outer boundary is the exact rectangle `outline`.
     pub outline_polygon: Option<Polygon>,
     /// Interior board cutouts / slots on `Edge.Cuts`.
     pub cutouts: Vec<Polygon>,
+    /// Copper layers in top-to-bottom stackup order.
     pub layers: Vec<Layer>,
+    /// Electrical nets defined on the board.
     pub nets: Vec<Net>,
+    /// Component pads (SMD, THT, and NPTH) placed on the board.
     pub pads: Vec<Pad>,
+    /// Routing **Keepout** regions restricting tracks, vias, and/or copper pours.
     pub keepouts: Vec<Keepout>,
-    /// Copper zone outlines defined on the board (e.g., GND/power pours).
+    /// Copper **Zone Outlines** defined on the board (e.g., GND/power pours).
     pub zones: Vec<ZoneOutline>,
+    /// Global **Routing Target** and **DRC Floor** design rules.
     pub rules: DesignRules,
 }
 
@@ -602,6 +707,7 @@ impl Board {
         BoardBuilder::new(name, outline)
     }
 
+    /// Number of copper layers in this board's stackup.
     #[inline]
     pub fn layer_count(&self) -> usize {
         self.layers.len()
@@ -619,6 +725,7 @@ impl Board {
         self.layers.last().map(|l| l.id)
     }
 
+    /// Look up a net by its [`NetId`].
     pub fn net(&self, id: NetId) -> Option<&Net> {
         if let Some(idx) = id.0.checked_sub(1)
             && let Some(net) = self.nets.get(idx as usize).filter(|n| n.id == id)
@@ -628,6 +735,7 @@ impl Board {
         self.nets.iter().find(|n| n.id == id)
     }
 
+    /// Iterate over all pads belonging to electrical net `id`.
     pub fn pads_on_net(&self, id: NetId) -> impl Iterator<Item = &Pad> {
         self.pads.iter().filter(move |p| p.net == Some(id))
     }
@@ -1155,6 +1263,7 @@ pub struct BoardBuilder {
 }
 
 impl BoardBuilder {
+    /// Create a new 2-layer board builder with the given name and **Board Outline** rectangle.
     pub fn new(name: impl Into<String>, outline: Rect) -> Self {
         Self {
             name: name.into(),
@@ -1208,6 +1317,7 @@ impl BoardBuilder {
         self
     }
 
+    /// Set the global [`DesignRules`] for this board.
     pub fn rules(mut self, rules: DesignRules) -> Self {
         self.rules = rules;
         self
@@ -1391,6 +1501,7 @@ impl BoardBuilder {
         });
     }
 
+    /// Consume this builder and produce the finished [`Board`].
     pub fn build(self) -> Board {
         Board {
             name: self.name,

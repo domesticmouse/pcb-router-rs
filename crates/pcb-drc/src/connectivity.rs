@@ -43,15 +43,20 @@ impl UnionFind {
 /// Result of checking connectivity for a single net.
 #[derive(Clone, Debug)]
 pub struct NetConnectivity {
+    /// Identifier of the checked net.
     pub net: NetId,
+    /// Name of the checked net.
     pub net_name: String,
+    /// Total number of pads assigned to this net.
     pub total_pads: usize,
+    /// Number of electrically connected pad components (`1` when fully connected).
     pub component_count: usize,
     /// Unrouted ratsnest links connecting disconnected pad components (via MST).
     pub missing_links: Vec<(Point, Point)>,
 }
 
 impl NetConnectivity {
+    /// Returns `true` when all pads on this net belong to a single connected component.
     pub fn is_connected(&self) -> bool {
         self.missing_links.is_empty()
     }

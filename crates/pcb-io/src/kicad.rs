@@ -32,10 +32,15 @@ use self::rules::resolve_design_rules;
 /// Source of the active `DesignRules` used for a loaded KiCad board.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleSource {
+    /// Explicit caller overrides (for example, from `manifest.json`).
     Override,
+    /// Sibling `.kicad_pro` JSON rules and netclasses.
     KicadPro,
+    /// Legacy `.kicad_pcb` `(setup ...)` block.
     KicadPcbSetup,
+    /// Conservative minimums inferred from the board's existing reference copper.
     InferredFromCopper,
+    /// Built-in [`pcb_core::DesignRules::default`] fallback.
     Default,
 }
 
@@ -96,17 +101,29 @@ pub struct KicadLoadOptions {
 /// Metadata collected while importing a `.kicad_pcb` file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KicadMetadata {
+    /// Integer format version from `(version ...)`, if present.
     pub format_version: Option<u32>,
+    /// Generator string from `(generator ...)`, if present.
     pub generator: Option<String>,
+    /// Provenance of the resolved [`pcb_core::DesignRules`].
     pub rule_source: RuleSource,
+    /// Number of footprints encountered in the board file.
     pub footprints_count: usize,
+    /// Number of straight copper `(segment ...)` records imported.
     pub segments_count: usize,
+    /// Number of curved copper `(arc ...)` records tessellated into tracks.
     pub arcs_count: usize,
+    /// Number of reference vias imported.
     pub vias_count: usize,
+    /// Number of non-teardrop copper pour zones encountered.
     pub copper_zones_count: usize,
+    /// Number of filled copper polygons imported across all zones.
     pub filled_polygons_count: usize,
+    /// Number of valid **Keepout** regions imported onto the board.
     pub keepouts_count: usize,
+    /// Number of closed `Edge.Cuts` loops parsed (outer boundary plus cutouts).
     pub edge_cuts_loops: usize,
+    /// Original KiCad top-left `(min_x, min_y)` origin in millimeters before normalization.
     pub original_origin_mm: (f64, f64),
 }
 
@@ -114,9 +131,13 @@ pub struct KicadMetadata {
 /// `RoutingSolution` as a reference baseline.
 #[derive(Clone, Debug)]
 pub struct LoadedKicadBoard {
+    /// Validated unrouted [`Board`] input ready for routing and DRC.
     pub board: Board,
+    /// Existing copper tracks, vias, and **Filled Copper Zones** extracted from the file.
     pub reference: RoutingSolution,
+    /// Import counts, format metadata, and rule provenance.
     pub metadata: KicadMetadata,
+    /// Non-fatal import diagnostics (such as dropped degenerate polygons or oversized THT drills).
     pub warnings: Vec<String>,
 }
 

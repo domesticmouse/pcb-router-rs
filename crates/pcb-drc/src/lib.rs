@@ -1,4 +1,9 @@
+//! Design Rule Checking (DRC) and electrical connectivity verification for PCB routing solutions.
+
+#![warn(missing_docs)]
+
 mod checks;
+/// Electrical connectivity verification across pads, tracks, vias, and **Filled Copper Zones**.
 pub mod connectivity;
 mod spatial;
 mod zones;
@@ -43,52 +48,91 @@ pub(crate) struct LayerFeatureTrees {
 /// Classification of a single DRC or connectivity failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViolationKind {
+    /// Copper-to-copper **Edge-to-Edge Clearance** shortfall between different nets (or unconnected pads).
     Clearance {
+        /// Measured **Edge-to-Edge Clearance** in nanometers.
         actual_nm: i64,
+        /// Required **Edge-to-Edge Clearance** in nanometers.
         required_nm: i64,
+        /// Copper layer where the clearance violation occurs.
         layer: LayerId,
+        /// Label identifying the first copper feature.
         item_a: String,
+        /// Label identifying the second copper feature.
         item_b: String,
     },
+    /// Copper feature intruding into a restricted **Keepout** region.
     Keepout {
+        /// Copper layer where the **Keepout** is violated.
         layer: LayerId,
+        /// Name of the violated **Keepout**.
         keepout: String,
+        /// Label identifying the violating copper feature.
         item: String,
     },
+    /// Copper feature violating the required **Signed Board Margin** to the board edge or cutouts.
     BoardEdge {
+        /// Measured **Signed Board Margin** in nanometers.
         actual_nm: i64,
+        /// Required minimum board-edge clearance in nanometers.
         required_nm: i64,
+        /// Copper layer of the violating feature.
         layer: LayerId,
+        /// Label identifying the violating copper feature.
         item: String,
     },
+    /// Track width narrower than the net's effective **DRC Floor** minimum trace width.
     TrackWidthTooSmall {
+        /// Actual track width in nanometers.
         actual_nm: i64,
+        /// Required minimum track width in nanometers.
         required_nm: i64,
+        /// Copper layer of the violating track.
         layer: LayerId,
+        /// Label identifying the violating track.
         item: String,
     },
+    /// Track, via, or zone referencing a copper layer not present in the board stackup.
     InvalidLayer {
+        /// Unknown layer identifier.
         layer: LayerId,
+        /// Label identifying the offending feature.
         item: String,
     },
+    /// Via overlapping a same-net **Surface-Mount Pad (SMD)** when `allow_via_in_pad` is `false`.
     ViaInPad {
+        /// Shared copper layer where the overlap occurs.
         layer: LayerId,
+        /// Name of the overlapped SMD pad.
         pad: String,
+        /// Label identifying the violating via.
         via: String,
     },
+    /// Via violating diameter, drill, annular ring, or **Via Span** rules.
     ViaGeometry {
+        /// Label identifying the violating via.
         item: String,
+        /// Explanation of the violated via rule.
         reason: String,
     },
+    /// Mechanical **Drill Overlap** between two drilled barrels with intersecting vertical spans.
     DrillOverlap {
+        /// Label identifying the first drilled feature.
         item_a: String,
+        /// Label identifying the second drilled feature.
         item_b: String,
+        /// Measured **Centerline Distance** in nanometers.
         actual_nm: i64,
+        /// Required minimum drill centerline separation in nanometers.
         required_nm: i64,
     },
+    /// Net whose pads are split into multiple electrically disconnected components.
     UnconnectedNet {
+        /// Identifier of the disconnected net.
         net: NetId,
+        /// Name of the disconnected net.
         net_name: String,
+        /// Number of missing MST links required to join all pad components.
         missing_connections: usize,
     },
 }
@@ -96,22 +140,31 @@ pub enum ViolationKind {
 /// A single DRC violation anchored at a geometric `location` for SVG callouts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrcViolation {
+    /// Structured violation category and measured parameters.
     pub kind: ViolationKind,
+    /// Representative board coordinate for highlighting the violation in SVG output.
     pub location: Point,
+    /// Human-readable diagnostic summary.
     pub message: String,
 }
 
 /// Quantitative routing quality metrics computed independently of any router.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RouteMetrics {
+    /// Total routed track centerline length in millimeters.
     pub total_wirelength_mm: f64,
+    /// Number of routed track segments.
     pub track_count: usize,
+    /// Number of routed vias.
     pub via_count: usize,
+    /// Number of multi-pad nets that are fully electrically connected.
     pub routed_nets: usize,
+    /// Total number of multi-pad nets requiring routing.
     pub total_nets: usize,
 }
 
 impl RouteMetrics {
+    /// Fraction of multi-pad nets that are fully electrically connected (`1.0` when `total_nets == 0`).
     pub fn completion_ratio(&self) -> f64 {
         if self.total_nets == 0 {
             1.0
@@ -124,13 +177,16 @@ impl RouteMetrics {
 /// Complete independent verification report for a `RoutingSolution` on a `Board`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DrcReport {
+    /// All geometric DRC, rule, and connectivity violations found.
     pub violations: Vec<DrcViolation>,
     /// Unconnected net links `(net, p1, p2)` suitable for SVG ratsnest display.
     pub ratsnest: Vec<(NetId, Point, Point)>,
+    /// Summary wirelength, via, and net completion metrics.
     pub metrics: RouteMetrics,
 }
 
 impl DrcReport {
+    /// Returns `true` when zero DRC or connectivity violations were reported.
     pub fn is_clean(&self) -> bool {
         self.violations.is_empty()
     }

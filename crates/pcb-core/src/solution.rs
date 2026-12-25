@@ -5,10 +5,15 @@ use crate::units::Nm;
 /// A single copper trace segment with round end-caps (capsule geometry).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Track {
+    /// Electrical net this track belongs to.
     pub net: NetId,
+    /// Copper layer carrying this track.
     pub layer: LayerId,
+    /// Centerline start point.
     pub start: Point,
+    /// Centerline end point.
     pub end: Point,
+    /// Copper width of the track.
     pub width: Nm,
 }
 
@@ -19,6 +24,7 @@ impl Track {
         Segment::new(self.start, self.end)
     }
 
+    /// Centerline length of this track in nanometers.
     #[inline]
     pub fn length_nm(&self) -> f64 {
         self.start.distance_nm(self.end)
@@ -28,11 +34,17 @@ impl Track {
 /// A plated via connecting copper layers `start_layer..=end_layer`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Via {
+    /// Electrical net this via belongs to.
     pub net: NetId,
+    /// Center position of the via barrel.
     pub position: Point,
+    /// Outer copper pad diameter of the via.
     pub diameter: Nm,
+    /// Plated drill hole diameter of the via.
     pub drill: Nm,
+    /// One endpoint of this via's **Via Span**.
     pub start_layer: LayerId,
+    /// Opposite endpoint of this via's **Via Span**.
     pub end_layer: LayerId,
 }
 
@@ -78,7 +90,9 @@ pub enum FilledZoneKind {
 /// A filled copper pour / plane island belonging to a net on a copper layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilledZone {
+    /// Electrical net this **Filled Copper Zone** belongs to.
     pub net: NetId,
+    /// Copper layer carrying this **Filled Copper Zone**.
     pub layer: LayerId,
     /// Classification distinguishing poured copper planes from **Teardrops**.
     pub kind: FilledZoneKind,
@@ -92,13 +106,16 @@ pub struct FilledZone {
 /// Pure routed copper output produced by a `Router` (or imported from a routed board).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoutingSolution {
+    /// Routed copper track segments.
     pub tracks: Vec<Track>,
+    /// Routed plated vias.
     pub vias: Vec<Via>,
     /// Optional filled copper pours / planes (e.g. GND or power fills from KiCad).
     pub zones: Vec<FilledZone>,
 }
 
 impl RoutingSolution {
+    /// Create an empty routing solution with no tracks, vias, or zones.
     pub fn new() -> Self {
         Self::default()
     }
@@ -108,27 +125,46 @@ impl RoutingSolution {
 /// CDT triangulation, visibility graph, etc.) can emit visual overlays for SVG.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DebugPrimitive {
+    /// Stroked line segment overlay.
     Line {
+        /// Line start point.
         start: Point,
+        /// Line end point.
         end: Point,
+        /// CSS stroke color string.
         color: String,
+        /// Stroke width.
         width: Nm,
+        /// Opacity in `0.0..=1.0`.
         opacity: f32,
     },
+    /// Filled axis-aligned rectangle overlay.
     Rect {
+        /// Rectangle bounds.
         rect: Rect,
+        /// CSS fill color string.
         fill: String,
+        /// Opacity in `0.0..=1.0`.
         opacity: f32,
     },
+    /// Stroked/filled circle overlay.
     Circle {
+        /// Circle center point.
         center: Point,
+        /// Circle radius.
         radius: Nm,
+        /// CSS color string.
         color: String,
+        /// Opacity in `0.0..=1.0`.
         opacity: f32,
     },
+    /// Text annotation anchored at a board coordinate.
     Label {
+        /// Anchor point for the label.
         position: Point,
+        /// Text content to display.
         text: String,
+        /// CSS text color string.
         color: String,
     },
 }
@@ -136,11 +172,14 @@ pub enum DebugPrimitive {
 /// A named group of debug primitives (rendered as a separate `<g>` layer in SVG).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DebugLayer {
+    /// Human-readable layer name used as the SVG group identifier.
     pub name: String,
+    /// Ordered debug primitives belonging to this overlay layer.
     pub primitives: Vec<DebugPrimitive>,
 }
 
 impl DebugLayer {
+    /// Create an empty debug overlay layer with the given `name`.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -152,18 +191,22 @@ impl DebugLayer {
 /// Collection of optional debug layers emitted by a router.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DebugOverlay {
+    /// Non-empty debug overlay layers in draw order.
     pub layers: Vec<DebugLayer>,
 }
 
 impl DebugOverlay {
+    /// Create an empty debug overlay collection.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Returns `true` if no debug layer contains any primitives.
     pub fn is_empty(&self) -> bool {
         self.layers.iter().all(|l| l.primitives.is_empty())
     }
 
+    /// Append `layer` to this overlay if it contains at least one primitive.
     pub fn push_layer(&mut self, layer: DebugLayer) {
         if !layer.primitives.is_empty() {
             self.layers.push(layer);
@@ -174,18 +217,24 @@ impl DebugOverlay {
 /// Execution telemetry returned alongside a routing solution.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RouteStats {
+    /// Wall-clock routing duration in milliseconds.
     pub elapsed_ms: f64,
+    /// Number of solver iterations performed (e.g., PathFinder rip-up passes).
     pub iterations: u32,
     /// Optional estimated heap memory footprint of the router's working buffers, in bytes.
     pub estimated_heap_bytes: Option<u64>,
+    /// Free-form diagnostic notes emitted by the router.
     pub notes: Vec<String>,
 }
 
 /// Complete output from invoking `Router::route`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RouteOutput {
+    /// Routed copper geometry (tracks, vias, and optional zones).
     pub solution: RoutingSolution,
+    /// Solver timing, iteration, and memory telemetry.
     pub stats: RouteStats,
+    /// Optional engine-specific visual debug overlays.
     pub debug: DebugOverlay,
 }
 
