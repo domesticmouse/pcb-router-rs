@@ -87,12 +87,23 @@ impl<'a> GridEngine<'a> {
                 routes[ni] = Some(routed);
             }
 
-            // Check convergence across all nets.
+            // Check convergence across all nets (cells and diagonal edges).
             let mut congested_cells = Vec::new();
+            let mut congested_diag = Vec::new();
             for route in routes.iter().flatten() {
                 for &idx in &route.track_cells {
                     if self.occ_track[idx] > 1 {
                         congested_cells.push(idx);
+                    }
+                }
+                for &sq in &route.diag_slash_cells {
+                    if self.occ_diag_slash[sq] > 1 {
+                        congested_diag.push(sq);
+                    }
+                }
+                for &sq in &route.diag_bslash_cells {
+                    if self.occ_diag_bslash[sq] > 1 {
+                        congested_diag.push(sq);
                     }
                 }
                 for &(vx, vy, l_lo, l_hi) in &route.vias {
@@ -105,15 +116,20 @@ impl<'a> GridEngine<'a> {
                 }
             }
 
-            if congested_cells.is_empty() || !any_rerouted {
+            if (congested_cells.is_empty() && congested_diag.is_empty()) || !any_rerouted {
                 break;
             }
 
+            let hist_inc = 250 + iter * 100;
             congested_cells.sort_unstable();
             congested_cells.dedup();
-            let hist_inc = 250 + iter * 100;
             for idx in congested_cells {
                 self.history[idx] = self.history[idx].saturating_add(hist_inc);
+            }
+            congested_diag.sort_unstable();
+            congested_diag.dedup();
+            for sq in congested_diag {
+                self.history_diag[sq] = self.history_diag[sq].saturating_add(hist_inc);
             }
         }
 
@@ -148,6 +164,8 @@ impl<'a> GridEngine<'a> {
                 net_id,
                 paths: Vec::new(),
                 track_cells: Vec::new(),
+                diag_slash_cells: Vec::new(),
+                diag_bslash_cells: Vec::new(),
                 vias: Vec::new(),
             });
         }
@@ -160,6 +178,8 @@ impl<'a> GridEngine<'a> {
                 net_id,
                 paths: Vec::new(),
                 track_cells: Vec::new(),
+                diag_slash_cells: Vec::new(),
+                diag_bslash_cells: Vec::new(),
                 vias: Vec::new(),
             });
         }
@@ -221,6 +241,8 @@ impl<'a> GridEngine<'a> {
         let mut tree_set: HashSet<usize> = tree_cells.iter().copied().collect();
         let mut paths: Vec<Vec<Cell>> = Vec::new();
         let mut track_cells: Vec<usize> = Vec::new();
+        let mut diag_slash_cells: Vec<usize> = Vec::new();
+        let mut diag_bslash_cells: Vec<usize> = Vec::new();
         let mut vias: Vec<(u32, u32, u8, u8)> = Vec::new();
 
         for (step, &comp_idx) in order[1..].iter().enumerate() {
@@ -245,7 +267,7 @@ impl<'a> GridEngine<'a> {
                     // can tap this via barrel at `g = 0` with zero extra vias.
                     for sl in merged_lo..=merged_hi {
                         let sidx = self.idx(a.x, a.y, sl);
-                        if !self.static_track_blocked[sidx]
+                        if !self.is_static_track_blocked(sidx)
                             && !self.pad_obstacles.is_track_blocked(sidx, track_override)
                             && tree_set.insert(sidx)
                         {
@@ -264,6 +286,15 @@ impl<'a> GridEngine<'a> {
                             (merged_lo, merged_hi),
                             &already_stamped,
                         )?;
+                    }
+                } else if a.x != b.x && a.y != b.y {
+                    let sx = a.x.min(b.x);
+                    let sy = a.y.min(b.y);
+                    let sq = self.idx(sx, sy, a.l);
+                    if (a.x < b.x) == (a.y < b.y) {
+                        diag_slash_cells.push(sq);
+                    } else {
+                        diag_bslash_cells.push(sq);
                     }
                 }
             }
@@ -284,6 +315,10 @@ impl<'a> GridEngine<'a> {
 
         track_cells.sort_unstable();
         track_cells.dedup();
+        diag_slash_cells.sort_unstable();
+        diag_slash_cells.dedup();
+        diag_bslash_cells.sort_unstable();
+        diag_bslash_cells.dedup();
         vias.sort_unstable();
         vias.dedup();
 
@@ -291,6 +326,8 @@ impl<'a> GridEngine<'a> {
             net_id,
             paths,
             track_cells,
+            diag_slash_cells,
+            diag_bslash_cells,
             vias,
         })
     }
@@ -353,7 +390,7 @@ impl<'a> GridEngine<'a> {
             }
             self.seen_gen[src] = epoch;
             self.g_score[src] = 0;
-            self.parent[src] = usize::MAX;
+            self.parent[src] = u32::MAX;
             let c = self.cell_of(src);
             heap.push(HeapItem {
                 f: heuristic(c),
@@ -370,10 +407,11 @@ impl<'a> GridEngine<'a> {
             if targets.contains(&item.idx) {
                 // Reconstruct path from target back to source.
                 let mut rev = Vec::new();
-                let mut cur = item.idx;
-                while cur != usize::MAX {
-                    rev.push(self.cell_of(cur));
-                    cur = self.parent[cur];
+                let mut cur = item.idx as u32;
+                while cur != u32::MAX {
+                    let cur_usize = cur as usize;
+                    rev.push(self.cell_of(cur_usize));
+                    cur = self.parent[cur_usize];
                 }
                 rev.reverse();
                 return Ok(rev);
@@ -390,26 +428,36 @@ impl<'a> GridEngine<'a> {
                 let is_target = targets.contains(&nidx);
 
                 if !is_target
-                    && (self.static_track_blocked[nidx]
+                    && (self.is_static_track_blocked(nidx)
                         || self.pad_obstacles.is_track_blocked(nidx, track_override))
                 {
                     continue;
                 }
 
-                // Prevent diagonal corner-cutting across static obstacles or foreign pads.
-                if dx != 0 && dy != 0 {
+                let is_diag = dx != 0 && dy != 0;
+                let mut diag_sq = 0usize;
+                let mut diag_is_slash = false;
+
+                // Enforce exact static diagonal clearance (board substrate/cutouts & keepouts)
+                // and keep the orthogonal side-cell (`s1`/`s2`) guard for foreign pads.
+                if is_diag {
+                    let sx = c.x.min(nx);
+                    let sy = c.y.min(ny);
+                    diag_sq = self.idx(sx, sy, c.l);
+                    diag_is_slash = dx == dy;
+                    if self.is_static_diag_blocked(diag_sq, diag_is_slash) {
+                        continue;
+                    }
                     let s1 = self.idx((c.x as i32 + dx) as u32, c.y, c.l);
                     let s2 = self.idx(c.x, (c.y as i32 + dy) as u32, c.l);
-                    if self.static_track_blocked[s1]
-                        || self.static_track_blocked[s2]
-                        || self.pad_obstacles.is_track_blocked(s1, track_override)
+                    if self.pad_obstacles.is_track_blocked(s1, track_override)
                         || self.pad_obstacles.is_track_blocked(s2, track_override)
                     {
                         continue;
                     }
                 }
 
-                let mut step_cost = if dx != 0 && dy != 0 {
+                let mut step_cost = if is_diag {
                     self.cfg.diag_cost
                 } else {
                     self.cfg.ortho_cost
@@ -437,6 +485,22 @@ impl<'a> GridEngine<'a> {
                     step_cost = step_cost.saturating_add(self.history[nidx] / 4);
                 }
 
+                // Directional diagonal congestion cost (parallel 45° clearance + X-crossing).
+                if is_diag {
+                    let diag_occ = if diag_is_slash {
+                        self.occ_diag_slash[diag_sq] as u32
+                    } else {
+                        self.occ_diag_bslash[diag_sq] as u32
+                    };
+                    if diag_occ > 0 {
+                        step_cost = step_cost
+                            .saturating_add(diag_occ.saturating_mul(present_penalty))
+                            .saturating_add(self.history_diag[diag_sq]);
+                    } else if self.history_diag[diag_sq] > 0 {
+                        step_cost = step_cost.saturating_add(self.history_diag[diag_sq] / 4);
+                    }
+                }
+
                 let ng = item.g.saturating_add(step_cost);
                 let prev_g = if self.seen_gen[nidx] == epoch {
                     self.g_score[nidx]
@@ -447,7 +511,7 @@ impl<'a> GridEngine<'a> {
                 if ng < prev_g {
                     self.seen_gen[nidx] = epoch;
                     self.g_score[nidx] = ng;
-                    self.parent[nidx] = item.idx;
+                    self.parent[nidx] = item.idx as u32;
                     let nc = Cell {
                         x: nx,
                         y: ny,
@@ -465,7 +529,7 @@ impl<'a> GridEngine<'a> {
             // 2. Layer transitions (vias) from `(c.x, c.y, c.l)` to another layer `next_l`.
             // Via legality (board edges, keepouts, THT drill barrels, `!allow_via_in_pad` SMD
             // zones, foreign pad clearances, and same-net `temp_via_stamps` drill halos) is
-            // enforced uniformly by `evaluate_via_span` via `static_via_blocked` + `pad_occ_via`.
+            // enforced uniformly by `evaluate_via_span` via `static_flags` + `pad_occ_via`.
             if self.geom.nl >= 2 {
                 enum ViaMode {
                     Through(u32),
@@ -511,7 +575,7 @@ impl<'a> GridEngine<'a> {
                         if ng < prev_g {
                             self.seen_gen[nidx] = epoch;
                             self.g_score[nidx] = ng;
-                            self.parent[nidx] = item.idx;
+                            self.parent[nidx] = item.idx as u32;
                             let nc = Cell {
                                 x: c.x,
                                 y: c.y,
@@ -536,7 +600,7 @@ impl<'a> GridEngine<'a> {
         )))
     }
 
-    /// Evaluate via legality (`static_via_blocked` / `pad_occ_via`) and PathFinder congestion
+    /// Evaluate via legality (`static_flags` / `pad_occ_via`) and PathFinder congestion
     /// across layers `lo..=hi` at grid column `(x, y)`.
     /// Returns `None` if any spanned layer is blocked for vias.
     #[inline]
@@ -551,7 +615,7 @@ impl<'a> GridEngine<'a> {
         let mut via_congestion = 0u32;
         for sl in lo..=hi {
             let sidx = self.idx(x, y, sl);
-            if self.static_via_blocked[sidx] || self.pad_obstacles.is_via_blocked(sidx) {
+            if self.is_static_via_blocked(sidx) || self.pad_obstacles.is_via_blocked(sidx) {
                 return None;
             }
             let occ = self.occ_via[sidx] as u32;
@@ -663,7 +727,7 @@ mod tests {
             for &(dx, dy) in &DIRS {
                 if let Some((nx, ny)) = engine.offset_xy(x, y, dx, dy) {
                     let id = engine.idx(nx, ny, 0);
-                    engine.static_track_blocked[id] = true;
+                    engine.static_flags[id] |= crate::grid::STATIC_TRACK_BLOCKED;
                 }
             }
         };

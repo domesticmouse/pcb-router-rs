@@ -979,3 +979,233 @@ fn router_crosses_pour_only_keepout_and_respects_track_and_via_restrictions() {
     );
     assert_eq!(outcome2.drc.metrics.routed_nets, 1);
 }
+
+#[test]
+fn diagonal_x_crossing_parallel_45_and_static_diagonal_obstacles() {
+    use pcb_core::{DesignRules, KeepoutRestrictions, Polygon};
+
+    // 1. Fine-pitch X-crossing prevention: trace_width + clearance = 0.30 mm <= pitch = 0.50 mm.
+    // On a 1-layer board, N1 ((4,4)->(5.5,5.5)) and N2 ((5.5,4)->(4,5.5)) cannot X-cross.
+    let mut b1 = Board::builder("diag_no_x", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(1);
+    b1 = b1.rules(DesignRules {
+        trace_width: Nm::from_mm(0.15),
+        clearance: Nm::from_mm(0.15),
+        edge_clearance: Nm::from_mm(0.3),
+        ..Default::default()
+    });
+    let n1 = b1.add_net("N1");
+    let n2 = b1.add_net("N2");
+    b1.add_smd_circle_pad(
+        "A1",
+        Point::mm(4.0, 4.0),
+        Nm::from_mm(0.25),
+        LayerId(0),
+        Some(n1),
+    );
+    b1.add_smd_circle_pad(
+        "A2",
+        Point::mm(5.5, 5.5),
+        Nm::from_mm(0.25),
+        LayerId(0),
+        Some(n1),
+    );
+    b1.add_smd_circle_pad(
+        "B1",
+        Point::mm(5.5, 4.0),
+        Nm::from_mm(0.25),
+        LayerId(0),
+        Some(n2),
+    );
+    b1.add_smd_circle_pad(
+        "B2",
+        Point::mm(4.0, 5.5),
+        Nm::from_mm(0.25),
+        LayerId(0),
+        Some(n2),
+    );
+    let board1 = b1.build();
+
+    let fine_router = GridRouter::new(pcb_router_grid::GridConfig {
+        pitch: Nm::from_mm(0.5),
+        ..Default::default()
+    });
+    let out1 = run_scenario(
+        &fine_router,
+        &Scenario {
+            id: "diag_no_x",
+            description: "fine-pitch single-layer nets cannot X-cross diagonally",
+            board: board1,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out1.error.is_none(), "route error: {:?}", out1.error);
+    assert!(
+        out1.drc.is_clean(),
+        "X-crossing or clearance violation detected: {:?}",
+        out1.drc.violations
+    );
+
+    // 2. Parallel 45° tracks + preserved orthogonal 1-pitch channel capacity:
+    // pitch = 0.50 mm, trace_width = 0.20 mm, clearance = 0.20 mm (req_tt = 0.40 mm):
+    // - orthogonal tracks at 1-pitch spacing (0.50 mm >= 0.40 mm) fit cleanly in a narrow slot;
+    // - parallel 45° tracks at 1-step spacing (0.353 mm < 0.40 mm) are pushed apart for 0 DRC.
+    let mut b2 =
+        Board::builder("diag_par_and_ortho", Rect::from_mm(0.0, 0.0, 16.0, 14.0)).layers(1);
+    b2 = b2.rules(DesignRules {
+        trace_width: Nm::from_mm(0.20),
+        clearance: Nm::from_mm(0.20),
+        edge_clearance: Nm::from_mm(0.3),
+        ..Default::default()
+    });
+    let p1 = b2.add_net("P1");
+    let p2 = b2.add_net("P2");
+    b2.add_smd_circle_pad(
+        "P1_A",
+        Point::mm(2.0, 3.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(p1),
+    );
+    b2.add_smd_circle_pad(
+        "P1_B",
+        Point::mm(6.0, 7.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(p1),
+    );
+    b2.add_smd_circle_pad(
+        "P2_A",
+        Point::mm(2.5, 3.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(p2),
+    );
+    b2.add_smd_circle_pad(
+        "P2_B",
+        Point::mm(6.5, 7.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(p2),
+    );
+
+    // Orthogonal 2-track channel at y = 10.0 and y = 10.5 (1 pitch apart), bounded by keepouts at y <= 9.65 and y >= 10.85.
+    let o1 = b2.add_net("O1");
+    let o2 = b2.add_net("O2");
+    b2.add_smd_circle_pad(
+        "O1_A",
+        Point::mm(2.0, 10.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(o1),
+    );
+    b2.add_smd_circle_pad(
+        "O1_B",
+        Point::mm(13.0, 10.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(o1),
+    );
+    b2.add_smd_circle_pad(
+        "O2_A",
+        Point::mm(2.0, 10.5),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(o2),
+    );
+    b2.add_smd_circle_pad(
+        "O2_B",
+        Point::mm(13.0, 10.5),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(o2),
+    );
+    b2.add_keepout("CH_BOT", Rect::from_mm(5.0, 8.5, 10.0, 9.65), LayerSet::All);
+    b2.add_keepout(
+        "CH_TOP",
+        Rect::from_mm(5.0, 10.85, 10.0, 12.0),
+        LayerSet::All,
+    );
+    let board2 = b2.build();
+
+    let out2 = run_scenario(
+        &fine_router,
+        &Scenario {
+            id: "diag_par_and_ortho",
+            description: "parallel 45-deg tracks maintain exact clearance while orthogonal 1-pitch channel fits",
+            board: board2,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out2.error.is_none(), "route error: {:?}", out2.error);
+    assert!(
+        out2.drc.is_clean(),
+        "parallel 45-deg or orthogonal channel DRC violation: {:?}",
+        out2.drc.violations
+    );
+
+    // 3. Static diagonal obstacles: small cutout + small tracks-blocking keepout centered on a
+    // diagonal midpoint (not covering grid corners) must block diagonal cuts while pour-only passes.
+    let mut b3 = Board::builder("static_diag_obs", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(1);
+    b3 = b3.rules(DesignRules {
+        trace_width: Nm::from_mm(0.20),
+        clearance: Nm::from_mm(0.20),
+        edge_clearance: Nm::from_mm(0.10),
+        ..Default::default()
+    });
+    // Small cutout centered at (5.25, 5.25) inside square (5.0..5.5, 5.0..5.5) (corners >= 0.25mm away > 0.20mm).
+    b3.add_cutout(Polygon::from_rect(Rect::from_mm(5.20, 5.20, 5.30, 5.30)));
+    // Small tracks-blocking keepout centered at (7.25, 7.25) inside square (7.0..7.5, 7.0..7.5).
+    b3.add_keepout_with_restrictions(
+        "TINY_KO",
+        Rect::from_mm(7.20, 7.20, 7.30, 7.30),
+        LayerSet::All,
+        KeepoutRestrictions {
+            tracks: true,
+            vias: false,
+            copper_pours: false,
+        },
+    );
+    // Pour-only keepout centered at (6.25, 6.25) must NOT block diagonals.
+    b3.add_keepout_with_restrictions(
+        "POUR_KO",
+        Rect::from_mm(6.20, 6.20, 6.30, 6.30),
+        LayerSet::All,
+        KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    );
+    let s3 = b3.add_net("S3");
+    b3.add_smd_circle_pad(
+        "S3_A",
+        Point::mm(4.0, 4.0),
+        Nm::from_mm(0.4),
+        LayerId(0),
+        Some(s3),
+    );
+    b3.add_smd_circle_pad(
+        "S3_B",
+        Point::mm(8.5, 8.5),
+        Nm::from_mm(0.4),
+        LayerId(0),
+        Some(s3),
+    );
+    let board3 = b3.build();
+
+    let out3 = run_scenario(
+        &fine_router,
+        &Scenario {
+            id: "static_diag_obs",
+            description: "static diagonal flags block midpoint cutouts and track keepouts but allow pour-only",
+            board: board3,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out3.error.is_none(), "route error: {:?}", out3.error);
+    assert!(
+        out3.drc.is_clean(),
+        "static diagonal obstacle DRC violation: {:?}",
+        out3.drc.violations
+    );
+}
