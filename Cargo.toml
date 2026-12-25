@@ -6,6 +6,7 @@ members = [
     "crates/pcb-io",
     "crates/pcb-svg",
     "crates/pcb-harness",
+    "crates/pcb-pour",
     "crates/pcb-router-grid",
     "crates/pcb-bench",
 ]

@@ -1,0 +1,101 @@
+//! In-repo exact-integer copper pour filler (`pcb-pour`).
+//!
+//! Turns a [`Board`]'s declared **Zone Outlines** (`board.zones`) and routed tracks/vias
+//! into DRC-clean, hole-aware **Filled Copper Zones** using `i_overlay`'s exact `i64`
+//! integer engine (`MathMode::Integer`), outward-conservative circumscribed obstacle halos,
+//! inward-conservative board-edge/cutout insets, and morphological opening before
+//! **Thermal Relief** spoke union.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod connectivity;
+mod filler;
+pub mod geom;
+
+use std::fmt;
+
+use pcb_core::{Board, FilledPolygon, FilledZone, LayerId, NetId, RoutingSolution};
+
+pub use crate::filler::fill_zones;
+
+/// Errors returned when pouring a board's **Zone Outlines**.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PourError {
+    /// An input or clearance-expanded coordinate exceeds `i_overlay`'s safe `i64` range
+    /// (`[-2^62, 2^62 - 1]` nm).
+    CoordinateOutOfRange {
+        /// Human-readable description of the offending feature or operation.
+        context: String,
+    },
+    /// A **Zone Outline** references a copper layer not present in `Board::layers`.
+    InvalidLayer {
+        /// Unknown layer identifier.
+        layer: LayerId,
+    },
+    /// A **Zone Outline** has invalid geometry or pour parameters.
+    InvalidZoneOutline {
+        /// Zero-based index of the offending outline in `Board::zones`.
+        zone_index: usize,
+        /// Explanation of why the outline could not be poured.
+        reason: String,
+    },
+}
+
+impl fmt::Display for PourError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CoordinateOutOfRange { context } => {
+                write!(
+                    f,
+                    "coordinate exceeds i_overlay safe i64 range (±2^62 nm): {context}"
+                )
+            }
+            Self::InvalidLayer { layer } => {
+                write!(f, "zone outline references unknown layer {layer}")
+            }
+            Self::InvalidZoneOutline { zone_index, reason } => {
+                write!(f, "invalid zone outline #{zone_index}: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PourError {}
+
+/// An isolated **Dead Copper** island detected during pour generation.
+///
+/// Exposed in [`PourResult::dead_copper`] for both pruned (`pruned == true`) and
+/// retained (`pruned == false`) unconnected islands so downstream stitching and
+/// debug-overlay passes can inspect them directly without re-running connectivity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadCopperIsland {
+    /// Electrical net of the dead copper island.
+    pub net: NetId,
+    /// Copper layer of the dead copper island.
+    pub layer: LayerId,
+    /// Hole-aware polygon geometry of the island.
+    pub polygon: FilledPolygon,
+    /// Net unsigned copper area (`outer \ union(holes)`) in `nm²`.
+    pub area_nm2: u128,
+    /// `true` if this island was pruned from [`PourResult::zones`] per `zone.island_removal`,
+    /// or `false` if it was retained.
+    pub pruned: bool,
+}
+
+/// Complete output of filling a board's **Zone Outlines**.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PourResult {
+    /// Resulting hole-aware **Filled Copper Zones** ready for `RoutingSolution::zones`.
+    pub zones: Vec<FilledZone>,
+    /// Isolated **Dead Copper** islands detected (both pruned and retained).
+    pub dead_copper: Vec<DeadCopperIsland>,
+}
+
+/// Convenience wrapper around [`fill_zones`] taking a [`RoutingSolution`]'s tracks and vias.
+pub fn fill_solution_zones(
+    board: &Board,
+    solution: &RoutingSolution,
+) -> Result<PourResult, PourError> {
+    fill_zones(board, &solution.tracks, &solution.vias)
+}
