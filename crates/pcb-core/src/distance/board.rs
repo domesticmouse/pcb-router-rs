@@ -731,7 +731,7 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
     cutouts_indexed: &[IndexedPolygon<'_>],
     max_margin_nm: f64,
 ) -> Option<SignedMargin> {
-    if fp.holes().is_empty() || (board.outline_polygon.is_none() && board.cutouts.is_empty()) {
+    if fp.holes().is_empty() {
         return indexed_polygon_to_board_margin_closest_within_nm(
             fp.outer(),
             board,
@@ -876,10 +876,7 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
     if !may_have_outside_vertex {
         let mut cand_verts = rect_cand_verts;
         for h in &edge_hits {
-            let n = ring_poly(h.ring_idx).vertices.len();
             cand_verts.push((h.ring_idx, h.pe_idx));
-            let next = if h.pe_idx + 1 == n { 0 } else { h.pe_idx + 1 };
-            cand_verts.push((h.ring_idx, next));
         }
         cand_verts.sort_unstable();
         cand_verts.dedup();

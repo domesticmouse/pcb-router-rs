@@ -2082,3 +2082,541 @@ fn indexed_filled_polygon_hole_aware_distances_keepout_and_cutout_margin() {
     .expect("1.0 mm hole-to-cutout margin must be detected within 1.5 mm");
     assert!((tight.margin_nm - 1_000_000.0).abs() < 1.0);
 }
+
+#[test]
+fn board_zone_outline_geom_solution_and_spatial_hole_primitives() {
+    use pcb_core::spatial::{IndexedFilledPolygon, IndexedPolygon};
+    use pcb_core::{FilledPolygon, ZoneOutline};
+    use std::ops::ControlFlow;
+
+    // BoardBuilder::add_zone_outline
+    let mut builder = Board::builder("zone_outline_test", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    let net = builder.add_net("GND");
+    let zone_poly = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0));
+    builder.add_zone_outline(ZoneOutline::new(
+        net,
+        LayerId::TOP,
+        zone_poly.clone(),
+        Nm::from_mm(0.2),
+    ));
+    let board = builder.build();
+    assert_eq!(board.zones.len(), 1);
+    assert_eq!(board.zones[0].net, net);
+    assert_eq!(board.zones[0].clearance, Nm::from_mm(0.2));
+
+    // Polygon::contains_point_strictly and IndexedPolygon::contains_point_strictly
+    let sq = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+    let isq = IndexedPolygon::new(&sq);
+    assert!(sq.contains_point_strictly(Point::mm(5.0, 5.0)));
+    assert!(!sq.contains_point_strictly(Point::mm(0.0, 5.0)));
+    assert!(!sq.contains_point_strictly(Point::mm(15.0, 5.0)));
+    assert!(isq.contains_point_strictly(Point::mm(5.0, 5.0)));
+    assert!(!isq.contains_point_strictly(Point::mm(0.0, 5.0)));
+    assert!(!isq.contains_point_strictly(Point::mm(15.0, 5.0)));
+
+    // FilledPolygon::is_valid
+    assert!(!FilledPolygon::solid(Polygon::new(vec![])).is_valid());
+    assert!(FilledPolygon::solid(sq.clone()).is_valid());
+
+    // IndexedFilledPolygon::total_edge_count and query_all_ring_edges_while ring indices
+    let hole = Polygon::from_rect(Rect::from_mm(3.0, 3.0, 7.0, 7.0));
+    let fp = FilledPolygon::new(sq, vec![hole]);
+    let ifp = IndexedFilledPolygon::new(&fp);
+    assert_eq!(ifp.total_edge_count(), 8);
+
+    let mut ring0 = 0usize;
+    let mut ring1 = 0usize;
+    let _ = ifp.query_all_ring_edges_while(Rect::from_mm(0.0, 0.0, 10.0, 10.0), |r, _, _| {
+        match r {
+            0 => ring0 += 1,
+            1 => ring1 += 1,
+            other => panic!("unexpected ring index {other}"),
+        }
+        ControlFlow::Continue(())
+    });
+    assert_eq!(ring0, 4);
+    assert_eq!(ring1, 4);
+}
+
+#[test]
+fn indexed_filled_polygon_board_margin_all_branches_and_tie_breakers() {
+    use pcb_core::distance::indexed_filled_polygon_to_board_margin_closest_within_nm;
+    use pcb_core::spatial::{IndexedFilledPolygon, IndexedPolygon};
+    use pcb_core::FilledPolygon;
+
+    // 1. Polygon completely outside polygon board outline: negative margin & deterministic vertex tie-break.
+    let outline_poly = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    let board_out = Board::builder("poly_out", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .outline_polygon(outline_poly.clone())
+        .build();
+    let i_outline = IndexedPolygon::new(&outline_poly);
+    let fp_outside = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(25.0, 2.0, 35.0, 12.0)),
+        vec![Polygon::from_rect(Rect::from_mm(28.0, 5.0, 32.0, 9.0))],
+    );
+    let ifp_outside = IndexedFilledPolygon::new(&fp_outside);
+    let m_out = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_outside,
+        &board_out,
+        Some(&i_outline),
+        &[],
+        0.0,
+    )
+    .expect("polygon outside board must report negative margin");
+    assert!((m_out.margin_nm - (-15_000_000.0)).abs() < 1.0);
+    // Vertices (35, 2) and (35, 12) tie at -15 mm; lower vertex index (35, 2) must win.
+    assert_eq!(m_out.feature_point, Point::mm(35.0, 2.0));
+
+    // 2. Enclosed cutout strictly inside copper (not in hole), with both positive and zero outer margins.
+    let small_cut = Polygon::from_rect(Rect::from_mm(2.0, 2.0, 4.0, 4.0));
+    let mut b_enc = Board::builder("enc_cut", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    b_enc.add_cutout(small_cut.clone());
+    let board_enc = b_enc.build();
+    let i_small_cut = IndexedPolygon::new(&small_cut);
+    let fp_enc = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+        vec![Polygon::from_rect(Rect::from_mm(10.0, 10.0, 15.0, 15.0))],
+    );
+    let ifp_enc = IndexedFilledPolygon::new(&fp_enc);
+    let m_enc0 = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_enc,
+        &board_enc,
+        None,
+        std::slice::from_ref(&i_small_cut),
+        0.0,
+    )
+    .expect("enclosed cutout must report 0.0 margin at max_margin_nm = 0.0");
+    assert_eq!(m_enc0.margin_nm, 0.0);
+    assert_eq!(m_enc0.feature_point, Point::mm(2.0, 2.0));
+    let m_enc2 = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_enc,
+        &board_enc,
+        None,
+        std::slice::from_ref(&i_small_cut),
+        2_000_000.0,
+    )
+    .expect("enclosed cutout must override positive 1.0 mm outer margin");
+    assert_eq!(m_enc2.margin_nm, 0.0);
+    assert_eq!(m_enc2.feature_point, Point::mm(2.0, 2.0));
+
+    // When outer vertex already touches outline (margin == 0.0), enclosed cutout must NOT overwrite it.
+    let fp_touch_enc = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(0.0, 1.0, 19.0, 19.0)),
+        vec![Polygon::from_rect(Rect::from_mm(10.0, 10.0, 15.0, 15.0))],
+    );
+    let ifp_touch_enc = IndexedFilledPolygon::new(&fp_touch_enc);
+    let m_touch = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_touch_enc,
+        &board_enc,
+        None,
+        std::slice::from_ref(&i_small_cut),
+        2_000_000.0,
+    )
+    .expect("touching outer vertex must report 0.0 margin");
+    assert_eq!(m_touch.margin_nm, 0.0);
+    assert_eq!(m_touch.feature_point, Point::mm(0.0, 1.0));
+
+    // 3. Rectangular board margin (outline_indexed = None, no cutouts):
+    //    inner_rect Some (with vertex tie-break) AND inner_rect None (rect_all_verts = true).
+    let rect_board = Board::builder("rect_only", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+    let fp_rect = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 19.0, 18.0)),
+        vec![Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0))],
+    );
+    let ifp_rect = IndexedFilledPolygon::new(&fp_rect);
+    let m_rect = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_rect,
+        &rect_board,
+        None,
+        &[],
+        2_500_000.0,
+    )
+    .expect("outer vertices at x=19 must report 1.0 mm margin");
+    assert!((m_rect.margin_nm - 1_000_000.0).abs() < 1.0);
+    // v1=(19,2) and v2=(19,18) tie at 1.0 mm while v0=(2,2) is 2.0 mm; v1 must win.
+    assert_eq!(m_rect.feature_point, Point::mm(19.0, 2.0));
+
+    // Large max_margin_nm collapses board_inner_rect to None (rect_all_verts = true).
+    let m_all = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_rect,
+        &rect_board,
+        None,
+        &[],
+        12_000_000.0,
+    )
+    .expect("collapsed inner_rect must still evaluate all vertices");
+    assert!((m_all.margin_nm - 1_000_000.0).abs() < 1.0);
+
+    // 4. Protruding polygon with seed v0 inside board and non-crossing deep tip v3 outside.
+    let fp_protrude = FilledPolygon::new(
+        Polygon::new(vec![
+            Point::mm(5.0, 5.0),
+            Point::mm(15.0, 5.0),
+            Point::mm(22.0, 5.0),
+            Point::mm(28.0, 10.0),
+            Point::mm(22.0, 15.0),
+            Point::mm(5.0, 15.0),
+        ]),
+        vec![Polygon::from_rect(Rect::from_mm(7.0, 7.0, 10.0, 10.0))],
+    );
+    let ifp_protrude = IndexedFilledPolygon::new(&fp_protrude);
+    let m_prot = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_protrude,
+        &board_out,
+        Some(&i_outline),
+        &[],
+        0.0,
+    )
+    .expect("protruding polygon must detect deepest outside tip v3");
+    assert!((m_prot.margin_nm - (-8_000_000.0)).abs() < 1.0);
+    assert_eq!(m_prot.feature_point, Point::mm(28.0, 10.0));
+
+    // 5. Tie-break by bpoly_idx between outline_indexed (0) and cutout (1).
+    //    Notched outline has inward tab at x=18, y in [9..11]; fp right edge (pe_idx=1, x=17)
+    //    is 1.0 mm from outline tab; cutout [4..6, 0.5..1.0] is 1.0 mm from fp bottom edge (pe_idx=0, y=2).
+    let notched_outline = Polygon::new(vec![
+        Point::mm(0.0, 0.0),
+        Point::mm(20.0, 0.0),
+        Point::mm(20.0, 9.0),
+        Point::mm(18.0, 9.0),
+        Point::mm(18.0, 11.0),
+        Point::mm(20.0, 11.0),
+        Point::mm(20.0, 20.0),
+        Point::mm(0.0, 20.0),
+    ]);
+    let cut_bottom = Polygon::from_rect(Rect::from_mm(4.0, 0.5, 6.0, 1.0));
+    let mut b_notch = Board::builder("notch_tie", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .outline_polygon(notched_outline.clone());
+    b_notch.add_cutout(cut_bottom.clone());
+    let board_notch = b_notch.build();
+    let i_notch = IndexedPolygon::new(&notched_outline);
+    let i_cut_bot = IndexedPolygon::new(&cut_bottom);
+    let fp_tie = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 17.0, 18.0)),
+        vec![Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0))],
+    );
+    let ifp_tie = IndexedFilledPolygon::new(&fp_tie);
+    let m_notch = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_tie,
+        &board_notch,
+        Some(&i_notch),
+        std::slice::from_ref(&i_cut_bot),
+        1_500_000.0,
+    )
+    .expect("equidistant outline and cutout must report 1.0 mm margin");
+    assert!((m_notch.margin_nm - 1_000_000.0).abs() < 1.0);
+    // Outline has bpoly_idx=0 < cutout bpoly_idx=1, so outline hit (x=17mm) wins over cutout (y=2mm).
+    assert_eq!(m_notch.feature_point.x, Nm::from_mm(17.0));
+
+    // 6. Tie-break by bpoly_idx between cutouts[0] and cutouts[1] (outline_indexed = None).
+    let cut0 = Polygon::from_rect(Rect::from_mm(18.0, 9.0, 19.0, 11.0)); // 1mm from right edge (pe_idx=1)
+    let cut1 = Polygon::from_rect(Rect::from_mm(9.0, 1.0, 11.0, 2.0)); // 1mm from bottom edge (pe_idx=0)
+    let mut b_2cut = Board::builder("two_cut_tie", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    b_2cut.add_cutout(cut0.clone());
+    b_2cut.add_cutout(cut1.clone());
+    let board_2cut = b_2cut.build();
+    let i_cuts = [IndexedPolygon::new(&cut0), IndexedPolygon::new(&cut1)];
+    let fp_2cut = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(3.0, 3.0, 17.0, 17.0)),
+        vec![Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0))],
+    );
+    let ifp_2cut = IndexedFilledPolygon::new(&fp_2cut);
+    let m_2cut = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_2cut,
+        &board_2cut,
+        None,
+        &i_cuts,
+        1_500_000.0,
+    )
+    .expect("equidistant cutouts must report 1.0 mm margin");
+    assert!((m_2cut.margin_nm - 1_000_000.0).abs() < 1.0);
+    // cutouts[0] (bpoly_idx=0, x=17mm) must win over cutouts[1] (bpoly_idx=1, y=3mm).
+    assert_eq!(m_2cut.feature_point.x, Nm::from_mm(17.0));
+
+    // 7. Strict `<` when edge_hits ties an already-found vertex margin from rect_cand_verts.
+    let cut_hole = Polygon::from_rect(Rect::from_mm(7.0, 7.0, 9.0, 9.0));
+    let mut b_tie_ve = Board::builder("vert_edge_tie", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    b_tie_ve.add_cutout(cut_hole.clone());
+    let board_tie_ve = b_tie_ve.build();
+    let i_cut_hole = IndexedPolygon::new(&cut_hole);
+    let fp_tie_ve = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(1.0, 2.0, 15.0, 15.0)),
+        vec![Polygon::from_rect(Rect::from_mm(6.0, 6.0, 10.0, 10.0))],
+    );
+    let ifp_tie_ve = IndexedFilledPolygon::new(&fp_tie_ve);
+    let m_ve = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp_tie_ve,
+        &board_tie_ve,
+        None,
+        std::slice::from_ref(&i_cut_hole),
+        1_500_000.0,
+    )
+    .expect("1.0 mm vertex and cutout-edge tie must report 1.0 mm");
+    assert!((m_ve.margin_nm - 1_000_000.0).abs() < 1.0);
+    // Vertex v0=(1,2) from rect_cand_verts must NOT be overwritten by equidistant cutout edge hit.
+    assert_eq!(m_ve.feature_point, Point::mm(1.0, 2.0));
+}
+
+#[test]
+fn indexed_filled_polygon_keepout_overlap_rect_and_polygon_all_steps() {
+    use pcb_core::distance::indexed_filled_polygon_overlaps_keepout_nm;
+    use pcb_core::spatial::IndexedFilledPolygon;
+    use pcb_core::FilledPolygon;
+
+    let make_ko = |rect: Rect, polygon: Option<Polygon>| Keepout {
+        name: "K".into(),
+        rect,
+        polygon,
+        layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
+    };
+
+    let fp = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0)),
+        vec![Polygon::from_rect(Rect::from_mm(5.0, 5.0, 15.0, 15.0))],
+    );
+    let ifp = IndexedFilledPolygon::new(&fp);
+
+    // 1. Rect keepout exact penetration boundary (10 nm vs 11 nm at min_penetration_nm = 10.0).
+    let ko_exact_10nm = make_ko(
+        Rect::new(
+            Point::nm(19_999_990, 5_000_000),
+            Point::nm(25_000_000, 15_000_000),
+        ),
+        None,
+    );
+    assert!(indexed_filled_polygon_overlaps_keepout_nm(&ifp, &ko_exact_10nm, 10.0).is_none());
+    let ko_11nm = make_ko(
+        Rect::new(
+            Point::nm(19_999_989, 5_000_000),
+            Point::nm(25_000_000, 15_000_000),
+        ),
+        None,
+    );
+    assert!(indexed_filled_polygon_overlaps_keepout_nm(&ifp, &ko_11nm, 10.0).is_some());
+
+    // 2. Rect keepout whose center is inside the hole and contains no vertices, but is crossed by hole edge y=5.
+    let ko_edge_cross = make_ko(Rect::from_mm(10.0, 4.0, 12.0, 10.0), None);
+    let hit_edge = indexed_filled_polygon_overlaps_keepout_nm(&ifp, &ko_edge_cross, 10.0)
+        .expect("hole edge crossing rect keepout must be detected");
+    assert_eq!(hit_edge.y, Nm::from_mm(5.0));
+
+    // 3. Polygon keepout Step 1: vertex strictly inside eroded keepout vs at exact eps boundary.
+    let kpoly_v = Polygon::from_rect(Rect::from_mm(18.0, 18.0, 22.0, 22.0));
+    let ko_poly_v = make_ko(kpoly_v.bbox().unwrap(), Some(kpoly_v));
+    assert_eq!(
+        indexed_filled_polygon_overlaps_keepout_nm(&ifp, &ko_poly_v, 10.0),
+        Some(Point::mm(20.0, 20.0))
+    );
+    let kpoly_v_exact = Polygon::from_rect(Rect::new(
+        Point::nm(19_999_990, 19_999_990),
+        Point::nm(25_000_000, 25_000_000),
+    ));
+    let ko_poly_v_exact = make_ko(kpoly_v_exact.bbox().unwrap(), Some(kpoly_v_exact));
+    assert!(indexed_filled_polygon_overlaps_keepout_nm(&ifp, &ko_poly_v_exact, 10.0).is_none());
+
+    // 4. Polygon keepout Step 2: diagonal crossing chord midpoint (no vertices inside keepout).
+    let fp_diag = FilledPolygon::new(
+        Polygon::new(vec![
+            Point::mm(1.0, 1.0),
+            Point::mm(11.0, 11.0),
+            Point::mm(1.0, 11.0),
+        ]),
+        vec![Polygon::from_rect(Rect::from_mm(1.5, 9.0, 2.5, 10.0))],
+    );
+    let ifp_diag = IndexedFilledPolygon::new(&fp_diag);
+    let kpoly_diag = Polygon::from_rect(Rect::from_mm(3.0, 2.0, 7.0, 9.0));
+    let ko_diag = make_ko(kpoly_diag.bbox().unwrap(), Some(kpoly_diag));
+    assert_eq!(
+        indexed_filled_polygon_overlaps_keepout_nm(&ifp_diag, &ko_diag, 10.0),
+        Some(Point::mm(5.0, 5.0))
+    );
+
+    // Step 2 exact eps boundary: edge runs at depth == 10 nm inside keepout.
+    let kpoly_chord_exact = Polygon::from_rect(Rect::new(
+        Point::nm(5_000_000, 19_999_990),
+        Point::nm(15_000_000, 25_000_000),
+    ));
+    let ko_chord_exact = make_ko(kpoly_chord_exact.bbox().unwrap(), Some(kpoly_chord_exact));
+    assert!(indexed_filled_polygon_overlaps_keepout_nm(&ifp, &ko_chord_exact, 10.0).is_none());
+
+    // 5. Polygon keepout Step 3: CCW and CW tilted diamonds strictly inside copper.
+    let fp_step3 = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0)),
+        vec![Polygon::from_rect(Rect::from_mm(15.0, 15.0, 18.0, 18.0))],
+    );
+    let ifp_step3 = IndexedFilledPolygon::new(&fp_step3);
+
+    let ccw_diamond = Polygon::new(vec![
+        Point::mm(5.0, 2.0),
+        Point::mm(8.0, 5.0),
+        Point::mm(5.0, 8.0),
+        Point::mm(2.0, 5.0),
+    ]);
+    let ko_ccw = make_ko(ccw_diamond.bbox().unwrap(), Some(ccw_diamond));
+    let d_off = (12.0_f64 / 2.0_f64.sqrt()).round() as i64;
+    assert_eq!(
+        indexed_filled_polygon_overlaps_keepout_nm(&ifp_step3, &ko_ccw, 10.0),
+        Some(Point::nm(6_500_000 - d_off, 3_500_000 + d_off))
+    );
+
+    let cw_diamond = Polygon::new(vec![
+        Point::mm(2.0, 5.0),
+        Point::mm(5.0, 8.0),
+        Point::mm(8.0, 5.0),
+        Point::mm(5.0, 2.0),
+    ]);
+    let ko_cw = make_ko(cw_diamond.bbox().unwrap(), Some(cw_diamond));
+    assert_eq!(
+        indexed_filled_polygon_overlaps_keepout_nm(&ifp_step3, &ko_cw, 10.0),
+        Some(Point::nm(3_500_000 + d_off, 6_500_000 - d_off))
+    );
+
+    // 6. Step 3 `> eps` vs Step 4 centroid fallback:
+    //    22x22 nm square at eps=10 nm has all Step 3 samples at dist=10 nm (skipped) and centroid at dist=11 nm (hit).
+    let sq_22 = Polygon::from_rect(Rect::new(
+        Point::nm(5_000_000, 5_000_000),
+        Point::nm(5_000_022, 5_000_022),
+    ));
+    let ko_sq_22 = make_ko(sq_22.bbox().unwrap(), Some(sq_22));
+    assert_eq!(
+        indexed_filled_polygon_overlaps_keepout_nm(&ifp_step3, &ko_sq_22, 10.0),
+        Some(Point::nm(5_000_011, 5_000_011))
+    );
+
+    //    20x20 nm square at eps=10 nm has centroid at dist=10 nm (not > 10 nm -> None).
+    let sq_20 = Polygon::from_rect(Rect::new(
+        Point::nm(5_000_000, 5_000_000),
+        Point::nm(5_000_020, 5_000_020),
+    ));
+    let ko_sq_20 = make_ko(sq_20.bbox().unwrap(), Some(sq_20));
+    assert!(indexed_filled_polygon_overlaps_keepout_nm(&ifp_step3, &ko_sq_20, 10.0).is_none());
+}
+
+#[test]
+fn indexed_filled_polygon_distances_and_within_predicates_boundaries() {
+    use pcb_core::distance::{
+        indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm,
+        indexed_filled_polygon_within_polygon_nm, indexed_filled_polygons_within_distance_nm,
+        pad_to_indexed_filled_polygon_closest_within_nm,
+        point_to_indexed_filled_polygon_closest_within_nm,
+        segment_to_indexed_filled_polygon_closest_within_nm,
+    };
+    use pcb_core::spatial::IndexedFilledPolygon;
+    use pcb_core::FilledPolygon;
+
+    // Outer [0..20, 0..20] with hole [7..13, 7..13] ordered so edge 0 is at right (x=13).
+    let outer = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    let hole = Polygon::new(vec![
+        Point::mm(13.0, 7.0),
+        Point::mm(13.0, 13.0),
+        Point::mm(7.0, 13.0),
+        Point::mm(7.0, 7.0),
+    ]);
+    let fp = FilledPolygon::new(outer, vec![hole]);
+    let ifp = IndexedFilledPolygon::new(&fp);
+
+    // Point: negative max_dist -> None, zero max_dist on copper -> Some(0), tie-break at hole center -> edge 0 (x=13).
+    assert!(
+        point_to_indexed_filled_polygon_closest_within_nm(Point::mm(2.0, 2.0), &ifp, -1.0)
+            .is_none()
+    );
+    let cp_pt0 = point_to_indexed_filled_polygon_closest_within_nm(Point::mm(2.0, 2.0), &ifp, 0.0)
+        .expect("contained point must match at max_dist_nm = 0.0");
+    assert_eq!(cp_pt0.distance_nm, 0.0);
+    let cp_pt_tie = point_to_indexed_filled_polygon_closest_within_nm(
+        Point::mm(10.0, 10.0),
+        &ifp,
+        4_000_000.0,
+    )
+    .expect("hole center must hit hole boundary");
+    assert_eq!(cp_pt_tie.point_b, Point::mm(13.0, 10.0));
+
+    // Segment: negative max_dist -> None, zero max_dist on copper -> Some(0), symmetric segment in hole.
+    let copper_seg = Segment::new(Point::mm(2.0, 2.0), Point::mm(3.0, 2.0));
+    assert!(
+        segment_to_indexed_filled_polygon_closest_within_nm(copper_seg, &ifp, -1.0).is_none()
+    );
+    assert_eq!(
+        segment_to_indexed_filled_polygon_closest_within_nm(copper_seg, &ifp, 0.0)
+            .expect("contained segment must match at 0.0")
+            .distance_nm,
+        0.0
+    );
+
+    // Pad: negative max_dist -> None, zero max_dist on copper -> Some(0).
+    let copper_pad = make_pad(
+        Point::mm(2.0, 2.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        0,
+    );
+    assert!(pad_to_indexed_filled_polygon_closest_within_nm(&copper_pad, &ifp, -1.0).is_none());
+    assert_eq!(
+        pad_to_indexed_filled_polygon_closest_within_nm(&copper_pad, &ifp, 0.0)
+            .expect("contained pad must match at 0.0")
+            .distance_nm,
+        0.0
+    );
+
+    // Filled-to-filled closest_within: negative and zero max_dist_nm.
+    let island_in_copper =
+        FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(2.0, 2.0, 4.0, 4.0)));
+    let i_copper = IndexedFilledPolygon::new(&island_in_copper);
+    assert!(
+        indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(&ifp, &i_copper, -1.0)
+            .is_none()
+    );
+    assert_eq!(
+        indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(&ifp, &i_copper, 0.0)
+            .expect("contained island must match at 0.0")
+            .distance_nm,
+        0.0
+    );
+
+    // indexed_filled_polygons_within_distance_nm
+    let island_in_hole =
+        FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(9.0, 9.0, 11.0, 11.0)));
+    let i_hole = IndexedFilledPolygon::new(&island_in_hole);
+    assert!(!indexed_filled_polygons_within_distance_nm(
+        &ifp,
+        &i_hole,
+        1_500_000.0
+    ));
+    assert!(indexed_filled_polygons_within_distance_nm(
+        &ifp,
+        &i_hole,
+        2_000_000.0
+    ));
+    assert!(!indexed_filled_polygons_within_distance_nm(
+        &ifp, &i_copper, -1.0
+    ));
+    assert!(indexed_filled_polygons_within_distance_nm(
+        &ifp, &i_copper, 0.0
+    ));
+
+    // indexed_filled_polygon_within_polygon_nm
+    let poly_in_hole = Polygon::from_rect(Rect::from_mm(9.0, 9.0, 11.0, 11.0));
+    let poly_in_copper = Polygon::from_rect(Rect::from_mm(2.0, 2.0, 4.0, 4.0));
+    assert!(!indexed_filled_polygon_within_polygon_nm(
+        &ifp,
+        &poly_in_hole,
+        1_500_000.0
+    ));
+    assert!(indexed_filled_polygon_within_polygon_nm(
+        &ifp,
+        &poly_in_hole,
+        2_000_000.0
+    ));
+    assert!(!indexed_filled_polygon_within_polygon_nm(
+        &ifp,
+        &poly_in_copper,
+        -1.0
+    ));
+    assert!(indexed_filled_polygon_within_polygon_nm(
+        &ifp,
+        &poly_in_copper,
+        0.0
+    ));
+}

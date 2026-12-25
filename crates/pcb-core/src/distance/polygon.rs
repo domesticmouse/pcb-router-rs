@@ -994,29 +994,25 @@ pub fn indexed_filled_polygon_overlaps_keepout_nm(
         }
         let da = Vec2::from_point(edge.end).sub(Vec2::from_point(edge.start));
         let len_sq = da.len_sq();
+        if len_sq == 0.0 {
+            continue;
+        }
         for ke in kpoly.edges() {
             if !edge.bbox().intersects(ke.bbox()) {
                 continue;
             }
             if let Some(hit) = segments_intersect(edge, ke) {
-                let t = if len_sq > 0.0 {
-                    (Vec2::from_point(hit)
-                        .sub(Vec2::from_point(edge.start))
-                        .dot(da)
-                        / len_sq)
-                        .clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let t = (Vec2::from_point(hit)
+                    .sub(Vec2::from_point(edge.start))
+                    .dot(da)
+                    / len_sq)
+                    .clamp(0.0, 1.0);
                 ts.push(t);
             }
         }
         if ts.len() >= 2 {
             ts.sort_by(f64::total_cmp);
             for w in ts.windows(2) {
-                if w[1] - w[0] <= 1e-12 {
-                    continue;
-                }
                 let tm = 0.5 * (w[0] + w[1]);
                 let mid = Point::nm(
                     (edge.start.x.0 as f64 + tm * da.x).round() as i64,
@@ -1087,7 +1083,7 @@ pub fn point_to_indexed_filled_polygon_closest_within_nm(
     if fp.holes().is_empty() {
         return point_to_indexed_polygon_closest_within_nm(p, fp.outer(), max_dist_nm);
     }
-    if fp.outer().polygon().vertices.is_empty() || max_dist_nm < 0.0 {
+    if max_dist_nm < 0.0 {
         return None;
     }
     let poly_bbox = fp.bbox()?;
@@ -1106,13 +1102,12 @@ pub fn point_to_indexed_filled_polygon_closest_within_nm(
     let _ = fp.query_all_ring_edges_while(q, |ring_idx, edge_idx, edge| {
         let cand = point_to_segment_closest_nm(p, edge);
         if cand.distance_nm <= max_dist_nm {
-            let better = match best {
-                None => true,
-                Some((b, br, bi)) => {
-                    cand.distance_nm < b.distance_nm
-                        || (cand.distance_nm == b.distance_nm && (ring_idx, edge_idx) < (br, bi))
-                }
-            };
+            let better = best.is_none_or(|(b, br, bi)| {
+                cand.distance_nm
+                    .total_cmp(&b.distance_nm)
+                    .then_with(|| (ring_idx, edge_idx).cmp(&(br, bi)))
+                    .is_lt()
+            });
             if better {
                 best = Some((cand, ring_idx, edge_idx));
             }
@@ -1132,7 +1127,7 @@ pub fn segment_to_indexed_filled_polygon_closest_within_nm(
     if fp.holes().is_empty() {
         return segment_to_indexed_polygon_closest_within_nm(seg, fp.outer(), max_dist_nm);
     }
-    if fp.outer().polygon().vertices.is_empty() || max_dist_nm < 0.0 {
+    if max_dist_nm < 0.0 {
         return None;
     }
     let poly_bbox = fp.bbox()?;
@@ -1158,13 +1153,12 @@ pub fn segment_to_indexed_filled_polygon_closest_within_nm(
     let _ = fp.query_all_ring_edges_while(q, |ring_idx, edge_idx, edge| {
         let cand = segment_to_segment_closest_nm(seg, edge);
         if cand.distance_nm <= max_dist_nm {
-            let better = match best {
-                None => true,
-                Some((b, br, bi)) => {
-                    cand.distance_nm < b.distance_nm
-                        || (cand.distance_nm == b.distance_nm && (ring_idx, edge_idx) < (br, bi))
-                }
-            };
+            let better = best.is_none_or(|(b, br, bi)| {
+                cand.distance_nm
+                    .total_cmp(&b.distance_nm)
+                    .then_with(|| (ring_idx, edge_idx).cmp(&(br, bi)))
+                    .is_lt()
+            });
             if better {
                 best = Some((cand, ring_idx, edge_idx));
             }
@@ -1185,7 +1179,7 @@ pub fn pad_to_indexed_filled_polygon_closest_within_nm(
     if fp.holes().is_empty() {
         return pad_to_indexed_polygon_closest_within_nm(pad, fp.outer(), max_dist_nm);
     }
-    if fp.outer().polygon().vertices.is_empty() || max_dist_nm < 0.0 {
+    if max_dist_nm < 0.0 {
         return None;
     }
     let poly_bbox = fp.bbox()?;
@@ -1204,13 +1198,12 @@ pub fn pad_to_indexed_filled_polygon_closest_within_nm(
     let _ = fp.query_all_ring_edges_while(q, |ring_idx, edge_idx, edge| {
         let cand = segment_to_pad_closest_nm(edge, pad);
         if cand.distance_nm <= max_dist_nm {
-            let better = match best {
-                None => true,
-                Some((b, br, bi)) => {
-                    cand.distance_nm < b.distance_nm
-                        || (cand.distance_nm == b.distance_nm && (ring_idx, edge_idx) < (br, bi))
-                }
-            };
+            let better = best.is_none_or(|(b, br, bi)| {
+                cand.distance_nm
+                    .total_cmp(&b.distance_nm)
+                    .then_with(|| (ring_idx, edge_idx).cmp(&(br, bi)))
+                    .is_lt()
+            });
             if better {
                 best = Some((
                     ClosestPoints {
@@ -1280,20 +1273,18 @@ pub fn indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(
     };
 
     let mut best: Option<(ClosestPoints, usize, usize, usize, usize)> = None;
-    let a_drives = a.total_edge_count() <= b.total_edge_count();
+    let a_drives = a.total_edge_count().cmp(&b.total_edge_count()).is_le();
 
     let mut consider =
         |ra: usize, ia: usize, ea: Segment, rb: usize, ib: usize, eb: Segment| -> ControlFlow<()> {
             let cand = segment_to_segment_closest_nm(ea, eb);
             if cand.distance_nm <= max_dist_nm {
-                let better = match best {
-                    None => true,
-                    Some((cur, cur_ra, cur_ia, cur_rb, cur_ib)) => {
-                        cand.distance_nm < cur.distance_nm
-                            || (cand.distance_nm == cur.distance_nm
-                                && (ra, ia, rb, ib) < (cur_ra, cur_ia, cur_rb, cur_ib))
-                    }
-                };
+                let better = best.is_none_or(|(cur, cur_ra, cur_ia, cur_rb, cur_ib)| {
+                    cand.distance_nm
+                        .total_cmp(&cur.distance_nm)
+                        .then_with(|| (ra, ia, rb, ib).cmp(&(cur_ra, cur_ia, cur_rb, cur_ib)))
+                        .is_lt()
+                });
                 if better {
                     best = Some((cand, ra, ia, rb, ib));
                 }
@@ -1351,7 +1342,7 @@ pub fn indexed_filled_polygons_within_distance_nm(
         min: Point::new(a_exp.min.x.max(b_exp.min.x), a_exp.min.y.max(b_exp.min.y)),
         max: Point::new(a_exp.max.x.min(b_exp.max.x), a_exp.max.y.min(b_exp.max.y)),
     };
-    let (small, large) = if a.total_edge_count() <= b.total_edge_count() {
+    let (small, large) = if a.total_edge_count().cmp(&b.total_edge_count()).is_le() {
         (a, b)
     } else {
         (b, a)
