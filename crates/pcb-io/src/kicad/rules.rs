@@ -1,11 +1,80 @@
 use std::collections::HashMap;
 
 use pcb_core::{DesignRules, Layer, Net, NetId, Nm, Track, Via};
+use serde::Deserialize;
 
-use crate::json::{JsonValue, parse_json};
 use crate::sexpr::{SExpr, find_child_in};
 
 use super::{DesignRulesOverride, RuleSource};
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadPro {
+    #[serde(default)]
+    board: Option<KicadProBoard>,
+    #[serde(default)]
+    net_settings: Option<KicadProNetSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProBoard {
+    #[serde(default)]
+    design_settings: Option<KicadProDesignSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProDesignSettings {
+    #[serde(default)]
+    rules: Option<KicadProRules>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProRules {
+    #[serde(default)]
+    min_track_width: Option<f64>,
+    #[serde(default)]
+    min_clearance: Option<f64>,
+    #[serde(default)]
+    min_via_diameter: Option<f64>,
+    #[serde(default)]
+    min_through_hole_diameter: Option<f64>,
+    #[serde(default)]
+    min_copper_edge_clearance: Option<f64>,
+    #[serde(default)]
+    allow_blind_buried_vias: Option<bool>,
+    #[serde(default)]
+    allow_blind_vias: Option<bool>,
+    #[serde(default)]
+    allow_buried_vias: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProNetSettings {
+    #[serde(default)]
+    classes: Option<Vec<KicadProNetClass>>,
+    #[serde(default)]
+    netclass_assignments: Option<HashMap<String, Option<KicadProNetclassAssignment>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProNetClass {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    track_width: Option<f64>,
+    #[serde(default)]
+    clearance: Option<f64>,
+    #[serde(default)]
+    via_diameter: Option<f64>,
+    #[serde(default)]
+    via_drill: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum KicadProNetclassAssignment {
+    Single(String),
+    Multiple(Vec<String>),
+}
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn resolve_design_rules(
@@ -68,9 +137,9 @@ pub(super) fn resolve_design_rules(
 
     // 2. Sibling `.kicad_pro` JSON rules & netclasses (KiCad 6-10 canonical location).
     if let Some(pro_str) = kicad_pro_json {
-        match parse_json(pro_str) {
-            Ok(json) => {
-                if apply_kicad_pro_rules(&json, &mut rules, nets, net_name_map) {
+        match serde_json::from_str::<KicadPro>(pro_str) {
+            Ok(pro) => {
+                if apply_kicad_pro_rules(&pro, &mut rules, nets, net_name_map) {
                     source = RuleSource::KicadPro;
                 }
             }
@@ -169,57 +238,55 @@ pub(super) fn resolve_design_rules(
 }
 
 fn apply_kicad_pro_rules(
-    json: &JsonValue,
+    pro: &KicadPro,
     rules: &mut DesignRules,
     nets: &mut [Net],
     net_name_map: &HashMap<String, NetId>,
 ) -> bool {
     let mut applied = false;
 
-    if let Some(dr) = json.get_path(&["board", "design_settings", "rules"]) {
-        if let Some(v) = dr.get("min_track_width").and_then(JsonValue::as_f64)
+    if let Some(dr) = pro
+        .board
+        .as_ref()
+        .and_then(|b| b.design_settings.as_ref())
+        .and_then(|ds| ds.rules.as_ref())
+    {
+        if let Some(v) = dr.min_track_width
             && v > 0.0
         {
             rules.trace_width = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(v) = dr.get("min_clearance").and_then(JsonValue::as_f64)
+        if let Some(v) = dr.min_clearance
             && v >= 0.0
         {
             rules.clearance = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(v) = dr.get("min_via_diameter").and_then(JsonValue::as_f64)
+        if let Some(v) = dr.min_via_diameter
             && v > 0.0
         {
             rules.via_diameter = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(v) = dr
-            .get("min_through_hole_diameter")
-            .and_then(JsonValue::as_f64)
+        if let Some(v) = dr.min_through_hole_diameter
             && v > 0.0
         {
             rules.via_drill = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(v) = dr
-            .get("min_copper_edge_clearance")
-            .and_then(JsonValue::as_f64)
+        if let Some(v) = dr.min_copper_edge_clearance
             && v >= 0.0
         {
             rules.edge_clearance = Nm::from_mm(v);
             applied = true;
         }
-        if let Some(allow) = dr
-            .get("allow_blind_buried_vias")
-            .and_then(JsonValue::as_bool)
-        {
+        if let Some(allow) = dr.allow_blind_buried_vias {
             rules.allow_blind_buried_vias = allow;
             applied = true;
         } else {
-            let allow_blind = dr.get("allow_blind_vias").and_then(JsonValue::as_bool);
-            let allow_buried = dr.get("allow_buried_vias").and_then(JsonValue::as_bool);
+            let allow_blind = dr.allow_blind_vias;
+            let allow_buried = dr.allow_buried_vias;
             if allow_blind.is_some() || allow_buried.is_some() {
                 rules.allow_blind_buried_vias =
                     allow_blind.unwrap_or(false) || allow_buried.unwrap_or(false);
@@ -230,34 +297,19 @@ fn apply_kicad_pro_rules(
 
     // Read netclasses (`Default` + named classes).
     let mut class_rules: HashMap<String, (Option<Nm>, Option<Nm>)> = HashMap::new();
-    if let Some(classes) = json
-        .get_path(&["net_settings", "classes"])
-        .and_then(JsonValue::as_array)
+    if let Some(classes) = pro
+        .net_settings
+        .as_ref()
+        .and_then(|ns| ns.classes.as_deref())
     {
         for cls in classes {
-            let Some(name) = cls.get("name").and_then(JsonValue::as_str) else {
+            let Some(name) = cls.name.as_deref() else {
                 continue;
             };
-            let tw = cls
-                .get("track_width")
-                .and_then(JsonValue::as_f64)
-                .filter(|&v| v > 0.0)
-                .map(Nm::from_mm);
-            let clr = cls
-                .get("clearance")
-                .and_then(JsonValue::as_f64)
-                .filter(|&v| v >= 0.0)
-                .map(Nm::from_mm);
-            let vd = cls
-                .get("via_diameter")
-                .and_then(JsonValue::as_f64)
-                .filter(|&v| v > 0.0)
-                .map(Nm::from_mm);
-            let vdr = cls
-                .get("via_drill")
-                .and_then(JsonValue::as_f64)
-                .filter(|&v| v > 0.0)
-                .map(Nm::from_mm);
+            let tw = cls.track_width.filter(|&v| v > 0.0).map(Nm::from_mm);
+            let clr = cls.clearance.filter(|&v| v >= 0.0).map(Nm::from_mm);
+            let vd = cls.via_diameter.filter(|&v| v > 0.0).map(Nm::from_mm);
+            let vdr = cls.via_drill.filter(|&v| v > 0.0).map(Nm::from_mm);
 
             if name == "Default" {
                 if let Some(w) = tw {
@@ -283,17 +335,17 @@ fn apply_kicad_pro_rules(
     }
 
     // Apply per-netclass assignments if present (`net_settings.netclass_assignments`).
-    if let Some(assignments) = json
-        .get_path(&["net_settings", "netclass_assignments"])
-        .and_then(JsonValue::as_object)
+    if let Some(assignments) = pro
+        .net_settings
+        .as_ref()
+        .and_then(|ns| ns.netclass_assignments.as_ref())
     {
         for (net_name, class_val) in assignments {
-            let class_name = class_val.as_str().or_else(|| {
-                class_val
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(JsonValue::as_str)
-            });
+            let class_name = match class_val.as_ref() {
+                Some(KicadProNetclassAssignment::Single(s)) => Some(s.as_str()),
+                Some(KicadProNetclassAssignment::Multiple(arr)) => arr.first().map(String::as_str),
+                None => None,
+            };
             if let Some(cname) = class_name
                 && let Some(&(tw, clr)) = class_rules.get(cname)
                 && let Some(&nid) = net_name_map.get(net_name)

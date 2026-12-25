@@ -8,6 +8,8 @@ description = "KiCad (.kicad_pcb / .kicad_pro) board and reference-routing impor
 
 [dependencies]
 pcb-core = { path = "../pcb-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 pcb-drc = { path = "../pcb-drc" }

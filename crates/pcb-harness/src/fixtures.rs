@@ -6,11 +6,9 @@ use std::time::Instant;
 
 use pcb_core::{Board, Nm, RouteOutput, RouteStats, Router, RoutingSolution};
 use pcb_drc::{DrcReport, check_drc};
-use pcb_io::{
-    DesignRulesOverride, JsonValue, KicadLoadOptions, KicadMetadata, load_kicad_pcb_file,
-    parse_json,
-};
+use pcb_io::{DesignRulesOverride, KicadLoadOptions, KicadMetadata, load_kicad_pcb_file};
 use pcb_svg::render_svg;
+use serde::Deserialize;
 
 use crate::{HarnessConfig, sanitize_path_segment};
 
@@ -642,6 +640,56 @@ struct FixtureManifest {
     entries: BTreeMap<String, FixtureExpectation>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RawFixtureManifest {
+    #[serde(default)]
+    defaults: RawManifestDefaults,
+    #[serde(default)]
+    fixtures: BTreeMap<String, RawFixtureEntry>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawManifestDefaults {
+    #[serde(default)]
+    expect_pass: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawFixtureEntry {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    expect_pass: Option<bool>,
+    #[serde(default)]
+    max_wirelength_ratio: Option<f64>,
+    #[serde(default)]
+    max_via_delta: Option<f64>,
+    #[serde(default)]
+    max_elapsed_ms: Option<f64>,
+    #[serde(default)]
+    ignore_nets: Vec<String>,
+    #[serde(default)]
+    rules: Option<RawManifestRules>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawManifestRules {
+    #[serde(default)]
+    trace_width_mm: Option<f64>,
+    #[serde(default)]
+    clearance_mm: Option<f64>,
+    #[serde(default)]
+    via_diameter_mm: Option<f64>,
+    #[serde(default)]
+    via_drill_mm: Option<f64>,
+    #[serde(default)]
+    edge_clearance_mm: Option<f64>,
+    #[serde(default)]
+    allow_via_in_pad: Option<bool>,
+    #[serde(default)]
+    allow_blind_buried_vias: Option<bool>,
+}
+
 fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
     let manifest_path = dir.join("manifest.json");
     if !manifest_path.exists() {
@@ -649,76 +697,37 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
     }
     let src = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-    let json = parse_json(&src)
+    let raw: RawFixtureManifest = serde_json::from_str(&src)
         .map_err(|e| format!("failed to parse {}: {e}", manifest_path.display()))?;
 
-    let default_expect_pass = json
-        .get_path(&["defaults", "expect_pass"])
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
-
+    let default_expect_pass = raw.defaults.expect_pass;
     let mut entries = BTreeMap::new();
-    if let Some(fixtures_obj) = json.get("fixtures").and_then(JsonValue::as_object) {
-        for (key, val) in fixtures_obj {
-            let mut exp = FixtureExpectation {
-                description: val
-                    .get("description")
-                    .and_then(JsonValue::as_str)
-                    .map(ToOwned::to_owned),
-                expect_pass: val
-                    .get("expect_pass")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(default_expect_pass),
-                max_wirelength_ratio: val.get("max_wirelength_ratio").and_then(JsonValue::as_f64),
-                max_via_delta: val
-                    .get("max_via_delta")
-                    .and_then(JsonValue::as_f64)
-                    .map(|v| v.round() as isize),
-                max_elapsed_ms: val.get("max_elapsed_ms").and_then(JsonValue::as_f64),
-                load_options: KicadLoadOptions::default(),
+    for (key, val) in raw.fixtures {
+        let mut exp = FixtureExpectation {
+            description: val.description,
+            expect_pass: val.expect_pass.unwrap_or(default_expect_pass),
+            max_wirelength_ratio: val.max_wirelength_ratio,
+            max_via_delta: val.max_via_delta.map(|v| v.round() as isize),
+            max_elapsed_ms: val.max_elapsed_ms,
+            load_options: KicadLoadOptions {
+                ignore_nets: val.ignore_nets,
+                ..KicadLoadOptions::default()
+            },
+        };
+
+        if let Some(rules_val) = val.rules {
+            exp.load_options.rules_override = DesignRulesOverride {
+                trace_width: rules_val.trace_width_mm.map(Nm::from_mm),
+                clearance: rules_val.clearance_mm.map(Nm::from_mm),
+                via_diameter: rules_val.via_diameter_mm.map(Nm::from_mm),
+                via_drill: rules_val.via_drill_mm.map(Nm::from_mm),
+                edge_clearance: rules_val.edge_clearance_mm.map(Nm::from_mm),
+                allow_via_in_pad: rules_val.allow_via_in_pad,
+                allow_blind_buried_vias: rules_val.allow_blind_buried_vias,
             };
-
-            if let Some(ignore_arr) = val.get("ignore_nets").and_then(JsonValue::as_array) {
-                exp.load_options.ignore_nets = ignore_arr
-                    .iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect();
-            }
-
-            if let Some(rules_val) = val.get("rules") {
-                exp.load_options.rules_override = DesignRulesOverride {
-                    trace_width: rules_val
-                        .get("trace_width_mm")
-                        .and_then(JsonValue::as_f64)
-                        .map(Nm::from_mm),
-                    clearance: rules_val
-                        .get("clearance_mm")
-                        .and_then(JsonValue::as_f64)
-                        .map(Nm::from_mm),
-                    via_diameter: rules_val
-                        .get("via_diameter_mm")
-                        .and_then(JsonValue::as_f64)
-                        .map(Nm::from_mm),
-                    via_drill: rules_val
-                        .get("via_drill_mm")
-                        .and_then(JsonValue::as_f64)
-                        .map(Nm::from_mm),
-                    edge_clearance: rules_val
-                        .get("edge_clearance_mm")
-                        .and_then(JsonValue::as_f64)
-                        .map(Nm::from_mm),
-                    allow_via_in_pad: rules_val
-                        .get("allow_via_in_pad")
-                        .and_then(JsonValue::as_bool),
-                    allow_blind_buried_vias: rules_val
-                        .get("allow_blind_buried_vias")
-                        .and_then(JsonValue::as_bool),
-                };
-            }
-
-            entries.insert(key.clone(), exp);
         }
+
+        entries.insert(key, exp);
     }
 
     Ok(FixtureManifest {

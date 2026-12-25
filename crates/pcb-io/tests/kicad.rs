@@ -758,3 +758,58 @@ fn multi_layer_filled_copper_zone_emits_layers_in_deterministic_order() {
         assert_eq!(actual_poly_counts, expected_poly_counts);
     }
 }
+
+#[test]
+fn kicad_pro_rejects_rfc8259_invalid_json_edge_cases() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "SIG")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+    )
+    "#;
+
+    let deep_arrays = format!("{}1{}", "[".repeat(129), "]".repeat(129));
+    let invalid_cases: &[(&str, &str)] = &[
+        (
+            "trailing decimal point",
+            r#"{"board":{"design_settings":{"rules":{"min_track_width":1.}}}}"#,
+        ),
+        (
+            "leading zero number",
+            r#"{"board":{"design_settings":{"rules":{"min_track_width":00}}}}"#,
+        ),
+        (
+            "non-finite exponent overflow",
+            r#"{"board":{"design_settings":{"rules":{"min_track_width":1e9999}}}}"#,
+        ),
+        (
+            "raw control char in string",
+            "{\"net_settings\":{\"classes\":[{\"name\":\"Bad\u{0001}Name\"}]}}",
+        ),
+        ("nesting depth > 128", &deep_arrays),
+    ];
+
+    for (label, pro_json) in invalid_cases {
+        let loaded =
+            parse_kicad_pcb_str(pcb, Some(pro_json), &KicadLoadOptions::default()).unwrap();
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("failed to parse sibling .kicad_pro")),
+            "expected RFC 8259 parse warning for {label}, got warnings: {:?}",
+            loaded.warnings
+        );
+        assert_eq!(
+            loaded.metadata.rule_source,
+            RuleSource::Default,
+            "invalid .kicad_pro ({label}) must not apply rules"
+        );
+    }
+}

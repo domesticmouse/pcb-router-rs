@@ -11,6 +11,8 @@ pcb-core = { path = "../pcb-core" }
 pcb-harness = { path = "../pcb-harness" }
 pcb-router-grid = { path = "../pcb-router-grid" }
 pcb-svg = { path = "../pcb-svg" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
