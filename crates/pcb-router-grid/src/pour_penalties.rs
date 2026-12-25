@@ -475,7 +475,7 @@ impl AntipadWebGrid {
 
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
-        self.antipad_web_cost > 0 && !self.planes.is_empty()
+        !self.planes.is_empty()
     }
 
     /// `O(1)` **Anti-Pad** web proximity penalty for placing a via of `active_net` at `(x, y)`
@@ -549,11 +549,8 @@ impl AntipadWebGrid {
                 if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
                     let nxy = (ny as usize) * (geom.nx as usize) + (nx as usize);
                     if plane.zone_owner[nxy] == zi {
-                        if delta > 0 {
-                            plane.dyn_count[nxy] = plane.dyn_count[nxy].saturating_add(1);
-                        } else {
-                            plane.dyn_count[nxy] = plane.dyn_count[nxy].saturating_sub(1);
-                        }
+                        plane.dyn_count[nxy] =
+                            plane.dyn_count[nxy].saturating_add_signed(delta as i16);
                     }
                 }
             }
@@ -613,11 +610,8 @@ impl AntipadWebGrid {
                         continue;
                     }
                     if geom.cell_point(x, y).distance_nm(pos) + 1.0 < thresh {
-                        if delta > 0 {
-                            plane.dyn_count[xy] = plane.dyn_count[xy].saturating_add(1);
-                        } else {
-                            plane.dyn_count[xy] = plane.dyn_count[xy].saturating_sub(1);
-                        }
+                        plane.dyn_count[xy] =
+                            plane.dyn_count[xy].saturating_add_signed(delta as i16);
                     }
                 }
             }
@@ -984,5 +978,192 @@ mod tests {
         // Unstamp dynamic via -> back to 0!
         grid.stamp_grid_via(geom, &board, xd, yd, 0, 2, sig1, -1);
         assert_eq!(grid.via_penalty(geom, x_one, y_one, 0, 2, sig2, &board), 0);
+    }
+
+    #[test]
+    fn penalized_zone_flags_distinguish_partial_multi_net_and_non_routable_layers() {
+        // F.Cu (Signal, 1 SMD), In1.Cu (Jumper - non-routable, non-Power), B.Cu (Signal, 0 SMDs).
+        // best_ref_layer_id = B.Cu.
+        // Net A has zones on F.Cu and In1.Cu (partial routable coverage -> Case 2: F.Cu penalized, In1.Cu NOT).
+        // Net B has a zone on B.Cu only (partial routable coverage -> Case 2: B.Cu penalized).
+        let mut b = Board::builder("zone_flags_partial", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Jumper),
+                Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+            ]);
+        let net_a = b.add_net("A");
+        let net_b = b.add_net("B");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(net_a),
+        );
+        b.add_zone_outline(ZoneOutline::new(
+            net_a,
+            LayerId(0),
+            rect_poly(0.0, 0.0, 10.0, 10.0),
+            Nm::from_um(250),
+        ));
+        b.add_zone_outline(ZoneOutline::new(
+            net_a,
+            LayerId(1),
+            rect_poly(0.0, 0.0, 10.0, 10.0),
+            Nm::from_um(250),
+        ));
+        b.add_zone_outline(ZoneOutline::new(
+            net_b,
+            LayerId(2),
+            rect_poly(0.0, 0.0, 10.0, 10.0),
+            Nm::from_um(250),
+        ));
+        let board = b.build();
+
+        let flags = compute_penalized_zone_flags(&board);
+        assert_eq!(flags, vec![true, false, true]);
+    }
+
+    #[test]
+    fn antipad_web_grid_stamp_grid_seeded_and_temp_vias() {
+        // Non-square board (16mm x 12mm) with a localized Power-layer zone [6..12, 4..10]
+        // so out-of-zone cells and mutated 2D index math land in NO_ZONE.
+        let mut b = Board::builder("antipad_stamps", Rect::from_mm(0.0, 0.0, 16.0, 12.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+            ]);
+        let gnd = b.add_net("GND");
+        let sig1 = b.add_net("SIG1");
+        let sig2 = b.add_net("SIG2");
+
+        let mut zone = ZoneOutline::new(
+            gnd,
+            LayerId(1),
+            rect_poly(6.0, 4.0, 12.0, 10.0),
+            Nm::from_um(500),
+        );
+        zone.min_thickness = Nm::from_um(250);
+        b.add_zone_outline(zone);
+        let board = b.build();
+        let cfg = GridConfig::default(); // pitch=0.25mm, antipad_web_cost=150
+        let geom = GridGeom::try_new(board.outline, board.layers.len(), cfg.pitch).unwrap();
+
+        // Inactive grid check (antipad_web_cost = 0).
+        let cfg_zero = GridConfig {
+            antipad_web_cost: 0,
+            ..Default::default()
+        };
+        let mut inactive = AntipadWebGrid::new(geom, &board, &cfg_zero, &[]);
+        assert!(!inactive.is_active());
+        let (x_in, y_in) = geom.snap_point(Point::mm(8.0, 4.0));
+        inactive.stamp_seeded_via(geom, &board, Point::mm(8.0, 4.0), Nm::from_um(600), 0, 2, sig1, 1);
+        inactive.stamp_temp_via(geom, &board, x_in, y_in, 0, 2, &[false; 256], sig1);
+        assert_eq!(inactive.via_penalty(geom, x_in, y_in, 0, 2, sig2, &board), 0);
+
+        let mut grid = AntipadWebGrid::new(geom, &board, &cfg, &[]);
+        assert!(grid.is_active());
+
+        let (x_out, y_out) = geom.snap_point(Point::mm(2.0, 2.0));
+        let (x_near, y_near) = geom.snap_point(Point::mm(9.0, 4.0)); // 1.0mm from (8.0, 4.0)
+        let (x_edge_out, y_edge_out) = geom.snap_point(Point::mm(5.75, 4.0)); // outside zone, 2.25mm away
+
+        // 1. stamp_grid_via: same-net and out-of-zone are no-ops; foreign in-zone stamps and unstamps.
+        //    (8.0, 4.0) sits on the bottom edge of the zone [6..12, 4..10], so `vy * nx - vx`
+        //    lands on row `vy - 1` (y = 3.75mm, outside the zone), killing `+` -> `-`.
+        grid.stamp_grid_via(geom, &board, x_in, y_in, 0, 2, gnd, 1);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        grid.stamp_grid_via(geom, &board, x_out, y_out, 0, 2, sig1, 1);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+
+        grid.stamp_grid_via(geom, &board, x_in, y_in, 0, 2, sig1, 1);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 150);
+        grid.stamp_grid_via(geom, &board, x_in, y_in, 0, 2, sig1, -1);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+
+        // 2. stamp_seeded_via:
+        //    via diameter = 0.9mm (r=0.45mm), eff_clr_via = 0.5mm, half_cand = 0.3mm,
+        //    eff_clr_cand = 0.5mm, min_thickness = 0.25mm => thresh = 2.00mm = 2_000_000 nm!
+        let seeded_diam = Nm::from_um(900);
+        // Same-net inside zone -> no-op.
+        grid.stamp_seeded_via(geom, &board, Point::mm(8.0, 4.0), seeded_diam, 0, 2, gnd, 1);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        // Foreign outside zone -> no-op.
+        grid.stamp_seeded_via(geom, &board, Point::mm(2.0, 2.0), seeded_diam, 0, 2, sig1, 1);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+
+        // Foreign inside zone at (8.0, 4.0), shifted by +1 nm in x so distance to (10.0, 4.0)
+        // is 1_999_999 nm: `dist + 1.0 == 2_000_000.0` (NOT `< thresh`), killing `+ 1.0` -> `- 1.0`,
+        // `* 1.0`, and `<` -> `<=`!
+        let pos_eps = Point::nm(Nm::from_mm(8.0).0 + 1, Nm::from_mm(4.0).0);
+        grid.stamp_seeded_via(geom, &board, pos_eps, seeded_diam, 0, 2, sig1, 1);
+
+        // Inside threshold: (9.75, 4.0) is 1.749999 mm < 2.00 mm -> penalized!
+        let (x_inside, y_inside) = geom.snap_point(Point::mm(9.75, 4.0));
+        assert_eq!(
+            grid.via_penalty(geom, x_inside, y_inside, 0, 2, sig2, &board),
+            150
+        );
+        // Exact boundary: (10.0, 4.0) is 1_999_999 nm -> dist + 1.0 == thresh -> NOT penalized!
+        let (x_boundary, y_boundary) = geom.snap_point(Point::mm(10.0, 4.0));
+        assert_eq!(
+            grid.via_penalty(geom, x_boundary, y_boundary, 0, 2, sig2, &board),
+            0
+        );
+        // Outside zone (5.75, 4.0) -> NOT stamped.
+        assert_eq!(
+            grid.via_penalty(geom, x_edge_out, y_edge_out, 0, 2, sig2, &board),
+            0
+        );
+        // Also check a cell inside zone near boundary (6.25, 4.0) at 1.75mm < 2.0mm -> penalized!
+        let (x_left_in, y_left_in) = geom.snap_point(Point::mm(6.25, 4.0));
+        assert_eq!(
+            grid.via_penalty(geom, x_left_in, y_left_in, 0, 2, sig2, &board),
+            150
+        );
+        // Outside zone at (5.75, 4.0) must have dyn_count == 0 (never stamped across zone boundary).
+        let (x_left_out, y_left_out) = geom.snap_point(Point::mm(5.75, 4.0));
+        let out_xy = (y_left_out as usize) * (geom.nx as usize) + (x_left_out as usize);
+        assert_eq!(grid.planes[0].dyn_count[out_xy], 0);
+
+        // Unstamp seeded via -> back to 0!
+        grid.stamp_seeded_via(geom, &board, pos_eps, seeded_diam, 0, 2, sig1, -1);
+        assert_eq!(
+            grid.via_penalty(geom, x_inside, y_inside, 0, 2, sig2, &board),
+            0
+        );
+
+        // 3. stamp_temp_via & rollback_temp_vias:
+        let mut already = [false; 256];
+        already[1] = true;
+        // Already stamped on layer 1 -> no-op.
+        grid.stamp_temp_via(geom, &board, x_in, y_in, 0, 2, &already, sig1);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+
+        // Same-net -> no-op.
+        grid.stamp_temp_via(geom, &board, x_in, y_in, 0, 2, &[false; 256], gnd);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+
+        // Out-of-zone -> no-op.
+        grid.stamp_temp_via(geom, &board, x_out, y_out, 0, 2, &[false; 256], sig1);
+        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+
+        // Foreign in-zone near zone bottom-left edge (6.5, 4.0) -> stamps inside zone, NOT outside!
+        let (x_near_edge, y_near_edge) = geom.snap_point(Point::mm(6.5, 4.0));
+        grid.stamp_temp_via(geom, &board, x_near_edge, y_near_edge, 0, 2, &[false; 256], sig1);
+        assert_eq!(
+            grid.via_penalty(geom, x_left_in, y_left_in, 0, 2, sig2, &board),
+            150
+        );
+        assert_eq!(grid.planes[0].dyn_count[out_xy], 0);
+
+        // Rollback clears temp stamps completely.
+        grid.rollback_temp_vias();
+        assert_eq!(
+            grid.via_penalty(geom, x_left_in, y_left_in, 0, 2, sig2, &board),
+            0
+        );
     }
 }
