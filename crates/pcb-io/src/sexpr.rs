@@ -170,8 +170,9 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
                 while i < len {
                     let ch = bytes[i];
                     if ch == b'\\' {
-                        i += 1;
-                        let Some(raw) = input[i..].chars().next() else {
+                        let mut chars = input[i..].chars();
+                        let _backslash = chars.next();
+                        let Some(raw) = chars.next() else {
                             return Err(SExprError {
                                 line: start_line,
                                 message: "unterminated escape in quoted string".into(),
@@ -185,7 +186,7 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
                             other => other,
                         };
                         s.push(escaped);
-                        i = i.saturating_add(raw.len_utf8());
+                        i = len.saturating_sub(chars.as_str().len());
                     } else if ch == b'"' {
                         i += 1;
                         closed = true;
