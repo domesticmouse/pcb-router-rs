@@ -6,8 +6,8 @@ use pcb_core::distance::{
     segment_to_polygon_closest_nm, segment_to_segment_closest_nm,
 };
 use pcb_core::{
-    Board, FilledZone, LayerId, LayerSet, NetId, Nm, Point, Polygon, Rect, RoutingSolution, Track,
-    Via,
+    Board, FilledPolygon, FilledZone, LayerId, LayerSet, NetId, Nm, Point, Polygon, Rect,
+    RoutingSolution, Track, Via,
 };
 use pcb_drc::connectivity::NetConnectivity;
 use pcb_drc::{DrcReport, DrcViolation, RouteMetrics, ViolationKind, check_drc};
@@ -372,7 +372,9 @@ fn filled_copper_zone_connects_pads_and_vias() {
             layer: LayerId::BOTTOM,
             kind: pcb_core::FilledZoneKind::Pour,
             clearance: None,
-            polygons: vec![Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 9.0))],
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                1.0, 1.0, 19.0, 9.0,
+            )))],
         }],
     };
 
@@ -914,7 +916,7 @@ fn brute_force_check_connectivity(
             if fz.net == net.id && layer_ids.contains(&fz.layer) {
                 for poly in &fz.polygons {
                     if poly.is_valid() {
-                        zone_polys.push((fz.layer, poly));
+                        zone_polys.push((fz.layer, &poly.outer));
                     }
                 }
             }
@@ -1564,7 +1566,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let loc = zone
                 .polygons
                 .iter()
-                .find_map(|p| p.vertices.first().copied())
+                .find_map(|p| p.outer.vertices.first().copied())
                 .unwrap_or_default();
             violations.push(DrcViolation {
                 kind: ViolationKind::InvalidLayer {
@@ -1580,11 +1582,11 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             if !poly.is_valid() {
                 continue;
             }
-            valid_zone_polys.push((zi, pi, zone.net, zone.layer, zone.clearance, poly));
+            valid_zone_polys.push((zi, pi, zone.net, zone.layer, zone.clearance, &poly.outer));
             let label = format!("zone#{zi}[{pi}]({})", zone.net);
 
             // Board edge & cutout clearance
-            let margin = polygon_to_board_margin_closest_nm(poly, board);
+            let margin = polygon_to_board_margin_closest_nm(&poly.outer, board);
             let req_edge = board.rules.edge_clearance.0;
             if margin.margin_nm + CLEARANCE_EPS_NM < req_edge as f64 {
                 violations.push(DrcViolation {
@@ -1612,7 +1614,9 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 if !restricted || !ko.layers.contains(zone.layer) {
                     continue;
                 }
-                if let Some(hit_pt) = polygon_overlaps_keepout_nm(poly, ko, ZONE_KEEPOUT_EPS_NM) {
+                if let Some(hit_pt) =
+                    polygon_overlaps_keepout_nm(&poly.outer, ko, ZONE_KEEPOUT_EPS_NM)
+                {
                     violations.push(DrcViolation {
                         kind: ViolationKind::Keepout {
                             layer: zone.layer,
@@ -2285,6 +2289,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(NetId(0)),
             drill: None,
+            zone_connect: None,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(2),
@@ -2297,6 +2302,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(NetId(0)),
             drill: None,
+            zone_connect: None,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(3),
@@ -2310,6 +2316,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(NetId(7)),
             drill: None,
+            zone_connect: None,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(4),
@@ -2323,6 +2330,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(NetId(7)),
             drill: None,
+            zone_connect: None,
         },
     ];
 
@@ -2495,9 +2503,9 @@ fn oracle_parity_on_64_plus_vertex_keyhole_seam_zone_connectivity() {
             kind: pcb_core::FilledZoneKind::Pour,
             clearance: None,
             polygons: vec![
-                keyhole_poly,
+                FilledPolygon::solid(keyhole_poly),
                 // Small < 64-vertex island exercising linear fallback alongside >= 64 BVH
-                Polygon::from_rect(Rect::from_mm(1.0, 1.0, 4.0, 4.0)),
+                FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(1.0, 1.0, 4.0, 4.0))),
             ],
         }],
     };
@@ -3018,11 +3026,11 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: Some(Nm::from_mm(0.5)),
                 polygons: vec![
-                    keyhole_flush_circ,
-                    pen_rect_island,
-                    clr_override_island,
-                    enclosing_cutout_island,
-                    degen_poly,
+                    FilledPolygon::solid(keyhole_flush_circ),
+                    FilledPolygon::solid(pen_rect_island),
+                    FilledPolygon::solid(clr_override_island),
+                    FilledPolygon::solid(enclosing_cutout_island),
+                    FilledPolygon::solid(degen_poly),
                 ],
             },
             // zone#1: VCC on BOTTOM with clearance=None, 0.35 mm away from zone#0[2] (x=5.8..9.0 -> x=5.0..5.45)
@@ -3032,7 +3040,9 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
                 layer: LayerId::BOTTOM,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(2.0, 21.5, 5.45, 23.5))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    2.0, 21.5, 5.45, 23.5,
+                )))],
             },
             // zone#2: invalid layer (must emit InvalidLayer "zone#2(N2)" and be excluded from geometric checks)
             FilledZone {
@@ -3040,7 +3050,9 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
                 layer: LayerId(99),
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(0.0, 0.0, 60.0, 40.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    0.0, 0.0, 60.0, 40.0,
+                )))],
             },
         ],
     };
@@ -3197,14 +3209,17 @@ fn indexed_zone_helpers_catch_keepouts_board_edge_and_clearances() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![big_circle, edge_circle],
+                polygons: vec![
+                    FilledPolygon::solid(big_circle),
+                    FilledPolygon::solid(edge_circle),
+                ],
             },
             FilledZone {
                 net: n2,
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![foreign_circle],
+                polygons: vec![FilledPolygon::solid(foreign_circle)],
             },
         ],
     };
@@ -3370,14 +3385,18 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 8.0, 13.0, 12.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 8.0, 13.0, 12.0,
+                )))],
             },
             FilledZone {
                 net: n_overlap,
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(11.0, 8.0, 20.0, 12.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    11.0, 8.0, 20.0, 12.0,
+                )))],
             },
             // Net 2: teardrop triangle ending 8 nm from pour (<= 10 nm CONTACT_EPS_NM).
             FilledZone {
@@ -3385,21 +3404,21 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::new(vec![
+                polygons: vec![FilledPolygon::solid(Polygon::new(vec![
                     Point::mm(4.5, 24.0),
                     Point::nm(10_000_000, 25_000_000),
                     Point::mm(4.5, 26.0),
-                ])],
+                ]))],
             },
             FilledZone {
                 net: n_teardrop,
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect {
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect {
                     min: Point::nm(10_000_008, 23_000_000),
                     max: Point::mm(20.0, 27.0),
-                })],
+                }))],
             },
             // Net 3: single FilledZone with two overlapping island polygons.
             FilledZone {
@@ -3408,8 +3427,8 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![
-                    Polygon::from_rect(Rect::from_mm(4.0, 38.0, 13.0, 42.0)),
-                    Polygon::from_rect(Rect::from_mm(12.0, 38.0, 20.0, 42.0)),
+                    FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(4.0, 38.0, 13.0, 42.0))),
+                    FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(12.0, 38.0, 20.0, 42.0))),
                 ],
             },
             // Net 4: 82-vertex keyhole-seam annulus + isolated island inside its void.
@@ -3418,7 +3437,10 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![keyhole_annulus, void_island],
+                polygons: vec![
+                    FilledPolygon::solid(keyhole_annulus),
+                    FilledPolygon::solid(void_island),
+                ],
             },
             // Net 5: overlapping xy regions on different layers (TOP vs BOTTOM).
             FilledZone {
@@ -3426,14 +3448,18 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 78.0, 14.0, 82.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 78.0, 14.0, 82.0,
+                )))],
             },
             FilledZone {
                 net: n_diff_layer,
                 layer: LayerId::BOTTOM,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(10.0, 78.0, 20.0, 82.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    10.0, 78.0, 20.0, 82.0,
+                )))],
             },
         ],
     };
@@ -3578,7 +3604,9 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(8.0, 15.0, 12.0, 18.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    8.0, 15.0, 12.0, 18.0,
+                )))],
             },
             // Teardrop inside pour-only (allowed!)
             FilledZone {
@@ -3586,7 +3614,9 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(0),
                 kind: FilledZoneKind::Teardrop,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(8.0, 20.0, 12.0, 22.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    8.0, 20.0, 12.0, 22.0,
+                )))],
             },
             // Pour inside track-only (allowed!)
             FilledZone {
@@ -3594,7 +3624,9 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(25.0, 15.0, 29.0, 18.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    25.0, 15.0, 29.0, 18.0,
+                )))],
             },
             // Teardrop inside track-only (VIOLATION!)
             FilledZone {
@@ -3602,7 +3634,9 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(0),
                 kind: FilledZoneKind::Teardrop,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(25.0, 20.0, 29.0, 22.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    25.0, 20.0, 29.0, 22.0,
+                )))],
             },
             // Pour + Teardrop inside via-only on L1 (both allowed!)
             FilledZone {
@@ -3610,14 +3644,18 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(1),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(43.0, 15.0, 47.0, 18.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    43.0, 15.0, 47.0, 18.0,
+                )))],
             },
             FilledZone {
                 net: n1,
                 layer: LayerId(1),
                 kind: FilledZoneKind::Teardrop,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(43.0, 20.0, 47.0, 22.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    43.0, 20.0, 47.0, 22.0,
+                )))],
             },
         ],
     };
@@ -3712,7 +3750,9 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 9.0, 11.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 9.0, 11.0, 11.0,
+                )))],
             },
             // Zone 1 bridges Zone 0 and Zone 2 (touches neither pad)
             FilledZone {
@@ -3720,7 +3760,9 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(11.0, 9.0, 19.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    11.0, 9.0, 19.0, 11.0,
+                )))],
             },
             // Zone 2 touches P2
             FilledZone {
@@ -3728,7 +3770,9 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(19.0, 9.0, 26.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    19.0, 9.0, 26.0, 11.0,
+                )))],
             },
         ],
     };
@@ -3770,28 +3814,36 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 9.0, 12.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 9.0, 12.0, 11.0,
+                )))],
             },
             FilledZone {
                 net: m1,
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(12.0, 9.0, 20.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    12.0, 9.0, 20.0, 11.0,
+                )))],
             },
             FilledZone {
                 net: m1,
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(20.0, 9.0, 28.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    20.0, 9.0, 28.0, 11.0,
+                )))],
             },
             FilledZone {
                 net: m1,
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(28.0, 9.0, 36.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    28.0, 9.0, 36.0, 11.0,
+                )))],
             },
         ],
     };
@@ -3865,10 +3917,10 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(edge_margin, 20_000_000),
                         Point::nm(3_000_000, 22_000_000),
-                    ))],
+                    )))],
                 },
                 // Zone 1 (N1): bottom edge at 5_100_000 + gap -> gap from track on N2
                 FilledZone {
@@ -3876,10 +3928,10 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(6_000_000, 5_100_000 + gap),
                         Point::nm(8_000_000, 7_000_000),
-                    ))],
+                    )))],
                 },
                 // Zone 2 (N1): right edge at 14_500_000 - gap -> gap from pad P_N2
                 FilledZone {
@@ -3887,10 +3939,10 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(12_000_000, 9_500_000),
                         Point::nm(14_500_000 - gap, 10_500_000),
-                    ))],
+                    )))],
                 },
                 // Zone 3 (N1): top edge at 15_700_000 - gap -> gap from via on N2
                 FilledZone {
@@ -3898,10 +3950,10 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(9_000_000, 14_000_000),
                         Point::nm(11_000_000, 15_700_000 - gap),
-                    ))],
+                    )))],
                 },
                 // Zone 4 (N1) & Zone 5 (N2): separated by `gap`
                 FilledZone {
@@ -3909,20 +3961,20 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(20_000_000, 20_000_000),
                         Point::nm(22_000_000, 22_000_000),
-                    ))],
+                    )))],
                 },
                 FilledZone {
                     net: n2,
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(22_000_000 + gap, 20_000_000),
                         Point::nm(24_000_000, 22_000_000),
-                    ))],
+                    )))],
                 },
             ],
         };
@@ -3980,7 +4032,9 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
             layer: LayerId(0),
             kind: FilledZoneKind::Pour,
             clearance: None,
-            polygons: vec![Polygon::from_rect(Rect::from_mm(2.0, 5.0, 5.0, 10.0))],
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                2.0, 5.0, 5.0, 10.0,
+            )))],
         }],
     };
     let rep0 = check_drc(&board0, &sol0);
@@ -4039,9 +4093,9 @@ fn empty_cutout_alongside_valid_cutout_preserves_zone_board_edge_checks() {
             kind: FilledZoneKind::Pour,
             clearance: None,
             polygons: vec![
-                island_clean.clone(),
-                island_near_b.clone(),
-                island_enclosing_a,
+                FilledPolygon::solid(island_clean.clone()),
+                FilledPolygon::solid(island_near_b.clone()),
+                FilledPolygon::solid(island_enclosing_a),
             ],
         }],
     };
@@ -4097,7 +4151,10 @@ fn empty_cutout_alongside_valid_cutout_preserves_zone_board_edge_checks() {
             layer: LayerId(0),
             kind: FilledZoneKind::Pour,
             clearance: None,
-            polygons: vec![island_clean, island_near_b],
+            polygons: vec![
+                FilledPolygon::solid(island_clean),
+                FilledPolygon::solid(island_near_b),
+            ],
         }],
     };
     let report_leading = check_drc(&board_leading, &sol_leading);

@@ -1673,6 +1673,7 @@ mod tests {
             layers: LayerSet::Single(LayerId(0)),
             net: None,
             drill: None,
+            zone_connect: None,
         };
         let p0 = mk_pad(0, 0.0, 0.0);
         let p1 = mk_pad(1, 10.0, 0.0);

@@ -294,7 +294,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             if !poly.is_valid() {
                 continue;
             }
-            let indexed = IndexedPolygon::new(poly);
+            let indexed = IndexedPolygon::new(&poly.outer);
             let Some(bbox) = indexed.bbox() else {
                 continue;
             };

@@ -5,7 +5,8 @@
 use std::fmt::Write as _;
 
 use pcb_core::{
-    Board, DebugOverlay, DebugPrimitive, LayerId, LayerSet, PadShape, Point, RoutingSolution,
+    Board, DebugOverlay, DebugPrimitive, LayerId, LayerSet, PadShape, Point, Polygon,
+    RoutingSolution,
 };
 use pcb_drc::DrcReport;
 
@@ -124,6 +125,44 @@ where
         let _ = write!(s, "{x:.2},{y:.2}");
     }
     s
+}
+
+fn append_ring_path<F>(d: &mut String, vertices: &[Point], map_pt: &F)
+where
+    F: Fn(Point) -> (f64, f64),
+{
+    if vertices.len() < 3 {
+        return;
+    }
+    if !d.is_empty() {
+        d.push(' ');
+    }
+    for (i, &p) in vertices.iter().enumerate() {
+        let (x, y) = map_pt(p);
+        if i == 0 {
+            let _ = write!(d, "M {x:.2} {y:.2}");
+        } else {
+            let _ = write!(d, " L {x:.2} {y:.2}");
+        }
+    }
+    d.push_str(" Z");
+}
+
+fn format_filled_polygon_path<F>(outer: &Polygon, holes: &[Polygon], map_pt: &F) -> String
+where
+    F: Fn(Point) -> (f64, f64),
+{
+    let total_verts = outer.vertices.len()
+        + holes
+            .iter()
+            .map(|h| h.vertices.len())
+            .sum::<usize>();
+    let mut d = String::with_capacity(total_verts * 16);
+    append_ring_path(&mut d, &outer.vertices, map_pt);
+    for hole in holes {
+        append_ring_path(&mut d, &hole.vertices, map_pt);
+    }
+    d
 }
 
 /// Render a `Board` along with optional `RoutingSolution`, `DrcReport`, and `DebugOverlay`
@@ -369,6 +408,36 @@ pub fn render_svg(
                             escape_xml(text)
                         );
                     }
+                    DebugPrimitive::Polygon {
+                        outer,
+                        holes,
+                        fill,
+                        stroke,
+                        dashed,
+                        opacity,
+                    } => {
+                        if outer.vertices.len() < 3 {
+                            continue;
+                        }
+                        let d = format_filled_polygon_path(outer, holes, &map_pt);
+                        let stroke_attr = match stroke {
+                            Some(s) => format!(
+                                r#" stroke="{}" stroke-opacity="{opacity:.2}" stroke-width="1.2"{}"#,
+                                escape_xml(s),
+                                if *dashed {
+                                    r#" stroke-dasharray="4 3""#
+                                } else {
+                                    ""
+                                }
+                            ),
+                            None => String::new(),
+                        };
+                        let _ = writeln!(
+                            svg,
+                            r#"    <path d="{d}" fill-rule="evenodd" fill="{}" fill-opacity="{opacity:.2}"{stroke_attr}/>"#,
+                            escape_xml(fill)
+                        );
+                    }
                 }
             }
             let _ = writeln!(svg, "  </g>");
@@ -426,13 +495,13 @@ pub fn render_svg(
             for zone in layer_zones {
                 let net_name = board.net(zone.net).map(|n| n.name.as_str()).unwrap_or("?");
                 for poly in &zone.polygons {
-                    if poly.vertices.len() < 3 {
+                    if poly.outer.vertices.len() < 3 {
                         continue;
                     }
-                    let pts = format_polygon_points(&poly.vertices, &map_pt);
+                    let d = format_filled_polygon_path(&poly.outer, &poly.holes, &map_pt);
                     let _ = writeln!(
                         svg,
-                        r#"    <polygon points="{pts}"><title>Zone {} on {}</title></polygon>"#,
+                        r#"    <path d="{d}" fill-rule="evenodd"><title>Zone {} on {}</title></path>"#,
                         escape_xml(net_name),
                         escape_xml(&layer.name)
                     );
@@ -862,5 +931,53 @@ mod tests {
         assert!(
             pads_group(&render_svg(&b2, None, None, None, &opts_auto_2)).contains(">PAD_1</text>")
         );
+    }
+
+    #[test]
+    fn renders_hole_aware_zones_and_debug_polygon_primitives_with_evenodd_paths() {
+        let mut b = Board::builder("zone_svg", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let gnd = b.add_net("GND");
+        let board = b.build();
+
+        let outer = Polygon::from_rect(Rect::from_mm(2.0, 2.0, 18.0, 18.0));
+        let hole = Polygon::from_rect(Rect::from_mm(7.0, 7.0, 13.0, 13.0));
+        let sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId::BOTTOM,
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![pcb_core::FilledPolygon::new(
+                    outer.clone(),
+                    vec![hole.clone()],
+                )],
+            }],
+        };
+
+        let mut dbg_layer = pcb_core::DebugLayer::new("dead-copper");
+        dbg_layer.primitives.push(DebugPrimitive::Polygon {
+            outer,
+            holes: vec![hole],
+            fill: "none".to_string(),
+            stroke: Some("#f59e0b".to_string()),
+            dashed: true,
+            opacity: 0.75,
+        });
+        let mut overlay = DebugOverlay::new();
+        overlay.push_layer(dbg_layer);
+
+        let svg = render_svg(
+            &board,
+            Some(&sol),
+            None,
+            Some(&overlay),
+            &SvgOptions::default(),
+        );
+        assert!(svg.contains(r#"id="zones-B.Cu""#));
+        assert!(svg.contains(r#"fill-rule="evenodd"><title>Zone GND on B.Cu</title></path>"#));
+        assert!(svg.contains(r#"id="debug-dead-copper""#));
+        assert!(svg.contains(r##"fill-rule="evenodd" fill="none" fill-opacity="0.75" stroke="#f59e0b" stroke-opacity="0.75" stroke-width="1.2" stroke-dasharray="4 3"/>"##));
     }
 }

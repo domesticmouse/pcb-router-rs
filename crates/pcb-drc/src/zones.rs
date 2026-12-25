@@ -67,7 +67,7 @@ pub(crate) fn check_filled_zones(
                 let loc = zone
                     .polygons
                     .iter()
-                    .find_map(|p| p.vertices.first().copied())
+                    .find_map(|p| p.outer.vertices.first().copied())
                     .unwrap_or_default();
                 violations.push(DrcViolation {
                     kind: ViolationKind::InvalidLayer {

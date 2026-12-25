@@ -87,6 +87,49 @@ pub enum FilledZoneKind {
     Teardrop,
 }
 
+/// A single contiguous **Filled Copper Zone** island with an outer boundary ring and
+/// zero or more interior hole rings (`outer \ union(holes)`).
+///
+/// In-repo pours emit CCW `outer` rings and CW `holes` rings without synthetic
+/// **Keyhole Seams**, while KiCad-imported reference polygons load into `outer`
+/// with empty `holes` (preserving **Keyhole Seam** compatibility). Winding is a
+/// pourer convention rather than an enforced validation invariant.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilledPolygon {
+    /// Outer boundary ring of the copper island.
+    pub outer: Polygon,
+    /// Interior cutout rings (voids / **Anti-Pads** / clearance cutouts) inside `outer`.
+    pub holes: Vec<Polygon>,
+}
+
+impl FilledPolygon {
+    /// Construct a hole-aware filled polygon from an outer ring and interior hole rings.
+    pub fn new(outer: Polygon, holes: Vec<Polygon>) -> Self {
+        Self { outer, holes }
+    }
+
+    /// Construct a filled polygon with no interior holes (e.g., solid islands or legacy
+    /// KiCad **Keyhole Seam** polygons).
+    pub fn solid(outer: Polygon) -> Self {
+        Self {
+            outer,
+            holes: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when the outer boundary ring has at least 3 vertices.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.outer.is_valid()
+    }
+
+    /// Axis-aligned bounding rectangle of the outer boundary ring, or `None` if empty.
+    #[inline]
+    pub fn bbox(&self) -> Option<Rect> {
+        self.outer.bbox()
+    }
+}
+
 /// A filled copper pour / plane island belonging to a net on a copper layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilledZone {
@@ -99,8 +142,8 @@ pub struct FilledZone {
     /// Optional per-zone minimum clearance override (e.g. from KiCad `(connect_pads (clearance c))`).
     /// When `None`, standard board/net effective clearance rules apply.
     pub clearance: Option<Nm>,
-    /// Filled copper polygons (each polygon represents one contiguous copper island).
-    pub polygons: Vec<Polygon>,
+    /// Hole-aware filled copper polygons (each represents one contiguous copper island).
+    pub polygons: Vec<FilledPolygon>,
 }
 
 /// Pure routed copper output produced by a `Router` (or imported from a routed board).
@@ -166,6 +209,21 @@ pub enum DebugPrimitive {
         text: String,
         /// CSS text color string.
         color: String,
+    },
+    /// Filled and/or stroked hole-aware polygon overlay (e.g., pruned **Dead Copper** outlines).
+    Polygon {
+        /// Outer boundary ring of the polygon.
+        outer: Polygon,
+        /// Interior hole rings cut out via even-odd fill.
+        holes: Vec<Polygon>,
+        /// CSS fill color string (use `"none"` for outline-only polygons).
+        fill: String,
+        /// Optional CSS stroke color string.
+        stroke: Option<String>,
+        /// Render the stroke with a dashed pattern when `true`.
+        dashed: bool,
+        /// Opacity in `0.0..=1.0`.
+        opacity: f32,
     },
 }
 
@@ -371,5 +429,35 @@ mod tests {
         overlay.push_layer(layer);
         assert_eq!(overlay.layers.len(), 1);
         assert!(!overlay.is_empty());
+    }
+
+    #[test]
+    fn filled_polygon_and_debug_polygon_preserve_outer_and_holes() {
+        let outer = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let hole = Polygon::from_rect(Rect::from_mm(3.0, 3.0, 7.0, 7.0));
+
+        let solid = FilledPolygon::solid(outer.clone());
+        assert!(solid.is_valid());
+        assert!(solid.holes.is_empty());
+        assert_eq!(solid.bbox(), Some(Rect::from_mm(0.0, 0.0, 10.0, 10.0)));
+
+        let perforated = FilledPolygon::new(outer.clone(), vec![hole.clone()]);
+        assert!(perforated.is_valid());
+        assert_eq!(perforated.holes.len(), 1);
+        assert_eq!(perforated.bbox(), solid.bbox());
+
+        let prim = DebugPrimitive::Polygon {
+            outer,
+            holes: vec![hole],
+            fill: "none".to_string(),
+            stroke: Some("#f59e0b".to_string()),
+            dashed: true,
+            opacity: 0.75,
+        };
+        let mut layer = DebugLayer::new("dead-copper");
+        layer.primitives.push(prim);
+        let mut overlay = DebugOverlay::new();
+        overlay.push_layer(layer);
+        assert_eq!(overlay.layers.len(), 1);
     }
 }

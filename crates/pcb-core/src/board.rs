@@ -6,6 +6,24 @@ use crate::geom::{Point, Polygon, Rect};
 use crate::ids::{LayerId, NetId, PadId};
 use crate::units::Nm;
 
+/// Advisory copper **Layer Role** declared in the board stackup (KiCad `(layers ...)` metadata).
+///
+/// Routing engines may combine [`LayerRole::Power`] with a layer's declared **Zone Outlines**
+/// (and engine-specific policy overrides) to distinguish dedicated **Copper Planes** from
+/// split power pours without coupling routing policy into the core board schema.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayerRole {
+    /// General signal routing layer (default).
+    #[default]
+    Signal,
+    /// Power or ground plane layer (**Power Layer**).
+    Power,
+    /// Combined signal and power/ground layer.
+    Mixed,
+    /// Jumper layer (typically single-layer boards).
+    Jumper,
+}
+
 /// Copper layer definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
@@ -13,14 +31,26 @@ pub struct Layer {
     pub id: LayerId,
     /// Human-readable layer name (e.g., `"F.Cu"`, `"In1.Cu"`, `"B.Cu"`).
     pub name: String,
+    /// Advisory **Layer Role** (defaults to [`LayerRole::Signal`]).
+    pub role: LayerRole,
 }
 
 impl Layer {
-    /// Construct a copper layer with the given identifier and name.
+    /// Construct a copper layer with the given identifier, name, and default [`LayerRole::Signal`].
     pub fn new(id: LayerId, name: impl Into<String>) -> Self {
         Self {
             id,
             name: name.into(),
+            role: LayerRole::Signal,
+        }
+    }
+
+    /// Construct a copper layer with the given identifier, name, and advisory [`LayerRole`].
+    pub fn with_role(id: LayerId, name: impl Into<String>, role: LayerRole) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            role,
         }
     }
 }
@@ -194,6 +224,9 @@ pub struct Pad {
     pub net: Option<NetId>,
     /// Optional drill hole diameter (`Some` for THT/NPTH pads, `None` for SMD pads).
     pub drill: Option<Nm>,
+    /// Optional per-pad **Zone Outline** connection override (flattened from pad/footprint
+    /// `(zone_connect ...)` in KiCad; `None` inherits the zone's `pad_connection`).
+    pub zone_connect: Option<PadConnection>,
 }
 
 impl Pad {
@@ -269,7 +302,34 @@ pub struct Keepout {
     pub restrictions: KeepoutRestrictions,
 }
 
-/// A **Zone Outline** definition on a board (unfilled boundary and clearance rules).
+/// How same-net pads connect to a poured **Filled Copper Zone**.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PadConnection {
+    /// Connect same-net pads via **Thermal Relief** spokes (KiCad default).
+    #[default]
+    Thermal,
+    /// Solid copper flood directly over same-net pads (no thermal cutout).
+    Solid,
+    /// **Thermal Relief** for **Through-Hole Pads (THT)**, solid for **Surface-Mount Pads (SMD)**.
+    ThruHoleOnly,
+    /// Do not connect same-net pads; clear them as foreign obstacles.
+    None,
+}
+
+/// Policy controlling removal of isolated **Dead Copper** islands in a **Zone Outline**.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IslandRemoval {
+    /// Remove all unconnected **Dead Copper** islands (KiCad default, mode `0`).
+    #[default]
+    Always,
+    /// Keep all isolated copper islands (KiCad mode `1`).
+    Never,
+    /// Remove isolated islands whose area is strictly smaller than the given threshold in `nm²`
+    /// (KiCad mode `2`).
+    MinArea(u128),
+}
+
+/// A **Zone Outline** definition on a board (unfilled boundary and self-contained pour rules).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneOutline {
     /// Electrical net assigned to this **Zone Outline**.
@@ -278,8 +338,50 @@ pub struct ZoneOutline {
     pub layer: LayerId,
     /// Closed outer boundary polygon of the zone.
     pub outline: Polygon,
-    /// Minimum **Edge-to-Edge Clearance** required around this zone.
+    /// Minimum **Edge-to-Edge Clearance** required around this zone (KiCad default: `0.5 mm`).
     pub clearance: Nm,
+    /// Fill priority (default `0`; higher integer wins and knocks out lower-priority zones).
+    pub priority: u32,
+    /// Default connection mode for same-net pads without a per-pad `zone_connect` override.
+    pub pad_connection: PadConnection,
+    /// Minimum copper web thickness and lower bound on **Thermal Relief** spoke width
+    /// (KiCad default: `0.25 mm`).
+    pub min_thickness: Nm,
+    /// Air gap around **Thermal Relief** pads (KiCad default: `0.5 mm`).
+    pub thermal_gap: Nm,
+    /// Spoke width for **Thermal Relief** pads (KiCad default: `0.5 mm`).
+    pub thermal_bridge_width: Nm,
+    /// Policy for removing or retaining isolated **Dead Copper** islands.
+    pub island_removal: IslandRemoval,
+}
+
+impl ZoneOutline {
+    /// KiCad default zone clearance (`0.5 mm`).
+    pub const DEFAULT_CLEARANCE: Nm = Nm::from_um(500);
+    /// KiCad default minimum copper web thickness (`0.25 mm`).
+    pub const DEFAULT_MIN_THICKNESS: Nm = Nm::from_um(250);
+    /// KiCad default **Thermal Relief** air gap (`0.5 mm`).
+    pub const DEFAULT_THERMAL_GAP: Nm = Nm::from_um(500);
+    /// KiCad default **Thermal Relief** spoke width (`0.5 mm`).
+    pub const DEFAULT_THERMAL_BRIDGE_WIDTH: Nm = Nm::from_um(500);
+
+    /// Construct a **Zone Outline** with KiCad-defaulted pour rules (`priority = 0`,
+    /// [`PadConnection::Thermal`], `min_thickness = 0.25 mm`, `thermal_gap = 0.5 mm`,
+    /// `thermal_bridge_width = 0.5 mm`, [`IslandRemoval::Always`]).
+    pub fn new(net: NetId, layer: LayerId, outline: Polygon, clearance: Nm) -> Self {
+        Self {
+            net,
+            layer,
+            outline,
+            clearance,
+            priority: 0,
+            pad_connection: PadConnection::default(),
+            min_thickness: Self::DEFAULT_MIN_THICKNESS,
+            thermal_gap: Self::DEFAULT_THERMAL_GAP,
+            thermal_bridge_width: Self::DEFAULT_THERMAL_BRIDGE_WIDTH,
+            island_removal: IslandRemoval::default(),
+        }
+    }
 }
 
 /// Global PCB manufacturing / routing design rules.
@@ -571,6 +673,15 @@ pub enum BoardValidationError {
         /// Invalid negative clearance.
         clearance: Nm,
     },
+    /// **Zone Outline** pour rule parameter has an out-of-range value.
+    InvalidZoneRule {
+        /// Zero-based index of the zone in `Board::zones`.
+        index: usize,
+        /// Name of the invalid `ZoneOutline` field.
+        field: &'static str,
+        /// Invalid value observed.
+        value: Nm,
+    },
 }
 
 impl fmt::Display for BoardValidationError {
@@ -676,6 +787,14 @@ impl fmt::Display for BoardValidationError {
             Self::InvalidZoneClearance { index, clearance } => write!(
                 f,
                 "zone outline #{index} clearance must be non-negative (got {clearance})"
+            ),
+            Self::InvalidZoneRule {
+                index,
+                field,
+                value,
+            } => write!(
+                f,
+                "zone outline #{index} rule '{field}' has invalid value {value}"
             ),
         }
     }
@@ -1140,6 +1259,27 @@ impl Board {
                     clearance: zone.clearance,
                 });
             }
+            if zone.min_thickness <= Nm::ZERO {
+                return Err(BoardValidationError::InvalidZoneRule {
+                    index,
+                    field: "min_thickness",
+                    value: zone.min_thickness,
+                });
+            }
+            if zone.thermal_gap < Nm::ZERO {
+                return Err(BoardValidationError::InvalidZoneRule {
+                    index,
+                    field: "thermal_gap",
+                    value: zone.thermal_gap,
+                });
+            }
+            if zone.thermal_bridge_width <= Nm::ZERO {
+                return Err(BoardValidationError::InvalidZoneRule {
+                    index,
+                    field: "thermal_bridge_width",
+                    value: zone.thermal_bridge_width,
+                });
+            }
             validate_polygon(&zone.outline, || format!("zone[{index}]"))?;
         }
 
@@ -1384,6 +1524,7 @@ impl BoardBuilder {
             layers,
             net,
             drill,
+            zone_connect: None,
         });
         id
     }
@@ -1505,14 +1646,15 @@ impl BoardBuilder {
         }
     }
 
-    /// Add a copper zone outline definition.
+    /// Add a copper zone outline definition with KiCad-defaulted pour rules.
     pub fn add_zone(&mut self, net: NetId, layer: LayerId, outline: Polygon, clearance: Nm) {
-        self.zones.push(ZoneOutline {
-            net,
-            layer,
-            outline,
-            clearance,
-        });
+        self.zones
+            .push(ZoneOutline::new(net, layer, outline, clearance));
+    }
+
+    /// Add a fully configured copper **Zone Outline** definition.
+    pub fn add_zone_outline(&mut self, zone: ZoneOutline) {
+        self.zones.push(zone);
     }
 
     /// Consume this builder and produce the finished [`Board`].
@@ -2280,22 +2422,22 @@ mod tests {
 
         // Valid zone with zero clearance is allowed.
         let mut board = minimal_valid_board();
-        board.zones.push(ZoneOutline {
-            net: NetId(1),
-            layer: LayerId::BOTTOM,
-            outline: valid_poly.clone(),
-            clearance: Nm::ZERO,
-        });
+        board.zones.push(ZoneOutline::new(
+            NetId(1),
+            LayerId::BOTTOM,
+            valid_poly.clone(),
+            Nm::ZERO,
+        ));
         assert_eq!(board.validate(), Ok(()));
 
         // Unknown zone net.
         let mut board = minimal_valid_board();
-        board.zones.push(ZoneOutline {
-            net: NetId(42),
-            layer: LayerId::BOTTOM,
-            outline: valid_poly.clone(),
-            clearance: Nm::from_um(200),
-        });
+        board.zones.push(ZoneOutline::new(
+            NetId(42),
+            LayerId::BOTTOM,
+            valid_poly.clone(),
+            Nm::from_um(200),
+        ));
         assert_eq!(
             board.validate(),
             Err(BoardValidationError::UnknownZoneNet {
@@ -2306,12 +2448,12 @@ mod tests {
 
         // Unknown zone layer.
         let mut board = minimal_valid_board();
-        board.zones.push(ZoneOutline {
-            net: NetId(1),
-            layer: LayerId(7),
-            outline: valid_poly.clone(),
-            clearance: Nm::from_um(200),
-        });
+        board.zones.push(ZoneOutline::new(
+            NetId(1),
+            LayerId(7),
+            valid_poly.clone(),
+            Nm::from_um(200),
+        ));
         assert_eq!(
             board.validate(),
             Err(BoardValidationError::UnknownZoneLayer {
@@ -2322,12 +2464,12 @@ mod tests {
 
         // Negative zone clearance.
         let mut board = minimal_valid_board();
-        board.zones.push(ZoneOutline {
-            net: NetId(1),
-            layer: LayerId::BOTTOM,
-            outline: valid_poly,
-            clearance: Nm(-1),
-        });
+        board.zones.push(ZoneOutline::new(
+            NetId(1),
+            LayerId::BOTTOM,
+            valid_poly.clone(),
+            Nm(-1),
+        ));
         assert_eq!(
             board.validate(),
             Err(BoardValidationError::InvalidZoneClearance {
@@ -2336,14 +2478,81 @@ mod tests {
             })
         );
 
+        // Invalid min_thickness (<= 0), thermal_gap (< 0), thermal_bridge_width (<= 0).
+        let mut board = minimal_valid_board();
+        let mut bad_mt = ZoneOutline::new(
+            NetId(1),
+            LayerId::BOTTOM,
+            valid_poly.clone(),
+            Nm::from_um(200),
+        );
+        bad_mt.min_thickness = Nm::ZERO;
+        board.zones.push(bad_mt);
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidZoneRule {
+                index: 0,
+                field: "min_thickness",
+                value: Nm::ZERO,
+            })
+        );
+
+        let mut board = minimal_valid_board();
+        let mut bad_tg = ZoneOutline::new(
+            NetId(1),
+            LayerId::BOTTOM,
+            valid_poly.clone(),
+            Nm::from_um(200),
+        );
+        bad_tg.thermal_gap = Nm(-1);
+        board.zones.push(bad_tg);
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidZoneRule {
+                index: 0,
+                field: "thermal_gap",
+                value: Nm(-1),
+            })
+        );
+
+        let mut board = minimal_valid_board();
+        let mut bad_tbw = ZoneOutline::new(
+            NetId(1),
+            LayerId::BOTTOM,
+            valid_poly.clone(),
+            Nm::from_um(200),
+        );
+        bad_tbw.thermal_bridge_width = Nm::ZERO;
+        board.zones.push(bad_tbw);
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidZoneRule {
+                index: 0,
+                field: "thermal_bridge_width",
+                value: Nm::ZERO,
+            })
+        );
+
+        // Zero thermal_gap is valid.
+        let mut board = minimal_valid_board();
+        let mut zero_tg = ZoneOutline::new(
+            NetId(1),
+            LayerId::BOTTOM,
+            valid_poly,
+            Nm::from_um(200),
+        );
+        zero_tg.thermal_gap = Nm::ZERO;
+        board.zones.push(zero_tg);
+        assert_eq!(board.validate(), Ok(()));
+
         // Degenerate zone outline polygon.
         let mut board = minimal_valid_board();
-        board.zones.push(ZoneOutline {
-            net: NetId(1),
-            layer: LayerId::BOTTOM,
-            outline: Polygon::new(vec![Point::mm(1.0, 1.0), Point::mm(5.0, 1.0)]),
-            clearance: Nm::from_um(200),
-        });
+        board.zones.push(ZoneOutline::new(
+            NetId(1),
+            LayerId::BOTTOM,
+            Polygon::new(vec![Point::mm(1.0, 1.0), Point::mm(5.0, 1.0)]),
+            Nm::from_um(200),
+        ));
         assert_eq!(
             board.validate(),
             Err(BoardValidationError::DegeneratePolygon {
@@ -2351,6 +2560,25 @@ mod tests {
                 vertex_count: 2,
             })
         );
+    }
+
+    #[test]
+    fn layer_role_and_zone_outline_kicad_defaults() {
+        let sig = Layer::new(LayerId::TOP, "F.Cu");
+        assert_eq!(sig.role, LayerRole::Signal);
+        assert_eq!(LayerRole::default(), LayerRole::Signal);
+
+        let pwr = Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power);
+        assert_eq!(pwr.role, LayerRole::Power);
+
+        let poly = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 9.0, 9.0));
+        let zone = ZoneOutline::new(NetId(1), LayerId::BOTTOM, poly, Nm::from_um(200));
+        assert_eq!(zone.priority, 0);
+        assert_eq!(zone.pad_connection, PadConnection::Thermal);
+        assert_eq!(zone.min_thickness, Nm::from_um(250));
+        assert_eq!(zone.thermal_gap, Nm::from_um(500));
+        assert_eq!(zone.thermal_bridge_width, Nm::from_um(500));
+        assert_eq!(zone.island_removal, IslandRemoval::Always);
     }
 
     #[test]

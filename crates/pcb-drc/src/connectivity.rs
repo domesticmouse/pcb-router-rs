@@ -277,7 +277,7 @@ pub(crate) fn check_connectivity_with_index(
             {
                 for poly in &fz.polygons {
                     if poly.is_valid() {
-                        let ipoly = IndexedPolygon::new(poly);
+                        let ipoly = IndexedPolygon::new(&poly.outer);
                         if let Some(zbb) = ipoly.bbox() {
                             out.push((fz.layer, fz.net, ipoly, zbb.expand(eps)));
                         }
@@ -524,7 +524,7 @@ pub(crate) fn check_connectivity_with_index(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcb_core::{Board, FilledZone, Polygon};
+    use pcb_core::{Board, FilledPolygon, FilledZone, Polygon};
 
     #[test]
     fn contact_predicates_enforce_layer_bbox_and_distance() {
@@ -842,7 +842,9 @@ mod tests {
                 layer: LayerId(1),
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(12.4, 3.0, 26.0, 7.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    12.4, 3.0, 26.0, 7.0,
+                )))],
             }],
         };
         let res = check_connectivity(&board, &sol);

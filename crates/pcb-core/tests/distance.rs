@@ -15,6 +15,7 @@ fn make_pad(position: Point, shape: PadShape, rotation_mdeg: i32) -> Pad {
         layers: LayerSet::Single(LayerId::TOP),
         net: None,
         drill: None,
+        zone_connect: None,
     }
 }
 
@@ -1294,6 +1295,7 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
             drill: None,
             layers: LayerSet::Single(LayerId::TOP),
             net: None,
+            zone_connect: None,
         },
         Pad {
             id: pcb_core::PadId(1),
@@ -1307,6 +1309,7 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
             drill: None,
             layers: LayerSet::Single(LayerId::TOP),
             net: None,
+            zone_connect: None,
         },
     ];
     for pad in &pads {

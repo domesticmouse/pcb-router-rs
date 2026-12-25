@@ -12,8 +12,8 @@ use std::fs;
 use std::path::Path;
 
 use pcb_core::{
-    Board, BoardValidationError, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad, PadId, Point,
-    Polygon, Rect, RoutingSolution, Track, Via, ZoneOutline,
+    Board, BoardValidationError, FilledPolygon, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad,
+    PadId, Point, Polygon, Rect, RoutingSolution, Track, Via, ZoneOutline,
 };
 
 use crate::sexpr::{SExpr, SExprError, children_in, find_child_in, parse_sexpr};
@@ -21,7 +21,8 @@ use crate::sexpr::{SExpr, SExprError, children_in, find_child_in, parse_sexpr};
 use self::elements::{
     NetRegistry, RawFilledZone, RawKeepout, RawPad, RawTrack, RawVia, RawZoneOutline,
     extract_footprint_ref, is_teardrop_zone, parse_copper_layers, parse_keepout_zone,
-    parse_raw_pad, parse_via_layers, parse_zone_layers,
+    parse_raw_pad, parse_via_layers, parse_zone_connect_override, parse_zone_layers,
+    parse_zone_pour_rules,
 };
 use self::geometry::{
     chain_open_segments_mm, collect_graphic_edge_cuts, collect_graphic_edge_cuts_slice,
@@ -127,6 +128,9 @@ pub struct KicadMetadata {
     pub original_origin_mm: (f64, f64),
 }
 
+/// Non-fatal diagnostic warning emitted while parsing a KiCad board file.
+pub type ParseWarning = String;
+
 /// Complete imported KiCad board: unrouted `Board` input plus the file's existing
 /// `RoutingSolution` as a reference baseline.
 #[derive(Clone, Debug)]
@@ -137,8 +141,9 @@ pub struct LoadedKicadBoard {
     pub reference: RoutingSolution,
     /// Import counts, format metadata, and rule provenance.
     pub metadata: KicadMetadata,
-    /// Non-fatal import diagnostics (such as dropped degenerate polygons or oversized THT drills).
-    pub warnings: Vec<String>,
+    /// Non-fatal import diagnostics (such as dropped degenerate polygons, oversized THT drills,
+    /// or unsupported KiCad zone features).
+    pub warnings: Vec<ParseWarning>,
 }
 
 /// Error returned when reading or importing a KiCad board fails.
@@ -283,11 +288,15 @@ pub fn parse_kicad_pcb_str(
             &mut edge_open_segs_mm,
         );
 
+        let fp_zone_connect =
+            parse_zone_connect_override(fp, &format!("footprint '{refdes}'"), &mut warnings);
+
         for pad_expr in children_in(fp, "pad") {
             if let Some(rp) = parse_raw_pad(
                 pad_expr,
                 &refdes,
                 (fx, fy, frot),
+                fp_zone_connect,
                 &layer_map,
                 layers.len(),
                 &mut net_registry,
@@ -447,7 +456,8 @@ pub fn parse_kicad_pcb_str(
         if !teardrop {
             copper_zones_count += 1;
 
-            let clearance_mm = raw_clearance_mm.unwrap_or(0.2).max(0.0);
+            let zone_desc = format!("zone #{zi} ({net})");
+            let pour_rules = parse_zone_pour_rules(zone, &zone_desc, &mut warnings);
 
             if let Some(poly_expr) = find_child_in(zone, "polygon")
                 && let Some(pts_expr) = find_child_in(poly_expr, "pts")
@@ -459,7 +469,13 @@ pub fn parse_kicad_pcb_str(
                             net,
                             layer: l.id,
                             pts: pts.clone(),
-                            clearance_mm,
+                            clearance_mm: pour_rules.clearance_mm,
+                            priority: pour_rules.priority,
+                            pad_connection: pour_rules.pad_connection,
+                            min_thickness_mm: pour_rules.min_thickness_mm,
+                            thermal_gap_mm: pour_rules.thermal_gap_mm,
+                            thermal_bridge_width_mm: pour_rules.thermal_bridge_width_mm,
+                            island_removal: pour_rules.island_removal,
                         });
                     }
                 }
@@ -604,6 +620,7 @@ pub fn parse_kicad_pcb_str(
                 layers: rp.layers,
                 net: rp.net,
                 drill: rp.drill,
+                zone_connect: rp.zone_connect,
             }
         })
         .collect();
@@ -657,6 +674,12 @@ pub fn parse_kicad_pcb_str(
             layer: rz.layer,
             outline,
             clearance: Nm::from_mm(rz.clearance_mm),
+            priority: rz.priority,
+            pad_connection: rz.pad_connection,
+            min_thickness: Nm::from_mm(rz.min_thickness_mm),
+            thermal_gap: Nm::from_mm(rz.thermal_gap_mm),
+            thermal_bridge_width: Nm::from_mm(rz.thermal_bridge_width_mm),
+            island_removal: rz.island_removal,
         });
     }
 
@@ -695,6 +718,7 @@ pub fn parse_kicad_pcb_str(
                 .into_iter()
                 .map(|pts| Polygon::new(pts.into_iter().map(&map_pt).collect()))
                 .filter(Polygon::is_valid)
+                .map(FilledPolygon::solid)
                 .collect(),
         })
         .collect();
