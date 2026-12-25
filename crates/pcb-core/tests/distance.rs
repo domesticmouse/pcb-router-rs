@@ -1207,3 +1207,191 @@ fn polygon_to_keepout_and_segments_intersect_edge_cases() {
     assert!((m_ext.margin_nm + 2_000_000.0).abs() < 1.0);
     assert_eq!(m_ext.boundary_point, Point::mm(0.0, 5.0));
 }
+
+#[test]
+fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
+    use pcb_core::spatial::IndexedPolygon;
+
+    let make_circle = |cx: f64, cy: f64, r: f64, n: usize| -> Polygon {
+        let verts = (0..n)
+            .map(|i| {
+                let theta = std::f64::consts::TAU * (i as f64) / (n as f64);
+                Point::mm(cx + r * theta.cos(), cy + r * theta.sin())
+            })
+            .collect();
+        Polygon::new(verts)
+    };
+
+    // 82-vertex keyhole-seam annulus (triggers BVH indexing >= 64 vertices).
+    let outer = make_circle(50.0, 50.0, 20.0, 48);
+    let mut inner = make_circle(50.0, 50.0, 8.0, 32);
+    inner.vertices.reverse();
+    let mut verts = Vec::with_capacity(outer.vertices.len() + inner.vertices.len() + 2);
+    verts.extend_from_slice(&outer.vertices);
+    verts.push(outer.vertices[0]);
+    verts.extend_from_slice(&inner.vertices);
+    verts.push(inner.vertices[0]);
+    let keyhole = Polygon::new(verts);
+    let ikeyhole = IndexedPolygon::new(&keyhole);
+    assert!(ikeyhole.is_indexed());
+
+    // 1. Point, segment, pad, and polygon-to-polygon closest_within parity (including ties & void).
+    let pts = [
+        Point::mm(50.0, 50.0), // inside interior void (equidistant to inner ring!)
+        Point::mm(60.0, 50.0), // on keyhole seam (inside copper)
+        Point::mm(72.0, 50.0), // outside right
+        Point::mm(25.0, 50.0), // outside left
+    ];
+    for p in pts {
+        let expected = point_to_polygon_closest_nm(p, &keyhole);
+        let got =
+            point_to_indexed_polygon_closest_within_nm(p, &ikeyhole, expected.distance_nm + 1.0);
+        assert_eq!(got, Some(expected), "point parity mismatch at {p:?}");
+        if expected.distance_nm > 1_000.0 {
+            assert!(
+                point_to_indexed_polygon_closest_within_nm(
+                    p,
+                    &ikeyhole,
+                    expected.distance_nm - 1_000.0
+                )
+                .is_none()
+            );
+        }
+    }
+
+    let segs = [
+        Segment::new(Point::mm(48.0, 50.0), Point::mm(52.0, 50.0)), // strictly inside void
+        Segment::new(Point::mm(20.0, 50.0), Point::mm(80.0, 50.0)), // crosses outer & inner multiple times
+        Segment::new(Point::mm(71.0, 45.0), Point::mm(71.0, 55.0)), // 1 mm right of outer
+    ];
+    for seg in segs {
+        let expected = segment_to_polygon_closest_nm(seg, &keyhole);
+        let got = segment_to_indexed_polygon_closest_within_nm(
+            seg,
+            &ikeyhole,
+            expected.distance_nm + 1.0,
+        );
+        assert_eq!(got, Some(expected), "segment parity mismatch for {seg:?}");
+    }
+
+    let pads = [
+        Pad {
+            id: pcb_core::PadId(0),
+            name: "P_VOID".to_string(),
+            position: Point::mm(50.0, 50.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(2.0),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            net: None,
+        },
+        Pad {
+            id: pcb_core::PadId(1),
+            name: "P_OUT".to_string(),
+            position: Point::mm(73.0, 50.0),
+            shape: PadShape::Rect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(4.0),
+            },
+            rotation_mdeg: 45_000,
+            drill: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            net: None,
+        },
+    ];
+    for pad in &pads {
+        let expected = pad_to_polygon_closest_nm(pad, &keyhole);
+        let got =
+            pad_to_indexed_polygon_closest_within_nm(pad, &ikeyhole, expected.distance_nm + 1.0);
+        assert_eq!(got, Some(expected), "pad parity mismatch for {}", pad.name);
+    }
+
+    // Polygon <-> Polygon parity: small (4 verts) vs large (82 verts) AND large vs large (72 verts).
+    let void_island = Polygon::from_rect(Rect::from_mm(48.0, 48.0, 52.0, 52.0));
+    let ivoid = IndexedPolygon::new(&void_island);
+    let large_peer = make_circle(76.0, 50.0, 5.0, 72); // 1 mm gap to keyhole outer at x=70..71
+    let ipeer = IndexedPolygon::new(&large_peer);
+    for (pa, ia, pb, ib) in [
+        (&keyhole, &ikeyhole, &void_island, &ivoid),
+        (&void_island, &ivoid, &keyhole, &ikeyhole),
+        (&keyhole, &ikeyhole, &large_peer, &ipeer),
+        (&large_peer, &ipeer, &keyhole, &ikeyhole),
+    ] {
+        let expected = polygon_to_polygon_closest_nm(pa, pb);
+        let got = indexed_polygon_to_indexed_polygon_closest_within_nm(
+            ia,
+            ib,
+            expected.distance_nm + 1.0,
+        );
+        assert_eq!(got, Some(expected), "poly-poly closest parity mismatch");
+        assert!(indexed_polygons_within_distance_nm(
+            ia,
+            ib,
+            expected.distance_nm + 1.0
+        ));
+        if expected.distance_nm > 1_000.0 {
+            assert!(!indexed_polygons_within_distance_nm(
+                ia,
+                ib,
+                expected.distance_nm - 1_000.0
+            ));
+        }
+    }
+
+    // Keepout overlap parity on indexed 82-vertex keyhole polygon (rect + polygonal keepouts).
+    let rect_ko = Keepout {
+        name: "RK".to_string(),
+        rect: Rect::from_mm(68.0, 48.0, 72.0, 52.0),
+        polygon: None,
+        layers: LayerSet::All,
+    };
+    assert_eq!(
+        indexed_polygon_overlaps_keepout_nm(&ikeyhole, &rect_ko, 10.0),
+        polygon_overlaps_keepout_nm(&keyhole, &rect_ko, 10.0)
+    );
+    let tri = Polygon::new(vec![
+        Point::mm(65.0, 48.0),
+        Point::mm(75.0, 48.0),
+        Point::mm(70.0, 55.0),
+    ]);
+    let poly_ko = Keepout {
+        name: "PK".to_string(),
+        rect: tri.bbox().unwrap(),
+        polygon: Some(tri),
+        layers: LayerSet::All,
+    };
+    assert_eq!(
+        indexed_polygon_overlaps_keepout_nm(&ikeyhole, &poly_ko, 10.0),
+        polygon_overlaps_keepout_nm(&keyhole, &poly_ko, 10.0)
+    );
+
+    // Board margin parity: non-rectangular outline + cutout + passing, near-edge, outside, enclosed cutout.
+    let mut b = Board::builder("poly_board", Rect::from_mm(0.0, 0.0, 100.0, 100.0))
+        .outline_polygon(make_circle(50.0, 50.0, 45.0, 72));
+    b.add_cutout(Polygon::from_rect(Rect::from_mm(49.0, 49.0, 51.0, 51.0)));
+    let board = b.build();
+    let outline_idx = board.outline_polygon.as_ref().map(IndexedPolygon::new);
+    let cutouts_idx: Vec<IndexedPolygon<'_>> =
+        board.cutouts.iter().map(IndexedPolygon::new).collect();
+
+    let test_zones = [
+        keyhole.clone(),                   // strictly inside, hole around cutout
+        make_circle(50.0, 50.0, 10.0, 72), // encloses cutout -> margin 0.0
+        make_circle(92.0, 50.0, 6.0, 72),  // protrudes outside outline -> negative margin
+        make_circle(50.0, 50.0, 44.5, 72), // 0.5 mm from outer outline
+    ];
+    for z in &test_zones {
+        let iz = IndexedPolygon::new(z);
+        let expected = polygon_to_board_margin_closest_nm(z, &board);
+        let got = indexed_polygon_to_board_margin_closest_within_nm(
+            &iz,
+            &board,
+            outline_idx.as_ref(),
+            &cutouts_idx,
+            expected.margin_nm.max(0.0) + 10_000.0,
+        );
+        assert_eq!(got, Some(expected), "board margin parity mismatch");
+    }
+}

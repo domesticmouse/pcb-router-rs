@@ -1,12 +1,13 @@
 use std::ops::ControlFlow;
 
 use pcb_core::distance::{
-    pad_to_pad_distance_nm, point_to_pad_distance_nm, point_to_segment_distance_nm,
-    segment_to_pad_distance_nm, segment_to_segment_distance_nm,
+    indexed_polygons_within_distance_nm, pad_to_pad_distance_nm, point_to_pad_distance_nm,
+    point_to_segment_distance_nm, segment_to_pad_distance_nm, segment_to_segment_distance_nm,
 };
+use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
 use pcb_core::{Board, LayerId, NetId, Nm, Pad, Point, Rect, RoutingSolution, Track, Via};
 
-use crate::spatial::{AabbEntry, AabbTree, IndexedPolygon, IndexedZonePoly, NetIndex};
+use crate::spatial::{IndexedZonePoly, NetIndex};
 
 /// Contact tolerance (10 nm = 0.00001 mm) for electrical connectivity checks.
 const CONTACT_EPS_NM: f64 = 10.0;
@@ -431,6 +432,22 @@ pub(crate) fn check_connectivity_with_index(
                     let (zlayer, zpoly, zbb) = zone_polys[zi];
                     if via_touches_zone_poly(va, abb, zlayer, zpoly, zbb) {
                         uf.union(v_off + i, z_off + zi);
+                    }
+                }
+            });
+        }
+
+        // Zone <-> Zone (same-net, same-layer Electrical Contact within CONTACT_EPS_NM)
+        for (zi, &(layer_a, poly_a, bb_a)) in zone_polys.iter().enumerate() {
+            zone_tree.query(bb_a, |zj_u32| {
+                let zj = zj_u32 as usize;
+                if zj > zi && uf.find(z_off + zi) != uf.find(z_off + zj) {
+                    let (layer_b, poly_b, bb_b) = zone_polys[zj];
+                    if layer_a == layer_b
+                        && bb_a.intersects(bb_b)
+                        && indexed_polygons_within_distance_nm(poly_a, poly_b, CONTACT_EPS_NM)
+                    {
+                        uf.union(z_off + zi, z_off + zj);
                     }
                 }
             });

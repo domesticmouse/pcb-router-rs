@@ -1,5 +1,8 @@
+use std::ops::ControlFlow;
+
 use crate::board::{Keepout, Pad};
-use crate::geom::{Point, Polygon, Segment};
+use crate::geom::{Point, Polygon, Rect, Segment};
+use crate::spatial::IndexedPolygon;
 use crate::units::Nm;
 
 use super::pad::{segment_to_pad_closest_nm, segment_to_pad_distance_nm};
@@ -9,6 +12,21 @@ use super::segment::{
     segment_to_segment_closest_nm, segment_to_segment_distance_nm, segments_intersect,
 };
 use super::{ClosestPoints, Vec2};
+
+/// Expand `rect` by `max_dist_nm` (with a 2 nm rounding safety pad), clamping cleanly on
+/// infinite or overflow-prone bounds.
+#[inline]
+pub(super) fn expand_rect_by_nm(rect: Rect, max_dist_nm: f64) -> Rect {
+    if !max_dist_nm.is_finite() || max_dist_nm >= (i64::MAX / 4) as f64 {
+        Rect {
+            min: Point::nm(i64::MIN / 2, i64::MIN / 2),
+            max: Point::nm(i64::MAX / 2, i64::MAX / 2),
+        }
+    } else {
+        let pad = Nm((max_dist_nm.ceil() as i64).max(0).saturating_add(2));
+        rect.expand(pad)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Point / Segment <-> Polygon
@@ -381,10 +399,24 @@ pub fn polygon_overlaps_keepout_nm(
     ko: &Keepout,
     min_penetration_nm: f64,
 ) -> Option<Point> {
+    indexed_polygon_overlaps_keepout_nm(&IndexedPolygon::unindexed(poly), ko, min_penetration_nm)
+}
+
+/// BVH-accelerated [`polygon_overlaps_keepout_nm`] operating on an [`IndexedPolygon`].
+///
+/// Sorts candidate BVH edge indices in ascending order before testing vertices and
+/// crossing chord midpoints so the returned witness `Point` is bit-for-bit identical
+/// to [`polygon_overlaps_keepout_nm`] while avoiding any `O(V)` fallback rescan.
+pub fn indexed_polygon_overlaps_keepout_nm(
+    ipoly: &IndexedPolygon<'_>,
+    ko: &Keepout,
+    min_penetration_nm: f64,
+) -> Option<Point> {
+    let poly = ipoly.polygon();
     if !poly.is_valid() {
         return None;
     }
-    let poly_bbox = poly.bbox()?;
+    let poly_bbox = ipoly.bbox()?;
     if !poly_bbox.intersects(ko.rect) {
         return None;
     }
@@ -398,20 +430,28 @@ pub fn polygon_overlaps_keepout_nm(
             return None;
         }
         let center = inner.center();
-        if poly.contains_point(center) {
+        if ipoly.contains_point(center) {
             return Some(center);
         }
-        for &v in &poly.vertices {
+        let mut cand_indices = Vec::new();
+        let _ = ipoly.query_edge_indices_while(inner, |idx, _| {
+            cand_indices.push(idx);
+            ControlFlow::Continue(())
+        });
+        if ipoly.is_indexed() && cand_indices.len() > 1 {
+            cand_indices.sort_unstable();
+        }
+        for &idx in &cand_indices {
+            let v = poly.vertices[idx];
             if inner.contains_point(v) {
                 return Some(v);
             }
         }
-        for edge in poly.edges() {
-            if edge.bbox().intersects(inner) {
-                let cp = segment_to_rect_closest_nm(edge, inner);
-                if cp.distance_nm == 0.0 {
-                    return Some(cp.point_a);
-                }
+        for &idx in &cand_indices {
+            let edge = ipoly.edge(idx);
+            let cp = segment_to_rect_closest_nm(edge, inner);
+            if cp.distance_nm == 0.0 {
+                return Some(cp.point_a);
             }
         }
         return None;
@@ -421,8 +461,18 @@ pub fn polygon_overlaps_keepout_nm(
         return None;
     }
 
+    let mut cand_indices = Vec::new();
+    let _ = ipoly.query_edge_indices_while(ko.rect, |idx, _| {
+        cand_indices.push(idx);
+        ControlFlow::Continue(())
+    });
+    if ipoly.is_indexed() && cand_indices.len() > 1 {
+        cand_indices.sort_unstable();
+    }
+
     // 1. Zone vertices strictly inside the eroded keepout interior.
-    for &v in &poly.vertices {
+    for &idx in &cand_indices {
+        let v = poly.vertices[idx];
         if ko.rect.contains_point(v)
             && kpoly.contains_point(v)
             && point_to_polygon_boundary_distance_nm(v, kpoly) > eps
@@ -433,10 +483,8 @@ pub fn polygon_overlaps_keepout_nm(
 
     // 2. Crossing chord midpoints of zone edges entering the keepout.
     let mut ts = Vec::new();
-    for edge in poly.edges() {
-        if !edge.bbox().intersects(ko.rect) {
-            continue;
-        }
+    for &idx in &cand_indices {
+        let edge = ipoly.edge(idx);
         ts.clear();
         if kpoly.contains_point(edge.start) {
             ts.push(0.0);
@@ -507,7 +555,7 @@ pub fn polygon_overlaps_keepout_nm(
         if poly_bbox.contains_point(sample)
             && kpoly.contains_point(sample)
             && point_to_polygon_boundary_distance_nm(sample, kpoly) > eps
-            && poly.contains_point(sample)
+            && ipoly.contains_point(sample)
         {
             return Some(sample);
         }
@@ -521,10 +569,343 @@ pub fn polygon_overlaps_keepout_nm(
     if poly_bbox.contains_point(centroid)
         && kpoly.contains_point(centroid)
         && point_to_polygon_boundary_distance_nm(centroid, kpoly) > eps
-        && poly.contains_point(centroid)
+        && ipoly.contains_point(centroid)
     {
         return Some(centroid);
     }
 
     None
+}
+
+// ---------------------------------------------------------------------------
+// IndexedPolygon Bounded Queries (BVH-accelerated with deterministic tie-breaking)
+// ---------------------------------------------------------------------------
+
+/// Closest points between point `p` (`point_a`) and `ipoly`'s perimeter (`point_b`),
+/// using BVH pruning when `ipoly` is indexed and lowest-edge-index tie-breaking.
+pub fn point_to_indexed_polygon_boundary_closest_nm(
+    p: Point,
+    ipoly: &IndexedPolygon<'_>,
+) -> ClosestPoints {
+    let poly = ipoly.polygon();
+    if poly.vertices.is_empty() {
+        return ClosestPoints {
+            distance_nm: f64::INFINITY,
+            point_a: p,
+            point_b: p,
+        };
+    }
+    if !ipoly.is_indexed() {
+        return point_to_polygon_boundary_closest_nm(p, poly);
+    }
+    let seed = point_to_segment_closest_nm(p, ipoly.edge(0));
+    let mut best = (seed, 0usize);
+    let q = expand_rect_by_nm(Rect::new(p, p), seed.distance_nm);
+    let _ = ipoly.query_edge_indices_while(q, |idx, edge| {
+        let cand = point_to_segment_closest_nm(p, edge);
+        if cand.distance_nm < best.0.distance_nm
+            || (cand.distance_nm == best.0.distance_nm && idx < best.1)
+        {
+            best = (cand, idx);
+        }
+        ControlFlow::Continue(())
+    });
+    best.0
+}
+
+/// Closest points between point `p` (`point_a`) and filled [`IndexedPolygon`] `ipoly`
+/// (`point_b`), returning `Some` iff the filled-region distance is `<= max_dist_nm`.
+///
+/// Uses deterministic lowest-edge-index tie-breaking for bit-for-bit parity with
+/// [`point_to_polygon_closest_nm`].
+pub fn point_to_indexed_polygon_closest_within_nm(
+    p: Point,
+    ipoly: &IndexedPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if ipoly.polygon().vertices.is_empty() || max_dist_nm < 0.0 {
+        return None;
+    }
+    let poly_bbox = ipoly.bbox()?;
+    let q = expand_rect_by_nm(Rect::new(p, p), max_dist_nm);
+    if !poly_bbox.intersects(q) {
+        return None;
+    }
+    if ipoly.contains_point(p) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: p,
+            point_b: p,
+        });
+    }
+    let mut best: Option<(ClosestPoints, usize)> = None;
+    let unindexed = !ipoly.is_indexed();
+    let _ = ipoly.query_edge_indices_while(q, |idx, edge| {
+        let cand = point_to_segment_closest_nm(p, edge);
+        if cand.distance_nm <= max_dist_nm {
+            let better = match best {
+                None => true,
+                Some((b, bi)) => {
+                    cand.distance_nm < b.distance_nm
+                        || (cand.distance_nm == b.distance_nm && idx < bi)
+                }
+            };
+            if better {
+                best = Some((cand, idx));
+                if unindexed && cand.distance_nm == 0.0 {
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    best.map(|(cp, _)| cp)
+}
+
+/// Closest points between segment `seg` (`point_a`) and filled [`IndexedPolygon`] `ipoly`
+/// (`point_b`), returning `Some` iff the filled-region distance is `<= max_dist_nm`.
+///
+/// Uses deterministic lowest-edge-index tie-breaking for bit-for-bit parity with
+/// [`segment_to_polygon_closest_nm`].
+pub fn segment_to_indexed_polygon_closest_within_nm(
+    seg: Segment,
+    ipoly: &IndexedPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if ipoly.polygon().vertices.is_empty() || max_dist_nm < 0.0 {
+        return None;
+    }
+    let poly_bbox = ipoly.bbox()?;
+    let q = expand_rect_by_nm(seg.bbox(), max_dist_nm);
+    if !poly_bbox.intersects(q) {
+        return None;
+    }
+    if ipoly.contains_point(seg.start) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: seg.start,
+            point_b: seg.start,
+        });
+    }
+    if ipoly.contains_point(seg.end) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: seg.end,
+            point_b: seg.end,
+        });
+    }
+    let mut best: Option<(ClosestPoints, usize)> = None;
+    let unindexed = !ipoly.is_indexed();
+    let _ = ipoly.query_edge_indices_while(q, |idx, edge| {
+        let cand = segment_to_segment_closest_nm(seg, edge);
+        if cand.distance_nm <= max_dist_nm {
+            let better = match best {
+                None => true,
+                Some((b, bi)) => {
+                    cand.distance_nm < b.distance_nm
+                        || (cand.distance_nm == b.distance_nm && idx < bi)
+                }
+            };
+            if better {
+                best = Some((cand, idx));
+                if unindexed && cand.distance_nm == 0.0 {
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    best.map(|(cp, _)| cp)
+}
+
+/// Closest points between `pad`'s copper boundary (`point_a`) and filled [`IndexedPolygon`]
+/// `ipoly` (`point_b`), returning `Some` iff the filled-region distance is `<= max_dist_nm`.
+///
+/// Uses deterministic lowest-edge-index tie-breaking for bit-for-bit parity with
+/// [`pad_to_polygon_closest_nm`].
+pub fn pad_to_indexed_polygon_closest_within_nm(
+    pad: &Pad,
+    ipoly: &IndexedPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if ipoly.polygon().vertices.is_empty() || max_dist_nm < 0.0 {
+        return None;
+    }
+    let poly_bbox = ipoly.bbox()?;
+    let q = expand_rect_by_nm(pad.bbox(), max_dist_nm);
+    if !poly_bbox.intersects(q) {
+        return None;
+    }
+    if ipoly.contains_point(pad.position) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: pad.position,
+            point_b: pad.position,
+        });
+    }
+    let mut best: Option<(ClosestPoints, usize)> = None;
+    let unindexed = !ipoly.is_indexed();
+    let _ = ipoly.query_edge_indices_while(q, |idx, edge| {
+        let cand = segment_to_pad_closest_nm(edge, pad);
+        if cand.distance_nm <= max_dist_nm {
+            let better = match best {
+                None => true,
+                Some((b, bi)) => {
+                    cand.distance_nm < b.distance_nm
+                        || (cand.distance_nm == b.distance_nm && idx < bi)
+                }
+            };
+            if better {
+                best = Some((
+                    ClosestPoints {
+                        distance_nm: cand.distance_nm,
+                        point_a: cand.point_b,
+                        point_b: cand.point_a,
+                    },
+                    idx,
+                ));
+                if unindexed && cand.distance_nm == 0.0 {
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    best.map(|(cp, _)| cp)
+}
+
+/// Closest points between filled [`IndexedPolygon`] `a` (`point_a`) and `b` (`point_b`),
+/// returning `Some` iff their filled-region distance is `<= max_dist_nm`.
+///
+/// Uses dual-BVH overlap-window pruning (smaller polygon driving larger) and deterministic
+/// lexicographical `(edge_a_idx, edge_b_idx)` tie-breaking for bit-for-bit parity with
+/// [`polygon_to_polygon_closest_nm`].
+pub fn indexed_polygon_to_indexed_polygon_closest_within_nm(
+    a: &IndexedPolygon<'_>,
+    b: &IndexedPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    let (Some(&a0), Some(&b0)) = (a.polygon().vertices.first(), b.polygon().vertices.first())
+    else {
+        return None;
+    };
+    if max_dist_nm < 0.0 {
+        return None;
+    }
+    let (Some(a_bb), Some(b_bb)) = (a.bbox(), b.bbox()) else {
+        return None;
+    };
+    let a_exp = expand_rect_by_nm(a_bb, max_dist_nm);
+    if !a_exp.intersects(b_bb) {
+        return None;
+    }
+    if b.contains_point(a0) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: a0,
+            point_b: a0,
+        });
+    }
+    if a.contains_point(b0) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: b0,
+            point_b: b0,
+        });
+    }
+
+    let b_exp = expand_rect_by_nm(b_bb, max_dist_nm);
+    let overlap = Rect {
+        min: Point::new(a_exp.min.x.max(b_exp.min.x), a_exp.min.y.max(b_exp.min.y)),
+        max: Point::new(a_exp.max.x.min(b_exp.max.x), a_exp.max.y.min(b_exp.max.y)),
+    };
+
+    let mut best: Option<(ClosestPoints, usize, usize)> = None;
+    let a_drives = a.polygon().vertices.len() <= b.polygon().vertices.len();
+    let both_unindexed = !a.is_indexed() && !b.is_indexed();
+
+    let mut consider = |ia: usize, ea: Segment, ib: usize, eb: Segment| -> ControlFlow<()> {
+        let cand = segment_to_segment_closest_nm(ea, eb);
+        if cand.distance_nm <= max_dist_nm {
+            let better = match best {
+                None => true,
+                Some((cur, cur_ia, cur_ib)) => {
+                    cand.distance_nm < cur.distance_nm
+                        || (cand.distance_nm == cur.distance_nm && (ia, ib) < (cur_ia, cur_ib))
+                }
+            };
+            if better {
+                best = Some((cand, ia, ib));
+                if both_unindexed && a_drives && cand.distance_nm == 0.0 {
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    };
+
+    if a_drives {
+        let _ = a.query_edge_indices_while(overlap, |ia, ea| {
+            let q = expand_rect_by_nm(ea.bbox(), max_dist_nm);
+            b.query_edge_indices_while(q, |ib, eb| consider(ia, ea, ib, eb))
+        });
+    } else {
+        let _ = b.query_edge_indices_while(overlap, |ib, eb| {
+            let q = expand_rect_by_nm(eb.bbox(), max_dist_nm);
+            a.query_edge_indices_while(q, |ia, ea| consider(ia, ea, ib, eb))
+        });
+    }
+
+    best.map(|(cp, _, _)| cp)
+}
+
+/// Returns `true` iff filled [`IndexedPolygon`]s `a` and `b` lie within `max_dist_nm`
+/// (filled-region distance `<= max_dist_nm`), breaking immediately on the first contact.
+///
+/// Keyhole-seam safe via [`IndexedPolygon::contains_point`] plus dual-BVH edge proximity.
+pub fn indexed_polygons_within_distance_nm(
+    a: &IndexedPolygon<'_>,
+    b: &IndexedPolygon<'_>,
+    max_dist_nm: f64,
+) -> bool {
+    let (Some(&a0), Some(&b0)) = (a.polygon().vertices.first(), b.polygon().vertices.first())
+    else {
+        return false;
+    };
+    if max_dist_nm < 0.0 {
+        return false;
+    }
+    let (Some(a_bb), Some(b_bb)) = (a.bbox(), b.bbox()) else {
+        return false;
+    };
+    let a_exp = expand_rect_by_nm(a_bb, max_dist_nm);
+    if !a_exp.intersects(b_bb) {
+        return false;
+    }
+    if b.contains_point(a0) || a.contains_point(b0) {
+        return true;
+    }
+
+    let b_exp = expand_rect_by_nm(b_bb, max_dist_nm);
+    let overlap = Rect {
+        min: Point::new(a_exp.min.x.max(b_exp.min.x), a_exp.min.y.max(b_exp.min.y)),
+        max: Point::new(a_exp.max.x.min(b_exp.max.x), a_exp.max.y.min(b_exp.max.y)),
+    };
+    let (small, large) = if a.polygon().vertices.len() <= b.polygon().vertices.len() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    small
+        .query_edges_while(overlap, |es| {
+            let q = expand_rect_by_nm(es.bbox(), max_dist_nm);
+            large.query_edges_while(q, |el| {
+                if segment_to_segment_distance_nm(es, el) <= max_dist_nm {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+        })
+        .is_break()
 }

@@ -893,8 +893,8 @@ fn brute_force_check_connectivity(
 ) -> Vec<NetConnectivity> {
     use pcb_core::distance::{
         pad_to_pad_distance_nm, point_to_pad_distance_nm, point_to_polygon_distance_nm,
-        point_to_segment_distance_nm, segment_to_pad_distance_nm, segment_to_polygon_distance_nm,
-        segment_to_segment_distance_nm,
+        point_to_segment_distance_nm, polygon_to_polygon_distance_nm, segment_to_pad_distance_nm,
+        segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
     };
 
     const CONTACT_EPS_NM: f64 = 10.0;
@@ -1024,6 +1024,16 @@ fn brute_force_check_connectivity(
                         <= va.diameter.half_f64() + CONTACT_EPS_NM
                 {
                     union(&mut parent, v_off + i, z_off + zi);
+                }
+            }
+        }
+
+        for (zi, &(layer_a, poly_a)) in zone_polys.iter().enumerate() {
+            for (zj, &(layer_b, poly_b)) in zone_polys.iter().enumerate().skip(zi + 1) {
+                if layer_a == layer_b
+                    && polygon_to_polygon_distance_nm(poly_a, poly_b) <= CONTACT_EPS_NM
+                {
+                    union(&mut parent, z_off + zi, z_off + zj);
                 }
             }
         }
@@ -3218,4 +3228,224 @@ fn indexed_zone_helpers_catch_keepouts_board_edge_and_clearances() {
         ViolationKind::Clearance { item_a, item_b, .. }
             if item_a.starts_with("zone#0") && item_b.starts_with("zone#1")
     )));
+}
+
+#[test]
+fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
+    let make_circle = |cx: f64, cy: f64, r: f64, n: usize| -> Polygon {
+        let verts = (0..n)
+            .map(|i| {
+                let theta = std::f64::consts::TAU * (i as f64) / (n as f64);
+                Point::mm(cx + r * theta.cos(), cy + r * theta.sin())
+            })
+            .collect();
+        Polygon::new(verts)
+    };
+
+    let mut b = Board::builder("zone_contact", Rect::from_mm(0.0, 0.0, 100.0, 100.0)).layers(2);
+    let n_overlap = b.add_net("OVERLAP_POURS");
+    let n_teardrop = b.add_net("TEARDROP_BRIDGE");
+    let n_islands = b.add_net("MULTI_ISLAND");
+    let n_void = b.add_net("VOID_ISOLATED");
+    let n_diff_layer = b.add_net("DIFF_LAYER");
+
+    // 1. Overlapping pours on TOP connecting P1 and P2.
+    b.add_smd_circle_pad(
+        "O1",
+        Point::mm(5.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_overlap),
+    );
+    b.add_smd_circle_pad(
+        "O2",
+        Point::mm(19.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_overlap),
+    );
+
+    // 2. Teardrop-to-pour bridge within 10 nm contact tolerance (exact 8 nm gap).
+    b.add_smd_circle_pad(
+        "T1",
+        Point::mm(5.0, 25.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_teardrop),
+    );
+    b.add_smd_circle_pad(
+        "T2",
+        Point::mm(19.0, 25.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_teardrop),
+    );
+
+    // 3. Multi-island same-FilledZone overlapping polygons connecting I1 and I2.
+    b.add_smd_circle_pad(
+        "I1",
+        Point::mm(5.0, 40.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_islands),
+    );
+    b.add_smd_circle_pad(
+        "I2",
+        Point::mm(19.0, 40.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_islands),
+    );
+
+    // 4. 64+-vertex keyhole-seam annulus with non-touching island inside interior void.
+    b.add_smd_circle_pad(
+        "V_OUTER",
+        Point::mm(45.0, 60.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_void),
+    );
+    b.add_smd_circle_pad(
+        "V_INNER",
+        Point::mm(60.0, 60.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_void),
+    );
+
+    // 5. Overlapping pours on different layers (TOP vs BOTTOM) must stay disconnected.
+    b.add_smd_circle_pad(
+        "D1",
+        Point::mm(5.0, 80.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_diff_layer),
+    );
+    b.add_smd_circle_pad(
+        "D2",
+        Point::mm(19.0, 80.0),
+        Nm::from_mm(1.0),
+        LayerId::BOTTOM,
+        Some(n_diff_layer),
+    );
+
+    let board = b.build();
+
+    // Keyhole-seam annulus centered at (60, 60), outer R=18mm (48 verts), inner void R=8mm (32 verts).
+    let outer = make_circle(60.0, 60.0, 18.0, 48);
+    let mut inner = make_circle(60.0, 60.0, 8.0, 32);
+    inner.vertices.reverse();
+    let mut keyhole_verts = Vec::with_capacity(outer.vertices.len() + inner.vertices.len() + 2);
+    keyhole_verts.extend_from_slice(&outer.vertices);
+    keyhole_verts.push(outer.vertices[0]);
+    keyhole_verts.extend_from_slice(&inner.vertices);
+    keyhole_verts.push(inner.vertices[0]);
+    let keyhole_annulus = Polygon::new(keyhole_verts);
+    assert!(keyhole_annulus.vertices.len() >= 64);
+    let void_island = Polygon::from_rect(Rect::from_mm(57.0, 57.0, 63.0, 63.0));
+
+    let sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![
+            // Net 1: two separate FilledZones overlapping at x=11..13.
+            FilledZone {
+                net: n_overlap,
+                layer: LayerId::TOP,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 8.0, 13.0, 12.0))],
+            },
+            FilledZone {
+                net: n_overlap,
+                layer: LayerId::TOP,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(11.0, 8.0, 20.0, 12.0))],
+            },
+            // Net 2: teardrop triangle ending 8 nm from pour (<= 10 nm CONTACT_EPS_NM).
+            FilledZone {
+                net: n_teardrop,
+                layer: LayerId::TOP,
+                clearance: None,
+                polygons: vec![Polygon::new(vec![
+                    Point::mm(4.5, 24.0),
+                    Point::nm(10_000_000, 25_000_000),
+                    Point::mm(4.5, 26.0),
+                ])],
+            },
+            FilledZone {
+                net: n_teardrop,
+                layer: LayerId::TOP,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect {
+                    min: Point::nm(10_000_008, 23_000_000),
+                    max: Point::mm(20.0, 27.0),
+                })],
+            },
+            // Net 3: single FilledZone with two overlapping island polygons.
+            FilledZone {
+                net: n_islands,
+                layer: LayerId::TOP,
+                clearance: None,
+                polygons: vec![
+                    Polygon::from_rect(Rect::from_mm(4.0, 38.0, 13.0, 42.0)),
+                    Polygon::from_rect(Rect::from_mm(12.0, 38.0, 20.0, 42.0)),
+                ],
+            },
+            // Net 4: 82-vertex keyhole-seam annulus + isolated island inside its void.
+            FilledZone {
+                net: n_void,
+                layer: LayerId::TOP,
+                clearance: None,
+                polygons: vec![keyhole_annulus, void_island],
+            },
+            // Net 5: overlapping xy regions on different layers (TOP vs BOTTOM).
+            FilledZone {
+                net: n_diff_layer,
+                layer: LayerId::TOP,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 78.0, 14.0, 82.0))],
+            },
+            FilledZone {
+                net: n_diff_layer,
+                layer: LayerId::BOTTOM,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(10.0, 78.0, 20.0, 82.0))],
+            },
+        ],
+    };
+
+    let report = check_drc(&board, &sol);
+    let expected = brute_force_check_drc(&board, &sol);
+    assert_eq!(
+        report, expected,
+        "Zone-to-Zone connectivity oracle parity mismatch"
+    );
+
+    let conn = pcb_drc::connectivity::check_connectivity(&board, &sol);
+    let expected_conn = brute_force_check_connectivity(&board, &sol);
+    assert_eq!(conn.len(), expected_conn.len());
+    for (got, exp) in conn.iter().zip(&expected_conn) {
+        assert_eq!(got.net, exp.net);
+        assert_eq!(got.component_count, exp.component_count);
+        assert_eq!(got.missing_links, exp.missing_links);
+    }
+
+    let is_conn = |net: NetId| conn.iter().find(|c| c.net == net).unwrap().is_connected();
+    assert!(is_conn(n_overlap), "overlapping pours must connect");
+    assert!(
+        is_conn(n_teardrop),
+        "teardrop within 10 nm of pour must connect"
+    );
+    assert!(
+        is_conn(n_islands),
+        "overlapping islands in same FilledZone must connect"
+    );
+    assert!(
+        !is_conn(n_void),
+        "island inside keyhole-seam void must stay isolated"
+    );
+    assert!(
+        !is_conn(n_diff_layer),
+        "pours on different layers must stay isolated"
+    );
 }

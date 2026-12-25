@@ -4,6 +4,7 @@ pub mod geom;
 pub mod ids;
 pub mod router;
 pub mod solution;
+pub mod spatial;
 pub mod units;
 
 pub use board::{
