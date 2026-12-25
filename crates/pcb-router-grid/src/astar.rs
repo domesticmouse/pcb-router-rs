@@ -197,9 +197,9 @@ impl<'a> GridEngine<'a> {
 
             for (ni, &net_id) in net_order.iter().enumerate() {
                 let rule_idx = self.rule_index_for_net(net_id);
-                let is_wide_or_hv = self.is_wide_or_hv_rule(rule_idx);
-                if is_wide_or_hv {
-                    self.apply_wide_net_deltas(&routes, ni, rule_idx);
+                let exceeds_base = self.exceeds_base_rule(rule_idx);
+                if exceeds_base {
+                    self.apply_annular_net_deltas(&routes, ni, rule_idx);
                 }
 
                 let needs_route = match &routes[ni] {
@@ -207,8 +207,8 @@ impl<'a> GridEngine<'a> {
                     Some(existing) => self.has_conflict(existing),
                 };
                 if !needs_route {
-                    if is_wide_or_hv {
-                        self.rollback_wide_net_deltas();
+                    if exceeds_base {
+                        self.rollback_annular_net_deltas();
                     }
                     continue;
                 }
@@ -219,16 +219,16 @@ impl<'a> GridEngine<'a> {
                 }
 
                 let routed_res = self.route_net(net_id, present_penalty);
-                if is_wide_or_hv {
-                    self.rollback_wide_net_deltas();
+                if exceeds_base {
+                    self.rollback_annular_net_deltas();
                 }
                 let routed = routed_res?;
                 self.stamp_net(&routed, 1);
                 routes[ni] = Some(routed);
             }
 
-            // Check convergence across all nets (cells and diagonal edges), temporarily
-            // applying outer annular deltas for wide/HV nets so wide-vs-wide and HV conflicts
+            // Check convergence across all nets (cells, stubs, and diagonal edges), temporarily
+            // applying outer annular deltas for nets exceeding the base rule so all conflicts
             // are detected and escalate PathFinder history symmetrically.
             self.congested_cells.clear();
             self.congested_diag.clear();
@@ -237,12 +237,17 @@ impl<'a> GridEngine<'a> {
                 let Some(rule_idx) = routes[slot].as_ref().map(|r| r.rule_idx) else {
                     continue;
                 };
-                let is_wide_or_hv = self.is_wide_or_hv_rule(rule_idx);
-                if is_wide_or_hv {
-                    self.apply_wide_net_deltas(&routes, slot, rule_idx);
+                let exceeds_base = self.exceeds_base_rule(rule_idx);
+                if exceeds_base {
+                    self.apply_annular_net_deltas(&routes, slot, rule_idx);
                 }
                 if let Some(route) = &routes[slot] {
                     for &idx in &route.track_cells {
+                        if self.occ_track[idx] > 1 {
+                            self.congested_cells.push(idx as u32);
+                        }
+                    }
+                    for &idx in &route.stub_check_cells {
                         if self.occ_track[idx] > 1 {
                             self.congested_cells.push(idx as u32);
                         }
@@ -266,8 +271,8 @@ impl<'a> GridEngine<'a> {
                         }
                     }
                 }
-                if is_wide_or_hv {
-                    self.rollback_wide_net_deltas();
+                if exceeds_base {
+                    self.rollback_annular_net_deltas();
                 }
             }
 
@@ -311,38 +316,31 @@ impl<'a> GridEngine<'a> {
         present_penalty: u32,
     ) -> Result<NetRoute, RouteError> {
         let rule_idx = self.rule_index_for_net(net_id);
+        let empty_route = || NetRoute {
+            net_id,
+            rule_idx,
+            paths: Vec::new(),
+            track_cells: Vec::new(),
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: Vec::new(),
+            stub_check_cells: Vec::new(),
+        };
         let pad_indices: Vec<usize> = self.pad_obstacles.pad_indices(net_id).to_vec();
         let pads: Vec<&'a Pad> = pad_indices
             .iter()
             .map(|&idx| &self.board.pads[idx])
             .collect();
         if pads.len() < 2 {
-            return Ok(NetRoute {
-                net_id,
-                rule_idx,
-                paths: Vec::new(),
-                track_cells: Vec::new(),
-                diag_slash_cells: Vec::new(),
-                diag_bslash_cells: Vec::new(),
-                vias: Vec::new(),
-                pad_entries: Vec::new(),
-            });
+            return Ok(empty_route());
         }
 
         // Pre-group directly touching same-net pads into initial connected components
         // using the exact same shared-layer + 10 nm contact rule as `pcb_drc::connectivity`.
         let components = group_touching_pads(&pads, &self.board.layers);
         if components.len() < 2 {
-            return Ok(NetRoute {
-                net_id,
-                rule_idx,
-                paths: Vec::new(),
-                track_cells: Vec::new(),
-                diag_slash_cells: Vec::new(),
-                diag_bslash_cells: Vec::new(),
-                vias: Vec::new(),
-                pad_entries: Vec::new(),
-            });
+            return Ok(empty_route());
         }
 
         let neckdown_track_mask = self
@@ -511,6 +509,9 @@ impl<'a> GridEngine<'a> {
         vias.sort_unstable();
         vias.dedup();
 
+        let (stub_segments, stub_check_cells) =
+            self.compute_contact_only_stubs(net_id, active_w, &paths, &vias, &pad_entries);
+
         Ok(NetRoute {
             net_id,
             rule_idx,
@@ -519,7 +520,8 @@ impl<'a> GridEngine<'a> {
             diag_slash_cells,
             diag_bslash_cells,
             vias,
-            pad_entries,
+            stub_segments,
+            stub_check_cells,
         })
     }
 
@@ -563,9 +565,9 @@ impl<'a> GridEngine<'a> {
     /// Three-tier legal pad entry resolver for a single pad:
     /// 1. **Tier 1:** Unblocked grid cells directly achieving **Electrical Contact** with the pad
     ///    copper (preferring cells strictly on/inside the pad copper before track-endcap reach).
-    /// 2. **Tier 2 (only if Tier 1 is empty on that layer):** Unblocked grid cells within 2 grid
-    ///    pitches whose straight stub `pt -> pad.position` passes exact clearance checks against
-    ///    board edges, `tracks`-blocking **Keepouts**, and foreign pads.
+    /// 2. **Tier 2 (only if Tier 1 is empty on that layer):** Nearest clear unblocked grid cells
+    ///    within 2 grid pitches whose straight stub `pt -> pad.position` passes exact clearance
+    ///    checks against board edges, `tracks`-blocking **Keepouts**, and foreign pads.
     /// 3. **Tier 3 (only if Tiers 1 & 2 are empty across all layers of the pad):** Nearest snapped
     ///    cell `(gx, gy, l)` marked `is_tier3 = true` to preserve routability on pinched or
     ///    overhanging pads (ADR-0001).
@@ -580,13 +582,14 @@ impl<'a> GridEngine<'a> {
     ) {
         let pad = &self.board.pads[pad_idx];
         let active_half_t = active_w.half_f64();
-        let half_v = self.board.rules.via_diameter.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + active_half_t;
+        let pitch_f = self.geom.pitch as f64;
         let (gx, gy) = self.snap_point(pad.position);
         let (t1_x0, t1_x1, t1_y0, t1_y1) = self.geom.bbox_cell_range(pad.bbox(), active_half_t);
 
         let start_len = out.len();
-        let mut tier1b_buf: Vec<ResolvedPadEntry> = Vec::new();
+        let mut tier1_endcap_entries: Vec<ResolvedPadEntry> = Vec::new();
+        let mut tier2_candidates: Vec<(f64, usize)> = Vec::new();
 
         for l in 0..self.geom.nl {
             let lid = self.board.layers[l as usize].id;
@@ -594,7 +597,7 @@ impl<'a> GridEngine<'a> {
                 continue;
             }
             let layer_start = out.len();
-            tier1b_buf.clear();
+            tier1_endcap_entries.clear();
 
             for y in t1_y0..=t1_y1 {
                 for x in t1_x0..=t1_x1 {
@@ -612,35 +615,40 @@ impl<'a> GridEngine<'a> {
                         out.push(ResolvedPadEntry {
                             pad_idx,
                             cell_idx,
+                            is_tier1a: true,
                             is_tier3: false,
                         });
                     } else if d <= active_half_t
-                        && (d <= half_v
-                            || self.is_stub_clear(
-                                Segment::new(pt, pad.position),
-                                l,
-                                net_id,
-                                active_w,
-                                active_clr,
-                                edge_t,
-                            ))
+                        && self.is_stub_clear(
+                            Segment::new(pt, pad.position),
+                            l,
+                            net_id,
+                            active_w,
+                            active_clr,
+                            edge_t,
+                        )
                     {
-                        tier1b_buf.push(ResolvedPadEntry {
+                        tier1_endcap_entries.push(ResolvedPadEntry {
                             pad_idx,
                             cell_idx,
+                            is_tier1a: false,
                             is_tier3: false,
                         });
                     }
                 }
             }
-            if out.len() == layer_start && !tier1b_buf.is_empty() {
-                out.extend_from_slice(&tier1b_buf);
+            if out.len() == layer_start && !tier1_endcap_entries.is_empty() {
+                out.extend_from_slice(&tier1_endcap_entries);
             }
             if out.len() > layer_start {
                 continue;
             }
 
-            // Tier 2: unblocked grid cells within 2 grid pitches with verified clear straight stub.
+            // Tier 2: unblocked grid cells within 2 grid pitches with verified clear straight
+            // stub, restricted to the nearest clear ring (`<= min_dist + 0.5 * pitch`) so A*
+            // never picks a far 2-pitch corner when a shorter legal stub exists.
+            tier2_candidates.clear();
+            let mut min_dist = f64::INFINITY;
             for dy in -2..=2 {
                 for dx in -2..=2 {
                     let Some((nx, ny)) = self.offset_xy(gx, gy, dx, dy) else {
@@ -654,14 +662,24 @@ impl<'a> GridEngine<'a> {
                     {
                         continue;
                     }
-                    let seg = Segment::new(self.cell_point(nx, ny), pad.position);
+                    let pt = self.cell_point(nx, ny);
+                    let seg = Segment::new(pt, pad.position);
                     if self.is_stub_clear(seg, l, net_id, active_w, active_clr, edge_t) {
-                        out.push(ResolvedPadEntry {
-                            pad_idx,
-                            cell_idx,
-                            is_tier3: false,
-                        });
+                        let d = pt.distance_nm(pad.position);
+                        min_dist = min_dist.min(d);
+                        tier2_candidates.push((d, cell_idx));
                     }
+                }
+            }
+            let dist_cutoff = min_dist + 0.5 * pitch_f;
+            for &(d, cell_idx) in &tier2_candidates {
+                if d <= dist_cutoff {
+                    out.push(ResolvedPadEntry {
+                        pad_idx,
+                        cell_idx,
+                        is_tier1a: false,
+                        is_tier3: false,
+                    });
                 }
             }
         }
@@ -674,6 +692,7 @@ impl<'a> GridEngine<'a> {
                     out.push(ResolvedPadEntry {
                         pad_idx,
                         cell_idx: self.idx(gx, gy, l),
+                        is_tier1a: false,
                         is_tier3: true,
                     });
                 }
@@ -763,14 +782,25 @@ impl<'a> GridEngine<'a> {
             if self.seen_gen[src] == epoch {
                 continue;
             }
+            // Charge present occupancy and PathFinder history on the starting entry cell so
+            // reversed A* steers away from congested pad-entry cells onto adjacent free cells.
+            let occ = self.occ_track[src] as u32;
+            let src_g = if occ > 0 {
+                occ.saturating_mul(present_penalty)
+                    .saturating_add(self.history[src])
+            } else if self.history[src] > 0 {
+                self.history[src] / 4
+            } else {
+                0
+            };
             self.seen_gen[src] = epoch;
-            self.g_score[src] = 0;
+            self.g_score[src] = src_g;
             self.parent[src] = u32::MAX;
             let c = self.cell_of(src);
             let h = octile_dist_to_tree(c, tree_bboxes, ortho_cost, diag_cost, via_cost);
             self.heap.push(HeapItem {
-                f: h,
-                g: 0,
+                f: src_g.saturating_add(h),
+                g: src_g,
                 idx: src as u32,
                 dir: 8,
             });
@@ -1142,8 +1172,8 @@ mod tests {
     #[test]
     fn via_legality_refuses_tht_disallowed_smd_foreign_pad_and_same_net_halo() {
         // Isolate a single source cell on L0 by blocking its 8 planar neighbors in
-        // `static_track_blocked` so the ONLY possible A* transition to `(x, y, L1)` is an
-        // in-place vertical via directly from `sources`.
+        // `static_flags` (`STATIC_TRACK_BLOCKED`) so the ONLY possible A* transition to
+        // `(x, y, L1)` is an in-place vertical via directly from `sources`.
         let isolate_l0_cell = |engine: &mut GridEngine<'_>, x: u32, y: u32| {
             for &(dx, dy) in &DIRS {
                 if let Some((nx, ny)) = engine.offset_xy(x, y, dx, dy) {
@@ -1549,6 +1579,37 @@ mod tests {
             path.last().copied(),
             Some(engine.cell_of(real_goal)),
             "must reach real_goal and ignore cleared decoy"
+        );
+
+        // 4. Reversed A* must charge `occ_track[src]` / `history[src]` on initial `sources`
+        //    so PathFinder steers away from a congested closer entry cell (`c_near`) onto an
+        //    uncongested adjacent entry cell (`c_free`) of the same pad.
+        let c_near = engine.idx(12, 16, 0);
+        let c_free = engine.idx(11, 16, 0);
+        engine.occ_track[c_near] = 1;
+        engine.history[c_near] = 500;
+        let track_override = engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, gnd)
+            .expect("begin_net");
+        let steered = engine
+            .astar_search_to_tree(
+                &[c_near, c_free],
+                wrapped,
+                &wrap_bboxes[..nl],
+                &[],
+                board.rules.trace_width,
+                track_override.as_deref(),
+                400,
+            )
+            .expect("steered search must succeed");
+        engine.pad_obstacles.end_net(engine.geom, &board, gnd);
+        engine.occ_track[c_near] = 0;
+        engine.history[c_near] = 0;
+        assert_eq!(
+            steered.first().copied(),
+            Some(engine.cell_of(c_free)),
+            "reversed A* must depart from uncongested c_free instead of congested closer c_near"
         );
     }
 }

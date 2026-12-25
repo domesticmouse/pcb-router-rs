@@ -1157,12 +1157,12 @@ impl BoardBuilder {
         )
     }
 
-    /// Add a rectangular keepout zone disallowing tracks, vias, and copper pours.
+    /// Add a rectangular keepout disallowing tracks, vias, and copper pours.
     pub fn add_keepout(&mut self, name: impl Into<String>, rect: Rect, layers: LayerSet) {
         self.add_keepout_with_restrictions(name, rect, layers, KeepoutRestrictions::ALL);
     }
 
-    /// Add a rectangular keepout zone with explicit per-feature restriction flags.
+    /// Add a rectangular keepout with explicit per-feature restriction flags.
     pub fn add_keepout_with_restrictions(
         &mut self,
         name: impl Into<String>,
@@ -1179,7 +1179,7 @@ impl BoardBuilder {
         });
     }
 
-    /// Add a polygonal keepout zone disallowing tracks, vias, and copper pours.
+    /// Add a polygonal keepout disallowing tracks, vias, and copper pours.
     pub fn add_polygon_keepout(
         &mut self,
         name: impl Into<String>,
@@ -1189,7 +1189,7 @@ impl BoardBuilder {
         self.add_polygon_keepout_with_restrictions(name, poly, layers, KeepoutRestrictions::ALL);
     }
 
-    /// Add a polygonal keepout zone with explicit per-feature restriction flags.
+    /// Add a polygonal keepout with explicit per-feature restriction flags.
     pub fn add_polygon_keepout_with_restrictions(
         &mut self,
         name: impl Into<String>,

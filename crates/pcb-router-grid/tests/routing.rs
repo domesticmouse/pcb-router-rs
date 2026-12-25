@@ -1496,3 +1496,146 @@ fn three_tier_pad_entry_avoids_foreign_pad_and_keepout_stubs_and_handles_tier3_e
         out2.drc.violations
     );
 }
+
+#[test]
+fn tier2_stub_occupancy_blocks_foreign_crossing_and_collinear_tier1_emits_zero_stubs() {
+    let router = GridRouter::new(GridConfig {
+        pitch: Nm::from_mm(0.25),
+        ..Default::default()
+    });
+
+    // Part 1: Multi-pitch Tier-2 stub occupancy stamping.
+    // Tiny off-grid pad `P0` at (5.125, 5.125) has nearby keepouts blocking 1-pitch cells
+    // around (5.0, 5.0)/(5.25, 5.0)/(5.0, 5.25)/(5.25, 5.25), forcing a multi-pitch Tier-2
+    // stub toward (5.75, 5.75) that crosses near (5.50, 5.50). A foreign net `CROSS` placed
+    // so its straight line crosses right through (5.50, 5.50) must see the stamped stub halo
+    // and route around it with 0 DRC violations.
+    let mut b1 = Board::builder("tier2_stub_occ", Rect::from_mm(0.0, 0.0, 14.0, 12.0)).layers(1);
+    b1 = b1.rules(DesignRules {
+        trace_width: Nm::from_mm(0.14),
+        clearance: Nm::from_mm(0.15),
+        ..Default::default()
+    });
+    let sig = b1.add_net("SIG");
+    let cross = b1.add_net("CROSS");
+    b1.add_smd_circle_pad(
+        "P0",
+        Point::mm(5.125, 5.125),
+        Nm::from_mm(0.10),
+        LayerId(0),
+        Some(sig),
+    );
+    b1.add_smd_circle_pad(
+        "P1",
+        Point::mm(9.0, 9.0),
+        Nm::from_mm(0.50),
+        LayerId(0),
+        Some(sig),
+    );
+    // Keepout blocks (5.0, 5.0), (5.0, 5.25), (5.25, 5.0), (5.25, 5.25) while leaving the
+    // diagonal corridor toward (5.50, 5.50) / (5.75, 5.75) clear for `P0`'s stub.
+    b1.add_keepout(
+        "KO_W",
+        Rect::from_mm(4.70, 4.70, 5.02, 5.45),
+        LayerSet::Single(LayerId(0)),
+    );
+    b1.add_keepout(
+        "KO_S",
+        Rect::from_mm(4.70, 4.70, 5.45, 5.02),
+        LayerSet::Single(LayerId(0)),
+    );
+    b1.add_keepout(
+        "KO_NE_PIN",
+        Rect::from_mm(5.23, 5.23, 5.27, 5.27),
+        LayerSet::Single(LayerId(0)),
+    );
+    // Foreign net whose shortest path goes directly through (5.50, 5.50).
+    b1.add_smd_circle_pad(
+        "C_A",
+        Point::mm(5.50, 2.0),
+        Nm::from_mm(0.50),
+        LayerId(0),
+        Some(cross),
+    );
+    b1.add_smd_circle_pad(
+        "C_B",
+        Point::mm(5.50, 9.0),
+        Nm::from_mm(0.50),
+        LayerId(0),
+        Some(cross),
+    );
+    let board1 = b1.build();
+    let out1 = run_scenario(
+        &router,
+        &Scenario {
+            id: "tier2_stub_occ",
+            description: "Tier-2 stub occupancy prevents foreign net short across stub midpoint",
+            board: board1,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out1.error.is_none(), "route error: {:?}", out1.error);
+    assert!(
+        out1.drc.is_clean(),
+        "foreign net must respect stamped Tier-2 stub halo with 0 DRC violations, got: {:?}",
+        out1.drc.violations
+    );
+
+    // Part 2: Collinear-merged track passing through an off-grid Tier-1 pad's cell on a
+    // 0-step short-circuit must NOT emit a redundant stub to `pad.position`.
+    let mut b2 = Board::builder(
+        "collinear_tier1_zero_stub",
+        Rect::from_mm(0.0, 0.0, 14.0, 10.0),
+    )
+    .layers(1);
+    let bus = b2.add_net("BUS");
+    let p_mid_offgrid = Point::mm(6.05, 5.05);
+    b2.add_smd_circle_pad(
+        "B_LEFT",
+        Point::mm(2.0, 5.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(bus),
+    );
+    b2.add_smd_circle_pad(
+        "B_RIGHT",
+        Point::mm(10.0, 5.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(bus),
+    );
+    b2.add_smd_circle_pad(
+        "B_MID",
+        p_mid_offgrid,
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(bus),
+    );
+    let board2 = b2.build();
+    let routed2 = router
+        .route(&board2)
+        .expect("collinear 3-pin net must route cleanly");
+    assert!(
+        !routed2
+            .solution
+            .tracks
+            .iter()
+            .any(|t| t.start == p_mid_offgrid || t.end == p_mid_offgrid),
+        "collinear-merged track crossing Tier-1 pad must emit 0 redundant stubs: {:?}",
+        routed2.solution.tracks
+    );
+    let out2 = run_scenario(
+        &router,
+        &Scenario {
+            id: "collinear_tier1_zero_stub",
+            description: "collinear-merged track through Tier-1 off-grid pad emits 0 stubs",
+            board: board2,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(
+        out2.drc.is_clean(),
+        "expected 0 DRC violations, got: {:?}",
+        out2.drc.violations
+    );
+}
