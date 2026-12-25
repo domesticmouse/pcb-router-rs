@@ -327,7 +327,7 @@ pub fn parse_kicad_pcb_str(
         let Some(net) = net_registry.resolve_expr(find_child_in(via, "net")) else {
             continue;
         };
-        let (start_layer, end_layer) = parse_via_layers(via, &layer_map, layers.len());
+        let (start_layer, end_layer) = parse_via_layers(via, &layer_map, &layers);
         raw_vias.push(RawVia {
             net,
             pos: (vx, vy),
@@ -935,10 +935,10 @@ fn parse_zone_layers(
 fn parse_via_layers(
     via: &[SExpr],
     layer_map: &HashMap<String, LayerId>,
-    total_layers: usize,
+    layers: &[Layer],
 ) -> (LayerId, LayerId) {
-    let default_lo = LayerId::TOP;
-    let default_hi = LayerId((total_layers.saturating_sub(1)) as u8);
+    let default_lo = layers.first().map(|l| l.id).unwrap_or(LayerId::TOP);
+    let default_hi = layers.last().map(|l| l.id).unwrap_or(default_lo);
     if let Some(layers_expr) = find_child_in(via, "layers") {
         let l1 = layers_expr
             .get(1)
@@ -2430,5 +2430,35 @@ mod tests {
             parse_kicad_pcb_str(chained_edge_pcb, None, &KicadLoadOptions::default()).unwrap();
         assert_eq!(chained.board.outline.width(), Nm::from_mm(20.0));
         assert_eq!(chained.board.outline.height(), Nm::from_mm(10.0));
+    }
+
+    #[test]
+    fn via_layers_default_to_stackup_outer_layers_on_four_layer_board() {
+        let pcb = r#"
+        (kicad_pcb (version 20240108) (generator pcbnew)
+          (layers
+            (0 "F.Cu" signal)
+            (1 "In1.Cu" signal)
+            (2 "In2.Cu" signal)
+            (31 "B.Cu" signal)
+            (44 "Edge.Cuts" user)
+          )
+          (net 0 "")
+          (net 1 "SIG")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (via (at 5 5) (size 0.6) (drill 0.3) (net 1))
+          (via (at 10 5) (size 0.6) (drill 0.3) (layers "B.Cu" "In1.Cu") (net 1))
+        )
+        "#;
+        let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+        assert_eq!(loaded.board.top_layer(), Some(LayerId(0)));
+        assert_eq!(loaded.board.bottom_layer(), Some(LayerId(3)));
+        assert_eq!(loaded.reference.vias.len(), 2);
+        // Via without (layers ...) defaults to full stackup F.Cu..=B.Cu (L0..=L3).
+        assert_eq!(loaded.reference.vias[0].start_layer, LayerId(0));
+        assert_eq!(loaded.reference.vias[0].end_layer, LayerId(3));
+        // Explicit reversed layers normalize to (min, max) = L1..=L3.
+        assert_eq!(loaded.reference.vias[1].start_layer, LayerId(1));
+        assert_eq!(loaded.reference.vias[1].end_layer, LayerId(3));
     }
 }

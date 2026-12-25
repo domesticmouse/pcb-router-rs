@@ -5,6 +5,26 @@ use pcb_core::{
 };
 use pcb_drc::DrcReport;
 
+/// Policy controlling when pad name labels are rendered in SVG output.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PadLabelMode {
+    /// Draw pad labels only when the board has at most `max_pads` pads.
+    Auto {
+        /// Maximum pad count for which labels are drawn automatically.
+        max_pads: usize,
+    },
+    /// Always draw pad labels regardless of pad count.
+    Always,
+    /// Never draw pad labels.
+    Never,
+}
+
+impl Default for PadLabelMode {
+    fn default() -> Self {
+        Self::Auto { max_pads: 64 }
+    }
+}
+
 /// Configuration options for SVG rendering.
 #[derive(Clone, Debug)]
 pub struct SvgOptions {
@@ -16,8 +36,8 @@ pub struct SvgOptions {
     pub margin_mm: f64,
     /// Draw a subtle 1 mm reference grid inside the board outline.
     pub show_grid: bool,
-    /// Draw pad labels (automatically hidden on very dense boards unless forced).
-    pub show_pad_labels: bool,
+    /// Policy controlling whether pad labels are rendered.
+    pub pad_labels: PadLabelMode,
     /// Optional header title shown in the top banner.
     pub title: Option<String>,
 }
@@ -29,21 +49,46 @@ impl Default for SvgOptions {
             max_board_px: Some(1200.0),
             margin_mm: 2.0,
             show_grid: true,
-            show_pad_labels: true,
+            pad_labels: PadLabelMode::default(),
             title: None,
         }
     }
 }
 
-/// Default KiCad-inspired layer palette.
-pub fn layer_color(layer: LayerId) -> &'static str {
-    match layer.0 % 6 {
-        0 => "#ef4444", // F.Cu (red)
-        1 => "#3b82f6", // B.Cu (blue)
-        2 => "#eab308", // In1.Cu (amber)
-        3 => "#a855f7", // In2.Cu (purple)
-        4 => "#14b8a6", // In3.Cu (teal)
-        _ => "#ec4899", // In4.Cu (pink)
+/// Default color for the top copper layer (`F.Cu`, stackup index `0`).
+pub const LAYER_COLOR_TOP: &str = "#ef4444";
+/// Default color for the bottom copper layer (`B.Cu`, last stackup index on `>= 2` layers).
+pub const LAYER_COLOR_BOTTOM: &str = "#3b82f6";
+/// Repeating KiCad-inspired palette for inner copper layers (`In1.Cu`, `In2.Cu`, ...).
+pub const LAYER_COLOR_INNER: [&str; 4] = ["#eab308", "#a855f7", "#14b8a6", "#ec4899"];
+/// Fallback color for layers not present in the board stackup.
+pub const LAYER_COLOR_UNKNOWN: &str = "#94a3b8";
+
+/// Return the KiCad-inspired color for a copper layer at stackup `index` out of `count` layers.
+///
+/// - Top layer (`index == 0`): [`LAYER_COLOR_TOP`] (red)
+/// - Bottom layer (`count >= 2 && index == count - 1`): [`LAYER_COLOR_BOTTOM`] (blue)
+/// - Inner layers (`1..count - 1`): cycles through [`LAYER_COLOR_INNER`] (amber, purple, teal, pink)
+/// - Out-of-range (`count == 0 || index >= count`): [`LAYER_COLOR_UNKNOWN`]
+pub fn stackup_layer_color(index: usize, count: usize) -> &'static str {
+    if count == 0 || index >= count {
+        LAYER_COLOR_UNKNOWN
+    } else if index == 0 {
+        LAYER_COLOR_TOP
+    } else if count >= 2 && index == count - 1 {
+        LAYER_COLOR_BOTTOM
+    } else {
+        LAYER_COLOR_INNER[(index - 1) % LAYER_COLOR_INNER.len()]
+    }
+}
+
+/// Return the stackup-aware KiCad-inspired color for `layer` on `board`.
+///
+/// Falls back to [`LAYER_COLOR_UNKNOWN`] when `layer` is not part of `board.layers`.
+pub fn layer_color(board: &Board, layer: LayerId) -> &'static str {
+    match board.layers.iter().position(|l| l.id == layer) {
+        Some(idx) => stackup_layer_color(idx, board.layers.len()),
+        None => LAYER_COLOR_UNKNOWN,
     }
 }
 
@@ -181,9 +226,19 @@ pub fn render_svg(
     let bw = w_mm * scale;
     let bh = h_mm * scale;
 
+    let outline_pts = board
+        .outline_polygon
+        .as_ref()
+        .map(|poly| format_polygon_points(&poly.vertices, &map_pt));
+    if let Some(pts) = &outline_pts {
+        let _ = writeln!(
+            svg,
+            r#"  <defs><clipPath id="board-substrate-clip"><polygon points="{pts}"/></clipPath></defs>"#
+        );
+    }
+
     let _ = writeln!(svg, r#"  <g id="board-substrate">"#);
-    if let Some(poly) = &board.outline_polygon {
-        let pts = format_polygon_points(&poly.vertices, &map_pt);
+    if let Some(pts) = &outline_pts {
         let _ = writeln!(
             svg,
             r##"    <polygon points="{pts}" fill="#0d2219" stroke="#facc15" stroke-width="1.5"/>"##
@@ -204,9 +259,14 @@ pub fn render_svg(
         } else {
             1.0
         };
+        let clip_attr = if outline_pts.is_some() {
+            r#" clip-path="url(#board-substrate-clip)""#
+        } else {
+            ""
+        };
         let _ = writeln!(
             svg,
-            r##"    <g id="grid-1mm" stroke="#1f3b2e" stroke-width="0.6">"##
+            r##"    <g id="grid-1mm" stroke="#1f3b2e" stroke-width="0.6"{clip_attr}>"##
         );
         let x0 = (board.outline.min.x.as_mm() / step_mm).ceil() as i64;
         let x1 = (board.outline.max.x.as_mm() / step_mm).floor() as i64;
@@ -353,7 +413,7 @@ pub fn render_svg(
             if layer_zones.is_empty() {
                 continue;
             }
-            let color = layer_color(layer.id);
+            let color = layer_color(board, layer.id);
             let _ = writeln!(
                 svg,
                 r#"  <g id="zones-{}" fill="{color}" fill-opacity="0.20" stroke="{color}" stroke-opacity="0.45" stroke-width="0.6">"#,
@@ -381,7 +441,7 @@ pub fn render_svg(
     // Tracks grouped by copper layer (bottom-to-top so Top layer draws last/on top)
     if let Some(sol) = solution {
         for layer in board.layers.iter().rev() {
-            let color = layer_color(layer.id);
+            let color = layer_color(board, layer.id);
             let _ = writeln!(
                 svg,
                 r#"  <g id="tracks-{}" stroke="{color}" stroke-linecap="round" stroke-opacity="0.9">"#,
@@ -404,12 +464,16 @@ pub fn render_svg(
     }
 
     // Pads
-    let show_labels = options.show_pad_labels && board.pads.len() <= 64;
+    let show_labels = match options.pad_labels {
+        PadLabelMode::Auto { max_pads } => board.pads.len() <= max_pads,
+        PadLabelMode::Always => true,
+        PadLabelMode::Never => false,
+    };
     let _ = writeln!(svg, r#"  <g id="pads">"#);
     for pad in &board.pads {
         let (cx, cy) = map_pt(pad.position);
         let fill = match &pad.layers {
-            LayerSet::Single(l) => layer_color(*l),
+            LayerSet::Single(l) => layer_color(board, *l),
             LayerSet::All | LayerSet::Some(_) => "#d4a017",
         };
         let net_label = pad
@@ -647,5 +711,152 @@ mod tests {
         assert!(svg.contains(r#"id="tracks-F.Cu""#));
         assert!(svg.contains(r#"id="drc-violations""#));
         assert!(svg.contains("FAIL"));
+    }
+
+    #[test]
+    fn stackup_layer_colors_distinguish_two_and_four_layer_boards() {
+        let outline = Rect::from_mm(0.0, 0.0, 20.0, 10.0);
+
+        // 1-layer board: top only, out-of-range falls back to unknown.
+        assert_eq!(stackup_layer_color(0, 1), "#ef4444");
+        assert_eq!(stackup_layer_color(1, 1), "#94a3b8");
+        assert_eq!(stackup_layer_color(0, 0), "#94a3b8");
+
+        // 2-layer board: F.Cu red, B.Cu blue.
+        let two = Board::builder("two", outline).layers(2).build();
+        assert_eq!(layer_color(&two, LayerId(0)), "#ef4444");
+        assert_eq!(layer_color(&two, LayerId(1)), "#3b82f6");
+        assert_eq!(layer_color(&two, LayerId(9)), "#94a3b8");
+
+        // 4-layer board: F.Cu red, In1 amber, In2 purple, B.Cu blue (at L3).
+        let four = Board::builder("four", outline).layers(4).build();
+        assert_eq!(layer_color(&four, LayerId(0)), "#ef4444");
+        assert_eq!(layer_color(&four, LayerId(1)), "#eab308");
+        assert_eq!(layer_color(&four, LayerId(2)), "#a855f7");
+        assert_eq!(layer_color(&four, LayerId(3)), "#3b82f6");
+
+        // 7-layer board: inner layers cycle amber, purple, teal, pink, amber; bottom blue.
+        assert_eq!(stackup_layer_color(1, 7), "#eab308");
+        assert_eq!(stackup_layer_color(2, 7), "#a855f7");
+        assert_eq!(stackup_layer_color(3, 7), "#14b8a6");
+        assert_eq!(stackup_layer_color(4, 7), "#ec4899");
+        assert_eq!(stackup_layer_color(5, 7), "#eab308");
+        assert_eq!(stackup_layer_color(6, 7), "#3b82f6");
+
+        // Rendered SVG on 4-layer board colors B.Cu blue and In1.Cu amber (not B.Cu amber!).
+        let sol = RoutingSolution::new();
+        let svg4 = render_svg(&four, Some(&sol), None, None, &SvgOptions::default());
+        assert!(svg4.contains(r##"id="tracks-F.Cu" stroke="#ef4444""##));
+        assert!(svg4.contains(r##"id="tracks-In1.Cu" stroke="#eab308""##));
+        assert!(svg4.contains(r##"id="tracks-In2.Cu" stroke="#a855f7""##));
+        assert!(svg4.contains(r##"id="tracks-B.Cu" stroke="#3b82f6""##));
+
+        // Rendered SVG on 2-layer board colors F.Cu red and B.Cu blue.
+        let svg2 = render_svg(&two, Some(&sol), None, None, &SvgOptions::default());
+        assert!(svg2.contains(r##"id="tracks-F.Cu" stroke="#ef4444""##));
+        assert!(svg2.contains(r##"id="tracks-B.Cu" stroke="#3b82f6""##));
+    }
+
+    #[test]
+    fn reference_grid_clips_to_board_substrate_polygon() {
+        let rect_board = Board::builder("rect_board", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).build();
+        let rect_svg = render_svg(&rect_board, None, None, None, &SvgOptions::default());
+        assert!(!rect_svg.contains("<clipPath"));
+        assert!(!rect_svg.contains("clip-path="));
+        assert!(rect_svg.contains(r#"id="grid-1mm""#));
+
+        let l_poly = pcb_core::Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 5.0),
+            Point::mm(10.0, 5.0),
+            Point::mm(10.0, 10.0),
+            Point::mm(0.0, 10.0),
+        ]);
+        let l_board = Board::builder("l_board", Rect::from_mm(0.0, 0.0, 20.0, 10.0))
+            .outline_polygon(l_poly)
+            .build();
+        let l_svg = render_svg(&l_board, None, None, None, &SvgOptions::default());
+        assert!(l_svg.contains(r#"<defs><clipPath id="board-substrate-clip"><polygon points=""#));
+        assert!(l_svg.contains("</clipPath></defs>"));
+        assert!(
+            l_svg.contains(r##"id="grid-1mm" stroke="#1f3b2e" stroke-width="0.6" clip-path="url(#board-substrate-clip)""##),
+            "expected grid-1mm to reference #board-substrate-clip, got:\n{l_svg}"
+        );
+    }
+
+    #[test]
+    fn pad_label_mode_controls_pad_text_emission() {
+        assert_eq!(PadLabelMode::default(), PadLabelMode::Auto { max_pads: 64 });
+        assert_eq!(
+            SvgOptions::default().pad_labels,
+            PadLabelMode::Auto { max_pads: 64 }
+        );
+
+        let make_board = |pad_count: usize| {
+            let mut b = Board::builder("pads_test", Rect::from_mm(0.0, 0.0, 40.0, 40.0));
+            let n1 = b.add_net("N1");
+            for i in 0..pad_count {
+                let x = 2.0 + (i % 10) as f64 * 3.0;
+                let y = 2.0 + (i / 10) as f64 * 3.0;
+                b.add_smd_circle_pad(
+                    format!("PAD_{i}"),
+                    Point::mm(x, y),
+                    Nm::from_mm(1.0),
+                    LayerId::TOP,
+                    Some(n1),
+                );
+            }
+            b.build()
+        };
+
+        fn pads_group(svg: &str) -> &str {
+            let start = svg.find(r#"<g id="pads">"#).expect("missing pads group");
+            let rest = &svg[start..];
+            let end = rest.find("  </g>").expect("unclosed pads group");
+            &rest[..end]
+        }
+
+        // Auto boundary: 64 pads -> labels shown; 65 pads -> labels hidden.
+        let b64 = make_board(64);
+        let svg64 = render_svg(&b64, None, None, None, &SvgOptions::default());
+        assert!(pads_group(&svg64).contains(">PAD_0</text>"));
+        assert!(pads_group(&svg64).contains(">PAD_63</text>"));
+
+        let b65 = make_board(65);
+        let svg65_auto = render_svg(&b65, None, None, None, &SvgOptions::default());
+        assert!(!pads_group(&svg65_auto).contains("<text "));
+
+        // Always (>64 pads): labels shown even at 65 pads.
+        let opts_always = SvgOptions {
+            pad_labels: PadLabelMode::Always,
+            ..SvgOptions::default()
+        };
+        let svg65_always = render_svg(&b65, None, None, None, &opts_always);
+        assert!(pads_group(&svg65_always).contains(">PAD_0</text>"));
+        assert!(pads_group(&svg65_always).contains(">PAD_64</text>"));
+
+        // Never (<=64 pads): labels hidden even on a small 2-pad board.
+        let b2 = make_board(2);
+        let opts_never = SvgOptions {
+            pad_labels: PadLabelMode::Never,
+            ..SvgOptions::default()
+        };
+        let svg2_never = render_svg(&b2, None, None, None, &opts_never);
+        assert!(!pads_group(&svg2_never).contains("<text "));
+
+        // Custom Auto threshold: max_pads=1 hides labels on 2-pad board, max_pads=2 shows them.
+        let opts_auto_1 = SvgOptions {
+            pad_labels: PadLabelMode::Auto { max_pads: 1 },
+            ..SvgOptions::default()
+        };
+        assert!(!pads_group(&render_svg(&b2, None, None, None, &opts_auto_1)).contains("<text "));
+        let opts_auto_2 = SvgOptions {
+            pad_labels: PadLabelMode::Auto { max_pads: 2 },
+            ..SvgOptions::default()
+        };
+        assert!(
+            pads_group(&render_svg(&b2, None, None, None, &opts_auto_2)).contains(">PAD_1</text>")
+        );
     }
 }
