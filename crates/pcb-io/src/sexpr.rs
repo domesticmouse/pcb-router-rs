@@ -147,36 +147,40 @@ fn line_number(full: &str, rest: &str) -> usize {
         .count()
 }
 
-/// Advance `input` past ASCII whitespace and `#` line comments.
-fn skip_ws_and_comments(input: &mut &str) {
+/// Advance past ASCII whitespace and `#` line comments, returning the remaining slice.
+fn skip_ws_and_comments(mut input: &str) -> &str {
     loop {
         let _: Result<&str, ContextError> =
-            take_while(0.., |c: char| matches!(c, ' ' | '\t' | '\r' | '\n')).parse_next(input);
+            take_while(0.., |c: char| matches!(c, ' ' | '\t' | '\r' | '\n')).parse_next(&mut input);
         if input.starts_with('#') {
-            let _: Result<&str, ContextError> = take_till(0.., '\n').parse_next(input);
+            let _: Result<&str, ContextError> = take_till(0.., '\n').parse_next(&mut input);
         } else {
-            break;
+            return input;
         }
     }
 }
 
 /// Parse a double-quoted string starting at the opening `'"'`.
 ///
-/// Returns `Cow::Borrowed` when the string contains no escape sequences and
-/// `Cow::Owned` when escape sequences must be decoded.
-fn parse_quoted_string<'a>(full: &str, input: &mut &'a str) -> Result<Cow<'a, str>, SExprError> {
-    let start = *input;
-    let _ = any::<&str, ContextError>.parse_next(input);
+/// Returns `(decoded, rest)` where `decoded` is `Cow::Borrowed` when the string
+/// contains no escape sequences and `Cow::Owned` when escape sequences must be
+/// decoded.
+fn parse_quoted_string<'a>(
+    full: &str,
+    mut input: &'a str,
+) -> Result<(Cow<'a, str>, &'a str), SExprError> {
+    let start = input;
+    let _ = any::<&str, ContextError>.parse_next(&mut input);
     let first = take_till::<_, _, ContextError>(0.., |c: char| matches!(c, '"' | '\\'))
-        .parse_next(input)
+        .parse_next(&mut input)
         .unwrap_or("");
 
-    match any::<&str, ContextError>.parse_next(input) {
-        Ok('"') => Ok(Cow::Borrowed(first)),
+    match any::<&str, ContextError>.parse_next(&mut input) {
+        Ok('"') => Ok((Cow::Borrowed(first), input)),
         Ok('\\') => {
             let mut owned = String::from(first);
             loop {
-                let Ok(raw) = any::<&str, ContextError>.parse_next(input) else {
+                let Ok(raw) = any::<&str, ContextError>.parse_next(&mut input) else {
                     return Err(SExprError {
                         line: line_number(full, start),
                         message: "unterminated escape in quoted string".into(),
@@ -192,12 +196,12 @@ fn parse_quoted_string<'a>(full: &str, input: &mut &'a str) -> Result<Cow<'a, st
                 owned.push(escaped);
 
                 let chunk = take_till::<_, _, ContextError>(0.., |c: char| matches!(c, '"' | '\\'))
-                    .parse_next(input)
+                    .parse_next(&mut input)
                     .unwrap_or("");
                 owned.push_str(chunk);
 
-                match any::<&str, ContextError>.parse_next(input) {
-                    Ok('"') => return Ok(Cow::Owned(owned)),
+                match any::<&str, ContextError>.parse_next(&mut input) {
+                    Ok('"') => return Ok((Cow::Owned(owned), input)),
                     Ok('\\') => continue,
                     _ => {
                         return Err(SExprError {
@@ -215,14 +219,8 @@ fn parse_quoted_string<'a>(full: &str, input: &mut &'a str) -> Result<Cow<'a, st
     }
 }
 
-/// Parse an unquoted bare atom up to the next S-expression delimiter.
-fn parse_bare_atom<'a>(input: &mut &'a str) -> Cow<'a, str> {
-    let atom = take_till::<_, _, ContextError>(1.., |c: char| {
-        matches!(c, ' ' | '\t' | '\r' | '\n' | '(' | ')' | '"')
-    })
-    .parse_next(input)
-    .unwrap_or("");
-    Cow::Borrowed(atom)
+fn is_atom_delimiter(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n' | '(' | ')' | '"')
 }
 
 fn push_node<'a>(
@@ -263,7 +261,7 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr<'_>, SExprError> {
     let mut root: Option<SExpr<'_>> = None;
 
     loop {
-        skip_ws_and_comments(&mut rest);
+        rest = skip_ws_and_comments(rest);
         let token_start = rest;
         let Some(ch) = rest.as_bytes().first().copied() else {
             break;
@@ -295,12 +293,26 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr<'_>, SExprError> {
                 )?;
             }
             b'"' => {
-                let s = parse_quoted_string(input, &mut rest)?;
+                let (s, next) = parse_quoted_string(input, rest)?;
+                rest = next;
                 push_node(SExpr::Atom(s), &mut stack, &mut root, input, token_start)?;
             }
             _ => {
-                let atom = parse_bare_atom(&mut rest);
-                push_node(SExpr::Atom(atom), &mut stack, &mut root, input, token_start)?;
+                let Ok(atom) =
+                    take_till::<_, _, ContextError>(1.., is_atom_delimiter).parse_next(&mut rest)
+                else {
+                    return Err(SExprError {
+                        line: line_number(input, token_start),
+                        message: "unexpected delimiter while scanning atom".into(),
+                    });
+                };
+                push_node(
+                    SExpr::Atom(Cow::Borrowed(atom)),
+                    &mut stack,
+                    &mut root,
+                    input,
+                    token_start,
+                )?;
             }
         }
     }
@@ -318,17 +330,18 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr<'_>, SExprError> {
     })
 }
 
-/// Skip a double-quoted string starting at the opening `'"'` without allocating.
-fn skip_quoted_string(full: &str, input: &mut &str) -> Result<(), SExprError> {
-    let start = *input;
-    let _ = any::<&str, ContextError>.parse_next(input);
+/// Skip a double-quoted string starting at the opening `'"'` without allocating,
+/// returning the remaining slice after the closing quote.
+fn skip_quoted_string<'a>(full: &str, mut input: &'a str) -> Result<&'a str, SExprError> {
+    let start = input;
+    let _ = any::<&str, ContextError>.parse_next(&mut input);
     loop {
         let _ = take_till::<_, _, ContextError>(0.., |c: char| matches!(c, '"' | '\\'))
-            .parse_next(input);
-        match any::<&str, ContextError>.parse_next(input) {
-            Ok('"') => return Ok(()),
+            .parse_next(&mut input);
+        match any::<&str, ContextError>.parse_next(&mut input) {
+            Ok('"') => return Ok(input),
             Ok('\\') => {
-                if any::<&str, ContextError>.parse_next(input).is_err() {
+                if any::<&str, ContextError>.parse_next(&mut input).is_err() {
                     return Err(SExprError {
                         line: line_number(full, start),
                         message: "unterminated escape in quoted string".into(),
@@ -364,8 +377,7 @@ fn skip_quoted_string(full: &str, input: &mut &str) -> Result<(), SExprError> {
 /// ```
 pub fn skip_sexpr<'a>(input: &mut &'a str) -> Result<&'a str, SExprError> {
     let full = *input;
-    let mut rest = full;
-    skip_ws_and_comments(&mut rest);
+    let mut rest = skip_ws_and_comments(full);
     let expr_start = rest;
     if rest.is_empty() {
         return Err(SExprError {
@@ -376,9 +388,6 @@ pub fn skip_sexpr<'a>(input: &mut &'a str) -> Result<&'a str, SExprError> {
 
     let mut depth = 0usize;
     loop {
-        if depth > 0 {
-            skip_ws_and_comments(&mut rest);
-        }
         let Some(ch) = rest.as_bytes().first().copied() else {
             return Err(SExprError {
                 line: line_number(full, rest),
@@ -401,15 +410,24 @@ pub fn skip_sexpr<'a>(input: &mut &'a str) -> Result<&'a str, SExprError> {
                 depth -= 1;
             }
             b'"' => {
-                skip_quoted_string(full, &mut rest)?;
+                rest = skip_quoted_string(full, rest)?;
             }
             _ => {
-                let _ = parse_bare_atom(&mut rest);
+                if take_till::<_, _, ContextError>(1.., is_atom_delimiter)
+                    .parse_next(&mut rest)
+                    .is_err()
+                {
+                    return Err(SExprError {
+                        line: line_number(full, rest),
+                        message: "unexpected delimiter while scanning atom".into(),
+                    });
+                }
             }
         }
         if depth == 0 {
             break;
         }
+        rest = skip_ws_and_comments(rest);
     }
 
     let consumed = expr_start.len() - rest.len();
