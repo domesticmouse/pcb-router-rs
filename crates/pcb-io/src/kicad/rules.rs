@@ -301,17 +301,14 @@ fn apply_target_and_floor(
         *target = t;
         if floor_ov.is_none()
             && let Some(f) = *floor
-            && f > t
         {
-            *floor = Some(t);
+            *floor = Some(f.min(t));
         }
         *has_override = true;
     }
     if let Some(f) = floor_ov {
         *floor = Some(f);
-        if *target < f {
-            *target = f;
-        }
+        *target = (*target).max(f);
         *has_override = true;
     }
 }
@@ -433,31 +430,21 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
     }
 
     // Ensure Routing Targets satisfy any explicit DRC Floors (e.g. `max(min_clearance, Default.clearance)`).
-    if let Some(min_w) = rules.min_trace_width
-        && rules.trace_width < min_w
-    {
-        rules.trace_width = min_w;
+    if let Some(min_w) = rules.min_trace_width {
+        rules.trace_width = rules.trace_width.max(min_w);
     }
-    if let Some(min_c) = rules.min_clearance
-        && rules.clearance < min_c
-    {
-        rules.clearance = min_c;
+    if let Some(min_c) = rules.min_clearance {
+        rules.clearance = rules.clearance.max(min_c);
     }
-    if let Some(min_vd) = rules.min_via_diameter
-        && rules.via_diameter < min_vd
-    {
-        rules.via_diameter = min_vd;
+    if let Some(min_vd) = rules.min_via_diameter {
+        rules.via_diameter = rules.via_diameter.max(min_vd);
     }
-    if let Some(min_vdr) = rules.min_via_drill
-        && rules.via_drill < min_vdr
-    {
-        rules.via_drill = min_vdr;
+    if let Some(min_vdr) = rules.min_via_drill {
+        rules.via_drill = rules.via_drill.max(min_vdr);
     }
     if let Some(min_ar) = rules.min_via_annular_ring {
         let min_diam_for_annular = Nm(rules.via_drill.0 + 2 * min_ar.0);
-        if rules.via_diameter < min_diam_for_annular {
-            rules.via_diameter = min_diam_for_annular;
-        }
+        rules.via_diameter = rules.via_diameter.max(min_diam_for_annular);
     }
 
     // 3. Resolve composite effective netclass per net across:
@@ -549,30 +536,34 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
 
 /// Match a KiCad `netclass_patterns` wildcard pattern (`*` = 0+ chars, `?` = 1 char).
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0, 0);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0;
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let t_chars: Vec<char> = text.chars().collect();
+    let mut p = p_chars.as_slice();
+    let mut t = t_chars.as_slice();
+    let mut star: Option<(&[char], &[char])> = None;
 
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
+    while let Some((&tc, t_rest)) = t.split_first() {
+        match p.split_first() {
+            Some((&'*', p_rest)) => {
+                star = Some((p_rest, t));
+                p = p_rest;
+            }
+            Some((&pc, p_rest)) if pc == '?' || pc == tc => {
+                p = p_rest;
+                t = t_rest;
+            }
+            _ => {
+                if let Some((star_p, star_t)) = star
+                    && let Some((_, next_t)) = star_t.split_first()
+                {
+                    star = Some((star_p, next_t));
+                    p = star_p;
+                    t = next_t;
+                } else {
+                    return false;
+                }
+            }
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    p.iter().all(|&c| c == '*')
 }

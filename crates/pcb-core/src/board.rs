@@ -367,7 +367,7 @@ impl DesignRules {
             Some(v) => v,
             None => {
                 let diff = self.via_diameter.0 - self.via_drill.0;
-                if diff > 0 { Nm(diff / 2) } else { Nm::ZERO }
+                if diff <= 0 { Nm::ZERO } else { Nm(diff / 2) }
             }
         }
     }
@@ -2816,12 +2816,54 @@ mod tests {
     fn validate_enforces_drc_floor_invariants_and_permits_kicad_zero_defaults() {
         let base = || Board::builder("valid", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
 
-        // KiCad 7-9 unconstrained 0.0 mm defaults are valid.
+        // KiCad 7-9 unconstrained 0.0 mm defaults and exact equality (min_* == target) are valid.
         let mut zero_floors = base();
         zero_floors.rules.min_trace_width = Some(Nm::ZERO);
         zero_floors.rules.min_clearance = Some(Nm::ZERO);
         zero_floors.rules.min_via_annular_ring = Some(Nm::ZERO);
         assert!(zero_floors.validate().is_ok());
+
+        let mut eq_floors = base();
+        eq_floors.rules.min_trace_width = Some(eq_floors.rules.trace_width);
+        eq_floors.rules.min_clearance = Some(eq_floors.rules.clearance);
+        eq_floors.rules.min_via_diameter = Some(eq_floors.rules.via_diameter);
+        eq_floors.rules.min_via_drill = Some(eq_floors.rules.via_drill);
+        eq_floors.rules.min_via_annular_ring = Some(Nm::from_um(150));
+        assert!(eq_floors.validate().is_ok());
+
+        // PadShape::max_extent covers all variants.
+        assert_eq!(
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.2)
+            }
+            .max_extent(),
+            Nm::from_mm(1.2)
+        );
+        assert_eq!(
+            PadShape::Rect {
+                width: Nm::from_mm(0.8),
+                height: Nm::from_mm(1.5)
+            }
+            .max_extent(),
+            Nm::from_mm(1.5)
+        );
+        assert_eq!(
+            PadShape::Oval {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(1.0)
+            }
+            .max_extent(),
+            Nm::from_mm(2.0)
+        );
+        assert_eq!(
+            PadShape::RoundRect {
+                width: Nm::from_mm(1.4),
+                height: Nm::from_mm(0.9),
+                corner_radius: Nm::from_mm(0.2)
+            }
+            .max_extent(),
+            Nm::from_mm(1.4)
+        );
 
         // min_trace_width > trace_width or < 0 rejected.
         let mut bad = base();
@@ -2929,10 +2971,14 @@ mod tests {
             })
         );
 
-        // net.min_trace_width < 0 or > net target rejected.
+        // net.min_trace_width == 0 and == net target are valid; < 0 or > net target rejected.
         let mut b = Board::builder("net_floor", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
         let n1 = b.add_net_with_rules("N1", Some(Nm::from_mm(0.40)), None);
         let mut bad = b.build();
+        bad.nets[0].min_trace_width = Some(Nm::ZERO);
+        assert!(bad.validate().is_ok());
+        bad.nets[0].min_trace_width = Some(Nm::from_mm(0.40));
+        assert!(bad.validate().is_ok());
         bad.nets[0].min_trace_width = Some(Nm::from_mm(0.45));
         assert_eq!(
             bad.validate(),

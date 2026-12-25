@@ -1113,5 +1113,56 @@ fn kicad_pro_edge_cases_min_via_diam_without_drill_named_only_and_annular_overri
         loaded_ar.board.rules.min_via_annular_ring,
         Some(Nm::from_mm(0.25))
     );
-    assert!(loaded_ar.board.rules.via_diameter >= Nm::from_mm(0.8));
+    assert_eq!(loaded_ar.board.rules.via_diameter, Nm::from_mm(0.8));
+
+    // 4. `.kicad_pro` min_via_annular_width raises Default via_diameter to `via_drill + 2 * annular`,
+    //    and floor > Default raises target to floor.
+    let pro_annular = r#"{
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_clearance": 0.3,
+                    "min_via_annular_width": 0.2
+                }
+            }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "clearance": 0.2,
+                    "via_diameter": 0.5,
+                    "via_drill": 0.3
+                }
+            ]
+        }
+    }"#;
+    let loaded_ann =
+        parse_kicad_pcb_str(pcb, Some(pro_annular), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded_ann.board.rules.clearance, Nm::from_mm(0.3));
+    assert_eq!(loaded_ann.board.rules.via_diameter, Nm::from_mm(0.7));
+
+    // 5. Wildcard backtracking (`*W*` and `PWR*` match `PWR`; `*X*` and `PWR*X` do not).
+    let pro_glob = r#"{
+        "net_settings": {
+            "classes": [
+                { "name": "Hit", "track_width": 0.45 },
+                { "name": "HitTrailing", "clearance": 0.35 },
+                { "name": "Miss", "clearance": 0.9 }
+            ],
+            "netclass_patterns": [
+                { "pattern": "*W*", "netclass": "Hit" },
+                { "pattern": "PWR*", "netclass": "HitTrailing" },
+                { "pattern": "*X*", "netclass": "Miss" },
+                { "pattern": "PWR*X", "netclass": "Miss" }
+            ]
+        }
+    }"#;
+    let loaded_glob =
+        parse_kicad_pcb_str(pcb, Some(pro_glob), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(
+        loaded_glob.board.nets[0].trace_width,
+        Some(Nm::from_mm(0.45))
+    );
+    assert_eq!(loaded_glob.board.nets[0].clearance, Some(Nm::from_mm(0.35)));
 }

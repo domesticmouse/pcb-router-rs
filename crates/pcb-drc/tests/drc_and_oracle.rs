@@ -4248,4 +4248,43 @@ fn drc_enforces_floors_separately_from_targets_and_matches_oracle_for_tighter_ne
         clr_count, 2,
         "expected both tight-tight and tight-default clearance violations"
     );
+
+    // Violate ONLY min_via_diameter (0.44 / 0.20 -> annular 0.12 >= 0.10, drill >= 0.20)
+    // and ONLY min_via_drill (0.45 / 0.19 -> annular 0.13 >= 0.10, diam >= 0.45).
+    let via_floor_sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![
+            Via {
+                net: tight_a,
+                position: Point::mm(6.0, 10.0),
+                diameter: Nm::from_mm(0.44),
+                drill: Nm::from_mm(0.20),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+            Via {
+                net: tight_a,
+                position: Point::mm(14.0, 10.0),
+                diameter: Nm::from_mm(0.45),
+                drill: Nm::from_mm(0.19),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+        ],
+        zones: vec![],
+    };
+    let via_floor_report = check_drc(&board, &via_floor_sol);
+    assert_eq!(
+        via_floor_report,
+        brute_force_check_drc(&board, &via_floor_sol)
+    );
+    let via_geom_count = via_floor_report
+        .violations
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::ViaGeometry { .. }))
+        .count();
+    assert_eq!(
+        via_geom_count, 2,
+        "expected separate ViaGeometry violations for min_via_diameter and min_via_drill"
+    );
 }
