@@ -1504,6 +1504,20 @@ mod tests {
                 copper_pours: false,
             },
         );
+        // Tracks-only keepout near bottom-right corner (5.5, 3.0) inside square (10, 6) = [5.0..5.5, 3.0..3.5]:
+        // `\` goes (5.5, 3.0)->(5.0, 3.5) (d=0 < 0.1mm -> BSLASH BLOCKED);
+        // `/` goes (5.0, 3.0)->(5.5, 3.5) (closest corner (5.36, 3.13) is 0.163mm > 0.1mm -> CLEAR);
+        // left vertical edge x=5.0 is 0.36mm away (> 0.1mm -> catches `x + 1 -> x * 1`).
+        b.add_keepout_with_restrictions(
+            "KO_BSLASH_BR",
+            Rect::from_mm(5.36, 3.08, 5.42, 3.13),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
         // Exact boundary tracks keepout at [8.1..8.5, 2.0..2.5] -> cell (16, 4) = (8.0, 2.0) has d == 0.1mm == half_t (NOT blocked)
         // while cell (17, 4) = (8.5, 2.0) has d == 0 < half_t (BLOCKED)
         b.add_keepout_with_restrictions(
@@ -1579,9 +1593,19 @@ mod tests {
             engine.is_static_diag_blocked(sq_b, false),
             "KO_BSLASH must block `\\` on square (8,6)"
         );
+        let sq_b_br = engine.idx(10, 6, 0);
+        assert!(
+            !engine.is_static_diag_blocked(sq_b_br, true),
+            "KO_BSLASH_BR must NOT block `/` on square (10,6)"
+        );
+        assert!(
+            engine.is_static_diag_blocked(sq_b_br, false),
+            "KO_BSLASH_BR must block `\\` on square (10,6)"
+        );
         // Layer 1 is unaffected by L0-only keepouts
         assert!(!engine.is_static_diag_blocked(engine.idx(6, 6, 1), true));
         assert!(!engine.is_static_diag_blocked(engine.idx(8, 6, 1), false));
+        assert!(!engine.is_static_diag_blocked(engine.idx(10, 6, 1), false));
 
         // 4. Exact boundary keepouts for tracks (d == half_t), vias (d == half_v), and both diagonals:
         assert!(!engine.is_static_track_blocked(engine.idx(16, 4, 0)));

@@ -3735,6 +3735,68 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
     let expected = brute_force_check_drc(&board, &sol);
     assert_eq!(report, expected);
     assert!(report.is_clean(), "3-zone bridge should connect N1 cleanly");
+
+    // 2-pad, 0-track, 0-via, 4-zone chain: `z_off = 2` while zone indices reach `3 > z_off`,
+    // so any `+ -> -` or `+ -> *` mutation in `z_off + zi` / `z_off + zj` immediately fails.
+    let mut b2 = Board::builder("z4_chain", Rect::from_mm(0.0, 0.0, 50.0, 20.0)).layers(2);
+    let m1 = b2.add_net("M1");
+    b2.add_pad(
+        "Q1",
+        Point::mm(5.0, 10.0),
+        rect_pad,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(m1),
+        None,
+    );
+    b2.add_pad(
+        "Q2",
+        Point::mm(35.0, 10.0),
+        rect_pad,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(m1),
+        None,
+    );
+    let board2 = b2.build();
+    let sol2 = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![
+            FilledZone {
+                net: m1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 9.0, 12.0, 11.0))],
+            },
+            FilledZone {
+                net: m1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(12.0, 9.0, 20.0, 11.0))],
+            },
+            FilledZone {
+                net: m1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(20.0, 9.0, 28.0, 11.0))],
+            },
+            FilledZone {
+                net: m1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(28.0, 9.0, 36.0, 11.0))],
+            },
+        ],
+    };
+    let report2 = check_drc(&board2, &sol2);
+    let expected2 = brute_force_check_drc(&board2, &sol2);
+    assert_eq!(report2, expected2);
+    assert!(report2.is_clean(), "4-zone chain should connect M1 cleanly");
 }
 
 #[test]

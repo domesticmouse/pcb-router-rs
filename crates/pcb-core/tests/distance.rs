@@ -1906,4 +1906,27 @@ fn indexed_polygon_and_board_margin_boundary_and_tie_break_coverage() {
     )
     .expect("polygon completely outside non-rectangular outline must return negative margin");
     assert!((got_out.margin_nm - expected_out.margin_nm).abs() < 1e-6);
+
+    // Polygon completely inside a cutout on a rectangular board (`v0_in_outline == true`,
+    // `v0_in_cutout == true`, `rect_all_verts == false`, `rect_cand_verts.is_empty()`,
+    // `edge_hits.is_empty()`): kills `may_have_outside_vertex` `|| rect_all_verts -> && rect_all_verts`
+    // even under Rust's tighter `&&` precedence.
+    let big_cutout = Polygon::from_rect(Rect::from_mm(6.0, 6.0, 14.0, 14.0));
+    let mut cut_builder = Board::builder("in_cutout", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    cut_builder.add_cutout(big_cutout.clone());
+    let cut_board = cut_builder.build();
+    let i_big_cut = IndexedPolygon::new(&big_cutout);
+    let inside_cut = Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0));
+    let i_inside_cut = IndexedPolygon::new(&inside_cut);
+    let expected_cut = polygon_to_board_margin_closest_nm(&inside_cut, &cut_board);
+    assert!((expected_cut.margin_nm + 2_000_000.0).abs() < 1e-6);
+    let got_cut = indexed_polygon_to_board_margin_closest_within_nm(
+        &i_inside_cut,
+        &cut_board,
+        None,
+        &[i_big_cut],
+        0.0,
+    )
+    .expect("polygon strictly inside cutout must return negative margin");
+    assert!((got_cut.margin_nm - expected_cut.margin_nm).abs() < 1e-6);
 }
