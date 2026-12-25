@@ -12,7 +12,7 @@ use crate::spatial::{AabbEntry, AabbTree, IndexedPolygon, IndexedZonePoly, NetIn
 /// treated as exact touch / passing rather than a rounding artifact.
 pub(crate) const CLEARANCE_EPS_NM: f64 = 1.0;
 
-/// Minimum penetration (in nanometers) required to flag a filled-zone keepout overlap.
+/// 10 nm eroded-interior penetration threshold for filled copper zone keepout checks (ADR-0002).
 pub(crate) const ZONE_KEEPOUT_EPS_NM: f64 = 10.0;
 
 /// Sentinel slot value in the `LayerId -> dense slot` lookup table for invalid layers.
@@ -300,9 +300,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         &mut violations,
     );
 
-    let net_index = &ctx.net_index;
     // 8. Electrical connectivity check & ratsnest generation (reusing pre-indexed zone polygons).
-    let conn = check_connectivity_with_index(board, solution, net_index, Some(&indexed_zones));
+    let conn = check_connectivity_with_index(board, solution, &ctx.net_index, Some(&indexed_zones));
     let mut ratsnest = Vec::new();
     let mut routed_nets = 0usize;
     let total_nets = conn.len();
