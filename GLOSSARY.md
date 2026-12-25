@@ -84,6 +84,10 @@ _Avoid_: Plane layer, inner layer
 A continuous, single-net **Filled Copper Zone** spanning a board area on a **Power Layer**, uninterrupted by general signal tracks.
 _Avoid_: Ground plane, solid layer
 
+**Split Plane**:
+A **Power Layer** partitioned among multiple power-rail **Zone Outlines** (with any overlapping regions resolved by zone priority) rather than dedicated to a single net.
+_Avoid_: Power plane, multi-rail layer
+
 **Zone Outline**:
 The unfilled target boundary and clearance specification on a board declaring where copper may be poured for a net on a copper layer.
 _Avoid_: Filled zone, copper pour, copper island
@@ -107,6 +111,10 @@ _Avoid_: Orphan copper, floating island, isolated pour
 **Stitching Via**:
 A **Through-Via** placed to form **Electrical Contact** between same-net **Filled Copper Zones** on different copper layers, either to connect isolated islands or to provide low-impedance return paths.
 _Avoid_: Ground via, plane via, tie via
+
+**Plane Fanout**:
+A short outer-layer escape stub and **Through-Via** (or direct via-in-pad when permitted) connecting an outer-layer **Surface-Mount Pad (SMD)** to a same-net inner **Copper Plane** or **Filled Copper Zone** prior to general signal routing.
+_Avoid_: Stitching via (reserved for pad-free inter-layer zone ties), drop trace
 
 **Teardrop**:
 A tapered **Filled Copper Zone** bridging a pad or via barrel into an adjoining copper track; unlike copper pours, it is governed by track-level **Keepout** restrictions rather than copper-pour **Keepout** restrictions.
