@@ -220,6 +220,9 @@ impl PairwiseAnnulusHalos {
     }
 }
 
+/// Maximum supported number of 3D grid cells (`nx * ny * nl`).
+const MAX_GRID_CELLS: u128 = 20_000_000;
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct GridGeom {
     pub(crate) nx: u32,
@@ -231,6 +234,57 @@ pub(crate) struct GridGeom {
 }
 
 impl GridGeom {
+    pub(crate) fn try_new(
+        outline: Rect,
+        layer_count: usize,
+        pitch: Nm,
+    ) -> Result<Self, RouteError> {
+        let pitch_nm = pitch.0;
+        if pitch_nm <= 0 {
+            return Err(RouteError::InvalidBoard(
+                "grid pitch must be positive".into(),
+            ));
+        }
+        let width_nm = u128::try_from(i128::from(outline.max.x.0) - i128::from(outline.min.x.0))
+            .map_err(|_| {
+                RouteError::InvalidBoard("board outline width must be non-negative".into())
+            })?;
+        let height_nm = u128::try_from(i128::from(outline.max.y.0) - i128::from(outline.min.y.0))
+            .map_err(|_| {
+            RouteError::InvalidBoard("board outline height must be non-negative".into())
+        })?;
+        let pitch_u128 = pitch_nm as u128;
+        let nx_u128 = (width_nm / pitch_u128) + 1;
+        let ny_u128 = (height_nm / pitch_u128) + 1;
+        let nl_u128 = layer_count as u128;
+        let total = nx_u128
+            .checked_mul(ny_u128)
+            .and_then(|plane| plane.checked_mul(nl_u128));
+        let (Ok(nx), Ok(ny), Ok(nl), Some(total)) = (
+            u32::try_from(nx_u128),
+            u32::try_from(ny_u128),
+            u8::try_from(nl_u128),
+            total,
+        ) else {
+            return Err(RouteError::Unsupported(format!(
+                "grid dimensions {nx_u128}x{ny_u128}x{nl_u128} out of supported range"
+            )));
+        };
+        if total == 0 || total > MAX_GRID_CELLS {
+            return Err(RouteError::Unsupported(format!(
+                "grid dimensions {nx}x{ny}x{nl} ({total} cells) out of supported range"
+            )));
+        }
+        Ok(Self {
+            nx,
+            ny,
+            nl,
+            origin_x: outline.min.x.0,
+            origin_y: outline.min.y.0,
+            pitch: pitch_nm,
+        })
+    }
+
     #[inline]
     pub(crate) fn total_cells(self) -> usize {
         (self.nx as usize) * (self.ny as usize) * (self.nl as usize)
@@ -379,29 +433,10 @@ pub(crate) struct GridEngine<'a> {
 
 impl<'a> GridEngine<'a> {
     pub(crate) fn new(board: &'a Board, cfg: &'a GridConfig) -> Result<Self, RouteError> {
-        let pitch = cfg.pitch.0;
-        if pitch <= 0 {
-            return Err(RouteError::InvalidBoard(
-                "grid pitch must be positive".into(),
-            ));
-        }
-        let nl = board.layers.len() as u8;
-        let nx = ((board.outline.width().0 / pitch) + 1) as u32;
-        let ny = ((board.outline.height().0 / pitch) + 1) as u32;
-        let geom = GridGeom {
-            nx,
-            ny,
-            nl,
-            origin_x: board.outline.min.x.0,
-            origin_y: board.outline.min.y.0,
-            pitch,
-        };
+        let geom = GridGeom::try_new(board.outline, board.layers.len(), cfg.pitch)?;
+        let pitch = geom.pitch;
+        let nl = geom.nl;
         let total = geom.total_cells();
-        if total == 0 || total > 20_000_000 {
-            return Err(RouteError::Unsupported(format!(
-                "grid dimensions {nx}x{ny}x{nl} ({total} cells) out of supported range"
-            )));
-        }
 
         // Minimum-base anchor across all nets so every net satisfies w_A >= base_w, c_A >= base_c.
         let mut base_w = board.rules.trace_width;
@@ -1897,5 +1932,117 @@ mod tests {
         // Diagonal squares directly touching stub (y=4, d=0) excluded from annulus
         assert!(!ss.contains(&(engine.idx(4, 4, 0) as u32)));
         assert!(!sb.contains(&(engine.idx(4, 4, 0) as u32)));
+    }
+
+    #[test]
+    fn grid_engine_rejects_u32_wrapping_board_dimensions() {
+        let cfg = GridConfig::default();
+        let pitch = cfg.pitch.0;
+        let wrap_span = (1_i64 << 32) * pitch;
+        let router = GridRouter::new(cfg);
+
+        // (width / pitch) + 1 == 2^32 + 1, which silently wraps to 1 if cast to u32 before checking.
+        let wide_board = Board::builder(
+            "u32_wrap_x",
+            Rect::new(Point::nm(0, 0), Point::nm(wrap_span, 10 * pitch)),
+        )
+        .layers(2)
+        .build();
+        assert!(wide_board.validate().is_ok());
+        let err_x = router.route(&wide_board).unwrap_err();
+        assert!(
+            matches!(err_x, RouteError::Unsupported(_)),
+            "expected RouteError::Unsupported for u32-wrapping nx, got {err_x:?}"
+        );
+
+        // Same wrap along the y-axis: (height / pitch) + 1 == 2^32 + 1.
+        let tall_board = Board::builder(
+            "u32_wrap_y",
+            Rect::new(Point::nm(0, 0), Point::nm(10 * pitch, wrap_span)),
+        )
+        .layers(2)
+        .build();
+        assert!(tall_board.validate().is_ok());
+        let err_y = router.route(&tall_board).unwrap_err();
+        assert!(
+            matches!(err_y, RouteError::Unsupported(_)),
+            "expected RouteError::Unsupported for u32-wrapping ny, got {err_y:?}"
+        );
+    }
+
+    #[test]
+    fn grid_geom_try_new_enforces_bounds_and_checked_arithmetic() {
+        // Non-zero origin at the exact MAX_GRID_CELLS (10_000 x 1_000 x 2 = 20_000_000) boundary.
+        let exact_rect = Rect::new(
+            Point::nm(100, 200),
+            Point::nm(100 + 9_999 * 10, 200 + 999 * 10),
+        );
+        let geom =
+            GridGeom::try_new(exact_rect, 2, Nm(10)).expect("exact MAX_GRID_CELLS should fit");
+        assert_eq!(geom.nx, 10_000);
+        assert_eq!(geom.ny, 1_000);
+        assert_eq!(geom.nl, 2);
+        assert_eq!(geom.origin_x, 100);
+        assert_eq!(geom.origin_y, 200);
+        assert_eq!(geom.pitch, 10);
+        assert_eq!(geom.total_cells(), 20_000_000);
+
+        // One extra column pushes total above MAX_GRID_CELLS.
+        let over_rect = Rect::new(
+            Point::nm(100, 200),
+            Point::nm(100 + 10_000 * 10, 200 + 999 * 10),
+        );
+        assert!(matches!(
+            GridGeom::try_new(over_rect, 2, Nm(10)),
+            Err(RouteError::Unsupported(_))
+        ));
+
+        // Zero layers -> total == 0 -> Unsupported.
+        let unit_rect = Rect::new(Point::nm(0, 0), Point::nm(10, 10));
+        assert!(matches!(
+            GridGeom::try_new(unit_rect, 0, Nm(10)),
+            Err(RouteError::Unsupported(_))
+        ));
+
+        // 256 layers exceeds u8::MAX even though total_cells (256 * 2 * 2) <= MAX_GRID_CELLS.
+        assert!(matches!(
+            GridGeom::try_new(unit_rect, 256, Nm(10)),
+            Err(RouteError::Unsupported(_))
+        ));
+
+        // u128 multiplication overflow (nx ~ 2^63, ny ~ 2^63, nl = 4 -> > u128::MAX).
+        let huge_rect = Rect::new(Point::nm(0, 0), Point::nm(i64::MAX, i64::MAX));
+        assert!(matches!(
+            GridGeom::try_new(huge_rect, 4, Nm(1)),
+            Err(RouteError::Unsupported(_))
+        ));
+
+        // Non-positive pitch -> InvalidBoard.
+        assert!(matches!(
+            GridGeom::try_new(unit_rect, 2, Nm::ZERO),
+            Err(RouteError::InvalidBoard(_))
+        ));
+        assert!(matches!(
+            GridGeom::try_new(unit_rect, 2, Nm(-10)),
+            Err(RouteError::InvalidBoard(_))
+        ));
+
+        // Inverted outline (negative width or height) -> InvalidBoard.
+        let neg_w = Rect {
+            min: Point::nm(20, 0),
+            max: Point::nm(10, 10),
+        };
+        let neg_h = Rect {
+            min: Point::nm(0, 20),
+            max: Point::nm(10, 10),
+        };
+        assert!(matches!(
+            GridGeom::try_new(neg_w, 2, Nm(10)),
+            Err(RouteError::InvalidBoard(_))
+        ));
+        assert!(matches!(
+            GridGeom::try_new(neg_h, 2, Nm(10)),
+            Err(RouteError::InvalidBoard(_))
+        ));
     }
 }

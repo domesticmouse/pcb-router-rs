@@ -170,22 +170,23 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
                 while i < len {
                     let ch = bytes[i];
                     if ch == b'\\' {
-                        i += 1;
-                        if i >= len {
+                        let mut chars = input[i..].chars();
+                        let _backslash = chars.next();
+                        let Some(raw) = chars.next() else {
                             return Err(SExprError {
                                 line: start_line,
                                 message: "unterminated escape in quoted string".into(),
                             });
-                        }
-                        match bytes[i] {
-                            b'n' => s.push('\n'),
-                            b'r' => s.push('\r'),
-                            b't' => s.push('\t'),
-                            b'"' => s.push('"'),
-                            b'\\' => s.push('\\'),
-                            other => s.push(other as char),
-                        }
-                        i += 1;
+                        };
+                        let escaped = match raw {
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            // `\"`, `\\`, and any unknown escape pass through literally.
+                            other => other,
+                        };
+                        s.push(escaped);
+                        i = len.saturating_sub(chars.as_str().len());
                     } else if ch == b'"' {
                         i += 1;
                         closed = true;
@@ -226,6 +227,12 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
                         b' ' | b'\t' | b'\r' | b'\n' | b'(' | b')' | b'"' => break,
                         _ => i += 1,
                     }
+                }
+                if i == start {
+                    return Err(SExprError {
+                        line,
+                        message: "unexpected delimiter while scanning atom".into(),
+                    });
                 }
                 let atom = input[start..i].to_string();
                 let node = SExpr::Atom(atom);
@@ -281,12 +288,27 @@ mod tests {
 
     #[test]
     fn handles_comments_newlines_and_escapes() {
-        let doc = "# leading comment\n(kicad_pcb\n  # inline comment\n  (title \"a\\nb\\tc\\\\d\")\n  (num 42)\n)";
+        let doc = "# leading comment\n(kicad_pcb\n  # inline comment\n  (title \"a\\nb\\rc\\td\\\\e\")\n  (num 42)\n)";
         let tree = parse_sexpr(doc).unwrap();
         assert_eq!(tree.tag(), Some("kicad_pcb"));
         let title = tree.find_child("title").unwrap();
-        assert_eq!(title[1].as_atom(), Some("a\nb\tc\\d"));
+        assert_eq!(title[1].as_atom(), Some("a\nb\rc\td\\e"));
         let num = tree.find_child("num").unwrap();
         assert_eq!(num[1].as_u32(), Some(42));
+    }
+
+    #[test]
+    fn handles_escaped_multibyte_utf8_and_unknown_escapes() {
+        let tree = parse_sexpr("(a \"\\é\" \"pre\\🦀post\" \"\\x\")").unwrap();
+        let list = tree.as_list().unwrap();
+        assert_eq!(list[1].as_atom(), Some("é"));
+        assert_eq!(list[2].as_atom(), Some("pre🦀post"));
+        assert_eq!(list[3].as_atom(), Some("x"));
+    }
+
+    #[test]
+    fn rejects_unterminated_escape_in_quoted_string() {
+        let err = parse_sexpr("(a \"abc\\").unwrap_err();
+        assert!(err.message.contains("unterminated escape"));
     }
 }
