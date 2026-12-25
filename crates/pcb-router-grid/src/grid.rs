@@ -7,11 +7,19 @@ use pcb_core::distance::{
     segment_to_outline_margin_nm, segment_to_segment_distance_nm,
 };
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
-use pcb_core::{Board, NetId, Nm, Point, Rect, RouteError, Segment};
+use pcb_core::{
+    Board, LayerRole, NetId, Nm, Point, Rect, RouteError, RouteSeed, Segment, Track, Via,
+};
 
 use crate::GridConfig;
 use crate::astar::HeapItem;
 use crate::obstacles::PadObstacleGrid;
+use crate::pour_penalties::{AntipadWebGrid, PourPenaltyGrid};
+use crate::seed::{FixedCopperObstacles, IndexedPlaneTrunk, resolve_layer_index};
+
+/// Soft orthogonal step penalty applied on `LayerRole::Power` layers when
+/// `RouteSeed::allow_power_layer_tracks` is `true` (ADR-0009).
+const POWER_LAYER_TRACK_COST_ORTHO: u32 = 250;
 
 /// Bit flags packed into [`GridEngine::static_flags`].
 pub(crate) const STATIC_TRACK_BLOCKED: u8 = 0x01;
@@ -53,6 +61,10 @@ pub(crate) struct NetRoute {
     pub(crate) stub_segments: Vec<(Segment, u8)>,
     /// Snapped interior grid cells along `stub_segments` for symmetric PathFinder conflict checks.
     pub(crate) stub_check_cells: Vec<usize>,
+    /// Optional off-grid ripupable seeded vias `(position, diameter, l_lo, l_hi)`.
+    pub(crate) seeded_vias: Vec<(Point, Nm, u8, u8)>,
+    /// Original seeded geometry preserved verbatim if a ripupable net is never ripped up.
+    pub(crate) seeded_geometry: Option<(Vec<Track>, Vec<Via>)>,
 }
 
 /// Shared 12-table directional & circular halo offset bundle used by both base-anchored
@@ -426,13 +438,41 @@ pub(crate) struct GridEngine<'a> {
     /// Generation-stamped multi-pin tree membership table (`tree_gen[id] == tree_epoch`).
     pub(crate) tree_gen: Vec<u32>,
     pub(crate) tree_epoch: u32,
+    /// Per-layer track disallow mask (`LayerRole::Jumper` always; `LayerRole::Power` unless opt-in).
+    pub(crate) layer_track_disallowed: [bool; 256],
+    /// Per-layer orthogonal/diagonal soft penalty for opt-in `LayerRole::Power` track fallback.
+    pub(crate) layer_power_penalty_ortho: [u32; 256],
+    pub(crate) layer_power_penalty_diag: [u32; 256],
+    /// Precomputed `O(1)` pour-crossing penalty grid (ADR-0011).
+    pub(crate) pour_penalties: PourPenaltyGrid,
+    /// `O(1)` inner-plane **Anti-Pad** web proximity penalty grid (ADR-0009, ADR-0011).
+    pub(crate) antipad_grid: AntipadWebGrid,
+    /// Fixed copper obstacles (`locked_tracks`/`locked_vias` + non-ripupable existing copper).
+    pub(crate) fixed_copper: FixedCopperObstacles,
+    /// Sorted, deduplicated list of nets to skip during routing.
+    pub(crate) skip_nets: Vec<NetId>,
+    /// Pre-connected inner-layer **Plane Trunks** with resolved stackup layer indices.
+    pub(crate) plane_trunks: Vec<IndexedPlaneTrunk>,
+    /// Ripupable existing tracks from `RouteSeed` (non-empty only when `allow_ripup == true`).
+    pub(crate) ripup_tracks: Vec<Track>,
+    /// Ripupable existing vias from `RouteSeed` (non-empty only when `allow_ripup == true`).
+    pub(crate) ripup_vias: Vec<Via>,
     /// Deterministic counter of initial A* heap seeds pushed across `astar_search_to_tree` calls.
     #[cfg(test)]
     pub(crate) total_astar_heap_seeds: u64,
 }
 
 impl<'a> GridEngine<'a> {
+    #[cfg(test)]
     pub(crate) fn new(board: &'a Board, cfg: &'a GridConfig) -> Result<Self, RouteError> {
+        Self::new_seeded(board, cfg, &RouteSeed::default())
+    }
+
+    pub(crate) fn new_seeded(
+        board: &'a Board,
+        cfg: &'a GridConfig,
+        seed: &RouteSeed,
+    ) -> Result<Self, RouteError> {
         let geom = GridGeom::try_new(board.outline, board.layers.len(), cfg.pitch)?;
         let pitch = geom.pitch;
         let nl = geom.nl;
@@ -518,6 +558,80 @@ impl<'a> GridEngine<'a> {
 
         let pad_obstacles = PadObstacleGrid::new(geom, board)?;
 
+        // Configure per-layer track disallowance and opt-in Power-layer fallback penalty (ADR-0009).
+        let mut layer_track_disallowed = [false; 256];
+        let mut layer_power_penalty_ortho = [0u32; 256];
+        let mut layer_power_penalty_diag = [0u32; 256];
+        let power_diag = if cfg.ortho_cost > 0 {
+            ((u64::from(POWER_LAYER_TRACK_COST_ORTHO) * u64::from(cfg.diag_cost))
+                / u64::from(cfg.ortho_cost)) as u32
+        } else {
+            POWER_LAYER_TRACK_COST_ORTHO
+        };
+        for l in 0..nl {
+            match board.layers[l as usize].role {
+                LayerRole::Signal | LayerRole::Mixed => {}
+                LayerRole::Jumper => {
+                    layer_track_disallowed[l as usize] = true;
+                }
+                LayerRole::Power => {
+                    if seed.allow_power_layer_tracks {
+                        layer_power_penalty_ortho[l as usize] = POWER_LAYER_TRACK_COST_ORTHO;
+                        layer_power_penalty_diag[l as usize] = power_diag;
+                    } else {
+                        layer_track_disallowed[l as usize] = true;
+                    }
+                }
+            }
+        }
+
+        // Partition seed copper into fixed obstacles vs. ripupable existing routes.
+        let mut skip_nets = seed.skip_nets.clone();
+        skip_nets.sort_unstable();
+        skip_nets.dedup();
+
+        let mut fixed_tracks = seed.locked_tracks.clone();
+        let mut fixed_vias = seed.locked_vias.clone();
+        let mut ripup_tracks = Vec::new();
+        let mut ripup_vias = Vec::new();
+
+        if !seed.allow_ripup {
+            fixed_tracks.extend(seed.existing_tracks.iter().cloned());
+            fixed_vias.extend(seed.existing_vias.iter().cloned());
+        } else {
+            for tr in &seed.existing_tracks {
+                let is_skipped = skip_nets.binary_search(&tr.net).is_ok();
+                let is_routable_net = pad_obstacles.pad_indices(tr.net).len() >= 2;
+                if is_skipped || !is_routable_net {
+                    fixed_tracks.push(tr.clone());
+                } else {
+                    ripup_tracks.push(tr.clone());
+                }
+            }
+            for v in &seed.existing_vias {
+                let is_skipped = skip_nets.binary_search(&v.net).is_ok();
+                let is_routable_net = pad_obstacles.pad_indices(v.net).len() >= 2;
+                if is_skipped || !is_routable_net {
+                    fixed_vias.push(v.clone());
+                } else {
+                    ripup_vias.push(v.clone());
+                }
+            }
+        }
+
+        let mut plane_trunks = Vec::with_capacity(seed.plane_trunks.len());
+        for pt in &seed.plane_trunks {
+            let layer_idx = resolve_layer_index(board, pt.layer)?;
+            plane_trunks.push(IndexedPlaneTrunk {
+                trunk: pt.clone(),
+                layer_idx,
+            });
+        }
+
+        let antipad_grid = AntipadWebGrid::new(geom, board, cfg, &fixed_vias);
+        let fixed_copper = FixedCopperObstacles::new(geom, board, fixed_tracks, fixed_vias)?;
+        let pour_penalties = PourPenaltyGrid::new(geom, board, cfg);
+
         let mut engine = Self {
             board,
             cfg,
@@ -557,12 +671,27 @@ impl<'a> GridEngine<'a> {
             cur_gen: 0,
             tree_gen: vec![0; total],
             tree_epoch: 0,
+            layer_track_disallowed,
+            layer_power_penalty_ortho,
+            layer_power_penalty_diag,
+            pour_penalties,
+            antipad_grid,
+            fixed_copper,
+            skip_nets,
+            plane_trunks,
+            ripup_tracks,
+            ripup_vias,
             #[cfg(test)]
             total_astar_heap_seeds: 0,
         };
 
         // Populate static_flags at base `board.rules.trace_width` (not global max_trace_w).
         engine.populate_static_obstacles(board.rules.trace_width, via_d);
+        engine.fixed_copper.stamp_drill_overlap_static_flags(
+            engine.geom,
+            engine.board,
+            &mut engine.static_flags,
+        );
         Ok(engine)
     }
 
@@ -625,6 +754,9 @@ impl<'a> GridEngine<'a> {
         idx: usize,
         active_w: Nm,
     ) -> bool {
+        if self.layer_track_disallowed[l as usize] {
+            return true;
+        }
         let base_flag = self.is_static_track_blocked(idx);
         let base_w = self.board.rules.trace_width;
         if active_w == base_w {
@@ -679,6 +811,9 @@ impl<'a> GridEngine<'a> {
         is_slash: bool,
         active_w: Nm,
     ) -> bool {
+        if self.layer_track_disallowed[l as usize] {
+            return true;
+        }
         let base_flag = self.is_static_diag_blocked(sq, is_slash);
         let base_w = self.board.rules.trace_width;
         if active_w == base_w {
@@ -837,6 +972,9 @@ impl<'a> GridEngine<'a> {
             + self.parent.capacity() * std::mem::size_of::<u32>()
             + self.seen_gen.capacity() * std::mem::size_of::<u32>()
             + self.tree_gen.capacity() * std::mem::size_of::<u32>()
+            + self.pour_penalties.heap_bytes()
+            + self.antipad_grid.heap_bytes()
+            + self.fixed_copper.heap_bytes()
     }
 
     #[inline]
@@ -878,6 +1016,8 @@ impl<'a> GridEngine<'a> {
             &halos.table,
             true,
             (0.0, halos.r_tt, 0.0, halos.r_tv),
+            (0.0, halos.r_vt, 0.0, halos.r_vv),
+            self.board.rules.via_diameter,
             &mut self.stamped_t,
             &mut self.stamped_v,
             &mut self.stamped_slash,
@@ -895,6 +1035,33 @@ impl<'a> GridEngine<'a> {
         }
         for &sq in &self.stamped_bslash {
             apply(&mut self.occ_diag_bslash, sq as usize, delta);
+        }
+
+        if self.antipad_grid.is_active() {
+            for &(vx, vy, l_lo, l_hi) in &route.vias {
+                self.antipad_grid.stamp_grid_via(
+                    geom,
+                    self.board,
+                    vx,
+                    vy,
+                    l_lo,
+                    l_hi,
+                    route.net_id,
+                    delta,
+                );
+            }
+            for &(pos, diam, l_lo, l_hi) in &route.seeded_vias {
+                self.antipad_grid.stamp_seeded_via(
+                    geom,
+                    self.board,
+                    pos,
+                    diam,
+                    l_lo,
+                    l_hi,
+                    route.net_id,
+                    delta,
+                );
+            }
         }
     }
 
@@ -932,12 +1099,21 @@ impl<'a> GridEngine<'a> {
                 continue;
             }
 
+            let other_halos = &self.rule_halos[other.rule_idx];
+            let active_halos = &self.rule_halos[active_rule_idx];
+            let eff_c = other_halos.clearance.max(active_halos.clearance).0 as f64;
+            let req_vt = self.board.rules.via_diameter.half_f64()
+                + active_halos.trace_width.half_f64()
+                + eff_c;
+            let req_vv = self.board.rules.via_diameter.0 as f64 + eff_c;
             collect_route_halo_cells(
                 geom,
                 other,
                 &ann.table,
                 false,
                 (ann.inner_tt, ann.outer_tt, ann.inner_tv, ann.outer_tv),
+                (other_halos.r_vt, req_vt, other_halos.r_vv, req_vv),
+                self.board.rules.via_diameter,
                 &mut self.stamped_t,
                 &mut self.stamped_v,
                 &mut self.stamped_slash,
@@ -1014,6 +1190,14 @@ impl<'a> GridEngine<'a> {
                 }
             }
         }
+        for &(pos, _, l_lo, l_hi) in &route.seeded_vias {
+            let (vx, vy) = self.snap_point(pos);
+            for l in l_lo..=l_hi {
+                if self.occ_via[self.idx(vx, vy, l)] > 1 {
+                    return true;
+                }
+            }
+        }
         false
     }
 }
@@ -1028,6 +1212,8 @@ fn collect_route_halo_cells(
     table: &HaloTable,
     include_self_diag: bool,
     stub_radii: (f64, f64, f64, f64),
+    via_radii: (f64, f64, f64, f64),
+    base_via_d: Nm,
     stamped_t: &mut Vec<u32>,
     stamped_v: &mut Vec<u32>,
     stamped_slash: &mut Vec<u32>,
@@ -1152,6 +1338,60 @@ fn collect_route_halo_cells(
                         let db = segment_to_segment_distance_nm(Segment::new(p10, p01), seg);
                         if (in_tt <= 0.0 || db >= in_tt) && db < out_tt {
                             stamped_bslash.push(geom.idx(x, y, l) as u32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stamp continuous clearance halos around off-grid ripupable seeded vias.
+    let (in_vt, out_vt, in_vv, out_vv) = via_radii;
+    if !route.seeded_vias.is_empty() && out_vt.max(out_vv) > 0.0 {
+        let diag_pad = (geom.pitch as f64) * std::f64::consts::SQRT_2;
+        for &(pos, diam, l_lo, l_hi) in &route.seeded_vias {
+            let extra_r = (diam.half_f64() - base_via_d.half_f64()).max(0.0);
+            let eff_in_vt = if in_vt > 0.0 { in_vt + extra_r } else { 0.0 };
+            let eff_out_vt = out_vt + extra_r;
+            let eff_in_vv = if in_vv > 0.0 { in_vv + extra_r } else { 0.0 };
+            let eff_out_vv = out_vv + extra_r;
+            let max_r = eff_out_vt.max(eff_out_vv);
+            let (x0, x1, y0, y1) = geom.bbox_cell_range(Rect::new(pos, pos), max_r + diag_pad);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let pt = geom.cell_point(x, y);
+                    let d = pt.distance_nm(pos);
+                    let bt = (eff_in_vt <= 0.0 || d >= eff_in_vt) && d < eff_out_vt;
+                    let bv = (eff_in_vv <= 0.0 || d >= eff_in_vv) && d < eff_out_vv;
+                    let (bs, bb) =
+                        if x + 1 < geom.nx && y + 1 < geom.ny && d < eff_out_vt + diag_pad {
+                            let p11 = geom.cell_point(x + 1, y + 1);
+                            let p10 = geom.cell_point(x + 1, y);
+                            let p01 = geom.cell_point(x, y + 1);
+                            let ds = point_to_segment_distance_nm(pos, Segment::new(pt, p11));
+                            let db = point_to_segment_distance_nm(pos, Segment::new(p10, p01));
+                            (
+                                (eff_in_vt <= 0.0 || ds >= eff_in_vt) && ds < eff_out_vt,
+                                (eff_in_vt <= 0.0 || db >= eff_in_vt) && db < eff_out_vt,
+                            )
+                        } else {
+                            (false, false)
+                        };
+                    if bt || bv || bs || bb {
+                        for l in l_lo..=l_hi {
+                            let id = geom.idx(x, y, l) as u32;
+                            if bt {
+                                stamped_t.push(id);
+                            }
+                            if bv {
+                                stamped_v.push(id);
+                            }
+                            if bs {
+                                stamped_slash.push(id);
+                            }
+                            if bb {
+                                stamped_bslash.push(id);
+                            }
                         }
                     }
                 }
@@ -1476,6 +1716,8 @@ mod tests {
             vias: vec![],
             stub_segments: vec![],
             stub_check_cells: vec![],
+            seeded_vias: vec![],
+            seeded_geometry: None,
         };
         let r_bslash = NetRoute {
             net_id: n2,
@@ -1487,6 +1729,8 @@ mod tests {
             vias: vec![],
             stub_segments: vec![],
             stub_check_cells: vec![],
+            seeded_vias: vec![],
+            seeded_geometry: None,
         };
 
         engine.stamp_net(&r_slash, 1);
@@ -1522,6 +1766,8 @@ mod tests {
             vias: vec![],
             stub_segments: vec![],
             stub_check_cells: vec![stub_c],
+            seeded_vias: vec![],
+            seeded_geometry: None,
         };
         engine.occ_track[stub_c] = 1;
         assert!(!engine.has_conflict(&r_stub));
@@ -1729,6 +1975,8 @@ mod tests {
             vias: vec![],
             stub_segments: vec![],
             stub_check_cells: vec![],
+            seeded_vias: vec![],
+            seeded_geometry: None,
         };
         let routes = vec![Some(r_base), None];
         engine.apply_annular_net_deltas(&routes, 1, idx_base);
@@ -1871,6 +2119,8 @@ mod tests {
             vias: vec![],
             stub_segments: vec![(stub_seg, 0)],
             stub_check_cells: vec![],
+            seeded_vias: vec![],
+            seeded_geometry: None,
         };
         let (mut st, mut sv, mut ss, mut sb) = (vec![], vec![], vec![], vec![]);
         collect_route_halo_cells(
@@ -1879,6 +2129,8 @@ mod tests {
             &empty_table,
             false,
             (0.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 0.0),
+            board.rules.via_diameter,
             &mut st,
             &mut sv,
             &mut ss,
@@ -1894,6 +2146,8 @@ mod tests {
             &empty_table,
             false,
             (0.0, 1.2 * pitch_f, 0.0, 1.7 * pitch_f),
+            (0.0, 0.0, 0.0, 0.0),
+            board.rules.via_diameter,
             &mut st,
             &mut sv,
             &mut ss,
@@ -1913,6 +2167,8 @@ mod tests {
             &empty_table,
             false,
             (0.8 * pitch_f, 1.6 * pitch_f, 1.2 * pitch_f, 2.2 * pitch_f),
+            (0.0, 0.0, 0.0, 0.0),
+            board.rules.via_diameter,
             &mut st,
             &mut sv,
             &mut ss,

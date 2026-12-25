@@ -6,10 +6,12 @@ mod astar;
 mod emit;
 mod grid;
 mod obstacles;
+mod pour_penalties;
+mod seed;
 
 use std::time::Instant;
 
-use pcb_core::{Board, Nm, RouteError, RouteOutput, RouteStats, Router};
+use pcb_core::{Board, Nm, RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter};
 
 use crate::grid::GridEngine;
 
@@ -30,6 +32,13 @@ pub struct GridConfig {
     pub bend_cost: u32,
     /// Slight directional preference (horizontal on even layers, vertical on odd layers).
     pub layer_bias_cost: u32,
+    /// Soft penalty per orthogonal step for foreign-net tracks inside a penalized **Zone Outline**
+    /// (scaled proportionally to `diag_cost / ortho_cost` for diagonal steps; `0` disables).
+    pub pour_cross_cost: u32,
+    /// Soft penalty per offending foreign **Anti-Pad** neighbor on a `LayerRole::Power` layer
+    /// when a foreign **Through-Via** leaves less than `zone.min_thickness` of copper web
+    /// (capped at `2 * antipad_web_cost`; `0` disables).
+    pub antipad_web_cost: u32,
     /// Emit PathFinder congestion history heatmap in `RouteOutput::debug`.
     pub emit_debug_overlay: bool,
 }
@@ -44,6 +53,8 @@ impl Default for GridConfig {
             via_cost: 900,
             bend_cost: 20,
             layer_bias_cost: 15,
+            pour_cross_cost: 40,
+            antipad_web_cost: 150,
             emit_debug_overlay: true,
         }
     }
@@ -69,10 +80,16 @@ impl Router for GridRouter {
     }
 
     fn route(&self, board: &Board) -> Result<RouteOutput, RouteError> {
+        self.route_seeded(board, &RouteSeed::default())
+    }
+}
+
+impl SeededRouter for GridRouter {
+    fn route_seeded(&self, board: &Board, seed: &RouteSeed) -> Result<RouteOutput, RouteError> {
         let start = Instant::now();
         board.validate()?;
 
-        let mut engine = GridEngine::new(board, &self.config)?;
+        let mut engine = GridEngine::new_seeded(board, &self.config, seed)?;
         let (solution, iterations, debug) = engine.run()?;
         let estimated_heap_bytes = Some(engine.heap_bytes() as u64);
 
