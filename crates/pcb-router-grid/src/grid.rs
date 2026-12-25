@@ -243,6 +243,7 @@ impl<'a> GridEngine<'a> {
         self.geom.snap_point(p)
     }
 
+    /// Stamp (+1) or unstamp (-1) a routed net's clearance halos into the PathFinder occupancy grids.
     pub(crate) fn stamp_net(&mut self, route: &NetRoute, delta: i32) {
         let apply = |grid: &mut [u16], idx: usize, delta: i32| {
             if delta > 0 {

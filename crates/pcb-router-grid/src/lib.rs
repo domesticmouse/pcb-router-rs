@@ -9,9 +9,6 @@ use pcb_core::{Board, Nm, RouteError, RouteOutput, RouteStats, Router};
 
 use crate::grid::GridEngine;
 
-/// Tolerance matching `pcb_drc::connectivity::CONTACT_EPS_NM` for direct pad-to-pad contact.
-pub(crate) const CONTACT_EPS_NM: f64 = 10.0;
-
 /// Configuration parameters for [`GridRouter`].
 #[derive(Clone, Debug)]
 pub struct GridConfig {

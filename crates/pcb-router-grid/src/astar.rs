@@ -4,8 +4,11 @@ use std::collections::{BinaryHeap, HashSet};
 use pcb_core::distance::pad_to_pad_distance_nm;
 use pcb_core::{DebugOverlay, Layer, NetId, Nm, Pad, Rect, RouteError, RoutingSolution};
 
-use crate::CONTACT_EPS_NM;
 use crate::grid::{Cell, GridEngine, NetRoute, net_bbox_perimeter};
+
+/// Contact tolerance (10 nm) matching `pcb_drc::connectivity::CONTACT_EPS_NM` for
+/// direct same-net pad-to-pad **Electrical Contact** (zero-track component grouping).
+const CONTACT_EPS_NM: f64 = 10.0;
 
 // 8 planar octilinear directions: E, NE, N, NW, W, SW, S, SE
 const DIRS: [(i32, i32); 8] = [
