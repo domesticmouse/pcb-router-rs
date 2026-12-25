@@ -1,0 +1,1382 @@
+use pcb_core::distance::{
+    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
+};
+use pcb_core::{Board, NetId, Nm, Pad, Rect, RouteError};
+
+use crate::grid::{GridEngine, GridGeom};
+
+#[inline]
+fn inc_refcount(grid: &mut [u16], idx: usize, kind: &str) -> Result<(), RouteError> {
+    grid[idx] = grid[idx].checked_add(1).ok_or_else(|| {
+        RouteError::Unsupported(format!(
+            "pad obstacle {kind} reference count overflow at cell {idx} (exceeds u16::MAX)"
+        ))
+    })?;
+    Ok(())
+}
+
+#[inline]
+fn dec_refcount(grid: &mut [u16], idx: usize) {
+    debug_assert!(
+        grid[idx] > 0,
+        "pad obstacle reference count underflow at cell {idx}"
+    );
+    grid[idx] -= 1;
+}
+
+/// Collect stackup layer indices in `0..geom.nl` covered by `pad.layers`.
+#[inline]
+fn pad_layer_indices(geom: GridGeom, board: &Board, pad: &Pad, out: &mut [u8; 256]) -> usize {
+    let mut count = 0usize;
+    for l in 0..geom.nl {
+        if pad.layers.contains(board.layers[l as usize].id) {
+            out[count] = l;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Deterministic base-rule pad cell visitor shared across initial stamping, active-net
+/// unstamping, and active-net restamping so all three visit the exact same cell set.
+fn visit_pad_base_cells(
+    geom: GridGeom,
+    board: &Board,
+    pad: &Pad,
+    pad_clr: Nm,
+    mut f: impl FnMut(usize, bool, bool) -> Result<(), RouteError>,
+) -> Result<(), RouteError> {
+    let base_half_t = board.rules.trace_width.half_f64();
+    let half_v = board.rules.via_diameter.half_f64();
+    let clr = pad_clr.0 as f64;
+    let base_req_t = base_half_t + clr;
+    let base_req_v = half_v + clr;
+
+    let mut layer_indices = [0u8; 256];
+    let layer_count = pad_layer_indices(geom, board, pad, &mut layer_indices);
+    if layer_count == 0 {
+        return Ok(());
+    }
+
+    let (x0, x1, y0, y1) = geom.bbox_cell_range(pad.bbox(), base_req_v.max(base_req_t));
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let pt = geom.cell_point(x, y);
+            let d = point_to_pad_distance_nm(pt, pad);
+            let blocks_track = d < base_req_t;
+            let blocks_via = d < base_req_v;
+            if blocks_track || blocks_via {
+                for &l in &layer_indices[..layer_count] {
+                    let id = geom.idx(x, y, l);
+                    f(id, blocks_track, blocks_via)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct NetPadEntry {
+    net_id: NetId,
+    trace_width: Nm,
+    clearance: Nm,
+    pad_indices: Vec<usize>,
+}
+
+/// Shared `O(Grid)` reference-counted pad-obstacle grid with pre-indexed `pads_by_net`
+/// and reversible per-net override and same-net via-halo scratch buffers.
+pub(crate) struct PadObstacleGrid {
+    /// Reference-counted track blocking occupancy from base pads and active overrides.
+    pad_occ_track: Vec<u16>,
+    /// Reference-counted via blocking occupancy from base pads, active overrides, and same-net via halos.
+    pad_occ_via: Vec<u16>,
+    /// Pre-indexed pad indices and effective rules per net, sorted by `NetId`.
+    pads_by_net: Vec<NetPadEntry>,
+    /// Reusable scratch list of track cells temporarily stamped for wider/higher-clearance overrides.
+    temp_override_track: Vec<usize>,
+    /// Reusable scratch list of via cells temporarily stamped for higher-clearance overrides.
+    temp_override_via: Vec<usize>,
+    /// Reusable scratch list of via cells temporarily stamped for same-net multi-pin via drill halos.
+    temp_via_stamps: Vec<usize>,
+}
+
+impl PadObstacleGrid {
+    pub(crate) fn new(geom: GridGeom, board: &Board) -> Result<Self, RouteError> {
+        let total = geom.total_cells();
+        let mut pads_by_net: Vec<NetPadEntry> = board
+            .nets
+            .iter()
+            .map(|n| NetPadEntry {
+                net_id: n.id,
+                trace_width: n.trace_width.unwrap_or(board.rules.trace_width),
+                clearance: board.rules.clearance.max(n.clearance.unwrap_or(Nm::ZERO)),
+                pad_indices: Vec::new(),
+            })
+            .collect();
+        pads_by_net.sort_unstable_by_key(|e| e.net_id);
+
+        for (pad_idx, pad) in board.pads.iter().enumerate() {
+            if let Some(net_id) = pad.net
+                && let Ok(slot) = pads_by_net.binary_search_by_key(&net_id, |e| e.net_id)
+            {
+                pads_by_net[slot].pad_indices.push(pad_idx);
+            }
+        }
+
+        let mut grid = Self {
+            pad_occ_track: vec![0; total],
+            pad_occ_via: vec![0; total],
+            pads_by_net,
+            temp_override_track: Vec::new(),
+            temp_override_via: Vec::new(),
+            temp_via_stamps: Vec::new(),
+        };
+
+        // Stamp every pad (including unconnected `pad.net == None` and single-pad nets) once at base rules.
+        for pad in &board.pads {
+            let pad_clr = pad
+                .net
+                .and_then(|nid| grid.net_entry(nid).map(|e| e.clearance))
+                .unwrap_or(board.rules.clearance);
+            visit_pad_base_cells(geom, board, pad, pad_clr, |id, bt, bv| {
+                if bt {
+                    inc_refcount(&mut grid.pad_occ_track, id, "track")?;
+                }
+                if bv {
+                    inc_refcount(&mut grid.pad_occ_via, id, "via")?;
+                }
+                Ok(())
+            })?;
+        }
+
+        Ok(grid)
+    }
+
+    #[inline]
+    fn net_slot(&self, net_id: NetId) -> Option<usize> {
+        self.pads_by_net
+            .binary_search_by_key(&net_id, |e| e.net_id)
+            .ok()
+    }
+
+    #[inline]
+    fn net_entry(&self, net_id: NetId) -> Option<&NetPadEntry> {
+        self.net_slot(net_id).map(|slot| &self.pads_by_net[slot])
+    }
+
+    #[inline]
+    pub(crate) fn pad_indices(&self, net_id: NetId) -> &[usize] {
+        self.net_entry(net_id)
+            .map_or(&[], |e| e.pad_indices.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn is_track_blocked(&self, idx: usize, track_override: Option<&[bool]>) -> bool {
+        match track_override {
+            Some(mask) => mask[idx],
+            None => self.pad_occ_track[idx] > 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_via_blocked(&self, idx: usize) -> bool {
+        self.pad_occ_via[idx] > 0
+    }
+
+    /// Prepare obstacle state for routing `net_id`: unstamp active net's own pads and
+    /// apply any wider/higher-clearance annular rings (or build a transient track-only mask
+    /// for neckdown nets). Rolls back cleanly on error so grids remain bit-for-bit unchanged.
+    pub(crate) fn begin_net(
+        &mut self,
+        geom: GridGeom,
+        board: &Board,
+        net_id: NetId,
+    ) -> Result<Option<Vec<bool>>, RouteError> {
+        debug_assert!(self.temp_override_track.is_empty());
+        debug_assert!(self.temp_override_via.is_empty());
+        debug_assert!(self.temp_via_stamps.is_empty());
+
+        self.unstamp_net_pads(geom, board, net_id);
+
+        match self.apply_net_overrides(geom, board, net_id) {
+            Ok(track_override) => Ok(track_override),
+            Err(err) => {
+                self.end_net(geom, board, net_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Unconditionally undo all temporary via halos, override rings, and active-net
+    /// unstamping so `pad_occ_track` and `pad_occ_via` return to their exact initial state.
+    pub(crate) fn end_net(&mut self, geom: GridGeom, board: &Board, net_id: NetId) {
+        for id in self.temp_via_stamps.drain(..) {
+            dec_refcount(&mut self.pad_occ_via, id);
+        }
+        for id in self.temp_override_via.drain(..) {
+            dec_refcount(&mut self.pad_occ_via, id);
+        }
+        for id in self.temp_override_track.drain(..) {
+            dec_refcount(&mut self.pad_occ_track, id);
+        }
+        self.restamp_net_pads(geom, board, net_id);
+    }
+
+    fn unstamp_net_pads(&mut self, geom: GridGeom, board: &Board, net_id: NetId) {
+        let Some(slot) = self.net_slot(net_id) else {
+            return;
+        };
+        let pad_clr = self.pads_by_net[slot].clearance;
+        let pad_count = self.pads_by_net[slot].pad_indices.len();
+        for i in 0..pad_count {
+            let pad_idx = self.pads_by_net[slot].pad_indices[i];
+            let pad = &board.pads[pad_idx];
+            let _ = visit_pad_base_cells(geom, board, pad, pad_clr, |id, bt, bv| {
+                if bt {
+                    dec_refcount(&mut self.pad_occ_track, id);
+                }
+                if bv {
+                    dec_refcount(&mut self.pad_occ_via, id);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn restamp_net_pads(&mut self, geom: GridGeom, board: &Board, net_id: NetId) {
+        let Some(slot) = self.net_slot(net_id) else {
+            return;
+        };
+        let pad_clr = self.pads_by_net[slot].clearance;
+        let pad_count = self.pads_by_net[slot].pad_indices.len();
+        for i in 0..pad_count {
+            let pad_idx = self.pads_by_net[slot].pad_indices[i];
+            let pad = &board.pads[pad_idx];
+            let _ = visit_pad_base_cells(geom, board, pad, pad_clr, |id, bt, bv| {
+                if bt {
+                    let next = self.pad_occ_track[id].checked_add(1).expect(
+                        "restamp_net_pads track count cannot overflow after matching unstamp",
+                    );
+                    self.pad_occ_track[id] = next;
+                }
+                if bv {
+                    let next = self.pad_occ_via[id].checked_add(1).expect(
+                        "restamp_net_pads via count cannot overflow after matching unstamp",
+                    );
+                    self.pad_occ_via[id] = next;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn apply_net_overrides(
+        &mut self,
+        geom: GridGeom,
+        board: &Board,
+        net_id: NetId,
+    ) -> Result<Option<Vec<bool>>, RouteError> {
+        let base_trace_w = board.rules.trace_width;
+        let base_clr = board.rules.clearance;
+        let (active_trace_w, active_clr) = match self.net_entry(net_id) {
+            Some(entry) => (entry.trace_width, entry.clearance),
+            None => (base_trace_w, base_clr),
+        };
+
+        let is_neckdown = active_trace_w < base_trace_w;
+        let is_wider = active_trace_w > base_trace_w;
+        let is_higher_clr = active_clr > base_clr;
+
+        if !is_neckdown && !is_wider && !is_higher_clr {
+            return Ok(None);
+        }
+
+        let base_half_t = base_trace_w.half_f64();
+        let active_half_t = active_trace_w.half_f64();
+        let half_v = board.rules.via_diameter.half_f64();
+        let mut layer_indices = [0u8; 256];
+
+        if is_neckdown {
+            // Neckdown override net: pad_occ_via stays unified (plus any additive outer via ring
+            // when active_clr > rules.clearance), while tracks use a transient exact mask.
+            let mut track_mask = vec![false; geom.total_cells()];
+
+            for pad in &board.pads {
+                if pad.net == Some(net_id) {
+                    continue;
+                }
+                let layer_count = pad_layer_indices(geom, board, pad, &mut layer_indices);
+                if layer_count == 0 {
+                    continue;
+                }
+
+                let pad_clr = pad
+                    .net
+                    .and_then(|nid| self.net_entry(nid).map(|e| e.clearance))
+                    .unwrap_or(base_clr);
+                let eff_clr = active_clr.max(pad_clr);
+
+                let req_t = active_half_t + eff_clr.0 as f64;
+                let base_req_v = half_v + pad_clr.0 as f64;
+                let override_req_v = half_v + eff_clr.0 as f64;
+                let need_via_ring = override_req_v > base_req_v;
+
+                let max_req = if need_via_ring {
+                    req_t.max(override_req_v)
+                } else {
+                    req_t
+                };
+                let (x0, x1, y0, y1) = geom.bbox_cell_range(pad.bbox(), max_req);
+
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let pt = geom.cell_point(x, y);
+                        let d = point_to_pad_distance_nm(pt, pad);
+                        let block_t = d < req_t;
+                        let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
+                        if block_t || ring_v {
+                            for &l in &layer_indices[..layer_count] {
+                                let id = geom.idx(x, y, l);
+                                if block_t {
+                                    track_mask[id] = true;
+                                }
+                                if ring_v {
+                                    inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                                    self.temp_override_via.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return Ok(Some(track_mask));
+        }
+
+        // Wider trace_width and/or higher clearance: stamp only the outer annular rings
+        // `[base_req_t, override_req_t)` and `[base_req_v, override_req_v)`.
+        for pad in &board.pads {
+            if pad.net == Some(net_id) {
+                continue;
+            }
+            let pad_clr = pad
+                .net
+                .and_then(|nid| self.net_entry(nid).map(|e| e.clearance))
+                .unwrap_or(base_clr);
+            let eff_clr = active_clr.max(pad_clr);
+
+            let base_req_t = base_half_t + pad_clr.0 as f64;
+            let override_req_t = active_half_t + eff_clr.0 as f64;
+            let need_track_ring = override_req_t > base_req_t;
+
+            let base_req_v = half_v + pad_clr.0 as f64;
+            let override_req_v = half_v + eff_clr.0 as f64;
+            let need_via_ring = override_req_v > base_req_v;
+
+            if !need_track_ring && !need_via_ring {
+                continue;
+            }
+
+            let layer_count = pad_layer_indices(geom, board, pad, &mut layer_indices);
+            if layer_count == 0 {
+                continue;
+            }
+
+            let max_req = match (need_track_ring, need_via_ring) {
+                (true, true) => override_req_t.max(override_req_v),
+                (true, false) => override_req_t,
+                (false, true) => override_req_v,
+                (false, false) => unreachable!(),
+            };
+            let (x0, x1, y0, y1) = geom.bbox_cell_range(pad.bbox(), max_req);
+
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let pt = geom.cell_point(x, y);
+                    let d = point_to_pad_distance_nm(pt, pad);
+                    let ring_t = need_track_ring && d >= base_req_t && d < override_req_t;
+                    let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
+                    if ring_t || ring_v {
+                        for &l in &layer_indices[..layer_count] {
+                            let id = geom.idx(x, y, l);
+                            if ring_t {
+                                inc_refcount(&mut self.pad_occ_track, id, "track")?;
+                                self.temp_override_track.push(id);
+                            }
+                            if ring_v {
+                                inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                                self.temp_override_via.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Temporarily stamp `+1` into `pad_occ_via` over `halo_via_drill` (excluding `(0, 0)`)
+    /// on the newly covered layers in `span.0..=span.1`, recording each stamped cell for rollback.
+    pub(crate) fn stamp_temp_via_halo(
+        &mut self,
+        geom: GridGeom,
+        halo_via_drill: &[(i32, i32)],
+        xy: (u32, u32),
+        span: (u8, u8),
+        already_stamped: &[bool; 256],
+    ) -> Result<(), RouteError> {
+        for &(dx, dy) in halo_via_drill {
+            if let Some((nx, ny)) = geom.offset_xy(xy.0, xy.1, dx, dy) {
+                for l in span.0..=span.1 {
+                    if already_stamped[l as usize] {
+                        continue;
+                    }
+                    let id = geom.idx(nx, ny, l);
+                    inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                    self.temp_via_stamps.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deterministic structural heap usage across all owned buffers in bytes.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let pads_by_net_inner: usize = self
+            .pads_by_net
+            .iter()
+            .map(|e| e.pad_indices.capacity() * std::mem::size_of::<usize>())
+            .sum();
+        self.pad_occ_track.capacity() * std::mem::size_of::<u16>()
+            + self.pad_occ_via.capacity() * std::mem::size_of::<u16>()
+            + self.pads_by_net.capacity() * std::mem::size_of::<NetPadEntry>()
+            + pads_by_net_inner
+            + self.temp_override_track.capacity() * std::mem::size_of::<usize>()
+            + self.temp_override_via.capacity() * std::mem::size_of::<usize>()
+            + self.temp_via_stamps.capacity() * std::mem::size_of::<usize>()
+    }
+}
+
+impl<'a> GridEngine<'a> {
+    pub(crate) fn populate_static_obstacles(&mut self, max_trace_w: Nm, via_d: Nm) {
+        let half_t = max_trace_w.half_f64();
+        let half_v = via_d.half_f64();
+        let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
+        let edge_v = self.board.rules.edge_clearance.0 as f64 + half_v;
+
+        for y in 0..self.geom.ny {
+            for x in 0..self.geom.nx {
+                let pt = self.cell_point(x, y);
+
+                // Compute signed margin to board outer boundary & cutouts once per (x, y).
+                let margin = point_to_board_margin_nm(pt, self.board);
+                let edge_block_t = margin < edge_t;
+                let edge_block_v = margin < edge_v;
+
+                for l in 0..self.geom.nl {
+                    let id = self.idx(x, y, l);
+                    if edge_block_t {
+                        self.static_track_blocked[id] = true;
+                    }
+                    if edge_block_v {
+                        self.static_via_blocked[id] = true;
+                    }
+                }
+            }
+        }
+
+        // Stamp keepouts only within their bounding box for speed on large boards.
+        let keepout_reach = half_v.max(half_t);
+        for ko in &self.board.keepouts {
+            let (x0, x1, y0, y1) = self.geom.bbox_cell_range(ko.rect, keepout_reach);
+
+            for l in 0..self.geom.nl {
+                let layer_id = self.board.layers[l as usize].id;
+                if !ko.layers.contains(layer_id) {
+                    continue;
+                }
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let pt = self.cell_point(x, y);
+                        let d = point_to_keepout_distance_nm(pt, ko);
+                        let id = self.idx(x, y, l);
+                        if d < half_t {
+                            self.static_track_blocked[id] = true;
+                        }
+                        if d < half_v {
+                            self.static_via_blocked[id] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unconditionally block vias across ALL layers wherever a via drill would overlap
+        // any drilled pad's through-board barrel (ignores allow_via_in_pad and pad.layers,
+        // while keeping tracks unblocked for same-net pads).
+        let half_via_drill = self.board.rules.via_drill.half_f64();
+        for pad in &self.board.pads {
+            let Some(pad_drill) = pad.drill else {
+                continue;
+            };
+            let block_dist = half_via_drill + pad_drill.half_f64() + 1.0;
+            let center_rect = Rect::new(pad.position, pad.position);
+            let (x0, x1, y0, y1) = self.geom.bbox_cell_range(center_rect, block_dist);
+
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let pt = self.cell_point(x, y);
+                    if pt.distance_nm(pad.position) < block_dist {
+                        for l in 0..self.geom.nl {
+                            let id = self.idx(x, y, l);
+                            self.static_via_blocked[id] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // When via-in-pad is disallowed, permanently block vias overlapping any Surface-Mount Pad
+        // (SMD) on its copper layers so unstamping the active net preserves via-in-pad rules.
+        if !self.board.rules.allow_via_in_pad {
+            let smd_via_block = half_v + 1.0;
+            let mut layer_indices = [0u8; 256];
+            for pad in &self.board.pads {
+                if !pad.is_smd() {
+                    continue;
+                }
+                let layer_count = pad_layer_indices(self.geom, self.board, pad, &mut layer_indices);
+                if layer_count == 0 {
+                    continue;
+                }
+                let (x0, x1, y0, y1) = self.geom.bbox_cell_range(pad.bbox(), smd_via_block);
+
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let pt = self.cell_point(x, y);
+                        if point_to_pad_distance_nm(pt, pad) < smd_via_block {
+                            for &l in &layer_indices[..layer_count] {
+                                let id = self.idx(x, y, l);
+                                self.static_via_blocked[id] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::build_disk_halo;
+    use crate::{GridConfig, GridRouter};
+    use pcb_core::{LayerId, LayerSet, PadShape, Point};
+    use pcb_harness::{HarnessConfig, Scenario, run_scenario};
+
+    fn quiet_harness_cfg() -> HarnessConfig {
+        HarnessConfig {
+            output_dir: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tht_drill_via_blocking_protects_same_net_and_foreign_partial_layer_pads() {
+        let mut b = Board::builder("tht_via_block", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+
+        // Same-net partial-layer drilled pad (copper only on L0, drill = 0.8mm).
+        b.add_pad(
+            "THT_SELF",
+            Point::mm(4.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n1),
+            Some(Nm::from_mm(0.8)),
+        );
+        // Second pad on N1 on L3 so router MUST place a via near THT_SELF.
+        b.add_smd_circle_pad(
+            "SMD_END",
+            Point::mm(16.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(3),
+            Some(n1),
+        );
+        // Foreign partial-layer drilled pad (copper on L0 & L3 only, drill = 0.8mm).
+        b.add_pad(
+            "THT_FOREIGN",
+            Point::mm(10.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n2),
+            Some(Nm::from_mm(0.8)),
+        );
+
+        let mut board = b.build();
+        // Even with allow_via_in_pad=true, drilled barrels must still block vias on ALL layers.
+        board.rules.allow_via_in_pad = true;
+
+        let cfg = GridConfig::default();
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine init");
+        let track_override = engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n1)
+            .expect("begin_net");
+
+        // Cell at THT_SELF center: static_via_blocked on ALL 4 layers, track unblocked!
+        let (sx, sy) = engine.snap_point(Point::mm(4.0, 5.0));
+        for l in 0..4u8 {
+            let id = engine.idx(sx, sy, l);
+            assert!(
+                engine.static_via_blocked[id],
+                "same-net THT drill must block via on layer {l}"
+            );
+            assert!(
+                !engine.static_track_blocked[id]
+                    && !engine
+                        .pad_obstacles
+                        .is_track_blocked(id, track_override.as_deref()),
+                "same-net THT track must remain unblocked on layer {l}"
+            );
+        }
+
+        // Cell at THT_FOREIGN center: static_via_blocked on ALL 4 layers including inner L1 & L2!
+        let (fx, fy) = engine.snap_point(Point::mm(10.0, 5.0));
+        for l in 0..4u8 {
+            let id = engine.idx(fx, fy, l);
+            assert!(
+                engine.static_via_blocked[id],
+                "foreign partial-layer THT drill must block via on layer {l}"
+            );
+        }
+        engine.pad_obstacles.end_net(engine.geom, &board, n1);
+
+        // Full routing + DRC verification passes cleanly with 0 DrillOverlap violations.
+        let router = GridRouter::new(cfg);
+        let outcome = run_scenario(
+            &router,
+            &Scenario {
+                id: "tht_via_block",
+                description: "same-net and foreign partial-layer THT drill via blocking",
+                board,
+            },
+            &quiet_harness_cfg(),
+        );
+        assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+        assert!(
+            outcome.drc.is_clean(),
+            "expected clean DRC, got: {:?}",
+            outcome.drc.violations
+        );
+    }
+
+    /// Independent brute-force cell-by-cell reference oracle computing exact combined
+    /// `(track_blocked, via_blocked)` masks for `net_id` (plus any same-net `placed_vias`)
+    /// directly from `board` without `PadObstacleGrid`, bbox pruning, or static pad folding.
+    fn brute_force_obstacle_masks(
+        board: &Board,
+        geom: GridGeom,
+        net_id: NetId,
+        placed_vias: &[(u32, u32, u8, u8)],
+    ) -> (Vec<bool>, Vec<bool>) {
+        let total = geom.total_cells();
+        let mut track = vec![false; total];
+        let mut via = vec![false; total];
+
+        let max_trace_w = board
+            .nets
+            .iter()
+            .filter_map(|n| n.trace_width)
+            .fold(board.rules.trace_width, Nm::max);
+        let max_half_t = max_trace_w.half_f64();
+        let active_half_t = board.effective_trace_width(net_id).half_f64();
+        let half_v = board.rules.via_diameter.half_f64();
+        let half_via_drill = board.rules.via_drill.half_f64();
+        let edge_t = board.rules.edge_clearance.0 as f64 + max_half_t;
+        let edge_v = board.rules.edge_clearance.0 as f64 + half_v;
+        let drill_halo = build_disk_halo(board.rules.via_drill.0 as f64, geom.pitch as f64);
+
+        for y in 0..geom.ny {
+            for x in 0..geom.nx {
+                let pt = geom.cell_point(x, y);
+                let margin = point_to_board_margin_nm(pt, board);
+                let edge_block_t = margin < edge_t;
+                let edge_block_v = margin < edge_v;
+
+                for l in 0..geom.nl {
+                    let id = geom.idx(x, y, l);
+                    let layer_id = board.layers[l as usize].id;
+
+                    let mut tb = edge_block_t;
+                    let mut vb = edge_block_v;
+
+                    for ko in &board.keepouts {
+                        if ko.layers.contains(layer_id) {
+                            let d = point_to_keepout_distance_nm(pt, ko);
+                            if d < max_half_t {
+                                tb = true;
+                            }
+                            if d < half_v {
+                                vb = true;
+                            }
+                        }
+                    }
+
+                    for pad in &board.pads {
+                        if let Some(pad_drill) = pad.drill
+                            && pt.distance_nm(pad.position)
+                                < half_via_drill + pad_drill.half_f64() + 1.0
+                        {
+                            vb = true;
+                        }
+                        if !pad.layers.contains(layer_id) {
+                            continue;
+                        }
+                        let d = point_to_pad_distance_nm(pt, pad);
+                        if !board.rules.allow_via_in_pad && pad.is_smd() && d < half_v + 1.0 {
+                            vb = true;
+                        }
+                        if pad.net != Some(net_id) {
+                            let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
+                            if d < active_half_t + clr {
+                                tb = true;
+                            }
+                            if d < half_v + clr {
+                                vb = true;
+                            }
+                        }
+                    }
+
+                    track[id] = tb;
+                    via[id] = vb;
+                }
+            }
+        }
+
+        for &(vx, vy, lo, hi) in placed_vias {
+            for &(dx, dy) in &drill_halo {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                    for l in lo..=hi {
+                        via[geom.idx(nx, ny, l)] = true;
+                    }
+                }
+            }
+        }
+
+        (track, via)
+    }
+
+    fn build_oracle_test_board(allow_via_in_pad: bool) -> (Board, Vec<(&'static str, NetId)>) {
+        let mut b = Board::builder("oracle_board", Rect::from_mm(0.0, 0.0, 14.0, 10.0)).layers(4);
+        b = b.rules(pcb_core::DesignRules {
+            allow_via_in_pad,
+            ..Default::default()
+        });
+
+        let n_normal = b.add_net("NORMAL");
+        let n_wide = b.add_net_with_rules("WIDE", Some(Nm::from_um(500)), None);
+        let n_high_clr = b.add_net_with_rules("HIGH_CLR", None, Some(Nm::from_um(450)));
+        let n_wide_high =
+            b.add_net_with_rules("WIDE_HIGH", Some(Nm::from_um(450)), Some(Nm::from_um(350)));
+        let n_neck = b.add_net_with_rules("NECK", Some(Nm::from_um(120)), None);
+        let n_neck_high =
+            b.add_net_with_rules("NECK_HIGH", Some(Nm::from_um(120)), Some(Nm::from_um(400)));
+        let n_single_hi = b.add_net_with_rules("SINGLE_HI", None, Some(Nm::from_um(600)));
+
+        // Normal net: rotated SMD rect on L0 + same-net partial-layer THT on L0.
+        b.add_pad(
+            "N_SMD",
+            Point::mm(2.5, 2.5),
+            PadShape::Rect {
+                width: Nm::from_mm(1.2),
+                height: Nm::from_mm(0.7),
+            },
+            30_000,
+            LayerSet::Single(LayerId(0)),
+            Some(n_normal),
+            None,
+        );
+        b.add_pad(
+            "N_THT_PARTIAL",
+            Point::mm(5.0, 2.5),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.3),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_normal),
+            Some(Nm::from_mm(0.7)),
+        );
+
+        // Wider net: oval SMD on L0 & L1.
+        b.add_pad(
+            "W_OVAL",
+            Point::mm(8.0, 2.5),
+            PadShape::Oval {
+                width: Nm::from_mm(1.4),
+                height: Nm::from_mm(0.8),
+            },
+            45_000,
+            LayerSet::Some(vec![LayerId(0), LayerId(1)]),
+            Some(n_wide),
+            None,
+        );
+
+        // Higher-clearance net: foreign partial-layer THT (copper on L0 & L3 only).
+        b.add_pad(
+            "HC_THT_PARTIAL",
+            Point::mm(11.0, 2.5),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n_high_clr),
+            Some(Nm::from_mm(0.8)),
+        );
+
+        // Wider + higher-clearance net: SMD roundrect on L3.
+        b.add_pad(
+            "WH_RR",
+            Point::mm(2.5, 6.5),
+            PadShape::RoundRect {
+                width: Nm::from_mm(1.2),
+                height: Nm::from_mm(0.9),
+                corner_radius: Nm::from_um(200),
+            },
+            15_000,
+            LayerSet::Single(LayerId(3)),
+            Some(n_wide_high),
+            None,
+        );
+
+        // Neckdown net: SMD circle on L0 + full-stackup THT.
+        b.add_smd_circle_pad(
+            "NK_SMD",
+            Point::mm(5.5, 6.5),
+            Nm::from_mm(0.9),
+            LayerId(0),
+            Some(n_neck),
+        );
+        b.add_pad(
+            "NK_THT",
+            Point::mm(5.5, 8.2),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            0,
+            LayerSet::All,
+            Some(n_neck),
+            Some(Nm::from_mm(0.6)),
+        );
+
+        // Neckdown + higher-clearance net: SMD on L2.
+        b.add_smd_circle_pad(
+            "NKH_SMD",
+            Point::mm(8.5, 6.5),
+            Nm::from_mm(1.0),
+            LayerId(2),
+            Some(n_neck_high),
+        );
+
+        // Single-pad net with very high clearance (0.60 mm > all active net clearances).
+        b.add_smd_circle_pad(
+            "SINGLE_HI_PAD",
+            Point::mm(11.5, 6.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_single_hi),
+        );
+
+        // Unconnected SMD pad (`pad.net == None`) and unconnected NPTH (`drill == diameter`).
+        b.add_smd_circle_pad(
+            "UNCONN_SMD",
+            Point::mm(7.0, 4.75),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            None,
+        );
+        b.add_pad(
+            "UNCONN_NPTH",
+            Point::mm(10.0, 8.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+            LayerSet::All,
+            None,
+            Some(Nm::from_mm(1.0)),
+        );
+
+        let board = b.build();
+        board.validate().expect("oracle board must validate");
+        let nets = vec![
+            ("normal", n_normal),
+            ("wide", n_wide),
+            ("high_clr", n_high_clr),
+            ("wide_high_clr", n_wide_high),
+            ("neckdown", n_neck),
+            ("neckdown_high_clr", n_neck_high),
+        ];
+        (board, nets)
+    }
+
+    #[test]
+    fn pad_obstacle_grid_matches_brute_force_reference_oracle() {
+        let cfg = GridConfig::default();
+
+        for allow_via_in_pad in [false, true] {
+            let (board, nets) = build_oracle_test_board(allow_via_in_pad);
+            let mut engine = GridEngine::new(&board, &cfg).expect("engine init");
+            let snap_track = engine.pad_obstacles.pad_occ_track.clone();
+            let snap_via = engine.pad_obstacles.pad_occ_via.clone();
+            let total = engine.geom.total_cells();
+
+            for &(label, net_id) in &nets {
+                let track_override = engine
+                    .pad_obstacles
+                    .begin_net(engine.geom, &board, net_id)
+                    .expect("begin_net");
+
+                let (ref_track, ref_via) =
+                    brute_force_obstacle_masks(&board, engine.geom, net_id, &[]);
+
+                for id in 0..total {
+                    let got_track = engine.static_track_blocked[id]
+                        || engine
+                            .pad_obstacles
+                            .is_track_blocked(id, track_override.as_deref());
+                    let got_via =
+                        engine.static_via_blocked[id] || engine.pad_obstacles.is_via_blocked(id);
+                    assert_eq!(
+                        got_track,
+                        ref_track[id],
+                        "track mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
+                        engine.cell_of(id)
+                    );
+                    assert_eq!(
+                        got_via,
+                        ref_via[id],
+                        "via mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
+                        engine.cell_of(id)
+                    );
+                }
+
+                // Also verify multi-pin same-net via drill halos including disjoint spans and
+                // coaxial span expansion (`L0..=L1` -> `L0..=L2`, plus disjoint `L2..=L3` bridged).
+                let vx = 16u32;
+                let vy = 16u32;
+                let mut already = [false; 256];
+                engine
+                    .pad_obstacles
+                    .stamp_temp_via_halo(
+                        engine.geom,
+                        &engine.halo_via_drill,
+                        (vx, vy),
+                        (0, 1),
+                        &already,
+                    )
+                    .expect("stamp L0..=L1");
+                already[0] = true;
+                already[1] = true;
+                // Expand coaxial via span from L0..=L1 to L0..=L2 (only L2 newly stamped).
+                let stamps_before_expand = engine.pad_obstacles.temp_via_stamps.len();
+                engine
+                    .pad_obstacles
+                    .stamp_temp_via_halo(
+                        engine.geom,
+                        &engine.halo_via_drill,
+                        (vx, vy),
+                        (0, 2),
+                        &already,
+                    )
+                    .expect("expand L0..=L2");
+                assert_eq!(
+                    engine.pad_obstacles.temp_via_stamps.len() - stamps_before_expand,
+                    engine.halo_via_drill.len(),
+                    "coaxial expansion L0..=L1 -> L0..=L2 must stamp only the single newly covered layer L2"
+                );
+                // Add a second distinct via at (vx + 4, vy) spanning L2..=L3.
+                let empty_already = [false; 256];
+                engine
+                    .pad_obstacles
+                    .stamp_temp_via_halo(
+                        engine.geom,
+                        &engine.halo_via_drill,
+                        (vx + 4, vy),
+                        (2, 3),
+                        &empty_already,
+                    )
+                    .expect("stamp second via L2..=L3");
+
+                let placed = [(vx, vy, 0, 2), (vx + 4, vy, 2, 3)];
+                let (_ref_track_v, ref_via_v) =
+                    brute_force_obstacle_masks(&board, engine.geom, net_id, &placed);
+                for id in 0..total {
+                    let got_via =
+                        engine.static_via_blocked[id] || engine.pad_obstacles.is_via_blocked(id);
+                    assert_eq!(
+                        got_via,
+                        ref_via_v[id],
+                        "via-halo mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
+                        engine.cell_of(id)
+                    );
+                }
+
+                // Center cell `(vx, vy)` itself must not have been stamped by `halo_via_drill`.
+                assert!(
+                    !engine
+                        .pad_obstacles
+                        .temp_via_stamps
+                        .contains(&engine.idx(vx, vy, 0)),
+                    "via center must remain unstamped to allow coaxial reuse"
+                );
+
+                engine.pad_obstacles.end_net(engine.geom, &board, net_id);
+                assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track);
+                assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via);
+                assert!(engine.pad_obstacles.temp_override_track.is_empty());
+                assert!(engine.pad_obstacles.temp_override_via.is_empty());
+                assert!(engine.pad_obstacles.temp_via_stamps.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pad_obstacle_grid_rolls_back_identically_on_ok_and_err_routes() {
+        let mut b = Board::builder("rollback_test", Rect::from_mm(0.0, 0.0, 24.0, 14.0)).layers(4);
+        let n_ok_normal = b.add_net("OK_NORMAL");
+        let n_ok_wide =
+            b.add_net_with_rules("OK_WIDE", Some(Nm::from_um(450)), Some(Nm::from_um(350)));
+        let n_ok_neck =
+            b.add_net_with_rules("OK_NECK", Some(Nm::from_um(120)), Some(Nm::from_um(350)));
+        let n_err_multi =
+            b.add_net_with_rules("ERR_MULTI", Some(Nm::from_um(400)), Some(Nm::from_um(300)));
+        let n_err_neck = b.add_net_with_rules("ERR_NECK", Some(Nm::from_um(120)), None);
+
+        // Routable multi-pin normal net with a via (L0 -> L1 -> L2).
+        b.add_smd_circle_pad(
+            "ON1",
+            Point::mm(2.5, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_ok_normal),
+        );
+        b.add_smd_circle_pad(
+            "ON2",
+            Point::mm(6.0, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(1),
+            Some(n_ok_normal),
+        );
+        b.add_smd_circle_pad(
+            "ON3",
+            Point::mm(9.5, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(2),
+            Some(n_ok_normal),
+        );
+
+        // Routable wider + higher-clearance net.
+        b.add_smd_circle_pad(
+            "OW1",
+            Point::mm(2.5, 5.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_ok_wide),
+        );
+        b.add_smd_circle_pad(
+            "OW2",
+            Point::mm(9.5, 5.5),
+            Nm::from_mm(0.8),
+            LayerId(1),
+            Some(n_ok_wide),
+        );
+
+        // Routable neckdown + higher-clearance net.
+        b.add_smd_circle_pad(
+            "OKN1",
+            Point::mm(2.5, 8.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_ok_neck),
+        );
+        b.add_smd_circle_pad(
+            "OKN2",
+            Point::mm(9.5, 8.5),
+            Nm::from_mm(0.8),
+            LayerId(1),
+            Some(n_ok_neck),
+        );
+
+        // 3-pin net where pin 1 -> pin 2 succeeds and places a via (stamping temp_via_stamps),
+        // then pin 3 is sealed behind a full-stackup keepout wall so route_net returns Err!
+        b.add_smd_circle_pad(
+            "EM1",
+            Point::mm(2.5, 11.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_err_multi),
+        );
+        b.add_smd_circle_pad(
+            "EM2",
+            Point::mm(7.0, 11.5),
+            Nm::from_mm(0.8),
+            LayerId(2),
+            Some(n_err_multi),
+        );
+        b.add_smd_circle_pad(
+            "EM3",
+            Point::mm(21.0, 11.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_err_multi),
+        );
+
+        // Neckdown net also split across the keepout wall -> Err(RoutingFailed).
+        b.add_smd_circle_pad(
+            "EN1",
+            Point::mm(13.0, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_err_neck),
+        );
+        b.add_smd_circle_pad(
+            "EN2",
+            Point::mm(21.0, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_err_neck),
+        );
+
+        // Full-stackup barrier splitting x < 16.0 from x > 18.0.
+        b.add_keepout("WALL", Rect::from_mm(16.0, 0.0, 18.0, 14.0), LayerSet::All);
+
+        let board = b.build();
+        board.validate().expect("valid rollback board");
+
+        let cfg = GridConfig::default();
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine init");
+        let snap_track = engine.pad_obstacles.pad_occ_track.clone();
+        let snap_via = engine.pad_obstacles.pad_occ_via.clone();
+
+        for net_id in [n_ok_normal, n_ok_wide, n_ok_neck] {
+            let route = engine.route_net(net_id, 400).expect("expected Ok route");
+            assert!(!route.vias.is_empty(), "expected via placement on {net_id}");
+            assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track);
+            assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via);
+            assert!(engine.pad_obstacles.temp_override_track.is_empty());
+            assert!(engine.pad_obstacles.temp_override_via.is_empty());
+            assert!(engine.pad_obstacles.temp_via_stamps.is_empty());
+        }
+
+        for net_id in [n_err_multi, n_err_neck] {
+            let err = engine
+                .route_net(net_id, 400)
+                .expect_err("expected RoutingFailed");
+            assert!(
+                matches!(err, RouteError::RoutingFailed(_)),
+                "expected RoutingFailed, got {err:?}"
+            );
+            assert_eq!(
+                engine.pad_obstacles.pad_occ_track, snap_track,
+                "pad_occ_track corrupted after Err on {net_id}"
+            );
+            assert_eq!(
+                engine.pad_obstacles.pad_occ_via, snap_via,
+                "pad_occ_via corrupted after Err on {net_id}"
+            );
+            assert!(engine.pad_obstacles.temp_override_track.is_empty());
+            assert!(engine.pad_obstacles.temp_override_via.is_empty());
+            assert!(engine.pad_obstacles.temp_via_stamps.is_empty());
+        }
+    }
+
+    #[test]
+    fn pad_obstacle_grid_u16_overflow_returns_unsupported_without_corruption() {
+        // 1. Direct inc_refcount overflow check (never saturates).
+        let mut cells = vec![u16::MAX - 1, u16::MAX];
+        inc_refcount(&mut cells, 0, "track").expect("u16::MAX - 1 + 1 must succeed");
+        assert_eq!(cells[0], u16::MAX);
+        let err = inc_refcount(&mut cells, 1, "track").expect_err("u16::MAX + 1 must overflow");
+        assert!(matches!(err, RouteError::Unsupported(_)));
+        assert_eq!(cells[1], u16::MAX);
+
+        // 2. Mid-ring overflow during `begin_net` (track ring, via ring, and neckdown+high-clr
+        // via ring) as well as `route_net` propagation roll back cleanly.
+        let mut b = Board::builder("overflow_test", Rect::from_mm(0.0, 0.0, 12.0, 10.0)).layers(2);
+        let n_wide = b.add_net_with_rules("WIDE", Some(Nm::from_um(600)), Some(Nm::from_um(500)));
+        let n_neck_hi =
+            b.add_net_with_rules("NECK_HI", Some(Nm::from_um(120)), Some(Nm::from_um(500)));
+        let n_foreign = b.add_net("FOREIGN");
+        b.add_smd_circle_pad(
+            "W1",
+            Point::mm(2.5, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_wide),
+        );
+        b.add_smd_circle_pad(
+            "W2",
+            Point::mm(9.5, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_wide),
+        );
+        b.add_smd_circle_pad(
+            "NH1",
+            Point::mm(2.5, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_neck_hi),
+        );
+        b.add_smd_circle_pad(
+            "NH2",
+            Point::mm(9.5, 2.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_neck_hi),
+        );
+        b.add_smd_circle_pad(
+            "F1",
+            Point::mm(6.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(n_foreign),
+        );
+        let board = b.build();
+        board.validate().expect("valid overflow board");
+
+        let cfg = GridConfig::default();
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine init");
+
+        // Probe the exact ring cells that `begin_net(n_wide)` stamps, picking a non-first cell
+        // so earlier cells in the ring are incremented before overflow triggers.
+        engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n_wide)
+            .expect("probe begin_net");
+        let track_ring_cells = engine.pad_obstacles.temp_override_track.clone();
+        let via_ring_cells = engine.pad_obstacles.temp_override_via.clone();
+        engine.pad_obstacles.end_net(engine.geom, &board, n_wide);
+        assert!(
+            track_ring_cells.len() >= 2 && via_ring_cells.len() >= 2,
+            "expected multi-cell override rings"
+        );
+
+        // Trigger mid-ring overflow on track ring (both `begin_net` and `route_net`).
+        let target_track_cell = track_ring_cells[track_ring_cells.len() / 2];
+        let orig_track_val = engine.pad_obstacles.pad_occ_track[target_track_cell];
+        engine.pad_obstacles.pad_occ_track[target_track_cell] = u16::MAX;
+        let snap_track = engine.pad_obstacles.pad_occ_track.clone();
+        let snap_via = engine.pad_obstacles.pad_occ_via.clone();
+        let err = engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n_wide)
+            .expect_err("expected mid-track-ring overflow");
+        assert!(matches!(err, RouteError::Unsupported(_)));
+        assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track);
+        assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via);
+        assert!(engine.pad_obstacles.temp_override_track.is_empty());
+        assert!(engine.pad_obstacles.temp_override_via.is_empty());
+
+        let err = engine
+            .route_net(n_wide, 400)
+            .expect_err("expected route_net to propagate mid-ring overflow");
+        assert!(matches!(err, RouteError::Unsupported(_)));
+        assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track);
+        assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via);
+
+        // Restore cell and trigger mid-ring overflow on via ring.
+        engine.pad_obstacles.pad_occ_track[target_track_cell] = orig_track_val;
+        let target_via_cell = via_ring_cells[via_ring_cells.len() / 2];
+        let orig_via_val = engine.pad_obstacles.pad_occ_via[target_via_cell];
+        engine.pad_obstacles.pad_occ_via[target_via_cell] = u16::MAX;
+        let snap_track2 = engine.pad_obstacles.pad_occ_track.clone();
+        let snap_via2 = engine.pad_obstacles.pad_occ_via.clone();
+        let err = engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n_wide)
+            .expect_err("expected mid-via-ring overflow");
+        assert!(matches!(err, RouteError::Unsupported(_)));
+        assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track2);
+        assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via2);
+        assert!(engine.pad_obstacles.temp_override_track.is_empty());
+        assert!(engine.pad_obstacles.temp_override_via.is_empty());
+
+        // Restore cell and trigger mid-via-ring overflow in neckdown + higher-clearance branch.
+        engine.pad_obstacles.pad_occ_via[target_via_cell] = orig_via_val;
+        engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n_neck_hi)
+            .expect("probe neck_hi begin_net");
+        let neck_via_ring = engine.pad_obstacles.temp_override_via.clone();
+        engine.pad_obstacles.end_net(engine.geom, &board, n_neck_hi);
+        assert!(
+            neck_via_ring.len() >= 2,
+            "expected multi-cell neckdown via override ring"
+        );
+        let neck_target_cell = neck_via_ring[neck_via_ring.len() / 2];
+        let orig_neck_via = engine.pad_obstacles.pad_occ_via[neck_target_cell];
+        engine.pad_obstacles.pad_occ_via[neck_target_cell] = u16::MAX;
+        let snap_track_nh = engine.pad_obstacles.pad_occ_track.clone();
+        let snap_via_nh = engine.pad_obstacles.pad_occ_via.clone();
+        let err = engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n_neck_hi)
+            .expect_err("expected neckdown mid-via-ring overflow");
+        assert!(matches!(err, RouteError::Unsupported(_)));
+        assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track_nh);
+        assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via_nh);
+        assert!(engine.pad_obstacles.temp_override_via.is_empty());
+        engine.pad_obstacles.pad_occ_via[neck_target_cell] = orig_neck_via;
+
+        // 3. Mid-halo overflow during `stamp_temp_via_halo` rolls back cleanly via `end_net`.
+        assert!(
+            engine.halo_via_drill.len() >= 2,
+            "expected multi-cell via drill halo"
+        );
+        let (dx, dy) = engine.halo_via_drill[engine.halo_via_drill.len() / 2];
+        let vx = 16u32;
+        let vy = 16u32;
+        let (ox, oy) = engine.offset_xy(vx, vy, dx, dy).expect("in-bounds offset");
+        let overflow_via_id = engine.idx(ox, oy, 1);
+        engine.pad_obstacles.pad_occ_via[overflow_via_id] = u16::MAX;
+        let snap_track3 = engine.pad_obstacles.pad_occ_track.clone();
+        let snap_via3 = engine.pad_obstacles.pad_occ_via.clone();
+
+        engine
+            .pad_obstacles
+            .begin_net(engine.geom, &board, n_foreign)
+            .expect("begin_net n_foreign");
+        let already = [false; 256];
+        let err = engine
+            .pad_obstacles
+            .stamp_temp_via_halo(
+                engine.geom,
+                &engine.halo_via_drill,
+                (vx, vy),
+                (0, 1),
+                &already,
+            )
+            .expect_err("expected mid-halo overflow");
+        assert!(matches!(err, RouteError::Unsupported(_)));
+        engine.pad_obstacles.end_net(engine.geom, &board, n_foreign);
+        assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track3);
+        assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via3);
+        assert!(engine.pad_obstacles.temp_via_stamps.is_empty());
+    }
+}
