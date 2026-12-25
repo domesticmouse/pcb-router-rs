@@ -487,8 +487,12 @@ impl<'a> GridEngine<'a> {
         }
 
         // Stamp keepouts only within their bounding box for speed on large boards.
-        let keepout_reach = half_v.max(half_t);
         for ko in &self.board.keepouts {
+            if !(ko.restrictions.tracks || ko.restrictions.vias) {
+                continue;
+            }
+            let keepout_reach = (if ko.restrictions.vias { half_v } else { 0.0 })
+                .max(if ko.restrictions.tracks { half_t } else { 0.0 });
             let (x0, x1, y0, y1) = self.geom.bbox_cell_range(ko.rect, keepout_reach);
 
             for l in 0..self.geom.nl {
@@ -501,10 +505,10 @@ impl<'a> GridEngine<'a> {
                         let pt = self.cell_point(x, y);
                         let d = point_to_keepout_distance_nm(pt, ko);
                         let id = self.idx(x, y, l);
-                        if d < half_t {
+                        if ko.restrictions.tracks && d < half_t {
                             self.static_track_blocked[id] = true;
                         }
-                        if d < half_v {
+                        if ko.restrictions.vias && d < half_v {
                             self.static_via_blocked[id] = true;
                         }
                     }
@@ -721,12 +725,14 @@ mod tests {
                     let mut vb = edge_block_v;
 
                     for ko in &board.keepouts {
-                        if ko.layers.contains(layer_id) {
+                        if ko.layers.contains(layer_id)
+                            && (ko.restrictions.tracks || ko.restrictions.vias)
+                        {
                             let d = point_to_keepout_distance_nm(pt, ko);
-                            if d < max_half_t {
+                            if ko.restrictions.tracks && d < max_half_t {
                                 tb = true;
                             }
-                            if d < half_v {
+                            if ko.restrictions.vias && d < half_v {
                                 vb = true;
                             }
                         }

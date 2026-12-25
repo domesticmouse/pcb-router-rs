@@ -248,6 +248,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
                 net: zone.net,
                 layer: zone.layer,
                 layer_slot: l_slot,
+                kind: zone.kind,
                 clearance: zone.clearance,
                 indexed,
                 bbox,

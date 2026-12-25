@@ -440,10 +440,16 @@ pub fn parse_kicad_pcb_str(
                 }
             }
         }
+        let zone_kind = if teardrop {
+            pcb_core::FilledZoneKind::Teardrop
+        } else {
+            pcb_core::FilledZoneKind::Pour
+        };
         for (layer, polys) in fills_by_layer {
             raw_filled_zones.push(RawFilledZone {
                 net,
                 layer,
+                kind: zone_kind,
                 clearance_mm: filled_clearance_mm,
                 polys,
             });
@@ -556,6 +562,7 @@ pub fn parse_kicad_pcb_str(
                 rect,
                 polygon,
                 layers: rk.layers,
+                restrictions: rk.restrictions,
             })
         })
         .collect();
@@ -598,6 +605,7 @@ pub fn parse_kicad_pcb_str(
         .map(|fz| FilledZone {
             net: fz.net,
             layer: fz.layer,
+            kind: fz.kind,
             clearance: fz.clearance_mm.map(Nm::from_mm).filter(|&c| c > Nm::ZERO),
             polygons: fz
                 .polys

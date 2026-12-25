@@ -115,7 +115,11 @@ pub(crate) fn check_filled_zones(
                 }
                 for &ki in &hit_indices {
                     let ko = &board.keepouts[ki as usize];
-                    if !za.bbox.intersects(ko.rect) {
+                    let restricted = match za.kind {
+                        pcb_core::FilledZoneKind::Pour => ko.restrictions.copper_pours,
+                        pcb_core::FilledZoneKind::Teardrop => ko.restrictions.tracks,
+                    };
+                    if !restricted || !za.bbox.intersects(ko.rect) {
                         continue;
                     }
                     if let Some(hit_pt) =

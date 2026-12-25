@@ -833,6 +833,7 @@ mod tests {
             zones: vec![FilledZone {
                 net: n1,
                 layer: LayerId(1),
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::from_rect(Rect::from_mm(12.4, 3.0, 26.0, 7.0))],
             }],

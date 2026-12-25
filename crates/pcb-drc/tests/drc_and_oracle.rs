@@ -370,6 +370,7 @@ fn filled_copper_zone_connects_pads_and_vias() {
         zones: vec![FilledZone {
             net: gnd,
             layer: LayerId::BOTTOM,
+            kind: pcb_core::FilledZoneKind::Pour,
             clearance: None,
             polygons: vec![Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 9.0))],
         }],
@@ -1152,7 +1153,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         }
 
         for ko in &board.keepouts {
-            if !ko.layers.contains(track.layer) {
+            if !ko.restrictions.tracks || !ko.layers.contains(track.layer) {
                 continue;
             }
             let cp = segment_to_keepout_closest_nm(track.segment(), ko);
@@ -1265,6 +1266,9 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         }
 
         for ko in &board.keepouts {
+            if !ko.restrictions.vias {
+                continue;
+            }
             if let Some(&shared_layer) = valid_layers
                 .iter()
                 .find(|&&l| via.spans_layer(l) && ko.layers.contains(l))
@@ -1599,7 +1603,11 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
 
             // Keepout checks
             for ko in &board.keepouts {
-                if !ko.layers.contains(zone.layer) {
+                let restricted = match zone.kind {
+                    pcb_core::FilledZoneKind::Pour => ko.restrictions.copper_pours,
+                    pcb_core::FilledZoneKind::Teardrop => ko.restrictions.tracks,
+                };
+                if !restricted || !ko.layers.contains(zone.layer) {
                     continue;
                 }
                 if let Some(hit_pt) = polygon_overlaps_keepout_nm(poly, ko, ZONE_KEEPOUT_EPS_NM) {
@@ -2482,6 +2490,7 @@ fn oracle_parity_on_64_plus_vertex_keyhole_seam_zone_connectivity() {
         zones: vec![FilledZone {
             net: gnd,
             layer: LayerId::BOTTOM,
+            kind: pcb_core::FilledZoneKind::Pour,
             clearance: None,
             polygons: vec![
                 keyhole_poly,
@@ -3004,6 +3013,7 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
             FilledZone {
                 net: gnd,
                 layer: LayerId::BOTTOM,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: Some(Nm::from_mm(0.5)),
                 polygons: vec![
                     keyhole_flush_circ,
@@ -3018,6 +3028,7 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
             FilledZone {
                 net: vcc,
                 layer: LayerId::BOTTOM,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::from_rect(Rect::from_mm(2.0, 21.5, 5.45, 23.5))],
             },
@@ -3025,6 +3036,7 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
             FilledZone {
                 net: vcc,
                 layer: LayerId(99),
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::from_rect(Rect::from_mm(0.0, 0.0, 60.0, 40.0))],
             },
@@ -3181,12 +3193,14 @@ fn indexed_zone_helpers_catch_keepouts_board_edge_and_clearances() {
             FilledZone {
                 net: n1,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![big_circle, edge_circle],
             },
             FilledZone {
                 net: n2,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![foreign_circle],
             },
@@ -3352,12 +3366,14 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
             FilledZone {
                 net: n_overlap,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 8.0, 13.0, 12.0))],
             },
             FilledZone {
                 net: n_overlap,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::from_rect(Rect::from_mm(11.0, 8.0, 20.0, 12.0))],
             },
@@ -3365,6 +3381,7 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
             FilledZone {
                 net: n_teardrop,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::new(vec![
                     Point::mm(4.5, 24.0),
@@ -3375,6 +3392,7 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
             FilledZone {
                 net: n_teardrop,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::from_rect(Rect {
                     min: Point::nm(10_000_008, 23_000_000),
@@ -3385,6 +3403,7 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
             FilledZone {
                 net: n_islands,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![
                     Polygon::from_rect(Rect::from_mm(4.0, 38.0, 13.0, 42.0)),
@@ -3395,6 +3414,7 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
             FilledZone {
                 net: n_void,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![keyhole_annulus, void_island],
             },
@@ -3402,12 +3422,14 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
             FilledZone {
                 net: n_diff_layer,
                 layer: LayerId::TOP,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 78.0, 14.0, 82.0))],
             },
             FilledZone {
                 net: n_diff_layer,
                 layer: LayerId::BOTTOM,
+                kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![Polygon::from_rect(Rect::from_mm(10.0, 78.0, 20.0, 82.0))],
             },
@@ -3447,5 +3469,179 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
     assert!(
         !is_conn(n_diff_layer),
         "pours on different layers must stay isolated"
+    );
+}
+
+#[test]
+fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_parity() {
+    use pcb_core::{FilledZoneKind, KeepoutRestrictions};
+
+    let mut b = Board::builder("ko_flags", Rect::from_mm(0.0, 0.0, 60.0, 30.0)).layers(4);
+    let n1 = b.add_net("SIG");
+
+    // Three disjoint keepouts on L0: pour-only (x=5..15), track-only (x=22..32), via-only (x=40..50).
+    b.add_keepout_with_restrictions(
+        "KO_POUR_ONLY",
+        Rect::from_mm(5.0, 5.0, 15.0, 25.0),
+        LayerSet::Single(LayerId(0)),
+        KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    );
+    b.add_keepout_with_restrictions(
+        "KO_TRACK_ONLY",
+        Rect::from_mm(22.0, 5.0, 32.0, 25.0),
+        LayerSet::Single(LayerId(0)),
+        KeepoutRestrictions {
+            tracks: true,
+            vias: false,
+            copper_pours: false,
+        },
+    );
+    b.add_keepout_with_restrictions(
+        "KO_VIA_ONLY",
+        Rect::from_mm(40.0, 5.0, 50.0, 25.0),
+        LayerSet::Single(LayerId(1)),
+        KeepoutRestrictions {
+            tracks: false,
+            vias: true,
+            copper_pours: false,
+        },
+    );
+    let board = b.build();
+    assert!(board.validate().is_ok());
+
+    let sol = RoutingSolution {
+        tracks: vec![
+            // Track inside pour-only (allowed)
+            Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(7.0, 8.0),
+                end: Point::mm(13.0, 8.0),
+                width: Nm::from_mm(0.25),
+            },
+            // Track inside track-only (VIOLATION)
+            Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(24.0, 8.0),
+                end: Point::mm(30.0, 8.0),
+                width: Nm::from_mm(0.25),
+            },
+            // Track inside via-only on L1 (allowed)
+            Track {
+                net: n1,
+                layer: LayerId(1),
+                start: Point::mm(42.0, 8.0),
+                end: Point::mm(48.0, 8.0),
+                width: Nm::from_mm(0.25),
+            },
+        ],
+        vias: vec![
+            // Via inside pour-only (allowed)
+            Via {
+                net: n1,
+                position: Point::mm(10.0, 12.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+            // Via inside track-only (allowed)
+            Via {
+                net: n1,
+                position: Point::mm(27.0, 12.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+            // Through-via whose span overlaps L1 inside KO_VIA_ONLY (VIOLATION)
+            Via {
+                net: n1,
+                position: Point::mm(45.0, 12.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+        ],
+        zones: vec![
+            // Pour inside pour-only (VIOLATION)
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(8.0, 15.0, 12.0, 18.0))],
+            },
+            // Teardrop inside pour-only (allowed!)
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Teardrop,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(8.0, 20.0, 12.0, 22.0))],
+            },
+            // Pour inside track-only (allowed!)
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(25.0, 15.0, 29.0, 18.0))],
+            },
+            // Teardrop inside track-only (VIOLATION!)
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Teardrop,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(25.0, 20.0, 29.0, 22.0))],
+            },
+            // Pour + Teardrop inside via-only on L1 (both allowed!)
+            FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(43.0, 15.0, 47.0, 18.0))],
+            },
+            FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Teardrop,
+                clearance: None,
+                polygons: vec![Polygon::from_rect(Rect::from_mm(43.0, 20.0, 47.0, 22.0))],
+            },
+        ],
+    };
+
+    let report = check_drc(&board, &sol);
+    let expected = brute_force_check_drc(&board, &sol);
+    assert_eq!(
+        report, expected,
+        "KeepoutRestrictions DRC oracle parity mismatch"
+    );
+
+    let ko_violations: Vec<(&str, &str)> = report
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::Keepout { keepout, item, .. } => Some((keepout.as_str(), item.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ko_violations,
+        vec![
+            ("KO_TRACK_ONLY", "track#1(N1)"),
+            ("KO_VIA_ONLY", "via#2(N1)"),
+            ("KO_POUR_ONLY", "zone#0[0](N1)"),
+            ("KO_TRACK_ONLY", "zone#3[0](N1)"),
+        ]
     );
 }

@@ -875,3 +875,107 @@ fn four_layer_intermediate_via_span_tap_uses_zero_extra_vias() {
     );
     assert_eq!(outcome.drc.metrics.routed_nets, 1);
 }
+
+#[test]
+fn router_crosses_pour_only_keepout_and_respects_track_and_via_restrictions() {
+    use pcb_core::KeepoutRestrictions;
+
+    let router = GridRouter::default();
+
+    // 1. Full-height pour-only keepout spanning all layers across the center:
+    // tracks and vias must cross it cleanly with zero DRC violations.
+    let mut b = Board::builder("pour_only_ko", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(2);
+    let sig = b.add_net("SIG");
+    b.add_smd_circle_pad(
+        "P1",
+        Point::mm(3.0, 6.0),
+        Nm::from_mm(0.8),
+        LayerId(0),
+        Some(sig),
+    );
+    b.add_smd_circle_pad(
+        "P2",
+        Point::mm(17.0, 6.0),
+        Nm::from_mm(0.8),
+        LayerId(1),
+        Some(sig),
+    );
+    b.add_keepout_with_restrictions(
+        "KO_POUR_WALL",
+        Rect::from_mm(6.0, 0.0, 14.0, 12.0),
+        LayerSet::All,
+        KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    );
+    let board = b.build();
+
+    let outcome = run_scenario(
+        &router,
+        &Scenario {
+            id: "pour_only_ko",
+            description: "tracks and vias route cleanly across a full-height pour-only keepout",
+            board,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+    assert!(
+        outcome.drc.is_clean(),
+        "expected 0 DRC violations across pour-only keepout, got: {:?}",
+        outcome.drc.violations
+    );
+    assert_eq!(outcome.drc.metrics.routed_nets, 1);
+
+    // 2. Full-height via-only keepout covering x=6..14 on all layers:
+    // L0->L1 net can still run tracks straight through x=6..14 while placing its via outside.
+    let mut b2 = Board::builder("via_only_ko", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(2);
+    let sig2 = b2.add_net("SIG2");
+    b2.add_smd_circle_pad(
+        "Q1",
+        Point::mm(3.0, 6.0),
+        Nm::from_mm(0.8),
+        LayerId(0),
+        Some(sig2),
+    );
+    b2.add_smd_circle_pad(
+        "Q2",
+        Point::mm(17.0, 6.0),
+        Nm::from_mm(0.8),
+        LayerId(1),
+        Some(sig2),
+    );
+    b2.add_keepout_with_restrictions(
+        "KO_VIA_WALL",
+        Rect::from_mm(6.0, 0.0, 14.0, 12.0),
+        LayerSet::All,
+        KeepoutRestrictions {
+            tracks: false,
+            vias: true,
+            copper_pours: false,
+        },
+    );
+    let board2 = b2.build();
+    let outcome2 = run_scenario(
+        &router,
+        &Scenario {
+            id: "via_only_ko",
+            description: "tracks cross via-only keepout while vias detour outside",
+            board: board2,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(
+        outcome2.error.is_none(),
+        "route error: {:?}",
+        outcome2.error
+    );
+    assert!(
+        outcome2.drc.is_clean(),
+        "expected 0 DRC violations with via-only keepout, got: {:?}",
+        outcome2.drc.violations
+    );
+    assert_eq!(outcome2.drc.metrics.routed_nets, 1);
+}

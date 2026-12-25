@@ -93,7 +93,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
         for &ki in &hit_indices {
             let ko = &board.keepouts[ki as usize];
-            if !tbb.intersects(ko.rect) {
+            if !ko.restrictions.tracks || !tbb.intersects(ko.rect) {
                 continue;
             }
             let cp = segment_to_keepout_closest_nm(track.segment(), ko);
@@ -218,6 +218,9 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
         for &ki in &hit_indices {
             let ko = &board.keepouts[ki as usize];
+            if !ko.restrictions.vias {
+                continue;
+            }
             if let Some(&shared_layer) = valid_layers
                 .iter()
                 .find(|&&l| via.spans_layer(l) && ko.layers.contains(l))

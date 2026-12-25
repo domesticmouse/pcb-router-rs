@@ -262,6 +262,7 @@ fn polygon_and_keepout_distance_parity() {
         rect: Rect::from_mm(2.0, 2.0, 8.0, 8.0),
         polygon: None,
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
     let ko_poly = Keepout {
         polygon: Some(poly),
@@ -900,6 +901,7 @@ fn polygon_keepout_distance_and_eroded_interior_overlap_rect_and_circle() {
         rect: Rect::from_mm(6.0, 6.0, 14.0, 14.0),
         polygon: None,
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
 
     // Legal KiCad flush cutout around rect_ko with a Keyhole Seam:
@@ -944,6 +946,7 @@ fn polygon_keepout_distance_and_eroded_interior_overlap_rect_and_circle() {
         rect: circ_poly.bbox().unwrap(),
         polygon: Some(circ_poly.clone()),
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
 
     // Build a Keyhole Seam pour whose inner ring matches circ_poly with +-1 nm jitter.
@@ -1049,6 +1052,7 @@ fn polygon_overlaps_keepout_covers_rect_and_poly_branches() {
         rect: Rect::from_mm(10.0, 10.0, 20.0, 20.0),
         polygon: None,
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
     assert!(polygon_overlaps_keepout_nm(&Polygon::new(vec![]), &rect_ko, 10.0).is_none());
 
@@ -1084,6 +1088,7 @@ fn polygon_overlaps_keepout_covers_rect_and_poly_branches() {
         rect: tri_ccw.bbox().unwrap(),
         polygon: Some(tri_ccw.clone()),
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
     let tri_cw = Polygon::new(vec![
         Point::mm(10.0, 10.0),
@@ -1095,6 +1100,7 @@ fn polygon_overlaps_keepout_covers_rect_and_poly_branches() {
         rect: tri_cw.bbox().unwrap(),
         polygon: Some(tri_cw),
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
 
     // Branch 1: zone vertex strictly inside keepout.
@@ -1124,6 +1130,7 @@ fn polygon_overlaps_keepout_covers_rect_and_poly_branches() {
         rect: tiny_tri.bbox().unwrap(),
         polygon: Some(tiny_tri),
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
     assert!(polygon_overlaps_keepout_nm(&enclosing, &tiny_ko, 2.0).is_some());
 }
@@ -1135,6 +1142,7 @@ fn polygon_to_keepout_and_segments_intersect_edge_cases() {
         rect: Rect::from_mm(10.0, 10.0, 20.0, 20.0),
         polygon: None,
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
     // Empty polygon -> infinity
     assert!(polygon_to_keepout_distance_nm(&Polygon::new(vec![]), &rect_ko).is_infinite());
@@ -1346,6 +1354,7 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
         rect: Rect::from_mm(68.0, 48.0, 72.0, 52.0),
         polygon: None,
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
     assert_eq!(
         indexed_polygon_overlaps_keepout_nm(&ikeyhole, &rect_ko, 10.0),
@@ -1361,6 +1370,7 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
         rect: tri.bbox().unwrap(),
         polygon: Some(tri),
         layers: LayerSet::All,
+        restrictions: pcb_core::KeepoutRestrictions::ALL,
     };
     assert_eq!(
         indexed_polygon_overlaps_keepout_nm(&ikeyhole, &poly_ko, 10.0),
