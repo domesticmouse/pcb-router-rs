@@ -11,6 +11,7 @@ use pcb_core::{
 };
 
 use crate::config::PourPipelineConfig;
+use crate::emi::{EmiStitchOutcome, run_emi_stitching};
 use crate::fanout::run_plane_fanout;
 use crate::filler::fill_zones;
 use crate::recovery::{
@@ -383,6 +384,21 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             higher_priority_nets.insert(net_id);
         }
 
+        // Stage 3b: Optional EMI and return-path Stitching Via policies (ADR-0010).
+        // Completely skipped when `config.emi` has all sub-policies disabled (default).
+        let mut emi_out = EmiStitchOutcome::default();
+        if self.config.emi.is_enabled() {
+            if pour_dirty {
+                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                pour_dirty = false;
+            }
+            emi_out = run_emi_stitching(board, &pour, &tracks, &mut vias, &self.config.emi)
+                .map_err(pour_err_to_route_err)?;
+            if emi_out.total_placed() > 0 {
+                pour_dirty = true;
+            }
+        }
+
         // Stage 4: Final clean `pcb-pour` pass.
         if pour_dirty {
             pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
@@ -398,7 +414,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let zone_count = pour.zones.len();
 
         notes.push(format!(
-            "pour-pipeline: fanout_vias={} fanout_stubs={} fanout_shared={} fanout_unfanned={} deferred={} stitch_vias={} rescued_islands={} tier1_tracks={} tier1_vias={} tier2_runs={} tier3_iters={} zones={} dead_copper={}",
+            "pour-pipeline: fanout_vias={} fanout_stubs={} fanout_shared={} fanout_unfanned={} deferred={} stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} tier1_tracks={} tier1_vias={} tier2_runs={} tier3_iters={} zones={} dead_copper={}",
             fanout.vias.len(),
             fanout.tracks.len(),
             fanout.shared_count,
@@ -406,6 +422,9 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             stage1_skip_nets.len(),
             total_stitch_vias,
             total_rescued_islands,
+            emi_out.return_path_vias,
+            emi_out.fence_vias,
+            emi_out.grid_vias,
             total_recovery_tracks,
             total_recovery_vias,
             total_tier2_runs,
@@ -497,6 +516,19 @@ impl<R: Router> Router for PostPourRouter<R> {
             }
         }
 
+        let mut emi_out = EmiStitchOutcome::default();
+        if self.config.emi.is_enabled() {
+            if pour_dirty {
+                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                pour_dirty = false;
+            }
+            emi_out = run_emi_stitching(board, &pour, &tracks, &mut vias, &self.config.emi)
+                .map_err(pour_err_to_route_err)?;
+            if emi_out.total_placed() > 0 {
+                pour_dirty = true;
+            }
+        }
+
         if pour_dirty {
             pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
         }
@@ -506,9 +538,12 @@ impl<R: Router> Router for PostPourRouter<R> {
         let zone_count = pour.zones.len();
 
         notes.push(format!(
-            "post-pour: stitch_vias={} rescued_islands={} tier1_tracks={} tier1_vias={} zones={} dead_copper={}",
+            "post-pour: stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} tier1_tracks={} tier1_vias={} zones={} dead_copper={}",
             total_stitch_vias,
             total_rescued_islands,
+            emi_out.return_path_vias,
+            emi_out.fence_vias,
+            emi_out.grid_vias,
             total_tier1_tracks,
             total_tier1_vias,
             zone_count,

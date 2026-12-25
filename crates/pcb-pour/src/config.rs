@@ -18,6 +18,10 @@ pub const DEFAULT_RETURN_PATH_MAX_DISTANCE_NM: i64 = 2_000_000;
 /// Default arc-length spacing for board-edge **Via Fences** (`3.0 mm`, ADR-0010).
 pub const DEFAULT_VIA_FENCE_SPACING_NM: i64 = 3_000_000;
 
+/// Default extra inward offset beyond `max(min_edge_clearance, extra_clearance) + via_diameter / 2`
+/// for board-edge **Via Fences** (`0.25 mm`, ADR-0010).
+pub const DEFAULT_VIA_FENCE_EXTRA_INSET_NM: i64 = 250_000;
+
 /// Default lattice pitch for periodic EMI stitching grids (`5.0 mm`, ADR-0010).
 pub const DEFAULT_STITCH_GRID_PITCH_NM: i64 = 5_000_000;
 
@@ -38,12 +42,15 @@ pub enum GridPattern {
 pub struct ReturnPathStitchConfig {
     /// Maximum **Centerline Distance** in nanometers from a qualifying signal via (`2.0 mm` default).
     pub max_distance_nm: i64,
+    /// Optional deterministic cap on **Return-Path Vias** placed by this pass (`None` = unlimited).
+    pub max_vias: Option<usize>,
 }
 
 impl Default for ReturnPathStitchConfig {
     fn default() -> Self {
         Self {
             max_distance_nm: DEFAULT_RETURN_PATH_MAX_DISTANCE_NM,
+            max_vias: None,
         }
     }
 }
@@ -58,6 +65,8 @@ pub struct ViaFenceConfig {
     pub perimeter_offset_nm: Option<i64>,
     /// Also fence interior board cutouts when `true` (`false` default).
     pub include_cutouts: bool,
+    /// Optional deterministic cap on **Via Fence** vias placed by this pass (`None` = unlimited).
+    pub max_vias: Option<usize>,
 }
 
 impl Default for ViaFenceConfig {
@@ -66,6 +75,7 @@ impl Default for ViaFenceConfig {
             spacing_nm: DEFAULT_VIA_FENCE_SPACING_NM,
             perimeter_offset_nm: None,
             include_cutouts: false,
+            max_vias: None,
         }
     }
 }
@@ -78,6 +88,8 @@ pub struct StitchGridConfig {
     pub pitch_nm: i64,
     /// Lattice pattern (`Staggered` default).
     pub pattern: GridPattern,
+    /// Optional deterministic cap on periodic grid vias placed by this pass (`None` = unlimited).
+    pub max_vias: Option<usize>,
 }
 
 impl Default for StitchGridConfig {
@@ -85,6 +97,7 @@ impl Default for StitchGridConfig {
         Self {
             pitch_nm: DEFAULT_STITCH_GRID_PITCH_NM,
             pattern: GridPattern::Staggered,
+            max_vias: None,
         }
     }
 }
@@ -98,7 +111,8 @@ pub struct EmiStitchingConfig {
     pub target_nets: Option<Vec<String>>,
     /// Extra clearance safety margin in nanometers added on top of DRC clearances (`0` default).
     pub extra_clearance_nm: i64,
-    /// Optional deterministic cap on total EMI vias placed (`None` = unlimited).
+    /// Optional deterministic cap on total EMI vias placed across all enabled passes
+    /// (`None` = unlimited).
     pub max_vias: Option<usize>,
     /// Optional **Return-Path Via** placement policy (`None` = disabled).
     pub return_path: Option<ReturnPathStitchConfig>,
@@ -106,6 +120,26 @@ pub struct EmiStitchingConfig {
     pub edge_fence: Option<ViaFenceConfig>,
     /// Optional periodic stitching grid policy (`None` = disabled).
     pub grid: Option<StitchGridConfig>,
+}
+
+impl EmiStitchingConfig {
+    /// Returns `true` if at least one optional EMI stitching sub-policy is enabled.
+    pub const fn is_enabled(&self) -> bool {
+        self.return_path.is_some() || self.edge_fence.is_some() || self.grid.is_some()
+    }
+
+    /// Convenience preset enabling **Return-Path Vias**, outer-perimeter **Via Fence**, and
+    /// periodic staggered stitching grid with ADR-0010 defaults.
+    pub fn recommended() -> Self {
+        Self {
+            target_nets: None,
+            extra_clearance_nm: 0,
+            max_vias: None,
+            return_path: Some(ReturnPathStitchConfig::default()),
+            edge_fence: Some(ViaFenceConfig::default()),
+            grid: Some(StitchGridConfig::default()),
+        }
+    }
 }
 
 /// Unified, engine-agnostic configuration for [`PourPipeline`](crate::PourPipeline) and
@@ -169,9 +203,16 @@ mod tests {
         assert!(!cfg.allow_power_layer_tracks);
         assert!(cfg.emit_debug_overlay);
         assert_eq!(cfg.emi, EmiStitchingConfig::default());
+        assert!(!cfg.emi.is_enabled());
         assert!(cfg.emi.return_path.is_none());
         assert!(cfg.emi.edge_fence.is_none());
         assert!(cfg.emi.grid.is_none());
+
+        let rec = EmiStitchingConfig::recommended();
+        assert!(rec.is_enabled());
+        assert_eq!(rec.return_path, Some(ReturnPathStitchConfig::default()));
+        assert_eq!(rec.edge_fence, Some(ViaFenceConfig::default()));
+        assert_eq!(rec.grid, Some(StitchGridConfig::default()));
     }
 
     #[test]
@@ -204,7 +245,8 @@ mod tests {
         assert_eq!(
             partial.emi.return_path,
             Some(ReturnPathStitchConfig {
-                max_distance_nm: DEFAULT_RETURN_PATH_MAX_DISTANCE_NM
+                max_distance_nm: DEFAULT_RETURN_PATH_MAX_DISTANCE_NM,
+                max_vias: None,
             })
         );
         assert_eq!(
@@ -212,6 +254,7 @@ mod tests {
             Some(StitchGridConfig {
                 pitch_nm: DEFAULT_STITCH_GRID_PITCH_NM,
                 pattern: GridPattern::Orthogonal,
+                max_vias: None,
             })
         );
         assert!(partial.emi.edge_fence.is_none());

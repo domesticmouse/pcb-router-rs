@@ -6,7 +6,10 @@ use pcb_core::{
 };
 use pcb_drc::check_drc;
 use pcb_harness::{assert_pour_suite_clean, default_fixtures_dir, load_kicad_fixtures, scenarios};
-use pcb_pour::{PostPourRouter, PourPipeline, PourPipelineConfig};
+use pcb_pour::{
+    EmiStitchingConfig, PostPourRouter, PourPipeline, PourPipelineConfig, ReturnPathStitchConfig,
+    ViaFenceConfig,
+};
 use pcb_router_grid::GridRouter;
 
 #[test]
@@ -779,5 +782,136 @@ fn all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
         failures.is_empty(),
         "KiCad fixtures failed DRC or assertions:\n{}",
         failures.join("\n")
+    );
+}
+
+#[test]
+fn emi_stitching_return_and_fence() {
+    // Scenario 7 (#121 / #128 / ADR-0010):
+    // 4-layer board with multi-layer GND pours (F.Cu, In1.Cu Power, B.Cu), an inner +3V3 Power
+    // plane on In2.Cu (exercising hard foreign Power-layer Anti-Pad web protection), and
+    // layer-changing signal nets forcing F.Cu <-> B.Cu signal Through-Vias.
+    let mut b = Board::builder("emi_stitching_return_and_fence", Rect::from_mm(0.0, 0.0, 30.0, 22.0))
+        .custom_layers(vec![
+            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+            Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Power),
+            Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+        ]);
+    let gnd = b.add_net("GND");
+    let v33 = b.add_net("+3V3");
+    let sig_a = b.add_net("SIG_A");
+    let sig_b = b.add_net("SIG_B");
+
+    // GND and +3V3 THT pads anchoring the planes.
+    b.add_tht_pad("G1", Point::mm(4.0, 4.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
+    b.add_tht_pad("G2", Point::mm(26.0, 18.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
+    b.add_tht_pad("V1", Point::mm(6.0, 18.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(v33));
+    b.add_tht_pad("V2", Point::mm(24.0, 4.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(v33));
+
+    // Layer-changing signal nets: F.Cu SMD -> B.Cu SMD forcing Through-Vias that jump
+    // between In1.Cu (GND) and B.Cu (GND) across In2.Cu (+3V3).
+    b.add_smd_circle_pad("SA1", Point::mm(8.0, 8.0), Nm::from_mm(1.0), LayerId(0), Some(sig_a));
+    b.add_smd_circle_pad("SA2", Point::mm(22.0, 8.0), Nm::from_mm(1.0), LayerId(3), Some(sig_a));
+    b.add_smd_circle_pad("SB1", Point::mm(8.0, 14.0), Nm::from_mm(1.0), LayerId(0), Some(sig_b));
+    b.add_smd_circle_pad("SB2", Point::mm(22.0, 14.0), Nm::from_mm(1.0), LayerId(3), Some(sig_b));
+
+    let full = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 29.5, 21.5));
+    // Standard 4-layer inner power-plane pullback so the perimeter GND Via Fence sits cleanly
+    // outside +3V3 while interior Return-Path / Grid vias still traverse +3V3 under the hard
+    // foreign Power-layer Anti-Pad web check.
+    let inner_pwr = Polygon::from_rect(Rect::from_mm(2.5, 2.5, 27.5, 19.5));
+    b.add_zone(gnd, LayerId(0), full.clone(), Nm::from_um(250));
+    b.add_zone(gnd, LayerId(1), full.clone(), Nm::from_um(250));
+    b.add_zone(v33, LayerId(2), inner_pwr, Nm::from_um(250));
+    b.add_zone(gnd, LayerId(3), full, Nm::from_um(250));
+
+    let board = b.build();
+
+    // Baseline run with EmiStitchingConfig::default() (all EMI policies disabled).
+    let baseline_router = PourPipeline::new(GridRouter::default());
+    let baseline_out = baseline_router
+        .route(&board)
+        .expect("baseline route should succeed");
+    let baseline_drc = check_drc(&board, &baseline_out.solution);
+    assert!(
+        baseline_drc.is_clean(),
+        "baseline expected 0 DRC errors, got: {:?}",
+        baseline_drc.violations
+    );
+    assert_eq!(baseline_drc.warning_count(), 0);
+
+    // EMI run with Return-Path Vias + outer-perimeter Via Fence enabled.
+    let emi_cfg = PourPipelineConfig {
+        emi: EmiStitchingConfig {
+            return_path: Some(ReturnPathStitchConfig::default()),
+            edge_fence: Some(ViaFenceConfig::default()),
+            ..EmiStitchingConfig::default()
+        },
+        ..PourPipelineConfig::default()
+    };
+    let emi_router = PourPipeline::with_config(GridRouter::default(), emi_cfg);
+    let emi_out = emi_router.route(&board).expect("EMI route should succeed");
+    let emi_drc = check_drc(&board, &emi_out.solution);
+
+    assert!(
+        emi_drc.is_clean(),
+        "EMI run expected 0 DRC errors, got: {:?}",
+        emi_drc.violations
+    );
+    assert_eq!(
+        emi_drc.warning_count(),
+        0,
+        "EMI run expected 0 DRC warnings, got: {:?}",
+        emi_drc.violations
+    );
+    assert!(
+        emi_drc.metrics.stitching_via_count > baseline_drc.metrics.stitching_via_count,
+        "expected strictly more stitching vias with EMI enabled ({}) than default ({})",
+        emi_drc.metrics.stitching_via_count,
+        baseline_drc.metrics.stitching_via_count
+    );
+    let emi_note = emi_out
+        .stats
+        .notes
+        .iter()
+        .find(|n| n.starts_with("pour-pipeline:"))
+        .expect("pour-pipeline summary note");
+    assert!(
+        !emi_note.contains("emi_return=0 "),
+        "expected >= 1 Return-Path Via in emi_stitching_return_and_fence, got note: {emi_note}"
+    );
+    assert!(
+        !emi_note.contains("emi_fence=0 "),
+        "expected >= 1 Via Fence via in emi_stitching_return_and_fence, got note: {emi_note}"
+    );
+
+    // Also verify EmiStitchingConfig::recommended() (return_path + edge_fence + staggered grid)
+    // is DRC-clean with 0 errors and 0 warnings, and adds even more or equal stitching vias.
+    let rec_cfg = PourPipelineConfig {
+        emi: EmiStitchingConfig::recommended(),
+        ..PourPipelineConfig::default()
+    };
+    let rec_router = PourPipeline::with_config(GridRouter::default(), rec_cfg);
+    let rec_out = rec_router
+        .route(&board)
+        .expect("recommended EMI route should succeed");
+    let rec_drc = check_drc(&board, &rec_out.solution);
+    assert!(
+        rec_drc.is_clean(),
+        "recommended EMI run expected 0 DRC errors, got: {:?}",
+        rec_drc.violations
+    );
+    assert_eq!(
+        rec_drc.warning_count(),
+        0,
+        "recommended EMI run expected 0 DRC warnings, got: {:?}",
+        rec_drc.violations
+    );
+    assert!(
+        rec_drc.metrics.stitching_via_count >= emi_drc.metrics.stitching_via_count,
+        "recommended EMI should have >= return+fence stitching vias ({} vs {})",
+        rec_drc.metrics.stitching_via_count,
+        emi_drc.metrics.stitching_via_count
     );
 }
