@@ -101,7 +101,7 @@ The copper-free clearance void cut out of a **Filled Copper Zone** around a diff
 _Avoid_: Clearance hole, pad void, knockout
 
 **Dead Copper**:
-An isolated polygon of a **Filled Copper Zone** that has no **Electrical Contact** with any same-net pad, track, or via.
+An isolated polygon of a poured **Filled Copper Zone** (excluding **Teardrops**) whose multi-layer connected component has no electrical path to any same-net pad.
 _Avoid_: Orphan copper, floating island, isolated pour
 
 **Stitching Via**:
