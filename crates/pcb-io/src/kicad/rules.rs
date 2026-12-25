@@ -90,7 +90,7 @@ enum KicadProNetclassAssignment {
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn resolve_design_rules(
-    root: &SExpr,
+    root: &SExpr<'_>,
     kicad_pro_json: Option<&str>,
     overrides: &DesignRulesOverride,
     layers: &[Layer],

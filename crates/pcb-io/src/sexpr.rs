@@ -1,12 +1,38 @@
+use std::borrow::Cow;
 use std::fmt;
+
+use winnow::Parser;
+use winnow::error::ContextError;
+use winnow::token::{any, take_till, take_while};
 
 /// A single node in a KiCad S-expression tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SExpr {
+pub enum SExpr<'a> {
     /// Unquoted or quoted atomic token.
-    Atom(String),
+    ///
+    /// Unescaped atoms and unescaped quoted strings borrow directly from the
+    /// input slice (`Cow::Borrowed`); quoted strings with escape sequences
+    /// decode into an owned `String` (`Cow::Owned`).
+    Atom(Cow<'a, str>),
     /// Parenthesized list of child S-expression nodes.
-    List(Vec<SExpr>),
+    List(Vec<SExpr<'a>>),
+}
+
+impl Drop for SExpr<'_> {
+    fn drop(&mut self) {
+        let Self::List(children) = self else {
+            return;
+        };
+        if children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(children);
+        while let Some(mut node) = stack.pop() {
+            if let Self::List(ref mut inner) = node {
+                stack.append(inner);
+            }
+        }
+    }
 }
 
 /// Error returned when parsing a KiCad S-expression fails.
@@ -30,19 +56,19 @@ impl fmt::Display for SExprError {
 
 impl std::error::Error for SExprError {}
 
-impl SExpr {
+impl<'a> SExpr<'a> {
     /// Return the underlying string if this node is an [`SExpr::Atom`].
     #[inline]
     pub fn as_atom(&self) -> Option<&str> {
         match self {
-            Self::Atom(s) => Some(s.as_str()),
+            Self::Atom(s) => Some(s.as_ref()),
             Self::List(_) => None,
         }
     }
 
     /// Return the child slice if this node is an [`SExpr::List`].
     #[inline]
-    pub fn as_list(&self) -> Option<&[SExpr]> {
+    pub fn as_list(&self) -> Option<&[SExpr<'a>]> {
         match self {
             Self::List(items) => Some(items.as_slice()),
             Self::Atom(_) => None,
@@ -68,7 +94,7 @@ impl SExpr {
     }
 
     /// Find the first child list whose tag matches `name`.
-    pub fn find_child(&self, name: &str) -> Option<&[SExpr]> {
+    pub fn find_child(&self, name: &str) -> Option<&[SExpr<'a>]> {
         let items = self.as_list()?;
         for item in items.iter().skip(1) {
             if item.tag() == Some(name) {
@@ -79,10 +105,10 @@ impl SExpr {
     }
 
     /// Iterate over all child lists whose tag matches `name`.
-    pub fn children_with_tag<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> impl Iterator<Item = &'a [SExpr]> + 'a {
+    pub fn children_with_tag<'b>(
+        &'b self,
+        name: &'b str,
+    ) -> impl Iterator<Item = &'b [SExpr<'a>]> + 'b {
         let slice = self.as_list().unwrap_or(&[]);
         slice
             .iter()
@@ -92,7 +118,7 @@ impl SExpr {
 }
 
 /// Find the first child list in a slice (skipping element 0, the tag) matching `name`.
-pub fn find_child_in<'a>(items: &'a [SExpr], name: &str) -> Option<&'a [SExpr]> {
+pub fn find_child_in<'a, 'b>(items: &'b [SExpr<'a>], name: &str) -> Option<&'b [SExpr<'a>]> {
     for item in items.iter().skip(1) {
         if item.tag() == Some(name) {
             return item.as_list();
@@ -102,14 +128,122 @@ pub fn find_child_in<'a>(items: &'a [SExpr], name: &str) -> Option<&'a [SExpr]> 
 }
 
 /// Iterate over all child lists in a slice (skipping element 0, the tag) matching `name`.
-pub fn children_in<'a>(
-    items: &'a [SExpr],
-    name: &'a str,
-) -> impl Iterator<Item = &'a [SExpr]> + 'a {
+pub fn children_in<'a, 'b>(
+    items: &'b [SExpr<'a>],
+    name: &'b str,
+) -> impl Iterator<Item = &'b [SExpr<'a>]> + 'b {
     items
         .iter()
         .skip(1)
         .filter_map(move |item| (item.tag() == Some(name)).then(|| item.as_list()).flatten())
+}
+
+/// Compute the 1-based line number of `rest` within `full`.
+fn line_number(full: &str, rest: &str) -> usize {
+    let offset = full.len().saturating_sub(rest.len());
+    1 + full.as_bytes()[..offset]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+}
+
+/// Advance `input` past ASCII whitespace and `#` line comments.
+fn skip_ws_and_comments(input: &mut &str) {
+    loop {
+        let _: Result<&str, ContextError> =
+            take_while(0.., |c: char| matches!(c, ' ' | '\t' | '\r' | '\n')).parse_next(input);
+        if input.starts_with('#') {
+            let _: Result<&str, ContextError> = take_till(0.., '\n').parse_next(input);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Parse a double-quoted string starting at the opening `'"'`.
+///
+/// Returns `Cow::Borrowed` when the string contains no escape sequences and
+/// `Cow::Owned` when escape sequences must be decoded.
+fn parse_quoted_string<'a>(full: &str, input: &mut &'a str) -> Result<Cow<'a, str>, SExprError> {
+    let start = *input;
+    let _ = any::<&str, ContextError>.parse_next(input);
+    let first = take_till::<_, _, ContextError>(0.., |c: char| matches!(c, '"' | '\\'))
+        .parse_next(input)
+        .unwrap_or("");
+
+    match any::<&str, ContextError>.parse_next(input) {
+        Ok('"') => Ok(Cow::Borrowed(first)),
+        Ok('\\') => {
+            let mut owned = String::from(first);
+            loop {
+                let Ok(raw) = any::<&str, ContextError>.parse_next(input) else {
+                    return Err(SExprError {
+                        line: line_number(full, start),
+                        message: "unterminated escape in quoted string".into(),
+                    });
+                };
+                let escaped = match raw {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    // `\"`, `\\`, and any unknown escape pass through literally.
+                    other => other,
+                };
+                owned.push(escaped);
+
+                let chunk = take_till::<_, _, ContextError>(0.., |c: char| matches!(c, '"' | '\\'))
+                    .parse_next(input)
+                    .unwrap_or("");
+                owned.push_str(chunk);
+
+                match any::<&str, ContextError>.parse_next(input) {
+                    Ok('"') => return Ok(Cow::Owned(owned)),
+                    Ok('\\') => continue,
+                    _ => {
+                        return Err(SExprError {
+                            line: line_number(full, start),
+                            message: "unterminated quoted string".into(),
+                        });
+                    }
+                }
+            }
+        }
+        _ => Err(SExprError {
+            line: line_number(full, start),
+            message: "unterminated quoted string".into(),
+        }),
+    }
+}
+
+/// Parse an unquoted bare atom up to the next S-expression delimiter.
+fn parse_bare_atom<'a>(input: &mut &'a str) -> Cow<'a, str> {
+    let atom = take_till::<_, _, ContextError>(1.., |c: char| {
+        matches!(c, ' ' | '\t' | '\r' | '\n' | '(' | ')' | '"')
+    })
+    .parse_next(input)
+    .unwrap_or("");
+    Cow::Borrowed(atom)
+}
+
+fn push_node<'a>(
+    node: SExpr<'a>,
+    stack: &mut [Vec<SExpr<'a>>],
+    root: &mut Option<SExpr<'a>>,
+    full: &str,
+    token_start: &str,
+) -> Result<(), SExprError> {
+    if let Some(parent) = stack.last_mut() {
+        parent.push(node);
+        Ok(())
+    } else if root.is_none() {
+        *root = Some(node);
+        Ok(())
+    } else {
+        Err(SExprError {
+            line: line_number(full, token_start),
+            message: "unexpected trailing top-level expression".into(),
+        })
+    }
 }
 
 /// Parse a complete S-expression document (non-recursive stack parser).
@@ -123,144 +257,57 @@ pub fn children_in<'a>(
 /// assert_eq!(tree.tag(), Some("kicad_pcb"));
 /// assert_eq!(tree.find_child("version").unwrap()[1].as_u32(), Some(20240108));
 /// ```
-pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut line = 1usize;
+pub fn parse_sexpr(input: &str) -> Result<SExpr<'_>, SExprError> {
+    let mut rest = input;
+    let mut stack: Vec<Vec<SExpr<'_>>> = Vec::new();
+    let mut root: Option<SExpr<'_>> = None;
 
-    let mut stack: Vec<Vec<SExpr>> = Vec::new();
-    let mut root: Option<SExpr> = None;
+    loop {
+        skip_ws_and_comments(&mut rest);
+        let token_start = rest;
+        let Some(ch) = rest.as_bytes().first().copied() else {
+            break;
+        };
 
-    while i < len {
-        let b = bytes[i];
-        match b {
-            b' ' | b'\t' | b'\r' => {
-                i += 1;
-            }
-            b'\n' => {
-                line += 1;
-                i += 1;
-            }
-            b'#' => {
-                // Skip line comments if present.
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
+        match ch {
             b'(' => {
-                stack.push(Vec::new());
-                i += 1;
-            }
-            b')' => {
-                let completed = stack.pop().ok_or_else(|| SExprError {
-                    line,
-                    message: "unexpected closing ')'".into(),
-                })?;
-                let node = SExpr::List(completed);
-                if let Some(parent) = stack.last_mut() {
-                    parent.push(node);
-                } else if root.is_none() {
-                    root = Some(node);
-                } else {
+                if stack.is_empty() && root.is_some() {
                     return Err(SExprError {
-                        line,
+                        line: line_number(input, token_start),
                         message: "unexpected trailing top-level expression".into(),
                     });
                 }
-                i += 1;
+                let _ = any::<&str, ContextError>.parse_next(&mut rest);
+                stack.push(Vec::new());
+            }
+            b')' => {
+                let _ = any::<&str, ContextError>.parse_next(&mut rest);
+                let completed = stack.pop().ok_or_else(|| SExprError {
+                    line: line_number(input, token_start),
+                    message: "unexpected closing ')'".into(),
+                })?;
+                push_node(
+                    SExpr::List(completed),
+                    &mut stack,
+                    &mut root,
+                    input,
+                    token_start,
+                )?;
             }
             b'"' => {
-                let start_line = line;
-                i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < len {
-                    let ch = bytes[i];
-                    if ch == b'\\' {
-                        let mut chars = input[i..].chars();
-                        let _backslash = chars.next();
-                        let Some(raw) = chars.next() else {
-                            return Err(SExprError {
-                                line: start_line,
-                                message: "unterminated escape in quoted string".into(),
-                            });
-                        };
-                        let escaped = match raw {
-                            'n' => '\n',
-                            'r' => '\r',
-                            't' => '\t',
-                            // `\"`, `\\`, and any unknown escape pass through literally.
-                            other => other,
-                        };
-                        s.push(escaped);
-                        i = len.saturating_sub(chars.as_str().len());
-                    } else if ch == b'"' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        if ch == b'\n' {
-                            line += 1;
-                        }
-                        // Preserve valid UTF-8 characters.
-                        let ch_str = &input[i..];
-                        let c = ch_str.chars().next().unwrap();
-                        s.push(c);
-                        i += c.len_utf8();
-                    }
-                }
-                if !closed {
-                    return Err(SExprError {
-                        line: start_line,
-                        message: "unterminated quoted string".into(),
-                    });
-                }
-                let node = SExpr::Atom(s);
-                if let Some(parent) = stack.last_mut() {
-                    parent.push(node);
-                } else if root.is_none() {
-                    root = Some(node);
-                } else {
-                    return Err(SExprError {
-                        line,
-                        message: "unexpected top-level string".into(),
-                    });
-                }
+                let s = parse_quoted_string(input, &mut rest)?;
+                push_node(SExpr::Atom(s), &mut stack, &mut root, input, token_start)?;
             }
             _ => {
-                let start = i;
-                while i < len {
-                    match bytes[i] {
-                        b' ' | b'\t' | b'\r' | b'\n' | b'(' | b')' | b'"' => break,
-                        _ => i += 1,
-                    }
-                }
-                if i == start {
-                    return Err(SExprError {
-                        line,
-                        message: "unexpected delimiter while scanning atom".into(),
-                    });
-                }
-                let atom = input[start..i].to_string();
-                let node = SExpr::Atom(atom);
-                if let Some(parent) = stack.last_mut() {
-                    parent.push(node);
-                } else if root.is_none() {
-                    root = Some(node);
-                } else {
-                    return Err(SExprError {
-                        line,
-                        message: "unexpected top-level atom".into(),
-                    });
-                }
+                let atom = parse_bare_atom(&mut rest);
+                push_node(SExpr::Atom(atom), &mut stack, &mut root, input, token_start)?;
             }
         }
     }
 
     if !stack.is_empty() {
         return Err(SExprError {
-            line,
+            line: line_number(input, rest),
             message: format!("{} unclosed '(' at end of file", stack.len()),
         });
     }
@@ -269,6 +316,111 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, SExprError> {
         line: 1,
         message: "empty S-expression input".into(),
     })
+}
+
+/// Skip a double-quoted string starting at the opening `'"'` without allocating.
+fn skip_quoted_string(full: &str, input: &mut &str) -> Result<(), SExprError> {
+    let start = *input;
+    let _ = any::<&str, ContextError>.parse_next(input);
+    loop {
+        let _ = take_till::<_, _, ContextError>(0.., |c: char| matches!(c, '"' | '\\'))
+            .parse_next(input);
+        match any::<&str, ContextError>.parse_next(input) {
+            Ok('"') => return Ok(()),
+            Ok('\\') => {
+                if any::<&str, ContextError>.parse_next(input).is_err() {
+                    return Err(SExprError {
+                        line: line_number(full, start),
+                        message: "unterminated escape in quoted string".into(),
+                    });
+                }
+            }
+            _ => {
+                return Err(SExprError {
+                    line: line_number(full, start),
+                    message: "unterminated quoted string".into(),
+                });
+            }
+        }
+    }
+}
+
+/// Skip a single S-expression (atom, quoted string, or balanced parenthesized list)
+/// without allocating an AST, returning the raw slice of the skipped expression.
+///
+/// Leading ASCII whitespace and `#` line comments are skipped before the expression;
+/// on success, `input` is advanced immediately past the skipped expression. On error,
+/// `input` is left unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use pcb_io::skip_sexpr;
+///
+/// let mut rest = "(ignored (nested 1 2)) (keep 3)";
+/// assert_eq!(skip_sexpr(&mut rest).unwrap(), "(ignored (nested 1 2))");
+/// assert_eq!(skip_sexpr(&mut rest).unwrap(), "(keep 3)");
+/// assert!(rest.is_empty());
+/// ```
+pub fn skip_sexpr<'a>(input: &mut &'a str) -> Result<&'a str, SExprError> {
+    let full = *input;
+    let mut rest = full;
+    skip_ws_and_comments(&mut rest);
+    let expr_start = rest;
+    let Some(ch) = rest.as_bytes().first().copied() else {
+        return Err(SExprError {
+            line: 1,
+            message: "empty S-expression input".into(),
+        });
+    };
+
+    match ch {
+        b')' => {
+            return Err(SExprError {
+                line: line_number(full, expr_start),
+                message: "unexpected closing ')'".into(),
+            });
+        }
+        b'"' => {
+            skip_quoted_string(full, &mut rest)?;
+        }
+        b'(' => {
+            let _ = any::<&str, ContextError>.parse_next(&mut rest);
+            let mut depth = 1usize;
+            while depth > 0 {
+                skip_ws_and_comments(&mut rest);
+                let Some(inner_ch) = rest.as_bytes().first().copied() else {
+                    return Err(SExprError {
+                        line: line_number(full, rest),
+                        message: format!("{depth} unclosed '(' at end of file"),
+                    });
+                };
+                match inner_ch {
+                    b'(' => {
+                        let _ = any::<&str, ContextError>.parse_next(&mut rest);
+                        depth += 1;
+                    }
+                    b')' => {
+                        let _ = any::<&str, ContextError>.parse_next(&mut rest);
+                        depth -= 1;
+                    }
+                    b'"' => {
+                        skip_quoted_string(full, &mut rest)?;
+                    }
+                    _ => {
+                        let _ = parse_bare_atom(&mut rest);
+                    }
+                }
+            }
+        }
+        _ => {
+            let _ = parse_bare_atom(&mut rest);
+        }
+    }
+
+    let consumed = expr_start.len() - rest.len();
+    *input = rest;
+    Ok(&expr_start[..consumed])
 }
 
 #[cfg(test)]
@@ -318,5 +470,140 @@ mod tests {
     fn rejects_unterminated_escape_in_quoted_string() {
         let err = parse_sexpr("(a \"abc\\").unwrap_err();
         assert!(err.message.contains("unterminated escape"));
+    }
+
+    #[test]
+    fn borrows_unescaped_atoms_and_strings_and_owns_escaped_strings() {
+        let doc = r#"(kicad_pcb "GND" "escaped\nline")"#;
+        let tree: SExpr<'_> = parse_sexpr(doc).unwrap();
+        let list = tree.as_list().unwrap();
+
+        assert!(matches!(&list[0], SExpr::Atom(Cow::Borrowed("kicad_pcb"))));
+        assert!(matches!(&list[1], SExpr::Atom(Cow::Borrowed("GND"))));
+        assert!(matches!(
+            &list[2],
+            SExpr::Atom(Cow::Owned(s)) if s == "escaped\nline"
+        ));
+    }
+
+    #[test]
+    fn deeply_nested_sexpr_does_not_overflow_stack() {
+        let depth = 20_000;
+        let mut doc = String::with_capacity(depth * 2 + 1);
+        for _ in 0..depth {
+            doc.push('(');
+        }
+        doc.push('a');
+        for _ in 0..depth {
+            doc.push(')');
+        }
+
+        let tree = parse_sexpr(&doc).unwrap();
+        let mut cur = &tree;
+        for _ in 0..depth {
+            let list = cur.as_list().unwrap();
+            assert_eq!(list.len(), 1);
+            cur = &list[0];
+        }
+        assert_eq!(cur.as_atom(), Some("a"));
+        drop(tree);
+    }
+
+    #[test]
+    fn reports_accurate_line_numbers_and_rejects_invalid_inputs() {
+        let empty = parse_sexpr("   # just a comment\n\t").unwrap_err();
+        assert_eq!(empty.line, 1);
+        assert!(empty.message.contains("empty"));
+
+        let trailing = parse_sexpr("(a)\n\n(b)").unwrap_err();
+        assert_eq!(trailing.line, 3);
+        assert!(trailing.message.contains("trailing"));
+
+        let trailing_atom = parse_sexpr("(a)\nfoo").unwrap_err();
+        assert_eq!(trailing_atom.line, 2);
+
+        let trailing_str = parse_sexpr("(a)\n\"foo\"").unwrap_err();
+        assert_eq!(trailing_str.line, 2);
+
+        let unclosed = parse_sexpr("(a\n  (b\n    c)").unwrap_err();
+        assert_eq!(unclosed.line, 3);
+        assert!(unclosed.message.contains("1 unclosed"));
+
+        let unterminated_str = parse_sexpr("(a\n  \"hello\nworld").unwrap_err();
+        assert_eq!(unterminated_str.line, 2);
+        assert!(
+            unterminated_str
+                .message
+                .contains("unterminated quoted string")
+        );
+
+        let unexpected_close = parse_sexpr("(a)\n)").unwrap_err();
+        assert_eq!(unexpected_close.line, 2);
+        assert!(unexpected_close.message.contains("unexpected closing ')'"));
+    }
+
+    #[test]
+    fn skip_sexpr_skips_atoms_strings_and_nested_lists() {
+        let mut rest = "  # comment\n  (fp \"(not) \\\"paren\\\"\" # ) comment\n    (at 1 2))  \"GND\" bare_atom";
+
+        let first = skip_sexpr(&mut rest).unwrap();
+        assert_eq!(
+            first,
+            "(fp \"(not) \\\"paren\\\"\" # ) comment\n    (at 1 2))"
+        );
+        let second = skip_sexpr(&mut rest).unwrap();
+        assert_eq!(second, "\"GND\"");
+        let third = skip_sexpr(&mut rest).unwrap();
+        assert_eq!(third, "bare_atom");
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn skip_sexpr_handles_deep_nesting_and_reports_errors_without_consuming() {
+        let depth = 20_000;
+        let mut doc = String::with_capacity(depth * 2 + 6);
+        for _ in 0..depth {
+            doc.push('(');
+        }
+        doc.push('x');
+        for _ in 0..depth {
+            doc.push(')');
+        }
+        doc.push_str(" tail");
+
+        let mut rest = doc.as_str();
+        let skipped = skip_sexpr(&mut rest).unwrap();
+        assert_eq!(skipped.len(), depth * 2 + 1);
+        assert_eq!(rest, " tail");
+
+        let mut empty = "  # only comment\n";
+        let err = skip_sexpr(&mut empty).unwrap_err();
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("empty"));
+        assert_eq!(empty, "  # only comment\n");
+
+        let mut unexpected = "\n)";
+        let err = skip_sexpr(&mut unexpected).unwrap_err();
+        assert_eq!(err.line, 2);
+        assert!(err.message.contains("unexpected closing ')'"));
+        assert_eq!(unexpected, "\n)");
+
+        let mut unclosed = "(a\n(b";
+        let err = skip_sexpr(&mut unclosed).unwrap_err();
+        assert_eq!(err.line, 2);
+        assert!(err.message.contains("2 unclosed"));
+        assert_eq!(unclosed, "(a\n(b");
+
+        let mut bad_escape = "(a \"\\";
+        let err = skip_sexpr(&mut bad_escape).unwrap_err();
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("unterminated escape"));
+        assert_eq!(bad_escape, "(a \"\\");
+
+        let mut bad_str = "\n\"unterminated";
+        let err = skip_sexpr(&mut bad_str).unwrap_err();
+        assert_eq!(err.line, 2);
+        assert!(err.message.contains("unterminated quoted string"));
+        assert_eq!(bad_str, "\n\"unterminated");
     }
 }
