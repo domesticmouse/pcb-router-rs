@@ -1,0 +1,21 @@
+# Optional EMI and Return-Path Via Stitching Policies
+
+Optional EMI and return-path **Stitching Via** policies — **Return-Path Vias**, **Via Fences**, and periodic stitching grids — are disabled by default (preserving minimal via count and benchmark `via_delta` parity with baseline connectivity stitching), exposed as independently configurable sub-configs in `EmiStitchingConfig`, and executed strictly best-effort after baseline connectivity stitching (ADR-0008/ADR-0009) and before the final `pcb-pour` pass in descending electrical-value order, while enforcing a hard `foreign_zone.min_thickness` **Anti-Pad** web check on foreign `LayerRole::Power` layers.
+
+## Considered Options
+
+- **Single monolithic "EMI stitching" toggle enabled by default:** Bloats `via_count` and `via_delta` on default benchmark runs and forces users who only want return-path vias or a perimeter fence to accept a full board-wide grid.
+- **Independently optional sub-configs disabled by default (chosen):** Keeps `grid: Option<StitchGridConfig>`, `edge_fence: Option<ViaFenceConfig>`, and `return_path: Option<ReturnPathStitchConfig>` all `None` by default so callers opt into any combination without perturbing baseline routing or benchmarks.
+- **Heuristic ground-name matching (`GND*`, `VSS*`) vs. multi-layer pour eligibility (chosen):** Name heuristics break on non-standard net names (`AGND`, `PGND`, `0V`). Defaulting to every net with poured **Filled Copper Zones** on `>= 2` distinct layers naturally selects `GND` on typical 2-layer dual-GND and 4-layer `GND` + single-layer split-power boards, with an optional `target_nets: Option<Vec<String>>` allowlist to restrict further.
+- **Placing return-path vias next to every signal via vs. topological layer-transition filtering (chosen):** Blindly stitching every signal via wastes vias on 4-layer transitions whose start and end layers already share the same adjacent reference plane. Filtering to signal **Through-Vias** whose tracks change layers across distinct same-net reference pours/planes targets genuine return-path jumps without requiring out-of-scope EM/impedance simulation (and never attempts cross-net stitching between different rails).
+- **Allowing optional EMI vias to pinch foreign inner Power Layers vs. hard Anti-Pad web protection (chosen):** Unlike mandatory connectivity stitching, EMI vias are optional; rejecting candidate sites whose **Anti-Pad** would leave less than `foreign_zone.min_thickness` of copper web against another foreign **Anti-Pad** or boundary on a `LayerRole::Power` layer prevents dense grids or fences from perforating split power planes into slots.
+
+## Consequences
+
+- Execution order is fixed as **(1) Baseline connectivity & large-island stitching → (2) Return-Path Vias → (3) Board-edge Via Fence → (4) Periodic stitching grid → (5) Final `pcb-pour` pass**, with every pass deduplicating against all already-placed same-net vias and **Through-Hole Pads (THT)** and skipping blocked sites without ripping up tracks or relaxing DRC.
+- All EMI vias reuse ADR-0008's legal placement polygon and **Routing Target** via dimensions, with an optional `extra_clearance_nm` safety margin (default `0`) and optional deterministic `max_vias: Option<usize>` budget caps (default `None`).
+- Concrete defaults:
+  - **Return-Path Vias** (`ReturnPathStitchConfig`): `2.0 mm` (`2_000_000 nm`) max **Centerline Distance**; `1` closest-legal companion via per unsatisfied qualifying signal via in deterministic `(x, y, net_id)` order, with greedy cluster sharing across nearby signal vias.
+  - **Via Fence** (`ViaFenceConfig`): outer `Edge.Cuts` perimeter only by default (`include_cutouts: false`); center offset at `max(min_edge_clearance, extra_clearance) + via_diameter / 2 + 0.25 mm` (overridable via `perimeter_offset_nm` clamped to legal minimum); `3.0 mm` arc-length spacing (`spacing / 2` deduplication); bounded `±spacing / 4` local slide along the perimeter before skipping.
+  - **Periodic grid** (`StitchGridConfig`): `GridPattern::Staggered` default (`Orthogonal` optional), `5.0 mm` pitch anchored to **Board Outline** origin, `pitch / 2` (`2.5 mm`) deduplication against existing same-net vias/THT pads, and strict skip on blocked lattice points.
+- See Wayfinder decision ticket [#117](https://github.com/domesticmouse/pcb-router-rs/issues/117).

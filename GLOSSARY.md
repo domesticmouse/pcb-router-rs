@@ -112,6 +112,14 @@ _Avoid_: Orphan copper, floating island, isolated pour
 A **Through-Via** placed to form **Electrical Contact** between same-net **Filled Copper Zones** on different copper layers, either to connect isolated islands or to provide low-impedance return paths.
 _Avoid_: Ground via, plane via, tie via
 
+**Via Fence**:
+A perimeter ring of **Stitching Vias** placed at regular spacing along the board edge (and optionally interior cutouts) to tie multi-layer pours together for edge shielding.
+_Avoid_: Guard ring, edge stitching, picket fence
+
+**Return-Path Via**:
+A **Stitching Via** placed adjacent to a signal **Through-Via** whose connected tracks change layers, providing a short inter-layer path for reference-plane return current.
+_Avoid_: Reference via, shadow via, companion ground via
+
 **Plane Fanout**:
 A short outer-layer escape stub and **Through-Via** (or direct via-in-pad when permitted) connecting an outer-layer **Surface-Mount Pad (SMD)** to a same-net inner **Copper Plane** or **Filled Copper Zone** prior to general signal routing.
 _Avoid_: Stitching via (reserved for pad-free inter-layer zone ties), drop trace
