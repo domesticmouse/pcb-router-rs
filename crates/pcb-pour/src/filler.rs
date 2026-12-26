@@ -514,3 +514,215 @@ fn resolve_pad_connection(pad: &Pad, zone_default: PadConnection) -> PadConnecti
         PadConnection::None => PadConnection::None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pcb_core::{
+        Board, DesignRules, IslandRemoval, LayerId, LayerSet, NetId, Nm, Pad, PadConnection, PadId,
+        PadShape, Point, Polygon, Rect, ZoneOutline,
+    };
+
+    use super::*;
+
+    fn base_board() -> (Board, NetId, NetId) {
+        let mut b = Board::builder("filler_unit", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        let mut board = b.build();
+        board.rules = DesignRules {
+            clearance: Nm(200_000),
+            min_clearance: Some(Nm(150_000)),
+            edge_clearance: Nm(500_000),
+            ..DesignRules::default()
+        };
+        board.nets.iter_mut().find(|n| n.id == gnd).unwrap().clearance = Some(Nm(300_000));
+        board.nets.iter_mut().find(|n| n.id == sig).unwrap().clearance = Some(Nm(500_000));
+        (board, gnd, sig)
+    }
+
+    fn rect_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
+        Polygon::new(vec![
+            Point::mm(x0, y0),
+            Point::mm(x1, y0),
+            Point::mm(x1, y1),
+            Point::mm(x0, y1),
+        ])
+    }
+
+    #[test]
+    fn net_clearance_lookup_uses_per_net_and_default_clearances() {
+        let (board, gnd, sig) = base_board();
+        let lookup = NetClearanceLookup::new(&board);
+        assert_eq!(lookup.clearance(None), Nm(200_000));
+        assert_eq!(lookup.clearance(Some(gnd)), Nm(300_000));
+        assert_eq!(lookup.clearance(Some(sig)), Nm(500_000));
+        assert_eq!(
+            lookup.effective_clearance(Some(gnd), Some(sig)),
+            Nm(500_000)
+        );
+        assert_eq!(lookup.effective_clearance(Some(gnd), None), Nm(300_000));
+    }
+
+    #[test]
+    fn fill_candidate_zones_boundary_validation() {
+        let f_cu = LayerId::TOP;
+
+        // Valid 3-vertex triangle with clearance == 0 and thermal_gap == 0.
+        let (mut board, gnd, _) = base_board();
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: f_cu,
+            outline: Polygon::new(vec![
+                Point::mm(2.0, 2.0),
+                Point::mm(18.0, 2.0),
+                Point::mm(10.0, 18.0),
+            ]),
+            priority: 0,
+            clearance: Nm::ZERO,
+            pad_connection: PadConnection::Thermal,
+            min_thickness: Nm(100_000),
+            thermal_gap: Nm::ZERO,
+            thermal_bridge_width: Nm(200_000),
+            island_removal: IslandRemoval::Never,
+        });
+        // Add a same-net pad inside the triangle to verify thermal_gap == 0 solid-floods (no holes).
+        board.pads.push(Pad {
+            id: PadId(0),
+            name: "U1.1".to_string(),
+            position: Point::mm(10.0, 6.0),
+            shape: PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(f_cu),
+            net: Some(gnd),
+            zone_connect: None,
+        });
+        let cands = fill_candidate_zones(&board, &[], &[]).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].polygons.len(), 1);
+        assert!(
+            cands[0].polygons[0].holes.is_empty(),
+            "thermal_gap == 0 must solid-flood without cutting thermal voids"
+        );
+
+        // Degenerate 3-vertex collinear outline (len == 3, area == 0) must be rejected.
+        let (mut col_board, gnd, _) = base_board();
+        col_board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: f_cu,
+            outline: Polygon::new(vec![
+                Point::mm(2.0, 2.0),
+                Point::mm(10.0, 2.0),
+                Point::mm(18.0, 2.0),
+            ]),
+            priority: 0,
+            clearance: Nm::ZERO,
+            pad_connection: PadConnection::Solid,
+            min_thickness: Nm(100_000),
+            thermal_gap: Nm::ZERO,
+            thermal_bridge_width: Nm(200_000),
+            island_removal: IslandRemoval::Never,
+        });
+        assert!(matches!(
+            fill_candidate_zones(&col_board, &[], &[]),
+            Err(PourError::InvalidZoneOutline { zone_index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn drill_barrel_cutout_radii_are_exact_for_all_pad_modes() {
+        let f_cu = LayerId::TOP;
+        let b_cu = LayerId::BOTTOM;
+
+        // Use an odd drill diameter so `(drill + 1) / 2` differs from `(drill - 1) / 2` and `(drill * 1) / 2`.
+        let drill = Nm(1_000_001);
+        let req_same_net = Nm(300_000); // GND net clearance > zone clearance (100_000)
+        let req_foreign = Nm(500_000); // SIG net clearance > GND clearance
+
+        let run_single_pad = |pad: Pad| -> (i64, i64) {
+            let (mut board, gnd, _) = base_board();
+            board.pads.push(pad);
+            board.zones.push(ZoneOutline {
+                net: gnd,
+                layer: f_cu,
+                outline: rect_poly(1.0, 1.0, 19.0, 19.0),
+                priority: 0,
+                clearance: Nm(100_000),
+                pad_connection: PadConnection::None,
+                min_thickness: Nm(100_000),
+                thermal_gap: Nm(200_000),
+                thermal_bridge_width: Nm(200_000),
+                island_removal: IslandRemoval::Never,
+            });
+            let cands = fill_candidate_zones(&board, &[], &[]).unwrap();
+            assert_eq!(cands.len(), 1);
+            assert_eq!(cands[0].polygons.len(), 1);
+            assert_eq!(cands[0].polygons[0].holes.len(), 1);
+            let hole = &cands[0].polygons[0].holes[0];
+            let min_x = hole.vertices.iter().map(|p| p.x.0).min().unwrap();
+            let max_x = hole.vertices.iter().map(|p| p.x.0).max().unwrap();
+            (min_x, max_x)
+        };
+
+        let (_, gnd, sig) = base_board();
+        let center = Point::mm(10.0, 10.0);
+
+        // 1. Unflashed same-net THT barrel with PadConnection::None.
+        let (min_x, max_x) = run_single_pad(Pad {
+            id: PadId(0),
+            name: "J1.1".to_string(),
+            position: center,
+            shape: PadShape::Circle {
+                diameter: Nm(200_000),
+            },
+            rotation_mdeg: 0,
+            drill: Some(drill),
+            layers: LayerSet::Single(b_cu), // not flashed on f_cu
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::None),
+        });
+        let expected_r_same = (drill.0 + 1) / 2 + req_same_net.0;
+        let expected_circle = circumscribed_circle(center, expected_r_same);
+        let exp_min_x = expected_circle.iter().map(|p| p.x).min().unwrap();
+        let exp_max_x = expected_circle.iter().map(|p| p.x).max().unwrap();
+        assert_eq!((min_x, max_x), (exp_min_x, exp_max_x));
+
+        // 2. Flashed same-net THT pad with PadConnection::None where drill > pad size.
+        let (min_x, max_x) = run_single_pad(Pad {
+            id: PadId(1),
+            name: "J1.2".to_string(),
+            position: center,
+            shape: PadShape::Circle {
+                diameter: Nm(200_000),
+            },
+            rotation_mdeg: 0,
+            drill: Some(drill),
+            layers: LayerSet::Single(f_cu), // flashed on f_cu
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::None),
+        });
+        assert_eq!((min_x, max_x), (exp_min_x, exp_max_x));
+
+        // 3. Unflashed foreign THT barrel.
+        let (min_x, max_x) = run_single_pad(Pad {
+            id: PadId(2),
+            name: "J1.3".to_string(),
+            position: center,
+            shape: PadShape::Circle {
+                diameter: Nm(200_000),
+            },
+            rotation_mdeg: 0,
+            drill: Some(drill),
+            layers: LayerSet::Single(b_cu), // not flashed on f_cu
+            net: Some(sig),
+            zone_connect: None,
+        });
+        let expected_r_foreign = (drill.0 + 1) / 2 + req_foreign.0;
+        let expected_foreign_circle = circumscribed_circle(center, expected_r_foreign);
+        let exp_f_min_x = expected_foreign_circle.iter().map(|p| p.x).min().unwrap();
+        let exp_f_max_x = expected_foreign_circle.iter().map(|p| p.x).max().unwrap();
+        assert_eq!((min_x, max_x), (exp_f_min_x, exp_f_max_x));
+    }
+}

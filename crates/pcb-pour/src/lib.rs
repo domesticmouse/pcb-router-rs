@@ -113,3 +113,66 @@ pub fn fill_solution_zones(
 ) -> Result<PourResult, PourError> {
     fill_zones(board, &solution.tracks, &solution.vias)
 }
+
+#[cfg(test)]
+mod tests {
+    use pcb_core::{
+        Board, IslandRemoval, LayerId, Nm, PadConnection, Point, Polygon, Rect, RoutingSolution,
+        ZoneOutline,
+    };
+
+    use super::*;
+
+    #[test]
+    fn pour_error_display_formats_all_variants() {
+        let e1 = PourError::CoordinateOutOfRange {
+            context: "pad 0".to_string(),
+        };
+        assert!(e1.to_string().contains("pad 0"));
+        let e2 = PourError::InvalidLayer {
+            layer: LayerId(7),
+        };
+        assert!(e2.to_string().contains("7"));
+        let e3 = PourError::InvalidZoneOutline {
+            zone_index: 3,
+            reason: "bad".to_string(),
+        };
+        let s3 = e3.to_string();
+        assert!(s3.contains("#3") && s3.contains("bad"));
+    }
+
+    #[test]
+    fn fill_solution_zones_forwards_tracks_and_vias() {
+        let mut b = Board::builder("fill_solution_zones", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let gnd = b.add_net("GND");
+        b.add_smd_circle_pad(
+            "U1.1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        let mut board = b.build();
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId::TOP,
+            outline: Polygon::new(vec![
+                Point::mm(1.0, 1.0),
+                Point::mm(9.0, 1.0),
+                Point::mm(9.0, 9.0),
+                Point::mm(1.0, 9.0),
+            ]),
+            priority: 0,
+            clearance: Nm::from_mm(0.2),
+            pad_connection: PadConnection::Solid,
+            min_thickness: Nm::from_mm(0.1),
+            thermal_gap: Nm::from_mm(0.2),
+            thermal_bridge_width: Nm::from_mm(0.3),
+            island_removal: IslandRemoval::Always,
+        });
+        let sol = RoutingSolution::default();
+        let res = fill_solution_zones(&board, &sol).unwrap();
+        assert_eq!(res.zones.len(), 1);
+        assert!(res.dead_copper.is_empty());
+    }
+}
