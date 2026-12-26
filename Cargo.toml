@@ -38,6 +38,11 @@ manual_assert = "warn"
 explicit_iter_loop = "warn"
 semicolon_if_nothing_returned = "warn"
 
+# Optimize external dependencies (such as i_overlay, winnow, and serde) once in
+# dev, test, and mutants builds while keeping workspace crates fast to recompile.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.mutants]
 inherits = "test"
 debug = "none"
