@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::fmt;
 
 use winnow::Parser;
 use winnow::error::ContextError;
@@ -36,25 +35,14 @@ impl Drop for SExpr<'_> {
 }
 
 /// Error returned when parsing a KiCad S-expression fails.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("s-expr parse error at line {line}: {message}")]
 pub struct SExprError {
     /// 1-based line number where the syntax error occurred.
     pub line: usize,
     /// Human-readable description of the parse error.
     pub message: String,
 }
-
-impl fmt::Display for SExprError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "s-expr parse error at line {}: {}",
-            self.line, self.message
-        )
-    }
-}
-
-impl std::error::Error for SExprError {}
 
 impl<'a> SExpr<'a> {
     /// Return the underlying string if this node is an [`SExpr::Atom`].
@@ -623,5 +611,20 @@ mod tests {
         assert_eq!(err.line, 2);
         assert!(err.message.contains("unterminated quoted string"));
         assert_eq!(bad_str, "\n\"unterminated");
+    }
+
+    #[test]
+    fn sexpr_error_display_and_source() {
+        use std::error::Error as _;
+
+        let err = SExprError {
+            line: 42,
+            message: "unexpected closing ')'".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "s-expr parse error at line 42: unexpected closing ')'"
+        );
+        assert!(err.source().is_none());
     }
 }

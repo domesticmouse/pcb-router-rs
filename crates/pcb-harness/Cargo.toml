@@ -11,8 +11,12 @@ pcb-core = { path = "../pcb-core" }
 pcb-drc = { path = "../pcb-drc" }
 pcb-io = { path = "../pcb-io" }
 pcb-svg = { path = "../pcb-svg" }
+rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

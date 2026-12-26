@@ -1,6 +1,7 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1657,6 +1658,7 @@ fn main() -> ExitCode {
             output_dir: Some(args.out_dir.clone()),
             svg_options: SvgOptions::default(),
             write_reference_svgs: true,
+            jobs: NonZeroUsize::new(1),
         };
         for fx in &kicad_fixtures {
             let _ = write_reference_svg(fx, &cfg);
@@ -1670,6 +1672,7 @@ fn main() -> ExitCode {
             output_dir: None,
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
         }
     };
 
@@ -1862,6 +1865,7 @@ mod tests {
             output_dir: None,
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
         };
         let sc = scenarios::all_scenarios()
             .into_iter()
@@ -2029,10 +2033,8 @@ mod tests {
         let emi_cfg = load_pour_config(&emi_args).unwrap().unwrap();
         assert_eq!(emi_cfg.emi, EmiStitchingConfig::recommended());
 
-        let tmp = std::env::temp_dir().join(format!(
-            "pcb-bench-pour-config-test-{}.json",
-            std::process::id()
-        ));
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let tmp = tmp_dir.path().join("pour_config.json");
         fs::write(
             &tmp,
             r#"{ "max_recovery_iterations": 5, "emit_debug_overlay": false }"#,
@@ -2049,8 +2051,6 @@ mod tests {
         let loaded_emi = load_pour_config(&cfg_emi_args).unwrap().unwrap();
         assert_eq!(loaded_emi.max_recovery_iterations, 5);
         assert_eq!(loaded_emi.emi, EmiStitchingConfig::recommended());
-
-        let _ = fs::remove_file(&tmp);
 
         let bad_args =
             parse_args_from(["--pour-config", "/nonexistent/pour_config_129.json"]).unwrap();
@@ -2086,6 +2086,7 @@ mod tests {
             output_dir: None,
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
         };
         let router = PourPipeline::new(GridRouter::default());
         let report = run_suite(&router, &sc, &cfg);

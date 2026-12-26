@@ -19,8 +19,6 @@ mod pipeline;
 mod recovery;
 mod stitch;
 
-use std::fmt;
-
 use pcb_core::{Board, FilledPolygon, FilledZone, LayerId, NetId, RoutingSolution};
 
 pub use crate::config::{
@@ -34,20 +32,23 @@ pub use crate::filler::fill_zones;
 pub use crate::pipeline::{PostPourRouter, PourPipeline};
 
 /// Errors returned when pouring a board's **Zone Outlines**.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PourError {
     /// An input or clearance-expanded coordinate exceeds `i_overlay`'s safe `i64` range
     /// (`[-2^62, 2^62 - 1]` nm).
+    #[error("coordinate exceeds i_overlay safe i64 range (±2^62 nm): {context}")]
     CoordinateOutOfRange {
         /// Human-readable description of the offending feature or operation.
         context: String,
     },
     /// A **Zone Outline** references a copper layer not present in `Board::layers`.
+    #[error("zone outline references unknown layer {layer}")]
     InvalidLayer {
         /// Unknown layer identifier.
         layer: LayerId,
     },
     /// A **Zone Outline** has invalid geometry or pour parameters.
+    #[error("invalid zone outline #{zone_index}: {reason}")]
     InvalidZoneOutline {
         /// Zero-based index of the offending outline in `Board::zones`.
         zone_index: usize,
@@ -55,27 +56,6 @@ pub enum PourError {
         reason: String,
     },
 }
-
-impl fmt::Display for PourError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CoordinateOutOfRange { context } => {
-                write!(
-                    f,
-                    "coordinate exceeds i_overlay safe i64 range (±2^62 nm): {context}"
-                )
-            }
-            Self::InvalidLayer { layer } => {
-                write!(f, "zone outline references unknown layer {layer}")
-            }
-            Self::InvalidZoneOutline { zone_index, reason } => {
-                write!(f, "invalid zone outline #{zone_index}: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for PourError {}
 
 /// An isolated **Dead Copper** island detected during pour generation.
 ///
@@ -125,18 +105,30 @@ mod tests {
 
     #[test]
     fn pour_error_display_formats_all_variants() {
+        use std::error::Error as _;
+
         let e1 = PourError::CoordinateOutOfRange {
             context: "pad 0".to_string(),
         };
-        assert!(e1.to_string().contains("pad 0"));
+        assert_eq!(
+            e1.to_string(),
+            "coordinate exceeds i_overlay safe i64 range (±2^62 nm): pad 0"
+        );
+        assert!(e1.source().is_none());
+
         let e2 = PourError::InvalidLayer { layer: LayerId(7) };
-        assert!(e2.to_string().contains("7"));
+        assert_eq!(
+            e2.to_string(),
+            format!("zone outline references unknown layer {}", LayerId(7))
+        );
+        assert!(e2.source().is_none());
+
         let e3 = PourError::InvalidZoneOutline {
             zone_index: 3,
             reason: "bad".to_string(),
         };
-        let s3 = e3.to_string();
-        assert!(s3.contains("#3") && s3.contains("bad"));
+        assert_eq!(e3.to_string(), "invalid zone outline #3: bad");
+        assert!(e3.source().is_none());
     }
 
     #[test]

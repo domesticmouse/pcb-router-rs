@@ -1,0 +1,35 @@
+[package]
+name = "pcb-microbench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Isolated Tier 3 Criterion microbenchmarks for pcb-router-rs hot paths."
+
+[dev-dependencies]
+criterion = { workspace = true }
+pcb-core = { path = "../pcb-core" }
+pcb-drc = { path = "../pcb-drc" }
+pcb-harness = { path = "../pcb-harness" }
+pcb-pour = { path = "../pcb-pour" }
+pcb-router-grid = { path = "../pcb-router-grid" }
+
+[[bench]]
+name = "grid_routing"
+harness = false
+
+[[bench]]
+name = "spatial_queries"
+harness = false
+
+[[bench]]
+name = "drc"
+harness = false
+
+[[bench]]
+name = "pour"
+harness = false
+
+[lints]
+workspace = true

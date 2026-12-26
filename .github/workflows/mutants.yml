@@ -136,6 +136,10 @@ jobs:
         shard: ${{ fromJSON(needs.mutants-pr-plan.outputs.shards || '[0]') }}
     env:
       CARGO_INCREMENTAL: "1"
+      PCB_HARNESS_JOBS: "1"
+      PROPTEST_CASES: "16"
+      PROPTEST_MAX_SHRINK_ITERS: "0"
+      PROPTEST_DISABLE_FAILURE_PERSISTENCE: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -276,6 +280,10 @@ jobs:
         shard: [0, 1, 2, 3]
     env:
       CARGO_INCREMENTAL: "1"
+      PCB_HARNESS_JOBS: "1"
+      PROPTEST_CASES: "16"
+      PROPTEST_MAX_SHRINK_ITERS: "0"
+      PROPTEST_DISABLE_FAILURE_PERSISTENCE: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

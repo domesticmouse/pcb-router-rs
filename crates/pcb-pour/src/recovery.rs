@@ -8,13 +8,13 @@
 //!   that negotiates blocking foreign signal nets alongside the stranded poured net, returning
 //!   the best partial solution rather than aborting.
 
-use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 use pcb_core::distance::{point_to_segment_distance_nm, segment_to_pad_distance_nm};
 use pcb_core::{
     Board, LayerId, LayerRole, NetId, Pad, PlaneTrunk, Point, RouteSeed, SeededRouter, Track, Via,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::PourPipelineConfig;
 use crate::connectivity::{NetIslandRef, analyze_net_components};
@@ -406,13 +406,13 @@ fn select_blocking_foreign_nets_per_pad(
     pour: &PourResult,
     tracks: &[Track],
     vias: &[Via],
-    higher_priority_nets: &HashSet<NetId>,
+    higher_priority_nets: &FxHashSet<NetId>,
     per_pad_count: usize,
-) -> HashSet<NetId> {
+) -> FxHashSet<NetId> {
     let islands = live_islands_for_net(pour, net_id);
     let analysis = analyze_net_components(board, net_id, tracks, vias, &islands);
     if analysis.pad_bearing_count < 2 {
-        return HashSet::new();
+        return FxHashSet::default();
     }
 
     let pads: Vec<&Pad> = board
@@ -437,12 +437,12 @@ fn select_blocking_foreign_nets_per_pad(
         .map(|(_, &p)| p)
         .collect();
     if stranded_pads.is_empty() {
-        return HashSet::new();
+        return FxHashSet::default();
     }
 
-    let mut selected = HashSet::new();
+    let mut selected = FxHashSet::default();
     for &pad in &stranded_pads {
-        let mut min_dist_by_net: HashMap<NetId, f64> = HashMap::new();
+        let mut min_dist_by_net: FxHashMap<NetId, f64> = FxHashMap::default();
         for tr in tracks {
             if tr.net == net_id || higher_priority_nets.contains(&tr.net) {
                 continue;
@@ -490,8 +490,8 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
     pour: &mut PourResult,
     tracks: &mut Vec<Track>,
     vias: &mut Vec<Via>,
-    locked_fanout_tracks: &HashSet<(NetId, LayerId, Point, Point)>,
-    higher_priority_nets: &HashSet<NetId>,
+    locked_fanout_tracks: &FxHashSet<(NetId, LayerId, Point, Point)>,
+    higher_priority_nets: &FxHashSet<NetId>,
     config: &PourPipelineConfig,
     stats: &mut RecoveryStats,
 ) -> Result<(), PourError> {
@@ -1324,7 +1324,7 @@ mod tests {
                 end_layer: LayerId(1),
             },
         ];
-        let higher: HashSet<NetId> = [NetId(1)].into_iter().collect();
+        let higher: FxHashSet<NetId> = [NetId(1)].into_iter().collect();
         let selected = select_blocking_foreign_nets_per_pad(
             &board,
             NetId(0),
@@ -1427,7 +1427,7 @@ mod tests {
             s3_track.clone(),
         ];
         let base_pour = fill_zones(&board, &base_tracks, &[]).unwrap();
-        let locked_set: HashSet<(NetId, LayerId, Point, Point)> = [(
+        let locked_set: FxHashSet<(NetId, LayerId, Point, Point)> = [(
             locked_fanout.net,
             locked_fanout.layer,
             locked_fanout.start,
@@ -1435,7 +1435,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let higher = HashSet::new();
+        let higher = FxHashSet::default();
 
         // 1. max_recovery_iterations == 0 must be a no-op.
         {
@@ -1691,8 +1691,8 @@ mod tests {
                 &mut pr,
                 &mut tr,
                 &mut vs,
-                &HashSet::new(),
-                &HashSet::new(),
+                &FxHashSet::default(),
+                &FxHashSet::default(),
                 &cfg,
                 &mut st,
             )
@@ -1776,8 +1776,8 @@ mod tests {
                 &mut pr,
                 &mut tr,
                 &mut vs,
-                &HashSet::new(),
-                &HashSet::new(),
+                &FxHashSet::default(),
+                &FxHashSet::default(),
                 &PourPipelineConfig::default(),
                 &mut st,
             )

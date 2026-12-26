@@ -20,7 +20,6 @@
 //!    un-fannable power pads on `Signal`/`Mixed` layers.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use pcb_core::distance::{
@@ -33,6 +32,7 @@ use pcb_core::{
     Board, FilledPolygon, Keepout, LayerId, LayerRole, NetId, Nm, Pad, PadConnection, PlaneTrunk,
     Point, Rect, Track, Via, ZoneOutline,
 };
+use rustc_hash::FxHashMap;
 
 use crate::PourError;
 use crate::config::PourPipelineConfig;
@@ -101,7 +101,7 @@ fn layer_allows_tracks(board: &Board, layer_id: LayerId, allow_power_tracks: boo
 
 /// Resolve the winning **Zone Outline** at `pt` on `layer_id` using `(Reverse(priority), zone_index)`.
 fn winning_zone_at<'a>(
-    sorted_layer_zones: &HashMap<LayerId, Vec<&'a ZoneOutline>>,
+    sorted_layer_zones: &FxHashMap<LayerId, Vec<&'a ZoneOutline>>,
     layer_id: LayerId,
     pt: Point,
 ) -> Option<&'a ZoneOutline> {
@@ -319,7 +319,7 @@ pub(crate) fn run_plane_fanout(
     }
 
     // Group zone outlines per layer sorted by `(Reverse(priority), zone_index)`.
-    let mut sorted_layer_zones: HashMap<LayerId, Vec<&ZoneOutline>> = HashMap::new();
+    let mut sorted_layer_zones: FxHashMap<LayerId, Vec<&ZoneOutline>> = FxHashMap::default();
     let mut indexed_zones: Vec<(usize, &ZoneOutline)> = board.zones.iter().enumerate().collect();
     indexed_zones.sort_by_key(|&(zi, z)| (Reverse(z.priority), zi));
     for (_, z) in indexed_zones {
@@ -327,7 +327,7 @@ pub(crate) fn run_plane_fanout(
     }
 
     // Compute max priority per net for deterministic ordering.
-    let mut max_priority_by_net: HashMap<NetId, u32> = HashMap::new();
+    let mut max_priority_by_net: FxHashMap<NetId, u32> = FxHashMap::default();
     for z in &board.zones {
         max_priority_by_net
             .entry(z.net)
@@ -336,8 +336,8 @@ pub(crate) fn run_plane_fanout(
     }
 
     // Collect effective polygons per `(net, layer)` on inner layers.
-    let mut inner_polys_by_net_layer: HashMap<(NetId, LayerId), Vec<FilledPolygon>> =
-        HashMap::new();
+    let mut inner_polys_by_net_layer: FxHashMap<(NetId, LayerId), Vec<FilledPolygon>> =
+        FxHashMap::default();
     for cand in &pre_candidates {
         if !is_inner(cand.layer) {
             continue;
@@ -357,7 +357,7 @@ pub(crate) fn run_plane_fanout(
     }
 
     // Build spatial indices for inner polygons for fast point-in-polygon queries.
-    let indexed_inner_polys: HashMap<(NetId, LayerId), Vec<IndexedFilledPolygon<'_>>> =
+    let indexed_inner_polys: FxHashMap<(NetId, LayerId), Vec<IndexedFilledPolygon<'_>>> =
         inner_polys_by_net_layer
             .iter()
             .map(|(&key, polys)| {

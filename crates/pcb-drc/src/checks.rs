@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use crate::{
     CLEARANCE_EPS_NM, DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees, Severity,
@@ -36,8 +36,8 @@ pub(crate) fn check_tracks_vias_and_pads(
 
     // Precompute poured nets per power layer for advisory LayerRoleViolation warnings.
     let has_power_layer = board.layers.iter().any(|l| l.role == LayerRole::Power);
-    let mut power_layer_poured_nets: Vec<HashSet<NetId>> = if has_power_layer {
-        vec![HashSet::new(); layer_count]
+    let mut power_layer_poured_nets: Vec<FxHashSet<NetId>> = if has_power_layer {
+        vec![FxHashSet::default(); layer_count]
     } else {
         Vec::new()
     };

@@ -626,12 +626,21 @@ pub fn run_kicad_suite<R: Router + ?Sized>(
     fixtures: &[KicadFixture],
     cfg: &HarnessConfig,
 ) -> FixtureSuiteReport {
-    let outcomes = fixtures
-        .iter()
-        .map(|f| run_kicad_fixture(router, f, cfg))
-        .collect();
+    let router_name = router.name().to_string();
+    if let Some(base_dir) = &cfg.output_dir {
+        let _ = fs::create_dir_all(
+            base_dir
+                .join("kicad")
+                .join(sanitize_path_segment(&router_name)),
+        );
+        if cfg.write_reference_svgs {
+            let _ = fs::create_dir_all(base_dir.join("kicad-reference"));
+        }
+    }
+
+    let outcomes = crate::map_suite(fixtures, cfg.jobs, |f| run_kicad_fixture(router, f, cfg));
     FixtureSuiteReport {
-        router_name: router.name().to_string(),
+        router_name,
         outcomes,
     }
 }

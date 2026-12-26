@@ -3,12 +3,14 @@ pub mod scenarios;
 
 use std::fmt::Write as _;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pcb_core::{RouteOutput, RouteStats, Router, RoutingSolution};
 use pcb_drc::{DrcReport, check_drc};
 use pcb_svg::{SvgOptions, render_svg};
+use rayon::prelude::*;
 
 pub use fixtures::{
     FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport, KicadFixture,
@@ -28,6 +30,22 @@ pub struct HarnessConfig {
     /// KiCad routing SVGs (`<output_dir>/kicad-reference/<id>.svg`). Defaults to `true`;
     /// set to `false` when callers write reference SVGs once upfront (e.g. `pcb-bench`).
     pub write_reference_svgs: bool,
+    /// Concurrency for `run_suite` and `run_kicad_suite`:
+    /// - `None` = auto/available parallelism (scoped rayon pool),
+    /// - `Some(1)` = strictly serial execution on the caller thread,
+    /// - `Some(n)` (`n > 1`) = scoped rayon pool with `n` worker threads.
+    pub jobs: Option<NonZeroUsize>,
+}
+
+/// Parse a `PCB_HARNESS_JOBS` environment variable value into `HarnessConfig::jobs`.
+///
+/// - `None`, empty/whitespace, `"0"`, or invalid values -> `None` (auto parallelism).
+/// - `"1"` -> `Some(1)` (strictly serial).
+/// - `"N"` (`N > 1`) -> `Some(N)` (scoped `N`-thread pool).
+pub fn parse_jobs_env(raw: Option<&str>) -> Option<NonZeroUsize> {
+    let trimmed = raw?.trim();
+    let n: usize = trimmed.parse().ok()?;
+    NonZeroUsize::new(n)
 }
 
 impl Default for HarnessConfig {
@@ -35,11 +53,32 @@ impl Default for HarnessConfig {
         let dir = std::env::var_os("PCB_SVG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(default_svg_output_dir);
+        let jobs = parse_jobs_env(std::env::var("PCB_HARNESS_JOBS").ok().as_deref());
         Self {
             output_dir: Some(dir),
             svg_options: SvgOptions::default(),
             write_reference_svgs: true,
+            jobs,
         }
+    }
+}
+
+pub(crate) fn map_suite<T, U, F>(items: &[T], jobs: Option<NonZeroUsize>, f: F) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+    F: Fn(&T) -> U + Sync + Send,
+{
+    if jobs.map(NonZeroUsize::get) == Some(1) {
+        return items.iter().map(f).collect();
+    }
+    let num_threads = jobs.map_or(0, NonZeroUsize::get);
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .build()
+    {
+        Ok(pool) => pool.install(|| items.par_iter().map(f).collect()),
+        Err(_) => items.iter().map(f).collect(),
     }
 }
 
@@ -241,12 +280,14 @@ pub fn run_suite<R: Router + ?Sized>(
     scenarios: &[Scenario],
     cfg: &HarnessConfig,
 ) -> SuiteReport {
-    let outcomes: Vec<ScenarioOutcome> = scenarios
-        .iter()
-        .map(|s| run_scenario(router, s, cfg))
-        .collect();
-
     let router_name = router.name().to_string();
+    if let Some(base_dir) = &cfg.output_dir {
+        let dir = base_dir.join(sanitize_path_segment(&router_name));
+        let _ = fs::create_dir_all(&dir);
+    }
+
+    let outcomes = map_suite(scenarios, cfg.jobs, |s| run_scenario(router, s, cfg));
+
     let gallery_path = cfg.output_dir.as_ref().and_then(|base_dir| {
         let dir = base_dir.join(sanitize_path_segment(&router_name));
         fs::create_dir_all(&dir).ok()?;
@@ -559,9 +600,8 @@ mod tests {
 
     #[test]
     fn run_kicad_fixture_respects_write_reference_svgs_toggle() {
-        let tmp_root =
-            std::env::temp_dir().join(format!("pcb-harness-ref-svg-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp_root);
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let tmp_root = tmp_dir.path().to_path_buf();
         let fixture = minimal_test_fixture("mini_board");
         let ref_svg = tmp_root.join("kicad-reference").join("mini_board.svg");
 
@@ -570,6 +610,7 @@ mod tests {
             output_dir: Some(tmp_root.clone()),
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
+            jobs: None,
         };
         let out_skip = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_skip);
         assert!(out_skip.svg_path.as_ref().unwrap().exists());
@@ -590,7 +631,7 @@ mod tests {
 
         // 2. With write_reference_svgs = true (the default), reference SVG is rendered and written.
         let cfg_write = HarnessConfig {
-            output_dir: Some(tmp_root.clone()),
+            output_dir: Some(tmp_root),
             ..HarnessConfig::default()
         };
         assert!(cfg_write.write_reference_svgs);
@@ -598,8 +639,6 @@ mod tests {
         assert_eq!(out_write.reference_svg_path.as_ref(), Some(&ref_svg));
         let written = fs::read_to_string(&ref_svg).unwrap();
         assert!(written.contains("<svg"));
-
-        let _ = fs::remove_dir_all(&tmp_root);
     }
 
     #[test]
@@ -661,6 +700,7 @@ mod tests {
             output_dir: None,
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
+            jobs: None,
         };
         let mut outcome = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg);
         outcome.drc_elapsed_ms = 2.34;
@@ -711,12 +751,8 @@ mod tests {
 
     #[test]
     fn manifest_parses_allow_blind_buried_vias_override() {
-        let dir = std::env::temp_dir().join(format!(
-            "pcb_harness_manifest_blind_vias_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let dir = tmp_dir.path();
 
         let make_pcb = |via_layers: &str| {
             format!(
@@ -769,25 +805,19 @@ mod tests {
         )
         .unwrap();
 
-        let fixtures = load_kicad_fixtures(&dir).unwrap();
+        let fixtures = load_kicad_fixtures(dir).unwrap();
         let f_true = fixtures.iter().find(|f| f.id == "allow_true").unwrap();
         let f_false = fixtures.iter().find(|f| f.id == "allow_false").unwrap();
         assert!(f_true.board.rules.allow_blind_buried_vias);
         assert_eq!(f_true.metadata.rule_source, RuleSource::Override);
         assert!(!f_false.board.rules.allow_blind_buried_vias);
         assert_eq!(f_false.metadata.rule_source, RuleSource::Override);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn manifest_supports_floor_overrides_and_clamps_stricter_imported_floors() {
-        let dir = std::env::temp_dir().join(format!(
-            "pcb-harness-manifest-floors-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let dir = tmp_dir.path();
 
         let pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
           (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
@@ -842,7 +872,7 @@ mod tests {
         )
         .unwrap();
 
-        let fixtures = load_kicad_fixtures(&dir).unwrap();
+        let fixtures = load_kicad_fixtures(dir).unwrap();
         let clamped = fixtures.iter().find(|f| f.id == "clamp_target").unwrap();
         assert!(clamped.board.validate().is_ok());
         assert_eq!(clamped.board.rules.trace_width, Nm::from_mm(0.15));
@@ -875,8 +905,6 @@ mod tests {
             explicit.board.rules.min_via_annular_ring,
             Some(Nm::from_mm(0.1))
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1128,6 +1156,7 @@ mod tests {
             output_dir: None,
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
+            jobs: None,
         };
 
         // Router routing on F.Cu (Signal) has 0 warnings -> PASS despite reference_drc warnings.
@@ -1152,12 +1181,8 @@ mod tests {
 
     #[test]
     fn manifest_defaults_max_drc_warnings_inherited_and_overridable() {
-        let dir = std::env::temp_dir().join(format!(
-            "pcb-harness-manifest-warn-defaults-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let dir = tmp_dir.path();
 
         let pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
           (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
@@ -1191,7 +1216,7 @@ mod tests {
         )
         .unwrap();
 
-        let fixtures = load_kicad_fixtures(&dir).unwrap();
+        let fixtures = load_kicad_fixtures(dir).unwrap();
         let inh = fixtures
             .iter()
             .find(|f| f.id == "inherits_default")
@@ -1201,7 +1226,198 @@ mod tests {
         assert_eq!(inh.expectation.max_drc_warnings, Some(0));
         assert_eq!(ovr.expectation.max_drc_warnings, Some(3));
         assert_eq!(unl.expectation.max_drc_warnings, Some(0));
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn parse_jobs_env_handles_auto_serial_scoped_and_invalid_values() {
+        assert_eq!(parse_jobs_env(None), None);
+        assert_eq!(parse_jobs_env(Some("")), None);
+        assert_eq!(parse_jobs_env(Some("   ")), None);
+        assert_eq!(parse_jobs_env(Some("0")), None);
+        assert_eq!(parse_jobs_env(Some(" 0 ")), None);
+        assert_eq!(parse_jobs_env(Some("1")), NonZeroUsize::new(1));
+        assert_eq!(parse_jobs_env(Some("4")), NonZeroUsize::new(4));
+        assert_eq!(parse_jobs_env(Some(" 8 ")), NonZeroUsize::new(8));
+        assert_eq!(parse_jobs_env(Some("-1")), None);
+        assert_eq!(parse_jobs_env(Some("abc")), None);
+        assert_eq!(parse_jobs_env(Some("999999999999999999999999999999")), None);
+    }
+
+    #[test]
+    fn run_suite_serial_runs_on_caller_thread_and_parallel_uses_scoped_pool_preserving_order() {
+        use std::sync::{Barrier, Mutex};
+        use std::thread::ThreadId;
+
+        struct RecordingRouter {
+            threads: Mutex<Vec<ThreadId>>,
+            barrier: Option<Barrier>,
+        }
+
+        impl Router for RecordingRouter {
+            fn name(&self) -> &str {
+                "recording-router"
+            }
+
+            fn route(&self, board: &Board) -> Result<RouteOutput, pcb_core::RouteError> {
+                self.threads
+                    .lock()
+                    .unwrap()
+                    .push(std::thread::current().id());
+                if let Some(barrier) = &self.barrier {
+                    barrier.wait();
+                }
+                NaiveStraightRouter.route(board)
+            }
+        }
+
+        let scenarios_list = scenarios::all_scenarios();
+        let expected_ids: Vec<&str> = scenarios_list.iter().map(|s| s.id).collect();
+        let caller_tid = std::thread::current().id();
+
+        // 1. Serial mode (jobs = Some(1)) runs directly on the caller thread and preserves order.
+        let serial_dir = tempfile::TempDir::new().unwrap();
+        let serial_router = RecordingRouter {
+            threads: Mutex::new(Vec::new()),
+            barrier: None,
+        };
+        let serial_cfg = HarnessConfig {
+            output_dir: Some(serial_dir.path().to_path_buf()),
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+        };
+        let serial_report = run_suite(&serial_router, &scenarios_list, &serial_cfg);
+        let serial_ids: Vec<&str> = serial_report
+            .outcomes
+            .iter()
+            .map(|o| o.scenario_id.as_str())
+            .collect();
+        assert_eq!(serial_ids, expected_ids);
+        assert!(
+            serial_router
+                .threads
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&tid| tid == caller_tid),
+            "serial mode must run exclusively on the caller thread"
+        );
+        assert!(serial_report.gallery_path.as_ref().unwrap().exists());
+
+        // 2. Scoped parallel mode (jobs = Some(2)) preserves exact order and writes all SVGs.
+        let parallel_dir = tempfile::TempDir::new().unwrap();
+        let parallel_router = RecordingRouter {
+            threads: Mutex::new(Vec::new()),
+            barrier: None,
+        };
+        let parallel_cfg = HarnessConfig {
+            output_dir: Some(parallel_dir.path().to_path_buf()),
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(2),
+        };
+        let parallel_report = run_suite(&parallel_router, &scenarios_list, &parallel_cfg);
+        let parallel_ids: Vec<&str> = parallel_report
+            .outcomes
+            .iter()
+            .map(|o| o.scenario_id.as_str())
+            .collect();
+        assert_eq!(parallel_ids, expected_ids);
+        assert!(
+            parallel_router
+                .threads
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&tid| tid != caller_tid),
+            "scoped rayon pool must execute on worker threads rather than the caller thread"
+        );
+        for outcome in &parallel_report.outcomes {
+            assert!(outcome.svg_path.as_ref().unwrap().exists());
+        }
+        assert!(parallel_report.gallery_path.as_ref().unwrap().exists());
+
+        // 3. Barrier proof that jobs = Some(2) genuinely executes two scenarios concurrently.
+        let two_scenarios = &scenarios_list[..2];
+        let concurrent_router = RecordingRouter {
+            threads: Mutex::new(Vec::new()),
+            barrier: Some(Barrier::new(2)),
+        };
+        let concurrent_cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(2),
+        };
+        let concurrent_report = run_suite(&concurrent_router, two_scenarios, &concurrent_cfg);
+        assert_eq!(concurrent_report.outcomes.len(), 2);
+        assert_eq!(
+            concurrent_report.outcomes[0].scenario_id,
+            two_scenarios[0].id
+        );
+        assert_eq!(
+            concurrent_report.outcomes[1].scenario_id,
+            two_scenarios[1].id
+        );
+    }
+
+    #[test]
+    fn run_kicad_suite_preserves_order_and_enforces_max_elapsed_ms_in_serial_and_parallel() {
+        struct FixedElapsedRouter {
+            elapsed_ms: f64,
+        }
+
+        impl Router for FixedElapsedRouter {
+            fn name(&self) -> &str {
+                "fixed-elapsed-router"
+            }
+
+            fn route(&self, board: &Board) -> Result<RouteOutput, pcb_core::RouteError> {
+                let mut out = NaiveStraightRouter.route(board)?;
+                out.stats.elapsed_ms = self.elapsed_ms;
+                Ok(out)
+            }
+        }
+
+        let ids = ["zeta_board", "alpha_board", "mu_board", "beta_board"];
+        let mut fixtures: Vec<KicadFixture> =
+            ids.iter().map(|id| minimal_test_fixture(id)).collect();
+        fixtures[1].expectation.expect_pass = true;
+        fixtures[1].expectation.max_elapsed_ms = Some(10.0);
+
+        let router = FixedElapsedRouter { elapsed_ms: 25.0 };
+
+        for jobs in [NonZeroUsize::new(1), NonZeroUsize::new(2), None] {
+            let tmp_dir = tempfile::TempDir::new().unwrap();
+            let cfg = HarnessConfig {
+                output_dir: Some(tmp_dir.path().to_path_buf()),
+                svg_options: SvgOptions::default(),
+                write_reference_svgs: true,
+                jobs,
+            };
+            let report = run_kicad_suite(&router, &fixtures, &cfg);
+            let actual_ids: Vec<&str> = report
+                .outcomes
+                .iter()
+                .map(|o| o.fixture_id.as_str())
+                .collect();
+            assert_eq!(actual_ids, ids, "order mismatch for jobs={jobs:?}");
+            assert_eq!(
+                report.outcomes[1].status(false),
+                FixtureStatus::Fail,
+                "max_elapsed_ms must be enforced for jobs={jobs:?}"
+            );
+            assert!(
+                report.outcomes[1]
+                    .budget_violations
+                    .iter()
+                    .any(|v| v.contains("solve time")),
+                "missing solve time budget violation for jobs={jobs:?}"
+            );
+            for outcome in &report.outcomes {
+                assert!(outcome.svg_path.as_ref().unwrap().exists());
+                assert!(outcome.reference_svg_path.as_ref().unwrap().exists());
+            }
+        }
     }
 }

@@ -1,12 +1,12 @@
 //! Core zone-filling algorithm implementing ADR-0006.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
 
 use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
 use pcb_core::{
     Board, IslandRemoval, LayerId, NetId, Nm, Pad, PadConnection, Track, Via, ZoneOutline,
 };
+use rustc_hash::FxHashMap;
 
 use crate::connectivity::{CandidateZone, extract_and_prune_dead_copper};
 use crate::geom::{
@@ -130,14 +130,14 @@ pub(crate) fn fill_candidate_zones(
 /// Fast net-clearance resolver matching `pcb-drc::spatial::NetIndex`.
 struct NetClearanceLookup {
     default_clearance: Nm,
-    per_net: HashMap<NetId, Nm>,
+    per_net: FxHashMap<NetId, Nm>,
 }
 
 impl NetClearanceLookup {
     fn new(board: &Board) -> Self {
         let base = board.rules.effective_min_clearance();
         let default_clearance = board.rules.clearance.max(base);
-        let mut per_net = HashMap::with_capacity(board.nets.len());
+        let mut per_net = FxHashMap::with_capacity_and_hasher(board.nets.len(), Default::default());
         for net in &board.nets {
             per_net
                 .entry(net.id)
@@ -236,7 +236,7 @@ fn fill_layer_zones(
     sorted.sort_by_key(|&(zi, z)| (Reverse(z.priority), zi));
 
     let mut groups: Vec<FillGroup<'_>> = Vec::new();
-    let mut group_by_key: HashMap<MergeKey, usize> = HashMap::new();
+    let mut group_by_key: FxHashMap<MergeKey, usize> = FxHashMap::default();
     for (zi, z) in sorted {
         let key = MergeKey::from_zone(z);
         if let Some(&gi) = group_by_key.get(&key) {
