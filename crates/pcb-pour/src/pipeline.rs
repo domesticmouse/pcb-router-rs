@@ -295,12 +295,8 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let mut total_tier2_runs = 0u32;
         let mut total_tier3_iters = 0u32;
         let mut higher_priority_nets: HashSet<NetId> = HashSet::new();
-        let mut pour_dirty = false;
 
-        for (idx, &net_id) in ordered_poured.iter().enumerate() {
-            let tracks_before = tracks.len();
-            let vias_before = vias.len();
-
+        for &net_id in &ordered_poured {
             // Phase A + Phase B stitching.
             let stitch_out =
                 stitch_net_pours(board, net_id, &pour, &tracks, &mut vias, &self.config)
@@ -308,14 +304,13 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             total_stitch_vias += stitch_out.placed_vias;
             total_rescued_islands += stitch_out.rescued_islands;
 
-            if stitch_out.placed_vias > 0 {
+            if stitch_out.placed_vias != 0 {
                 pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                pour_dirty = false;
             }
 
             // Tier 1 -> Tier 2 -> Tier 3 recovery if pad-bearing components remain disconnected.
             let mut rec_stats = RecoveryStats::default();
-            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) > 0 {
+            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) != 0 {
                 recover_tier1_dogbone(
                     board,
                     net_id,
@@ -327,11 +322,10 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                 );
                 if rec_stats.modified {
                     pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                    pour_dirty = false;
                 }
             }
 
-            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) > 0 {
+            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) != 0 {
                 recover_tier2_pour_aware(
                     &self.inner,
                     board,
@@ -345,7 +339,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                 .map_err(pour_err_to_route_err)?;
             }
 
-            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) > 0 {
+            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) != 0 {
                 recover_tier3_bounded_ripup(
                     &self.inner,
                     board,
@@ -370,17 +364,6 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             total_tier2_runs += rec_stats.tier2_runs;
             total_tier3_iters += rec_stats.tier3_iters;
 
-            let net_added_copper =
-                tracks.len() != tracks_before || vias.len() != vias_before || rec_stats.modified;
-            if net_added_copper {
-                pour_dirty = true;
-                // Intermediate re-pour before processing lower-priority poured nets (ADR-0008).
-                if idx + 1 < ordered_poured.len() {
-                    pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                    pour_dirty = false;
-                }
-            }
-
             higher_priority_nets.insert(net_id);
         }
 
@@ -388,20 +371,11 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         // Completely skipped when `config.emi` has all sub-policies disabled (default).
         let mut emi_out = EmiStitchOutcome::default();
         if self.config.emi.is_enabled() {
-            if pour_dirty {
-                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                pour_dirty = false;
-            }
             emi_out = run_emi_stitching(board, &pour, &tracks, &mut vias, &self.config.emi)
                 .map_err(pour_err_to_route_err)?;
-            if emi_out.total_placed() > 0 {
-                pour_dirty = true;
+            if emi_out.total_placed() != 0 {
+                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
             }
-        }
-
-        // Stage 4: Final clean `pcb-pour` pass.
-        if pour_dirty {
-            pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
         }
 
         let debug = build_merged_overlay(
@@ -478,22 +452,20 @@ impl<R: Router> Router for PostPourRouter<R> {
         let mut total_rescued_islands = 0usize;
         let mut total_tier1_tracks = 0usize;
         let mut total_tier1_vias = 0usize;
-        let mut pour_dirty = false;
 
-        for (idx, &net_id) in ordered_poured.iter().enumerate() {
+        for &net_id in &ordered_poured {
             let stitch_out =
                 stitch_net_pours(board, net_id, &pour, &tracks, &mut vias, &self.config)
                     .map_err(pour_err_to_route_err)?;
             total_stitch_vias += stitch_out.placed_vias;
             total_rescued_islands += stitch_out.rescued_islands;
 
-            if stitch_out.placed_vias > 0 {
+            if stitch_out.placed_vias != 0 {
                 pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                pour_dirty = false;
             }
 
             let mut rec_stats = RecoveryStats::default();
-            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) > 0 {
+            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) != 0 {
                 recover_tier1_dogbone(
                     board,
                     net_id,
@@ -505,32 +477,19 @@ impl<R: Router> Router for PostPourRouter<R> {
                 );
                 total_tier1_tracks += rec_stats.tier1_tracks;
                 total_tier1_vias += rec_stats.tier1_vias;
-            }
-
-            if stitch_out.placed_vias > 0 || rec_stats.modified {
-                pour_dirty = true;
-                if idx + 1 < ordered_poured.len() {
+                if rec_stats.modified {
                     pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                    pour_dirty = false;
                 }
             }
         }
 
         let mut emi_out = EmiStitchOutcome::default();
         if self.config.emi.is_enabled() {
-            if pour_dirty {
-                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                pour_dirty = false;
-            }
             emi_out = run_emi_stitching(board, &pour, &tracks, &mut vias, &self.config.emi)
                 .map_err(pour_err_to_route_err)?;
-            if emi_out.total_placed() > 0 {
-                pour_dirty = true;
+            if emi_out.total_placed() != 0 {
+                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
             }
-        }
-
-        if pour_dirty {
-            pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
         }
 
         let debug = build_merged_overlay(inner_out.debug, &[], &pour, self.config.emit_debug_overlay);
@@ -847,5 +806,556 @@ mod tests {
             end: Point::mm(1.0, 0.0),
             width: Nm::from_um(250),
         };
+    }
+
+    #[test]
+    fn config_accessors_return_configured_values() {
+        let cfg = PourPipelineConfig {
+            emit_debug_overlay: false,
+            allow_power_layer_tracks: true,
+            ..PourPipelineConfig::default()
+        };
+        let pipe = PourPipeline::with_config(MockRouter::new("m1"), cfg.clone());
+        assert!(!pipe.config().emit_debug_overlay);
+        assert!(pipe.config().allow_power_layer_tracks);
+
+        let post = PostPourRouter::with_config(MockRouter::new("m2"), cfg);
+        assert!(!post.config().emit_debug_overlay);
+        assert!(post.config().allow_power_layer_tracks);
+    }
+
+    #[test]
+    fn build_merged_overlay_emits_fanout_radius_and_filters_unpruned_dead_copper() {
+        use crate::DeadCopperIsland;
+        use pcb_core::FilledPolygon;
+
+        let fanout_via = Via {
+            net: NetId(1),
+            position: Point::mm(5.0, 5.0),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+        };
+        let poly = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(1.0, 1.0, 4.0, 4.0)));
+        let pour = PourResult {
+            zones: Vec::new(),
+            dead_copper: vec![
+                DeadCopperIsland {
+                    net: NetId(1),
+                    layer: LayerId::TOP,
+                    area_nm2: poly.area_nm2(),
+                    polygon: poly.clone(),
+                    pruned: true,
+                },
+                DeadCopperIsland {
+                    net: NetId(1),
+                    layer: LayerId::BOTTOM,
+                    area_nm2: poly.area_nm2(),
+                    polygon: poly,
+                    pruned: false,
+                },
+            ],
+        };
+
+        let merged = build_merged_overlay(DebugOverlay::new(), &[fanout_via], &pour, true);
+        let fanout_layer = merged
+            .layers
+            .iter()
+            .find(|l| l.name == "plane-fanout")
+            .expect("plane-fanout layer present");
+        assert_eq!(fanout_layer.primitives.len(), 1);
+        match &fanout_layer.primitives[0] {
+            DebugPrimitive::Circle { radius, .. } => assert_eq!(*radius, Nm(420_000)),
+            other => panic!("expected Circle, got {other:?}"),
+        }
+
+        let dead_layer = merged
+            .layers
+            .iter()
+            .find(|l| l.name == "dead-copper")
+            .expect("dead-copper layer present");
+        assert_eq!(dead_layer.primitives.len(), 1);
+
+        let no_fanout = build_merged_overlay(DebugOverlay::new(), &[], &pour, true);
+        assert!(no_fanout.layers.iter().all(|l| l.name != "plane-fanout"));
+    }
+
+    #[test]
+    fn pour_pipeline_forwards_seed_fields_and_reports_elapsed_ms() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        struct RecordingRouter {
+            seen_seed: Mutex<Option<RouteSeed>>,
+            sleep_ms: u64,
+        }
+
+        impl Router for RecordingRouter {
+            fn name(&self) -> &str {
+                "recording"
+            }
+
+            fn route(&self, _board: &Board) -> Result<RouteOutput, RouteError> {
+                std::thread::sleep(Duration::from_millis(self.sleep_ms));
+                Ok(RouteOutput::default())
+            }
+        }
+
+        impl SeededRouter for RecordingRouter {
+            fn route_seeded(
+                &self,
+                _board: &Board,
+                seed: &RouteSeed,
+            ) -> Result<RouteOutput, RouteError> {
+                std::thread::sleep(Duration::from_millis(self.sleep_ms));
+                *self.seen_seed.lock().unwrap() = Some(seed.clone());
+                let mut out = RouteOutput::default();
+                out.solution.tracks = seed.locked_tracks.clone();
+                out.solution.vias = seed.locked_vias.clone();
+                Ok(out)
+            }
+        }
+
+        let mut b = Board::builder("seed_4l", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "G2",
+            Point::mm(16.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        // VCC is poured on a Signal layer (BOTTOM), so it is deferred in `skip_nets` while GND
+        // has an inner Power-layer plane trunk and is excluded from `skip_nets`.
+        b.add_tht_pad(
+            "V1",
+            Point::mm(4.0, 16.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(vcc),
+        );
+        b.add_tht_pad(
+            "V2",
+            Point::mm(16.0, 16.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(vcc),
+        );
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+            Nm::from_um(250),
+        );
+        b.add_zone(
+            vcc,
+            LayerId(3),
+            Polygon::from_rect(Rect::from_mm(1.0, 13.0, 19.0, 19.0)),
+            Nm::from_um(250),
+        );
+        let mut board = b.build();
+        board.layers = vec![
+            pcb_core::Layer::with_role(LayerId::TOP, "F.Cu", pcb_core::LayerRole::Signal),
+            pcb_core::Layer::with_role(LayerId(1), "In1.Cu", pcb_core::LayerRole::Power),
+            pcb_core::Layer::with_role(LayerId(2), "In2.Cu", pcb_core::LayerRole::Power),
+            pcb_core::Layer::with_role(LayerId(3), "B.Cu", pcb_core::LayerRole::Signal),
+        ];
+
+        let cfg = PourPipelineConfig {
+            allow_power_layer_tracks: true,
+            ..PourPipelineConfig::default()
+        };
+        let pipe = PourPipeline::with_config(
+            RecordingRouter {
+                seen_seed: Mutex::new(None),
+                sleep_ms: 5,
+            },
+            cfg,
+        );
+        let out = pipe.route(&board).expect("pipeline route");
+        assert!(out.stats.elapsed_ms >= 4.0 && out.stats.elapsed_ms < 1000.0);
+        let seed = pipe.inner().seen_seed.lock().unwrap().clone().unwrap();
+        assert!(!seed.locked_tracks.is_empty());
+        assert!(!seed.plane_trunks.is_empty());
+        assert!(seed.allow_power_layer_tracks);
+        assert_eq!(seed.skip_nets, vec![vcc]);
+
+        let post = PostPourRouter::new(RecordingRouter {
+            seen_seed: Mutex::new(None),
+            sleep_ms: 5,
+        });
+        let post_out = post.route(&board).expect("post route");
+        assert!(post_out.stats.elapsed_ms >= 4.0 && post_out.stats.elapsed_ms < 1000.0);
+    }
+
+    #[test]
+    fn pour_pipeline_and_post_pour_stitch_rescue_and_emi_repour() {
+        // 3-layer board: TOP = GND, IN1 = VCC (power), BOTTOM = GND.
+        // TOP has 1 pad on left, BOTTOM has 1 pad on right, plus a large dead GND zone on TOP
+        // overlapping BOTTOM so Phase A stitches and Phase B rescues; EMI grid places vias on GND
+        // which MUST trigger re-pour cutting antipad holes in the IN1 VCC zone.
+        let mut b = Board::builder("stitch_emi", Rect::from_mm(0.0, 0.0, 24.0, 20.0));
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(3.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "G2",
+            Point::mm(21.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(2),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "V1",
+            Point::mm(3.0, 17.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(vcc),
+        );
+        // Two separate TOP GND zones: left (pad-bearing) and right (padless dead island >= 10 mm^2).
+        b.add_zone(
+            gnd,
+            LayerId::TOP,
+            Polygon::from_rect(Rect::from_mm(1.5, 6.0, 10.0, 14.0)),
+            Nm::from_um(250),
+        );
+        b.add_zone(
+            gnd,
+            LayerId::TOP,
+            Polygon::from_rect(Rect::from_mm(13.0, 6.0, 22.5, 14.0)),
+            Nm::from_um(250),
+        );
+        // Full BOTTOM GND zone overlapping both TOP zones.
+        b.add_zone(
+            gnd,
+            LayerId(2),
+            Polygon::from_rect(Rect::from_mm(1.5, 2.0, 22.5, 14.0)),
+            Nm::from_um(250),
+        );
+        // IN1 VCC zone covering the entire board.
+        b.add_zone(
+            vcc,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.5, 1.5, 22.5, 18.5)),
+            Nm::from_um(250),
+        );
+        let mut board = b.build();
+        board.layers = vec![
+            pcb_core::Layer::with_role(LayerId::TOP, "F.Cu", pcb_core::LayerRole::Signal),
+            pcb_core::Layer::with_role(LayerId(1), "In1.Cu", pcb_core::LayerRole::Signal),
+            pcb_core::Layer::with_role(LayerId(2), "B.Cu", pcb_core::LayerRole::Signal),
+        ];
+
+        // First verify stitching alone (EMI disabled) re-pours zones around newly placed
+        // stitching vias (kills `stitch_out.placed_vias != 0` -> `== 0`).
+        let pipe_no_emi = PourPipeline::new(MockRouter::new("mock"));
+        let out_no_emi = pipe_no_emi.route(&board).expect("pipe stitch only");
+        let vcc_no_emi = out_no_emi
+            .solution
+            .zones
+            .iter()
+            .find(|z| z.net == vcc && z.layer == LayerId(1))
+            .unwrap();
+        assert!(!out_no_emi.solution.vias.is_empty());
+        for v in out_no_emi.solution.vias.iter().filter(|v| v.net == gnd) {
+            assert!(
+                vcc_no_emi
+                    .polygons
+                    .iter()
+                    .all(|p| !p.contains_point(v.position)),
+                "pipe did not re-pour after stitching"
+            );
+        }
+
+        let post_no_emi = PostPourRouter::new(MockRouter::new("mock"));
+        let post_out_no_emi = post_no_emi.route(&board).expect("post stitch only");
+        let post_vcc_no_emi = post_out_no_emi
+            .solution
+            .zones
+            .iter()
+            .find(|z| z.net == vcc && z.layer == LayerId(1))
+            .unwrap();
+        assert!(!post_out_no_emi.solution.vias.is_empty());
+        for v in post_out_no_emi.solution.vias.iter().filter(|v| v.net == gnd) {
+            assert!(
+                post_vcc_no_emi
+                    .polygons
+                    .iter()
+                    .all(|p| !p.contains_point(v.position)),
+                "post-pour did not re-pour after stitching"
+            );
+        }
+
+        // Single-net PostPourRouter test: ensures `stitch_out.placed_vias != 0` re-pours
+        // the rescued dead island into `solution.zones` without a second net masking it.
+        let mut b_single = Board::builder("post_single_net", Rect::from_mm(0.0, 0.0, 24.0, 20.0));
+        let gnd_s = b_single.add_net("GND");
+        b_single.add_smd_circle_pad(
+            "G1",
+            Point::mm(3.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd_s),
+        );
+        b_single.add_smd_circle_pad(
+            "G2",
+            Point::mm(21.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::BOTTOM,
+            Some(gnd_s),
+        );
+        b_single.add_zone(
+            gnd_s,
+            LayerId::TOP,
+            Polygon::from_rect(Rect::from_mm(1.5, 6.0, 10.0, 14.0)),
+            Nm::from_um(250),
+        );
+        b_single.add_zone(
+            gnd_s,
+            LayerId::TOP,
+            Polygon::from_rect(Rect::from_mm(13.0, 6.0, 22.5, 14.0)),
+            Nm::from_um(250),
+        );
+        b_single.add_zone(
+            gnd_s,
+            LayerId::BOTTOM,
+            Polygon::from_rect(Rect::from_mm(1.5, 2.0, 22.5, 14.0)),
+            Nm::from_um(250),
+        );
+        let board_single = b_single.build();
+        let single_out = PostPourRouter::new(MockRouter::new("mock"))
+            .route(&board_single)
+            .expect("single-net post-pour");
+        let top_gnd_polys: usize = single_out
+            .solution
+            .zones
+            .iter()
+            .filter(|z| z.net == gnd_s && z.layer == LayerId::TOP)
+            .map(|z| z.polygons.len())
+            .sum();
+        assert_eq!(top_gnd_polys, 2, "rescued TOP island must be re-poured into zones");
+
+        let mut cfg = PourPipelineConfig::default();
+        cfg.emi.grid = Some(crate::config::StitchGridConfig {
+            pitch_nm: 4_000_000,
+            ..Default::default()
+        });
+
+        let pipe = PourPipeline::with_config(MockRouter::new("mock"), cfg.clone());
+        let out = pipe.route(&board).expect("pipe stitch+emi");
+        let note = out
+            .stats
+            .notes
+            .iter()
+            .find(|n| n.starts_with("pour-pipeline:"))
+            .unwrap();
+        assert!(note.contains("stitch_vias="));
+        assert!(!note.contains("stitch_vias=0 "), "note={note}");
+        assert!(note.contains("rescued_islands=1 "), "note={note}");
+        assert!(!note.contains("emi_grid=0 "), "note={note}");
+        // Verify re-pour after EMI cut antipads in the IN1 VCC zone around every GND via.
+        let vcc_zone = out
+            .solution
+            .zones
+            .iter()
+            .find(|z| z.net == vcc && z.layer == LayerId(1))
+            .unwrap();
+        for v in out.solution.vias.iter().filter(|v| v.net == gnd) {
+            assert!(
+                vcc_zone
+                    .polygons
+                    .iter()
+                    .all(|p| !p.contains_point(v.position)),
+                "VCC zone was not re-poured around GND via at {:?}",
+                v.position
+            );
+        }
+
+        let post = PostPourRouter::with_config(MockRouter::new("mock"), cfg);
+        let post_out = post.route(&board).expect("post stitch+emi");
+        let post_note = post_out
+            .stats
+            .notes
+            .iter()
+            .find(|n| n.starts_with("post-pour:"))
+            .unwrap();
+        assert!(!post_note.contains("stitch_vias=0 "), "note={post_note}");
+        assert!(post_note.contains("rescued_islands=1 "), "note={post_note}");
+        assert!(!post_note.contains("emi_grid=0 "), "note={post_note}");
+        let post_vcc = post_out
+            .solution
+            .zones
+            .iter()
+            .find(|z| z.net == vcc && z.layer == LayerId(1))
+            .unwrap();
+        for v in post_out.solution.vias.iter().filter(|v| v.net == gnd) {
+            assert!(
+                post_vcc
+                    .polygons
+                    .iter()
+                    .all(|p| !p.contains_point(v.position)),
+                "post-pour VCC zone was not re-poured around GND via at {:?}",
+                v.position
+            );
+        }
+    }
+
+    #[test]
+    fn pour_pipeline_and_post_pour_trigger_tier1_tier2_and_tier3_recovery() {
+        // Case A: Tier 1 dog-bone recovery:
+        // Two GND SMD pads on TOP, GND zone ONLY on BOTTOM -> no TOP pour, so stitching places 0
+        // vias, and Tier 1 places dog-bone stubs + vias to connect both pads to BOTTOM pour!
+        let mut b1 = Board::builder("tier1_rec", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let gnd1 = b1.add_net("GND");
+        b1.add_tht_pad(
+            "G1",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd1),
+        );
+        b1.add_smd_circle_pad(
+            "G2",
+            Point::mm(16.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd1),
+        );
+        b1.add_zone(
+            gnd1,
+            LayerId::BOTTOM,
+            Polygon::from_rect(Rect::from_mm(1.5, 1.5, 18.5, 18.5)),
+            Nm::from_um(250),
+        );
+        let board1 = b1.build();
+
+        let pipe1 = PourPipeline::new(MockRouter::new("mock"));
+        let out1 = pipe1.route(&board1).expect("tier1 pipe");
+        let n1 = out1
+            .stats
+            .notes
+            .iter()
+            .find(|n| n.starts_with("pour-pipeline:"))
+            .unwrap();
+        assert!(!n1.contains("tier1_tracks=0 "), "note={n1}");
+        assert!(!n1.contains("tier1_vias=0 "), "note={n1}");
+        assert!(n1.contains("tier2_runs=0 "), "note={n1}");
+        assert!(n1.contains("tier3_iters=0 "), "note={n1}");
+
+        let post1 = PostPourRouter::new(MockRouter::new("mock"));
+        let pout1 = post1.route(&board1).expect("tier1 post");
+        let pn1 = pout1
+            .stats
+            .notes
+            .iter()
+            .find(|n| n.starts_with("post-pour:"))
+            .unwrap();
+        assert!(!pn1.contains("tier1_tracks=0 "), "note={pn1}");
+        assert!(!pn1.contains("tier1_vias=0 "), "note={pn1}");
+
+        // Case B: Tier 2 and Tier 3 recovery:
+        // Two GND SMD pads on TOP, BOTTOM zone only covers G1; a foreign SIG track blocks G2
+        // so Tier 1 fails, Tier 2 runs (mock returns no improvement), and Tier 3 runs 1 iter.
+        let mut b2 = Board::builder("tier2_3_rec", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let gnd2 = b2.add_net("GND");
+        let sig2 = b2.add_net("SIG");
+        b2.add_smd_circle_pad(
+            "G1",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd2),
+        );
+        b2.add_smd_circle_pad(
+            "G2",
+            Point::mm(16.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd2),
+        );
+        b2.add_smd_circle_pad(
+            "S1",
+            Point::mm(16.0, 4.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig2),
+        );
+        b2.add_smd_circle_pad(
+            "S2",
+            Point::mm(16.0, 16.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig2),
+        );
+        b2.add_zone(
+            gnd2,
+            LayerId::TOP,
+            Polygon::from_rect(Rect::from_mm(1.5, 6.0, 8.0, 14.0)),
+            Nm::from_um(250),
+        );
+        let board2 = b2.build();
+
+        struct BlockerMock {
+            sig: NetId,
+        }
+        impl Router for BlockerMock {
+            fn name(&self) -> &str {
+                "blocker"
+            }
+            fn route(&self, _board: &Board) -> Result<RouteOutput, RouteError> {
+                Ok(RouteOutput::default())
+            }
+        }
+        impl SeededRouter for BlockerMock {
+            fn route_seeded(
+                &self,
+                _board: &Board,
+                seed: &RouteSeed,
+            ) -> Result<RouteOutput, RouteError> {
+                let mut out = RouteOutput::default();
+                out.solution.tracks = seed.locked_tracks.clone();
+                out.solution.vias = seed.locked_vias.clone();
+                if !seed.skip_nets.contains(&self.sig) {
+                    out.solution.tracks.push(Track {
+                        net: self.sig,
+                        layer: LayerId::TOP,
+                        start: Point::mm(14.5, 4.0),
+                        end: Point::mm(14.5, 16.0),
+                        width: Nm::from_um(250),
+                    });
+                }
+                Ok(out)
+            }
+        }
+
+        let cfg2 = PourPipelineConfig {
+            max_recovery_iterations: 1,
+            ..PourPipelineConfig::default()
+        };
+        let pipe2 = PourPipeline::with_config(BlockerMock { sig: sig2 }, cfg2);
+        let out2 = pipe2.route(&board2).expect("tier2+3 pipe");
+        let n2 = out2
+            .stats
+            .notes
+            .iter()
+            .find(|n| n.starts_with("pour-pipeline:"))
+            .unwrap();
+        assert!(n2.contains("tier2_runs=1 "), "note={n2}");
+        assert!(n2.contains("tier3_iters=1 "), "note={n2}");
     }
 }
