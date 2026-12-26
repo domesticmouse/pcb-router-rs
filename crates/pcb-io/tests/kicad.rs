@@ -1616,7 +1616,7 @@ fn all_ten_kicad_fixtures_have_expected_layer_roles_zone_rules_and_pad_overrides
     // Expected metadata audited in docs/research/kicad-zone-and-layer-semantics.md §4.1.
     let expected: &[(&str, usize, usize, usize)] = &[
         // (filename, expected_layers, expected_zone_outlines, expected_solid_pad_overrides)
-        ("EnvelopeFollower.kicad_pcb", 2, 2, 0),
+        ("envelope_follower.kicad_pcb", 2, 2, 0),
         ("combined_unit.kicad_pcb", 4, 4, 8),
         ("drum_sequencer.kicad_pcb", 2, 2, 5),
         ("drum_sequencer_riser.kicad_pcb", 2, 2, 2),
@@ -1701,7 +1701,7 @@ fn all_ten_kicad_fixtures_have_expected_layer_roles_zone_rules_and_pad_overrides
             for l in &loaded.board.layers {
                 assert_eq!(l.role, LayerRole::Signal, "{filename} layer {}", l.name);
             }
-            if filename == "EnvelopeFollower.kicad_pcb" {
+            if filename == "envelope_follower.kicad_pcb" {
                 for z in &loaded.board.zones {
                     assert_eq!(z.pad_connection, PadConnection::Thermal);
                     assert_eq!(z.min_thickness, Nm::from_mm(0.2));

@@ -11,8 +11,8 @@
       "max_via_delta": 0,
       "max_elapsed_ms": 2000
     },
-    "EnvelopeFollower": {
-      "description": "KiCad 10 Eurorack Envelope Follower (2-layer, 30.0x108.0mm, 62 footprints, 36 nets, oval drills, footprint keepouts)",
+    "envelope_follower": {
+      "description": "KiCad 10 Eurorack Envelope Follower (2-layer, 30.0x108.0mm, 83 footprints, 48 nets, oval drills, footprint keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 1.05,
       "max_via_delta": 0,
@@ -30,10 +30,7 @@
       "expect_pass": true,
       "max_wirelength_ratio": 0.98,
       "max_via_delta": -120,
-      "max_elapsed_ms": 180000,
-      "rules": {
-        "edge_clearance_mm": 0.4
-      }
+      "max_elapsed_ms": 180000
     },
     "drum_sequencer_riser": {
       "description": "KiCad 10 Konstruct-8 Sequencer MX Riser (2-layer, 97.8x27.6mm, 10 footprints, 11 nets, arcs, NPTH, keepout)",
@@ -54,10 +51,7 @@
       "expect_pass": true,
       "max_wirelength_ratio": 0.98,
       "max_via_delta": -20,
-      "max_elapsed_ms": 40000,
-      "rules": {
-        "edge_clearance_mm": 0.4
-      }
+      "max_elapsed_ms": 40000
     },
     "kick_drum": {
       "description": "KiCad 10 Konstruct-8 Kick Drum (2-layer, 48.5x108.0mm, 99 footprints, 52 nets, arcs, teardrops, keepouts)",
