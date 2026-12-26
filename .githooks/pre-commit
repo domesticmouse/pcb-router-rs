@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+set -eu
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: 'cargo' not found in PATH." >&2
+    exit 1
+fi
+
+if ! cargo fmt --version >/dev/null 2>&1; then
+    echo "pre-commit: 'rustfmt' is not installed. Install it with: rustup component add rustfmt" >&2
+    exit 1
+fi
+
+if ! cargo fmt --all -- --check; then
+    echo "" >&2
+    echo "pre-commit: formatting check failed." >&2
+    echo "Run 'cargo fmt --all' and re-stage your changes." >&2
+    exit 1
+fi
