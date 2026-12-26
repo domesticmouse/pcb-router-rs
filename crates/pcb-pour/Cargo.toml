@@ -1,0 +1,22 @@
+[package]
+name = "pcb-pour"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Exact-integer copper pour filler for pcb-router-rs"
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+i_overlay = "9.5.0"
+serde = { workspace = true }
+
+[dev-dependencies]
+pcb-drc = { path = "../pcb-drc" }
+pcb-harness = { path = "../pcb-harness" }
+pcb-io = { path = "../pcb-io" }
+pcb-router-grid = { path = "../pcb-router-grid" }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

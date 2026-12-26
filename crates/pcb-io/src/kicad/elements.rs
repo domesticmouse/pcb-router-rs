@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use pcb_core::{Layer, LayerId, LayerSet, Net, NetId, Nm, PadShape};
+use pcb_core::{
+    IslandRemoval, Layer, LayerId, LayerRole, LayerSet, Net, NetId, Nm, PadConnection, PadShape,
+    ZoneOutline,
+};
 
 use crate::sexpr::{SExpr, children_in, find_child_in};
 
@@ -133,6 +136,7 @@ pub(super) struct RawPad {
     pub(super) net: Option<NetId>,
     pub(super) drill: Option<Nm>,
     pub(super) is_plated_tht: bool,
+    pub(super) zone_connect: Option<PadConnection>,
 }
 
 pub(super) struct RawTrack {
@@ -164,6 +168,177 @@ pub(super) struct RawZoneOutline {
     pub(super) layer: LayerId,
     pub(super) pts: Vec<(f64, f64)>,
     pub(super) clearance_mm: f64,
+    pub(super) priority: u32,
+    pub(super) pad_connection: PadConnection,
+    pub(super) min_thickness_mm: f64,
+    pub(super) thermal_gap_mm: f64,
+    pub(super) thermal_bridge_width_mm: f64,
+    pub(super) island_removal: IslandRemoval,
+}
+
+pub(super) struct ZonePourRules {
+    pub(super) clearance_mm: f64,
+    pub(super) priority: u32,
+    pub(super) pad_connection: PadConnection,
+    pub(super) min_thickness_mm: f64,
+    pub(super) thermal_gap_mm: f64,
+    pub(super) thermal_bridge_width_mm: f64,
+    pub(super) island_removal: IslandRemoval,
+}
+
+/// KiCad default minimum island area (`10.0 mm²`) when `island_removal_mode == 2`
+/// (`AREA`) omits `(island_area_min ...)`.
+const DEFAULT_ISLAND_AREA_MIN_MM2: f64 = 10.0;
+
+pub(super) fn parse_zone_pour_rules(
+    zone: &[SExpr<'_>],
+    zone_desc: &str,
+    warnings: &mut Vec<String>,
+) -> ZonePourRules {
+    let priority = match find_child_in(zone, "priority") {
+        Some(expr) => match expr.get(1).and_then(SExpr::as_u32) {
+            Some(p) => p,
+            None => {
+                warnings.push(format!(
+                    "{zone_desc} has invalid (priority ...); defaulting to 0"
+                ));
+                0
+            }
+        },
+        None => 0,
+    };
+
+    let mut pad_connection = PadConnection::Thermal;
+    let mut clearance_mm = ZoneOutline::DEFAULT_CLEARANCE.as_mm();
+    if let Some(cp) = find_child_in(zone, "connect_pads") {
+        if let Some(mode_atom) = cp.get(1).and_then(SExpr::as_atom) {
+            pad_connection = match mode_atom {
+                "yes" => PadConnection::Solid,
+                "no" => PadConnection::None,
+                "thru_hole_only" => PadConnection::ThruHoleOnly,
+                other => {
+                    warnings.push(format!(
+                        "{zone_desc} has unrecognized connect_pads mode '{other}'; defaulting to thermal"
+                    ));
+                    PadConnection::Thermal
+                }
+            };
+        }
+        if let Some(c) = find_child_in(cp, "clearance").and_then(|c| c.get(1)?.as_f64()) {
+            clearance_mm = c.max(0.0);
+        }
+    }
+
+    let default_mt = ZoneOutline::DEFAULT_MIN_THICKNESS.as_mm();
+    let min_thickness_mm =
+        match find_child_in(zone, "min_thickness").and_then(|m| m.get(1)?.as_f64()) {
+            Some(mt) if mt > 0.0 => mt,
+            Some(mt) => {
+                warnings.push(format!(
+                    "{zone_desc} has non-positive min_thickness {mt}; defaulting to {default_mt}mm"
+                ));
+                default_mt
+            }
+            None => default_mt,
+        };
+
+    let default_tg = ZoneOutline::DEFAULT_THERMAL_GAP.as_mm();
+    let default_tbw = ZoneOutline::DEFAULT_THERMAL_BRIDGE_WIDTH.as_mm();
+    let mut thermal_gap_mm = default_tg;
+    let mut thermal_bridge_width_mm = default_tbw;
+    let mut island_removal = IslandRemoval::Always;
+
+    if let Some(fill) = find_child_in(zone, "fill") {
+        if let Some(mode) = find_child_in(fill, "mode").and_then(|m| m.get(1)?.as_atom())
+            && mode != "solid"
+        {
+            warnings.push(format!(
+                "{zone_desc} uses unsupported fill mode '{mode}'; treating as solid fill"
+            ));
+        }
+
+        if let Some(smoothing) = find_child_in(fill, "smoothing").and_then(|s| s.get(1)?.as_atom())
+            && smoothing != "none"
+        {
+            warnings.push(format!(
+                "{zone_desc} uses unsupported corner smoothing '{smoothing}'; ignoring smoothing"
+            ));
+        }
+
+        if let Some(tg) = find_child_in(fill, "thermal_gap").and_then(|g| g.get(1)?.as_f64()) {
+            if tg >= 0.0 {
+                thermal_gap_mm = tg;
+            } else {
+                warnings.push(format!(
+                    "{zone_desc} has negative thermal_gap {tg}; clamping to 0mm"
+                ));
+                thermal_gap_mm = 0.0;
+            }
+        }
+
+        if let Some(tbw) =
+            find_child_in(fill, "thermal_bridge_width").and_then(|w| w.get(1)?.as_f64())
+        {
+            if tbw > 0.0 {
+                thermal_bridge_width_mm = tbw;
+            } else {
+                warnings.push(format!(
+                    "{zone_desc} has non-positive thermal_bridge_width {tbw}; defaulting to {default_tbw}mm"
+                ));
+            }
+        }
+
+        if let Some(mode_expr) = find_child_in(fill, "island_removal_mode") {
+            match mode_expr.get(1).and_then(SExpr::as_i64) {
+                Some(0) => island_removal = IslandRemoval::Always,
+                Some(1) => island_removal = IslandRemoval::Never,
+                Some(2) => {
+                    let area_mm2 = find_child_in(fill, "island_area_min")
+                        .and_then(|a| a.get(1)?.as_f64())
+                        .unwrap_or(DEFAULT_ISLAND_AREA_MIN_MM2)
+                        .max(0.0);
+                    let area_nm2 = (area_mm2 * 1e12).round() as u128;
+                    island_removal = IslandRemoval::MinArea(area_nm2);
+                }
+                other => {
+                    warnings.push(format!(
+                        "{zone_desc} has unrecognized island_removal_mode {other:?}; defaulting to always"
+                    ));
+                }
+            }
+        }
+    }
+
+    ZonePourRules {
+        clearance_mm,
+        priority,
+        pad_connection,
+        min_thickness_mm,
+        thermal_gap_mm,
+        thermal_bridge_width_mm,
+        island_removal,
+    }
+}
+
+pub(super) fn parse_zone_connect_override(
+    parent: &[SExpr<'_>],
+    context: &str,
+    warnings: &mut Vec<String>,
+) -> Option<PadConnection> {
+    let expr = find_child_in(parent, "zone_connect")?;
+    match expr.get(1).and_then(SExpr::as_i64) {
+        Some(-1) => None,
+        Some(0) => Some(PadConnection::None),
+        Some(1) => Some(PadConnection::Thermal),
+        Some(2) => Some(PadConnection::Solid),
+        Some(3) => Some(PadConnection::ThruHoleOnly),
+        other => {
+            warnings.push(format!(
+                "{context} has unrecognized zone_connect value {other:?}; ignoring override"
+            ));
+            None
+        }
+    }
 }
 
 pub(super) struct RawFilledZone {
@@ -178,7 +353,7 @@ pub(super) fn parse_copper_layers(
     root: &SExpr<'_>,
     warnings: &mut Vec<String>,
 ) -> (Vec<Layer>, HashMap<String, LayerId>) {
-    let mut raw_copper: Vec<(u32, String)> = Vec::new();
+    let mut raw_copper: Vec<(u32, String, LayerRole)> = Vec::new();
     if let Some(layers_expr) = root.find_child("layers") {
         for item in layers_expr.iter().skip(1) {
             let Some(entry) = item.as_list() else {
@@ -191,22 +366,34 @@ pub(super) fn parse_copper_layers(
                 continue;
             };
             let layer_type = entry.get(2).and_then(SExpr::as_atom).unwrap_or("");
-            let is_copper = name.ends_with(".Cu")
-                || matches!(layer_type, "signal" | "power" | "mixed" | "jumper");
-            if is_copper {
-                raw_copper.push((k_id, name.to_string()));
+            let role = match layer_type {
+                "signal" => Some(LayerRole::Signal),
+                "power" => Some(LayerRole::Power),
+                "mixed" => Some(LayerRole::Mixed),
+                "jumper" => Some(LayerRole::Jumper),
+                _ => None,
+            };
+            if let Some(r) = role {
+                raw_copper.push((k_id, name.to_string(), r));
+            } else if name.ends_with(".Cu") {
+                if !layer_type.is_empty() {
+                    warnings.push(format!(
+                        "copper layer '{name}' has unrecognized role '{layer_type}'; defaulting to signal"
+                    ));
+                }
+                raw_copper.push((k_id, name.to_string(), LayerRole::Signal));
             }
         }
     }
 
     if raw_copper.is_empty() {
         warnings.push("no copper layers found in (layers ...); defaulting to F.Cu/B.Cu".into());
-        raw_copper.push((0, "F.Cu".into()));
-        raw_copper.push((31, "B.Cu".into()));
+        raw_copper.push((0, "F.Cu".into(), LayerRole::Signal));
+        raw_copper.push((31, "B.Cu".into(), LayerRole::Signal));
     }
 
     // Order canonically: F.Cu first, then inner layers sorted by KiCad layer id, then B.Cu last.
-    raw_copper.sort_by_key(|(k_id, name)| {
+    raw_copper.sort_by_key(|(k_id, name, _)| {
         let rank = if name == "F.Cu" {
             0u8
         } else if name == "B.Cu" {
@@ -219,10 +406,10 @@ pub(super) fn parse_copper_layers(
 
     let mut layers = Vec::with_capacity(raw_copper.len());
     let mut map = HashMap::new();
-    for (idx, (_, name)) in raw_copper.into_iter().enumerate() {
+    for (idx, (_, name, role)) in raw_copper.into_iter().enumerate() {
         let lid = LayerId(idx as u8);
         map.insert(name.clone(), lid);
-        layers.push(Layer::new(lid, name));
+        layers.push(Layer::with_role(lid, name, role));
     }
     (layers, map)
 }
@@ -329,10 +516,12 @@ pub(super) fn extract_footprint_ref(fp: &[SExpr<'_>], index: usize) -> String {
     format!("FP{index}")
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn parse_raw_pad(
     pad: &[SExpr<'_>],
     refdes: &str,
     fp_pose: (f64, f64, f64),
+    fp_zone_connect: Option<PadConnection>,
     layer_map: &HashMap<String, LayerId>,
     total_layers: usize,
     net_registry: &mut NetRegistry<'_>,
@@ -376,6 +565,7 @@ pub(super) fn parse_raw_pad(
             net: None,
             drill: Some(d),
             is_plated_tht: false,
+            zone_connect: None,
         });
     }
 
@@ -449,6 +639,21 @@ pub(super) fn parse_raw_pad(
         format!("{refdes}.{pad_num}")
     };
 
+    // Pad-level `(zone_connect N)` overrides footprint-level `(zone_connect N)`.
+    let pad_zone_connect = parse_zone_connect_override(pad, &format!("pad '{name}'"), warnings);
+    let zone_connect = pad_zone_connect.or(fp_zone_connect);
+
+    // Emit a non-fatal warning for unsupported per-pad thermal relief overrides.
+    if (find_child_in(pad, "thermal_gap").is_some()
+        || find_child_in(pad, "thermal_bridge_width").is_some()
+        || find_child_in(pad, "thermal_bridge_angle").is_some())
+        && warnings.len() < 16
+    {
+        warnings.push(format!(
+            "pad '{name}' has unsupported per-pad thermal relief override; using zone settings"
+        ));
+    }
+
     Some(RawPad {
         name,
         pos,
@@ -458,6 +663,7 @@ pub(super) fn parse_raw_pad(
         net,
         drill,
         is_plated_tht,
+        zone_connect,
     })
 }
 

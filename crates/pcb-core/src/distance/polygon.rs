@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 
 use crate::board::{Keepout, Pad};
 use crate::geom::{Point, Polygon, Rect, Segment};
-use crate::spatial::IndexedPolygon;
+use crate::spatial::{IndexedFilledPolygon, IndexedPolygon};
 use crate::units::Nm;
 
 use super::pad::{segment_to_pad_closest_nm, segment_to_pad_distance_nm};
@@ -901,6 +901,510 @@ pub fn indexed_polygons_within_distance_nm(
             })
         })
         .is_break()
+}
+
+// ---------------------------------------------------------------------------
+// IndexedFilledPolygon (Hole-Aware) Queries
+// ---------------------------------------------------------------------------
+
+/// Hole-aware [`indexed_polygon_overlaps_keepout_nm`] operating on an [`IndexedFilledPolygon`]
+/// (`outer \ union(holes)`).
+///
+/// Delegates directly to [`indexed_polygon_overlaps_keepout_nm`] when `fp.holes()` is empty
+/// (preserving legacy **Keyhole Seam** behavior).
+pub fn indexed_filled_polygon_overlaps_keepout_nm(
+    fp: &IndexedFilledPolygon<'_>,
+    ko: &Keepout,
+    min_penetration_nm: f64,
+) -> Option<Point> {
+    if fp.holes().is_empty() {
+        return indexed_polygon_overlaps_keepout_nm(fp.outer(), ko, min_penetration_nm);
+    }
+    if !fp.filled_polygon().is_valid() {
+        return None;
+    }
+    let poly_bbox = fp.bbox()?;
+    if !poly_bbox.intersects(ko.rect) {
+        return None;
+    }
+    let eps = min_penetration_nm.max(0.0);
+
+    // Rectangular keepout: exact inset rectangle `{ p in rect : dist(p, d_rect) > eps }`.
+    let Some(kpoly) = &ko.polygon else {
+        let inset_nm = eps.floor() as i64 + 1;
+        let inner = ko.rect.inset(Nm(inset_nm))?;
+        if !poly_bbox.intersects(inner) {
+            return None;
+        }
+        let center = inner.center();
+        if fp.contains_point(center) {
+            return Some(center);
+        }
+        let mut cands: Vec<(usize, usize, Segment)> = Vec::new();
+        let _ = fp.query_all_ring_edges_while(inner, |ring_idx, edge_idx, seg| {
+            cands.push((ring_idx, edge_idx, seg));
+            ControlFlow::Continue(())
+        });
+        cands.sort_unstable_by_key(|&(r, e, _)| (r, e));
+        for &(_, _, edge) in &cands {
+            if inner.contains_point(edge.start) {
+                return Some(edge.start);
+            }
+        }
+        for &(_, _, edge) in &cands {
+            let cp = segment_to_rect_closest_nm(edge, inner);
+            if cp.distance_nm == 0.0 {
+                return Some(cp.point_a);
+            }
+        }
+        return None;
+    };
+
+    if !kpoly.is_valid() {
+        return None;
+    }
+
+    let mut cands: Vec<(usize, usize, Segment)> = Vec::new();
+    let _ = fp.query_all_ring_edges_while(ko.rect, |ring_idx, edge_idx, seg| {
+        cands.push((ring_idx, edge_idx, seg));
+        ControlFlow::Continue(())
+    });
+    cands.sort_unstable_by_key(|&(r, e, _)| (r, e));
+
+    // 1. Outer or hole vertices strictly inside the eroded keepout interior.
+    for &(_, _, edge) in &cands {
+        let v = edge.start;
+        if ko.rect.contains_point(v)
+            && kpoly.contains_point(v)
+            && point_to_polygon_boundary_distance_nm(v, kpoly) > eps
+        {
+            return Some(v);
+        }
+    }
+
+    // 2. Crossing chord midpoints of outer or hole edges entering the keepout.
+    let mut ts = Vec::new();
+    for &(_, _, edge) in &cands {
+        ts.clear();
+        if kpoly.contains_point(edge.start) {
+            ts.push(0.0);
+        }
+        if kpoly.contains_point(edge.end) {
+            ts.push(1.0);
+        }
+        let da = Vec2::from_point(edge.end).sub(Vec2::from_point(edge.start));
+        let len_sq = da.len_sq();
+        if len_sq == 0.0 {
+            continue;
+        }
+        for ke in kpoly.edges() {
+            if !edge.bbox().intersects(ke.bbox()) {
+                continue;
+            }
+            if let Some(hit) = segments_intersect(edge, ke) {
+                let t = (Vec2::from_point(hit)
+                    .sub(Vec2::from_point(edge.start))
+                    .dot(da)
+                    / len_sq)
+                    .clamp(0.0, 1.0);
+                ts.push(t);
+            }
+        }
+        if ts.len() >= 2 {
+            ts.sort_by(f64::total_cmp);
+            for w in ts.windows(2) {
+                let tm = 0.5 * (w[0] + w[1]);
+                let mid = Point::nm(
+                    (edge.start.x.0 as f64 + tm * da.x).round() as i64,
+                    (edge.start.y.0 as f64 + tm * da.y).round() as i64,
+                );
+                if kpoly.contains_point(mid)
+                    && point_to_polygon_boundary_distance_nm(mid, kpoly) > eps
+                {
+                    return Some(mid);
+                }
+            }
+        }
+    }
+
+    // 3. Inward-offset keepout edge samples tested against hole-aware `fp.contains_point`.
+    let ccw = kpoly.twice_signed_area_i128() >= 0;
+    let offset = eps + 2.0;
+    for ke in kpoly.edges() {
+        let dx = (ke.end.x.0 - ke.start.x.0) as f64;
+        let dy = (ke.end.y.0 - ke.start.y.0) as f64;
+        let len = dx.hypot(dy);
+        if len <= 0.0 {
+            continue;
+        }
+        let (nx, ny) = if ccw {
+            (-dy / len, dx / len)
+        } else {
+            (dy / len, -dx / len)
+        };
+        let mx = 0.5 * (ke.start.x.0 as f64 + ke.end.x.0 as f64);
+        let my = 0.5 * (ke.start.y.0 as f64 + ke.end.y.0 as f64);
+        let sample = Point::nm(
+            (mx + nx * offset).round() as i64,
+            (my + ny * offset).round() as i64,
+        );
+        if poly_bbox.contains_point(sample)
+            && kpoly.contains_point(sample)
+            && point_to_polygon_boundary_distance_nm(sample, kpoly) > eps
+            && fp.contains_point(sample)
+        {
+            return Some(sample);
+        }
+    }
+
+    // 4. Keepout centroid fallback tested against hole-aware `fp.contains_point`.
+    let n = kpoly.vertices.len() as f64;
+    let sum_x: f64 = kpoly.vertices.iter().map(|v| v.x.0 as f64).sum();
+    let sum_y: f64 = kpoly.vertices.iter().map(|v| v.y.0 as f64).sum();
+    let centroid = Point::nm((sum_x / n).round() as i64, (sum_y / n).round() as i64);
+    if poly_bbox.contains_point(centroid)
+        && kpoly.contains_point(centroid)
+        && point_to_polygon_boundary_distance_nm(centroid, kpoly) > eps
+        && fp.contains_point(centroid)
+    {
+        return Some(centroid);
+    }
+
+    None
+}
+
+/// Hole-aware closest points between point `p` (`point_a`) and [`IndexedFilledPolygon`] `fp`
+/// (`point_b`), returning `Some` iff the filled-region distance is `<= max_dist_nm`.
+pub fn point_to_indexed_filled_polygon_closest_within_nm(
+    p: Point,
+    fp: &IndexedFilledPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if fp.holes().is_empty() {
+        return point_to_indexed_polygon_closest_within_nm(p, fp.outer(), max_dist_nm);
+    }
+    if max_dist_nm < 0.0 {
+        return None;
+    }
+    let poly_bbox = fp.bbox()?;
+    let q = expand_rect_by_nm(Rect::new(p, p), max_dist_nm);
+    if !poly_bbox.intersects(q) {
+        return None;
+    }
+    if fp.contains_point(p) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: p,
+            point_b: p,
+        });
+    }
+    let mut best: Option<(ClosestPoints, usize, usize)> = None;
+    let _ = fp.query_all_ring_edges_while(q, |ring_idx, edge_idx, edge| {
+        let cand = point_to_segment_closest_nm(p, edge);
+        if cand.distance_nm <= max_dist_nm {
+            let better = best.is_none_or(|(b, br, bi)| {
+                cand.distance_nm
+                    .total_cmp(&b.distance_nm)
+                    .then_with(|| (ring_idx, edge_idx).cmp(&(br, bi)))
+                    .is_lt()
+            });
+            if better {
+                best = Some((cand, ring_idx, edge_idx));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    best.map(|(cp, _, _)| cp)
+}
+
+/// Hole-aware closest points between segment `seg` (`point_a`) and [`IndexedFilledPolygon`] `fp`
+/// (`point_b`), returning `Some` iff the filled-region distance is `<= max_dist_nm`.
+pub fn segment_to_indexed_filled_polygon_closest_within_nm(
+    seg: Segment,
+    fp: &IndexedFilledPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if fp.holes().is_empty() {
+        return segment_to_indexed_polygon_closest_within_nm(seg, fp.outer(), max_dist_nm);
+    }
+    if max_dist_nm < 0.0 {
+        return None;
+    }
+    let poly_bbox = fp.bbox()?;
+    let q = expand_rect_by_nm(seg.bbox(), max_dist_nm);
+    if !poly_bbox.intersects(q) {
+        return None;
+    }
+    if fp.contains_point(seg.start) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: seg.start,
+            point_b: seg.start,
+        });
+    }
+    if fp.contains_point(seg.end) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: seg.end,
+            point_b: seg.end,
+        });
+    }
+    let mut best: Option<(ClosestPoints, usize, usize)> = None;
+    let _ = fp.query_all_ring_edges_while(q, |ring_idx, edge_idx, edge| {
+        let cand = segment_to_segment_closest_nm(seg, edge);
+        if cand.distance_nm <= max_dist_nm {
+            let better = best.is_none_or(|(b, br, bi)| {
+                cand.distance_nm
+                    .total_cmp(&b.distance_nm)
+                    .then_with(|| (ring_idx, edge_idx).cmp(&(br, bi)))
+                    .is_lt()
+            });
+            if better {
+                best = Some((cand, ring_idx, edge_idx));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    best.map(|(cp, _, _)| cp)
+}
+
+/// Hole-aware closest points between `pad`'s copper boundary (`point_a`) and
+/// [`IndexedFilledPolygon`] `fp` (`point_b`), returning `Some` iff the filled-region
+/// distance is `<= max_dist_nm`.
+pub fn pad_to_indexed_filled_polygon_closest_within_nm(
+    pad: &Pad,
+    fp: &IndexedFilledPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if fp.holes().is_empty() {
+        return pad_to_indexed_polygon_closest_within_nm(pad, fp.outer(), max_dist_nm);
+    }
+    if max_dist_nm < 0.0 {
+        return None;
+    }
+    let poly_bbox = fp.bbox()?;
+    let q = expand_rect_by_nm(pad.bbox(), max_dist_nm);
+    if !poly_bbox.intersects(q) {
+        return None;
+    }
+    if fp.contains_point(pad.position) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: pad.position,
+            point_b: pad.position,
+        });
+    }
+    let mut best: Option<(ClosestPoints, usize, usize)> = None;
+    let _ = fp.query_all_ring_edges_while(q, |ring_idx, edge_idx, edge| {
+        let cand = segment_to_pad_closest_nm(edge, pad);
+        if cand.distance_nm <= max_dist_nm {
+            let better = best.is_none_or(|(b, br, bi)| {
+                cand.distance_nm
+                    .total_cmp(&b.distance_nm)
+                    .then_with(|| (ring_idx, edge_idx).cmp(&(br, bi)))
+                    .is_lt()
+            });
+            if better {
+                best = Some((
+                    ClosestPoints {
+                        distance_nm: cand.distance_nm,
+                        point_a: cand.point_b,
+                        point_b: cand.point_a,
+                    },
+                    ring_idx,
+                    edge_idx,
+                ));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    best.map(|(cp, _, _)| cp)
+}
+
+/// Hole-aware closest points between two [`IndexedFilledPolygon`]s `a` (`point_a`) and `b`
+/// (`point_b`), returning `Some` iff their filled-region distance is `<= max_dist_nm`.
+pub fn indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(
+    a: &IndexedFilledPolygon<'_>,
+    b: &IndexedFilledPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if a.holes().is_empty() && b.holes().is_empty() {
+        return indexed_polygon_to_indexed_polygon_closest_within_nm(
+            a.outer(),
+            b.outer(),
+            max_dist_nm,
+        );
+    }
+    let (Some(&a0), Some(&b0)) = (
+        a.outer().polygon().vertices.first(),
+        b.outer().polygon().vertices.first(),
+    ) else {
+        return None;
+    };
+    if max_dist_nm < 0.0 {
+        return None;
+    }
+    let (Some(a_bb), Some(b_bb)) = (a.bbox(), b.bbox()) else {
+        return None;
+    };
+    let a_exp = expand_rect_by_nm(a_bb, max_dist_nm);
+    if !a_exp.intersects(b_bb) {
+        return None;
+    }
+    if b.contains_point(a0) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: a0,
+            point_b: a0,
+        });
+    }
+    if a.contains_point(b0) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: b0,
+            point_b: b0,
+        });
+    }
+
+    let b_exp = expand_rect_by_nm(b_bb, max_dist_nm);
+    let overlap = Rect {
+        min: Point::new(a_exp.min.x.max(b_exp.min.x), a_exp.min.y.max(b_exp.min.y)),
+        max: Point::new(a_exp.max.x.min(b_exp.max.x), a_exp.max.y.min(b_exp.max.y)),
+    };
+
+    let mut best: Option<(ClosestPoints, usize, usize, usize, usize)> = None;
+    let a_drives = a.total_edge_count().cmp(&b.total_edge_count()).is_le();
+
+    let mut consider =
+        |ra: usize, ia: usize, ea: Segment, rb: usize, ib: usize, eb: Segment| -> ControlFlow<()> {
+            let cand = segment_to_segment_closest_nm(ea, eb);
+            if cand.distance_nm <= max_dist_nm {
+                let better = best.is_none_or(|(cur, cur_ra, cur_ia, cur_rb, cur_ib)| {
+                    cand.distance_nm
+                        .total_cmp(&cur.distance_nm)
+                        .then_with(|| (ra, ia, rb, ib).cmp(&(cur_ra, cur_ia, cur_rb, cur_ib)))
+                        .is_lt()
+                });
+                if better {
+                    best = Some((cand, ra, ia, rb, ib));
+                }
+            }
+            ControlFlow::Continue(())
+        };
+
+    if a_drives {
+        let _ = a.query_all_ring_edges_while(overlap, |ra, ia, ea| {
+            let q = expand_rect_by_nm(ea.bbox(), max_dist_nm);
+            b.query_all_ring_edges_while(q, |rb, ib, eb| consider(ra, ia, ea, rb, ib, eb))
+        });
+    } else {
+        let _ = b.query_all_ring_edges_while(overlap, |rb, ib, eb| {
+            let q = expand_rect_by_nm(eb.bbox(), max_dist_nm);
+            a.query_all_ring_edges_while(q, |ra, ia, ea| consider(ra, ia, ea, rb, ib, eb))
+        });
+    }
+
+    best.map(|(cp, _, _, _, _)| cp)
+}
+
+/// Hole-aware proximity predicate returning `true` iff [`IndexedFilledPolygon`]s `a` and `b`
+/// lie within `max_dist_nm` (filled-region distance `<= max_dist_nm`).
+pub fn indexed_filled_polygons_within_distance_nm(
+    a: &IndexedFilledPolygon<'_>,
+    b: &IndexedFilledPolygon<'_>,
+    max_dist_nm: f64,
+) -> bool {
+    if a.holes().is_empty() && b.holes().is_empty() {
+        return indexed_polygons_within_distance_nm(a.outer(), b.outer(), max_dist_nm);
+    }
+    let (Some(&a0), Some(&b0)) = (
+        a.outer().polygon().vertices.first(),
+        b.outer().polygon().vertices.first(),
+    ) else {
+        return false;
+    };
+    if max_dist_nm < 0.0 {
+        return false;
+    }
+    let (Some(a_bb), Some(b_bb)) = (a.bbox(), b.bbox()) else {
+        return false;
+    };
+    let a_exp = expand_rect_by_nm(a_bb, max_dist_nm);
+    if !a_exp.intersects(b_bb) {
+        return false;
+    }
+    if b.contains_point(a0) || a.contains_point(b0) {
+        return true;
+    }
+
+    let b_exp = expand_rect_by_nm(b_bb, max_dist_nm);
+    let overlap = Rect {
+        min: Point::new(a_exp.min.x.max(b_exp.min.x), a_exp.min.y.max(b_exp.min.y)),
+        max: Point::new(a_exp.max.x.min(b_exp.max.x), a_exp.max.y.min(b_exp.max.y)),
+    };
+    let (small, large) = if a.total_edge_count().cmp(&b.total_edge_count()).is_le() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    small
+        .query_all_edges_while(overlap, |es| {
+            let q = expand_rect_by_nm(es.bbox(), max_dist_nm);
+            large.query_all_edges_while(q, |el| {
+                if segment_to_segment_distance_nm(es, el) <= max_dist_nm {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+        })
+        .is_break()
+}
+
+/// Returns `true` iff hole-aware [`IndexedFilledPolygon`] `fp` overlaps or lies within
+/// `max_dist_nm` of solid polygon `poly`.
+pub fn indexed_filled_polygon_within_polygon_nm(
+    fp: &IndexedFilledPolygon<'_>,
+    poly: &Polygon,
+    max_dist_nm: f64,
+) -> bool {
+    let ipoly = IndexedPolygon::unindexed(poly);
+    if fp.holes().is_empty() {
+        return indexed_polygons_within_distance_nm(fp.outer(), &ipoly, max_dist_nm);
+    }
+    let (Some(&a0), Some(&b0)) = (fp.outer().polygon().vertices.first(), poly.vertices.first())
+    else {
+        return false;
+    };
+    if max_dist_nm < 0.0 {
+        return false;
+    }
+    let (Some(a_bb), Some(b_bb)) = (fp.bbox(), ipoly.bbox()) else {
+        return false;
+    };
+    let a_exp = expand_rect_by_nm(a_bb, max_dist_nm);
+    if !a_exp.intersects(b_bb) {
+        return false;
+    }
+    if poly.contains_point(a0) || fp.contains_point(b0) {
+        return true;
+    }
+    let b_exp = expand_rect_by_nm(b_bb, max_dist_nm);
+    let overlap = Rect {
+        min: Point::new(a_exp.min.x.max(b_exp.min.x), a_exp.min.y.max(b_exp.min.y)),
+        max: Point::new(a_exp.max.x.min(b_exp.max.x), a_exp.max.y.min(b_exp.max.y)),
+    };
+    fp.query_all_edges_while(overlap, |ea| {
+        let q = expand_rect_by_nm(ea.bbox(), max_dist_nm);
+        ipoly.query_edges_while(q, |eb| {
+            if segment_to_segment_distance_nm(ea, eb) <= max_dist_nm {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    })
+    .is_break()
 }
 
 #[cfg(test)]

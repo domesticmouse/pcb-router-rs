@@ -6,6 +6,7 @@ members = [
     "crates/pcb-io",
     "crates/pcb-svg",
     "crates/pcb-harness",
+    "crates/pcb-pour",
     "crates/pcb-router-grid",
     "crates/pcb-bench",
 ]
@@ -37,6 +38,19 @@ manual_assert = "warn"
 explicit_iter_loop = "warn"
 semicolon_if_nothing_returned = "warn"
 
+# Optimize external dependencies (such as i_overlay, winnow, and serde) once in
+# dev, test, and mutants builds while keeping workspace crates fast to recompile.
+[profile.dev.package."*"]
+opt-level = 3
+
+# Optimize workspace crates during `cargo test` so full-board KiCad fixture
+# integration tests run in minutes instead of ~45 min while keeping debug
+# assertions and overflow checks active.
+[profile.test]
+opt-level = 2
+
+# Inherit from `dev` (opt-level = 0 for workspace crates, opt-level = 3 for
+# external deps) so per-mutant incremental rebuilds stay fast.
 [profile.mutants]
-inherits = "test"
+inherits = "dev"
 debug = "none"

@@ -1,0 +1,2027 @@
+//! Pre-route **Plane Fanout** and **Split Plane** `PlaneTrunk` construction (ADR-0009).
+//!
+//! Before signal routing begins on 4-layer and N-layer boards with inner **Zone Outlines**:
+//! 1. Resolves effective zone geometry on all layers via `(Reverse(priority), zone_index)`
+//!    precedence without **Dead Copper** pruning.
+//! 2. Runs deterministic pre-route **Plane Fanout** for outer-layer **Surface-Mount Pads (SMD)**
+//!    projecting onto:
+//!    - an effective inner `LayerRole::Power`-layer **Zone Outline** (unconditionally, even
+//!      when the outer layer also carries a pour), or
+//!    - an effective inner `LayerRole::Signal`/`Mixed` **Zone Outline** when the pad has no
+//!      same-layer pour.
+//!
+//!    Skips **Through-Hole Pads (THT)** and `PadConnection::None` pads.
+//! 3. Prefers 1 dedicated **Through-Via** per SMD pad within `fanout_max_radius_nm` (default
+//!    `2 * (via_diameter + effective_clearance)`), uses via-in-pad when `allow_via_in_pad == true`,
+//!    falls back to sharing a nearby same-net fanout via or THT pad when constrained, and leaves
+//!    un-fannable pads un-fanned without failing.
+//! 4. Constructs `Vec<PlaneTrunk>` for effective inner `LayerRole::Power` pours (with foreign
+//!    fanout via **Anti-Pads** already cut out) so signal routing routes only out-of-zone and
+//!    un-fannable power pads on `Signal`/`Mixed` layers.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+use pcb_core::distance::{
+    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
+    point_to_segment_distance_nm, segment_to_board_margin_nm, segment_to_keepout_distance_nm,
+    segment_to_pad_distance_nm, segment_to_segment_distance_nm,
+};
+use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
+use pcb_core::{
+    Board, FilledPolygon, Keepout, LayerId, LayerRole, NetId, Nm, Pad, PadConnection, PlaneTrunk,
+    Point, Rect, Track, Via, ZoneOutline,
+};
+
+use crate::PourError;
+use crate::config::PourPipelineConfig;
+use crate::filler::fill_candidate_zones;
+use crate::stitch::make_through_via;
+
+/// Extra safety margin (in nm) matching `stitch::LEGAL_SAFETY_EPS_NM`.
+const LEGAL_SAFETY_EPS_NM: f64 = 16.0;
+
+/// Radial ring step (0.1 mm) for concentric escape-via search.
+const RING_STEP_NM: i64 = 100_000;
+
+/// 16 search angles ordered: 4 cardinals, 4 diagonals (45°), then 8 half-angles (22.5°).
+const SEARCH_ANGLES_RAD: [f64; 16] = [
+    0.0,
+    PI * 0.5,
+    PI,
+    PI * 1.5,
+    PI * 0.25,
+    PI * 0.75,
+    PI * 1.25,
+    PI * 1.75,
+    PI * 0.125,
+    PI * 0.375,
+    PI * 0.625,
+    PI * 0.875,
+    PI * 1.125,
+    PI * 1.375,
+    PI * 1.625,
+    PI * 1.875,
+];
+
+/// Output of pre-route **Plane Fanout** and **Split Plane** trunk construction.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlaneFanoutOutput {
+    /// Locked escape stub tracks emitted by pre-route **Plane Fanout**.
+    pub(crate) tracks: Vec<Track>,
+    /// Locked full-stackup **Through-Vias** emitted by pre-route **Plane Fanout**.
+    pub(crate) vias: Vec<Via>,
+    /// Effective inner `LayerRole::Power`-layer pour regions supplied as `RouteSeed::plane_trunks`.
+    pub(crate) plane_trunks: Vec<PlaneTrunk>,
+    /// Number of SMD pads fanned out with a dedicated **Through-Via** (or via-in-pad).
+    pub(crate) dedicated_count: usize,
+    /// Number of SMD pads fanned out by sharing a nearby same-net fanout via or THT pad.
+    pub(crate) shared_count: usize,
+    /// Number of qualifying SMD pads that could not be fanned out (handed off to signal routing).
+    pub(crate) unfanned_count: usize,
+}
+
+fn layer_role(board: &Board, layer_id: LayerId) -> LayerRole {
+    board
+        .layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .map(|l| l.role)
+        .unwrap_or(LayerRole::Signal)
+}
+
+fn layer_allows_tracks(board: &Board, layer_id: LayerId, allow_power_tracks: bool) -> bool {
+    match layer_role(board, layer_id) {
+        LayerRole::Signal | LayerRole::Mixed => true,
+        LayerRole::Power => allow_power_tracks,
+        LayerRole::Jumper => false,
+    }
+}
+
+/// Resolve the winning **Zone Outline** at `pt` on `layer_id` using `(Reverse(priority), zone_index)`.
+fn winning_zone_at<'a>(
+    sorted_layer_zones: &HashMap<LayerId, Vec<&'a ZoneOutline>>,
+    layer_id: LayerId,
+    pt: Point,
+) -> Option<&'a ZoneOutline> {
+    let zones = sorted_layer_zones.get(&layer_id)?;
+    zones.iter().copied().find(|z| z.outline.contains_point(pt))
+}
+
+fn effective_pad_connection(pad: &Pad, zone_default: PadConnection) -> PadConnection {
+    match pad.zone_connect.unwrap_or(zone_default) {
+        PadConnection::Thermal => PadConnection::Thermal,
+        PadConnection::Solid => PadConnection::Solid,
+        PadConnection::ThruHoleOnly => {
+            if pad.drill.is_some() {
+                PadConnection::Thermal
+            } else {
+                PadConnection::Solid
+            }
+        }
+        PadConnection::None => PadConnection::None,
+    }
+}
+
+/// Exact DRC-matching legality check for placing a full-stackup **Through-Via** at `pos`,
+/// accelerated by pre-queried local `nearby_pads` and `nearby_keepouts`.
+fn is_via_legal_local(
+    board: &Board,
+    net_id: NetId,
+    pos: Point,
+    nearby_pads: &[&Pad],
+    nearby_keepouts: &[&Keepout],
+    tracks: &[Track],
+    vias: &[Via],
+) -> bool {
+    let via_r = board.rules.via_diameter.half_f64();
+    let drill_r = board.rules.via_drill.half_f64();
+    let copper_r = via_r.max(drill_r);
+
+    // 1. Board edge & interior cutouts margin.
+    let edge_req = board.rules.edge_clearance.0 as f64 + copper_r + LEGAL_SAFETY_EPS_NM;
+    if point_to_board_margin_nm(pos, board) < edge_req {
+        return false;
+    }
+
+    // 2. Via keepouts on any spanned layer (Through-Via spans all layers).
+    for &ko in nearby_keepouts {
+        if !ko.restrictions.vias {
+            continue;
+        }
+        if point_to_keepout_distance_nm(pos, ko) < copper_r + LEGAL_SAFETY_EPS_NM {
+            return false;
+        }
+    }
+
+    // 3. Nearby pads.
+    for &pad in nearby_pads {
+        if pad.net == Some(net_id) {
+            if let Some(drill) = pad.drill {
+                let min_drill_dist = drill_r + drill.half_f64() + LEGAL_SAFETY_EPS_NM;
+                if pos.distance_nm(pad.position) < min_drill_dist {
+                    return false;
+                }
+            } else if !board.rules.allow_via_in_pad
+                && point_to_pad_distance_nm(pos, pad) < copper_r + LEGAL_SAFETY_EPS_NM
+            {
+                return false;
+            }
+        } else {
+            let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
+            if point_to_pad_distance_nm(pos, pad) < copper_r + clr + LEGAL_SAFETY_EPS_NM {
+                return false;
+            }
+            if let Some(drill) = pad.drill {
+                let min_d = drill.half_f64() + copper_r + clr + LEGAL_SAFETY_EPS_NM;
+                if pos.distance_nm(pad.position) < min_d {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 4. Foreign fanout tracks on any layer.
+    for track in tracks {
+        if track.net == net_id {
+            continue;
+        }
+        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
+        let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
+        if point_to_segment_distance_nm(pos, track.segment()) < req {
+            return false;
+        }
+    }
+
+    // 5. Existing fanout vias (foreign clearance + same-net drill overlap).
+    for via in vias {
+        let dist = pos.distance_nm(via.position);
+        if via.net == net_id {
+            let min_drill = drill_r + via.drill.half_f64() + LEGAL_SAFETY_EPS_NM;
+            if dist < min_drill {
+                return false;
+            }
+        } else {
+            let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
+            let other_r = via.diameter.max(via.drill).half_f64();
+            let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
+            if dist < req {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// Exact DRC-matching legality check for placing a straight escape stub `candidate`,
+/// accelerated by pre-queried local `nearby_pads` and `nearby_keepouts`.
+fn is_track_legal_local(
+    board: &Board,
+    candidate: &Track,
+    nearby_pads: &[&Pad],
+    nearby_keepouts: &[&Keepout],
+    tracks: &[Track],
+    vias: &[Via],
+) -> bool {
+    let net_id = candidate.net;
+    let layer = candidate.layer;
+    let seg = candidate.segment();
+    let half_w = candidate.width.half_f64();
+
+    // 1. Board edge & interior cutouts margin.
+    let edge_req = board.rules.edge_clearance.0 as f64 + half_w + LEGAL_SAFETY_EPS_NM;
+    if segment_to_board_margin_nm(seg, board) < edge_req {
+        return false;
+    }
+
+    // 2. Track keepouts on `layer`.
+    for &ko in nearby_keepouts {
+        if !ko.restrictions.tracks || !ko.layers.contains(layer) {
+            continue;
+        }
+        if segment_to_keepout_distance_nm(seg, ko) < half_w + LEGAL_SAFETY_EPS_NM {
+            return false;
+        }
+    }
+
+    // 3. Foreign / unconnected / NPTH pads on `layer` (and all-layer drill barrels).
+    for &pad in nearby_pads {
+        if pad.net == Some(net_id) {
+            continue;
+        }
+        let flashed = pad.layers.contains(layer);
+        if !flashed && pad.drill.is_none() {
+            continue;
+        }
+        let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
+        if flashed && segment_to_pad_distance_nm(seg, pad) < half_w + clr + LEGAL_SAFETY_EPS_NM {
+            return false;
+        }
+        if let Some(drill) = pad.drill {
+            let req = half_w + drill.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
+            if point_to_segment_distance_nm(pad.position, seg) < req {
+                return false;
+            }
+        }
+    }
+
+    // 4. Foreign tracks on `layer`.
+    for track in tracks {
+        if track.layer != layer || track.net == net_id {
+            continue;
+        }
+        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
+        let req = half_w + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
+        if segment_to_segment_distance_nm(seg, track.segment()) < req {
+            return false;
+        }
+    }
+
+    // 5. Foreign vias spanning `layer`.
+    for via in vias {
+        if !via.spans_layer(layer) || via.net == net_id {
+            continue;
+        }
+        let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
+        let other_r = via.diameter.max(via.drill).half_f64();
+        let req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
+        if point_to_segment_distance_nm(via.position, seg) < req {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Run deterministic pre-route **Plane Fanout** and construct effective inner `Power`-layer
+/// `PlaneTrunk`s (ADR-0009).
+pub(crate) fn run_plane_fanout(
+    board: &Board,
+    config: &PourPipelineConfig,
+) -> Result<PlaneFanoutOutput, PourError> {
+    let (Some(top_layer), Some(bottom_layer)) = (board.top_layer(), board.bottom_layer()) else {
+        return Ok(PlaneFanoutOutput::default());
+    };
+
+    let is_inner = |layer_id: LayerId| layer_id != top_layer && layer_id != bottom_layer;
+
+    if !board.zones.iter().any(|z| is_inner(z.layer)) {
+        return Ok(PlaneFanoutOutput::default());
+    }
+
+    // 1. Compute effective zones across all layers with (Reverse(priority), zone_index)
+    //    precedence, without dead-copper pruning.
+    let pre_candidates = fill_candidate_zones(board, &[], &[])?;
+    if pre_candidates.is_empty() {
+        return Ok(PlaneFanoutOutput::default());
+    }
+
+    // Group zone outlines per layer sorted by `(Reverse(priority), zone_index)`.
+    let mut sorted_layer_zones: HashMap<LayerId, Vec<&ZoneOutline>> = HashMap::new();
+    let mut indexed_zones: Vec<(usize, &ZoneOutline)> = board.zones.iter().enumerate().collect();
+    indexed_zones.sort_by_key(|&(zi, z)| (Reverse(z.priority), zi));
+    for (_, z) in indexed_zones {
+        sorted_layer_zones.entry(z.layer).or_default().push(z);
+    }
+
+    // Compute max priority per net for deterministic ordering.
+    let mut max_priority_by_net: HashMap<NetId, u32> = HashMap::new();
+    for z in &board.zones {
+        max_priority_by_net
+            .entry(z.net)
+            .and_modify(|p| *p = (*p).max(z.priority))
+            .or_insert(z.priority);
+    }
+
+    // Collect effective polygons per `(net, layer)` on inner layers.
+    let mut inner_polys_by_net_layer: HashMap<(NetId, LayerId), Vec<FilledPolygon>> =
+        HashMap::new();
+    for cand in &pre_candidates {
+        if !is_inner(cand.layer) {
+            continue;
+        }
+        let role = layer_role(board, cand.layer);
+        if role == LayerRole::Jumper {
+            continue;
+        }
+        let entry = inner_polys_by_net_layer
+            .entry((cand.net, cand.layer))
+            .or_default();
+        for poly in &cand.polygons {
+            if poly.is_valid() {
+                entry.push(poly.clone());
+            }
+        }
+    }
+
+    // Build spatial indices for inner polygons for fast point-in-polygon queries.
+    let indexed_inner_polys: HashMap<(NetId, LayerId), Vec<IndexedFilledPolygon<'_>>> =
+        inner_polys_by_net_layer
+            .iter()
+            .map(|(&key, polys)| {
+                let idx = polys.iter().map(IndexedFilledPolygon::new).collect();
+                (key, idx)
+            })
+            .collect();
+
+    // Inner layers partitioned by role.
+    let (inner_power_layers, inner_sig_mixed_layers): (Vec<LayerId>, Vec<LayerId>) = board
+        .layers
+        .iter()
+        .filter(|l| is_inner(l.id))
+        .map(|l| l.id)
+        .partition(|&id| layer_role(board, id) == LayerRole::Power);
+
+    // 2. Collect qualifying outer-layer SMD pads and their target inner layer(s).
+    struct FanoutTask {
+        net_priority: u32,
+        net_id: NetId,
+        pad_idx: usize,
+        pad_layer: LayerId,
+        target_layers: Vec<LayerId>,
+    }
+
+    let mut tasks: Vec<FanoutTask> = Vec::new();
+    for (pad_idx, pad) in board.pads.iter().enumerate() {
+        // Skip THT / NPTH pads and unconnected pads.
+        if pad.drill.is_some() {
+            continue;
+        }
+        let Some(net_id) = pad.net else {
+            continue;
+        };
+        if pad.zone_connect == Some(PadConnection::None) {
+            continue;
+        }
+
+        // Must be an outer-layer SMD pad.
+        let pad_layer = if pad.layers.contains(top_layer) {
+            top_layer
+        } else if pad.layers.contains(bottom_layer) {
+            bottom_layer
+        } else {
+            continue;
+        };
+
+        let mut target_layers: Vec<LayerId> = Vec::new();
+
+        // (a) Unconditionally qualify for inner Power-layer zones projecting under `pad`
+        //     (even when `pad_layer` also carries a same-net pour).
+        for &l in &inner_power_layers {
+            if let Some(win) = winning_zone_at(&sorted_layer_zones, l, pad.position)
+                && win.net == net_id
+                && effective_pad_connection(pad, win.pad_connection) != PadConnection::None
+                && indexed_inner_polys
+                    .get(&(net_id, l))
+                    .is_some_and(|v| !v.is_empty())
+            {
+                target_layers.push(l);
+            }
+        }
+
+        // (b) Qualify for inner Signal/Mixed zones ONLY when the pad has NO same-layer pour.
+        let has_same_layer_pour = winning_zone_at(&sorted_layer_zones, pad_layer, pad.position)
+            .is_some_and(|win| {
+                win.net == net_id
+                    && effective_pad_connection(pad, win.pad_connection) != PadConnection::None
+            });
+        if !has_same_layer_pour {
+            for &l in &inner_sig_mixed_layers {
+                if let Some(win) = winning_zone_at(&sorted_layer_zones, l, pad.position)
+                    && win.net == net_id
+                    && effective_pad_connection(pad, win.pad_connection) != PadConnection::None
+                    && indexed_inner_polys
+                        .get(&(net_id, l))
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    target_layers.push(l);
+                }
+            }
+        }
+
+        if !target_layers.is_empty() {
+            let net_priority = max_priority_by_net.get(&net_id).copied().unwrap_or(0);
+            tasks.push(FanoutTask {
+                net_priority,
+                net_id,
+                pad_idx,
+                pad_layer,
+                target_layers,
+            });
+        }
+    }
+
+    // Deterministic ordering: descending net priority, net_id, pad coordinates, pad_idx.
+    tasks.sort_by_key(|t| {
+        let p = board.pads[t.pad_idx].position;
+        (Reverse(t.net_priority), t.net_id, p.x.0, p.y.0, t.pad_idx)
+    });
+
+    // Build AabbTrees for pads and keepouts for fast local legality queries.
+    let pad_entries: Vec<AabbEntry> = board
+        .pads
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut bb = p.bbox();
+            if let Some(drill) = p.drill {
+                let dbb = Rect::from_center_size(p.position, drill, drill);
+                bb = Rect {
+                    min: Point::new(bb.min.x.min(dbb.min.x), bb.min.y.min(dbb.min.y)),
+                    max: Point::new(bb.max.x.max(dbb.max.x), bb.max.y.max(dbb.max.y)),
+                };
+            }
+            AabbEntry {
+                bbox: bb,
+                index: i as u32,
+            }
+        })
+        .collect();
+    let pad_tree = AabbTree::build(pad_entries);
+
+    let ko_entries: Vec<AabbEntry> = board
+        .keepouts
+        .iter()
+        .enumerate()
+        .map(|(i, ko)| AabbEntry {
+            bbox: ko
+                .polygon
+                .as_ref()
+                .and_then(|p| p.bbox())
+                .unwrap_or(ko.rect),
+            index: i as u32,
+        })
+        .collect();
+    let ko_tree = AabbTree::build(ko_entries);
+
+    let max_board_clr = board
+        .nets
+        .iter()
+        .filter_map(|n| n.clearance)
+        .fold(
+            board
+                .rules
+                .clearance
+                .max(board.rules.effective_min_clearance()),
+            |a, b| a.max(b),
+        )
+        .0;
+
+    let mut out = PlaneFanoutOutput::default();
+    let mut nearby_pads: Vec<&Pad> = Vec::new();
+    let mut nearby_keepouts: Vec<&Keepout> = Vec::new();
+
+    for task in &tasks {
+        let pad = &board.pads[task.pad_idx];
+        let net_id = task.net_id;
+        let pad_layer = task.pad_layer;
+
+        let eff_clr = board.effective_clearance(Some(net_id), None).0;
+        let via_d = board.rules.via_diameter.0;
+        let track_w = board.effective_trace_width(net_id);
+        let max_radius = config
+            .fanout_max_radius_nm
+            .unwrap_or_else(|| 2_i64.saturating_mul(via_d.saturating_add(eff_clr)))
+            .max(0);
+
+        let pad_layer_trackable =
+            layer_allows_tracks(board, pad_layer, config.allow_power_layer_tracks);
+
+        // Gather local pads and keepouts within interaction distance of the search disk.
+        let query_margin = Nm(max_radius
+            .saturating_add(via_d.max(track_w.0))
+            .saturating_add(max_board_clr)
+            .saturating_add(100_000));
+        let search_bbox = Rect::new(pad.position, pad.position).expand(query_margin);
+
+        nearby_pads.clear();
+        pad_tree.query(search_bbox, |id| {
+            nearby_pads.push(&board.pads[id as usize]);
+        });
+        nearby_keepouts.clear();
+        ko_tree.query(search_bbox, |id| {
+            nearby_keepouts.push(&board.keepouts[id as usize]);
+        });
+
+        let hits_target = |pt: Point| -> bool {
+            task.target_layers.iter().any(|&l| {
+                indexed_inner_polys
+                    .get(&(net_id, l))
+                    .is_some_and(|polys| polys.iter().any(|p| p.contains_point(pt)))
+            })
+        };
+
+        // Priority 1: Via-in-pad when `allow_via_in_pad == true`.
+        if board.rules.allow_via_in_pad
+            && hits_target(pad.position)
+            && is_via_legal_local(
+                board,
+                net_id,
+                pad.position,
+                &nearby_pads,
+                &nearby_keepouts,
+                &out.tracks,
+                &out.vias,
+            )
+            && let Some(via) = make_through_via(board, net_id, pad.position)
+        {
+            out.vias.push(via);
+            out.dedicated_count += 1;
+            continue;
+        }
+
+        // Priority 2: Dedicated Through-Via within `max_radius`.
+        let mut placed_dedicated = false;
+        if pad_layer_trackable {
+            let mut radii: Vec<i64> = (RING_STEP_NM..max_radius)
+                .step_by(RING_STEP_NM as usize)
+                .collect();
+            radii.push(max_radius);
+
+            'ring: for r in radii {
+                for &angle in &SEARCH_ANGLES_RAD {
+                    let cx = pad.position.x.0 + ((r as f64) * angle.cos()).round() as i64;
+                    let cy = pad.position.y.0 + ((r as f64) * angle.sin()).round() as i64;
+                    let pt = Point::nm(cx, cy);
+                    if !hits_target(pt) {
+                        continue;
+                    }
+                    if !is_via_legal_local(
+                        board,
+                        net_id,
+                        pt,
+                        &nearby_pads,
+                        &nearby_keepouts,
+                        &out.tracks,
+                        &out.vias,
+                    ) {
+                        continue;
+                    }
+                    let stub = Track {
+                        net: net_id,
+                        layer: pad_layer,
+                        start: pad.position,
+                        end: pt,
+                        width: track_w,
+                    };
+                    if !is_track_legal_local(
+                        board,
+                        &stub,
+                        &nearby_pads,
+                        &nearby_keepouts,
+                        &out.tracks,
+                        &out.vias,
+                    ) {
+                        continue;
+                    }
+                    if let Some(via) = make_through_via(board, net_id, pt) {
+                        out.tracks.push(stub);
+                        out.vias.push(via);
+                        out.dedicated_count += 1;
+                        placed_dedicated = true;
+                        break 'ring;
+                    }
+                }
+            }
+        }
+        if placed_dedicated {
+            continue;
+        }
+
+        // Priority 3: Fallback to sharing a nearby same-net fanout via or THT pad within `max_radius`.
+        let mut placed_shared = false;
+        if pad_layer_trackable {
+            let max_r_f64 = max_radius as f64 + 1.0;
+            let mut share_targets: Vec<(f64, Point)> = Vec::new();
+
+            // Nearby already-placed same-net fanout vias that hit our target inner layer(s).
+            for v in &out.vias {
+                if v.net != net_id {
+                    continue;
+                }
+                let d = pad.position.distance_nm(v.position);
+                if d <= max_r_f64 && hits_target(v.position) {
+                    share_targets.push((d, v.position));
+                }
+            }
+
+            // Nearby same-net THT pads piercing our target inner layer(s).
+            for &other in &nearby_pads {
+                if other.net != Some(net_id)
+                    || other.drill.is_none()
+                    || other.zone_connect == Some(PadConnection::None)
+                {
+                    continue;
+                }
+                let d = pad.position.distance_nm(other.position);
+                if d <= max_r_f64 && hits_target(other.position) {
+                    share_targets.push((d, other.position));
+                }
+            }
+
+            share_targets.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.x.cmp(&b.1.x))
+                    .then_with(|| a.1.y.cmp(&b.1.y))
+            });
+
+            for (_, target_pt) in share_targets {
+                let stub = Track {
+                    net: net_id,
+                    layer: pad_layer,
+                    start: pad.position,
+                    end: target_pt,
+                    width: track_w,
+                };
+                if is_track_legal_local(
+                    board,
+                    &stub,
+                    &nearby_pads,
+                    &nearby_keepouts,
+                    &out.tracks,
+                    &out.vias,
+                ) {
+                    out.tracks.push(stub);
+                    out.shared_count += 1;
+                    placed_shared = true;
+                    break;
+                }
+            }
+        }
+
+        if !placed_shared {
+            out.unfanned_count += 1;
+        }
+    }
+
+    // 3. Build `PlaneTrunk`s from effective inner `LayerRole::Power`-layer pours
+    //    (recomputed with fanout vias/tracks so foreign fanout Anti-Pads are already carved out).
+    if !inner_power_layers.is_empty() {
+        let trunk_candidates = if out.tracks.is_empty() && out.vias.is_empty() {
+            pre_candidates
+        } else {
+            fill_candidate_zones(board, &out.tracks, &out.vias)?
+        };
+        for cand in trunk_candidates {
+            if is_inner(cand.layer) && layer_role(board, cand.layer) == LayerRole::Power {
+                for poly in cand.polygons {
+                    if poly.is_valid() {
+                        out.plane_trunks.push(PlaneTrunk {
+                            net: cand.net,
+                            layer: cand.layer,
+                            polygons: vec![poly],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use pcb_core::{
+        Board, Layer, LayerId, LayerRole, LayerSet, Nm, PadConnection, Point, Polygon, Rect,
+        ZoneOutline,
+    };
+
+    use super::*;
+
+    fn four_layer_stackup(in1_role: LayerRole, in2_role: LayerRole) -> Vec<Layer> {
+        vec![
+            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(1), "In1.Cu", in1_role),
+            Layer::with_role(LayerId(2), "In2.Cu", in2_role),
+            Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+        ]
+    }
+
+    #[test]
+    fn fans_out_outer_smd_over_inner_power_even_with_outer_pour_and_skips_tht_and_none() {
+        let mut b = Board::builder("fanout_basic", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let gnd = b.add_net("GND");
+
+        // Qualifying F.Cu SMD pad (even though F.Cu also has a GND pour!).
+        b.add_smd_circle_pad(
+            "G_SMD",
+            Point::mm(6.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        // THT pad -> must be skipped by Plane Fanout.
+        b.add_tht_pad(
+            "G_THT",
+            Point::mm(12.0, 8.0),
+            Nm::from_mm(1.4),
+            Nm::from_mm(0.7),
+            Some(gnd),
+        );
+        // PadConnection::None SMD pad -> must be skipped by Plane Fanout.
+        b.add_smd_circle_pad(
+            "G_NONE",
+            Point::mm(18.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+
+        let full = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 23.5, 15.5));
+        b.add_zone(gnd, LayerId(0), full.clone(), Nm::from_um(250)); // outer F.Cu pour
+        b.add_zone(gnd, LayerId(1), full, Nm::from_um(250)); // inner Power In1.Cu pour
+
+        let mut board = b.build();
+        board
+            .pads
+            .iter_mut()
+            .find(|p| p.name == "G_NONE")
+            .unwrap()
+            .zone_connect = Some(PadConnection::None);
+
+        let res =
+            run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
+        assert_eq!(res.dedicated_count, 1, "only G_SMD should fan out");
+        assert_eq!(res.shared_count, 0);
+        assert_eq!(res.unfanned_count, 0);
+        assert_eq!(res.vias.len(), 1);
+        assert_eq!(res.tracks.len(), 1);
+        assert_eq!(res.vias[0].start_layer, LayerId(0));
+        assert_eq!(res.vias[0].end_layer, LayerId(3));
+        assert_eq!(res.tracks[0].start, Point::mm(6.0, 8.0));
+        assert_eq!(res.tracks[0].end, res.vias[0].position);
+        assert_eq!(res.plane_trunks.len(), 1);
+        assert_eq!(res.plane_trunks[0].layer, LayerId(1));
+    }
+
+    #[test]
+    fn inner_signal_mixed_zone_fans_out_only_when_no_same_layer_pour() {
+        let mut b = Board::builder("inner_mixed", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Mixed, LayerRole::Signal));
+        let gnd = b.add_net("GND");
+
+        // Left pad has NO F.Cu pour -> MUST fan out to inner Mixed zone.
+        b.add_smd_circle_pad(
+            "G_NO_OUTER",
+            Point::mm(6.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        // Right pad HAS an F.Cu pour -> must NOT fan out to inner Mixed zone.
+        b.add_smd_circle_pad(
+            "G_HAS_OUTER",
+            Point::mm(18.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+
+        b.add_zone(
+            gnd,
+            LayerId(0),
+            Polygon::from_rect(Rect::from_mm(14.0, 2.0, 23.0, 14.0)),
+            Nm::from_um(250),
+        );
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.5, 0.5, 23.5, 15.5)),
+            Nm::from_um(250),
+        );
+        let board = b.build();
+
+        let res =
+            run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
+        assert_eq!(res.dedicated_count, 1);
+        assert_eq!(res.vias.len(), 1);
+        assert_eq!(res.tracks[0].start, Point::mm(6.0, 8.0));
+        // Inner Mixed layer is NOT a Power layer -> no Power plane_trunks.
+        assert!(res.plane_trunks.is_empty());
+    }
+
+    #[test]
+    fn via_in_pad_places_via_at_pad_center_with_no_stub() {
+        let mut b = Board::builder("vip", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let gnd = b.add_net("GND");
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.2),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.5, 0.5, 19.5, 13.5)),
+            Nm::from_um(250),
+        );
+        let mut board = b.build();
+        board.rules.allow_via_in_pad = true;
+
+        let res =
+            run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
+        assert_eq!(res.dedicated_count, 1);
+        assert_eq!(res.vias.len(), 1);
+        assert_eq!(res.vias[0].position, Point::mm(10.0, 7.0));
+        assert!(
+            res.tracks.is_empty(),
+            "via-in-pad should emit 0 escape stubs"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_sharing_nearby_same_net_tht_pad_when_via_blocked() {
+        let mut b = Board::builder("share_tht", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let gnd = b.add_net("GND");
+
+        // SMD pad at (10, 8) and same-net THT pad 1.3 mm away at (11.3, 8).
+        b.add_smd_circle_pad(
+            "G_SMD",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "G_THT",
+            Point::mm(11.3, 8.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+
+        // Via-only keepout covering the search radius around G_SMD so no dedicated via can be placed,
+        // while tracks remain allowed to reach G_THT!
+        b.add_keepout_with_restrictions(
+            "NO_VIA",
+            Rect::from_mm(7.0, 5.0, 13.0, 11.0),
+            LayerSet::All,
+            pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.5, 0.5, 23.5, 15.5)),
+            Nm::from_um(250),
+        );
+        let board = b.build();
+
+        let res =
+            run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
+        assert_eq!(res.dedicated_count, 0);
+        assert_eq!(res.shared_count, 1, "should share nearby same-net THT pad");
+        assert_eq!(res.unfanned_count, 0);
+        assert!(res.vias.is_empty());
+        assert_eq!(res.tracks.len(), 1);
+        assert_eq!(res.tracks[0].start, Point::mm(10.0, 8.0));
+        assert_eq!(res.tracks[0].end, Point::mm(11.3, 8.0));
+    }
+
+    #[test]
+    fn unfannable_pad_hands_off_gracefully_without_error() {
+        let mut b = Board::builder("unfannable", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let gnd = b.add_net("GND");
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_keepout("ALL_KO", Rect::from_mm(7.0, 4.0, 13.0, 10.0), LayerSet::All);
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.5, 0.5, 19.5, 13.5)),
+            Nm::from_um(250),
+        );
+        let board = b.build();
+
+        let res = run_plane_fanout(&board, &PourPipelineConfig::default())
+            .expect("un-fannable pad must not error");
+        assert_eq!(res.dedicated_count, 0);
+        assert_eq!(res.shared_count, 0);
+        assert_eq!(res.unfanned_count, 1);
+        assert!(res.vias.is_empty());
+        assert!(res.tracks.is_empty());
+    }
+
+    #[test]
+    fn split_plane_precedence_resolves_priority_and_builds_plane_trunks() {
+        let mut b = Board::builder("split_prio", Rect::from_mm(0.0, 0.0, 30.0, 18.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Power));
+        let v33 = b.add_net("+3V3");
+        let v5 = b.add_net("+5V");
+
+        // +3V3 pad inside +3V3-only region -> fans out.
+        b.add_smd_circle_pad(
+            "P33_IN",
+            Point::mm(5.0, 9.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(v33),
+        );
+        // +3V3 pad inside +5V higher-priority overlap -> NOT over effective +3V3, so NOT fanned out.
+        b.add_smd_circle_pad(
+            "P33_OVERLAP",
+            Point::mm(16.0, 9.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(v33),
+        );
+        // +5V pad inside overlap -> fans out to +5V.
+        b.add_smd_circle_pad(
+            "P5_IN",
+            Point::mm(22.0, 9.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(v5),
+        );
+
+        let mut z33 = ZoneOutline::new(
+            v33,
+            LayerId(2),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 20.0, 17.0)),
+            Nm::from_um(250),
+        );
+        z33.priority = 0;
+        b.add_zone_outline(z33);
+
+        let mut z5 = ZoneOutline::new(
+            v5,
+            LayerId(2),
+            Polygon::from_rect(Rect::from_mm(13.0, 1.0, 29.0, 17.0)),
+            Nm::from_um(250),
+        );
+        z5.priority = 1;
+        b.add_zone_outline(z5);
+
+        let board = b.build();
+        let res = run_plane_fanout(&board, &PourPipelineConfig::default())
+            .expect("split plane fanout succeeds");
+        assert_eq!(
+            res.dedicated_count, 2,
+            "P33_IN and P5_IN should fan out; P33_OVERLAP must not"
+        );
+        assert_eq!(res.vias.len(), 2);
+        assert!(res.vias.iter().any(|v| v.net == v33));
+        assert!(res.vias.iter().any(|v| v.net == v5));
+
+        // Verify plane_trunks exist for both +3V3 and +5V on In2.Cu, and +5V owns (16, 9).
+        let v33_trunks: Vec<_> = res.plane_trunks.iter().filter(|t| t.net == v33).collect();
+        let v5_trunks: Vec<_> = res.plane_trunks.iter().filter(|t| t.net == v5).collect();
+        assert!(!v33_trunks.is_empty());
+        assert!(!v5_trunks.is_empty());
+        assert!(
+            v5_trunks.iter().any(|t| t
+                .polygons
+                .iter()
+                .any(|p| p.contains_point(Point::mm(16.0, 9.0)))),
+            "+5V (priority 1) must own the overlap point (16, 9)"
+        );
+        assert!(
+            !v33_trunks.iter().any(|t| t
+                .polygons
+                .iter()
+                .any(|p| p.contains_point(Point::mm(16.0, 9.0)))),
+            "+3V3 (priority 0) must yield the overlap point (16, 9)"
+        );
+    }
+
+    #[test]
+    fn search_angles_rad_exact_order_and_values() {
+        let expected_pi_fracs: [f64; 16] = [
+            0.0, 0.5, 1.0, 1.5, 0.25, 0.75, 1.25, 1.75, 0.125, 0.375, 0.625, 0.875, 1.125, 1.375,
+            1.625, 1.875,
+        ];
+        for (idx, (&actual, &frac)) in SEARCH_ANGLES_RAD
+            .iter()
+            .zip(expected_pi_fracs.iter())
+            .enumerate()
+        {
+            let expected = PI * frac;
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "angle[{idx}] mismatch: actual={actual}, expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_allows_tracks_and_effective_pad_connection_cover_all_variants() {
+        let b = Board::builder("roles", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).custom_layers(vec![
+            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+            Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Mixed),
+            Layer::with_role(LayerId(3), "B.Cu", LayerRole::Jumper),
+        ]);
+        let board = b.build();
+        assert!(layer_allows_tracks(&board, LayerId(0), false));
+        assert!(!layer_allows_tracks(&board, LayerId(1), false));
+        assert!(layer_allows_tracks(&board, LayerId(1), true));
+        assert!(layer_allows_tracks(&board, LayerId(2), false));
+        assert!(!layer_allows_tracks(&board, LayerId(3), false));
+        assert!(!layer_allows_tracks(&board, LayerId(3), true));
+
+        let smd_pad = Pad {
+            id: pcb_core::PadId(0),
+            name: "S".into(),
+            position: Point::mm(5.0, 5.0),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId(0)),
+            net: None,
+            zone_connect: None,
+        };
+        let tht_pad = Pad {
+            drill: Some(Nm::from_mm(0.5)),
+            ..smd_pad.clone()
+        };
+        assert_eq!(
+            effective_pad_connection(&smd_pad, PadConnection::Thermal),
+            PadConnection::Thermal
+        );
+        assert_eq!(
+            effective_pad_connection(&smd_pad, PadConnection::Solid),
+            PadConnection::Solid
+        );
+        assert_eq!(
+            effective_pad_connection(&smd_pad, PadConnection::ThruHoleOnly),
+            PadConnection::Solid
+        );
+        assert_eq!(
+            effective_pad_connection(&tht_pad, PadConnection::ThruHoleOnly),
+            PadConnection::Thermal
+        );
+        assert_eq!(
+            effective_pad_connection(&smd_pad, PadConnection::None),
+            PadConnection::None
+        );
+    }
+
+    #[test]
+    fn is_via_legal_local_exact_boundaries() {
+        let mut b = Board::builder("via_leg", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let net_a = b.add_net("A");
+        let net_b = b.add_net("B");
+        let mut board = b.build();
+        board.rules.edge_clearance = Nm(250_000);
+        board.rules.clearance = Nm(200_000);
+        board.rules.via_diameter = Nm(600_000); // copper_r = 300_000
+        board.rules.via_drill = Nm(300_000); // drill_r = 150_000
+        board.rules.allow_via_in_pad = false;
+
+        // 1. Board edge margin: edge_req = 250_000 + 300_000 + 16 = 550_016
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(550_016, 10_000_000),
+            &[],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(550_015, 10_000_000),
+            &[],
+            &[],
+            &[],
+            &[]
+        ));
+
+        // 2. Via keepout: threshold = 300_000 + 16 = 300_016
+        let ko = Keepout {
+            name: "K".into(),
+            rect: Rect::new(
+                Point::nm(5_000_000, 9_000_000),
+                Point::nm(6_000_000, 11_000_000),
+            ),
+            polygon: None,
+            layers: LayerSet::All,
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(6_300_016, 10_000_000),
+            &[],
+            &[&ko],
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(6_300_015, 10_000_000),
+            &[],
+            &[&ko],
+            &[],
+            &[]
+        ));
+
+        // 3a. Same-net THT pad drill overlap: 150_000 + 300_000 + 16 = 450_016
+        let same_tht = Pad {
+            id: pcb_core::PadId(1),
+            name: "STHT".into(),
+            position: Point::nm(10_000_000, 10_000_000),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm(800_000),
+            },
+            rotation_mdeg: 0,
+            drill: Some(Nm(600_000)),
+            layers: LayerSet::All,
+            net: Some(net_a),
+            zone_connect: None,
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_450_016, 10_000_000),
+            &[&same_tht],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_450_015, 10_000_000),
+            &[&same_tht],
+            &[],
+            &[],
+            &[]
+        ));
+
+        // 3b. Same-net SMD pad when !allow_via_in_pad: pad edge at +500_000, +300_000 + 16 = 800_016
+        let same_smd = Pad {
+            id: pcb_core::PadId(2),
+            name: "SSMD".into(),
+            position: Point::nm(10_000_000, 10_000_000),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId(0)),
+            net: Some(net_a),
+            zone_connect: None,
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_800_016, 10_000_000),
+            &[&same_smd],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_800_015, 10_000_000),
+            &[&same_smd],
+            &[],
+            &[],
+            &[]
+        ));
+
+        // 3c. Foreign SMD pad: pad_r=500k + copper_r=300k + clr=200k + 16 = 1_000_016
+        let foreign_smd = Pad {
+            net: Some(net_b),
+            ..same_smd.clone()
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(11_000_016, 10_000_000),
+            &[&foreign_smd],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(11_000_015, 10_000_000),
+            &[&foreign_smd],
+            &[],
+            &[],
+            &[]
+        ));
+
+        // 3d. Foreign NPTH drill larger than copper: drill_r=500k + copper_r=300k + clr=200k + 16 = 1_000_016
+        let foreign_npth = Pad {
+            id: pcb_core::PadId(3),
+            name: "NPTH".into(),
+            position: Point::nm(10_000_000, 10_000_000),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm(200_000),
+            },
+            rotation_mdeg: 0,
+            drill: Some(Nm(1_000_000)),
+            layers: LayerSet::All,
+            net: None,
+            zone_connect: None,
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(11_000_016, 10_000_000),
+            &[&foreign_npth],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(11_000_015, 10_000_000),
+            &[&foreign_npth],
+            &[],
+            &[],
+            &[]
+        ));
+
+        // 4. Tracks: same-net allowed, foreign req = 300k + 100k + 200k + 16 = 600_016
+        let same_tr = Track {
+            net: net_a,
+            layer: LayerId(0),
+            start: Point::nm(10_000_000, 9_000_000),
+            end: Point::nm(10_000_000, 11_000_000),
+            width: Nm(200_000),
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_000_000, 10_000_000),
+            &[],
+            &[],
+            std::slice::from_ref(&same_tr),
+            &[]
+        ));
+        let foreign_tr = Track {
+            net: net_b,
+            ..same_tr
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_600_016, 10_000_000),
+            &[],
+            &[],
+            std::slice::from_ref(&foreign_tr),
+            &[]
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_600_015, 10_000_000),
+            &[],
+            &[],
+            &[foreign_tr],
+            &[]
+        ));
+
+        // 5. Existing vias: same-net drill = 150k + 150k + 16 = 300_016; foreign = 300k + 300k + 200k + 16 = 800_016
+        let same_via = Via {
+            net: net_a,
+            position: Point::nm(10_000_000, 10_000_000),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId(0),
+            end_layer: LayerId(3),
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_300_016, 10_000_000),
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&same_via)
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_300_015, 10_000_000),
+            &[],
+            &[],
+            &[],
+            &[same_via]
+        ));
+        let foreign_via = Via {
+            net: net_b,
+            position: Point::nm(10_000_000, 10_000_000),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId(0),
+            end_layer: LayerId(3),
+        };
+        assert!(is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_800_016, 10_000_000),
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&foreign_via)
+        ));
+        assert!(!is_via_legal_local(
+            &board,
+            net_a,
+            Point::nm(10_800_015, 10_000_000),
+            &[],
+            &[],
+            &[],
+            &[foreign_via]
+        ));
+    }
+
+    #[test]
+    fn is_track_legal_local_exact_boundaries() {
+        let mut b = Board::builder("trk_leg", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let net_a = b.add_net("A");
+        let net_b = b.add_net("B");
+        let mut board = b.build();
+        board.rules.edge_clearance = Nm(250_000);
+        board.rules.clearance = Nm(200_000);
+
+        let make_cand = |x: i64| Track {
+            net: net_a,
+            layer: LayerId(0),
+            start: Point::nm(x, 9_000_000),
+            end: Point::nm(x, 11_000_000),
+            width: Nm(200_000), // half_w = 100_000
+        };
+
+        // 1. Board edge margin: edge_req = 250k + 100k + 16 = 350_016
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(350_016),
+            &[],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal_local(
+            &board,
+            &make_cand(350_015),
+            &[],
+            &[],
+            &[],
+            &[]
+        ));
+
+        // 2. Keepout: different layer allowed; same layer req = 100k + 16 = 100_016
+        let ko_other = Keepout {
+            name: "K_OTHER".into(),
+            rect: Rect::new(
+                Point::nm(9_000_000, 9_000_000),
+                Point::nm(11_000_000, 11_000_000),
+            ),
+            polygon: None,
+            layers: LayerSet::Single(LayerId(3)),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(10_000_000),
+            &[],
+            &[&ko_other],
+            &[],
+            &[]
+        ));
+        let ko_same = Keepout {
+            layers: LayerSet::Single(LayerId(0)),
+            ..ko_other
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(11_100_016),
+            &[],
+            &[&ko_same],
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal_local(
+            &board,
+            &make_cand(11_100_015),
+            &[],
+            &[&ko_same],
+            &[],
+            &[]
+        ));
+
+        // 3. Foreign pads:
+        // 3a. Foreign SMD on different layer -> allowed
+        let foreign_other_smd = Pad {
+            id: pcb_core::PadId(1),
+            name: "FOSMD".into(),
+            position: Point::nm(10_000_000, 10_000_000),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId(3)),
+            net: Some(net_b),
+            zone_connect: None,
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(10_000_000),
+            &[&foreign_other_smd],
+            &[],
+            &[],
+            &[]
+        ));
+        // 3b. Foreign SMD on same layer: pad_r=500k + half_w=100k + clr=200k + 16 = 800_016
+        let foreign_same_smd = Pad {
+            layers: LayerSet::Single(LayerId(0)),
+            ..foreign_other_smd.clone()
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(10_800_016),
+            &[&foreign_same_smd],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal_local(
+            &board,
+            &make_cand(10_800_015),
+            &[&foreign_same_smd],
+            &[],
+            &[],
+            &[]
+        ));
+        // 3c. Foreign NPTH drill on different layer (not flashed on LayerId(0)): drill_r=500k + 100k + 200k + 16 = 800_016
+        let foreign_drill = Pad {
+            id: pcb_core::PadId(2),
+            name: "FDRL".into(),
+            position: Point::nm(10_000_000, 10_000_000),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm(200_000),
+            },
+            rotation_mdeg: 0,
+            drill: Some(Nm(1_000_000)),
+            layers: LayerSet::Single(LayerId(3)),
+            net: None,
+            zone_connect: None,
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(10_800_016),
+            &[&foreign_drill],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal_local(
+            &board,
+            &make_cand(10_800_015),
+            &[&foreign_drill],
+            &[],
+            &[],
+            &[]
+        ));
+
+        // 4. Existing tracks: same-net & other-layer allowed; foreign same-layer req = 100k + 100k + 200k + 16 = 400_016
+        let same_tr = make_cand(10_000_000);
+        let foreign_other_tr = Track {
+            net: net_b,
+            layer: LayerId(3),
+            ..same_tr.clone()
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(10_000_000),
+            &[],
+            &[],
+            &[same_tr.clone(), foreign_other_tr],
+            &[]
+        ));
+        let foreign_same_tr = Track {
+            net: net_b,
+            layer: LayerId(0),
+            ..same_tr
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(10_400_016),
+            &[],
+            &[],
+            std::slice::from_ref(&foreign_same_tr),
+            &[]
+        ));
+        assert!(!is_track_legal_local(
+            &board,
+            &make_cand(10_400_015),
+            &[],
+            &[],
+            &[foreign_same_tr],
+            &[]
+        ));
+
+        // 5. Existing vias: same-net & non-spanning blind via allowed; foreign spanning req = 100k + 300k + 200k + 16 = 600_016
+        let same_via = Via {
+            net: net_a,
+            position: Point::nm(10_000_000, 10_000_000),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId(0),
+            end_layer: LayerId(3),
+        };
+        let blind_other = Via {
+            net: net_b,
+            start_layer: LayerId(2),
+            end_layer: LayerId(3),
+            ..same_via.clone()
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(10_000_000),
+            &[],
+            &[],
+            &[],
+            &[same_via, blind_other]
+        ));
+        let foreign_via = Via {
+            net: net_b,
+            position: Point::nm(10_000_000, 10_000_000),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId(0),
+            end_layer: LayerId(3),
+        };
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(10_600_016),
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&foreign_via)
+        ));
+        assert!(!is_track_legal_local(
+            &board,
+            &make_cand(10_600_015),
+            &[],
+            &[],
+            &[],
+            &[foreign_via]
+        ));
+    }
+
+    #[test]
+    fn fanout_layer_counts_outer_power_and_radius_edge_cases() {
+        // 2-layer board with zones -> early return (no inner layers)
+        let mut b2 = Board::builder("two_layer", Rect::from_mm(0.0, 0.0, 20.0, 14.0));
+        let g2 = b2.add_net("GND");
+        b2.add_smd_circle_pad(
+            "P1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(g2),
+        );
+        b2.add_zone(
+            g2,
+            LayerId::TOP,
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 13.0)),
+            Nm::from_um(250),
+        );
+        let res2 = run_plane_fanout(&b2.build(), &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res2.dedicated_count, 0);
+        assert!(res2.plane_trunks.is_empty());
+
+        // 3-layer board with inner Power zone -> MUST fan out (tests layers.len() < 3 vs <= 3)
+        let mut b3 = Board::builder("three_layer", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+            ]);
+        let g3 = b3.add_net("GND");
+        b3.add_smd_circle_pad(
+            "P1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(g3),
+        );
+        b3.add_zone(
+            g3,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 13.0)),
+            Nm::from_um(250),
+        );
+        let board3 = b3.build();
+        let res3 = run_plane_fanout(&board3, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res3.dedicated_count, 1);
+        assert_eq!(res3.plane_trunks.len(), 1);
+        // Exact +X placement (angle=0, cos=1, sin=0): via.x > pad.x and via.y == pad.y
+        assert!(res3.vias[0].position.x > Point::mm(10.0, 7.0).x);
+        assert_eq!(res3.vias[0].position.y, Point::mm(10.0, 7.0).y);
+        assert_eq!(
+            res3.vias[0].position.x.0 - Point::mm(10.0, 7.0).x.0,
+            900_000,
+            "expected first legal ring step at 0.9mm (+X)"
+        );
+
+        // 4-layer board with NO zones -> early return
+        let b4_empty = Board::builder("no_zones", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal))
+            .build();
+        let res_empty = run_plane_fanout(&b4_empty, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res_empty.dedicated_count, 0);
+
+        // 4-layer board with outer F.Cu as Power layer + inner In1.Cu as Power layer:
+        // - outer F.Cu Power zone must NOT appear in plane_trunks (is_inner && role==Power)
+        // - B.Cu GND pad must NOT fan out to outer F.Cu
+        let mut b_outer = Board::builder("outer_power", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+            ]);
+        let gnd = b_outer.add_net("GND");
+        let vcc = b_outer.add_net("VCC");
+        b_outer.add_smd_circle_pad(
+            "B_GND",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId(3),
+            Some(gnd),
+        );
+        b_outer.add_zone(
+            gnd,
+            LayerId(0),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 13.0)),
+            Nm::from_um(250),
+        );
+        b_outer.add_zone(
+            vcc,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 13.0)),
+            Nm::from_um(250),
+        );
+        let res_outer = run_plane_fanout(&b_outer.build(), &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res_outer.dedicated_count, 0);
+        assert_eq!(res_outer.plane_trunks.len(), 1);
+        assert!(res_outer.plane_trunks.iter().all(|t| t.layer == LayerId(1)));
+
+        // fanout_max_radius_nm = Some(0) disables dedicated & shared fanout (becomes unfanned)
+        let cfg_zero = PourPipelineConfig {
+            fanout_max_radius_nm: Some(0),
+            ..Default::default()
+        };
+        let res_zero = run_plane_fanout(&board3, &cfg_zero).unwrap();
+        assert_eq!(res_zero.dedicated_count, 0);
+        assert_eq!(res_zero.shared_count, 0);
+        assert_eq!(res_zero.unfanned_count, 1);
+
+        // Outer F.Cu Power layer with allow_power_layer_tracks=false blocks stub tracks
+        let mut b_pow_top = Board::builder("pow_top", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+            ]);
+        let gp = b_pow_top.add_net("GND");
+        b_pow_top.add_smd_circle_pad(
+            "P1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gp),
+        );
+        // Nearby THT pad within max_radius must ALSO not be shared when allow_power_layer_tracks=false
+        b_pow_top.add_tht_pad(
+            "P1_THT",
+            Point::mm(11.0, 7.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gp),
+        );
+        b_pow_top.add_zone(
+            gp,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 13.0)),
+            Nm::from_um(250),
+        );
+        let cfg_no_pow = PourPipelineConfig {
+            allow_power_layer_tracks: false,
+            ..Default::default()
+        };
+        let res_no_pow = run_plane_fanout(&b_pow_top.build(), &cfg_no_pow).unwrap();
+        assert_eq!(res_no_pow.dedicated_count, 0);
+        assert_eq!(res_no_pow.shared_count, 0);
+        assert_eq!(res_no_pow.unfanned_count, 1);
+    }
+
+    #[test]
+    fn fanout_foreign_outer_zone_still_fans_out_and_y_direction_placement() {
+        // Foreign outer zone covering GND pad must NOT count as same-layer pour for GND.
+        // Also block +X direction with a keepout so placement must use +Y (angle = PI*0.5),
+        // exercising cy = pad.y + (r * sin(angle)).
+        let mut b = Board::builder("foreign_outer_and_y", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Mixed, LayerRole::Signal));
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        // Foreign VCC zone on F.Cu covering G1
+        b.add_zone(
+            vcc,
+            LayerId(0),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 23.0, 15.0)),
+            Nm::from_um(250),
+        );
+        // Inner Mixed GND zone
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 23.0, 15.0)),
+            Nm::from_um(250),
+        );
+        // Block +X of (10, 8) with a keepout so +Y (angle PI*0.5) is chosen
+        b.add_keepout("BLK_X", Rect::from_mm(10.4, 7.5, 14.0, 8.5), LayerSet::All);
+        let board = b.build();
+
+        let res = run_plane_fanout(&board, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res.dedicated_count, 1);
+        assert_eq!(res.vias[0].position.x, Point::mm(10.0, 8.0).x);
+        assert_eq!(
+            res.vias[0].position.y.0 - Point::mm(10.0, 8.0).y.0,
+            900_000,
+            "expected +Y ring placement at 0.9mm"
+        );
+    }
+
+    #[test]
+    fn fanout_via_in_pad_recomputes_foreign_power_trunk_antipad() {
+        // Via-in-pad emits 1 via and 0 tracks; foreign Power plane trunk MUST have Anti-Pad carved!
+        let mut b = Board::builder("vip_antipad", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Power));
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.2),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 13.0)),
+            Nm::from_um(250),
+        );
+        b.add_zone(
+            vcc,
+            LayerId(2),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 13.0)),
+            Nm::from_um(250),
+        );
+        let mut board = b.build();
+        board.rules.allow_via_in_pad = true;
+
+        let res = run_plane_fanout(&board, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res.dedicated_count, 1);
+        assert!(res.tracks.is_empty());
+        assert_eq!(res.vias.len(), 1);
+        let vcc_trunks: Vec<_> = res.plane_trunks.iter().filter(|t| t.net == vcc).collect();
+        assert!(!vcc_trunks.is_empty());
+        assert!(
+            !vcc_trunks.iter().any(|t| t
+                .polygons
+                .iter()
+                .any(|p| p.contains_point(Point::mm(10.0, 7.0)))),
+            "foreign VCC Power trunk must have Anti-Pad carved at GND via-in-pad"
+        );
+    }
+
+    #[test]
+    fn fanout_shares_nearby_fanout_via_and_enforces_share_radius_and_target_membership() {
+        let mut b = Board::builder("share_via", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Power));
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+
+        // Pad 1 (GND) at (8.0, 10.0): gets dedicated fanout via at (8.9, 10.0)
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(8.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        // Pad 2 (GND) at (10.0, 10.0): inside via-only keepout, shares G1's via at (8.9, 10.0) (dist 1.1mm)
+        b.add_smd_circle_pad(
+            "G2",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        // Pad 3 (VCC) at (11.2, 10.0): foreign net fanout via must NOT be shared by G2
+        b.add_smd_circle_pad(
+            "V1",
+            Point::mm(11.2, 10.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(vcc),
+        );
+        // Pad 4 (GND) at (22.0, 10.0): inside via-only keepout, with a same-net THT pad at (23.0, 11.0)
+        // at exact diagonal distance hypot(1_000_000, 1_000_000) = 1_414_213.562 nm
+        b.add_smd_circle_pad(
+            "G4",
+            Point::mm(22.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "G4_THT",
+            Point::mm(23.0, 11.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+        // Pad 5 (GND) at (22.0, 4.0): inside via-only keepout, with a same-net THT pad at (23.0, 4.0)
+        // that is OUTSIDE the GND zone (zone only covers y >= 5.0 -> THT at y=4.0 does NOT hit target!)
+        // Wait: G5 itself must be inside GND zone to qualify, so place G5 at (22.0, 5.5) and THT at (22.0, 4.5)
+        // where GND zone starts at y=5.0!
+        b.add_smd_circle_pad(
+            "G5",
+            Point::mm(22.0, 5.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "G5_THT_OUT",
+            Point::mm(22.0, 4.5),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+
+        // Via-only keepouts covering G2, V1, G4, G5 (leaving only G1's via spot at (8.9, 10.0) open)
+        let via_ko_restr = pcb_core::KeepoutRestrictions {
+            tracks: false,
+            vias: true,
+            copper_pours: false,
+        };
+        b.add_keepout_with_restrictions(
+            "KO_G2",
+            Rect::from_mm(9.25, 8.0, 14.0, 12.0),
+            LayerSet::All,
+            via_ko_restr,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_G2_LO",
+            Rect::from_mm(6.0, 8.0, 9.3, 9.65),
+            LayerSet::All,
+            via_ko_restr,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_G2_HI",
+            Rect::from_mm(6.0, 10.35, 9.3, 12.0),
+            LayerSet::All,
+            via_ko_restr,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_G4",
+            Rect::from_mm(20.0, 8.0, 24.5, 12.0),
+            LayerSet::All,
+            via_ko_restr,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_G5",
+            Rect::from_mm(20.0, 3.5, 24.5, 7.5),
+            LayerSet::All,
+            via_ko_restr,
+        );
+
+        // GND zone on In1.Cu covers y=5.0..19.0; VCC zone on In2.Cu covers x=1.0..29.0, y=1.0..19.0
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 5.0, 29.0, 19.0)),
+            Nm::from_um(250),
+        );
+        b.add_zone(
+            vcc,
+            LayerId(2),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 29.0, 19.0)),
+            Nm::from_um(250),
+        );
+        let board = b.build();
+
+        // max_radius = 1_414_213 nm:
+        // - G1 dedicated (via at 8.9, 10.0)
+        // - G2 shares G1's via (dist 1.1mm <= 1.414214mm)
+        // - V1 unfanned (inside KO_G2, no VCC share target)
+        // - G4 shares G4_THT (dist 1_414_213.562 <= 1_414_213 + 1.0, exercises max_radius + 1.0!)
+        // - G5 unfanned (G5_THT_OUT is 1.0mm away but outside GND zone -> !hits_target!)
+        let cfg = PourPipelineConfig {
+            fanout_max_radius_nm: Some(1_414_213),
+            ..Default::default()
+        };
+        let res = run_plane_fanout(&board, &cfg).unwrap();
+        assert_eq!(res.dedicated_count, 1);
+        assert_eq!(
+            res.shared_count, 2,
+            "G2 should share G1 via and G4 should share G4_THT"
+        );
+        assert_eq!(res.unfanned_count, 2, "V1 and G5 should be unfanned");
+        assert!(
+            res.tracks
+                .iter()
+                .any(|t| t.start == Point::mm(10.0, 10.0) && t.end == res.vias[0].position),
+            "G2 must connect to G1's nearby fanout via"
+        );
+        assert!(
+            !res.tracks.iter().any(|t| t.start == Point::mm(22.0, 5.5)),
+            "G5 must remain unfanned"
+        );
+    }
+}

@@ -18,14 +18,15 @@ pub mod spatial;
 pub mod units;
 
 pub use board::{
-    Board, BoardBuilder, BoardValidationError, DesignRules, Keepout, KeepoutRestrictions, Layer,
-    LayerSet, Net, Pad, PadShape, ZoneOutline,
+    Board, BoardBuilder, BoardValidationError, DesignRules, IslandRemoval, Keepout,
+    KeepoutRestrictions, Layer, LayerRole, LayerSet, Net, Pad, PadConnection, PadShape,
+    ZoneOutline,
 };
 pub use geom::{Point, Polygon, Rect, Segment};
 pub use ids::{LayerId, NetId, PadId};
-pub use router::{RouteError, Router};
+pub use router::{PlaneTrunk, RouteError, RouteSeed, Router, SeededRouter};
 pub use solution::{
-    DebugLayer, DebugOverlay, DebugPrimitive, FilledZone, FilledZoneKind, RouteOutput, RouteStats,
-    RoutingSolution, Track, Via,
+    DebugLayer, DebugOverlay, DebugPrimitive, FilledPolygon, FilledZone, FilledZoneKind,
+    RouteOutput, RouteStats, RoutingSolution, Track, Via,
 };
 pub use units::Nm;

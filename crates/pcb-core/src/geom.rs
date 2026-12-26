@@ -318,9 +318,20 @@ impl Polygon {
     /// Test whether `p` lies inside or on the boundary of this polygon
     /// (even-odd ray casting with exact boundary segment check).
     pub fn contains_point(&self, p: Point) -> bool {
+        let (inside, on_boundary) = self.classify_point(p);
+        on_boundary || inside
+    }
+
+    /// Test whether `p` lies strictly inside this polygon (excluding its boundary edges).
+    pub fn contains_point_strictly(&self, p: Point) -> bool {
+        let (inside, on_boundary) = self.classify_point(p);
+        !on_boundary && inside
+    }
+
+    fn classify_point(&self, p: Point) -> (bool, bool) {
         let n = self.vertices.len();
         if n < 3 {
-            return false;
+            return (false, false);
         }
         let mut inside = false;
         let px = p.x.0 as i128;
@@ -341,7 +352,7 @@ impl Polygon {
                 && py >= ay.min(by)
                 && py <= ay.max(by)
             {
-                return true;
+                return (false, true);
             }
 
             // Ray cast to +X.
@@ -357,7 +368,7 @@ impl Polygon {
                 }
             }
         }
-        inside
+        (inside, false)
     }
 
     /// If this polygon is an axis-aligned rectangle within `tol_nm`, return that `Rect`.

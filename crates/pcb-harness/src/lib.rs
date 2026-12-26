@@ -123,15 +123,33 @@ impl SuiteReport {
                 .estimated_heap_bytes
                 .map(|b| format!("  heap={}", format_heap_bytes(b)))
                 .unwrap_or_default();
+            let mut pour_str = String::new();
+            if o.drc.metrics.zone_count > 0
+                || o.drc.metrics.stitching_via_count > 0
+                || o.drc.metrics.dead_copper_islands > 0
+                || o.drc.metrics.drc_warnings > 0
+            {
+                let _ = write!(
+                    pour_str,
+                    "  [sig={:.2}mm pour={:.2}mm sig_vias={} stitch={} zones={} dead={} warn={}]",
+                    o.drc.metrics.signal_wirelength_mm,
+                    o.drc.metrics.poured_net_wirelength_mm,
+                    o.drc.metrics.signal_via_count,
+                    o.drc.metrics.stitching_via_count,
+                    o.drc.metrics.zone_count,
+                    o.drc.metrics.dead_copper_islands,
+                    o.drc.metrics.drc_warnings,
+                );
+            }
             let _ = writeln!(
                 out,
-                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms  drc_ms={:.2}ms{heap_str}",
+                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms  drc_ms={:.2}ms{heap_str}{pour_str}",
                 o.scenario_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
                 o.drc.metrics.total_wirelength_mm,
                 o.drc.metrics.via_count,
-                o.drc.violations.len(),
+                o.drc.error_count(),
                 o.stats.iterations,
                 o.stats.elapsed_ms,
                 o.drc_elapsed_ms,
@@ -261,6 +279,27 @@ pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
     report
 }
 
+/// Convenience assertion for poured-board router integration tests: runs all canonical
+/// `pour_scenarios()`, emits SVGs + gallery, and panics with a formatted report if any fail
+/// (requiring `0` DRC errors and `0` DRC warnings).
+pub fn assert_pour_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
+    let report = run_suite(
+        router,
+        &scenarios::pour_scenarios(),
+        &HarnessConfig::default(),
+    );
+    let all_clean = report
+        .outcomes
+        .iter()
+        .all(|o| o.passed() && o.drc.warning_count() == 0);
+    assert!(
+        all_clean,
+        "Pour routing suite failed:\n{}",
+        report.summary_table()
+    );
+    report
+}
+
 /// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) for safe text and attribute embedding.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -334,7 +373,7 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
             o.drc.metrics.total_nets,
             o.drc.metrics.total_wirelength_mm,
             o.drc.metrics.via_count,
-            o.drc.violations.len(),
+            o.drc.error_count(),
             o.stats.elapsed_ms,
             o.drc_elapsed_ms,
         );
@@ -890,5 +929,279 @@ mod tests {
             escape_html(r#"<a title="a&b">'x'</a>"#),
             "&lt;a title=&quot;a&amp;b&quot;&gt;&#39;x&#39;&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn all_ten_kicad_reference_boards_pass_upgraded_drc_and_svg_rendering() {
+        let dir = default_fixtures_dir();
+        let fixtures = load_kicad_fixtures(&dir).expect("load all 10 KiCad fixtures");
+        assert_eq!(
+            fixtures.len(),
+            10,
+            "expected all 10 KiCad reference boards in fixtures/kicad"
+        );
+
+        for fx in &fixtures {
+            let errs_by_kind: Vec<_> = fx
+                .reference_drc
+                .violations
+                .iter()
+                .filter(|v| v.severity == pcb_drc::Severity::Error)
+                .collect();
+            let dead_errs = errs_by_kind
+                .iter()
+                .filter(|v| matches!(v.kind, ViolationKind::DeadCopperIsland { .. }))
+                .count();
+            let conn_errs = errs_by_kind
+                .iter()
+                .filter(|v| matches!(v.kind, ViolationKind::UnconnectedNet { .. }))
+                .count();
+            let zone_errs = errs_by_kind
+                .iter()
+                .filter(|v| {
+                    matches!(
+                        v.kind,
+                        ViolationKind::Clearance { .. }
+                            | ViolationKind::Keepout { .. }
+                            | ViolationKind::BoardEdge { .. }
+                            | ViolationKind::DeadCopperIsland { .. }
+                            | ViolationKind::UnconnectedNet { .. }
+                    )
+                })
+                .count();
+            println!(
+                "  {:<22} errs={} (zone/conn={zone_errs}, dead={dead_errs}, conn={conn_errs}) warns={} nets={}/{} vias={} (sig={}, stitch={}) zones={} sig_len={:.1}mm pour_len={:.1}mm",
+                fx.id,
+                fx.reference_drc.error_count(),
+                fx.reference_drc.warning_count(),
+                fx.reference_drc.metrics.routed_nets,
+                fx.reference_drc.metrics.total_nets,
+                fx.reference_drc.metrics.via_count,
+                fx.reference_drc.metrics.signal_via_count,
+                fx.reference_drc.metrics.stitching_via_count,
+                fx.reference_drc.metrics.zone_count,
+                fx.reference_drc.metrics.signal_wirelength_mm,
+                fx.reference_drc.metrics.poured_net_wirelength_mm,
+            );
+            assert_eq!(
+                zone_errs,
+                0,
+                "KiCad reference '{}' had unexpected zone/clearance/keepout/edge/dead/connectivity errors: {:?}",
+                fx.id,
+                errs_by_kind.iter().take(5).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                fx.reference_drc.metrics.signal_via_count
+                    + fx.reference_drc.metrics.stitching_via_count,
+                fx.reference_drc.metrics.via_count
+            );
+            assert!(
+                (fx.reference_drc.metrics.signal_wirelength_mm
+                    + fx.reference_drc.metrics.poured_net_wirelength_mm
+                    - fx.reference_drc.metrics.total_wirelength_mm)
+                    .abs()
+                    < 1e-6
+            );
+
+            let svg = render_svg(
+                &fx.board,
+                Some(&fx.reference),
+                Some(&fx.reference_drc),
+                None,
+                &SvgOptions::default(),
+            );
+            assert!(svg.starts_with("<svg "));
+            assert!(svg.ends_with("</svg>\n"));
+            if !fx.reference.zones.is_empty() {
+                assert!(
+                    svg.contains(r#"fill-rule="evenodd""#),
+                    "poured reference '{}' SVG must render zones with even-odd paths",
+                    fx.id
+                );
+            }
+        }
+    }
+
+    struct LayerRouter {
+        layer: LayerId,
+    }
+
+    impl Router for LayerRouter {
+        fn name(&self) -> &str {
+            "layer-router"
+        }
+
+        fn route(&self, board: &Board) -> Result<RouteOutput, pcb_core::RouteError> {
+            let mut sol = RoutingSolution::new();
+            for net in &board.nets {
+                let pads: Vec<_> = board.pads_on_net(net.id).collect();
+                for pair in pads.windows(2) {
+                    sol.tracks.push(pcb_core::Track {
+                        net: net.id,
+                        layer: self.layer,
+                        start: pair[0].position,
+                        end: pair[1].position,
+                        width: board.effective_trace_width(net.id),
+                    });
+                }
+            }
+            Ok(RouteOutput {
+                solution: sol,
+                stats: RouteStats::default(),
+                debug: Default::default(),
+            })
+        }
+    }
+
+    #[test]
+    fn max_drc_warnings_enforced_as_budget_violation_and_ignores_reference_warnings() {
+        let mut b = Board::builder("warn_budget", Rect::from_mm(0.0, 0.0, 20.0, 10.0))
+            .custom_layers(vec![
+                pcb_core::Layer::with_role(LayerId(0), "F.Cu", pcb_core::LayerRole::Signal),
+                pcb_core::Layer::with_role(LayerId(1), "In1.Cu", pcb_core::LayerRole::Power),
+                pcb_core::Layer::with_role(LayerId(2), "B.Cu", pcb_core::LayerRole::Signal),
+            ]);
+        let sig = b.add_net("SIG");
+        b.add_tht_pad(
+            "P1",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(sig),
+        );
+        b.add_tht_pad(
+            "P2",
+            Point::mm(16.0, 5.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(sig),
+        );
+        let board = b.build();
+
+        // Reference routes SIG on the Power layer -> produces a LayerRoleViolation Warning!
+        let mut reference = RoutingSolution::new();
+        reference.tracks.push(pcb_core::Track {
+            net: sig,
+            layer: LayerId(1),
+            start: Point::mm(4.0, 5.0),
+            end: Point::mm(16.0, 5.0),
+            width: board.effective_trace_width(sig),
+        });
+        let reference_drc = check_drc(&board, &reference);
+        assert!(reference_drc.is_clean());
+        assert!(
+            reference_drc.warning_count() >= 1,
+            "reference must emit at least one advisory warning"
+        );
+
+        let fixture = KicadFixture {
+            id: "warn_budget".to_string(),
+            path: PathBuf::from("warn_budget.kicad_pcb"),
+            description: "warning budget test".into(),
+            board,
+            reference,
+            reference_drc,
+            reference_drc_elapsed_ms: 0.1,
+            metadata: KicadMetadata {
+                format_version: None,
+                generator: None,
+                rule_source: RuleSource::Default,
+                footprints_count: 0,
+                segments_count: 1,
+                arcs_count: 0,
+                vias_count: 0,
+                copper_zones_count: 0,
+                filled_polygons_count: 0,
+                keepouts_count: 0,
+                edge_cuts_loops: 0,
+                original_origin_mm: (0.0, 0.0),
+            },
+            expectation: FixtureExpectation {
+                expect_pass: true,
+                max_drc_warnings: Some(0),
+                ..Default::default()
+            },
+            warnings: Vec::new(),
+        };
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+        };
+
+        // Router routing on F.Cu (Signal) has 0 warnings -> PASS despite reference_drc warnings.
+        let clean = run_kicad_fixture(&LayerRouter { layer: LayerId(0) }, &fixture, &cfg);
+        assert!(clean.passed());
+        assert_eq!(clean.drc.warning_count(), 0);
+        assert!(clean.budget_violations.is_empty());
+        assert_eq!(clean.status(false), FixtureStatus::Pass);
+
+        // Router routing on In1.Cu (Power) has 1 warning -> DRC clean, but budget_violation -> FAIL.
+        let warned = run_kicad_fixture(&LayerRouter { layer: LayerId(1) }, &fixture, &cfg);
+        assert!(warned.passed(), "warnings must not fail drc.is_clean()");
+        assert_eq!(warned.drc.warning_count(), 1);
+        assert_eq!(warned.budget_violations.len(), 1);
+        assert!(
+            warned.budget_violations[0].contains("DRC warnings 1 > max 0"),
+            "unexpected budget violation: {:?}",
+            warned.budget_violations
+        );
+        assert_eq!(warned.status(false), FixtureStatus::Fail);
+    }
+
+    #[test]
+    fn manifest_defaults_max_drc_warnings_inherited_and_overridable() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcb-harness-manifest-warn-defaults-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "") (net 1 "SIG")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "R" (at 4 5) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")))
+          (footprint "R" (at 16 5) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")))
+          (segment (start 4 5) (end 16 5) (width 0.25) (layer "F.Cu") (net 1))
+        )"#;
+        fs::write(dir.join("inherits_default.kicad_pcb"), pcb).unwrap();
+        fs::write(dir.join("overrides_limit.kicad_pcb"), pcb).unwrap();
+        fs::write(dir.join("unlisted_board.kicad_pcb"), pcb).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+              "defaults": {
+                "expect_pass": true,
+                "max_drc_warnings": 0
+              },
+              "fixtures": {
+                "inherits_default": {
+                  "description": "inherits default max_drc_warnings"
+                },
+                "overrides_limit": {
+                  "max_drc_warnings": 3
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let fixtures = load_kicad_fixtures(&dir).unwrap();
+        let inh = fixtures
+            .iter()
+            .find(|f| f.id == "inherits_default")
+            .unwrap();
+        let ovr = fixtures.iter().find(|f| f.id == "overrides_limit").unwrap();
+        let unl = fixtures.iter().find(|f| f.id == "unlisted_board").unwrap();
+        assert_eq!(inh.expectation.max_drc_warnings, Some(0));
+        assert_eq!(ovr.expectation.max_drc_warnings, Some(3));
+        assert_eq!(unl.expectation.max_drc_warnings, Some(0));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

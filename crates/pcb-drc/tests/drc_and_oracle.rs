@@ -6,11 +6,14 @@ use pcb_core::distance::{
     segment_to_polygon_closest_nm, segment_to_segment_closest_nm,
 };
 use pcb_core::{
-    Board, FilledZone, LayerId, LayerSet, NetId, Nm, Point, Polygon, Rect, RoutingSolution, Track,
-    Via,
+    Board, FilledPolygon, FilledZone, LayerId, LayerSet, NetId, Nm, Point, Polygon, Rect,
+    RoutingSolution, Track, Via,
 };
 use pcb_drc::connectivity::NetConnectivity;
-use pcb_drc::{DrcReport, DrcViolation, RouteMetrics, ViolationKind, check_drc};
+use pcb_drc::{
+    DrcReport, DrcViolation, RouteMetrics, Severity, ViolationKind, check_drc,
+    classify_stitching_vias,
+};
 
 const CLEARANCE_EPS_NM: f64 = 1.0;
 const ZONE_KEEPOUT_EPS_NM: f64 = 10.0;
@@ -372,7 +375,9 @@ fn filled_copper_zone_connects_pads_and_vias() {
             layer: LayerId::BOTTOM,
             kind: pcb_core::FilledZoneKind::Pour,
             clearance: None,
-            polygons: vec![Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 9.0))],
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                1.0, 1.0, 19.0, 9.0,
+            )))],
         }],
     };
 
@@ -891,7 +896,7 @@ fn directly_touching_same_net_pads_form_electrical_contact() {
 fn brute_force_check_connectivity(
     board: &Board,
     solution: &RoutingSolution,
-) -> Vec<NetConnectivity> {
+) -> (Vec<NetConnectivity>, Vec<DrcViolation>) {
     use pcb_core::distance::{
         pad_to_pad_distance_nm, point_to_pad_distance_nm, point_to_polygon_distance_nm,
         point_to_segment_distance_nm, polygon_to_polygon_distance_nm, segment_to_pad_distance_nm,
@@ -901,24 +906,34 @@ fn brute_force_check_connectivity(
     const CONTACT_EPS_NM: f64 = 10.0;
     let layer_ids: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
     let mut results = Vec::new();
+    let mut dead_violations: Vec<(usize, usize, DrcViolation)> = Vec::new();
 
     for net in &board.nets {
         let pads: Vec<&pcb_core::Pad> = board.pads_on_net(net.id).collect();
-        if pads.len() < 2 {
-            continue;
-        }
-        let tracks: Vec<&Track> = solution.tracks.iter().filter(|t| t.net == net.id).collect();
-        let vias: Vec<&Via> = solution.vias.iter().filter(|v| v.net == net.id).collect();
-        let mut zone_polys: Vec<(LayerId, &Polygon)> = Vec::new();
-        for fz in &solution.zones {
+        let mut zone_polys: Vec<(
+            usize,
+            usize,
+            LayerId,
+            pcb_core::FilledZoneKind,
+            &FilledPolygon,
+        )> = Vec::new();
+        for (zi, fz) in solution.zones.iter().enumerate() {
             if fz.net == net.id && layer_ids.contains(&fz.layer) {
-                for poly in &fz.polygons {
+                for (pi, poly) in fz.polygons.iter().enumerate() {
                     if poly.is_valid() {
-                        zone_polys.push((fz.layer, poly));
+                        zone_polys.push((zi, pi, fz.layer, fz.kind, poly));
                     }
                 }
             }
         }
+        let has_pour = zone_polys
+            .iter()
+            .any(|z| z.3 == pcb_core::FilledZoneKind::Pour);
+        if pads.len() < 2 && !(pads.len() == 1 && has_pour) {
+            continue;
+        }
+        let tracks: Vec<&Track> = solution.tracks.iter().filter(|t| t.net == net.id).collect();
+        let vias: Vec<&Via> = solution.vias.iter().filter(|v| v.net == net.id).collect();
 
         let p_off = 0usize;
         let t_off = pads.len();
@@ -969,10 +984,11 @@ fn brute_force_check_connectivity(
                     union(&mut parent, p_off + pi, v_off + vi);
                 }
             }
-            for (zi, &(zlayer, zpoly)) in zone_polys.iter().enumerate() {
+            for (zi, &(_, _, zlayer, _, zpoly)) in zone_polys.iter().enumerate() {
                 if pad.layers.contains(zlayer)
-                    && (zpoly.contains_point(pad.position)
+                    && (zpoly.outer.contains_point(pad.position)
                         || zpoly
+                            .outer
                             .edges()
                             .any(|e| segment_to_pad_distance_nm(e, pad) <= CONTACT_EPS_NM))
                 {
@@ -998,9 +1014,9 @@ fn brute_force_check_connectivity(
                     union(&mut parent, t_off + i, v_off + vi);
                 }
             }
-            for (zi, &(zlayer, zpoly)) in zone_polys.iter().enumerate() {
+            for (zi, &(_, _, zlayer, _, zpoly)) in zone_polys.iter().enumerate() {
                 if ta.layer == zlayer
-                    && segment_to_polygon_distance_nm(ta.segment(), zpoly)
+                    && segment_to_polygon_distance_nm(ta.segment(), &zpoly.outer)
                         <= ta.width.half_f64() + CONTACT_EPS_NM
                 {
                     union(&mut parent, t_off + i, z_off + zi);
@@ -1019,9 +1035,9 @@ fn brute_force_check_connectivity(
                     union(&mut parent, v_off + i, v_off + j);
                 }
             }
-            for (zi, &(zlayer, zpoly)) in zone_polys.iter().enumerate() {
+            for (zi, &(_, _, zlayer, _, zpoly)) in zone_polys.iter().enumerate() {
                 if va.spans_layer(zlayer)
-                    && point_to_polygon_distance_nm(va.position, zpoly)
+                    && point_to_polygon_distance_nm(va.position, &zpoly.outer)
                         <= va.diameter.half_f64() + CONTACT_EPS_NM
                 {
                     union(&mut parent, v_off + i, z_off + zi);
@@ -1029,10 +1045,11 @@ fn brute_force_check_connectivity(
             }
         }
 
-        for (zi, &(layer_a, poly_a)) in zone_polys.iter().enumerate() {
-            for (zj, &(layer_b, poly_b)) in zone_polys.iter().enumerate().skip(zi + 1) {
+        for (zi, &(_, _, layer_a, _, poly_a)) in zone_polys.iter().enumerate() {
+            for (zj, &(_, _, layer_b, _, poly_b)) in zone_polys.iter().enumerate().skip(zi + 1) {
                 if layer_a == layer_b
-                    && polygon_to_polygon_distance_nm(poly_a, poly_b) <= CONTACT_EPS_NM
+                    && polygon_to_polygon_distance_nm(&poly_a.outer, &poly_b.outer)
+                        <= CONTACT_EPS_NM
                 {
                     union(&mut parent, z_off + zi, z_off + zj);
                 }
@@ -1051,6 +1068,64 @@ fn brute_force_check_connectivity(
                 }
             };
             pad_comp.push(cid);
+        }
+
+        for (zi, &(zone_idx, poly_idx, zlayer, zkind, zpoly)) in zone_polys.iter().enumerate() {
+            if zkind != pcb_core::FilledZoneKind::Pour {
+                continue;
+            }
+            let root = find(&mut parent, z_off + zi);
+            if !comp_roots.contains(&root) {
+                let area_nm2 = zpoly.area_nm2();
+                let mut severity = Severity::Error;
+                for zo in &board.zones {
+                    if zo.layer == zlayer
+                        && zo.net == net.id
+                        && polygon_to_polygon_distance_nm(&zpoly.outer, &zo.outline)
+                            <= CONTACT_EPS_NM
+                    {
+                        let permitted = match zo.island_removal {
+                            pcb_core::IslandRemoval::Always => false,
+                            pcb_core::IslandRemoval::Never => true,
+                            pcb_core::IslandRemoval::MinArea(min) => area_nm2 >= min,
+                        };
+                        if permitted {
+                            severity = Severity::Warning;
+                            break;
+                        }
+                    }
+                }
+                let bbox = zpoly.bbox().unwrap_or_default();
+                let center = bbox.center();
+                let location = if zpoly.contains_point(center) {
+                    center
+                } else {
+                    zpoly.outer.vertices.first().copied().unwrap_or(center)
+                };
+                let label = format!("zone#{zone_idx}[{poly_idx}]({})", net.id);
+                let area_mm2 = area_nm2 as f64 / 1e12;
+                dead_violations.push((
+                    zone_idx,
+                    poly_idx,
+                    DrcViolation {
+                        severity,
+                        kind: ViolationKind::DeadCopperIsland {
+                            net: net.id,
+                            layer: zlayer,
+                            item: label.clone(),
+                            area_nm2,
+                        },
+                        location,
+                        message: format!(
+                            "{label} on {zlayer} is dead copper ({area_mm2:.3} mm^2, no path to any same-net pad)"
+                        ),
+                    },
+                ));
+            }
+        }
+
+        if pads.len() < 2 {
+            continue;
         }
 
         let comp_count = comp_roots.len();
@@ -1091,7 +1166,11 @@ fn brute_force_check_connectivity(
             missing_links,
         });
     }
-    results
+    dead_violations.sort_unstable_by_key(|(zi, pi, _)| (*zi, *pi));
+    (
+        results,
+        dead_violations.into_iter().map(|(_, _, v)| v).collect(),
+    )
 }
 
 /// Independent unindexed brute-force DRC oracle (no `NetIndex`, no `AabbTree`,
@@ -1107,6 +1186,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         let label = format!("track#{ti}({})", track.net);
         if !valid_layers.contains(&track.layer) {
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::InvalidLayer {
                     layer: track.layer,
                     item: label.clone(),
@@ -1121,6 +1201,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         let min_width = board.effective_min_trace_width(track.net);
         if track.width < min_width {
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::TrackWidthTooSmall {
                     actual_nm: track.width.0,
                     required_nm: min_width.0,
@@ -1137,6 +1218,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         let req_edge = board.rules.edge_clearance.0;
         if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::BoardEdge {
                     actual_nm: copper_margin.round() as i64,
                     required_nm: req_edge,
@@ -1159,6 +1241,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let cp = segment_to_keepout_closest_nm(track.segment(), ko);
             if cp.distance_nm + CLEARANCE_EPS_NM < track.width.half_f64() {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Keepout {
                         layer: track.layer,
                         keepout: ko.name.clone(),
@@ -1179,6 +1262,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         let label = format!("via#{vi}({})", via.net);
         if !valid_layers.contains(&via.start_layer) || !valid_layers.contains(&via.end_layer) {
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::InvalidLayer {
                     layer: via.start_layer,
                     item: label.clone(),
@@ -1211,6 +1295,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 min_annular as f64 / 1e6
             );
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::ViaGeometry {
                     item: label.clone(),
                     reason: reason.clone(),
@@ -1237,6 +1322,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             };
             if let Some(reason) = span_reason {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::ViaGeometry {
                         item: label.clone(),
                         reason: reason.clone(),
@@ -1252,6 +1338,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         let req_edge = board.rules.edge_clearance.0;
         if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::BoardEdge {
                     actual_nm: copper_margin.round() as i64,
                     required_nm: req_edge,
@@ -1278,6 +1365,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 let cp = point_to_keepout_closest_nm(via.position, ko);
                 if cp.distance_nm + CLEARANCE_EPS_NM < via.diameter.half_f64() {
                     violations.push(DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::Keepout {
                             layer: shared_layer,
                             keepout: ko.name.clone(),
@@ -1305,6 +1393,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - ta.width.half_f64() - tb.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1340,6 +1429,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - track.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1375,6 +1465,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - track.width.half_f64() - via.diameter.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1411,6 +1502,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                         via.position.y.0.midpoint(pad.position.y.0),
                     );
                     violations.push(DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::DrillOverlap {
                             item_a: format!("via#{vi}({})", via.net),
                             item_b: format!("pad({})", pad.name),
@@ -1440,6 +1532,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                     let cp = point_to_pad_closest_nm(via.position, pad);
                     if cp.distance_nm + CLEARANCE_EPS_NM < via.diameter.half_f64() {
                         violations.push(DrcViolation {
+                severity: Severity::Error,
                             kind: ViolationKind::ViaInPad {
                                 layer: shared_layer,
                                 pad: pad.name.clone(),
@@ -1464,6 +1557,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 let actual = cp.distance_nm - via.diameter.half_f64();
                 if actual + CLEARANCE_EPS_NM < req {
                     violations.push(DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::Clearance {
                             actual_nm: actual.round() as i64,
                             required_nm: req.round() as i64,
@@ -1501,6 +1595,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                             via.position.y.0.midpoint(other.position.y.0),
                         );
                         violations.push(DrcViolation {
+                severity: Severity::Error,
                             kind: ViolationKind::DrillOverlap {
                                 item_a: format!("via#{vi}({})", via.net),
                                 item_b: format!("via#{vj}({})", other.net),
@@ -1533,6 +1628,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                         via.position.y.0 + (other.position.y.0 - via.position.y.0) / 2,
                     );
                     violations.push(DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::Clearance {
                             actual_nm: actual.round() as i64,
                             required_nm: req.round() as i64,
@@ -1564,9 +1660,10 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let loc = zone
                 .polygons
                 .iter()
-                .find_map(|p| p.vertices.first().copied())
+                .find_map(|p| p.outer.vertices.first().copied())
                 .unwrap_or_default();
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::InvalidLayer {
                     layer: zone.layer,
                     item: label.clone(),
@@ -1580,14 +1677,15 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             if !poly.is_valid() {
                 continue;
             }
-            valid_zone_polys.push((zi, pi, zone.net, zone.layer, zone.clearance, poly));
+            valid_zone_polys.push((zi, pi, zone.net, zone.layer, zone.clearance, &poly.outer));
             let label = format!("zone#{zi}[{pi}]({})", zone.net);
 
             // Board edge & cutout clearance
-            let margin = polygon_to_board_margin_closest_nm(poly, board);
+            let margin = polygon_to_board_margin_closest_nm(&poly.outer, board);
             let req_edge = board.rules.edge_clearance.0;
             if margin.margin_nm + CLEARANCE_EPS_NM < req_edge as f64 {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::BoardEdge {
                         actual_nm: margin.margin_nm.round() as i64,
                         required_nm: req_edge,
@@ -1612,8 +1710,11 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 if !restricted || !ko.layers.contains(zone.layer) {
                     continue;
                 }
-                if let Some(hit_pt) = polygon_overlaps_keepout_nm(poly, ko, ZONE_KEEPOUT_EPS_NM) {
+                if let Some(hit_pt) =
+                    polygon_overlaps_keepout_nm(&poly.outer, ko, ZONE_KEEPOUT_EPS_NM)
+                {
                     violations.push(DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::Keepout {
                             layer: zone.layer,
                             keepout: ko.name.clone(),
@@ -1642,6 +1743,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - track.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1677,6 +1779,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm;
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1712,6 +1815,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - via.diameter.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1752,6 +1856,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             if actual + CLEARANCE_EPS_NM < req {
                 let label_b = format!("zone#{zi_b}[{pi_b}]({net_b})");
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1771,8 +1876,8 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         }
     }
 
-    // 8. Connectivity
-    let conn = brute_force_check_connectivity(board, solution);
+    // 8. Connectivity & Dead Copper
+    let (conn, dead_violations) = brute_force_check_connectivity(board, solution);
     let mut ratsnest = Vec::new();
     let mut routed_nets = 0usize;
     let total_nets = conn.len();
@@ -1786,6 +1891,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 ratsnest.push((nc.net, p1, p2));
             }
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::UnconnectedNet {
                     net: nc.net,
                     net_name: nc.net_name.clone(),
@@ -1799,20 +1905,56 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             });
         }
     }
+    violations.extend(dead_violations);
 
-    let total_wirelength_mm = solution
-        .tracks
+    let mut poured_nets = std::collections::HashSet::new();
+    for zo in &board.zones {
+        poured_nets.insert(zo.net);
+    }
+    for fz in &solution.zones {
+        if fz.kind == pcb_core::FilledZoneKind::Pour {
+            poured_nets.insert(fz.net);
+        }
+    }
+    let mut signal_wirelength_mm = 0.0;
+    let mut poured_net_wirelength_mm = 0.0;
+    for t in &solution.tracks {
+        let len_mm = t.length_nm() / 1_000_000.0;
+        if poured_nets.contains(&t.net) {
+            poured_net_wirelength_mm += len_mm;
+        } else {
+            signal_wirelength_mm += len_mm;
+        }
+    }
+    let total_wirelength_mm = signal_wirelength_mm + poured_net_wirelength_mm;
+    let stitching_via_count = classify_stitching_vias(board, solution)
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+    let signal_via_count = solution.vias.len().saturating_sub(stitching_via_count);
+    let dead_copper_islands = violations
         .iter()
-        .map(|t| t.length_nm() / 1_000_000.0)
-        .sum();
+        .filter(|v| matches!(v.kind, ViolationKind::DeadCopperIsland { .. }))
+        .count();
+    let drc_warnings = violations
+        .iter()
+        .filter(|v| v.severity == Severity::Warning)
+        .count();
 
     DrcReport {
         violations,
         ratsnest,
         metrics: RouteMetrics {
             total_wirelength_mm,
+            signal_wirelength_mm,
+            poured_net_wirelength_mm,
             track_count: solution.tracks.len(),
             via_count: solution.vias.len(),
+            signal_via_count,
+            stitching_via_count,
+            zone_count: solution.zones.len(),
+            dead_copper_islands,
+            drc_warnings,
             routed_nets,
             total_nets,
         },
@@ -2285,6 +2427,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(NetId(0)),
             drill: None,
+            zone_connect: None,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(2),
@@ -2297,6 +2440,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(NetId(0)),
             drill: None,
+            zone_connect: None,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(3),
@@ -2310,6 +2454,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(NetId(7)),
             drill: None,
+            zone_connect: None,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(4),
@@ -2323,6 +2468,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(NetId(7)),
             drill: None,
+            zone_connect: None,
         },
     ];
 
@@ -2495,9 +2641,9 @@ fn oracle_parity_on_64_plus_vertex_keyhole_seam_zone_connectivity() {
             kind: pcb_core::FilledZoneKind::Pour,
             clearance: None,
             polygons: vec![
-                keyhole_poly,
+                FilledPolygon::solid(keyhole_poly),
                 // Small < 64-vertex island exercising linear fallback alongside >= 64 BVH
-                Polygon::from_rect(Rect::from_mm(1.0, 1.0, 4.0, 4.0)),
+                FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(1.0, 1.0, 4.0, 4.0))),
             ],
         }],
     };
@@ -3018,11 +3164,11 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: Some(Nm::from_mm(0.5)),
                 polygons: vec![
-                    keyhole_flush_circ,
-                    pen_rect_island,
-                    clr_override_island,
-                    enclosing_cutout_island,
-                    degen_poly,
+                    FilledPolygon::solid(keyhole_flush_circ),
+                    FilledPolygon::solid(pen_rect_island),
+                    FilledPolygon::solid(clr_override_island),
+                    FilledPolygon::solid(enclosing_cutout_island),
+                    FilledPolygon::solid(degen_poly),
                 ],
             },
             // zone#1: VCC on BOTTOM with clearance=None, 0.35 mm away from zone#0[2] (x=5.8..9.0 -> x=5.0..5.45)
@@ -3032,7 +3178,9 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
                 layer: LayerId::BOTTOM,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(2.0, 21.5, 5.45, 23.5))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    2.0, 21.5, 5.45, 23.5,
+                )))],
             },
             // zone#2: invalid layer (must emit InvalidLayer "zone#2(N2)" and be excluded from geometric checks)
             FilledZone {
@@ -3040,7 +3188,9 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
                 layer: LayerId(99),
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(0.0, 0.0, 60.0, 40.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    0.0, 0.0, 60.0, 40.0,
+                )))],
             },
         ],
     };
@@ -3197,14 +3347,17 @@ fn indexed_zone_helpers_catch_keepouts_board_edge_and_clearances() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![big_circle, edge_circle],
+                polygons: vec![
+                    FilledPolygon::solid(big_circle),
+                    FilledPolygon::solid(edge_circle),
+                ],
             },
             FilledZone {
                 net: n2,
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![foreign_circle],
+                polygons: vec![FilledPolygon::solid(foreign_circle)],
             },
         ],
     };
@@ -3370,14 +3523,18 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 8.0, 13.0, 12.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 8.0, 13.0, 12.0,
+                )))],
             },
             FilledZone {
                 net: n_overlap,
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(11.0, 8.0, 20.0, 12.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    11.0, 8.0, 20.0, 12.0,
+                )))],
             },
             // Net 2: teardrop triangle ending 8 nm from pour (<= 10 nm CONTACT_EPS_NM).
             FilledZone {
@@ -3385,21 +3542,21 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::new(vec![
+                polygons: vec![FilledPolygon::solid(Polygon::new(vec![
                     Point::mm(4.5, 24.0),
                     Point::nm(10_000_000, 25_000_000),
                     Point::mm(4.5, 26.0),
-                ])],
+                ]))],
             },
             FilledZone {
                 net: n_teardrop,
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect {
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect {
                     min: Point::nm(10_000_008, 23_000_000),
                     max: Point::mm(20.0, 27.0),
-                })],
+                }))],
             },
             // Net 3: single FilledZone with two overlapping island polygons.
             FilledZone {
@@ -3408,8 +3565,8 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
                 polygons: vec![
-                    Polygon::from_rect(Rect::from_mm(4.0, 38.0, 13.0, 42.0)),
-                    Polygon::from_rect(Rect::from_mm(12.0, 38.0, 20.0, 42.0)),
+                    FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(4.0, 38.0, 13.0, 42.0))),
+                    FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(12.0, 38.0, 20.0, 42.0))),
                 ],
             },
             // Net 4: 82-vertex keyhole-seam annulus + isolated island inside its void.
@@ -3418,7 +3575,10 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![keyhole_annulus, void_island],
+                polygons: vec![
+                    FilledPolygon::solid(keyhole_annulus),
+                    FilledPolygon::solid(void_island),
+                ],
             },
             // Net 5: overlapping xy regions on different layers (TOP vs BOTTOM).
             FilledZone {
@@ -3426,14 +3586,18 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
                 layer: LayerId::TOP,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 78.0, 14.0, 82.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 78.0, 14.0, 82.0,
+                )))],
             },
             FilledZone {
                 net: n_diff_layer,
                 layer: LayerId::BOTTOM,
                 kind: pcb_core::FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(10.0, 78.0, 20.0, 82.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    10.0, 78.0, 20.0, 82.0,
+                )))],
             },
         ],
     };
@@ -3446,7 +3610,7 @@ fn zone_to_zone_electrical_contact_and_keyhole_seam_void_oracle_parity() {
     );
 
     let conn = pcb_drc::connectivity::check_connectivity(&board, &sol);
-    let expected_conn = brute_force_check_connectivity(&board, &sol);
+    let (expected_conn, _) = brute_force_check_connectivity(&board, &sol);
     assert_eq!(conn.len(), expected_conn.len());
     for (got, exp) in conn.iter().zip(&expected_conn) {
         assert_eq!(got.net, exp.net);
@@ -3578,7 +3742,9 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(8.0, 15.0, 12.0, 18.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    8.0, 15.0, 12.0, 18.0,
+                )))],
             },
             // Teardrop inside pour-only (allowed!)
             FilledZone {
@@ -3586,7 +3752,9 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(0),
                 kind: FilledZoneKind::Teardrop,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(8.0, 20.0, 12.0, 22.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    8.0, 20.0, 12.0, 22.0,
+                )))],
             },
             // Pour inside track-only (allowed!)
             FilledZone {
@@ -3594,7 +3762,9 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(25.0, 15.0, 29.0, 18.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    25.0, 15.0, 29.0, 18.0,
+                )))],
             },
             // Teardrop inside track-only (VIOLATION!)
             FilledZone {
@@ -3602,7 +3772,9 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(0),
                 kind: FilledZoneKind::Teardrop,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(25.0, 20.0, 29.0, 22.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    25.0, 20.0, 29.0, 22.0,
+                )))],
             },
             // Pour + Teardrop inside via-only on L1 (both allowed!)
             FilledZone {
@@ -3610,14 +3782,18 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 layer: LayerId(1),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(43.0, 15.0, 47.0, 18.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    43.0, 15.0, 47.0, 18.0,
+                )))],
             },
             FilledZone {
                 net: n1,
                 layer: LayerId(1),
                 kind: FilledZoneKind::Teardrop,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(43.0, 20.0, 47.0, 22.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    43.0, 20.0, 47.0, 22.0,
+                )))],
             },
         ],
     };
@@ -3712,7 +3888,9 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 9.0, 11.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 9.0, 11.0, 11.0,
+                )))],
             },
             // Zone 1 bridges Zone 0 and Zone 2 (touches neither pad)
             FilledZone {
@@ -3720,7 +3898,9 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(11.0, 9.0, 19.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    11.0, 9.0, 19.0, 11.0,
+                )))],
             },
             // Zone 2 touches P2
             FilledZone {
@@ -3728,7 +3908,9 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(19.0, 9.0, 26.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    19.0, 9.0, 26.0, 11.0,
+                )))],
             },
         ],
     };
@@ -3770,28 +3952,36 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(4.0, 9.0, 12.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 9.0, 12.0, 11.0,
+                )))],
             },
             FilledZone {
                 net: m1,
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(12.0, 9.0, 20.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    12.0, 9.0, 20.0, 11.0,
+                )))],
             },
             FilledZone {
                 net: m1,
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(20.0, 9.0, 28.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    20.0, 9.0, 28.0, 11.0,
+                )))],
             },
             FilledZone {
                 net: m1,
                 layer: LayerId(0),
                 kind: FilledZoneKind::Pour,
                 clearance: None,
-                polygons: vec![Polygon::from_rect(Rect::from_mm(28.0, 9.0, 36.0, 11.0))],
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    28.0, 9.0, 36.0, 11.0,
+                )))],
             },
         ],
     };
@@ -3865,10 +4055,10 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(edge_margin, 20_000_000),
                         Point::nm(3_000_000, 22_000_000),
-                    ))],
+                    )))],
                 },
                 // Zone 1 (N1): bottom edge at 5_100_000 + gap -> gap from track on N2
                 FilledZone {
@@ -3876,10 +4066,10 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(6_000_000, 5_100_000 + gap),
                         Point::nm(8_000_000, 7_000_000),
-                    ))],
+                    )))],
                 },
                 // Zone 2 (N1): right edge at 14_500_000 - gap -> gap from pad P_N2
                 FilledZone {
@@ -3887,10 +4077,10 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(12_000_000, 9_500_000),
                         Point::nm(14_500_000 - gap, 10_500_000),
-                    ))],
+                    )))],
                 },
                 // Zone 3 (N1): top edge at 15_700_000 - gap -> gap from via on N2
                 FilledZone {
@@ -3898,10 +4088,10 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(9_000_000, 14_000_000),
                         Point::nm(11_000_000, 15_700_000 - gap),
-                    ))],
+                    )))],
                 },
                 // Zone 4 (N1) & Zone 5 (N2): separated by `gap`
                 FilledZone {
@@ -3909,20 +4099,20 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(20_000_000, 20_000_000),
                         Point::nm(22_000_000, 22_000_000),
-                    ))],
+                    )))],
                 },
                 FilledZone {
                     net: n2,
                     layer: LayerId(0),
                     kind: FilledZoneKind::Pour,
                     clearance: None,
-                    polygons: vec![Polygon::from_rect(Rect::new(
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
                         Point::nm(22_000_000 + gap, 20_000_000),
                         Point::nm(24_000_000, 22_000_000),
-                    ))],
+                    )))],
                 },
             ],
         };
@@ -3932,7 +4122,12 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
         let non_conn: Vec<_> = report
             .violations
             .iter()
-            .filter(|v| !matches!(v.kind, ViolationKind::UnconnectedNet { .. }))
+            .filter(|v| {
+                !matches!(
+                    v.kind,
+                    ViolationKind::UnconnectedNet { .. } | ViolationKind::DeadCopperIsland { .. }
+                )
+            })
             .collect();
         assert_eq!(
             non_conn.len(),
@@ -3980,7 +4175,9 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
             layer: LayerId(0),
             kind: FilledZoneKind::Pour,
             clearance: None,
-            polygons: vec![Polygon::from_rect(Rect::from_mm(2.0, 5.0, 5.0, 10.0))],
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                2.0, 5.0, 5.0, 10.0,
+            )))],
         }],
     };
     let rep0 = check_drc(&board0, &sol0);
@@ -4039,9 +4236,9 @@ fn empty_cutout_alongside_valid_cutout_preserves_zone_board_edge_checks() {
             kind: FilledZoneKind::Pour,
             clearance: None,
             polygons: vec![
-                island_clean.clone(),
-                island_near_b.clone(),
-                island_enclosing_a,
+                FilledPolygon::solid(island_clean.clone()),
+                FilledPolygon::solid(island_near_b.clone()),
+                FilledPolygon::solid(island_enclosing_a),
             ],
         }],
     };
@@ -4097,7 +4294,10 @@ fn empty_cutout_alongside_valid_cutout_preserves_zone_board_edge_checks() {
             layer: LayerId(0),
             kind: FilledZoneKind::Pour,
             clearance: None,
-            polygons: vec![island_clean, island_near_b],
+            polygons: vec![
+                FilledPolygon::solid(island_clean),
+                FilledPolygon::solid(island_near_b),
+            ],
         }],
     };
     let report_leading = check_drc(&board_leading, &sol_leading);
@@ -4287,4 +4487,866 @@ fn drc_enforces_floors_separately_from_targets_and_matches_oracle_for_tighter_ne
         via_geom_count, 2,
         "expected separate ViaGeometry violations for min_via_diameter and min_via_drill"
     );
+}
+
+#[test]
+fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitching_vias() {
+    use pcb_core::{
+        FilledZoneKind, IslandRemoval, Layer, LayerRole, Pad, PadId, PadShape, ZoneOutline,
+    };
+
+    // 4-layer board: F.Cu (Signal), In1.Cu (Power - GND plane), In2.Cu (Signal), B.Cu (Signal)
+    let mut b = Board::builder("poured_drc", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(4);
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+    let vcc = b.add_net("VCC"); // 0-pad net (must be skipped by DeadCopperIsland)
+
+    // P1: GND SMD pad on F.Cu at (5, 10)
+    b.add_smd_circle_pad(
+        "P1",
+        Point::mm(5.0, 10.0),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(gnd),
+    );
+    // P2: GND SMD pad on F.Cu at (20, 10) (connected via thermal spoke)
+    b.add_smd_circle_pad(
+        "P2",
+        Point::mm(20.0, 10.0),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(gnd),
+    );
+    // P3: SIG SMD pad on F.Cu at (12, 10) (inside an anti-pad hole of the F.Cu GND pour)
+    b.add_smd_circle_pad(
+        "P3",
+        Point::mm(12.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig),
+    );
+    // P4: SIG SMD pad on F.Cu at (12, 16)
+    b.add_smd_circle_pad(
+        "P4",
+        Point::mm(12.0, 16.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig),
+    );
+    let mut board = b.build();
+
+    // Mark In1.Cu as LayerRole::Power
+    board.layers[1] = Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power);
+
+    // Add an unflashed THT pad on GND (flashed only on F.Cu and B.Cu, NOT In1.Cu) at (25, 10).
+    let next_pad_id = PadId(board.pads.len() as u32);
+    board.pads.push(Pad {
+        id: next_pad_id,
+        name: "THT_UNFLASHED".into(),
+        position: Point::mm(25.0, 10.0),
+        shape: PadShape::Circle {
+            diameter: Nm::from_mm(1.6),
+        },
+        rotation_mdeg: 0,
+        layers: LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        net: Some(gnd),
+        drill: Some(Nm::from_mm(0.8)),
+        zone_connect: None,
+    });
+
+    // Zone outlines:
+    // - In1.Cu GND plane with IslandRemoval::Always
+    board.zones.push(ZoneOutline::new(
+        gnd,
+        LayerId(1),
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 29.0, 19.0)),
+        Nm::from_mm(0.3),
+    ));
+    // - F.Cu GND pour with IslandRemoval::Never (keeps dead islands as Warning)
+    let mut fcu_zo = ZoneOutline::new(
+        gnd,
+        LayerId(0),
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 29.0, 19.0)),
+        Nm::from_mm(0.3),
+    );
+    fcu_zo.island_removal = IslandRemoval::Never;
+    board.zones.push(fcu_zo);
+    // - B.Cu GND pour with IslandRemoval::MinArea(5 mm^2)
+    let mut bcu_zo = ZoneOutline::new(
+        gnd,
+        LayerId(3),
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 29.0, 19.0)),
+        Nm::from_mm(0.3),
+    );
+    bcu_zo.island_removal = IslandRemoval::MinArea(5_000_000_000_000u128);
+    board.zones.push(bcu_zo);
+
+    // 1. Thermal relief test: P2 at (20, 10) inside hole [18.5..21.5, 8.5..11.5] with NO spoke -> disconnected.
+    let fcu_pour_no_spoke = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 22.5, 14.0)),
+        vec![
+            // Anti-pad hole around SIG pad P3 (12, 10), diam 1.0mm -> 1.5mm clearance to [10..14]
+            Polygon::from_rect(Rect::from_mm(10.0, 8.0, 14.0, 12.0)),
+            // Thermal void completely isolating P2 (20, 10), diam 1.2mm
+            Polygon::from_rect(Rect::from_mm(18.5, 8.5, 21.5, 11.5)),
+        ],
+    );
+    // In1.Cu GND plane floods solidly over unflashed THT barrel at (25, 10) and P1/stitching via!
+    let in1_plane = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 28.0, 18.0)),
+        vec![],
+    );
+
+    let sol_no_spoke = RoutingSolution {
+        tracks: vec![
+            // SIG track connecting P3(12,10) -> P4(12,16) on F.Cu? Wait, P4 is at (12,16) outside F.Cu pour (top=14),
+            // route SIG on In1.Cu (Power layer!) to test LayerRoleViolation warning, or on F.Cu?
+            // Put SIG track on In2.Cu with vias? Let's put SIG on In2.Cu for clean signal, and a second test for In1.Cu.
+            Track {
+                net: sig,
+                layer: LayerId(0),
+                start: Point::mm(12.0, 10.0),
+                end: Point::mm(12.0, 11.0),
+                width: Nm::from_mm(0.25),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(2),
+                start: Point::mm(12.0, 11.0),
+                end: Point::mm(12.0, 16.0),
+                width: Nm::from_mm(0.25),
+            },
+            // Foreign track on Power layer In1.Cu -> advisory LayerRoleViolation Warning!
+            Track {
+                net: sig,
+                layer: LayerId(1),
+                start: Point::mm(12.0, 15.0),
+                end: Point::mm(12.0, 16.0),
+                width: Nm::from_mm(0.25),
+            },
+        ],
+        vias: vec![
+            // Signal via for SIG at (12, 11) (touches SIG track -> NOT stitching)
+            Via {
+                net: sig,
+                position: Point::mm(12.0, 11.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+            // Signal via for SIG at (12, 16) -> wait, P4 is at (12,16), put via at (12, 15) to avoid via-in-pad
+            Via {
+                net: sig,
+                position: Point::mm(12.0, 15.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+            // Stitching via for GND at (8, 5): touches NO track or pad, touches F.Cu & In1.Cu GND pours!
+            Via {
+                net: gnd,
+                position: Point::mm(8.0, 5.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+        ],
+        zones: vec![
+            FilledZone {
+                net: gnd,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![fcu_pour_no_spoke],
+            },
+            FilledZone {
+                net: gnd,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![in1_plane.clone()],
+            },
+            // 0-pad net VCC isolated pour -> must NOT emit DeadCopperIsland!
+            FilledZone {
+                net: vcc,
+                layer: LayerId(2),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    24.0, 3.0, 27.0, 6.0,
+                )))],
+            },
+        ],
+    };
+
+    let rep_no_spoke = check_drc(&board, &sol_no_spoke);
+    // P1 and THT_UNFLASHED are connected (via F.Cu pour -> stitching via -> In1.Cu plane -> unflashed THT barrel!),
+    // while P2 is isolated inside its thermal void -> 1 missing GND connection!
+    assert!(
+        rep_no_spoke.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::UnconnectedNet { net, missing_connections: 1, .. } if *net == gnd
+        )),
+        "P2 without thermal spoke must be unconnected, got: {:?}",
+        rep_no_spoke.violations
+    );
+    // 0-pad net VCC must not trigger DeadCopperIsland.
+    assert_eq!(rep_no_spoke.metrics.dead_copper_islands, 0);
+    // Foreign SIG track on In1.Cu Power layer triggers advisory LayerRoleViolation Warning.
+    assert!(
+        rep_no_spoke.violations.iter().any(|v| v.severity == Severity::Warning
+            && matches!(v.kind, ViolationKind::LayerRoleViolation { layer, net, .. } if layer == LayerId(1) && net == sig)),
+        "expected LayerRoleViolation warning on In1.Cu, got: {:?}",
+        rep_no_spoke.violations
+    );
+    // Stitching via classification: only via#2 (GND at 8,5) is a stitching via!
+    let stitch_flags = classify_stitching_vias(&board, &sol_no_spoke);
+    assert_eq!(stitch_flags, vec![false, false, true]);
+    assert_eq!(rep_no_spoke.metrics.stitching_via_count, 1);
+    assert_eq!(rep_no_spoke.metrics.signal_via_count, 2);
+    assert_eq!(rep_no_spoke.metrics.via_count, 3);
+    assert_eq!(rep_no_spoke.metrics.zone_count, 3);
+
+    // 2. Now add a thermal relief spoke touching P2 (notch in the thermal hole on left side reaching x=19.4,
+    //    touching P2's left copper edge at x = 20.0 - 0.6 = 19.4), clear In1.Cu plane around SIG track/vias,
+    //    and add dead copper islands under Never (Warning) and MinArea (Error vs Warning).
+    let hole_with_spoke = Polygon::new(vec![
+        Point::mm(18.5, 8.5),
+        Point::mm(21.5, 8.5),
+        Point::mm(21.5, 11.5),
+        Point::mm(18.5, 11.5),
+        Point::mm(18.5, 10.2),
+        Point::mm(19.4, 10.2), // thermal spoke reaches P2 copper edge!
+        Point::mm(19.4, 9.8),
+        Point::mm(18.5, 9.8),
+    ]);
+    let fcu_pour_spoked = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 22.5, 14.0)),
+        vec![
+            Polygon::from_rect(Rect::from_mm(10.0, 8.0, 14.0, 12.0)),
+            hole_with_spoke,
+        ],
+    );
+    let in1_plane_cleared = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 28.0, 18.0)),
+        vec![Polygon::from_rect(Rect::from_mm(10.0, 9.0, 14.0, 17.0))],
+    );
+    // Dead copper island on F.Cu (under IslandRemoval::Never -> Warning!)
+    let dead_fcu_warn =
+        FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(2.0, 15.0, 4.0, 17.0)));
+    // Dead copper island on B.Cu (area = 6 mm^2 >= MinArea 5 mm^2 -> Warning!)
+    let dead_bcu_large_warn =
+        FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(2.0, 2.0, 5.0, 4.0)));
+    // Dead copper island on B.Cu (area = 2 mm^2 < MinArea 5 mm^2 -> Error!)
+    let dead_bcu_small_err =
+        FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(15.0, 2.0, 17.0, 3.0)));
+
+    let sol_spoked = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: sig,
+                layer: LayerId(0),
+                start: Point::mm(12.0, 10.0),
+                end: Point::mm(12.0, 11.0),
+                width: Nm::from_mm(0.25),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(2),
+                start: Point::mm(12.0, 11.0),
+                end: Point::mm(12.0, 15.0),
+                width: Nm::from_mm(0.25),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(0),
+                start: Point::mm(12.0, 15.0),
+                end: Point::mm(12.0, 16.0),
+                width: Nm::from_mm(0.25),
+            },
+            // Foreign track on In1.Cu Power layer -> Warning
+            Track {
+                net: sig,
+                layer: LayerId(1),
+                start: Point::mm(12.0, 12.0),
+                end: Point::mm(12.0, 14.0),
+                width: Nm::from_mm(0.25),
+            },
+        ],
+        vias: sol_no_spoke.vias.clone(),
+        zones: vec![
+            FilledZone {
+                net: gnd,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![fcu_pour_spoked, dead_fcu_warn],
+            },
+            FilledZone {
+                net: gnd,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![in1_plane_cleared],
+            },
+            FilledZone {
+                net: gnd,
+                layer: LayerId(3),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![dead_bcu_large_warn, dead_bcu_small_err],
+            },
+        ],
+    };
+
+    let rep = check_drc(&board, &sol_spoked);
+    // Both nets (GND and SIG) are now 100% electrically connected!
+    assert_eq!(rep.metrics.routed_nets, 2);
+    assert_eq!(rep.metrics.total_nets, 2);
+    // Exactly 1 Error (dead_bcu_small_err < 5mm^2) and 3 Warnings (LayerRoleViolation, dead_fcu_warn, dead_bcu_large_warn).
+    assert_eq!(rep.error_count(), 1, "violations: {:?}", rep.violations);
+    assert_eq!(rep.warning_count(), 3, "violations: {:?}", rep.violations);
+    assert!(!rep.is_clean());
+    assert_eq!(rep.metrics.dead_copper_islands, 3);
+    assert_eq!(rep.metrics.drc_warnings, 3);
+    assert!((rep.metrics.signal_wirelength_mm - 8.0).abs() < 1e-6);
+    assert!((rep.metrics.poured_net_wirelength_mm - 0.0).abs() < 1e-6);
+
+    // 3. Removing the small B.Cu dead island leaves 0 Errors and 3 Warnings -> is_clean() == true!
+    let mut sol_warn_only = sol_spoked.clone();
+    sol_warn_only.zones[2].polygons.pop();
+    let rep_clean = check_drc(&board, &sol_warn_only);
+    assert!(
+        rep_clean.is_clean(),
+        "violations: {:?}",
+        rep_clean.violations
+    );
+    assert_eq!(rep_clean.error_count(), 0);
+    assert_eq!(rep_clean.warning_count(), 3);
+    assert_eq!(rep_clean.metrics.dead_copper_islands, 2);
+}
+
+#[test]
+fn power_layer_role_violation_edge_cases() {
+    use pcb_core::{DesignRules, FilledZoneKind, Layer, LayerRole, ZoneOutline};
+
+    // 1. Single-layer board whose only layer has LayerRole::Power must still emit LayerRoleViolation.
+    let mut b1 = Board::builder("single_power_layer", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .rules(DesignRules::default());
+    let n1 = b1.add_net("SIG");
+    let mut board1 = b1.build();
+    board1.layers = vec![Layer {
+        id: LayerId(0),
+        name: "PWR".to_string(),
+        role: LayerRole::Power,
+    }];
+    let sol1 = RoutingSolution {
+        tracks: vec![Track {
+            net: n1,
+            layer: LayerId(0),
+            start: Point::mm(4.0, 10.0),
+            end: Point::mm(16.0, 10.0),
+            width: Nm::from_mm(0.25),
+        }],
+        vias: vec![],
+        zones: vec![],
+    };
+    let rep1 = check_drc(&board1, &sol1);
+    assert!(
+        rep1.violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::LayerRoleViolation { .. })),
+        "single power-layer board must flag non-poured track: {:?}",
+        rep1.violations
+    );
+
+    // 2. board.zones outline ONLY (no solution.zones pour) on a Power layer suppresses
+    //    LayerRoleViolation, and a board.zones outline on an invalid layer ID is safely ignored.
+    let mut b2 = Board::builder(
+        "board_zone_power_layer",
+        Rect::from_mm(0.0, 0.0, 20.0, 20.0),
+    )
+    .rules(DesignRules::default());
+    let gnd = b2.add_net("GND");
+    let aux = b2.add_net("AUX");
+    let mut board2 = b2.build();
+    board2.layers = vec![
+        Layer {
+            id: LayerId(0),
+            name: "F.Cu".to_string(),
+            role: LayerRole::Signal,
+        },
+        Layer {
+            id: LayerId(2),
+            name: "In2.Cu".to_string(),
+            role: LayerRole::Power,
+        },
+    ];
+    board2.zones.push(ZoneOutline::new(
+        gnd,
+        LayerId(2),
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 18.0, 18.0)),
+        ZoneOutline::DEFAULT_CLEARANCE,
+    ));
+    board2.zones.push(ZoneOutline::new(
+        aux,
+        LayerId(1), // non-existent layer ID (INVALID_LAYER_SLOT)
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 18.0, 18.0)),
+        ZoneOutline::DEFAULT_CLEARANCE,
+    ));
+    let sol2 = RoutingSolution {
+        tracks: vec![Track {
+            net: gnd,
+            layer: LayerId(2),
+            start: Point::mm(4.0, 10.0),
+            end: Point::mm(16.0, 10.0),
+            width: Nm::from_mm(0.25),
+        }],
+        vias: vec![],
+        zones: vec![],
+    };
+    let rep2 = check_drc(&board2, &sol2);
+    assert!(
+        !rep2
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::LayerRoleViolation { .. })),
+        "board.zones outline on power layer should suppress LayerRoleViolation: {:?}",
+        rep2.violations
+    );
+
+    // 3. solution.zones Pour ONLY (no board.zones outline) suppresses LayerRoleViolation,
+    //    CustomCopper does NOT suppress it, and a Pour on an invalid layer ID is safely ignored.
+    let mut b3 = Board::builder("sol_zone_power_layer", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .rules(DesignRules::default());
+    let pwr = b3.add_net("PWR");
+    let custom = b3.add_net("CUSTOM");
+    let orphan = b3.add_net("ORPHAN");
+    let mut board3 = b3.build();
+    board3.layers = vec![
+        Layer {
+            id: LayerId(0),
+            name: "F.Cu".to_string(),
+            role: LayerRole::Signal,
+        },
+        Layer {
+            id: LayerId(2),
+            name: "In2.Cu".to_string(),
+            role: LayerRole::Power,
+        },
+    ];
+    let sol3 = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: pwr,
+                layer: LayerId(2),
+                start: Point::mm(4.0, 6.0),
+                end: Point::mm(16.0, 6.0),
+                width: Nm::from_mm(0.25),
+            },
+            Track {
+                net: custom,
+                layer: LayerId(2),
+                start: Point::mm(4.0, 14.0),
+                end: Point::mm(16.0, 14.0),
+                width: Nm::from_mm(0.25),
+            },
+        ],
+        vias: vec![],
+        zones: vec![
+            FilledZone {
+                net: pwr,
+                layer: LayerId(2),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    2.0, 2.0, 18.0, 10.0,
+                )))],
+            },
+            FilledZone {
+                net: custom,
+                layer: LayerId(2),
+                kind: FilledZoneKind::Teardrop,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    2.0, 12.0, 18.0, 18.0,
+                )))],
+            },
+            FilledZone {
+                net: orphan,
+                layer: LayerId(1), // non-existent layer ID (INVALID_LAYER_SLOT)
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    2.0, 2.0, 6.0, 6.0,
+                )))],
+            },
+        ],
+    };
+    let rep3 = check_drc(&board3, &sol3);
+    let role_nets: Vec<NetId> = rep3
+        .violations
+        .iter()
+        .filter_map(|v| match v.kind {
+            ViolationKind::LayerRoleViolation { net, .. } => Some(net),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        role_nets,
+        vec![custom],
+        "expected LayerRoleViolation only for CustomCopper net, got: {:?}",
+        rep3.violations
+    );
+}
+
+#[test]
+fn unflashed_tht_drill_and_track_edge_contact_with_zone_pour() {
+    use pcb_core::{DesignRules, FilledZoneKind, Pad, PadId, PadShape};
+    use pcb_drc::connectivity::check_connectivity;
+
+    // 1. Unflashed THT pad drill barrel edge contact on inner layer L1 (pad flashed only on L0 & L2).
+    let mut b_tht = Board::builder("tht_barrel_zone", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .layers(3)
+        .rules(DesignRules::default());
+    let n1 = b_tht.add_net("N1");
+    b_tht.add_smd_circle_pad(
+        "P2",
+        Point::mm(15.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId(1),
+        Some(n1),
+    );
+    let mut board_tht = b_tht.build();
+    board_tht.pads.push(Pad {
+        id: PadId(1),
+        name: "P1".to_string(),
+        position: Point::nm(5_000_000, 10_000_000),
+        shape: PadShape::Circle {
+            diameter: Nm(1_000_000), // radius 500_000 nm
+        },
+        rotation_mdeg: 0,
+        layers: LayerSet::Some(vec![LayerId(0), LayerId(2)]), // unflashed on LayerId(1)
+        drill: Some(Nm(400_000)),                             // drill radius 200_000 nm
+        net: Some(n1),
+        zone_connect: None,
+    });
+
+    for (delta_nm, expect_connected) in [(5_i64, true), (100_i64, false)] {
+        let sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
+                    Point::nm(5_000_000 + 200_000 + delta_nm, 8_000_000),
+                    Point::nm(16_000_000, 12_000_000),
+                )))],
+            }],
+        };
+        let conn = check_connectivity(&board_tht, &sol);
+        assert_eq!(conn.len(), 1);
+        assert_eq!(
+            conn[0].is_connected(),
+            expect_connected,
+            "unflashed THT drill barrel contact failed for delta_nm={delta_nm}"
+        );
+    }
+
+    // 2. Track with both endpoints outside pour, touching pour edge within/outside CONTACT_EPS_NM (10 nm).
+    let mut b_trk = Board::builder("track_edge_zone", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .layers(2)
+        .rules(DesignRules::default());
+    let nt = b_trk.add_net("NT");
+    b_trk.add_smd_circle_pad(
+        "A",
+        Point::nm(5_000_000, 5_000_000),
+        Nm(200_000),
+        LayerId(0),
+        Some(nt),
+    );
+    b_trk.add_smd_circle_pad(
+        "B",
+        Point::nm(15_000_000, 10_000_000),
+        Nm(1_000_000),
+        LayerId(0),
+        Some(nt),
+    );
+    let board_trk = b_trk.build();
+
+    // Track width = 200_000 nm (half = 100_000 nm). At delta=5nm -> dist=100_005 <= 100_010 (connected).
+    // At delta=11nm -> edge is inside track_bbox (reaches +100_011), dist=100_011 > 100_010 (disconnected).
+    for (delta_nm, expect_connected) in [(5_i64, true), (11_i64, false)] {
+        let sol = RoutingSolution {
+            tracks: vec![Track {
+                net: nt,
+                layer: LayerId(0),
+                start: Point::nm(5_000_000, 5_000_000),
+                end: Point::nm(5_000_000, 12_000_000),
+                width: Nm(200_000),
+            }],
+            vias: vec![],
+            zones: vec![FilledZone {
+                net: nt,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
+                    Point::nm(5_000_000 + 100_000 + delta_nm, 8_000_000),
+                    Point::nm(16_000_000, 12_000_000),
+                )))],
+            }],
+        };
+        let conn = check_connectivity(&board_trk, &sol);
+        assert_eq!(conn.len(), 1);
+        assert_eq!(
+            conn[0].is_connected(),
+            expect_connected,
+            "track edge contact with zone failed for delta_nm={delta_nm}"
+        );
+    }
+
+    // Diagonal track whose AABB strictly encloses a nearby zone corner at ~707_107 nm (> half_w + eps = 100_010,
+    // but < half_w * eps = 1_000_000) must NOT report contact with the zone covering Pad B.
+    let sol_diag = RoutingSolution {
+        tracks: vec![Track {
+            net: nt,
+            layer: LayerId(0),
+            start: Point::nm(5_000_000, 5_000_000),
+            end: Point::nm(7_000_000, 3_000_000),
+            width: Nm(200_000),
+        }],
+        vias: vec![],
+        zones: vec![FilledZone {
+            net: nt,
+            layer: LayerId(0),
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::new(
+                Point::nm(6_500_000, 4_500_000),
+                Point::nm(16_000_000, 11_000_000),
+            )))],
+        }],
+    };
+    let conn_diag = check_connectivity(&board_trk, &sol_diag);
+    assert_eq!(conn_diag.len(), 1);
+    assert!(
+        !conn_diag[0].is_connected(),
+        "diagonal track strictly separated from zone inside its AABB must not connect"
+    );
+}
+
+#[test]
+fn standalone_connectivity_multi_feature_bridges() {
+    use pcb_core::{DesignRules, FilledZoneKind};
+    use pcb_drc::connectivity::check_connectivity;
+
+    // 1. Multi-track + multi-zone bridge: Pad A (0) <-> Track 0 (2) & Zone 0 (4),
+    //    Track 0 (2) <-> Track 1 (3), Pad B (1) <-> Zone 1 (5), and Track 1 (3) <-> Zone 1 (5).
+    //    Verifies UnionFind index offsets (t_off + i, z_off + zi) in Track <-> Zone loop.
+    let mut b2 = Board::builder("multi_track_zone_uf", Rect::from_mm(0.0, 0.0, 25.0, 20.0))
+        .layers(2)
+        .rules(DesignRules::default());
+    let n2 = b2.add_net("N2");
+    b2.add_smd_circle_pad(
+        "A",
+        Point::mm(3.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(n2),
+    );
+    b2.add_smd_circle_pad(
+        "B",
+        Point::mm(20.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(n2),
+    );
+    let board2 = b2.build();
+    let sol2 = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: n2,
+                layer: LayerId(0),
+                start: Point::mm(3.0, 5.0),
+                end: Point::mm(8.0, 5.0),
+                width: Nm::from_mm(0.25),
+            },
+            Track {
+                net: n2,
+                layer: LayerId(0),
+                start: Point::mm(8.0, 5.0),
+                end: Point::mm(14.0, 5.0),
+                width: Nm::from_mm(0.25),
+            },
+        ],
+        vias: vec![],
+        zones: vec![
+            FilledZone {
+                net: n2,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    2.0, 3.0, 5.0, 7.0,
+                )))],
+            },
+            FilledZone {
+                net: n2,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    13.0, 3.0, 22.0, 7.0,
+                )))],
+            },
+        ],
+    };
+    let conn2 = check_connectivity(&board2, &sol2);
+    assert_eq!(conn2.len(), 1);
+    assert!(
+        conn2[0].is_connected(),
+        "multi-track multi-zone bridge must connect Pad A and Pad B"
+    );
+
+    // 3. Multi-via + zone bridge: Pad A (0) <-> Via 0 (2) <-> Via 1 (3) <-> Zone 0 (4) <-> Pad B (1).
+    //    Verifies UnionFind index offset (v_off + i) in Via <-> Zone loop.
+    let mut b3 = Board::builder("multi_via_zone_uf", Rect::from_mm(0.0, 0.0, 25.0, 20.0))
+        .layers(2)
+        .rules(DesignRules::default());
+    let n3 = b3.add_net("N3");
+    b3.add_smd_circle_pad(
+        "A",
+        Point::mm(3.0, 5.0),
+        Nm::from_mm(0.5),
+        LayerId(0),
+        Some(n3),
+    );
+    b3.add_smd_circle_pad(
+        "B",
+        Point::mm(20.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId(1),
+        Some(n3),
+    );
+    let board3 = b3.build();
+    let sol3 = RoutingSolution {
+        tracks: vec![],
+        vias: vec![
+            Via {
+                net: n3,
+                position: Point::mm(3.0, 5.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            },
+            Via {
+                net: n3,
+                position: Point::mm(3.5, 5.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            },
+        ],
+        zones: vec![FilledZone {
+            net: n3,
+            layer: LayerId(1),
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                3.4, 3.0, 22.0, 7.0,
+            )))],
+        }],
+    };
+    let conn3 = check_connectivity(&board3, &sol3);
+    assert_eq!(conn3.len(), 1);
+    assert!(
+        conn3[0].is_connected(),
+        "multi-via zone bridge must connect Pad A and Pad B"
+    );
+}
+
+#[test]
+fn classify_stitching_vias_rejects_invalid_end_layer_and_custom_copper() {
+    use pcb_core::{DesignRules, FilledZoneKind};
+
+    let mut b = Board::builder("stitch_edge_cases", Rect::from_mm(0.0, 0.0, 25.0, 20.0))
+        .layers(3)
+        .rules(DesignRules::default());
+    let gnd = b.add_net("GND");
+    let board = b.build();
+
+    let sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![
+            // Via 0: valid start_layer L0, INVALID end_layer L99 -> must NOT be stitching
+            Via {
+                net: gnd,
+                position: Point::mm(4.0, 5.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(99),
+            },
+            // Via 1: valid span L0..=L2, touches L0 Pour + L1 CustomCopper (not L2 Pour) -> must NOT be stitching
+            Via {
+                net: gnd,
+                position: Point::mm(16.0, 5.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(2),
+            },
+            // Via 2: valid span L0..=L2, touches L0 Pour + L2 Pour -> MUST be stitching
+            Via {
+                net: gnd,
+                position: Point::mm(7.0, 5.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(2),
+            },
+        ],
+        zones: vec![
+            FilledZone {
+                net: gnd,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![
+                    FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(2.0, 2.0, 10.0, 10.0))),
+                    FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(13.0, 2.0, 20.0, 10.0))),
+                ],
+            },
+            FilledZone {
+                net: gnd,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Teardrop,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    13.0, 2.0, 20.0, 10.0,
+                )))],
+            },
+            FilledZone {
+                net: gnd,
+                layer: LayerId(2),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    2.0, 2.0, 10.0, 10.0,
+                )))],
+            },
+        ],
+    };
+
+    let flags = classify_stitching_vias(&board, &sol);
+    assert_eq!(flags, vec![false, false, true]);
 }

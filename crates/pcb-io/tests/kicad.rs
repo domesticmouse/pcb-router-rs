@@ -1220,3 +1220,502 @@ fn kicad_pro_edge_cases_min_via_diam_without_drill_named_only_and_annular_overri
         Some(Nm::from_mm(0.05))
     );
 }
+
+#[test]
+fn parses_layer_roles_zone_pour_rules_and_pad_zone_connect_overrides() {
+    use pcb_core::{IslandRemoval, LayerRole, PadConnection, ZoneOutline};
+
+    let src = r#"(kicad_pcb
+      (version 20260206)
+      (generator "pcbnew")
+      (layers
+        (0 "F.Cu" signal)
+        (4 "In1.Cu" power)
+        (6 "In2.Cu" mixed)
+        (2 "B.Cu" jumper)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (footprint "Test:U1"
+        (at 6 10)
+        (property "Reference" "U1")
+        (zone_connect 2)
+        (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "GND"))
+        (pad "2" thru_hole circle (at 2 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "GND") (zone_connect 1))
+        (pad "3" smd circle (at 4 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (zone_connect -1))
+        (pad "4" smd circle (at 6 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (zone_connect 0))
+        (pad "5" thru_hole circle (at 8 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "GND") (zone_connect 3))
+        (pad "" np_thru_hole circle (at 10 0) (size 2.0 2.0) (drill 2.0) (layers "*.Cu"))
+      )
+      (footprint "Test:U2"
+        (at 22 10)
+        (property "Reference" "U2")
+        (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "VCC"))
+        (pad "2" smd circle (at 2 0) (size 1.0 1.0) (layers "F.Cu") (net "VCC") (zone_connect 2))
+      )
+      (zone
+        (net "GND")
+        (layer "In1.Cu")
+        (priority 3)
+        (connect_pads yes (clearance 0.25))
+        (min_thickness 0.2)
+        (fill yes
+          (thermal_gap 0.18)
+          (thermal_bridge_width 0.22)
+          (island_removal_mode 2)
+          (island_area_min 12.5)
+        )
+        (polygon (pts (xy 1 1) (xy 29 1) (xy 29 19) (xy 1 19)))
+        (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 29 1) (xy 29 19) (xy 1 19)))
+      )
+      (zone
+        (net "VCC")
+        (layer "In2.Cu")
+        (connect_pads thru_hole_only (clearance 0.3))
+        (fill yes (island_removal_mode 1))
+        (polygon (pts (xy 2 2) (xy 28 2) (xy 28 18) (xy 2 18)))
+      )
+      (zone
+        (net "GND")
+        (layer "F.Cu")
+        (connect_pads no)
+        (polygon (pts (xy 2 2) (xy 10 2) (xy 10 10) (xy 2 10)))
+      )
+      (zone
+        (net "GND")
+        (layer "B.Cu")
+        (polygon (pts (xy 2 2) (xy 10 2) (xy 10 10) (xy 2 10)))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+        .expect("should parse layer roles, zone rules, and pad overrides");
+    assert_eq!(loaded.board.validate(), Ok(()));
+
+    // Layer roles preserved in stackup order.
+    let roles: Vec<(&str, LayerRole)> = loaded
+        .board
+        .layers
+        .iter()
+        .map(|l| (l.name.as_str(), l.role))
+        .collect();
+    assert_eq!(
+        roles,
+        vec![
+            ("F.Cu", LayerRole::Signal),
+            ("In1.Cu", LayerRole::Power),
+            ("In2.Cu", LayerRole::Mixed),
+            ("B.Cu", LayerRole::Jumper),
+        ]
+    );
+
+    // Pad zone_connect overrides flattened (pad overrides footprint; -1 inherits footprint; NPTH stays None).
+    let pad_zc = |name: &str| {
+        loaded
+            .board
+            .pads
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing pad {name}"))
+            .zone_connect
+    };
+    assert_eq!(pad_zc("U1.1"), Some(PadConnection::Solid)); // inherited from U1 (zone_connect 2)
+    assert_eq!(pad_zc("U1.2"), Some(PadConnection::Thermal)); // pad override 1 beats footprint 2
+    assert_eq!(pad_zc("U1.3"), Some(PadConnection::Solid)); // pad -1 inherits footprint 2
+    assert_eq!(pad_zc("U1.4"), Some(PadConnection::None)); // pad override 0
+    assert_eq!(pad_zc("U1.5"), Some(PadConnection::ThruHoleOnly)); // pad override 3
+    assert_eq!(pad_zc("U1.NPTH"), None); // NPTH has no copper connection
+    assert_eq!(pad_zc("U2.1"), None); // no footprint or pad override
+    assert_eq!(pad_zc("U2.2"), Some(PadConnection::Solid)); // pad override 2
+
+    // Zone 0 (In1.Cu): explicit priority, Solid, clearance, min_thickness, thermal, MinArea.
+    assert_eq!(loaded.board.zones.len(), 4);
+    let z0 = &loaded.board.zones[0];
+    assert_eq!(z0.layer, LayerId(1));
+    assert_eq!(z0.priority, 3);
+    assert_eq!(z0.pad_connection, PadConnection::Solid);
+    assert_eq!(z0.clearance, Nm::from_mm(0.25));
+    assert_eq!(z0.min_thickness, Nm::from_mm(0.2));
+    assert_eq!(z0.thermal_gap, Nm::from_mm(0.18));
+    assert_eq!(z0.thermal_bridge_width, Nm::from_mm(0.22));
+    assert_eq!(
+        z0.island_removal,
+        IslandRemoval::MinArea(12_500_000_000_000)
+    );
+
+    // Zone 1 (In2.Cu): ThruHoleOnly, IslandRemoval::Never, omitted thermal/min_thickness defaults.
+    let z1 = &loaded.board.zones[1];
+    assert_eq!(z1.layer, LayerId(2));
+    assert_eq!(z1.priority, 0);
+    assert_eq!(z1.pad_connection, PadConnection::ThruHoleOnly);
+    assert_eq!(z1.clearance, Nm::from_mm(0.3));
+    assert_eq!(z1.min_thickness, ZoneOutline::DEFAULT_MIN_THICKNESS);
+    assert_eq!(z1.thermal_gap, ZoneOutline::DEFAULT_THERMAL_GAP);
+    assert_eq!(
+        z1.thermal_bridge_width,
+        ZoneOutline::DEFAULT_THERMAL_BRIDGE_WIDTH
+    );
+    assert_eq!(z1.island_removal, IslandRemoval::Never);
+
+    // Zone 2 (F.Cu): connect_pads no with omitted clearance -> KiCad default 0.5 mm.
+    let z2 = &loaded.board.zones[2];
+    assert_eq!(z2.pad_connection, PadConnection::None);
+    assert_eq!(z2.clearance, ZoneOutline::DEFAULT_CLEARANCE);
+    assert_eq!(z2.island_removal, IslandRemoval::Always);
+
+    // Zone 3 (B.Cu): all pour rules omitted -> KiCad defaults.
+    let z3 = &loaded.board.zones[3];
+    assert_eq!(z3.pad_connection, PadConnection::Thermal);
+    assert_eq!(z3.clearance, ZoneOutline::DEFAULT_CLEARANCE);
+    assert_eq!(z3.min_thickness, ZoneOutline::DEFAULT_MIN_THICKNESS);
+    assert_eq!(z3.thermal_gap, ZoneOutline::DEFAULT_THERMAL_GAP);
+    assert_eq!(
+        z3.thermal_bridge_width,
+        ZoneOutline::DEFAULT_THERMAL_BRIDGE_WIDTH
+    );
+    assert_eq!(z3.island_removal, IslandRemoval::Always);
+
+    // Filled polygon loaded into `outer` with empty `holes`.
+    assert_eq!(loaded.reference.zones.len(), 1);
+    assert_eq!(loaded.reference.zones[0].polygons.len(), 1);
+    assert!(loaded.reference.zones[0].polygons[0].holes.is_empty());
+    assert!(
+        loaded.warnings.is_empty(),
+        "valid layers, pads, and zones should emit no warnings, got: {:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn warns_and_defaults_non_positive_zone_min_thickness_and_thermal_bridge_width() {
+    use pcb_core::ZoneOutline;
+
+    let src = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+      (zone
+        (net "GND")
+        (layer "F.Cu")
+        (min_thickness 0)
+        (fill yes (thermal_bridge_width 0))
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 11) (xy 1 11)))
+      )
+      (zone
+        (net "GND")
+        (layer "B.Cu")
+        (min_thickness -0.1)
+        (fill yes (thermal_bridge_width -0.2))
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 11) (xy 1 11)))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+        .expect("non-positive zone thicknesses must default with warnings");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert_eq!(loaded.board.zones.len(), 2);
+
+    for z in &loaded.board.zones {
+        assert_eq!(z.min_thickness, ZoneOutline::DEFAULT_MIN_THICKNESS);
+        assert_eq!(
+            z.thermal_bridge_width,
+            ZoneOutline::DEFAULT_THERMAL_BRIDGE_WIDTH
+        );
+    }
+
+    let mt_warnings = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("non-positive min_thickness"))
+        .count();
+    let tbw_warnings = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("non-positive thermal_bridge_width"))
+        .count();
+    assert_eq!(mt_warnings, 2, "warnings: {:?}", loaded.warnings);
+    assert_eq!(tbw_warnings, 2, "warnings: {:?}", loaded.warnings);
+}
+
+#[test]
+fn copper_layer_role_warnings_handle_unrecognized_and_omitted_roles() {
+    use pcb_core::LayerRole;
+
+    let src = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" bogus_role)
+        (2 "B.Cu")
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+        .expect("unrecognized and omitted copper layer roles must default to Signal");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert_eq!(loaded.board.layers.len(), 2);
+    assert_eq!(loaded.board.layers[0].name, "F.Cu");
+    assert_eq!(loaded.board.layers[0].role, LayerRole::Signal);
+    assert_eq!(loaded.board.layers[1].name, "B.Cu");
+    assert_eq!(loaded.board.layers[1].role, LayerRole::Signal);
+
+    let role_warnings: Vec<&String> = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("unrecognized role"))
+        .collect();
+    assert_eq!(role_warnings.len(), 1, "warnings: {:?}", loaded.warnings);
+    assert!(
+        role_warnings[0].contains("F.Cu") && role_warnings[0].contains("bogus_role"),
+        "unexpected warning: {}",
+        role_warnings[0]
+    );
+}
+
+#[test]
+fn pad_thermal_relief_override_warnings_cover_all_fields_and_cap_at_16() {
+    // 1. Individual thermal_bridge_angle and thermal_bridge_width overrides each warn,
+    //    while a normal pad without overrides produces no warnings.
+    let single_src = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+      (footprint "Test:U1"
+        (at 5 6)
+        (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (thermal_bridge_angle 45))
+        (pad "2" smd circle (at 2 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (thermal_bridge_width 0.3))
+        (pad "3" smd circle (at 4 0) (size 1.0 1.0) (layers "F.Cu") (net "GND"))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(single_src, None, &KicadLoadOptions::default())
+        .expect("per-pad thermal overrides must warn, not fail");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert_eq!(loaded.warnings.len(), 2, "warnings: {:?}", loaded.warnings);
+    assert!(loaded.warnings[0].contains("U1.1"));
+    assert!(loaded.warnings[1].contains("U1.2"));
+
+    // 2. More than 16 pads with thermal overrides caps warnings at 16.
+    let mut pads = String::new();
+    for i in 1..=18 {
+        use std::fmt::Write;
+        let x = f64::from(i) * 2.0;
+        let _ = writeln!(
+            pads,
+            r#"        (pad "{i}" smd circle (at {x} 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (thermal_gap 0.3))"#
+        );
+    }
+    let cap_src = format!(
+        r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 50 12) (layer "Edge.Cuts"))
+      (footprint "Test:U1"
+        (at 2 6)
+        (property "Reference" "U1")
+{pads}      )
+    )"#
+    );
+
+    let loaded_cap = parse_kicad_pcb_str(&cap_src, None, &KicadLoadOptions::default())
+        .expect("many per-pad thermal overrides must cap warnings");
+    assert_eq!(loaded_cap.board.validate(), Ok(()));
+    assert_eq!(
+        loaded_cap.warnings.len(),
+        16,
+        "expected warnings capped at 16, got: {:?}",
+        loaded_cap.warnings
+    );
+}
+
+#[test]
+fn emits_parse_warnings_for_unsupported_kicad_zone_features_without_failing() {
+    let src = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+      (footprint "Test:U1"
+        (at 5 6)
+        (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "GND") (thermal_gap 0.3))
+      )
+      (zone
+        (net "GND")
+        (layer "B.Cu")
+        (hatch edge 0.5)
+        (connect_pads (clearance 0.2))
+        (fill yes
+          (mode hatch)
+          (smoothing fillet)
+          (radius 0.5)
+          (thermal_gap 0.2)
+          (thermal_bridge_width 0.25)
+        )
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 11) (xy 1 11)))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(src, None, &KicadLoadOptions::default())
+        .expect("unsupported zone features must warn, not fail");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported fill mode 'hatch'")),
+        "expected hatch fill mode warning, got: {:?}",
+        loaded.warnings
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported corner smoothing 'fillet'")),
+        "expected corner smoothing warning, got: {:?}",
+        loaded.warnings
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported per-pad thermal relief override")),
+        "expected per-pad thermal override warning, got: {:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn all_ten_kicad_fixtures_have_expected_layer_roles_zone_rules_and_pad_overrides() {
+    use pcb_core::{IslandRemoval, LayerRole, PadConnection};
+
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("fixtures")
+        .join("kicad");
+
+    // Expected metadata audited in docs/research/kicad-zone-and-layer-semantics.md §4.1.
+    let expected: &[(&str, usize, usize, usize)] = &[
+        // (filename, expected_layers, expected_zone_outlines, expected_solid_pad_overrides)
+        ("EnvelopeFollower.kicad_pcb", 2, 2, 0),
+        ("combined_unit.kicad_pcb", 4, 4, 8),
+        ("drum_sequencer.kicad_pcb", 2, 2, 5),
+        ("drum_sequencer_riser.kicad_pcb", 2, 2, 2),
+        ("fm_drum.kicad_pcb", 2, 2, 2),
+        ("hi_hat.kicad_pcb", 2, 2, 2),
+        ("kick_drum.kicad_pcb", 2, 2, 2),
+        ("output_mixer_2.kicad_pcb", 2, 2, 0),
+        ("sample_breakout.kicad_pcb", 2, 1, 0),
+        ("snare_drum.kicad_pcb", 2, 2, 2),
+    ];
+
+    for &(filename, exp_layers, exp_zones, exp_solid_overrides) in expected {
+        let path = fixtures_dir.join(filename);
+        let loaded = load_kicad_pcb_file(&path, &KicadLoadOptions::default())
+            .unwrap_or_else(|e| panic!("failed to load {filename}: {e}"));
+        loaded
+            .board
+            .validate()
+            .unwrap_or_else(|e| panic!("failed to validate {filename}: {e}"));
+
+        assert_eq!(loaded.board.layers.len(), exp_layers, "{filename} layers");
+        assert_eq!(loaded.board.zones.len(), exp_zones, "{filename} zones");
+
+        let solid_overrides = loaded
+            .board
+            .pads
+            .iter()
+            .filter(|p| p.zone_connect == Some(PadConnection::Solid))
+            .count();
+        assert_eq!(
+            solid_overrides, exp_solid_overrides,
+            "{filename} pad solid zone_connect override count"
+        );
+
+        // Every imported KiCad filled polygon preserves keyhole-seam compatibility (empty holes).
+        for fz in &loaded.reference.zones {
+            for poly in &fz.polygons {
+                assert!(poly.holes.is_empty(), "{filename} imported poly holes");
+            }
+        }
+
+        // Every pour zone across all 10 fixtures has priority 0 and IslandRemoval::Always.
+        for z in &loaded.board.zones {
+            assert_eq!(z.priority, 0, "{filename} zone priority");
+            assert_eq!(
+                z.island_removal,
+                IslandRemoval::Always,
+                "{filename} zone island_removal"
+            );
+            assert_eq!(z.clearance, Nm::from_mm(0.2), "{filename} zone clearance");
+        }
+
+        if filename == "combined_unit.kicad_pcb" {
+            let roles: Vec<(&str, LayerRole)> = loaded
+                .board
+                .layers
+                .iter()
+                .map(|l| (l.name.as_str(), l.role))
+                .collect();
+            assert_eq!(
+                roles,
+                vec![
+                    ("F.Cu", LayerRole::Signal),
+                    ("In1.Cu", LayerRole::Power),
+                    ("In2.Cu", LayerRole::Signal),
+                    ("B.Cu", LayerRole::Signal),
+                ]
+            );
+            // In2.Cu zone is Solid; F.Cu / In1.Cu / B.Cu zones are Thermal.
+            let in2_id = loaded.board.layers[2].id;
+            for z in &loaded.board.zones {
+                if z.layer == in2_id {
+                    assert_eq!(z.pad_connection, PadConnection::Solid);
+                    assert_eq!(z.min_thickness, Nm::from_mm(0.2));
+                } else {
+                    assert_eq!(z.pad_connection, PadConnection::Thermal);
+                }
+                assert_eq!(z.thermal_gap, Nm::from_mm(0.18));
+                assert_eq!(z.thermal_bridge_width, Nm::from_mm(0.2));
+            }
+        } else {
+            for l in &loaded.board.layers {
+                assert_eq!(l.role, LayerRole::Signal, "{filename} layer {}", l.name);
+            }
+            if filename == "EnvelopeFollower.kicad_pcb" {
+                for z in &loaded.board.zones {
+                    assert_eq!(z.pad_connection, PadConnection::Thermal);
+                    assert_eq!(z.min_thickness, Nm::from_mm(0.2));
+                    assert_eq!(z.thermal_gap, Nm::from_mm(0.25));
+                    assert_eq!(z.thermal_bridge_width, Nm::from_mm(0.3));
+                }
+            } else if filename == "sample_breakout.kicad_pcb" {
+                let z = &loaded.board.zones[0];
+                assert_eq!(z.layer, LayerId::BOTTOM);
+                assert_eq!(z.pad_connection, PadConnection::Thermal);
+                assert_eq!(z.min_thickness, Nm::from_mm(0.25));
+                assert_eq!(z.thermal_gap, Nm::from_mm(0.5));
+                assert_eq!(z.thermal_bridge_width, Nm::from_mm(0.5));
+            }
+        }
+    }
+}

@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use crate::{
-    CLEARANCE_EPS_NM, DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees,
+    CLEARANCE_EPS_NM, DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees, Severity,
     ViolationKind, flush_sorted_violations,
 };
 use pcb_core::distance::{
@@ -8,7 +10,7 @@ use pcb_core::distance::{
     segment_to_pad_closest_nm, segment_to_segment_closest_nm,
 };
 use pcb_core::spatial::{AabbEntry, AabbTree};
-use pcb_core::{Nm, Point};
+use pcb_core::{FilledZoneKind, LayerRole, NetId, Nm, Point};
 
 pub(crate) fn check_tracks_vias_and_pads(
     ctx: &DrcContext<'_>,
@@ -32,12 +34,38 @@ pub(crate) fn check_tracks_vias_and_pads(
     let mut hit_indices: Vec<u32> = Vec::new();
     let mut track_layer_slots: Vec<u16> = vec![INVALID_LAYER_SLOT; solution.tracks.len()];
 
-    // 1. Validate tracks: layer existence, minimum width, board edge, keepouts.
+    // Precompute poured nets per power layer for advisory LayerRoleViolation warnings.
+    let has_power_layer = board.layers.iter().any(|l| l.role == LayerRole::Power);
+    let mut power_layer_poured_nets: Vec<HashSet<NetId>> = if has_power_layer {
+        vec![HashSet::new(); layer_count]
+    } else {
+        Vec::new()
+    };
+    if has_power_layer {
+        for zo in &board.zones {
+            let slot = layer_slot_by_id[zo.layer.0 as usize];
+            if slot != INVALID_LAYER_SLOT && board.layers[slot as usize].role == LayerRole::Power {
+                power_layer_poured_nets[slot as usize].insert(zo.net);
+            }
+        }
+        for fz in &solution.zones {
+            if fz.kind != FilledZoneKind::Pour {
+                continue;
+            }
+            let slot = layer_slot_by_id[fz.layer.0 as usize];
+            if slot != INVALID_LAYER_SLOT && board.layers[slot as usize].role == LayerRole::Power {
+                power_layer_poured_nets[slot as usize].insert(fz.net);
+            }
+        }
+    }
+
+    // 1. Validate tracks: layer existence, layer role, minimum width, board edge, keepouts.
     for (ti, track) in solution.tracks.iter().enumerate() {
         let label = format!("track#{ti}({})", track.net);
         let l_slot = layer_slot_by_id[track.layer.0 as usize];
         if l_slot == INVALID_LAYER_SLOT {
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::InvalidLayer {
                     layer: track.layer,
                     item: label.clone(),
@@ -49,9 +77,32 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
         track_layer_slots[ti] = l_slot;
 
+        if has_power_layer
+            && board.layers[l_slot as usize].role == LayerRole::Power
+            && !power_layer_poured_nets[l_slot as usize].contains(&track.net)
+        {
+            violations.push(DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::LayerRoleViolation {
+                    layer: track.layer,
+                    net: track.net,
+                    item: label.clone(),
+                },
+                location: Point::nm(
+                    track.start.x.0.midpoint(track.end.x.0),
+                    track.start.y.0.midpoint(track.end.y.0),
+                ),
+                message: format!(
+                    "{label} routed on power layer {} (net {} has no pour on this layer)",
+                    board.layers[l_slot as usize].name, track.net
+                ),
+            });
+        }
+
         let min_width = net_index.trace_width(track.net);
         if track.width < min_width {
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::TrackWidthTooSmall {
                     actual_nm: track.width.0,
                     required_nm: min_width.0,
@@ -70,6 +121,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
             let actual_nm = copper_margin.round() as i64;
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::BoardEdge {
                     actual_nm,
                     required_nm: req_edge,
@@ -99,6 +151,7 @@ pub(crate) fn check_tracks_vias_and_pads(
             let cp = segment_to_keepout_closest_nm(track.segment(), ko);
             if cp.distance_nm + CLEARANCE_EPS_NM < track.width.half_f64() {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::Keepout {
                         layer: track.layer,
                         keepout: ko.name.clone(),
@@ -124,6 +177,7 @@ pub(crate) fn check_tracks_vias_and_pads(
             || layer_slot_by_id[via.end_layer.0 as usize] == INVALID_LAYER_SLOT
         {
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::InvalidLayer {
                     layer: via.start_layer,
                     item: label.clone(),
@@ -156,6 +210,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                 min_annular as f64 / 1e6
             );
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::ViaGeometry {
                     item: label.clone(),
                     reason: reason.clone(),
@@ -182,6 +237,7 @@ pub(crate) fn check_tracks_vias_and_pads(
             };
             if let Some(reason) = span_reason {
                 violations.push(DrcViolation {
+                    severity: Severity::Error,
                     kind: ViolationKind::ViaGeometry {
                         item: label.clone(),
                         reason: reason.clone(),
@@ -198,6 +254,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
             let actual_nm = copper_margin.round() as i64;
             violations.push(DrcViolation {
+                severity: Severity::Error,
                 kind: ViolationKind::BoardEdge {
                     actual_nm,
                     required_nm: req_edge,
@@ -230,6 +287,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                 let cp = point_to_keepout_closest_nm(via.position, ko);
                 if cp.distance_nm + CLEARANCE_EPS_NM < via.diameter.half_f64() {
                     violations.push(DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::Keepout {
                             layer: shared_layer,
                             keepout: ko.name.clone(),
@@ -333,6 +391,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                 item_violations.push((
                     j_u32,
                     DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::Clearance {
                             actual_nm: actual.round() as i64,
                             required_nm: req.round() as i64,
@@ -376,6 +435,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                 item_violations.push((
                     pi_u32,
                     DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::Clearance {
                             actual_nm: actual.round() as i64,
                             required_nm: req.round() as i64,
@@ -421,6 +481,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                 item_violations.push((
                     vi_u32,
                     DrcViolation {
+                        severity: Severity::Error,
                         kind: ViolationKind::Clearance {
                             actual_nm: actual.round() as i64,
                             required_nm: req.round() as i64,
@@ -466,6 +527,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                     item_violations.push((
                         pi_u32,
                         DrcViolation {
+                            severity: Severity::Error,
                             kind: ViolationKind::DrillOverlap {
                                 item_a: format!("via#{vi}({})", via.net),
                                 item_b: format!("pad({})", pad.name),
@@ -499,6 +561,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                         item_violations.push((
                             pi_u32,
                             DrcViolation {
+                                severity: Severity::Error,
                                 kind: ViolationKind::ViaInPad {
                                     layer: shared_layer,
                                     pad: pad.name.clone(),
@@ -528,6 +591,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                     item_violations.push((
                         pi_u32,
                         DrcViolation {
+                            severity: Severity::Error,
                             kind: ViolationKind::Clearance {
                                 actual_nm: actual.round() as i64,
                                 required_nm: req.round() as i64,
@@ -571,6 +635,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                         item_violations.push((
                             vj_u32,
                             DrcViolation {
+                                severity: Severity::Error,
                                 kind: ViolationKind::DrillOverlap {
                                     item_a: format!("via#{vi}({})", via.net),
                                     item_b: format!("via#{vj}({})", other.net),
@@ -608,6 +673,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                     item_violations.push((
                         vj_u32,
                         DrcViolation {
+                            severity: Severity::Error,
                             kind: ViolationKind::Clearance {
                                 actual_nm: actual.round() as i64,
                                 required_nm: req.round() as i64,

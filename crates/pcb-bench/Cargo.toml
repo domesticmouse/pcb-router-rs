@@ -9,6 +9,7 @@ description = "Generates the static HTML/SVG/JSON routing evidence dashboard for
 [dependencies]
 pcb-core = { path = "../pcb-core" }
 pcb-harness = { path = "../pcb-harness" }
+pcb-pour = { path = "../pcb-pour" }
 pcb-router-grid = { path = "../pcb-router-grid" }
 pcb-svg = { path = "../pcb-svg" }
 serde = { workspace = true }

@@ -87,6 +87,12 @@ impl<'a> SExpr<'a> {
         self.as_atom()?.parse::<u32>().ok()
     }
 
+    /// Parse this atom as an `i64`, returning `None` for lists or non-integer atoms.
+    #[inline]
+    pub fn as_i64(&self) -> Option<i64> {
+        self.as_atom()?.parse::<i64>().ok()
+    }
+
     /// Return the leading atom tag of a list node, e.g. `"footprint"` for `(footprint ...)`.
     #[inline]
     pub fn tag(&self) -> Option<&str> {
