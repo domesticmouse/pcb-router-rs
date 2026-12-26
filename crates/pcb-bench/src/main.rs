@@ -1400,7 +1400,7 @@ pub(crate) mod tests {
             .into_iter()
             .take(1)
             .collect::<Vec<_>>();
-        let mut report = run_suite(&NaiveStraightRouter, &sc, &cfg);
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
         report.outcomes[0].drc.metrics.under_target_wirelength_mm = 0.75;
         report.outcomes[0].drc.metrics.under_target_track_count = 1;
         report.outcomes[0]
@@ -1408,8 +1408,7 @@ pub(crate) mod tests {
             .metrics
             .wide_net_target_compliance_pct = Some(92.345);
 
-        let mut fx_report =
-            run_kicad_suite(&NaiveStraightRouter, std::slice::from_ref(&fixture), &cfg);
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
         fx_report.outcomes[0].drc.metrics.under_target_wirelength_mm = 2.5;
         fx_report.outcomes[0].drc.metrics.under_target_track_count = 3;
         fx_report.outcomes[0]

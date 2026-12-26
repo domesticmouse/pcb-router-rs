@@ -1603,7 +1603,7 @@ mod tests {
         );
 
         // When no wide nets exist (wide_net_target_compliance_pct == None), min_wide_net_compliance_pct does not fail.
-        let no_wide_out = run_kicad_fixture(&NaiveStraightRouter, unl, &cfg);
+        let no_wide_out = run_kicad_fixture(&StubRouter, unl, &cfg);
         assert!(no_wide_out.passed());
         assert_eq!(no_wide_out.drc.metrics.wide_net_target_compliance_pct, None);
         assert!(no_wide_out.budget_violations.is_empty());
