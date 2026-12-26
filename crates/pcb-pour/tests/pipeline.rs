@@ -15,7 +15,11 @@ use pcb_router_grid::GridRouter;
 #[test]
 fn core_scenarios_remain_nine_unpoured_and_pour_scenarios_has_six() {
     let core = scenarios::all_scenarios();
-    assert_eq!(core.len(), 9, "all_scenarios() must remain the 9 core scenarios");
+    assert_eq!(
+        core.len(),
+        9,
+        "all_scenarios() must remain the 9 core scenarios"
+    );
     for s in &core {
         assert!(
             s.board.zones.is_empty(),
@@ -411,7 +415,12 @@ fn pour_scenario_4_four_layer_inner_gnd_plane() {
         .expect("GND net")
         .id;
 
-    let in1_tracks = out.solution.tracks.iter().filter(|t| t.layer == in1).count();
+    let in1_tracks = out
+        .solution
+        .tracks
+        .iter()
+        .filter(|t| t.layer == in1)
+        .count();
     assert_eq!(in1_tracks, 0, "expected 0 tracks on Power Layer In1.Cu");
 
     let in1_zones = out.solution.zones.iter().filter(|z| z.layer == in1).count();
@@ -478,12 +487,20 @@ fn pour_scenario_5_four_layer_split_power_plane() {
         .id;
 
     assert_eq!(
-        out.solution.tracks.iter().filter(|t| t.layer == in1).count(),
+        out.solution
+            .tracks
+            .iter()
+            .filter(|t| t.layer == in1)
+            .count(),
         0,
         "expected 0 tracks on In1.Cu"
     );
     assert_eq!(
-        out.solution.tracks.iter().filter(|t| t.layer == in2).count(),
+        out.solution
+            .tracks
+            .iter()
+            .filter(|t| t.layer == in2)
+            .count(),
         0,
         "expected 0 tracks on In2.Cu"
     );
@@ -568,7 +585,11 @@ fn pour_scenario_6_four_layer_antipad_web_stress() {
         .id;
 
     assert_eq!(
-        out.solution.tracks.iter().filter(|t| t.layer == in1).count(),
+        out.solution
+            .tracks
+            .iter()
+            .filter(|t| t.layer == in1)
+            .count(),
         0,
         "expected 0 tracks on In1.Cu"
     );
@@ -761,7 +782,12 @@ fn all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
                 .find(|l| l.name == "In1.Cu")
                 .expect("combined_unit must have In1.Cu")
                 .id;
-            let in1_tracks = out.solution.tracks.iter().filter(|t| t.layer == in1).count();
+            let in1_tracks = out
+                .solution
+                .tracks
+                .iter()
+                .filter(|t| t.layer == in1)
+                .count();
             if in1_tracks != 0 {
                 failures.push(format!(
                     "combined_unit: expected 0 tracks on In1.Cu, got {in1_tracks}"
@@ -791,30 +817,81 @@ fn emi_stitching_return_and_fence() {
     // 4-layer board with multi-layer GND pours (F.Cu, In1.Cu Power, B.Cu), an inner +3V3 Power
     // plane on In2.Cu (exercising hard foreign Power-layer Anti-Pad web protection), and
     // layer-changing signal nets forcing F.Cu <-> B.Cu signal Through-Vias.
-    let mut b = Board::builder("emi_stitching_return_and_fence", Rect::from_mm(0.0, 0.0, 30.0, 22.0))
-        .custom_layers(vec![
-            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
-            Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
-            Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Power),
-            Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
-        ]);
+    let mut b = Board::builder(
+        "emi_stitching_return_and_fence",
+        Rect::from_mm(0.0, 0.0, 30.0, 22.0),
+    )
+    .custom_layers(vec![
+        Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+        Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+        Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Power),
+        Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+    ]);
     let gnd = b.add_net("GND");
     let v33 = b.add_net("+3V3");
     let sig_a = b.add_net("SIG_A");
     let sig_b = b.add_net("SIG_B");
 
     // GND and +3V3 THT pads anchoring the planes.
-    b.add_tht_pad("G1", Point::mm(4.0, 4.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
-    b.add_tht_pad("G2", Point::mm(26.0, 18.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
-    b.add_tht_pad("V1", Point::mm(6.0, 18.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(v33));
-    b.add_tht_pad("V2", Point::mm(24.0, 4.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(v33));
+    b.add_tht_pad(
+        "G1",
+        Point::mm(4.0, 4.0),
+        Nm::from_mm(1.4),
+        Nm::from_mm(0.7),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "G2",
+        Point::mm(26.0, 18.0),
+        Nm::from_mm(1.4),
+        Nm::from_mm(0.7),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "V1",
+        Point::mm(6.0, 18.0),
+        Nm::from_mm(1.4),
+        Nm::from_mm(0.7),
+        Some(v33),
+    );
+    b.add_tht_pad(
+        "V2",
+        Point::mm(24.0, 4.0),
+        Nm::from_mm(1.4),
+        Nm::from_mm(0.7),
+        Some(v33),
+    );
 
     // Layer-changing signal nets: F.Cu SMD -> B.Cu SMD forcing Through-Vias that jump
     // between In1.Cu (GND) and B.Cu (GND) across In2.Cu (+3V3).
-    b.add_smd_circle_pad("SA1", Point::mm(8.0, 8.0), Nm::from_mm(1.0), LayerId(0), Some(sig_a));
-    b.add_smd_circle_pad("SA2", Point::mm(22.0, 8.0), Nm::from_mm(1.0), LayerId(3), Some(sig_a));
-    b.add_smd_circle_pad("SB1", Point::mm(8.0, 14.0), Nm::from_mm(1.0), LayerId(0), Some(sig_b));
-    b.add_smd_circle_pad("SB2", Point::mm(22.0, 14.0), Nm::from_mm(1.0), LayerId(3), Some(sig_b));
+    b.add_smd_circle_pad(
+        "SA1",
+        Point::mm(8.0, 8.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig_a),
+    );
+    b.add_smd_circle_pad(
+        "SA2",
+        Point::mm(22.0, 8.0),
+        Nm::from_mm(1.0),
+        LayerId(3),
+        Some(sig_a),
+    );
+    b.add_smd_circle_pad(
+        "SB1",
+        Point::mm(8.0, 14.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(sig_b),
+    );
+    b.add_smd_circle_pad(
+        "SB2",
+        Point::mm(22.0, 14.0),
+        Nm::from_mm(1.0),
+        LayerId(3),
+        Some(sig_b),
+    );
 
     let full = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 29.5, 21.5));
     // Standard 4-layer inner power-plane pullback so the perimeter GND Via Fence sits cleanly

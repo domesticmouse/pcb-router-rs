@@ -26,9 +26,9 @@ use pcb_core::{Board, FilledPolygon, FilledZone, LayerId, NetId, RoutingSolution
 pub use crate::config::{
     DEFAULT_ISLAND_STITCH_SPACING_NM, DEFAULT_MAX_RECOVERY_ITERATIONS,
     DEFAULT_MIN_RESCUE_ISLAND_AREA_NM2, DEFAULT_RETURN_PATH_MAX_DISTANCE_NM,
-    DEFAULT_STITCH_GRID_PITCH_NM, DEFAULT_VIA_FENCE_EXTRA_INSET_NM,
-    DEFAULT_VIA_FENCE_SPACING_NM, EmiStitchingConfig, GridPattern, PourPipelineConfig,
-    ReturnPathStitchConfig, StitchGridConfig, ViaFenceConfig,
+    DEFAULT_STITCH_GRID_PITCH_NM, DEFAULT_VIA_FENCE_EXTRA_INSET_NM, DEFAULT_VIA_FENCE_SPACING_NM,
+    EmiStitchingConfig, GridPattern, PourPipelineConfig, ReturnPathStitchConfig, StitchGridConfig,
+    ViaFenceConfig,
 };
 pub use crate::filler::fill_zones;
 pub use crate::pipeline::{PostPourRouter, PourPipeline};
@@ -129,9 +129,7 @@ mod tests {
             context: "pad 0".to_string(),
         };
         assert!(e1.to_string().contains("pad 0"));
-        let e2 = PourError::InvalidLayer {
-            layer: LayerId(7),
-        };
+        let e2 = PourError::InvalidLayer { layer: LayerId(7) };
         assert!(e2.to_string().contains("7"));
         let e3 = PourError::InvalidZoneOutline {
             zone_index: 3,

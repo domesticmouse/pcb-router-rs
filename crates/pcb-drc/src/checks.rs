@@ -44,9 +44,7 @@ pub(crate) fn check_tracks_vias_and_pads(
     if has_power_layer {
         for zo in &board.zones {
             let slot = layer_slot_by_id[zo.layer.0 as usize];
-            if slot != INVALID_LAYER_SLOT
-                && board.layers[slot as usize].role == LayerRole::Power
-            {
+            if slot != INVALID_LAYER_SLOT && board.layers[slot as usize].role == LayerRole::Power {
                 power_layer_poured_nets[slot as usize].insert(zo.net);
             }
         }
@@ -55,9 +53,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                 continue;
             }
             let slot = layer_slot_by_id[fz.layer.0 as usize];
-            if slot != INVALID_LAYER_SLOT
-                && board.layers[slot as usize].role == LayerRole::Power
-            {
+            if slot != INVALID_LAYER_SLOT && board.layers[slot as usize].role == LayerRole::Power {
                 power_layer_poured_nets[slot as usize].insert(fz.net);
             }
         }

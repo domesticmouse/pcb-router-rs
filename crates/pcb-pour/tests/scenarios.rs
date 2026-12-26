@@ -26,7 +26,10 @@ fn rect_poly_mm(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
 /// `poured_net_wirelength_mm == 0.0`, `0` errors, `0` warnings.
 #[test]
 fn single_layer_pour_thermals() {
-    let mut b = Board::builder("single_layer_pour_thermals", Rect::from_mm(0.0, 0.0, 40.0, 30.0));
+    let mut b = Board::builder(
+        "single_layer_pour_thermals",
+        Rect::from_mm(0.0, 0.0, 40.0, 30.0),
+    );
     let gnd = b.add_net("GND");
     let sig = b.add_net("SIG");
 
@@ -128,7 +131,10 @@ fn single_layer_pour_thermals() {
     }];
 
     let pour = fill_zones(&board, &tracks, &[]).expect("fill_zones must succeed");
-    assert!(pour.dead_copper.is_empty(), "expected no dead copper islands");
+    assert!(
+        pour.dead_copper.is_empty(),
+        "expected no dead copper islands"
+    );
     assert!(!pour.zones.is_empty(), "expected at least one filled zone");
 
     // Verify thermal relief air-gap exists around thermal pad J1.1 (diagonal point in gap is void)
@@ -281,8 +287,18 @@ fn unflashed_tht_antipad_and_same_net_via_solid_connection() {
         zones: pour.zones,
     };
     let report = check_drc(&board, &solution);
-    assert_eq!(report.error_count(), 0, "violations: {:?}", report.violations);
-    assert_eq!(report.warning_count(), 0, "warnings: {:?}", report.violations);
+    assert_eq!(
+        report.error_count(),
+        0,
+        "violations: {:?}",
+        report.violations
+    );
+    assert_eq!(
+        report.warning_count(),
+        0,
+        "warnings: {:?}",
+        report.violations
+    );
     assert_eq!(report.metrics.routed_nets, report.metrics.total_nets);
 }
 
@@ -293,26 +309,74 @@ fn priority_precedence_and_equal_priority_clearance_merging() {
     let vcc = b.add_net("VCC");
     let sig = b.add_net("SIG");
 
-    b.add_tht_pad("G1", Point::mm(4.0, 10.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
-    b.add_tht_pad("G2", Point::mm(36.0, 10.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
-    b.add_tht_pad("V1", Point::mm(20.0, 10.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(vcc));
-    b.add_smd_circle_pad("S1", Point::mm(30.0, 4.0), Nm::from_mm(0.8), LayerId::BOTTOM, Some(sig));
+    b.add_tht_pad(
+        "G1",
+        Point::mm(4.0, 10.0),
+        Nm::from_mm(1.4),
+        Nm::from_mm(0.7),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "G2",
+        Point::mm(36.0, 10.0),
+        Nm::from_mm(1.4),
+        Nm::from_mm(0.7),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "V1",
+        Point::mm(20.0, 10.0),
+        Nm::from_mm(1.4),
+        Nm::from_mm(0.7),
+        Some(vcc),
+    );
+    b.add_smd_circle_pad(
+        "S1",
+        Point::mm(30.0, 4.0),
+        Nm::from_mm(0.8),
+        LayerId::BOTTOM,
+        Some(sig),
+    );
     let mut board = b.build();
 
     // 1. Two overlapping equal-priority same-net (GND) zones with MATCHING clearance (0.5mm) -> should merge.
-    let z_gnd_left = ZoneOutline::new(gnd, LayerId::BOTTOM, rect_poly_mm(0.0, 0.0, 18.0, 20.0), Nm::from_um(500));
-    let z_gnd_mid = ZoneOutline::new(gnd, LayerId::BOTTOM, rect_poly_mm(12.0, 0.0, 28.0, 20.0), Nm::from_um(500));
+    let z_gnd_left = ZoneOutline::new(
+        gnd,
+        LayerId::BOTTOM,
+        rect_poly_mm(0.0, 0.0, 18.0, 20.0),
+        Nm::from_um(500),
+    );
+    let z_gnd_mid = ZoneOutline::new(
+        gnd,
+        LayerId::BOTTOM,
+        rect_poly_mm(12.0, 0.0, 28.0, 20.0),
+        Nm::from_um(500),
+    );
     // 2. Equal-priority same-net (GND) zone with TIGHTER clearance (0.2mm) -> must NOT merge with 0.5mm group!
-    let z_gnd_tight = ZoneOutline::new(gnd, LayerId::BOTTOM, rect_poly_mm(27.0, 0.0, 40.0, 20.0), Nm::from_um(200));
+    let z_gnd_tight = ZoneOutline::new(
+        gnd,
+        LayerId::BOTTOM,
+        rect_poly_mm(27.0, 0.0, 40.0, 20.0),
+        Nm::from_um(200),
+    );
     // 3. Higher-priority foreign zone (VCC, priority 1) knocking out the middle of GND.
-    let mut z_vcc = ZoneOutline::new(vcc, LayerId::BOTTOM, rect_poly_mm(16.0, 6.0, 24.0, 14.0), Nm::from_um(400));
+    let mut z_vcc = ZoneOutline::new(
+        vcc,
+        LayerId::BOTTOM,
+        rect_poly_mm(16.0, 6.0, 24.0, 14.0),
+        Nm::from_um(400),
+    );
     z_vcc.priority = 1;
 
     board.zones = vec![z_gnd_left, z_gnd_mid, z_gnd_tight, z_vcc];
 
     let pour = fill_zones(&board, &[], &[]).expect("fill_zones must succeed");
     // Expect 3 FilledZones: VCC (priority 1), merged GND (0.5mm), separate GND (0.2mm).
-    assert_eq!(pour.zones.len(), 3, "expected 3 zones (VCC + merged GND 0.5mm + separate GND 0.2mm)");
+    assert_eq!(
+        pour.zones.len(),
+        3,
+        "expected 3 zones (VCC + merged GND 0.5mm + separate GND 0.2mm)"
+    );
     assert_eq!(pour.zones[0].net, vcc);
     assert_eq!(pour.zones[0].clearance, Some(Nm::from_um(400)));
     assert_eq!(pour.zones[1].net, gnd);
@@ -326,8 +390,18 @@ fn priority_precedence_and_equal_priority_clearance_merging() {
         zones: pour.zones,
     };
     let report = check_drc(&board, &solution);
-    assert_eq!(report.error_count(), 0, "violations: {:?}", report.violations);
-    assert_eq!(report.warning_count(), 0, "warnings: {:?}", report.violations);
+    assert_eq!(
+        report.error_count(),
+        0,
+        "violations: {:?}",
+        report.violations
+    );
+    assert_eq!(
+        report.warning_count(),
+        0,
+        "warnings: {:?}",
+        report.violations
+    );
     assert_eq!(report.metrics.routed_nets, report.metrics.total_nets);
 }
 

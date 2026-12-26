@@ -381,8 +381,13 @@ pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
     stats.record_heap(out.stats.estimated_heap_bytes);
 
     let new_pour = fill_zones(board, &out.solution.tracks, &out.solution.vias)?;
-    let after_missing =
-        missing_pad_connections(board, net_id, &out.solution.tracks, &out.solution.vias, &new_pour);
+    let after_missing = missing_pad_connections(
+        board,
+        net_id,
+        &out.solution.tracks,
+        &out.solution.vias,
+        &new_pour,
+    );
     if after_missing < before_missing {
         *tracks = out.solution.tracks;
         *vias = out.solution.vias;
@@ -639,12 +644,12 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use pcb_core::{
         DesignRules, FilledPolygon, FilledZone, FilledZoneKind, IslandRemoval, Layer, LayerSet,
         Net, Nm, PadConnection, PadId, PadShape, Polygon, Rect, RouteError, RouteOutput,
         RouteStats, Router, RoutingSolution, ZoneOutline,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn filled_zone(net: NetId, layer: LayerId, polygons: Vec<FilledPolygon>) -> FilledZone {
         FilledZone {
@@ -668,7 +673,14 @@ mod tests {
         )
     }
 
-    fn make_zone_outline(net: NetId, layer: LayerId, x0: i64, y0: i64, x1: i64, y1: i64) -> ZoneOutline {
+    fn make_zone_outline(
+        net: NetId,
+        layer: LayerId,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+    ) -> ZoneOutline {
         ZoneOutline {
             net,
             layer,
@@ -804,7 +816,11 @@ mod tests {
         }
     }
 
-    fn route_out(tracks: Vec<Track>, vias: Vec<Via>, stats: RouteStats) -> Result<RouteOutput, RouteError> {
+    fn route_out(
+        tracks: Vec<Track>,
+        vias: Vec<Via>,
+        stats: RouteStats,
+    ) -> Result<RouteOutput, RouteError> {
         Ok(RouteOutput {
             solution: RoutingSolution {
                 tracks,
@@ -833,8 +849,16 @@ mod tests {
     fn plane_trunks_for_net_filters_by_net_id() {
         let pour = PourResult {
             zones: vec![
-                filled_zone(NetId(0), LayerId(0), vec![rect_poly(0, 0, 1_000_000, 1_000_000)]),
-                filled_zone(NetId(1), LayerId(1), vec![rect_poly(0, 0, 2_000_000, 2_000_000)]),
+                filled_zone(
+                    NetId(0),
+                    LayerId(0),
+                    vec![rect_poly(0, 0, 1_000_000, 1_000_000)],
+                ),
+                filled_zone(
+                    NetId(1),
+                    LayerId(1),
+                    vec![rect_poly(0, 0, 2_000_000, 2_000_000)],
+                ),
             ],
             dead_copper: Vec::new(),
         };
@@ -848,10 +872,26 @@ mod tests {
     fn pad_primary_layer_respects_roles_and_pad_layers() {
         let mut board = two_layer_board(vec![net(0, "GND")], vec![]);
         board.layers = vec![
-            Layer { id: LayerId(0), name: "L0".into(), role: LayerRole::Signal },
-            Layer { id: LayerId(1), name: "L1".into(), role: LayerRole::Power },
-            Layer { id: LayerId(2), name: "L2".into(), role: LayerRole::Jumper },
-            Layer { id: LayerId(3), name: "L3".into(), role: LayerRole::Mixed },
+            Layer {
+                id: LayerId(0),
+                name: "L0".into(),
+                role: LayerRole::Signal,
+            },
+            Layer {
+                id: LayerId(1),
+                name: "L1".into(),
+                role: LayerRole::Power,
+            },
+            Layer {
+                id: LayerId(2),
+                name: "L2".into(),
+                role: LayerRole::Jumper,
+            },
+            Layer {
+                id: LayerId(3),
+                name: "L3".into(),
+                role: LayerRole::Mixed,
+            },
         ];
         let p_mixed = smd_pad(0, NetId(0), LayerId(3), 5_000_000, 5_000_000, 400_000);
         assert_eq!(pad_primary_layer(&board, &p_mixed, false), Some(LayerId(3)));
@@ -971,7 +1011,15 @@ mod tests {
             dogbone_max_radius_nm: Some(1_000_000),
             ..PourPipelineConfig::default()
         };
-        recover_tier1_dogbone(&board, NetId(0), &pour, &mut tracks, &mut vias, &cfg, &mut stats);
+        recover_tier1_dogbone(
+            &board,
+            NetId(0),
+            &pour,
+            &mut tracks,
+            &mut vias,
+            &cfg,
+            &mut stats,
+        );
         assert_eq!(stats.tier1_tracks, 1);
         assert_eq!(stats.tier1_vias, 1);
         assert_eq!(tracks.len(), 1);
@@ -980,9 +1028,15 @@ mod tests {
         assert_eq!(tracks[0].start, Point::nm(10_000_000, 10_000_000));
         let dx = (vias[0].position.x.0 - 10_000_000) as f64;
         let dy = (vias[0].position.y.0 - 10_000_000) as f64;
-        assert!(dx < 0.0 && dy < 0.0, "expected SW quadrant, got ({dx}, {dy})");
+        assert!(
+            dx < 0.0 && dy < 0.0,
+            "expected SW quadrant, got ({dx}, {dy})"
+        );
         let dist = dx.hypot(dy);
-        assert!((dist - 500_000.0).abs() < 2.0, "expected ring 4 (500um), got {dist}");
+        assert!(
+            (dist - 500_000.0).abs() < 2.0,
+            "expected ring 4 (500um), got {dist}"
+        );
     }
 
     #[test]
@@ -1082,7 +1136,10 @@ mod tests {
         assert_eq!(stats2.tier1_tracks, 1);
         let d = ((vias2[0].position.x.0 - 10_000_000) as f64)
             .hypot((vias2[0].position.y.0 - 10_000_000) as f64);
-        assert!((d - 375_000.0).abs() < 2.0, "expected ring 3 (375um), got {d}");
+        assert!(
+            (d - 375_000.0).abs() < 2.0,
+            "expected ring 3 (375um), got {d}"
+        );
         assert_eq!(vias2[0].position, Point::nm(9_625_000, 10_000_000));
 
         // Test 3: allow_via_in_pad=false on an SMD pad with L1 pour directly underneath (10M, 10M)
@@ -1288,28 +1345,25 @@ mod tests {
             end: Point::nm(10_000_000, 10_000_000),
             width: Nm(200_000),
         });
-        assert!(select_blocking_foreign_nets_per_pad(
-            &board,
-            NetId(0),
-            &pour,
-            &connected_tracks,
-            &vias,
-            &higher,
-            2,
-        )
-        .is_empty());
+        assert!(
+            select_blocking_foreign_nets_per_pad(
+                &board,
+                NetId(0),
+                &pour,
+                &connected_tracks,
+                &vias,
+                &higher,
+                2,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn tier3_seed_partitioning_blocker_accounting_wirelength_tiebreak_and_stitch_repour() {
         // Board with GND (net 0: 3 pads -> initial_missing = 2) and 3 blocking signal nets (1, 2, 3).
         let mut board = two_layer_board(
-            vec![
-                net(0, "GND"),
-                net(1, "S1"),
-                net(2, "S2"),
-                net(3, "S3"),
-            ],
+            vec![net(0, "GND"), net(1, "S1"), net(2, "S2"), net(3, "S3")],
             vec![
                 smd_pad(0, NetId(0), LayerId(0), 2_000_000, 10_000_000, 400_000),
                 smd_pad(1, NetId(0), LayerId(0), 10_000_000, 10_000_000, 400_000),
@@ -1320,9 +1374,14 @@ mod tests {
             ],
         );
         // Add a foreign zone on L1 for net 3 and two overlapping GND zones on L0/L1 for stitching test.
-        board.zones = vec![
-            make_zone_outline(NetId(3), LayerId(1), 1_000_000, 1_000_000, 5_000_000, 5_000_000),
-        ];
+        board.zones = vec![make_zone_outline(
+            NetId(3),
+            LayerId(1),
+            1_000_000,
+            1_000_000,
+            5_000_000,
+            5_000_000,
+        )];
 
         let locked_fanout = Track {
             net: NetId(0),
@@ -1389,7 +1448,19 @@ mod tests {
                 ..PourPipelineConfig::default()
             };
             let r = MockRouter::new(|_, _, _| panic!("should not run"));
-            recover_tier3_bounded_ripup(&r, &board, NetId(0), &mut pr, &mut tr, &mut vs, &locked_set, &higher, &cfg, &mut st).unwrap();
+            recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &locked_set,
+                &higher,
+                &cfg,
+                &mut st,
+            )
+            .unwrap();
             assert_eq!(st.tier3_iters, 0);
         }
 
@@ -1407,7 +1478,19 @@ mod tests {
             let mut pr = base_pour.clone();
             let mut st = RecoveryStats::default();
             let r = MockRouter::new(|_, _, _| panic!("should not run"));
-            recover_tier3_bounded_ripup(&r, &board, NetId(0), &mut pr, &mut tr, &mut vs, &locked_set, &higher, &PourPipelineConfig::default(), &mut st).unwrap();
+            recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &locked_set,
+                &higher,
+                &PourPipelineConfig::default(),
+                &mut st,
+            )
+            .unwrap();
             assert_eq!(st.tier3_iters, 0);
         }
 
@@ -1436,7 +1519,12 @@ mod tests {
                     // Locked fanout and S3 must be in locked_tracks; unlocked GND + S1 + S2 in existing_tracks.
                     assert!(seed.locked_tracks.iter().any(|t| t.net == NetId(0) && t.end == Point::nm(2_500_000, 10_000_000)));
                     assert!(seed.locked_tracks.iter().any(|t| t.net == NetId(3)));
-                    assert!(seed.existing_tracks.iter().any(|t| t.net == NetId(0) && t.start == Point::nm(10_000_000, 10_000_000)));
+                    assert!(
+                        seed.existing_tracks
+                            .iter()
+                            .any(|t| t.net == NetId(0)
+                                && t.start == Point::nm(10_000_000, 10_000_000))
+                    );
                     assert!(seed.existing_tracks.iter().any(|t| t.net == NetId(1)));
                     assert!(seed.existing_tracks.iter().any(|t| t.net == NetId(2)));
 
@@ -1474,7 +1562,19 @@ mod tests {
                 route_out(cand, Vec::new(), RouteStats::default())
             });
 
-            recover_tier3_bounded_ripup(&r, &board, NetId(0), &mut pr, &mut tr, &mut vs, &locked_set, &higher, &cfg, &mut st).unwrap();
+            recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &locked_set,
+                &higher,
+                &cfg,
+                &mut st,
+            )
+            .unwrap();
             assert_eq!(st.tier3_iters, 4);
             assert!(st.modified);
             assert_eq!(missing_pad_connections(&board, NetId(0), &tr, &vs, &pr), 0);
@@ -1495,8 +1595,23 @@ mod tests {
                 cand[1].end = Point::nm(10_499_999, 10_000_000); // exactly 1.0 nm shorter -> cand_wl + 1.0 == best_wirelength
                 route_out(cand, Vec::new(), RouteStats::default())
             });
-            recover_tier3_bounded_ripup(&r, &board, NetId(0), &mut pr, &mut tr, &mut vs, &locked_set, &higher, &cfg, &mut st).unwrap();
-            assert!(!st.modified, "1.0 nm shorter must NOT satisfy cand_wl + 1.0 < best_wirelength");
+            recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &locked_set,
+                &higher,
+                &cfg,
+                &mut st,
+            )
+            .unwrap();
+            assert!(
+                !st.modified,
+                "1.0 nm shorter must NOT satisfy cand_wl + 1.0 < best_wirelength"
+            );
         }
 
         // 4b. Test equal total_missing with > 1.0 nm shorter wirelength IS accepted.
@@ -1514,7 +1629,19 @@ mod tests {
                 cand[1].end = Point::nm(10_400_000, 10_000_000); // 100_000 nm shorter, same missing = 2
                 route_out(cand, Vec::new(), RouteStats::default())
             });
-            recover_tier3_bounded_ripup(&r, &board, NetId(0), &mut pr, &mut tr, &mut vs, &locked_set, &higher, &cfg, &mut st).unwrap();
+            recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &locked_set,
+                &higher,
+                &cfg,
+                &mut st,
+            )
+            .unwrap();
             assert!(st.modified);
             assert_eq!(tr[1].end, Point::nm(10_400_000, 10_000_000));
         }
@@ -1550,10 +1677,26 @@ mod tests {
                 if call_idx == 0 {
                     route_out(vec![gnd_track], Vec::new(), RouteStats::default())
                 } else {
-                    route_out(vec![gnd_track, s1_track.clone()], Vec::new(), RouteStats::default())
+                    route_out(
+                        vec![gnd_track, s1_track.clone()],
+                        Vec::new(),
+                        RouteStats::default(),
+                    )
                 }
             });
-            recover_tier3_bounded_ripup(&r, &board_one, NetId(0), &mut pr, &mut tr, &mut vs, &HashSet::new(), &HashSet::new(), &cfg, &mut st).unwrap();
+            recover_tier3_bounded_ripup(
+                &r,
+                &board_one,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &HashSet::new(),
+                &HashSet::new(),
+                &cfg,
+                &mut st,
+            )
+            .unwrap();
             assert_eq!(st.tier3_iters, 2);
             assert!(st.modified);
             assert_eq!(tr.len(), 2);
@@ -1573,11 +1716,39 @@ mod tests {
                 name: "In1.Cu".into(),
                 role: LayerRole::Signal,
             });
-            board_st.pads.push(smd_pad(2, NetId(1), LayerId(2), 18_000_000, 18_000_000, 400_000));
+            board_st.pads.push(smd_pad(
+                2,
+                NetId(1),
+                LayerId(2),
+                18_000_000,
+                18_000_000,
+                400_000,
+            ));
             board_st.zones = vec![
-                make_zone_outline(NetId(0), LayerId(0), 2_000_000, 8_000_000, 8_000_000, 12_000_000),
-                make_zone_outline(NetId(0), LayerId(1), 2_000_000, 8_000_000, 8_000_000, 12_000_000),
-                make_zone_outline(NetId(1), LayerId(2), 1_000_000, 1_000_000, 19_000_000, 19_000_000),
+                make_zone_outline(
+                    NetId(0),
+                    LayerId(0),
+                    2_000_000,
+                    8_000_000,
+                    8_000_000,
+                    12_000_000,
+                ),
+                make_zone_outline(
+                    NetId(0),
+                    LayerId(1),
+                    2_000_000,
+                    8_000_000,
+                    8_000_000,
+                    12_000_000,
+                ),
+                make_zone_outline(
+                    NetId(1),
+                    LayerId(2),
+                    1_000_000,
+                    1_000_000,
+                    19_000_000,
+                    19_000_000,
+                ),
             ];
             let mut tr = vec![Track {
                 net: NetId(1),
@@ -1596,9 +1767,25 @@ mod tests {
                 .map(|p| p.holes.len())
                 .sum();
             let mut st = RecoveryStats::default();
-            let r = MockRouter::new(|_, _, _| route_out(Vec::new(), Vec::new(), RouteStats::default()));
-            recover_tier3_bounded_ripup(&r, &board_st, NetId(0), &mut pr, &mut tr, &mut vs, &HashSet::new(), &HashSet::new(), &PourPipelineConfig::default(), &mut st).unwrap();
-            assert!(!vs.is_empty(), "stitch_net_pours should place a stitching via");
+            let r =
+                MockRouter::new(|_, _, _| route_out(Vec::new(), Vec::new(), RouteStats::default()));
+            recover_tier3_bounded_ripup(
+                &r,
+                &board_st,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &HashSet::new(),
+                &HashSet::new(),
+                &PourPipelineConfig::default(),
+                &mut st,
+            )
+            .unwrap();
+            assert!(
+                !vs.is_empty(),
+                "stitch_net_pours should place a stitching via"
+            );
             let s1_holes_after: usize = pr
                 .zones
                 .iter()

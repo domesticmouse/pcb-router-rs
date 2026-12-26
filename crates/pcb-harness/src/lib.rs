@@ -984,7 +984,8 @@ mod tests {
                 fx.reference_drc.metrics.poured_net_wirelength_mm,
             );
             assert_eq!(
-                zone_errs, 0,
+                zone_errs,
+                0,
                 "KiCad reference '{}' had unexpected zone/clearance/keepout/edge/dead/connectivity errors: {:?}",
                 fx.id,
                 errs_by_kind.iter().take(5).collect::<Vec<_>>()

@@ -910,8 +910,13 @@ fn brute_force_check_connectivity(
 
     for net in &board.nets {
         let pads: Vec<&pcb_core::Pad> = board.pads_on_net(net.id).collect();
-        let mut zone_polys: Vec<(usize, usize, LayerId, pcb_core::FilledZoneKind, &FilledPolygon)> =
-            Vec::new();
+        let mut zone_polys: Vec<(
+            usize,
+            usize,
+            LayerId,
+            pcb_core::FilledZoneKind,
+            &FilledPolygon,
+        )> = Vec::new();
         for (zi, fz) in solution.zones.iter().enumerate() {
             if fz.net == net.id && layer_ids.contains(&fz.layer) {
                 for (pi, poly) in fz.polygons.iter().enumerate() {
@@ -1236,7 +1241,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let cp = segment_to_keepout_closest_nm(track.segment(), ko);
             if cp.distance_nm + CLEARANCE_EPS_NM < track.width.half_f64() {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::Keepout {
                         layer: track.layer,
                         keepout: ko.name.clone(),
@@ -1317,7 +1322,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             };
             if let Some(reason) = span_reason {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::ViaGeometry {
                         item: label.clone(),
                         reason: reason.clone(),
@@ -1360,7 +1365,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 let cp = point_to_keepout_closest_nm(via.position, ko);
                 if cp.distance_nm + CLEARANCE_EPS_NM < via.diameter.half_f64() {
                     violations.push(DrcViolation {
-                severity: Severity::Error,
+                        severity: Severity::Error,
                         kind: ViolationKind::Keepout {
                             layer: shared_layer,
                             keepout: ko.name.clone(),
@@ -1388,7 +1393,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - ta.width.half_f64() - tb.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1424,7 +1429,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - track.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1460,7 +1465,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - track.width.half_f64() - via.diameter.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1497,7 +1502,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                         via.position.y.0.midpoint(pad.position.y.0),
                     );
                     violations.push(DrcViolation {
-                severity: Severity::Error,
+                        severity: Severity::Error,
                         kind: ViolationKind::DrillOverlap {
                             item_a: format!("via#{vi}({})", via.net),
                             item_b: format!("pad({})", pad.name),
@@ -1552,7 +1557,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 let actual = cp.distance_nm - via.diameter.half_f64();
                 if actual + CLEARANCE_EPS_NM < req {
                     violations.push(DrcViolation {
-                severity: Severity::Error,
+                        severity: Severity::Error,
                         kind: ViolationKind::Clearance {
                             actual_nm: actual.round() as i64,
                             required_nm: req.round() as i64,
@@ -1623,7 +1628,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                         via.position.y.0 + (other.position.y.0 - via.position.y.0) / 2,
                     );
                     violations.push(DrcViolation {
-                severity: Severity::Error,
+                        severity: Severity::Error,
                         kind: ViolationKind::Clearance {
                             actual_nm: actual.round() as i64,
                             required_nm: req.round() as i64,
@@ -1680,7 +1685,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let req_edge = board.rules.edge_clearance.0;
             if margin.margin_nm + CLEARANCE_EPS_NM < req_edge as f64 {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::BoardEdge {
                         actual_nm: margin.margin_nm.round() as i64,
                         required_nm: req_edge,
@@ -1709,7 +1714,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                     polygon_overlaps_keepout_nm(&poly.outer, ko, ZONE_KEEPOUT_EPS_NM)
                 {
                     violations.push(DrcViolation {
-                severity: Severity::Error,
+                        severity: Severity::Error,
                         kind: ViolationKind::Keepout {
                             layer: zone.layer,
                             keepout: ko.name.clone(),
@@ -1738,7 +1743,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - track.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1774,7 +1779,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm;
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1810,7 +1815,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             let actual = cp.distance_nm - via.diameter.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -1851,7 +1856,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             if actual + CLEARANCE_EPS_NM < req {
                 let label_b = format!("zone#{zi_b}[{pi_b}]({net_b})");
                 violations.push(DrcViolation {
-                severity: Severity::Error,
+                    severity: Severity::Error,
                     kind: ViolationKind::Clearance {
                         actual_nm: actual.round() as i64,
                         required_nm: req.round() as i64,
@@ -4730,7 +4735,8 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
         vec![Polygon::from_rect(Rect::from_mm(10.0, 9.0, 14.0, 17.0))],
     );
     // Dead copper island on F.Cu (under IslandRemoval::Never -> Warning!)
-    let dead_fcu_warn = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(2.0, 15.0, 4.0, 17.0)));
+    let dead_fcu_warn =
+        FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(2.0, 15.0, 4.0, 17.0)));
     // Dead copper island on B.Cu (area = 6 mm^2 >= MinArea 5 mm^2 -> Warning!)
     let dead_bcu_large_warn =
         FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(2.0, 2.0, 5.0, 4.0)));
@@ -4813,7 +4819,11 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
     let mut sol_warn_only = sol_spoked.clone();
     sol_warn_only.zones[2].polygons.pop();
     let rep_clean = check_drc(&board, &sol_warn_only);
-    assert!(rep_clean.is_clean(), "violations: {:?}", rep_clean.violations);
+    assert!(
+        rep_clean.is_clean(),
+        "violations: {:?}",
+        rep_clean.violations
+    );
     assert_eq!(rep_clean.error_count(), 0);
     assert_eq!(rep_clean.warning_count(), 3);
     assert_eq!(rep_clean.metrics.dead_copper_islands, 2);
@@ -4855,8 +4865,11 @@ fn power_layer_role_violation_edge_cases() {
 
     // 2. board.zones outline ONLY (no solution.zones pour) on a Power layer suppresses
     //    LayerRoleViolation, and a board.zones outline on an invalid layer ID is safely ignored.
-    let mut b2 = Board::builder("board_zone_power_layer", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
-        .rules(DesignRules::default());
+    let mut b2 = Board::builder(
+        "board_zone_power_layer",
+        Rect::from_mm(0.0, 0.0, 20.0, 20.0),
+    )
+    .rules(DesignRules::default());
     let gnd = b2.add_net("GND");
     let aux = b2.add_net("AUX");
     let mut board2 = b2.build();

@@ -98,8 +98,7 @@ impl ReferenceComparison {
                 - reference_drc.metrics.via_count as isize,
             track_delta: router_drc.metrics.track_count as isize
                 - reference_drc.metrics.track_count as isize,
-            drc_delta: router_drc.error_count() as isize
-                - reference_drc.error_count() as isize,
+            drc_delta: router_drc.error_count() as isize - reference_drc.error_count() as isize,
         }
     }
 

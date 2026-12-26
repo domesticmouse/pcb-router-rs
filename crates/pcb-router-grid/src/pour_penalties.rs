@@ -1059,9 +1059,21 @@ mod tests {
         let mut inactive = AntipadWebGrid::new(geom, &board, &cfg_zero, &[]);
         assert!(!inactive.is_active());
         let (x_in, y_in) = geom.snap_point(Point::mm(8.0, 4.0));
-        inactive.stamp_seeded_via(geom, &board, Point::mm(8.0, 4.0), Nm::from_um(600), 0, 2, sig1, 1);
+        inactive.stamp_seeded_via(
+            geom,
+            &board,
+            Point::mm(8.0, 4.0),
+            Nm::from_um(600),
+            0,
+            2,
+            sig1,
+            1,
+        );
         inactive.stamp_temp_via(geom, &board, x_in, y_in, 0, 2, &[false; 256], sig1);
-        assert_eq!(inactive.via_penalty(geom, x_in, y_in, 0, 2, sig2, &board), 0);
+        assert_eq!(
+            inactive.via_penalty(geom, x_in, y_in, 0, 2, sig2, &board),
+            0
+        );
 
         let mut grid = AntipadWebGrid::new(geom, &board, &cfg, &[]);
         assert!(grid.is_active());
@@ -1074,14 +1086,26 @@ mod tests {
         //    (8.0, 4.0) sits on the bottom edge of the zone [6..12, 4..10], so `vy * nx - vx`
         //    lands on row `vy - 1` (y = 3.75mm, outside the zone), killing `+` -> `-`.
         grid.stamp_grid_via(geom, &board, x_in, y_in, 0, 2, gnd, 1);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            0
+        );
         grid.stamp_grid_via(geom, &board, x_out, y_out, 0, 2, sig1, 1);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            0
+        );
 
         grid.stamp_grid_via(geom, &board, x_in, y_in, 0, 2, sig1, 1);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 150);
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            150
+        );
         grid.stamp_grid_via(geom, &board, x_in, y_in, 0, 2, sig1, -1);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            0
+        );
 
         // 2. stamp_seeded_via:
         //    via diameter = 0.9mm (r=0.45mm), eff_clr_via = 0.5mm, half_cand = 0.3mm,
@@ -1089,10 +1113,25 @@ mod tests {
         let seeded_diam = Nm::from_um(900);
         // Same-net inside zone -> no-op.
         grid.stamp_seeded_via(geom, &board, Point::mm(8.0, 4.0), seeded_diam, 0, 2, gnd, 1);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            0
+        );
         // Foreign outside zone -> no-op.
-        grid.stamp_seeded_via(geom, &board, Point::mm(2.0, 2.0), seeded_diam, 0, 2, sig1, 1);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        grid.stamp_seeded_via(
+            geom,
+            &board,
+            Point::mm(2.0, 2.0),
+            seeded_diam,
+            0,
+            2,
+            sig1,
+            1,
+        );
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            0
+        );
 
         // Foreign inside zone at (8.0, 4.0), shifted by +1 nm in x so distance to (10.0, 4.0)
         // is 1_999_999 nm: `dist + 1.0 == 2_000_000.0` (NOT `< thresh`), killing `+ 1.0` -> `- 1.0`,
@@ -1140,19 +1179,37 @@ mod tests {
         already[1] = true;
         // Already stamped on layer 1 -> no-op.
         grid.stamp_temp_via(geom, &board, x_in, y_in, 0, 2, &already, sig1);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            0
+        );
 
         // Same-net -> no-op.
         grid.stamp_temp_via(geom, &board, x_in, y_in, 0, 2, &[false; 256], gnd);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            0
+        );
 
         // Out-of-zone -> no-op.
         grid.stamp_temp_via(geom, &board, x_out, y_out, 0, 2, &[false; 256], sig1);
-        assert_eq!(grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board), 0);
+        assert_eq!(
+            grid.via_penalty(geom, x_near, y_near, 0, 2, sig2, &board),
+            0
+        );
 
         // Foreign in-zone near zone bottom-left edge (6.5, 4.0) -> stamps inside zone, NOT outside!
         let (x_near_edge, y_near_edge) = geom.snap_point(Point::mm(6.5, 4.0));
-        grid.stamp_temp_via(geom, &board, x_near_edge, y_near_edge, 0, 2, &[false; 256], sig1);
+        grid.stamp_temp_via(
+            geom,
+            &board,
+            x_near_edge,
+            y_near_edge,
+            0,
+            2,
+            &[false; 256],
+            sig1,
+        );
         assert_eq!(
             grid.via_penalty(geom, x_left_in, y_left_in, 0, 2, sig2, &board),
             150

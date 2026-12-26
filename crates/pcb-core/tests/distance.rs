@@ -1936,6 +1936,7 @@ fn indexed_polygon_and_board_margin_boundary_and_tie_break_coverage() {
 
 #[test]
 fn indexed_filled_polygon_hole_aware_distances_keepout_and_cutout_margin() {
+    use pcb_core::FilledPolygon;
     use pcb_core::distance::{
         indexed_filled_polygon_overlaps_keepout_nm,
         indexed_filled_polygon_to_board_margin_closest_within_nm,
@@ -1945,7 +1946,6 @@ fn indexed_filled_polygon_hole_aware_distances_keepout_and_cutout_margin() {
         segment_to_indexed_filled_polygon_closest_within_nm,
     };
     use pcb_core::spatial::{IndexedFilledPolygon, IndexedPolygon};
-    use pcb_core::FilledPolygon;
 
     // 20x20 mm outer with a 6x6 mm interior hole [7..13, 7..13].
     let outer = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0));
@@ -1966,12 +1966,9 @@ fn indexed_filled_polygon_hole_aware_distances_keepout_and_cutout_margin() {
     assert!(ifp.contains_point(Point::mm(3.0, 3.0)));
 
     // Point at hole center (10, 10) is 3.0 mm from the hole boundary.
-    let cp_pt = point_to_indexed_filled_polygon_closest_within_nm(
-        Point::mm(10.0, 10.0),
-        &ifp,
-        4_000_000.0,
-    )
-    .expect("point inside hole should measure distance to hole edge");
+    let cp_pt =
+        point_to_indexed_filled_polygon_closest_within_nm(Point::mm(10.0, 10.0), &ifp, 4_000_000.0)
+            .expect("point inside hole should measure distance to hole edge");
     assert!((cp_pt.distance_nm - 3_000_000.0).abs() < 1.0);
     assert!(
         point_to_indexed_filled_polygon_closest_within_nm(Point::mm(10.0, 10.0), &ifp, 2_000_000.0)
@@ -2004,7 +2001,8 @@ fn indexed_filled_polygon_hole_aware_distances_keepout_and_cutout_margin() {
     assert!((cp_pad.distance_nm - 2_000_000.0).abs() < 1.0);
 
     // Solid island [9..11, 9..11] inside the hole [7..13] has 2.0 mm clearance (not 0.0!).
-    let inner_island = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(9.0, 9.0, 11.0, 11.0)));
+    let inner_island =
+        FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(9.0, 9.0, 11.0, 11.0)));
     let i_inner = IndexedFilledPolygon::new(&inner_island);
     let cp_poly = indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(
         &ifp,
@@ -2140,9 +2138,9 @@ fn board_zone_outline_geom_solution_and_spatial_hole_primitives() {
 
 #[test]
 fn indexed_filled_polygon_board_margin_all_branches_and_tie_breakers() {
+    use pcb_core::FilledPolygon;
     use pcb_core::distance::indexed_filled_polygon_to_board_margin_closest_within_nm;
     use pcb_core::spatial::{IndexedFilledPolygon, IndexedPolygon};
-    use pcb_core::FilledPolygon;
 
     // 1. Polygon completely outside polygon board outline: negative margin & deterministic vertex tie-break.
     let outline_poly = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0));
@@ -2359,9 +2357,9 @@ fn indexed_filled_polygon_board_margin_all_branches_and_tie_breakers() {
 
 #[test]
 fn indexed_filled_polygon_keepout_overlap_rect_and_polygon_all_steps() {
+    use pcb_core::FilledPolygon;
     use pcb_core::distance::indexed_filled_polygon_overlaps_keepout_nm;
     use pcb_core::spatial::IndexedFilledPolygon;
-    use pcb_core::FilledPolygon;
 
     let make_ko = |rect: Rect, polygon: Option<Polygon>| Keepout {
         name: "K".into(),
@@ -2495,6 +2493,7 @@ fn indexed_filled_polygon_keepout_overlap_rect_and_polygon_all_steps() {
 
 #[test]
 fn indexed_filled_polygon_distances_and_within_predicates_boundaries() {
+    use pcb_core::FilledPolygon;
     use pcb_core::distance::{
         indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm,
         indexed_filled_polygon_within_polygon_nm, indexed_filled_polygons_within_distance_nm,
@@ -2503,7 +2502,6 @@ fn indexed_filled_polygon_distances_and_within_predicates_boundaries() {
         segment_to_indexed_filled_polygon_closest_within_nm,
     };
     use pcb_core::spatial::IndexedFilledPolygon;
-    use pcb_core::FilledPolygon;
 
     // Outer [0..20, 0..20] with hole [7..13, 7..13] ordered so edge 0 is at right (x=13).
     let outer = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0));
@@ -2524,19 +2522,14 @@ fn indexed_filled_polygon_distances_and_within_predicates_boundaries() {
     let cp_pt0 = point_to_indexed_filled_polygon_closest_within_nm(Point::mm(2.0, 2.0), &ifp, 0.0)
         .expect("contained point must match at max_dist_nm = 0.0");
     assert_eq!(cp_pt0.distance_nm, 0.0);
-    let cp_pt_tie = point_to_indexed_filled_polygon_closest_within_nm(
-        Point::mm(10.0, 10.0),
-        &ifp,
-        4_000_000.0,
-    )
-    .expect("hole center must hit hole boundary");
+    let cp_pt_tie =
+        point_to_indexed_filled_polygon_closest_within_nm(Point::mm(10.0, 10.0), &ifp, 4_000_000.0)
+            .expect("hole center must hit hole boundary");
     assert_eq!(cp_pt_tie.point_b, Point::mm(13.0, 10.0));
 
     // Segment: negative max_dist -> None, zero max_dist on copper -> Some(0), symmetric segment in hole.
     let copper_seg = Segment::new(Point::mm(2.0, 2.0), Point::mm(3.0, 2.0));
-    assert!(
-        segment_to_indexed_filled_polygon_closest_within_nm(copper_seg, &ifp, -1.0).is_none()
-    );
+    assert!(segment_to_indexed_filled_polygon_closest_within_nm(copper_seg, &ifp, -1.0).is_none());
     assert_eq!(
         segment_to_indexed_filled_polygon_closest_within_nm(copper_seg, &ifp, 0.0)
             .expect("contained segment must match at 0.0")

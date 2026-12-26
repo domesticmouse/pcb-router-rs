@@ -430,7 +430,10 @@ fn circumscribed_round_rect(
     let to_world = |lx: f64, ly: f64| -> IntPoint<i64> {
         let wx = lx * cos_r - ly * sin_r;
         let wy = lx * sin_r + ly * cos_r;
-        IntPoint::new(center.x.0 + wx.round() as i64, center.y.0 + wy.round() as i64)
+        IntPoint::new(
+            center.x.0 + wx.round() as i64,
+            center.y.0 + wy.round() as i64,
+        )
     };
 
     let hw = (width as f64) * 0.5;
@@ -608,7 +611,10 @@ pub fn board_substrate_inset(board: &Board) -> Result<IntShapes<i64>, PourError>
 /// Compute the inward-conservative region inside the board's **Board Substrate** inset by an
 /// arbitrary non-negative Euclidean `margin_nm` (outer boundary eroded by `margin_nm`, minus
 /// all interior cutouts inflated outward by `margin_nm`).
-pub fn board_substrate_inset_by(board: &Board, margin_nm: i64) -> Result<IntShapes<i64>, PourError> {
+pub fn board_substrate_inset_by(
+    board: &Board,
+    margin_nm: i64,
+) -> Result<IntShapes<i64>, PourError> {
     let edge_clr = margin_nm.max(0);
 
     let outer_inset: IntShapes<i64> = if let Some(ref poly) = board.outline_polygon {
@@ -619,8 +625,14 @@ pub fn board_substrate_inset_by(board: &Board, margin_nm: i64) -> Result<IntShap
         offset_shapes_inward_conservative(&outer_shapes, edge_clr)?
     } else {
         let shrunk = Rect {
-            min: Point::nm(board.outline.min.x.0 + edge_clr, board.outline.min.y.0 + edge_clr),
-            max: Point::nm(board.outline.max.x.0 - edge_clr, board.outline.max.y.0 - edge_clr),
+            min: Point::nm(
+                board.outline.min.x.0 + edge_clr,
+                board.outline.min.y.0 + edge_clr,
+            ),
+            max: Point::nm(
+                board.outline.max.x.0 - edge_clr,
+                board.outline.max.y.0 - edge_clr,
+            ),
         };
         match rect_to_ccw_contour(shrunk) {
             Some(c) => vec![vec![c]],
@@ -794,8 +806,8 @@ fn signed_distance_to_indexed_poly(
     initial_radius_nm: i64,
     bbox_diag_nm: i64,
 ) -> f64 {
-    use std::ops::ControlFlow;
     use pcb_core::distance::point_to_segment_distance_nm;
+    use std::ops::ControlFlow;
 
     let inside = indexed.contains_point(pt);
 
@@ -838,8 +850,7 @@ pub fn max_margin_interior_point(shapes: &IntShapes<i64>) -> Option<(Point, f64)
             let is_better = match best {
                 None => true,
                 Some((bp, bm)) => {
-                    margin > bm + 1.0
-                        || ((margin - bm).abs() <= 1.0 && (pt.x, pt.y) < (bp.x, bp.y))
+                    margin > bm + 1.0 || ((margin - bm).abs() <= 1.0 && (pt.x, pt.y) < (bp.x, bp.y))
                 }
             };
             if is_better {
@@ -1015,10 +1026,7 @@ mod tests {
         ]]
     }
 
-    fn square_with_hole(
-        outer: (i64, i64, i64, i64),
-        hole: (i64, i64, i64, i64),
-    ) -> IntShape<i64> {
+    fn square_with_hole(outer: (i64, i64, i64, i64), hole: (i64, i64, i64, i64)) -> IntShape<i64> {
         vec![
             vec![
                 IntPoint::new(outer.0, outer.1),
@@ -1052,22 +1060,17 @@ mod tests {
         assert!(rect_to_ccw_contour(Rect::new(Point::nm(0, 0), Point::nm(10, 20))).is_some());
 
         // Polygon conversions: < 3 vertices, collinear, CCW triangle, CW triangle.
-        assert!(polygon_to_ccw_contour(&Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0)])).is_none());
-        let ccw_tri = Polygon::new(vec![
-            Point::nm(0, 0),
-            Point::nm(10, 0),
-            Point::nm(0, 10),
-        ]);
+        assert!(
+            polygon_to_ccw_contour(&Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0)]))
+                .is_none()
+        );
+        let ccw_tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0), Point::nm(0, 10)]);
         let ccw = polygon_to_ccw_contour(&ccw_tri).unwrap();
         assert_eq!(ccw.len(), 3);
         assert_eq!(ccw[0], IntPoint::new(0, 0));
         assert_eq!(ccw[1], IntPoint::new(10, 0));
 
-        let cw_tri = Polygon::new(vec![
-            Point::nm(0, 0),
-            Point::nm(0, 10),
-            Point::nm(10, 0),
-        ]);
+        let cw_tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(0, 10), Point::nm(10, 0)]);
         let normalized = polygon_to_ccw_contour(&cw_tri).unwrap();
         assert_eq!(
             normalized,
@@ -1094,7 +1097,10 @@ mod tests {
         let min_ok = MIN_SAFE_COORD_NM + margin;
         let max_ok = MAX_SAFE_COORD_NM - margin;
 
-        let ok_board = minimal_board(Rect::new(Point::nm(min_ok, min_ok), Point::nm(max_ok, max_ok)));
+        let ok_board = minimal_board(Rect::new(
+            Point::nm(min_ok, min_ok),
+            Point::nm(max_ok, max_ok),
+        ));
         assert!(validate_board_coordinates(&ok_board, &[], &[]).is_ok());
 
         // Each coordinate 1 nm past safe bound must fail independently.
@@ -1119,7 +1125,13 @@ mod tests {
         assert!(circle[0].x > 0 && circle[0].y > 0);
 
         // Circle pad with odd diameter to distinguish (d + 1) / 2 from (d - 1) / 2 and (d * 1) / 2.
-        let cpad = make_pad(Point::nm(0, 0), PadShape::Circle { diameter: Nm(100_001) }, 0);
+        let cpad = make_pad(
+            Point::nm(0, 0),
+            PadShape::Circle {
+                diameter: Nm(100_001),
+            },
+            0,
+        );
         assert_eq!(
             circumscribed_pad_halo(&cpad, 50_000),
             circumscribed_circle(Point::nm(0, 0), 100_001)
@@ -1355,7 +1367,10 @@ mod tests {
             IntPoint::new(0, 400_000),
         ]];
         let (cp_pt, cp_m) = max_margin_interior_point_for_shape(&corner_pocket).unwrap();
-        assert!(cp_m > 195_000.0, "expected SW 200k pocket, got {cp_m} at {cp_pt:?}");
+        assert!(
+            cp_m > 195_000.0,
+            "expected SW 200k pocket, got {cp_m} at {cp_pt:?}"
+        );
         assert!(cp_pt.x.0 < 500_000 && cp_pt.y.0 < 500_000);
 
         // Symmetric holed square: root center is inside the hole, all 4 quadrants tie -> picks (-nh, -nh).

@@ -492,7 +492,8 @@ impl<R: Router> Router for PostPourRouter<R> {
             }
         }
 
-        let debug = build_merged_overlay(inner_out.debug, &[], &pour, self.config.emit_debug_overlay);
+        let debug =
+            build_merged_overlay(inner_out.debug, &[], &pour, self.config.emit_debug_overlay);
         let dead_count = pour.dead_copper.len();
         let zone_count = pour.zones.len();
 
@@ -1091,7 +1092,12 @@ mod tests {
             .find(|z| z.net == vcc && z.layer == LayerId(1))
             .unwrap();
         assert!(!post_out_no_emi.solution.vias.is_empty());
-        for v in post_out_no_emi.solution.vias.iter().filter(|v| v.net == gnd) {
+        for v in post_out_no_emi
+            .solution
+            .vias
+            .iter()
+            .filter(|v| v.net == gnd)
+        {
             assert!(
                 post_vcc_no_emi
                     .polygons
@@ -1148,7 +1154,10 @@ mod tests {
             .filter(|z| z.net == gnd_s && z.layer == LayerId::TOP)
             .map(|z| z.polygons.len())
             .sum();
-        assert_eq!(top_gnd_polys, 2, "rescued TOP island must be re-poured into zones");
+        assert_eq!(
+            top_gnd_polys, 2,
+            "rescued TOP island must be re-poured into zones"
+        );
 
         let mut cfg = PourPipelineConfig::default();
         cfg.emi.grid = Some(crate::config::StitchGridConfig {

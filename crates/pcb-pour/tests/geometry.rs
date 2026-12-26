@@ -8,7 +8,9 @@ use pcb_core::distance::{
     segment_to_indexed_filled_polygon_closest_within_nm,
 };
 use pcb_core::spatial::{IndexedFilledPolygon, IndexedPolygon};
-use pcb_core::{Board, LayerId, Nm, Pad, PadId, PadShape, Point, Polygon, Rect, Track, ZoneOutline};
+use pcb_core::{
+    Board, LayerId, Nm, Pad, PadId, PadShape, Point, Polygon, Rect, Track, ZoneOutline,
+};
 use pcb_pour::geom::{
     MAX_SAFE_COORD_NM, MIN_SAFE_COORD_NM, board_substrate_inset, circumscribed_circle,
     circumscribed_pad_halo, circumscribed_track_halo, difference_with_contours,
@@ -45,7 +47,8 @@ fn boolean_difference_extracts_clean_ccw_outer_and_cw_hole() {
 
 #[test]
 fn circumscribed_circle_and_track_halos_satisfy_exact_euclidean_clearance() {
-    let sheet = union_contours(&[rect_to_ccw_contour(Rect::from_mm(0.0, 0.0, 40.0, 40.0)).unwrap()]);
+    let sheet =
+        union_contours(&[rect_to_ccw_contour(Rect::from_mm(0.0, 0.0, 40.0, 40.0)).unwrap()]);
 
     // Circular obstacle at (10, 10), radius 0.5mm, clearance 0.5mm -> required center dist >= 1.0mm.
     let center = Point::mm(10.0, 10.0);
@@ -55,8 +58,9 @@ fn circumscribed_circle_and_track_halos_satisfy_exact_euclidean_clearance() {
     let polys = int_shapes_to_filled_polygons(&after_circle);
     assert_eq!(polys.len(), 1);
     let indexed = IndexedFilledPolygon::new(&polys[0]);
-    let cp = point_to_indexed_filled_polygon_closest_within_nm(center, &indexed, req_r.0 as f64 + 1e5)
-        .expect("should find closest point on hole boundary");
+    let cp =
+        point_to_indexed_filled_polygon_closest_within_nm(center, &indexed, req_r.0 as f64 + 1e5)
+            .expect("should find closest point on hole boundary");
     assert!(
         cp.distance_nm >= req_r.0 as f64,
         "circumscribed circle halo distance {} nm < required {} nm",
@@ -95,7 +99,8 @@ fn circumscribed_circle_and_track_halos_satisfy_exact_euclidean_clearance() {
 
 #[test]
 fn circumscribed_pad_halos_satisfy_exact_euclidean_clearance_for_all_shapes_and_rotations() {
-    let sheet = union_contours(&[rect_to_ccw_contour(Rect::from_mm(0.0, 0.0, 30.0, 30.0)).unwrap()]);
+    let sheet =
+        union_contours(&[rect_to_ccw_contour(Rect::from_mm(0.0, 0.0, 30.0, 30.0)).unwrap()]);
     let clearance = Nm::from_um(350);
 
     let shapes = [
@@ -178,7 +183,11 @@ fn board_substrate_inset_handles_concave_outline_and_cutouts_conservatively() {
     let inset = board_substrate_inset(&board).expect("inset should succeed");
     let polys = int_shapes_to_filled_polygons(&inset);
     assert_eq!(polys.len(), 1);
-    assert_eq!(polys[0].holes.len(), 1, "interior cutout must become a hole");
+    assert_eq!(
+        polys[0].holes.len(),
+        1,
+        "interior cutout must become a hole"
+    );
 
     let indexed = IndexedFilledPolygon::new(&polys[0]);
     let outline_indexed = board.outline_polygon.as_ref().map(IndexedPolygon::new);
@@ -208,7 +217,11 @@ fn morphological_opening_prunes_thin_neck_and_preserves_wide_pads() {
     let thin_neck = rect_to_ccw_contour(Rect::from_mm(3.5, 1.95, 6.5, 2.05)).unwrap();
 
     let combined = union_contours(&[left, right, thin_neck]);
-    assert_eq!(combined.len(), 1, "before opening, neck bridges both squares");
+    assert_eq!(
+        combined.len(),
+        1,
+        "before opening, neck bridges both squares"
+    );
 
     let opened = morphological_opening(&combined, Nm::from_um(250)).unwrap();
     assert_eq!(
@@ -245,6 +258,7 @@ fn coordinate_overflow_validation_rejects_out_of_range_inputs_upfront() {
         Point::nm(0, 0),
         Point::nm(0, 1_000_000),
     ]);
-    let err2 = validate_board_coordinates(&board, &[], &[]).expect_err("must reject negative overflow");
+    let err2 =
+        validate_board_coordinates(&board, &[], &[]).expect_err("must reject negative overflow");
     assert!(matches!(err2, PourError::CoordinateOutOfRange { .. }));
 }

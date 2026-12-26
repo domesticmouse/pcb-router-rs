@@ -230,18 +230,17 @@ pub(super) fn parse_zone_pour_rules(
     }
 
     let default_mt = ZoneOutline::DEFAULT_MIN_THICKNESS.as_mm();
-    let min_thickness_mm = match find_child_in(zone, "min_thickness")
-        .and_then(|m| m.get(1)?.as_f64())
-    {
-        Some(mt) if mt > 0.0 => mt,
-        Some(mt) => {
-            warnings.push(format!(
-                "{zone_desc} has non-positive min_thickness {mt}; defaulting to {default_mt}mm"
-            ));
-            default_mt
-        }
-        None => default_mt,
-    };
+    let min_thickness_mm =
+        match find_child_in(zone, "min_thickness").and_then(|m| m.get(1)?.as_f64()) {
+            Some(mt) if mt > 0.0 => mt,
+            Some(mt) => {
+                warnings.push(format!(
+                    "{zone_desc} has non-positive min_thickness {mt}; defaulting to {default_mt}mm"
+                ));
+                default_mt
+            }
+            None => default_mt,
+        };
 
     let default_tg = ZoneOutline::DEFAULT_THERMAL_GAP.as_mm();
     let default_tbw = ZoneOutline::DEFAULT_THERMAL_BRIDGE_WIDTH.as_mm();
@@ -258,8 +257,7 @@ pub(super) fn parse_zone_pour_rules(
             ));
         }
 
-        if let Some(smoothing) =
-            find_child_in(fill, "smoothing").and_then(|s| s.get(1)?.as_atom())
+        if let Some(smoothing) = find_child_in(fill, "smoothing").and_then(|s| s.get(1)?.as_atom())
             && smoothing != "none"
         {
             warnings.push(format!(

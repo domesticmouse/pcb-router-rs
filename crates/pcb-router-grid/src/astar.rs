@@ -803,7 +803,9 @@ impl<'a> GridEngine<'a> {
         for &ti in &comp.trunk_indices {
             let trunk_l = self.plane_trunks[ti].layer_idx;
             let trunk_track_allowed = !self.layer_track_disallowed[trunk_l as usize];
-            let active_w = self.board.effective_trace_width(self.plane_trunks[ti].trunk.net);
+            let active_w = self
+                .board
+                .effective_trace_width(self.plane_trunks[ti].trunk.net);
             for poly in &self.plane_trunks[ti].trunk.polygons {
                 if !poly.is_valid() {
                     continue;
@@ -2681,14 +2683,62 @@ mod tests {
         let n2 = b.add_net("N2");
         let n3 = b.add_net("N3");
         let n4 = b.add_net("N4");
-        b.add_smd_circle_pad("A1", Point::mm(2.0, 2.0), Nm::from_mm(0.6), LayerId(0), Some(n1));
-        b.add_smd_circle_pad("A2", Point::mm(4.0, 4.0), Nm::from_mm(0.6), LayerId(0), Some(n1));
-        b.add_smd_circle_pad("B1", Point::mm(2.0, 8.0), Nm::from_mm(0.6), LayerId(0), Some(n2));
-        b.add_smd_circle_pad("B2", Point::mm(8.0, 8.0), Nm::from_mm(0.6), LayerId(0), Some(n2));
-        b.add_smd_circle_pad("C1", Point::mm(8.0, 2.0), Nm::from_mm(0.6), LayerId(0), Some(n3));
-        b.add_smd_circle_pad("C2", Point::mm(8.0, 2.0), Nm::from_mm(0.6), LayerId(1), Some(n3));
-        b.add_smd_circle_pad("D1", Point::mm(2.0, 10.0), Nm::from_mm(0.6), LayerId(0), Some(n4));
-        b.add_smd_circle_pad("D2", Point::mm(4.0, 10.0), Nm::from_mm(0.6), LayerId(0), Some(n4));
+        b.add_smd_circle_pad(
+            "A1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "A2",
+            Point::mm(4.0, 4.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "B1",
+            Point::mm(2.0, 8.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "B2",
+            Point::mm(8.0, 8.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "C1",
+            Point::mm(8.0, 2.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(n3),
+        );
+        b.add_smd_circle_pad(
+            "C2",
+            Point::mm(8.0, 2.0),
+            Nm::from_mm(0.6),
+            LayerId(1),
+            Some(n3),
+        );
+        b.add_smd_circle_pad(
+            "D1",
+            Point::mm(2.0, 10.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(n4),
+        );
+        b.add_smd_circle_pad(
+            "D2",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(n4),
+        );
         let board = b.build();
 
         let tr_n1 = Track {
@@ -2791,10 +2841,23 @@ mod tests {
         assert_eq!(cc, vec![id2 as u32]);
 
         // 3. GridEngine::run preserves non-conflicting track-only and via-only ripup seeds.
-        let mut bt = Board::builder("run_track_seed", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(1);
+        let mut bt =
+            Board::builder("run_track_seed", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(1);
         let nt = bt.add_net("NT");
-        bt.add_smd_circle_pad("T1", Point::mm(2.0, 2.0), Nm::from_mm(0.6), LayerId(0), Some(nt));
-        bt.add_smd_circle_pad("T2", Point::mm(8.0, 2.0), Nm::from_mm(0.6), LayerId(0), Some(nt));
+        bt.add_smd_circle_pad(
+            "T1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(nt),
+        );
+        bt.add_smd_circle_pad(
+            "T2",
+            Point::mm(8.0, 2.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(nt),
+        );
         let board_t = bt.build();
         let detour = vec![
             Track {
@@ -2823,8 +2886,20 @@ mod tests {
 
         let mut bv = Board::builder("run_via_seed", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(2);
         let nv = bv.add_net("NV");
-        bv.add_smd_circle_pad("V1", Point::mm(5.0, 5.0), Nm::from_mm(0.6), LayerId(0), Some(nv));
-        bv.add_smd_circle_pad("V2", Point::mm(5.0, 5.0), Nm::from_mm(0.6), LayerId(1), Some(nv));
+        bv.add_smd_circle_pad(
+            "V1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(nv),
+        );
+        bv.add_smd_circle_pad(
+            "V2",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(0.6),
+            LayerId(1),
+            Some(nv),
+        );
         let board_v = bv.build();
         let custom_via = Via {
             net: nv,
@@ -2972,11 +3047,7 @@ mod tests {
                 Some(n1),
                 Some(Nm::from_mm(0.4)),
             );
-            b.add_keepout(
-                "KO_T3",
-                Rect::from_mm(16.5, 4.5, 19.5, 7.5),
-                LayerSet::All,
-            );
+            b.add_keepout("KO_T3", Rect::from_mm(16.5, 4.5, 19.5, 7.5), LayerSet::All);
             // - SMD pad ONLY on In1.Cu (Power layer) at (18.0, 9.0)
             b.add_smd_circle_pad(
                 "SMD_PWR",
@@ -3102,13 +3173,19 @@ mod tests {
                 PlaneTrunk {
                     net: n1,
                     layer: LayerId(1),
-                    polygons: vec![FilledPolygon::new(rect_poly(10.0, 10.0, 18.0, 14.0), vec![])],
+                    polygons: vec![FilledPolygon::new(
+                        rect_poly(10.0, 10.0, 18.0, 14.0),
+                        vec![],
+                    )],
                 },
                 // Trunk 1: Signal layer (B.Cu) covering [10..18, 15..18]
                 PlaneTrunk {
                     net: n1,
                     layer: LayerId(2),
-                    polygons: vec![FilledPolygon::new(rect_poly(10.0, 15.0, 18.0, 18.0), vec![])],
+                    polygons: vec![FilledPolygon::new(
+                        rect_poly(10.0, 15.0, 18.0, 18.0),
+                        vec![],
+                    )],
                 },
             ],
             ..Default::default()
@@ -3153,10 +3230,19 @@ mod tests {
             is_stamped(&eng, 2.0, 2.25, 0),
             "exact reach + CONTACT_EPS_NM boundary cell on fixed track"
         );
-        assert!(!is_stamped(&eng, 2.0, 2.5, 0), "outside reach of fixed track");
-        assert!(!is_stamped(&eng, 3.0, 2.0, 0), "statically blocked on fixed track");
+        assert!(
+            !is_stamped(&eng, 2.0, 2.5, 0),
+            "outside reach of fixed track"
+        );
+        assert!(
+            !is_stamped(&eng, 3.0, 2.0, 0),
+            "statically blocked on fixed track"
+        );
         assert!(!is_stamped(&eng, 4.0, 2.0, 0), "pad-blocked on fixed track");
-        assert!(!is_stamped(&eng, 5.0, 2.0, 0), "fixed-copper-blocked on fixed track");
+        assert!(
+            !is_stamped(&eng, 5.0, 2.0, 0),
+            "fixed-copper-blocked on fixed track"
+        );
 
         // Fixed via assertions:
         assert!(is_stamped(&eng, 2.0, 6.0, 0), "clear cell on fixed via");
@@ -3164,16 +3250,37 @@ mod tests {
             is_stamped(&eng, 2.0, 6.5, 0),
             "exact reach + CONTACT_EPS_NM boundary cell on fixed via"
         );
-        assert!(!is_stamped(&eng, 2.0, 6.75, 0), "outside reach of fixed via");
-        assert!(!is_stamped(&eng, 4.0, 6.0, 0), "statically blocked on fixed via");
+        assert!(
+            !is_stamped(&eng, 2.0, 6.75, 0),
+            "outside reach of fixed via"
+        );
+        assert!(
+            !is_stamped(&eng, 4.0, 6.0, 0),
+            "statically blocked on fixed via"
+        );
         assert!(!is_stamped(&eng, 6.0, 6.0, 0), "pad-blocked on fixed via");
-        assert!(!is_stamped(&eng, 8.0, 6.0, 0), "fixed-copper-blocked on fixed via");
+        assert!(
+            !is_stamped(&eng, 8.0, 6.0, 0),
+            "fixed-copper-blocked on fixed via"
+        );
 
         // Power trunk (In1.Cu, allow_bb=false):
-        assert!(is_stamped(&eng, 15.0, 10.5, 1), "clear cell inside Power trunk");
-        assert!(!is_stamped(&eng, 10.75, 12.0, 1), "F.Cu keepout blocks via on Power trunk");
-        assert!(!is_stamped(&eng, 12.0, 12.0, 1), "F.Cu foreign pad blocks via on Power trunk");
-        assert!(!is_stamped(&eng, 13.0, 12.0, 1), "F.Cu foreign fixed via blocks via on Power trunk");
+        assert!(
+            is_stamped(&eng, 15.0, 10.5, 1),
+            "clear cell inside Power trunk"
+        );
+        assert!(
+            !is_stamped(&eng, 10.75, 12.0, 1),
+            "F.Cu keepout blocks via on Power trunk"
+        );
+        assert!(
+            !is_stamped(&eng, 12.0, 12.0, 1),
+            "F.Cu foreign pad blocks via on Power trunk"
+        );
+        assert!(
+            !is_stamped(&eng, 13.0, 12.0, 1),
+            "F.Cu foreign fixed via blocks via on Power trunk"
+        );
 
         // Signal trunk (B.Cu, allow_bb=false):
         assert!(
@@ -3194,7 +3301,11 @@ mod tests {
         );
 
         // resolve_pad_entries_for_pad assertions:
-        let idx_tht_clear = board.pads.iter().position(|p| p.name == "THT_CLEAR").unwrap();
+        let idx_tht_clear = board
+            .pads
+            .iter()
+            .position(|p| p.name == "THT_CLEAR")
+            .unwrap();
         let idx_tht_t3 = board.pads.iter().position(|p| p.name == "THT_T3").unwrap();
         let idx_smd_pwr = board.pads.iter().position(|p| p.name == "SMD_PWR").unwrap();
 
@@ -3255,8 +3366,14 @@ mod tests {
         let (fx, fy) = eng.snap_point(Point::mm(18.25, 12.0));
         let fixed_blk_cell = eng.idx(fx, fy, 0);
         assert!(!eng.is_track_cell_statically_blocked(fx, fy, 0, fixed_blk_cell, active_w));
-        assert!(!eng.pad_obstacles.is_track_blocked(fixed_blk_cell, track_ov.as_deref()));
-        assert!(eng.fixed_copper.is_track_blocked(fixed_blk_cell, fixed_ov.as_ref()));
+        assert!(
+            !eng.pad_obstacles
+                .is_track_blocked(fixed_blk_cell, track_ov.as_deref())
+        );
+        assert!(
+            eng.fixed_copper
+                .is_track_blocked(fixed_blk_cell, fixed_ov.as_ref())
+        );
         entries.clear();
         eng.resolve_pad_entries_for_pad(
             n1,
@@ -3374,21 +3491,18 @@ mod tests {
                 400,
             )
             .unwrap();
-        assert_eq!(path_diag.len(), 3, "blocked s1 must prevent direct diagonal");
+        assert_eq!(
+            path_diag.len(),
+            3,
+            "blocked s1 must prevent direct diagonal"
+        );
 
         // 2. Straight east on L0 (2 ortho steps): no bend cost (dir==8 on first step, same dir on second).
         let (bx, by) = eng.snap_point(Point::mm(2.0, 2.0));
         let src_b = eng.idx(bx, by, 0);
         let dst_straight = eng.idx(bx + 2, by, 0);
-        eng.astar_search(
-            &[src_b],
-            &[dst_straight],
-            &[],
-            active_w,
-            ov.as_deref(),
-            400,
-        )
-        .unwrap();
+        eng.astar_search(&[src_b], &[dst_straight], &[], active_w, ov.as_deref(), 400)
+            .unwrap();
         assert_eq!(eng.g_score[dst_straight], 200);
 
         // 3. Forced bend on L0: from (2.0, 2.0) to (2.5, 2.5) with high diag_cost so it takes
@@ -3404,14 +3518,7 @@ mod tests {
             .unwrap();
         let dst_bend = eng_bend.idx(bx + 1, by + 1, 0);
         eng_bend
-            .astar_search(
-                &[src_b],
-                &[dst_bend],
-                &[],
-                active_w,
-                ov_b.as_deref(),
-                400,
-            )
+            .astar_search(&[src_b], &[dst_bend], &[], active_w, ov_b.as_deref(), 400)
             .unwrap();
         assert_eq!(eng_bend.g_score[dst_bend], 270);
         eng_bend.pad_obstacles.end_net(eng_bend.geom, &board, n1);
@@ -3419,30 +3526,16 @@ mod tests {
         // 4. Vertical move on odd layer L1 (preferred direction -> NO layer_bias_cost):
         let src_l1 = eng.idx(bx, by, 1);
         let dst_l1_v = eng.idx(bx, by + 1, 1);
-        eng.astar_search(
-            &[src_l1],
-            &[dst_l1_v],
-            &[],
-            active_w,
-            ov.as_deref(),
-            400,
-        )
-        .unwrap();
+        eng.astar_search(&[src_l1], &[dst_l1_v], &[], active_w, ov.as_deref(), 400)
+            .unwrap();
         assert_eq!(eng.g_score[dst_l1_v], 100);
 
         // 5. History / 4 cost when occ == 0 (history = 12 -> +3, killing > -> >=, / -> %, / -> *):
         let dst_hist = eng.idx(bx + 1, by, 0);
         eng.occ_track[dst_hist] = 0;
         eng.history[dst_hist] = 12;
-        eng.astar_search(
-            &[src_b],
-            &[dst_hist],
-            &[],
-            active_w,
-            ov.as_deref(),
-            400,
-        )
-        .unwrap();
+        eng.astar_search(&[src_b], &[dst_hist], &[], active_w, ov.as_deref(), 400)
+            .unwrap();
         assert_eq!(eng.g_score[dst_hist], 103);
 
         eng.pad_obstacles.end_net(eng.geom, &board, n1);

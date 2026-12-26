@@ -34,10 +34,10 @@ use pcb_core::{
     Point, Rect, Track, Via, ZoneOutline,
 };
 
+use crate::PourError;
 use crate::config::PourPipelineConfig;
 use crate::filler::fill_candidate_zones;
 use crate::stitch::make_through_via;
-use crate::PourError;
 
 /// Extra safety margin (in nm) matching `stitch::LEGAL_SAFETY_EPS_NM`.
 const LEGAL_SAFETY_EPS_NM: f64 = 16.0;
@@ -187,9 +187,7 @@ fn is_via_legal_local(
         if track.net == net_id {
             continue;
         }
-        let clr = board
-            .effective_clearance(Some(net_id), Some(track.net))
-            .0 as f64;
+        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
         let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
         if point_to_segment_distance_nm(pos, track.segment()) < req {
             return false;
@@ -205,9 +203,7 @@ fn is_via_legal_local(
                 return false;
             }
         } else {
-            let clr = board
-                .effective_clearance(Some(net_id), Some(via.net))
-                .0 as f64;
+            let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
             let other_r = via.diameter.max(via.drill).half_f64();
             let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
             if dist < req {
@@ -276,9 +272,7 @@ fn is_track_legal_local(
         if track.layer != layer || track.net == net_id {
             continue;
         }
-        let clr = board
-            .effective_clearance(Some(net_id), Some(track.net))
-            .0 as f64;
+        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
         let req = half_w + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
         if segment_to_segment_distance_nm(seg, track.segment()) < req {
             return false;
@@ -290,9 +284,7 @@ fn is_track_legal_local(
         if !via.spans_layer(layer) || via.net == net_id {
             continue;
         }
-        let clr = board
-            .effective_clearance(Some(net_id), Some(via.net))
-            .0 as f64;
+        let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
         let other_r = via.diameter.max(via.drill).half_f64();
         let req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
         if point_to_segment_distance_nm(via.position, seg) < req {
@@ -494,7 +486,11 @@ pub(crate) fn run_plane_fanout(
         .iter()
         .enumerate()
         .map(|(i, ko)| AabbEntry {
-            bbox: ko.polygon.as_ref().and_then(|p| p.bbox()).unwrap_or(ko.rect),
+            bbox: ko
+                .polygon
+                .as_ref()
+                .and_then(|p| p.bbox())
+                .unwrap_or(ko.rect),
             index: i as u32,
         })
         .collect();
@@ -504,7 +500,13 @@ pub(crate) fn run_plane_fanout(
         .nets
         .iter()
         .filter_map(|n| n.clearance)
-        .fold(board.rules.clearance.max(board.rules.effective_min_clearance()), |a, b| a.max(b))
+        .fold(
+            board
+                .rules
+                .clearance
+                .max(board.rules.effective_min_clearance()),
+            |a, b| a.max(b),
+        )
         .0;
 
     let mut out = PlaneFanoutOutput::default();
@@ -722,7 +724,10 @@ pub(crate) fn run_plane_fanout(
 
 #[cfg(test)]
 mod tests {
-    use pcb_core::{Board, Layer, LayerId, LayerRole, LayerSet, Nm, PadConnection, Point, Polygon, Rect, ZoneOutline};
+    use pcb_core::{
+        Board, Layer, LayerId, LayerRole, LayerSet, Nm, PadConnection, Point, Polygon, Rect,
+        ZoneOutline,
+    };
 
     use super::*;
 
@@ -742,11 +747,29 @@ mod tests {
         let gnd = b.add_net("GND");
 
         // Qualifying F.Cu SMD pad (even though F.Cu also has a GND pour!).
-        b.add_smd_circle_pad("G_SMD", Point::mm(6.0, 8.0), Nm::from_mm(1.0), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G_SMD",
+            Point::mm(6.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
         // THT pad -> must be skipped by Plane Fanout.
-        b.add_tht_pad("G_THT", Point::mm(12.0, 8.0), Nm::from_mm(1.4), Nm::from_mm(0.7), Some(gnd));
+        b.add_tht_pad(
+            "G_THT",
+            Point::mm(12.0, 8.0),
+            Nm::from_mm(1.4),
+            Nm::from_mm(0.7),
+            Some(gnd),
+        );
         // PadConnection::None SMD pad -> must be skipped by Plane Fanout.
-        b.add_smd_circle_pad("G_NONE", Point::mm(18.0, 8.0), Nm::from_mm(1.0), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G_NONE",
+            Point::mm(18.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
 
         let full = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 23.5, 15.5));
         b.add_zone(gnd, LayerId(0), full.clone(), Nm::from_um(250)); // outer F.Cu pour
@@ -760,8 +783,8 @@ mod tests {
             .unwrap()
             .zone_connect = Some(PadConnection::None);
 
-        let res = run_plane_fanout(&board, &PourPipelineConfig::default())
-            .expect("fanout succeeds");
+        let res =
+            run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
         assert_eq!(res.dedicated_count, 1, "only G_SMD should fan out");
         assert_eq!(res.shared_count, 0);
         assert_eq!(res.unfanned_count, 0);
@@ -782,9 +805,21 @@ mod tests {
         let gnd = b.add_net("GND");
 
         // Left pad has NO F.Cu pour -> MUST fan out to inner Mixed zone.
-        b.add_smd_circle_pad("G_NO_OUTER", Point::mm(6.0, 8.0), Nm::from_mm(1.0), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G_NO_OUTER",
+            Point::mm(6.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
         // Right pad HAS an F.Cu pour -> must NOT fan out to inner Mixed zone.
-        b.add_smd_circle_pad("G_HAS_OUTER", Point::mm(18.0, 8.0), Nm::from_mm(1.0), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G_HAS_OUTER",
+            Point::mm(18.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
 
         b.add_zone(
             gnd,
@@ -800,8 +835,8 @@ mod tests {
         );
         let board = b.build();
 
-        let res = run_plane_fanout(&board, &PourPipelineConfig::default())
-            .expect("fanout succeeds");
+        let res =
+            run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
         assert_eq!(res.dedicated_count, 1);
         assert_eq!(res.vias.len(), 1);
         assert_eq!(res.tracks[0].start, Point::mm(6.0, 8.0));
@@ -814,7 +849,13 @@ mod tests {
         let mut b = Board::builder("vip", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
             .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
         let gnd = b.add_net("GND");
-        b.add_smd_circle_pad("G1", Point::mm(10.0, 7.0), Nm::from_mm(1.2), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.2),
+            LayerId(0),
+            Some(gnd),
+        );
         b.add_zone(
             gnd,
             LayerId(1),
@@ -824,12 +865,15 @@ mod tests {
         let mut board = b.build();
         board.rules.allow_via_in_pad = true;
 
-        let res = run_plane_fanout(&board, &PourPipelineConfig::default())
-            .expect("fanout succeeds");
+        let res =
+            run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
         assert_eq!(res.dedicated_count, 1);
         assert_eq!(res.vias.len(), 1);
         assert_eq!(res.vias[0].position, Point::mm(10.0, 7.0));
-        assert!(res.tracks.is_empty(), "via-in-pad should emit 0 escape stubs");
+        assert!(
+            res.tracks.is_empty(),
+            "via-in-pad should emit 0 escape stubs"
+        );
     }
 
     #[test]
@@ -839,8 +883,20 @@ mod tests {
         let gnd = b.add_net("GND");
 
         // SMD pad at (10, 8) and same-net THT pad 1.3 mm away at (11.3, 8).
-        b.add_smd_circle_pad("G_SMD", Point::mm(10.0, 8.0), Nm::from_mm(0.8), LayerId(0), Some(gnd));
-        b.add_tht_pad("G_THT", Point::mm(11.3, 8.0), Nm::from_mm(1.2), Nm::from_mm(0.6), Some(gnd));
+        b.add_smd_circle_pad(
+            "G_SMD",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "G_THT",
+            Point::mm(11.3, 8.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
 
         // Via-only keepout covering the search radius around G_SMD so no dedicated via can be placed,
         // while tracks remain allowed to reach G_THT!
@@ -862,8 +918,8 @@ mod tests {
         );
         let board = b.build();
 
-        let res = run_plane_fanout(&board, &PourPipelineConfig::default())
-            .expect("fanout succeeds");
+        let res =
+            run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
         assert_eq!(res.dedicated_count, 0);
         assert_eq!(res.shared_count, 1, "should share nearby same-net THT pad");
         assert_eq!(res.unfanned_count, 0);
@@ -878,7 +934,13 @@ mod tests {
         let mut b = Board::builder("unfannable", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
             .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
         let gnd = b.add_net("GND");
-        b.add_smd_circle_pad("G1", Point::mm(10.0, 7.0), Nm::from_mm(1.0), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
         b.add_keepout("ALL_KO", Rect::from_mm(7.0, 4.0, 13.0, 10.0), LayerSet::All);
         b.add_zone(
             gnd,
@@ -905,11 +967,29 @@ mod tests {
         let v5 = b.add_net("+5V");
 
         // +3V3 pad inside +3V3-only region -> fans out.
-        b.add_smd_circle_pad("P33_IN", Point::mm(5.0, 9.0), Nm::from_mm(1.0), LayerId(0), Some(v33));
+        b.add_smd_circle_pad(
+            "P33_IN",
+            Point::mm(5.0, 9.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(v33),
+        );
         // +3V3 pad inside +5V higher-priority overlap -> NOT over effective +3V3, so NOT fanned out.
-        b.add_smd_circle_pad("P33_OVERLAP", Point::mm(16.0, 9.0), Nm::from_mm(1.0), LayerId(0), Some(v33));
+        b.add_smd_circle_pad(
+            "P33_OVERLAP",
+            Point::mm(16.0, 9.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(v33),
+        );
         // +5V pad inside overlap -> fans out to +5V.
-        b.add_smd_circle_pad("P5_IN", Point::mm(22.0, 9.0), Nm::from_mm(1.0), LayerId(0), Some(v5));
+        b.add_smd_circle_pad(
+            "P5_IN",
+            Point::mm(22.0, 9.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(v5),
+        );
 
         let mut z33 = ZoneOutline::new(
             v33,
@@ -932,7 +1012,10 @@ mod tests {
         let board = b.build();
         let res = run_plane_fanout(&board, &PourPipelineConfig::default())
             .expect("split plane fanout succeeds");
-        assert_eq!(res.dedicated_count, 2, "P33_IN and P5_IN should fan out; P33_OVERLAP must not");
+        assert_eq!(
+            res.dedicated_count, 2,
+            "P33_IN and P5_IN should fan out; P33_OVERLAP must not"
+        );
         assert_eq!(res.vias.len(), 2);
         assert!(res.vias.iter().any(|v| v.net == v33));
         assert!(res.vias.iter().any(|v| v.net == v5));
@@ -943,15 +1026,17 @@ mod tests {
         assert!(!v33_trunks.is_empty());
         assert!(!v5_trunks.is_empty());
         assert!(
-            v5_trunks
+            v5_trunks.iter().any(|t| t
+                .polygons
                 .iter()
-                .any(|t| t.polygons.iter().any(|p| p.contains_point(Point::mm(16.0, 9.0)))),
+                .any(|p| p.contains_point(Point::mm(16.0, 9.0)))),
             "+5V (priority 1) must own the overlap point (16, 9)"
         );
         assert!(
-            !v33_trunks
+            !v33_trunks.iter().any(|t| t
+                .polygons
                 .iter()
-                .any(|t| t.polygons.iter().any(|p| p.contains_point(Point::mm(16.0, 9.0)))),
+                .any(|p| p.contains_point(Point::mm(16.0, 9.0)))),
             "+3V3 (priority 0) must yield the overlap point (16, 9)"
         );
     }
@@ -1066,7 +1151,10 @@ mod tests {
         // 2. Via keepout: threshold = 300_000 + 16 = 300_016
         let ko = Keepout {
             name: "K".into(),
-            rect: Rect::new(Point::nm(5_000_000, 9_000_000), Point::nm(6_000_000, 11_000_000)),
+            rect: Rect::new(
+                Point::nm(5_000_000, 9_000_000),
+                Point::nm(6_000_000, 11_000_000),
+            ),
             polygon: None,
             layers: LayerSet::All,
             restrictions: pcb_core::KeepoutRestrictions {
@@ -1331,13 +1419,30 @@ mod tests {
         };
 
         // 1. Board edge margin: edge_req = 250k + 100k + 16 = 350_016
-        assert!(is_track_legal_local(&board, &make_cand(350_016), &[], &[], &[], &[]));
-        assert!(!is_track_legal_local(&board, &make_cand(350_015), &[], &[], &[], &[]));
+        assert!(is_track_legal_local(
+            &board,
+            &make_cand(350_016),
+            &[],
+            &[],
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal_local(
+            &board,
+            &make_cand(350_015),
+            &[],
+            &[],
+            &[],
+            &[]
+        ));
 
         // 2. Keepout: different layer allowed; same layer req = 100k + 16 = 100_016
         let ko_other = Keepout {
             name: "K_OTHER".into(),
-            rect: Rect::new(Point::nm(9_000_000, 9_000_000), Point::nm(11_000_000, 11_000_000)),
+            rect: Rect::new(
+                Point::nm(9_000_000, 9_000_000),
+                Point::nm(11_000_000, 11_000_000),
+            ),
             polygon: None,
             layers: LayerSet::Single(LayerId(3)),
             restrictions: pcb_core::KeepoutRestrictions {
@@ -1541,7 +1646,13 @@ mod tests {
         // 2-layer board with zones -> early return (no inner layers)
         let mut b2 = Board::builder("two_layer", Rect::from_mm(0.0, 0.0, 20.0, 14.0));
         let g2 = b2.add_net("GND");
-        b2.add_smd_circle_pad("P1", Point::mm(10.0, 7.0), Nm::from_mm(1.0), LayerId::TOP, Some(g2));
+        b2.add_smd_circle_pad(
+            "P1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(g2),
+        );
         b2.add_zone(
             g2,
             LayerId::TOP,
@@ -1560,7 +1671,13 @@ mod tests {
                 Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
             ]);
         let g3 = b3.add_net("GND");
-        b3.add_smd_circle_pad("P1", Point::mm(10.0, 7.0), Nm::from_mm(1.0), LayerId(0), Some(g3));
+        b3.add_smd_circle_pad(
+            "P1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(g3),
+        );
         b3.add_zone(
             g3,
             LayerId(1),
@@ -1599,7 +1716,13 @@ mod tests {
             ]);
         let gnd = b_outer.add_net("GND");
         let vcc = b_outer.add_net("VCC");
-        b_outer.add_smd_circle_pad("B_GND", Point::mm(10.0, 7.0), Nm::from_mm(1.0), LayerId(3), Some(gnd));
+        b_outer.add_smd_circle_pad(
+            "B_GND",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId(3),
+            Some(gnd),
+        );
         b_outer.add_zone(
             gnd,
             LayerId(0),
@@ -1636,9 +1759,21 @@ mod tests {
                 Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
             ]);
         let gp = b_pow_top.add_net("GND");
-        b_pow_top.add_smd_circle_pad("P1", Point::mm(10.0, 7.0), Nm::from_mm(1.0), LayerId(0), Some(gp));
+        b_pow_top.add_smd_circle_pad(
+            "P1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gp),
+        );
         // Nearby THT pad within max_radius must ALSO not be shared when allow_power_layer_tracks=false
-        b_pow_top.add_tht_pad("P1_THT", Point::mm(11.0, 7.0), Nm::from_mm(1.2), Nm::from_mm(0.6), Some(gp));
+        b_pow_top.add_tht_pad(
+            "P1_THT",
+            Point::mm(11.0, 7.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gp),
+        );
         b_pow_top.add_zone(
             gp,
             LayerId(1),
@@ -1664,7 +1799,13 @@ mod tests {
             .custom_layers(four_layer_stackup(LayerRole::Mixed, LayerRole::Signal));
         let gnd = b.add_net("GND");
         let vcc = b.add_net("VCC");
-        b.add_smd_circle_pad("G1", Point::mm(10.0, 8.0), Nm::from_mm(1.0), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
         // Foreign VCC zone on F.Cu covering G1
         b.add_zone(
             vcc,
@@ -1700,7 +1841,13 @@ mod tests {
             .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Power));
         let gnd = b.add_net("GND");
         let vcc = b.add_net("VCC");
-        b.add_smd_circle_pad("G1", Point::mm(10.0, 7.0), Nm::from_mm(1.2), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.2),
+            LayerId(0),
+            Some(gnd),
+        );
         b.add_zone(
             gnd,
             LayerId(1),
@@ -1723,9 +1870,10 @@ mod tests {
         let vcc_trunks: Vec<_> = res.plane_trunks.iter().filter(|t| t.net == vcc).collect();
         assert!(!vcc_trunks.is_empty());
         assert!(
-            !vcc_trunks
+            !vcc_trunks.iter().any(|t| t
+                .polygons
                 .iter()
-                .any(|t| t.polygons.iter().any(|p| p.contains_point(Point::mm(10.0, 7.0)))),
+                .any(|p| p.contains_point(Point::mm(10.0, 7.0)))),
             "foreign VCC Power trunk must have Anti-Pad carved at GND via-in-pad"
         );
     }
@@ -1738,21 +1886,63 @@ mod tests {
         let vcc = b.add_net("VCC");
 
         // Pad 1 (GND) at (8.0, 10.0): gets dedicated fanout via at (8.9, 10.0)
-        b.add_smd_circle_pad("G1", Point::mm(8.0, 10.0), Nm::from_mm(1.0), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(8.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
         // Pad 2 (GND) at (10.0, 10.0): inside via-only keepout, shares G1's via at (8.9, 10.0) (dist 1.1mm)
-        b.add_smd_circle_pad("G2", Point::mm(10.0, 10.0), Nm::from_mm(0.8), LayerId(0), Some(gnd));
+        b.add_smd_circle_pad(
+            "G2",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
         // Pad 3 (VCC) at (11.2, 10.0): foreign net fanout via must NOT be shared by G2
-        b.add_smd_circle_pad("V1", Point::mm(11.2, 10.0), Nm::from_mm(0.8), LayerId(0), Some(vcc));
+        b.add_smd_circle_pad(
+            "V1",
+            Point::mm(11.2, 10.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(vcc),
+        );
         // Pad 4 (GND) at (22.0, 10.0): inside via-only keepout, with a same-net THT pad at (23.0, 11.0)
         // at exact diagonal distance hypot(1_000_000, 1_000_000) = 1_414_213.562 nm
-        b.add_smd_circle_pad("G4", Point::mm(22.0, 10.0), Nm::from_mm(0.8), LayerId(0), Some(gnd));
-        b.add_tht_pad("G4_THT", Point::mm(23.0, 11.0), Nm::from_mm(1.2), Nm::from_mm(0.6), Some(gnd));
+        b.add_smd_circle_pad(
+            "G4",
+            Point::mm(22.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "G4_THT",
+            Point::mm(23.0, 11.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
         // Pad 5 (GND) at (22.0, 4.0): inside via-only keepout, with a same-net THT pad at (23.0, 4.0)
         // that is OUTSIDE the GND zone (zone only covers y >= 5.0 -> THT at y=4.0 does NOT hit target!)
         // Wait: G5 itself must be inside GND zone to qualify, so place G5 at (22.0, 5.5) and THT at (22.0, 4.5)
         // where GND zone starts at y=5.0!
-        b.add_smd_circle_pad("G5", Point::mm(22.0, 5.5), Nm::from_mm(0.8), LayerId(0), Some(gnd));
-        b.add_tht_pad("G5_THT_OUT", Point::mm(22.0, 4.5), Nm::from_mm(1.2), Nm::from_mm(0.6), Some(gnd));
+        b.add_smd_circle_pad(
+            "G5",
+            Point::mm(22.0, 5.5),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "G5_THT_OUT",
+            Point::mm(22.0, 4.5),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
 
         // Via-only keepouts covering G2, V1, G4, G5 (leaving only G1's via spot at (8.9, 10.0) open)
         let via_ko_restr = pcb_core::KeepoutRestrictions {
@@ -1760,11 +1950,36 @@ mod tests {
             vias: true,
             copper_pours: false,
         };
-        b.add_keepout_with_restrictions("KO_G2", Rect::from_mm(9.25, 8.0, 14.0, 12.0), LayerSet::All, via_ko_restr);
-        b.add_keepout_with_restrictions("KO_G2_LO", Rect::from_mm(6.0, 8.0, 9.3, 9.65), LayerSet::All, via_ko_restr);
-        b.add_keepout_with_restrictions("KO_G2_HI", Rect::from_mm(6.0, 10.35, 9.3, 12.0), LayerSet::All, via_ko_restr);
-        b.add_keepout_with_restrictions("KO_G4", Rect::from_mm(20.0, 8.0, 24.5, 12.0), LayerSet::All, via_ko_restr);
-        b.add_keepout_with_restrictions("KO_G5", Rect::from_mm(20.0, 3.5, 24.5, 7.5), LayerSet::All, via_ko_restr);
+        b.add_keepout_with_restrictions(
+            "KO_G2",
+            Rect::from_mm(9.25, 8.0, 14.0, 12.0),
+            LayerSet::All,
+            via_ko_restr,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_G2_LO",
+            Rect::from_mm(6.0, 8.0, 9.3, 9.65),
+            LayerSet::All,
+            via_ko_restr,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_G2_HI",
+            Rect::from_mm(6.0, 10.35, 9.3, 12.0),
+            LayerSet::All,
+            via_ko_restr,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_G4",
+            Rect::from_mm(20.0, 8.0, 24.5, 12.0),
+            LayerSet::All,
+            via_ko_restr,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_G5",
+            Rect::from_mm(20.0, 3.5, 24.5, 7.5),
+            LayerSet::All,
+            via_ko_restr,
+        );
 
         // GND zone on In1.Cu covers y=5.0..19.0; VCC zone on In2.Cu covers x=1.0..29.0, y=1.0..19.0
         b.add_zone(
@@ -1793,10 +2008,15 @@ mod tests {
         };
         let res = run_plane_fanout(&board, &cfg).unwrap();
         assert_eq!(res.dedicated_count, 1);
-        assert_eq!(res.shared_count, 2, "G2 should share G1 via and G4 should share G4_THT");
+        assert_eq!(
+            res.shared_count, 2,
+            "G2 should share G1 via and G4 should share G4_THT"
+        );
         assert_eq!(res.unfanned_count, 2, "V1 and G5 should be unfanned");
         assert!(
-            res.tracks.iter().any(|t| t.start == Point::mm(10.0, 10.0) && t.end == res.vias[0].position),
+            res.tracks
+                .iter()
+                .any(|t| t.start == Point::mm(10.0, 10.0) && t.end == res.vias[0].position),
             "G2 must connect to G1's nearby fanout via"
         );
         assert!(

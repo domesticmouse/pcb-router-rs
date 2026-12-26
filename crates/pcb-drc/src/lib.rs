@@ -464,7 +464,10 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
 
     let dead_copper_islands = dead_islands.len();
     for island in dead_islands {
-        let label = format!("zone#{}[{}]({})", island.zone_idx, island.poly_idx, island.net);
+        let label = format!(
+            "zone#{}[{}]({})",
+            island.zone_idx, island.poly_idx, island.net
+        );
         let area_mm2 = island.area_nm2 as f64 / 1e12;
         violations.push(DrcViolation {
             severity: island.severity,

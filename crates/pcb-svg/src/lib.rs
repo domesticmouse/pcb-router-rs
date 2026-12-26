@@ -152,11 +152,7 @@ fn format_filled_polygon_path<F>(outer: &Polygon, holes: &[Polygon], map_pt: &F)
 where
     F: Fn(Point) -> (f64, f64),
 {
-    let total_verts = outer.vertices.len()
-        + holes
-            .iter()
-            .map(|h| h.vertices.len())
-            .sum::<usize>();
+    let total_verts = outer.vertices.len() + holes.iter().map(|h| h.vertices.len()).sum::<usize>();
     let mut d = String::with_capacity(total_verts * 16);
     append_ring_path(&mut d, &outer.vertices, map_pt);
     for hole in holes {
@@ -1032,7 +1028,8 @@ mod tests {
         use pcb_core::{FilledPolygon, FilledZone, FilledZoneKind, Layer, LayerRole, Via};
         use pcb_drc::{DrcViolation, ViolationKind};
 
-        let mut b = Board::builder("stitch_warn_svg", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let mut b =
+            Board::builder("stitch_warn_svg", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
         let gnd = b.add_net("GND");
         let sig = b.add_net("SIG");
         b.add_smd_circle_pad(

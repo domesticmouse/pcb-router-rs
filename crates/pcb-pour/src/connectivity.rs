@@ -353,8 +353,7 @@ fn build_net_connectivity(
         via_tree.query(abb, |j_u32| {
             let j = j_u32 as usize;
             let vb_node = v_off + j;
-            if uf.find(va_node) != uf.find(vb_node) && via_touches_via(va, net_vias[j], layer_ids)
-            {
+            if uf.find(va_node) != uf.find(vb_node) && via_touches_via(va, net_vias[j], layer_ids) {
                 uf.union(va_node, vb_node);
             }
         });
@@ -724,14 +723,7 @@ mod tests {
         }
     }
 
-    fn mk_via(
-        x: i64,
-        y: i64,
-        diameter: i64,
-        start: LayerId,
-        end: LayerId,
-        net: NetId,
-    ) -> Via {
+    fn mk_via(x: i64, y: i64, diameter: i64, start: LayerId, end: LayerId, net: NetId) -> Via {
         Via {
             position: Point::new(Nm(x), Nm(y)),
             diameter: Nm(diameter),

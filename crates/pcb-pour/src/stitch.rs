@@ -118,9 +118,7 @@ pub(crate) fn is_via_legal(
         if track.net == net_id {
             continue;
         }
-        let clr = board
-            .effective_clearance(Some(net_id), Some(track.net))
-            .0 as f64;
+        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
         let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
         if point_to_segment_distance_nm(pos, track.segment()) < req {
             return false;
@@ -136,9 +134,7 @@ pub(crate) fn is_via_legal(
                 return false;
             }
         } else {
-            let clr = board
-                .effective_clearance(Some(net_id), Some(via.net))
-                .0 as f64;
+            let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
             let other_r = via.diameter.max(via.drill).half_f64();
             let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
             if dist < req {
@@ -188,9 +184,7 @@ pub(crate) fn is_track_legal(
             continue;
         }
         let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
-        if flashed
-            && segment_to_pad_distance_nm(seg, pad) < half_w + clr + LEGAL_SAFETY_EPS_NM
-        {
+        if flashed && segment_to_pad_distance_nm(seg, pad) < half_w + clr + LEGAL_SAFETY_EPS_NM {
             return false;
         }
         if let Some(drill) = pad.drill {
@@ -206,9 +200,7 @@ pub(crate) fn is_track_legal(
         if track.layer != layer || track.net == net_id {
             continue;
         }
-        let clr = board
-            .effective_clearance(Some(net_id), Some(track.net))
-            .0 as f64;
+        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
         let req = half_w + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
         if segment_to_segment_distance_nm(seg, track.segment()) < req {
             return false;
@@ -220,9 +212,7 @@ pub(crate) fn is_track_legal(
         if !via.spans_layer(layer) || via.net == net_id {
             continue;
         }
-        let clr = board
-            .effective_clearance(Some(net_id), Some(via.net))
-            .0 as f64;
+        let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
         let other_r = via.diameter.max(via.drill).half_f64();
         let req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
         if point_to_segment_distance_nm(via.position, seg) < req {
@@ -569,9 +559,7 @@ pub(crate) fn stitch_net_pours(
                         }
                         let better = match &best_path {
                             None => true,
-                            Some((bh, bm, _)) => {
-                                hops < *bh || (hops == *bh && min_margin > *bm)
-                            }
+                            Some((bh, bm, _)) => hops < *bh || (hops == *bh && min_margin > *bm),
                         };
                         if better {
                             best_path = Some((hops, min_margin, path_edges));
@@ -763,7 +751,13 @@ mod tests {
 
         // 1. Board edge margin: edge_clearance(500_000) + copper_r(300_000) + eps(16) = 800_016.
         assert!(is_via_legal(&board, gnd, pt(800_016, 10_000_000), &[], &[]));
-        assert!(!is_via_legal(&board, gnd, pt(800_015, 10_000_000), &[], &[]));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(800_015, 10_000_000),
+            &[],
+            &[]
+        ));
 
         // 2. Keepouts: tracks-only keepout allows vias; vias keepout blocks within copper_r + 16.
         board.keepouts.push(Keepout {
@@ -777,7 +771,13 @@ mod tests {
                 copper_pours: false,
             },
         });
-        assert!(is_via_legal(&board, gnd, pt(2_000_000, 10_000_000), &[], &[]));
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(2_000_000, 10_000_000),
+            &[],
+            &[]
+        ));
 
         board.keepouts.push(Keepout {
             name: "vias_ko".to_string(),
@@ -791,34 +791,132 @@ mod tests {
             },
         });
         // Distance to rect x=5_000_000: req = 300_000 + 16 = 300_016.
-        assert!(is_via_legal(&board, gnd, pt(5_300_016, 10_000_000), &[], &[]));
-        assert!(!is_via_legal(&board, gnd, pt(5_300_015, 10_000_000), &[], &[]));
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(5_300_016, 10_000_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(5_300_015, 10_000_000),
+            &[],
+            &[]
+        ));
 
         // 3a. Same-net THT pad: drill_r(150_000) + pad_drill_r(300_000) + 16 = 450_016.
-        push_circle_pad(&mut board, "GND_THT", pt(8_000_000, 10_000_000), 1_000_000, LayerSet::All, Some(gnd), Some(600_000));
-        assert!(is_via_legal(&board, gnd, pt(8_450_016, 10_000_000), &[], &[]));
-        assert!(!is_via_legal(&board, gnd, pt(8_450_015, 10_000_000), &[], &[]));
+        push_circle_pad(
+            &mut board,
+            "GND_THT",
+            pt(8_000_000, 10_000_000),
+            1_000_000,
+            LayerSet::All,
+            Some(gnd),
+            Some(600_000),
+        );
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(8_450_016, 10_000_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(8_450_015, 10_000_000),
+            &[],
+            &[]
+        ));
 
         // 3b. Same-net SMD pad: when allow_via_in_pad == false, req = copper_r(300_000) + 16.
-        push_circle_pad(&mut board, "GND_SMD", pt(11_000_000, 10_000_000), 400_000, LayerSet::Single(LayerId::TOP), Some(gnd), None);
+        push_circle_pad(
+            &mut board,
+            "GND_SMD",
+            pt(11_000_000, 10_000_000),
+            400_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
         // Edge of pad is at x = 11_200_000; legal at 11_200_000 + 300_016 = 11_500_016.
-        assert!(is_via_legal(&board, gnd, pt(11_500_016, 10_000_000), &[], &[]));
-        assert!(!is_via_legal(&board, gnd, pt(11_500_015, 10_000_000), &[], &[]));
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(11_500_016, 10_000_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(11_500_015, 10_000_000),
+            &[],
+            &[]
+        ));
 
         board.rules.allow_via_in_pad = true;
-        assert!(is_via_legal(&board, gnd, pt(11_000_000, 10_000_000), &[], &[]));
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(11_000_000, 10_000_000),
+            &[],
+            &[]
+        ));
         board.rules.allow_via_in_pad = false;
 
         // 3c. Foreign SMD pad: copper_r(300_000) + clr(200_000) + 16 = 500_016 from pad edge.
-        push_circle_pad(&mut board, "SIG_SMD", pt(14_000_000, 10_000_000), 400_000, LayerSet::Single(LayerId::TOP), Some(sig), None);
-        assert!(is_via_legal(&board, gnd, pt(14_700_016, 10_000_000), &[], &[]));
-        assert!(!is_via_legal(&board, gnd, pt(14_700_015, 10_000_000), &[], &[]));
+        push_circle_pad(
+            &mut board,
+            "SIG_SMD",
+            pt(14_000_000, 10_000_000),
+            400_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(sig),
+            None,
+        );
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(14_700_016, 10_000_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(14_700_015, 10_000_000),
+            &[],
+            &[]
+        ));
 
         // 3d. Foreign pad with drill larger than copper so drill check governs:
         // min_d = drill_r(500_000) + copper_r(300_000) + clr(200_000) + 16 = 1_000_016.
-        push_circle_pad(&mut board, "NPTH", pt(10_000_000, 5_000_000), 200_000, LayerSet::All, None, Some(1_000_000));
-        assert!(is_via_legal(&board, gnd, pt(11_000_016, 5_000_000), &[], &[]));
-        assert!(!is_via_legal(&board, gnd, pt(11_000_015, 5_000_000), &[], &[]));
+        push_circle_pad(
+            &mut board,
+            "NPTH",
+            pt(10_000_000, 5_000_000),
+            200_000,
+            LayerSet::All,
+            None,
+            Some(1_000_000),
+        );
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(11_000_016, 5_000_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(11_000_015, 5_000_000),
+            &[],
+            &[]
+        ));
 
         // 4. Tracks: same-net track ignored; foreign track req = 300_000 + 100_000 + 200_000 + 16 = 600_016.
         let tracks = vec![
@@ -837,9 +935,27 @@ mod tests {
                 width: Nm(200_000),
             },
         ];
-        assert!(is_via_legal(&board, gnd, pt(3_000_000, 15_000_000), &tracks, &[]));
-        assert!(is_via_legal(&board, gnd, pt(9_000_000, 15_600_016), &tracks, &[]));
-        assert!(!is_via_legal(&board, gnd, pt(9_000_000, 15_600_015), &tracks, &[]));
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(3_000_000, 15_000_000),
+            &tracks,
+            &[]
+        ));
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(9_000_000, 15_600_016),
+            &tracks,
+            &[]
+        ));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(9_000_000, 15_600_015),
+            &tracks,
+            &[]
+        ));
 
         // 5. Vias: same-net drill overlap = 150_000 + 150_000 + 16 = 300_016;
         //    foreign via req = 300_000 + 300_000 + 200_000 + 16 = 800_016.
@@ -861,10 +977,34 @@ mod tests {
                 end_layer: LayerId::BOTTOM,
             },
         ];
-        assert!(is_via_legal(&board, gnd, pt(5_300_016, 5_000_000), &[], &vias));
-        assert!(!is_via_legal(&board, gnd, pt(5_300_015, 5_000_000), &[], &vias));
-        assert!(is_via_legal(&board, gnd, pt(15_800_016, 5_000_000), &[], &vias));
-        assert!(!is_via_legal(&board, gnd, pt(15_800_015, 5_000_000), &[], &vias));
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(5_300_016, 5_000_000),
+            &[],
+            &vias
+        ));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(5_300_015, 5_000_000),
+            &[],
+            &vias
+        ));
+        assert!(is_via_legal(
+            &board,
+            gnd,
+            pt(15_800_016, 5_000_000),
+            &[],
+            &vias
+        ));
+        assert!(!is_via_legal(
+            &board,
+            gnd,
+            pt(15_800_015, 5_000_000),
+            &[],
+            &vias
+        ));
     }
 
     #[test]
@@ -890,8 +1030,18 @@ mod tests {
         };
 
         // 1. Board edge: 500_000 + 100_000 + 16 = 600_016.
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 600_016, 8_000_000, 600_016, 12_000_000), &[], &[]));
-        assert!(!is_track_legal(&board, &mk(LayerId::TOP, 600_015, 8_000_000, 600_015, 12_000_000), &[], &[]));
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 600_016, 8_000_000, 600_016, 12_000_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 600_015, 8_000_000, 600_015, 12_000_000),
+            &[],
+            &[]
+        ));
 
         // 2. Keepouts: vias-only ignored; different-layer ignored; same-layer blocks within half_w + 16.
         board.keepouts.push(Keepout {
@@ -916,7 +1066,12 @@ mod tests {
                 copper_pours: false,
             },
         });
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 1_800_000, 10_000_000, 2_200_000, 10_000_000), &[], &[]));
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 1_800_000, 10_000_000, 2_200_000, 10_000_000),
+            &[],
+            &[]
+        ));
 
         board.keepouts.push(Keepout {
             name: "top_tracks_ko".to_string(),
@@ -930,25 +1085,92 @@ mod tests {
             },
         });
         // half_w(100_000) + 16 = 100_016 from x=5_000_000.
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 5_100_016, 9_500_000, 5_100_016, 10_500_000), &[], &[]));
-        assert!(!is_track_legal(&board, &mk(LayerId::TOP, 5_100_015, 9_500_000, 5_100_015, 10_500_000), &[], &[]));
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 5_100_016, 9_500_000, 5_100_016, 10_500_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 5_100_015, 9_500_000, 5_100_015, 10_500_000),
+            &[],
+            &[]
+        ));
 
         // 3. Pads: same-net ignored; foreign SMD on other layer ignored; foreign SMD on same layer checked;
         //    foreign drill-only (not flashed on TOP) checked by drill radius.
-        push_circle_pad(&mut board, "GND_PAD", pt(7_000_000, 10_000_000), 600_000, LayerSet::All, Some(gnd), Some(400_000));
-        push_circle_pad(&mut board, "SIG_BOT_SMD", pt(7_000_000, 10_000_000), 600_000, LayerSet::Single(LayerId(2)), Some(sig), None);
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 6_500_000, 10_000_000, 7_500_000, 10_000_000), &[], &[]));
+        push_circle_pad(
+            &mut board,
+            "GND_PAD",
+            pt(7_000_000, 10_000_000),
+            600_000,
+            LayerSet::All,
+            Some(gnd),
+            Some(400_000),
+        );
+        push_circle_pad(
+            &mut board,
+            "SIG_BOT_SMD",
+            pt(7_000_000, 10_000_000),
+            600_000,
+            LayerSet::Single(LayerId(2)),
+            Some(sig),
+            None,
+        );
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 6_500_000, 10_000_000, 7_500_000, 10_000_000),
+            &[],
+            &[]
+        ));
 
-        push_circle_pad(&mut board, "SIG_TOP_SMD", pt(10_000_000, 10_000_000), 400_000, LayerSet::Single(LayerId::TOP), Some(sig), None);
+        push_circle_pad(
+            &mut board,
+            "SIG_TOP_SMD",
+            pt(10_000_000, 10_000_000),
+            400_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(sig),
+            None,
+        );
         // pad_r(200_000) + half_w(100_000) + clr(200_000) + 16 = 500_016 from center.
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 10_500_016, 9_500_000, 10_500_016, 10_500_000), &[], &[]));
-        assert!(!is_track_legal(&board, &mk(LayerId::TOP, 10_500_015, 9_500_000, 10_500_015, 10_500_000), &[], &[]));
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 10_500_016, 9_500_000, 10_500_016, 10_500_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 10_500_015, 9_500_000, 10_500_015, 10_500_000),
+            &[],
+            &[]
+        ));
 
         // Foreign pad flashed only on bottom, with drill=1_000_000 (radius 500_000) ->
         // req = half_w(100_000) + drill_r(500_000) + clr(200_000) + 16 = 800_016.
-        push_circle_pad(&mut board, "SIG_DRILL_ONLY", pt(14_000_000, 10_000_000), 1_600_000, LayerSet::Single(LayerId(2)), Some(sig), Some(1_000_000));
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 14_800_016, 9_500_000, 14_800_016, 10_500_000), &[], &[]));
-        assert!(!is_track_legal(&board, &mk(LayerId::TOP, 14_800_015, 9_500_000, 14_800_015, 10_500_000), &[], &[]));
+        push_circle_pad(
+            &mut board,
+            "SIG_DRILL_ONLY",
+            pt(14_000_000, 10_000_000),
+            1_600_000,
+            LayerSet::Single(LayerId(2)),
+            Some(sig),
+            Some(1_000_000),
+        );
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 14_800_016, 9_500_000, 14_800_016, 10_500_000),
+            &[],
+            &[]
+        ));
+        assert!(!is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 14_800_015, 9_500_000, 14_800_015, 10_500_000),
+            &[],
+            &[]
+        ));
 
         // 4. Tracks: same-net and other-layer ignored; foreign same-layer req = 100_000 + 100_000 + 200_000 + 16 = 400_016.
         let tracks = vec![
@@ -974,9 +1196,24 @@ mod tests {
                 width: Nm(200_000),
             },
         ];
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 3_500_000, 15_000_000, 4_500_000, 15_000_000), &tracks, &[]));
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 8_000_000, 15_400_016, 10_000_000, 15_400_016), &tracks, &[]));
-        assert!(!is_track_legal(&board, &mk(LayerId::TOP, 8_000_000, 15_400_015, 10_000_000, 15_400_015), &tracks, &[]));
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 3_500_000, 15_000_000, 4_500_000, 15_000_000),
+            &tracks,
+            &[]
+        ));
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 8_000_000, 15_400_016, 10_000_000, 15_400_016),
+            &tracks,
+            &[]
+        ));
+        assert!(!is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 8_000_000, 15_400_015, 10_000_000, 15_400_015),
+            &tracks,
+            &[]
+        ));
 
         // 5. Vias: same-net and non-spanning blind via ignored; foreign spanning via req = 100_000 + 300_000 + 200_000 + 16 = 600_016.
         let vias = vec![
@@ -1005,15 +1242,29 @@ mod tests {
                 end_layer: LayerId(2),
             },
         ];
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 3_500_000, 5_000_000, 4_500_000, 5_000_000), &[], &vias));
-        assert!(is_track_legal(&board, &mk(LayerId::TOP, 11_000_000, 5_600_016, 13_000_000, 5_600_016), &[], &vias));
-        assert!(!is_track_legal(&board, &mk(LayerId::TOP, 11_000_000, 5_600_015, 13_000_000, 5_600_015), &[], &vias));
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 3_500_000, 5_000_000, 4_500_000, 5_000_000),
+            &[],
+            &vias
+        ));
+        assert!(is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 11_000_000, 5_600_016, 13_000_000, 5_600_016),
+            &[],
+            &vias
+        ));
+        assert!(!is_track_legal(
+            &board,
+            &mk(LayerId::TOP, 11_000_000, 5_600_015, 13_000_000, 5_600_015),
+            &[],
+            &vias
+        ));
     }
 
     fn shapes_contain(shapes: &IntShapes<i64>, p: Point) -> bool {
         shapes.iter().any(|sh| {
-            crate::geom::int_shape_to_filled_polygon(sh)
-                .is_some_and(|poly| poly.contains_point(p))
+            crate::geom::int_shape_to_filled_polygon(sh).is_some_and(|poly| poly.contains_point(p))
         })
     }
 
@@ -1058,9 +1309,33 @@ mod tests {
         });
 
         // Add same-net THT pad (odd drill 300_001), same-net SMD pad, foreign pad with odd large drill (900_001).
-        push_circle_pad(&mut board, "GND_THT", pt(4_000_000, 8_000_000), 800_000, LayerSet::All, Some(gnd), Some(300_001));
-        push_circle_pad(&mut board, "GND_SMD", pt(8_000_000, 8_000_000), 600_000, LayerSet::Single(LayerId::TOP), Some(gnd), None);
-        push_circle_pad(&mut board, "NPTH_ODD", pt(14_000_000, 8_000_000), 200_000, LayerSet::All, None, Some(900_001));
+        push_circle_pad(
+            &mut board,
+            "GND_THT",
+            pt(4_000_000, 8_000_000),
+            800_000,
+            LayerSet::All,
+            Some(gnd),
+            Some(300_001),
+        );
+        push_circle_pad(
+            &mut board,
+            "GND_SMD",
+            pt(8_000_000, 8_000_000),
+            600_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+        push_circle_pad(
+            &mut board,
+            "NPTH_ODD",
+            pt(14_000_000, 8_000_000),
+            200_000,
+            LayerSet::All,
+            None,
+            Some(900_001),
+        );
 
         // Tracks: same-net (must NOT subtract) and foreign (must subtract).
         let tracks = vec![
@@ -1117,7 +1392,10 @@ mod tests {
         let actual_tht_max_x = reg
             .iter()
             .flat_map(|s| s.iter().skip(1))
-            .filter(|h| h.iter().any(|p| (p.x - 4_000_000).abs() < 500_000 && (p.y - 8_000_000).abs() < 500_000))
+            .filter(|h| {
+                h.iter()
+                    .any(|p| (p.x - 4_000_000).abs() < 500_000 && (p.y - 8_000_000).abs() < 500_000)
+            })
             .flat_map(|h| h.iter().map(|p| p.x))
             .max()
             .unwrap();
@@ -1129,7 +1407,11 @@ mod tests {
         let actual_via_max_x = reg
             .iter()
             .flat_map(|s| s.iter().skip(1))
-            .filter(|h| h.iter().any(|p| (p.x - 4_000_000).abs() < 500_000 && (p.y - 17_000_000).abs() < 500_000))
+            .filter(|h| {
+                h.iter().any(|p| {
+                    (p.x - 4_000_000).abs() < 500_000 && (p.y - 17_000_000).abs() < 500_000
+                })
+            })
             .flat_map(|h| h.iter().map(|p| p.x))
             .max()
             .unwrap();
@@ -1141,7 +1423,11 @@ mod tests {
         let actual_npth_max_x = reg
             .iter()
             .flat_map(|s| s.iter().skip(1))
-            .filter(|h| h.iter().any(|p| (p.x - 14_000_000).abs() < 1_500_000 && (p.y - 8_000_000).abs() < 1_500_000))
+            .filter(|h| {
+                h.iter().any(|p| {
+                    (p.x - 14_000_000).abs() < 1_500_000 && (p.y - 8_000_000).abs() < 1_500_000
+                })
+            })
             .flat_map(|h| h.iter().map(|p| p.x))
             .max()
             .unwrap();
@@ -1174,8 +1460,20 @@ mod tests {
     fn stitch_phase_a_direct_merge_on_four_layer_board() {
         let mut b = Board::builder("phase_a_4l", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
         let gnd = b.add_net("GND");
-        b.add_smd_circle_pad("P1", Point::mm(3.0, 10.0), Nm::from_mm(1.0), LayerId::TOP, Some(gnd));
-        b.add_smd_circle_pad("P2", Point::mm(17.0, 10.0), Nm::from_mm(1.0), LayerId(3), Some(gnd));
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(3.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(17.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(3),
+            Some(gnd),
+        );
         let mut board = b.build();
         board.layers = vec![
             Layer::with_role(LayerId::TOP, "F.Cu", LayerRole::Signal),
@@ -1228,11 +1526,41 @@ mod tests {
         // (ties (2, 1.25) -> must NOT overwrite because strict `>`).
         let mut b = Board::builder("bfs_test", Rect::from_mm(0.0, 0.0, 44.0, 24.0));
         let gnd = b.add_net("GND");
-        b.add_smd_circle_pad("P0", Point::mm(2.5, 12.0), Nm::from_mm(0.8), LayerId::TOP, Some(gnd));
-        b.add_smd_circle_pad("P1", Point::mm(13.5, 12.0), Nm::from_mm(0.8), LayerId::TOP, Some(gnd));
-        b.add_smd_circle_pad("P2", Point::mm(23.5, 12.0), Nm::from_mm(0.8), LayerId::TOP, Some(gnd));
-        b.add_smd_circle_pad("P3", Point::mm(38.5, 12.0), Nm::from_mm(0.8), LayerId::TOP, Some(gnd));
-        b.add_smd_circle_pad("P4", Point::mm(2.5, 21.5), Nm::from_mm(0.8), LayerId::BOTTOM, Some(gnd));
+        b.add_smd_circle_pad(
+            "P0",
+            Point::mm(2.5, 12.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(13.5, 12.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(23.5, 12.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "P3",
+            Point::mm(38.5, 12.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "P4",
+            Point::mm(2.5, 21.5),
+            Nm::from_mm(0.8),
+            LayerId::BOTTOM,
+            Some(gnd),
+        );
         let board = b.build();
 
         let pour = PourResult {
@@ -1298,7 +1626,13 @@ mod tests {
         let vcc = b.add_net("VCC");
         // Small live pad-bearing island (< min_rescue_island_area_nm2 = 10 mm^2) so
         // `comp_has_pad` is true ONLY on a small island (kills deleting `!` in has_large_dead_islands).
-        b.add_smd_circle_pad("G1", Point::mm(3.0, 10.0), Nm::from_mm(0.8), LayerId::TOP, Some(gnd));
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(3.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(gnd),
+        );
         let mut board = b.build();
         // Via keepout covering the unrescuable dead island at x=[22,28], y=[11.5,18].
         board.keepouts.push(Keepout {
@@ -1347,9 +1681,8 @@ mod tests {
             island_stitch_spacing_nm: 20_000_000,           // 20 mm -> 1 via per rescued island
             ..PourPipelineConfig::default()
         };
-        let out_only =
-            stitch_net_pours(&board, gnd, &pour_large_only, &[], &mut vias_only, &cfg)
-                .expect("phase b large only");
+        let out_only = stitch_net_pours(&board, gnd, &pour_large_only, &[], &mut vias_only, &cfg)
+            .expect("phase b large only");
         assert_eq!(out_only.rescued_islands, 1);
         assert_eq!(out_only.placed_vias, 1);
 

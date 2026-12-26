@@ -2535,12 +2535,7 @@ mod tests {
 
         // Zero thermal_gap is valid.
         let mut board = minimal_valid_board();
-        let mut zero_tg = ZoneOutline::new(
-            NetId(1),
-            LayerId::BOTTOM,
-            valid_poly,
-            Nm::from_um(200),
-        );
+        let mut zero_tg = ZoneOutline::new(NetId(1), LayerId::BOTTOM, valid_poly, Nm::from_um(200));
         zero_tg.thermal_gap = Nm::ZERO;
         board.zones.push(zero_tg);
         assert_eq!(board.validate(), Ok(()));

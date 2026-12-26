@@ -468,10 +468,7 @@ pub(crate) fn check_connectivity_and_dead_copper_with_index(
         let vias = &vias_by_net[slot];
         let zone_polys = &zones_by_net[slot];
 
-        let pad_bboxes: Vec<Rect> = pads
-            .iter()
-            .map(|p| pad_connectivity_bbox(p, eps))
-            .collect();
+        let pad_bboxes: Vec<Rect> = pads.iter().map(|p| pad_connectivity_bbox(p, eps)).collect();
         let track_bboxes: Vec<Rect> = tracks
             .iter()
             .map(|t| Rect::new(t.start, t.end).expand(t.width.half()).expand(eps))
@@ -862,10 +859,7 @@ pub(crate) fn classify_stitching_vias_with_index(
         let tracks = &tracks_by_net[slot];
         let pours = &pours_by_net[slot];
 
-        let pad_bboxes: Vec<Rect> = pads
-            .iter()
-            .map(|p| pad_connectivity_bbox(p, eps))
-            .collect();
+        let pad_bboxes: Vec<Rect> = pads.iter().map(|p| pad_connectivity_bbox(p, eps)).collect();
         let track_bboxes: Vec<Rect> = tracks
             .iter()
             .map(|t| Rect::new(t.start, t.end).expand(t.width.half()).expand(eps))
@@ -1277,8 +1271,11 @@ mod tests {
 
     #[test]
     fn check_connectivity_and_dead_copper_standalone_detects_single_pad_pour_dead_island() {
-        let mut b = Board::builder("single_pad_dead_island", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
-            .layers(2);
+        let mut b = Board::builder(
+            "single_pad_dead_island",
+            Rect::from_mm(0.0, 0.0, 20.0, 20.0),
+        )
+        .layers(2);
         let n1 = b.add_net("SINGLE");
         b.add_smd_circle_pad(
             "P1",
@@ -1305,7 +1302,10 @@ mod tests {
         let net_index = NetIndex::new(&board);
         let (conn, dead) =
             check_connectivity_and_dead_copper_with_index(&board, &sol, &net_index, None);
-        assert!(conn.is_empty(), "1-pad net is not reported in NetConnectivity");
+        assert!(
+            conn.is_empty(),
+            "1-pad net is not reported in NetConnectivity"
+        );
         assert_eq!(
             dead.len(),
             1,

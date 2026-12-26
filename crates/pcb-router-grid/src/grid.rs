@@ -2322,7 +2322,13 @@ mod tests {
             ("R2", n_routable, 8.0),
         ] {
             let y = if net == n_routable { 8.0 } else { 2.0 };
-            b.add_smd_circle_pad(name, Point::mm(x, y), Nm::from_mm(0.5), LayerId(0), Some(net));
+            b.add_smd_circle_pad(
+                name,
+                Point::mm(x, y),
+                Nm::from_mm(0.5),
+                LayerId(0),
+                Some(net),
+            );
         }
         let board = b.build();
 
@@ -2350,7 +2356,11 @@ mod tests {
                 mk_track(n_one_pad, 3.0),
                 mk_track(n_routable, 8.0),
             ],
-            existing_vias: vec![mk_via(n_skip, 2.0), mk_via(n_one_pad, 4.0), mk_via(n_routable, 6.0)],
+            existing_vias: vec![
+                mk_via(n_skip, 2.0),
+                mk_via(n_one_pad, 4.0),
+                mk_via(n_routable, 6.0),
+            ],
             ..Default::default()
         };
 
@@ -2382,7 +2392,8 @@ mod tests {
         );
 
         // apply_annular_net_deltas with a seeded_via on `other` and a wider/higher-clearance active netclass.
-        let mut b2 = Board::builder("annular_seeded", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(2);
+        let mut b2 =
+            Board::builder("annular_seeded", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(2);
         let n_base = b2.add_net("BASE");
         let n_wide = b2.add_net_with_rules("WIDE", Some(Nm::from_um(500)), Some(Nm::from_um(400)));
         let board2 = b2.build();
@@ -2431,7 +2442,8 @@ mod tests {
 
     #[test]
     fn collect_route_halo_cells_seeded_via_exact_disk_annulus_and_bounds() {
-        let geom = GridGeom::try_new(Rect::from_mm(0.0, 0.0, 2.5, 2.5), 2, Nm::from_um(250)).unwrap();
+        let geom =
+            GridGeom::try_new(Rect::from_mm(0.0, 0.0, 2.5, 2.5), 2, Nm::from_um(250)).unwrap();
         let empty_table = HaloTable {
             tt: Vec::new(),
             tv: Vec::new(),
@@ -2486,7 +2498,8 @@ mod tests {
         // Helper: brute-force exact expected sets over the entire 11x11 grid.
         let check_exact = |pos: Point, diam: Nm, via_radii: (f64, f64, f64, f64)| {
             let route = mk_route(pos, diam);
-            let (mut at, mut av, mut as_, mut ab) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut at, mut av, mut as_, mut ab) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             collect_route_halo_cells(
                 geom,
                 &route,

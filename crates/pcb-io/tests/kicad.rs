@@ -1338,7 +1338,10 @@ fn parses_layer_roles_zone_pour_rules_and_pad_zone_connect_overrides() {
     assert_eq!(z0.min_thickness, Nm::from_mm(0.2));
     assert_eq!(z0.thermal_gap, Nm::from_mm(0.18));
     assert_eq!(z0.thermal_bridge_width, Nm::from_mm(0.22));
-    assert_eq!(z0.island_removal, IslandRemoval::MinArea(12_500_000_000_000));
+    assert_eq!(
+        z0.island_removal,
+        IslandRemoval::MinArea(12_500_000_000_000)
+    );
 
     // Zone 1 (In2.Cu): ThruHoleOnly, IslandRemoval::Never, omitted thermal/min_thickness defaults.
     let z1 = &loaded.board.zones[1];

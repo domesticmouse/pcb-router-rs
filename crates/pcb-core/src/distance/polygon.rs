@@ -1372,10 +1372,8 @@ pub fn indexed_filled_polygon_within_polygon_nm(
     if fp.holes().is_empty() {
         return indexed_polygons_within_distance_nm(fp.outer(), &ipoly, max_dist_nm);
     }
-    let (Some(&a0), Some(&b0)) = (
-        fp.outer().polygon().vertices.first(),
-        poly.vertices.first(),
-    ) else {
+    let (Some(&a0), Some(&b0)) = (fp.outer().polygon().vertices.first(), poly.vertices.first())
+    else {
         return false;
     };
     if max_dist_nm < 0.0 {

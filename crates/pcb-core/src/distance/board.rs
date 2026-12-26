@@ -882,8 +882,12 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
         cand_verts.dedup();
         for (ring_idx, v_idx) in cand_verts {
             let v = ring_poly(ring_idx).vertices[v_idx];
-            let cand =
-                point_to_indexed_board_margin_closest_nm(v, board, outline_indexed, cutouts_indexed);
+            let cand = point_to_indexed_board_margin_closest_nm(
+                v,
+                board,
+                outline_indexed,
+                cutouts_indexed,
+            );
             if best.is_none_or(|b| cand.margin_nm < b.margin_nm) {
                 best = Some(cand);
             }

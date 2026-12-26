@@ -25,11 +25,7 @@ use crate::{PourError, PourResult};
 /// applies `(Reverse(priority), zone_index)` precedence, runs morphological opening for
 /// `min_thickness` before **Thermal Relief** spoke union, and exposes both resulting
 /// **Filled Copper Zones** and **Dead Copper** islands in [`PourResult`].
-pub fn fill_zones(
-    board: &Board,
-    tracks: &[Track],
-    vias: &[Via],
-) -> Result<PourResult, PourError> {
+pub fn fill_zones(board: &Board, tracks: &[Track], vias: &[Via]) -> Result<PourResult, PourError> {
     let candidates = fill_candidate_zones(board, tracks, vias)?;
     if candidates.is_empty() {
         return Ok(PourResult::default());
@@ -535,8 +531,18 @@ mod tests {
             edge_clearance: Nm(500_000),
             ..DesignRules::default()
         };
-        board.nets.iter_mut().find(|n| n.id == gnd).unwrap().clearance = Some(Nm(300_000));
-        board.nets.iter_mut().find(|n| n.id == sig).unwrap().clearance = Some(Nm(500_000));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == gnd)
+            .unwrap()
+            .clearance = Some(Nm(300_000));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == sig)
+            .unwrap()
+            .clearance = Some(Nm(500_000));
         (board, gnd, sig)
     }
 
