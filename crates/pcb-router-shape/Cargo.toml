@@ -1,0 +1,17 @@
+[package]
+name = "pcb-router-shape"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Gridless shape-based continuous octilinear PCB router with PathFinder negotiated congestion."
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+pcb-drc = { path = "../pcb-drc" }
+
+[lints]
+workspace = true

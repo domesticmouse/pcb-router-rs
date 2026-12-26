@@ -1,0 +1,1327 @@
+//! Strict zero-slack (`actual >= required`) `pcb_core::distance` narrowphase legality checks.
+//!
+//! Enforces every static hard-blocked rule (ADR-0015 / #170):
+//! - **Signed Board Margin** (`edge_clearance` on outer `Edge.Cuts` and interior cutouts)
+//! - Typed **Keepouts** (`restrictions.tracks` for tracks; `restrictions.vias` for vias)
+//! - Foreign and unconnected (`net: None`) pads (**SMD**, **THT**, **NPTH**) on shared layers
+//! - **Drill Overlap** against all drilled pads (**THT**/**NPTH**, any net, full stackup)
+//!   and overlapping-span locked vias
+//! - Same-net **SMD** via-in-pad gating (`!board.rules.allow_via_in_pad`)
+//! - Locked / non-ripup seed tracks, vias, and filled zones
+
+use std::ops::ControlFlow;
+
+use pcb_core::distance::{
+    point_to_indexed_board_margin_closest_nm, point_to_indexed_filled_polygon_closest_within_nm,
+    point_to_indexed_polygon_closest_within_nm, point_to_keepout_distance_nm,
+    point_to_outline_margin_nm, point_to_pad_distance_nm, point_to_segment_distance_nm,
+    segment_to_indexed_filled_polygon_closest_within_nm,
+    segment_to_indexed_polygon_closest_within_nm, segment_to_keepout_distance_nm,
+    segment_to_outline_margin_nm, segment_to_pad_distance_nm, segment_to_segment_distance_nm,
+};
+use pcb_core::spatial::IndexedPolygon;
+use pcb_core::{NetId, Nm, Point, Rect, Segment};
+
+use crate::spatial::StaticIndex;
+
+/// Reason a candidate track segment or via failed static narrowphase legality.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StaticBlocker {
+    /// Violated outer `Edge.Cuts` **Signed Board Margin** (`edge_clearance`).
+    BoardEdge,
+    /// Violated interior cutout `index` **Signed Board Margin** (`edge_clearance`).
+    Cutout(usize),
+    /// Intruded into **Keepout** `index` on a restricted layer.
+    Keepout(usize),
+    /// Violated copper **Edge-to-Edge Clearance** to foreign/unconnected pad `index`.
+    Pad(usize),
+    /// Violated **Drill Overlap** with drilled pad `index` (**THT** or **NPTH**).
+    DrillOverlapPad(usize),
+    /// Violated `!board.rules.allow_via_in_pad` against same-net **SMD** pad `index`.
+    ViaInPad(usize),
+    /// Violated copper clearance to foreign locked/non-ripup seed track `index`.
+    LockedTrack(usize),
+    /// Violated copper clearance to foreign locked/non-ripup seed via `index`.
+    LockedVia(usize),
+    /// Violated **Drill Overlap** with overlapping-span locked/non-ripup seed via `index`.
+    DrillOverlapLockedVia(usize),
+    /// Violated copper clearance to foreign locked filled zone island `index`.
+    LockedZone(usize),
+}
+
+/// Lightweight always-on narrowphase telemetry counters (ADR-0015 / #179).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NarrowphaseCounters {
+    /// Number of `AabbTree` broadphase queries executed.
+    pub aabb_queries: u64,
+    /// Number of exact `pcb_core::distance` narrowphase evaluations executed.
+    pub dist_calls: u64,
+}
+
+#[inline]
+fn expand_rect_saturating(r: Rect, pad: i64) -> Rect {
+    Rect {
+        min: Point::nm(r.min.x.0.saturating_sub(pad), r.min.y.0.saturating_sub(pad)),
+        max: Point::nm(r.max.x.0.saturating_add(pad), r.max.y.0.saturating_add(pad)),
+    }
+}
+
+/// Check outer `Edge.Cuts` and interior cutout **Signed Board Margin** for a segment.
+fn check_segment_board_margin(
+    static_idx: &StaticIndex<'_>,
+    seg: Segment,
+    sbb: Rect,
+    half_w: f64,
+    half_w_ceil: i64,
+    counters: &mut NarrowphaseCounters,
+) -> Result<(), StaticBlocker> {
+    let board = static_idx.board();
+    let edge_clr = board.rules.edge_clearance.0;
+    let edge_req = edge_clr as f64 + half_w;
+    let edge_req_ceil = edge_clr.saturating_add(half_w_ceil).saturating_add(1);
+
+    // 1. Outer outline check.
+    if let Some(outline_poly) = static_idx.outline_poly() {
+        let poly = outline_poly.polygon();
+        if !poly.contains_point(seg.start) || !poly.contains_point(seg.end) {
+            return Err(StaticBlocker::BoardEdge);
+        }
+        counters.dist_calls += 1;
+        if segment_within_polygon_boundary(seg, outline_poly, edge_req) {
+            return Err(StaticBlocker::BoardEdge);
+        }
+    } else {
+        let inner_min_x = board.outline.min.x.0.saturating_add(edge_req_ceil);
+        let inner_max_x = board.outline.max.x.0.saturating_sub(edge_req_ceil);
+        let inner_min_y = board.outline.min.y.0.saturating_add(edge_req_ceil);
+        let inner_max_y = board.outline.max.y.0.saturating_sub(edge_req_ceil);
+        if sbb.min.x.0 < inner_min_x
+            || sbb.max.x.0 > inner_max_x
+            || sbb.min.y.0 < inner_min_y
+            || sbb.max.y.0 > inner_max_y
+        {
+            counters.dist_calls += 1;
+            if segment_to_outline_margin_nm(seg, board.outline) < edge_req {
+                return Err(StaticBlocker::BoardEdge);
+            }
+        }
+    }
+
+    // 2. Interior cutouts (pruned by cutout_tree BVH).
+    if !static_idx.cutout_tree().is_empty() {
+        counters.aabb_queries += 1;
+        let q = expand_rect_saturating(sbb, edge_req_ceil);
+        let mut blocked = None;
+        let _ = static_idx.cutout_tree().query_while(q, |ci_u32| {
+            let ci = ci_u32 as usize;
+            let cutout = &static_idx.cutout_polys()[ci];
+            counters.dist_calls += 1;
+            if let Some(cp) = segment_to_indexed_polygon_closest_within_nm(seg, cutout, edge_req)
+                && cp.distance_nm < edge_req
+            {
+                blocked = Some(StaticBlocker::Cutout(ci));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns `true` if `seg` comes strictly closer than `threshold` to any perimeter edge of `poly`.
+fn segment_within_polygon_boundary(
+    seg: Segment,
+    poly: &IndexedPolygon<'_>,
+    threshold: f64,
+) -> bool {
+    let mut hit = false;
+    let pad = Nm((threshold.ceil() as i64).max(0).saturating_add(2));
+    let q = seg.bbox().expand(pad);
+    let _ = poly.query_edges_while(q, |edge| {
+        if segment_to_segment_distance_nm(seg, edge) < threshold {
+            hit = true;
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    hit
+}
+
+/// Check outer `Edge.Cuts` and interior cutout **Signed Board Margin** for a via center.
+fn check_via_board_margin(
+    static_idx: &StaticIndex<'_>,
+    pos: Point,
+    via_radius: f64,
+    via_radius_ceil: i64,
+    counters: &mut NarrowphaseCounters,
+) -> Result<(), StaticBlocker> {
+    let board = static_idx.board();
+    let edge_clr = board.rules.edge_clearance.0;
+    let edge_req = edge_clr as f64 + via_radius;
+    let edge_req_ceil = edge_clr.saturating_add(via_radius_ceil).saturating_add(1);
+
+    if let Some(outline_poly) = static_idx.outline_poly() {
+        counters.dist_calls += 1;
+        let margin = point_to_indexed_board_margin_closest_nm(pos, board, Some(outline_poly), &[]);
+        if margin.margin_nm < edge_req {
+            return Err(StaticBlocker::BoardEdge);
+        }
+    } else {
+        let inner_min_x = board.outline.min.x.0.saturating_add(edge_req_ceil);
+        let inner_max_x = board.outline.max.x.0.saturating_sub(edge_req_ceil);
+        let inner_min_y = board.outline.min.y.0.saturating_add(edge_req_ceil);
+        let inner_max_y = board.outline.max.y.0.saturating_sub(edge_req_ceil);
+        if pos.x.0 < inner_min_x
+            || pos.x.0 > inner_max_x
+            || pos.y.0 < inner_min_y
+            || pos.y.0 > inner_max_y
+        {
+            counters.dist_calls += 1;
+            if point_to_outline_margin_nm(pos, board.outline) < edge_req {
+                return Err(StaticBlocker::BoardEdge);
+            }
+        }
+    }
+
+    if !static_idx.cutout_tree().is_empty() {
+        counters.aabb_queries += 1;
+        let q = expand_rect_saturating(Rect::new(pos, pos), edge_req_ceil);
+        let mut blocked = None;
+        let _ = static_idx.cutout_tree().query_while(q, |ci_u32| {
+            let ci = ci_u32 as usize;
+            let cutout = &static_idx.cutout_polys()[ci];
+            counters.dist_calls += 1;
+            if let Some(cp) = point_to_indexed_polygon_closest_within_nm(pos, cutout, edge_req)
+                && cp.distance_nm < edge_req
+            {
+                blocked = Some(StaticBlocker::Cutout(ci));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluate all static hard-block legality rules for a candidate track segment on `layer_idx`,
+/// recording broadphase and distance telemetry in `counters`.
+///
+/// Enforces strict zero-slack `actual >= required` checks across **Signed Board Margin**,
+/// track **Keepouts**, foreign/unconnected pads (**SMD**, **THT**, **NPTH**), and locked
+/// tracks, vias, and filled zones.
+pub fn check_segment_static_counted(
+    static_idx: &StaticIndex<'_>,
+    seg: Segment,
+    width: Nm,
+    layer_idx: u8,
+    net: NetId,
+    counters: &mut NarrowphaseCounters,
+) -> Result<(), StaticBlocker> {
+    let board = static_idx.board();
+    let li = layer_idx as usize;
+    let half_w = width.half_f64();
+    let half_w_ceil = (width.0.max(0) + 1) / 2;
+    let sbb = seg.bbox();
+
+    // 1. Signed Board Margin (outer outline & interior cutouts).
+    check_segment_board_margin(static_idx, seg, sbb, half_w, half_w_ceil, counters)?;
+
+    // 2. Track Keepouts on layer_idx.
+    let ko_tree = &static_idx.keepout_trees()[li];
+    if !ko_tree.is_empty() {
+        counters.aabb_queries += 1;
+        let q = expand_rect_saturating(sbb, half_w_ceil + 1);
+        let mut blocked = None;
+        let _ = ko_tree.query_while(q, |ki_u32| {
+            let ki = ki_u32 as usize;
+            let ko = &board.keepouts[ki];
+            if !ko.restrictions.tracks {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let dist = if let Some(ip) = &static_idx.keepout_polys()[ki]
+                && ip.is_indexed()
+            {
+                segment_to_indexed_polygon_closest_within_nm(seg, ip, half_w)
+                    .map_or(f64::INFINITY, |cp| cp.distance_nm)
+            } else {
+                segment_to_keepout_distance_nm(seg, ko)
+            };
+            if dist < half_w {
+                blocked = Some(StaticBlocker::Keepout(ki));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    let clr_expand = half_w_ceil
+        .saturating_add(static_idx.max_board_clearance_nm())
+        .saturating_add(1);
+    let q_clr = expand_rect_saturating(sbb, clr_expand);
+
+    // 3. Foreign & unconnected pads (SMD, THT, NPTH) on layer_idx.
+    let pad_tree = &static_idx.pad_trees()[li];
+    if !pad_tree.is_empty() {
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = pad_tree.query_while(q_clr, |pi_u32| {
+            let pi = pi_u32 as usize;
+            let pad = &board.pads[pi];
+            if pad.net == Some(net) {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let req = board.effective_clearance(Some(net), pad.net).0 as f64;
+            let actual = segment_to_pad_distance_nm(seg, pad) - half_w;
+            if actual < req {
+                blocked = Some(StaticBlocker::Pad(pi));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 4. Foreign locked / non-ripup seed tracks on layer_idx.
+    let lt_tree = &static_idx.locked_track_trees()[li];
+    if !lt_tree.is_empty() {
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = lt_tree.query_while(q_clr, |ti_u32| {
+            let ti = ti_u32 as usize;
+            let lt = &static_idx.locked_tracks()[ti];
+            if lt.track.net == net {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let req = board.effective_clearance(Some(net), Some(lt.track.net)).0 as f64;
+            let actual = segment_to_segment_distance_nm(seg, lt.track.segment())
+                - half_w
+                - lt.track.width.half_f64();
+            if actual < req {
+                blocked = Some(StaticBlocker::LockedTrack(ti));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 5. Foreign locked / non-ripup seed vias spanning layer_idx.
+    let lv_tree = static_idx.locked_via_tree();
+    if !lv_tree.is_empty() {
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = lv_tree.query_while(q_clr, |vi_u32| {
+            let vi = vi_u32 as usize;
+            let lv = &static_idx.locked_vias()[vi];
+            if lv.via.net == net || layer_idx < lv.lo || layer_idx > lv.hi {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let req = board.effective_clearance(Some(net), Some(lv.via.net)).0 as f64;
+            let actual = point_to_segment_distance_nm(lv.via.position, seg)
+                - half_w
+                - lv.via.diameter.half_f64();
+            if actual < req {
+                blocked = Some(StaticBlocker::LockedVia(vi));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 6. Foreign locked filled zones on layer_idx (if present).
+    let lz_tree = &static_idx.locked_zone_trees()[li];
+    if !lz_tree.is_empty() {
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = lz_tree.query_while(q_clr, |zi_u32| {
+            let zi = zi_u32 as usize;
+            let lz = &static_idx.locked_zones()[zi];
+            if lz.net == net {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let req = board
+                .effective_clearance(Some(net), Some(lz.net))
+                .max(lz.clearance.unwrap_or(Nm::ZERO))
+                .0 as f64;
+            let threshold = req + half_w;
+            if let Some(cp) =
+                segment_to_indexed_filled_polygon_closest_within_nm(seg, &lz.poly, threshold)
+                && cp.distance_nm - half_w < req
+            {
+                blocked = Some(StaticBlocker::LockedZone(zi));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluate all static hard-block legality rules for a candidate track segment on `layer_idx`.
+#[inline]
+pub fn check_segment_static(
+    static_idx: &StaticIndex<'_>,
+    seg: Segment,
+    width: Nm,
+    layer_idx: u8,
+    net: NetId,
+) -> Result<(), StaticBlocker> {
+    let mut counters = NarrowphaseCounters::default();
+    check_segment_static_counted(static_idx, seg, width, layer_idx, net, &mut counters)
+}
+
+/// Returns `true` if the candidate track segment passes all static hard-block rules.
+#[inline]
+pub fn is_segment_statically_legal(
+    static_idx: &StaticIndex<'_>,
+    seg: Segment,
+    width: Nm,
+    layer_idx: u8,
+    net: NetId,
+) -> bool {
+    check_segment_static(static_idx, seg, width, layer_idx, net).is_ok()
+}
+
+/// Evaluate all static hard-block legality rules for a candidate via at `pos` with inclusive
+/// **Via Span** `lo_layer..=hi_layer`, recording telemetry in `counters`.
+///
+/// Enforces strict zero-slack `actual >= required` checks across **Signed Board Margin**,
+/// via **Keepouts**, **Drill Overlap** against all drilled pads and overlapping-span locked
+/// vias, foreign/unconnected pad copper clearance, same-net **SMD** via-in-pad gating, and
+/// locked tracks, vias, and filled zones.
+#[expect(clippy::too_many_arguments)]
+pub fn check_via_static_counted(
+    static_idx: &StaticIndex<'_>,
+    pos: Point,
+    diameter: Nm,
+    drill: Nm,
+    lo_layer: u8,
+    hi_layer: u8,
+    net: NetId,
+    counters: &mut NarrowphaseCounters,
+) -> Result<(), StaticBlocker> {
+    let board = static_idx.board();
+    let (lo, hi) = (lo_layer.min(hi_layer), lo_layer.max(hi_layer));
+    let via_radius = diameter.half_f64();
+    let via_radius_ceil = (diameter.0.max(0) + 1) / 2;
+    let via_drill_radius = drill.half_f64();
+    let via_drill_radius_ceil = (drill.0.max(0) + 1) / 2;
+    let pos_rect = Rect::new(pos, pos);
+
+    // 1. Signed Board Margin (outer outline & interior cutouts).
+    check_via_board_margin(static_idx, pos, via_radius, via_radius_ceil, counters)?;
+
+    // 2. Via Keepouts on any layer in lo..=hi.
+    let q_via = expand_rect_saturating(pos_rect, via_radius_ceil + 1);
+    for li in (lo as usize)..=(hi as usize) {
+        let ko_tree = &static_idx.keepout_trees()[li];
+        if ko_tree.is_empty() {
+            continue;
+        }
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = ko_tree.query_while(q_via, |ki_u32| {
+            let ki = ki_u32 as usize;
+            let ko = &board.keepouts[ki];
+            if !ko.restrictions.vias {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let dist = if let Some(ip) = &static_idx.keepout_polys()[ki]
+                && ip.is_indexed()
+            {
+                point_to_indexed_polygon_closest_within_nm(pos, ip, via_radius)
+                    .map_or(f64::INFINITY, |cp| cp.distance_nm)
+            } else {
+                point_to_keepout_distance_nm(pos, ko)
+            };
+            if dist < via_radius {
+                blocked = Some(StaticBlocker::Keepout(ki));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 3. Drill Overlap against ALL drilled pads (THT & NPTH, any net, full stackup).
+    let drill_tree = static_idx.drill_tree();
+    if !drill_tree.is_empty() {
+        counters.aabb_queries += 1;
+        let q_drill = expand_rect_saturating(pos_rect, via_drill_radius_ceil + 1);
+        let mut blocked = None;
+        let _ = drill_tree.query_while(q_drill, |pi_u32| {
+            let pi = pi_u32 as usize;
+            let pad = &board.pads[pi];
+            if let Some(pad_drill) = pad.drill {
+                counters.dist_calls += 1;
+                let min_sep = via_drill_radius + pad_drill.half_f64();
+                if pos.distance_nm(pad.position) < min_sep {
+                    blocked = Some(StaticBlocker::DrillOverlapPad(pi));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    let clr_expand = via_radius_ceil
+        .saturating_add(static_idx.max_board_clearance_nm())
+        .saturating_add(1);
+    let q_clr = expand_rect_saturating(pos_rect, clr_expand);
+
+    // 4. Pads on each spanned layer: foreign/unconnected clearance + same-net SMD via-in-pad.
+    for li in (lo as usize)..=(hi as usize) {
+        let pad_tree = &static_idx.pad_trees()[li];
+        if pad_tree.is_empty() {
+            continue;
+        }
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = pad_tree.query_while(q_clr, |pi_u32| {
+            let pi = pi_u32 as usize;
+            let pad = &board.pads[pi];
+            if pad.net == Some(net) {
+                if pad.is_smd() && !board.rules.allow_via_in_pad {
+                    counters.dist_calls += 1;
+                    if point_to_pad_distance_nm(pos, pad) < via_radius {
+                        blocked = Some(StaticBlocker::ViaInPad(pi));
+                        return ControlFlow::Break(());
+                    }
+                }
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let req = board.effective_clearance(Some(net), pad.net).0 as f64;
+            let actual = point_to_pad_distance_nm(pos, pad) - via_radius;
+            if actual < req {
+                blocked = Some(StaticBlocker::Pad(pi));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 5. Foreign locked / non-ripup seed tracks on each spanned layer.
+    for li in (lo as usize)..=(hi as usize) {
+        let lt_tree = &static_idx.locked_track_trees()[li];
+        if lt_tree.is_empty() {
+            continue;
+        }
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = lt_tree.query_while(q_clr, |ti_u32| {
+            let ti = ti_u32 as usize;
+            let lt = &static_idx.locked_tracks()[ti];
+            if lt.track.net == net {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let req = board.effective_clearance(Some(net), Some(lt.track.net)).0 as f64;
+            let actual = point_to_segment_distance_nm(pos, lt.track.segment())
+                - via_radius
+                - lt.track.width.half_f64();
+            if actual < req {
+                blocked = Some(StaticBlocker::LockedTrack(ti));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 6. Locked / non-ripup seed vias with overlapping Via Spans.
+    let lv_tree = static_idx.locked_via_tree();
+    if !lv_tree.is_empty() {
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = lv_tree.query_while(q_clr, |vi_u32| {
+            let vi = vi_u32 as usize;
+            let lv = &static_idx.locked_vias()[vi];
+            if hi < lv.lo || lo > lv.hi {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let center_dist = pos.distance_nm(lv.via.position);
+            let min_drill_sep = via_drill_radius + lv.via.drill.half_f64();
+            if center_dist < min_drill_sep {
+                blocked = Some(StaticBlocker::DrillOverlapLockedVia(vi));
+                return ControlFlow::Break(());
+            }
+            if lv.via.net != net {
+                let req = board.effective_clearance(Some(net), Some(lv.via.net)).0 as f64;
+                let actual = center_dist - via_radius - lv.via.diameter.half_f64();
+                if actual < req {
+                    blocked = Some(StaticBlocker::LockedVia(vi));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 7. Foreign locked filled zones on each spanned layer (if present).
+    for li in (lo as usize)..=(hi as usize) {
+        let lz_tree = &static_idx.locked_zone_trees()[li];
+        if lz_tree.is_empty() {
+            continue;
+        }
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = lz_tree.query_while(q_clr, |zi_u32| {
+            let zi = zi_u32 as usize;
+            let lz = &static_idx.locked_zones()[zi];
+            if lz.net == net {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            let req = board
+                .effective_clearance(Some(net), Some(lz.net))
+                .max(lz.clearance.unwrap_or(Nm::ZERO))
+                .0 as f64;
+            let threshold = req + via_radius;
+            if let Some(cp) =
+                point_to_indexed_filled_polygon_closest_within_nm(pos, &lz.poly, threshold)
+                && cp.distance_nm - via_radius < req
+            {
+                blocked = Some(StaticBlocker::LockedZone(zi));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluate all static hard-block legality rules for a candidate via at `pos` with inclusive
+/// **Via Span** `lo_layer..=hi_layer`.
+#[inline]
+pub fn check_via_static(
+    static_idx: &StaticIndex<'_>,
+    pos: Point,
+    diameter: Nm,
+    drill: Nm,
+    lo_layer: u8,
+    hi_layer: u8,
+    net: NetId,
+) -> Result<(), StaticBlocker> {
+    let mut counters = NarrowphaseCounters::default();
+    check_via_static_counted(
+        static_idx,
+        pos,
+        diameter,
+        drill,
+        lo_layer,
+        hi_layer,
+        net,
+        &mut counters,
+    )
+}
+
+/// Returns `true` if the candidate via passes all static hard-block rules.
+#[inline]
+pub fn is_via_statically_legal(
+    static_idx: &StaticIndex<'_>,
+    pos: Point,
+    diameter: Nm,
+    drill: Nm,
+    lo_layer: u8,
+    hi_layer: u8,
+    net: NetId,
+) -> bool {
+    check_via_static(static_idx, pos, diameter, drill, lo_layer, hi_layer, net).is_ok()
+}
+
+/// Returns `true` if `pos` is the exact center of a same-net **Through-Hole Pad (THT)**,
+/// which provides a free inter-layer transition without synthesizing a via (ADR-0015 / #170).
+pub fn has_same_net_tht_pad(static_idx: &StaticIndex<'_>, pos: Point, net: NetId) -> bool {
+    let board = static_idx.board();
+    let mut found = false;
+    let _ = static_idx
+        .drill_tree()
+        .query_while(Rect::new(pos, pos), |pi_u32| {
+            let pad = &board.pads[pi_u32 as usize];
+            if pad.net == Some(net) && pad.drill.is_some() && pad.position == pos {
+                found = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use pcb_core::{
+        Board, DesignRules, FilledPolygon, FilledZone, FilledZoneKind, KeepoutRestrictions,
+        LayerId, LayerSet, Polygon, RouteSeed, Track, Via,
+    };
+
+    use super::*;
+
+    fn test_rules() -> DesignRules {
+        DesignRules {
+            trace_width: Nm::from_um(200),
+            clearance: Nm::from_um(200),
+            via_diameter: Nm::from_um(600),
+            via_drill: Nm::from_um(300),
+            edge_clearance: Nm::from_um(500),
+            allow_via_in_pad: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn segment_and_via_boundary_equality_actual_ge_required_vs_lt() {
+        // 20x20 mm board, 0.5 mm edge clearance, 0.2 mm clearance, 0.2 mm trace width (0.1 mm half-w).
+        let mut b =
+            Board::builder("boundary", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        // Foreign circular SMD pad at (10, 10) mm, diameter 1.0 mm (radius 0.5 mm).
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n2),
+        );
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        // Pad edge is at y = 10.5 mm. Track half-width = 0.1 mm, clearance = 0.2 mm.
+        // Exact boundary centerline y = 10.5 + 0.1 + 0.2 = 10.8 mm => actual == required (LEGAL).
+        let y_exact = Nm::from_mm(10.8).0;
+        let seg_exact = Segment::new(
+            Point::nm(8_000_000, y_exact),
+            Point::nm(12_000_000, y_exact),
+        );
+        assert_eq!(
+            check_segment_static(&idx, seg_exact, Nm::from_um(200), 0, n1),
+            Ok(())
+        );
+        assert!(is_segment_statically_legal(
+            &idx,
+            seg_exact,
+            Nm::from_um(200),
+            0,
+            n1
+        ));
+
+        // 1 nm closer => actual < required (STRICTLY ILLEGAL, zero slack).
+        let seg_fail = Segment::new(
+            Point::nm(8_000_000, y_exact - 1),
+            Point::nm(12_000_000, y_exact - 1),
+        );
+        assert_eq!(
+            check_segment_static(&idx, seg_fail, Nm::from_um(200), 0, n1),
+            Err(StaticBlocker::Pad(0))
+        );
+        assert!(!is_segment_statically_legal(
+            &idx,
+            seg_fail,
+            Nm::from_um(200),
+            0,
+            n1
+        ));
+
+        // Same-net pad is allowed.
+        assert_eq!(
+            check_segment_static(&idx, seg_fail, Nm::from_um(200), 0, n2),
+            Ok(())
+        );
+
+        // Board edge boundary: edge_clearance = 0.5 mm, half_w = 0.1 mm => exact x = 0.6 mm.
+        let x_edge = Nm::from_mm(0.6).0;
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::nm(x_edge, 2_000_000), Point::nm(x_edge, 4_000_000)),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(
+                    Point::nm(x_edge - 1, 2_000_000),
+                    Point::nm(x_edge - 1, 4_000_000)
+                ),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::BoardEdge)
+        );
+    }
+
+    #[test]
+    fn keepout_restrictions_honor_tracks_vias_and_layers() {
+        let mut b =
+            Board::builder("keepouts", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let n1 = b.add_net("N1");
+        // Track-only keepout on layer 0 at [4..6] x [4..6] mm.
+        b.add_keepout_with_restrictions(
+            "track_only",
+            Rect::from_mm(4.0, 4.0, 6.0, 6.0),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        // Via-only keepout on layer 1 at [10..12] x [10..12] mm.
+        b.add_keepout_with_restrictions(
+            "via_only",
+            Rect::from_mm(10.0, 10.0, 12.0, 12.0),
+            LayerSet::Single(LayerId(1)),
+            KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        // Pour-only keepout at [14..16] x [14..16] mm (must NOT block tracks or vias).
+        b.add_keepout_with_restrictions(
+            "pour_only",
+            Rect::from_mm(14.0, 14.0, 16.0, 16.0),
+            LayerSet::All,
+            KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        );
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        // Track-only keepout blocks track on layer 0, allows track on layer 1, allows via.
+        let seg_ko0 = Segment::new(Point::mm(3.0, 5.0), Point::mm(7.0, 5.0));
+        assert_eq!(
+            check_segment_static(&idx, seg_ko0, Nm::from_um(200), 0, n1),
+            Err(StaticBlocker::Keepout(0))
+        );
+        assert_eq!(
+            check_segment_static(&idx, seg_ko0, Nm::from_um(200), 1, n1),
+            Ok(())
+        );
+        assert!(is_via_statically_legal(
+            &idx,
+            Point::mm(5.0, 5.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            0,
+            1,
+            n1
+        ));
+
+        // Via-only keepout allows track on layer 1, blocks through-via spanning 0..=1.
+        let seg_ko1 = Segment::new(Point::mm(9.0, 11.0), Point::mm(13.0, 11.0));
+        assert_eq!(
+            check_segment_static(&idx, seg_ko1, Nm::from_um(200), 1, n1),
+            Ok(())
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(11.0, 11.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::Keepout(1))
+        );
+
+        // Pour-only keepout allows both tracks and vias.
+        assert!(is_segment_statically_legal(
+            &idx,
+            Segment::new(Point::mm(14.0, 15.0), Point::mm(16.0, 15.0)),
+            Nm::from_um(200),
+            0,
+            n1
+        ));
+        assert!(is_via_statically_legal(
+            &idx,
+            Point::mm(15.0, 15.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            0,
+            1,
+            n1
+        ));
+    }
+
+    #[test]
+    fn cutout_signed_board_margin_blocks_tracks_and_vias() {
+        let mut b =
+            Board::builder("cutout", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let n1 = b.add_net("N1");
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0)));
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        // Segment crossing cutout is blocked.
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(6.0, 10.0), Point::mm(14.0, 10.0)),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::Cutout(0))
+        );
+
+        // Segment at y = 12.6 mm (cutout edge 12.0 + edge_clearance 0.5 + half_w 0.1) is legal;
+        // 1 nm closer is illegal.
+        let y_ok = Nm::from_mm(12.6).0;
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::nm(6_000_000, y_ok), Point::nm(14_000_000, y_ok)),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(
+                    Point::nm(6_000_000, y_ok - 1),
+                    Point::nm(14_000_000, y_ok - 1)
+                ),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::Cutout(0))
+        );
+
+        // Via inside cutout or too close to cutout edge is blocked.
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(10.0, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::Cutout(0))
+        );
+        // Via center at (10.0, 12.8) mm: 12.0 + 0.5 edge + 0.3 radius = 12.8 mm => legal.
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(10.0, 12.8),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::nm(10_000_000, Nm::from_mm(12.8).0 - 1),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::Cutout(0))
+        );
+    }
+
+    #[test]
+    fn drill_overlap_npth_tht_and_via_in_pad_gating() {
+        let mut b = Board::builder("drills_and_vip", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .rules(test_rules());
+        let n1 = b.add_net("N1");
+        // Pad 0: same-net SMD pad at (5, 5) mm.
+        b.add_smd_rect_pad(
+            "U1.1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        // Pad 1: same-net THT pad at (10, 5) mm, drill 0.8 mm, outer 1.6 mm.
+        b.add_tht_pad(
+            "J1.1",
+            Point::mm(10.0, 5.0),
+            Nm::from_mm(1.6),
+            Nm::from_mm(0.8),
+            Some(n1),
+        );
+        // Pad 2: NPTH mounting hole at (15, 5) mm, drill 2.0 mm (unconnected).
+        b.add_tht_pad(
+            "H1",
+            Point::mm(15.0, 5.0),
+            Nm::from_mm(2.0),
+            Nm::from_mm(2.0),
+            None,
+        );
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        // Same-net SMD via-in-pad is blocked when allow_via_in_pad = false.
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(5.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::ViaInPad(0))
+        );
+
+        // Same-net THT pad provides free inter-layer transition, while placing a separate
+        // via inside its drill radius (0.4 + 0.15 = 0.55 mm) is a DrillOverlapPad.
+        assert!(has_same_net_tht_pad(&idx, Point::mm(10.0, 5.0), n1));
+        assert!(!has_same_net_tht_pad(&idx, Point::mm(5.0, 5.0), n1));
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(10.3, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::DrillOverlapPad(1))
+        );
+        // At x = 10.55 mm (exact sum of drill radii 0.4 + 0.15 mm) on same-net THT => legal!
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(10.55, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+
+        // NPTH blocks both tracks (copper clearance) and vias (drill overlap / clearance).
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(13.0, 5.0), Point::mm(17.0, 5.0)),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::Pad(2))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(15.5, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::DrillOverlapPad(2))
+        );
+
+        // With allow_via_in_pad = true, same-net SMD via-in-pad is permitted.
+        let mut board_vip = board;
+        board_vip.rules.allow_via_in_pad = true;
+        let idx_vip = StaticIndex::build(&board_vip, &RouteSeed::default()).expect("static index");
+        assert_eq!(
+            check_via_static(
+                &idx_vip,
+                Point::mm(5.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn locked_tracks_vias_with_spans_and_locked_zones_enforced() {
+        // 4-layer board to test partial Via Spans on locked vias.
+        let mut b = Board::builder("locked_seed", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .layers(4)
+            .rules(test_rules());
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        let board = b.build();
+
+        let seed = RouteSeed {
+            locked_tracks: vec![Track {
+                net: n2,
+                layer: LayerId(0),
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(8.0, 5.0),
+                width: Nm::from_um(200),
+            }],
+            locked_vias: vec![
+                // Blind via on layers 0..=1 belonging to N2 at (10, 5) mm.
+                Via {
+                    net: n2,
+                    position: Point::mm(10.0, 5.0),
+                    diameter: Nm::from_um(600),
+                    drill: Nm::from_um(300),
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(1),
+                },
+                // Same-net locked via on layers 2..=3 belonging to N1 at (14, 5) mm.
+                Via {
+                    net: n1,
+                    position: Point::mm(14.0, 5.0),
+                    diameter: Nm::from_um(600),
+                    drill: Nm::from_um(300),
+                    start_layer: LayerId(2),
+                    end_layer: LayerId(3),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let locked_zones = vec![FilledZone {
+            net: n2,
+            layer: LayerId(0),
+            clearance: Some(Nm::from_um(200)),
+            kind: FilledZoneKind::Pour,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                3.0, 12.0, 7.0, 16.0,
+            )))],
+        }];
+
+        let idx = StaticIndex::build_with_zones(&board, &seed, &locked_zones)
+            .expect("static index with zones");
+
+        // Foreign locked track on layer 0 blocks N1 track on layer 0, allows layer 1.
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(5.0, 3.0), Point::mm(5.0, 7.0)),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::LockedTrack(0))
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(5.0, 3.0), Point::mm(5.0, 7.0)),
+                Nm::from_um(200),
+                1,
+                n1
+            ),
+            Ok(())
+        );
+
+        // Blind locked via on 0..=1 blocks N1 track on layer 1, allows layer 2.
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(10.0, 3.0), Point::mm(10.0, 7.0)),
+                Nm::from_um(200),
+                1,
+                n1
+            ),
+            Err(StaticBlocker::LockedVia(0))
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(10.0, 3.0), Point::mm(10.0, 7.0)),
+                Nm::from_um(200),
+                2,
+                n1
+            ),
+            Ok(())
+        );
+
+        // Same-net locked via on 2..=3 blocks overlapping-span N1 via (drill overlap),
+        // but allows non-overlapping blind via on 0..=1.
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(14.1, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                3,
+                n1
+            ),
+            Err(StaticBlocker::DrillOverlapLockedVia(1))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(14.1, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+
+        // Foreign locked filled zone on layer 0 blocks N1 tracks & vias on layer 0, allows N2.
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(4.0, 14.0), Point::mm(6.0, 14.0)),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::LockedZone(0))
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(4.0, 14.0), Point::mm(6.0, 14.0)),
+                Nm::from_um(200),
+                0,
+                n2
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(5.0, 14.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                3,
+                n1
+            ),
+            Err(StaticBlocker::LockedZone(0))
+        );
+    }
+
+    #[test]
+    fn narrowphase_legality_agrees_with_pcb_drc_at_boundary() {
+        let mut b =
+            Board::builder("drc_agree", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n2),
+        );
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        // Legal segment passing at exact clearance (y = 10.8 mm) above P2.
+        let seg = Segment::new(Point::mm(8.0, 10.8), Point::mm(12.0, 10.8));
+        assert!(is_segment_statically_legal(
+            &idx,
+            seg,
+            Nm::from_um(200),
+            0,
+            n1
+        ));
+
+        let sol = pcb_core::RoutingSolution {
+            tracks: vec![Track {
+                net: n1,
+                layer: LayerId(0),
+                start: seg.start,
+                end: seg.end,
+                width: Nm::from_um(200),
+            }],
+            vias: Vec::new(),
+            zones: Vec::new(),
+        };
+        let drc = pcb_drc::check_drc(&board, &sol);
+        let non_conn_errors: Vec<_> = drc
+            .violations
+            .iter()
+            .filter(|v| !matches!(v.kind, pcb_drc::ViolationKind::UnconnectedNet { .. }))
+            .collect();
+        assert!(
+            non_conn_errors.is_empty(),
+            "statically legal segment produced DRC errors: {non_conn_errors:?}"
+        );
+    }
+}

@@ -544,6 +544,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcb-router-shape"
+version = "0.1.0"
+dependencies = [
+ "pcb-core",
+ "pcb-drc",
+ "rustc-hash",
+]
+
+[[package]]
 name = "pcb-svg"
 version = "0.1.0"
 dependencies = [
