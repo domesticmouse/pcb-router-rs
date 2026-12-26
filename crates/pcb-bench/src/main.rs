@@ -1,11 +1,12 @@
-use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::{Context as _, Result, bail};
+use clap::Parser;
 use pcb_core::Router;
 use pcb_harness::{
     FixtureStatus, FixtureSuiteReport, HarnessConfig, KicadFixture, NaiveStraightRouter, Scenario,
@@ -18,23 +19,163 @@ use pcb_router_grid::GridRouter;
 use pcb_svg::{LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, SvgOptions};
 use serde::Serialize;
 
-const USAGE: &str = "Usage: pcb-bench [--out DIR] [--fixtures DIR | --no-fixtures] [--fixture ID]... [--no-scenarios] [--no-svg] [--no-pour] [--emi-stitch] [--pour-config PATH] [--commit SHA] [--ref REF] [--repo OWNER/REPO] [--strict]";
+const DEFAULT_REPO: &str = "domesticmouse/pcb-router-rs";
 
-#[derive(Debug, PartialEq, Eq)]
+fn parse_non_empty_string(s: &str) -> std::result::Result<String, String> {
+    if s.is_empty() {
+        Err("value must be non-empty".to_string())
+    } else {
+        Ok(s.to_string())
+    }
+}
+
+fn parse_non_empty_path(s: &str) -> std::result::Result<PathBuf, String> {
+    if s.is_empty() {
+        Err("path must be non-empty".to_string())
+    } else {
+        Ok(PathBuf::from(s))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Parser)]
+#[command(
+    name = "pcb-bench",
+    about = "Generates the static HTML/SVG/JSON routing evidence dashboard for GitHub Pages."
+)]
 struct CliArgs {
+    /// Output directory for the generated dashboard site.
+    #[arg(long = "out", value_name = "DIR", default_value = "target/pcb-pages")]
     out_dir: PathBuf,
-    fixtures_dir: Option<PathBuf>,
+
+    /// Directory containing KiCad `.kicad_pcb` benchmark fixtures.
+    #[arg(long = "fixtures", value_name = "DIR", conflicts_with = "no_fixtures")]
+    fixtures: Option<PathBuf>,
+
+    /// Skip KiCad `.kicad_pcb` fixture benchmarks.
+    #[arg(long, conflicts_with_all = ["fixtures", "fixture_filters"])]
+    no_fixtures: bool,
+
+    /// Run only the specified KiCad fixture ID(s) (repeatable).
+    #[arg(
+        long = "fixture",
+        value_name = "ID",
+        value_parser = parse_non_empty_string,
+        conflicts_with = "no_fixtures",
+    )]
     fixture_filters: Vec<String>,
-    run_scenarios: bool,
-    write_svgs: bool,
+
+    /// Skip built-in synthetic routing scenarios.
+    #[arg(long)]
+    no_scenarios: bool,
+
+    /// Skip writing SVG board renders and omit SVG links from outputs.
+    #[arg(long)]
+    no_svg: bool,
+
+    /// Run the primary router without the copper pour pipeline.
+    #[arg(long, conflicts_with_all = ["emi_stitch", "pour_config"])]
     no_pour: bool,
+
+    /// Enable recommended EMI stitching vias in the copper pour pipeline.
+    #[arg(long, conflicts_with = "no_pour")]
     emi_stitch: bool,
+
+    /// Path to a JSON file overriding `PourPipelineConfig`.
+    #[arg(
+        long,
+        value_name = "PATH",
+        value_parser = parse_non_empty_path,
+        conflicts_with = "no_pour",
+    )]
     pour_config: Option<PathBuf>,
-    commit: String,
-    git_ref: String,
-    repo: String,
+
+    /// Git commit SHA recorded in the dashboard metadata.
+    #[arg(long, env = "GITHUB_SHA", value_name = "SHA")]
+    commit: Option<String>,
+
+    /// Git branch or tag name recorded in the dashboard metadata.
+    #[arg(long = "ref", env = "GITHUB_REF_NAME", value_name = "REF")]
+    git_ref: Option<String>,
+
+    /// GitHub `owner/name` repository slug recorded in the dashboard metadata.
+    #[arg(long, env = "GITHUB_REPOSITORY", value_name = "OWNER/REPO")]
+    repo: Option<String>,
+
+    /// Exit non-zero if any non-baseline engine fails DRC or fixture expectations.
+    #[arg(long)]
     strict: bool,
-    show_help: bool,
+
+    /// Worker threads per suite: `0` = auto (all CPUs), `1` = strictly serial, `N > 1` = N-thread pool.
+    #[arg(
+        short = 'j',
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        conflicts_with = "serial"
+    )]
+    jobs: usize,
+
+    /// Force strictly serial execution (equivalent to `--jobs 1`).
+    #[arg(long, conflicts_with = "jobs")]
+    serial: bool,
+}
+
+impl CliArgs {
+    fn resolve_git_metadata(&mut self) {
+        self.resolve_git_metadata_with(detect_git_sha, detect_git_branch);
+    }
+
+    fn resolve_git_metadata_with(
+        &mut self,
+        detect_sha: impl FnOnce() -> String,
+        detect_branch: impl FnOnce() -> String,
+    ) {
+        if self.commit.as_deref().is_none_or(str::is_empty) {
+            self.commit = Some(detect_sha());
+        }
+        if self.git_ref.as_deref().is_none_or(str::is_empty) {
+            self.git_ref = Some(detect_branch());
+        }
+        if self.repo.as_deref().is_none_or(str::is_empty) {
+            self.repo = Some(DEFAULT_REPO.to_string());
+        }
+    }
+
+    fn commit(&self) -> &str {
+        self.commit.as_deref().unwrap_or("")
+    }
+
+    fn git_ref(&self) -> &str {
+        self.git_ref.as_deref().unwrap_or("")
+    }
+
+    fn repo(&self) -> &str {
+        self.repo.as_deref().unwrap_or("")
+    }
+
+    fn run_scenarios(&self) -> bool {
+        !self.no_scenarios
+    }
+
+    fn write_svgs(&self) -> bool {
+        !self.no_svg
+    }
+
+    fn fixtures_dir(&self) -> Option<PathBuf> {
+        if self.no_fixtures {
+            None
+        } else {
+            Some(self.fixtures.clone().unwrap_or_else(default_fixtures_dir))
+        }
+    }
+
+    fn effective_jobs(&self) -> Option<NonZeroUsize> {
+        if self.serial {
+            NonZeroUsize::new(1)
+        } else {
+            NonZeroUsize::new(self.jobs)
+        }
+    }
 }
 
 struct RegisteredEngine {
@@ -49,168 +190,6 @@ struct EngineRun {
     is_baseline: bool,
     report: SuiteReport,
     fixture_report: FixtureSuiteReport,
-}
-
-fn parse_args_from<I, S>(iter: I) -> Result<CliArgs, String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut out_dir = PathBuf::from("target/pcb-pages");
-    let mut fixtures_dir = Some(default_fixtures_dir());
-    let mut fixture_filters = Vec::new();
-    let mut run_scenarios = true;
-    let mut write_svgs = true;
-    let mut no_pour = false;
-    let mut emi_stitch = false;
-    let mut pour_config = None;
-    let mut commit = String::new();
-    let mut git_ref = String::new();
-    let mut repo = String::new();
-    let mut strict = false;
-
-    let mut args = iter.into_iter();
-    while let Some(arg) = args.next() {
-        match arg.as_ref() {
-            "--out" => {
-                let val = args.next().ok_or("--out requires a directory path")?;
-                out_dir = PathBuf::from(val.as_ref());
-            }
-            "--fixtures" => {
-                let val = args.next().ok_or("--fixtures requires a directory path")?;
-                fixtures_dir = Some(PathBuf::from(val.as_ref()));
-            }
-            "--no-fixtures" => {
-                fixtures_dir = None;
-            }
-            "--fixture" => {
-                let val = args.next().ok_or("--fixture requires a fixture ID")?;
-                let id = val.as_ref();
-                if id.is_empty() {
-                    return Err("--fixture requires a non-empty fixture ID".to_string());
-                }
-                fixture_filters.push(id.to_string());
-            }
-            "--no-scenarios" => {
-                run_scenarios = false;
-            }
-            "--no-svg" => {
-                write_svgs = false;
-            }
-            "--no-pour" => {
-                no_pour = true;
-            }
-            "--emi-stitch" => {
-                emi_stitch = true;
-            }
-            "--pour-config" => {
-                let val = args
-                    .next()
-                    .ok_or("--pour-config requires a JSON file path")?;
-                let path = val.as_ref();
-                if path.is_empty() {
-                    return Err("--pour-config requires a non-empty JSON file path".to_string());
-                }
-                pour_config = Some(PathBuf::from(path));
-            }
-            "--commit" => {
-                commit = args
-                    .next()
-                    .ok_or("--commit requires a SHA")?
-                    .as_ref()
-                    .to_string();
-            }
-            "--ref" => {
-                git_ref = args
-                    .next()
-                    .ok_or("--ref requires a branch/tag name")?
-                    .as_ref()
-                    .to_string();
-            }
-            "--repo" => {
-                repo = args
-                    .next()
-                    .ok_or("--repo requires owner/name")?
-                    .as_ref()
-                    .to_string();
-            }
-            "--strict" => {
-                strict = true;
-            }
-            "--help" | "-h" => {
-                return Ok(CliArgs {
-                    out_dir,
-                    fixtures_dir,
-                    fixture_filters,
-                    run_scenarios,
-                    write_svgs,
-                    no_pour,
-                    emi_stitch,
-                    pour_config,
-                    commit,
-                    git_ref,
-                    repo,
-                    strict,
-                    show_help: true,
-                });
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-
-    if fixtures_dir.is_none() && !fixture_filters.is_empty() {
-        return Err("--fixture cannot be used with --no-fixtures".to_string());
-    }
-    if no_pour && emi_stitch {
-        return Err("--emi-stitch cannot be used with --no-pour".to_string());
-    }
-    if no_pour && pour_config.is_some() {
-        return Err("--pour-config cannot be used with --no-pour".to_string());
-    }
-
-    Ok(CliArgs {
-        out_dir,
-        fixtures_dir,
-        fixture_filters,
-        run_scenarios,
-        write_svgs,
-        no_pour,
-        emi_stitch,
-        pour_config,
-        commit,
-        git_ref,
-        repo,
-        strict,
-        show_help: false,
-    })
-}
-
-fn parse_args() -> Result<CliArgs, String> {
-    let mut args = parse_args_from(env::args().skip(1))?;
-    if args.show_help {
-        return Ok(args);
-    }
-
-    if args.commit.is_empty() {
-        args.commit = env::var("GITHUB_SHA")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(detect_git_sha);
-    }
-    if args.git_ref.is_empty() {
-        args.git_ref = env::var("GITHUB_REF_NAME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(detect_git_branch);
-    }
-    if args.repo.is_empty() {
-        args.repo = env::var("GITHUB_REPOSITORY")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "domesticmouse/pcb-router-rs".to_string());
-    }
-
-    Ok(args)
 }
 
 fn detect_git_sha() -> String {
@@ -268,16 +247,16 @@ fn format_utc_timestamp() -> String {
 }
 
 /// Load the effective [`PourPipelineConfig`] from CLI flags (`None` when `--no-pour` is set).
-fn load_pour_config(args: &CliArgs) -> Result<Option<PourPipelineConfig>, String> {
+fn load_pour_config(args: &CliArgs) -> Result<Option<PourPipelineConfig>> {
     if args.no_pour {
         return Ok(None);
     }
     let mut cfg = match &args.pour_config {
         Some(path) => {
             let raw = fs::read_to_string(path)
-                .map_err(|e| format!("failed to read --pour-config {}: {e}", path.display()))?;
+                .with_context(|| format!("failed to read --pour-config {}", path.display()))?;
             serde_json::from_str::<PourPipelineConfig>(&raw)
-                .map_err(|e| format!("failed to parse --pour-config {}: {e}", path.display()))?
+                .with_context(|| format!("failed to parse --pour-config {}", path.display()))?
         }
         None => PourPipelineConfig::default(),
     };
@@ -522,7 +501,7 @@ fn render_metrics_json(
                     drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
                     estimated_heap_bytes: o.stats.estimated_heap_bytes,
                     svg: args
-                        .write_svgs
+                        .write_svgs()
                         .then(|| format!("{}/{}.svg", run.slug, o.scenario_id)),
                 })
                 .collect();
@@ -591,7 +570,7 @@ fn render_metrics_json(
                         drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
                         estimated_heap_bytes: o.stats.estimated_heap_bytes,
                         svg: args
-                            .write_svgs
+                            .write_svgs()
                             .then(|| format!("kicad/{}/{}.svg", run.slug, fx.id)),
                         error: o.error.as_deref(),
                     }
@@ -633,7 +612,7 @@ fn render_metrics_json(
                     drc_warnings: fx.reference_drc.metrics.drc_warnings,
                     drc_elapsed_ms: round_decimals(fx.reference_drc_elapsed_ms, 3),
                     svg: args
-                        .write_svgs
+                        .write_svgs()
                         .then(|| format!("kicad-reference/{}.svg", fx.id)),
                 },
                 results,
@@ -642,9 +621,9 @@ fn render_metrics_json(
         .collect();
 
     let report = MetricsReport {
-        repository: &args.repo,
-        commit: &args.commit,
-        git_ref: &args.git_ref,
+        repository: args.repo(),
+        commit: args.commit(),
+        git_ref: args.git_ref(),
         generated_at,
         scenarios,
         engines,
@@ -680,12 +659,12 @@ fn render_dashboard_html(
     kicad_fixtures: &[KicadFixture],
     runs: &[EngineRun],
 ) -> String {
-    let short_sha: String = args.commit.chars().take(7).collect();
-    let commit_link = if args.commit != "local" {
+    let short_sha: String = args.commit().chars().take(7).collect();
+    let commit_link = if args.commit() != "local" {
         format!(
             r#"<a href="https://github.com/{}/commit/{}"><code>{}</code></a>"#,
-            escape_html(&args.repo),
-            escape_html(&args.commit),
+            escape_html(args.repo()),
+            escape_html(args.commit()),
             escape_html(&short_sha)
         )
     } else {
@@ -979,8 +958,8 @@ fn render_dashboard_html(
   </div>
 </header>
 <main class="wrap">"##,
-        repo = escape_html(&args.repo),
-        git_ref = escape_html(&args.git_ref),
+        repo = escape_html(args.repo()),
+        git_ref = escape_html(args.git_ref()),
         commit_link = commit_link,
         generated_at = escape_html(generated_at),
         color_top = LAYER_COLOR_TOP,
@@ -1237,7 +1216,7 @@ fn render_dashboard_html(
                     ms = o.stats.elapsed_ms,
                     drc_ms = o.drc_elapsed_ms,
                 );
-                if args.write_svgs {
+                if args.write_svgs() {
                     let _ = writeln!(
                         html,
                         r#"          <button type="button" class="svg-btn" data-src="{svg}" data-title="{name} :: {id}" aria-label="Zoom {name} on {id}">
@@ -1424,7 +1403,7 @@ fn render_dashboard_html(
                 rdrc = fx.reference_drc.error_count(),
                 rdrc_ms = fx.reference_drc_elapsed_ms,
             );
-            if args.write_svgs {
+            if args.write_svgs() {
                 let _ = writeln!(
                     html,
                     r#"          <button type="button" class="svg-btn" data-src="{ref_svg}" data-title="kicad-reference :: {id}" aria-label="Zoom kicad-reference on {id}">
@@ -1511,7 +1490,7 @@ fn render_dashboard_html(
                     ms = o.stats.elapsed_ms,
                     drc_ms = o.drc_elapsed_ms,
                 );
-                if args.write_svgs {
+                if args.write_svgs() {
                     let _ = writeln!(
                         html,
                         r#"          <button type="button" class="svg-btn" data-src="{svg}" data-title="{name} :: {id}" aria-label="Zoom {name} on {id}">
@@ -1604,61 +1583,40 @@ fn render_dashboard_html(
     html
 }
 
-fn write_file(path: &Path, content: &str) -> Result<(), String> {
-    fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))
+fn write_file(path: &Path, content: &str) -> Result<()> {
+    fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
 }
 
-fn main() -> ExitCode {
-    let args = match parse_args() {
-        Ok(a) => a,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return ExitCode::FAILURE;
-        }
-    };
+fn main() -> Result<()> {
+    let mut args = CliArgs::parse();
+    args.resolve_git_metadata();
 
-    if args.show_help {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
+    let pour_config = load_pour_config(&args)?;
 
-    let pour_config = match load_pour_config(&args) {
-        Ok(cfg) => cfg,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return ExitCode::FAILURE;
-        }
-    };
+    fs::create_dir_all(&args.out_dir)
+        .with_context(|| format!("failed to create {}", args.out_dir.display()))?;
 
-    if let Err(e) = fs::create_dir_all(&args.out_dir) {
-        eprintln!("error: failed to create {}: {e}", args.out_dir.display());
-        return ExitCode::FAILURE;
-    }
-
-    let scenarios_list = if args.run_scenarios {
+    let scenarios_list = if args.run_scenarios() {
         let mut list = scenarios::all_scenarios();
         list.extend(scenarios::pour_scenarios());
         list
     } else {
         Vec::new()
     };
-    let kicad_fixtures = match &args.fixtures_dir {
-        Some(dir) => match load_kicad_fixtures_filtered(dir, &args.fixture_filters) {
-            Ok(list) => list,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
+    let kicad_fixtures = match args.fixtures_dir() {
+        Some(dir) => load_kicad_fixtures_filtered(&dir, &args.fixture_filters)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("failed to load KiCad fixtures from {}", dir.display()))?,
         None => Vec::new(),
     };
 
-    let suite_cfg = if args.write_svgs {
+    let jobs = args.effective_jobs();
+    let suite_cfg = if args.write_svgs() {
         let cfg = HarnessConfig {
             output_dir: Some(args.out_dir.clone()),
             svg_options: SvgOptions::default(),
             write_reference_svgs: true,
-            jobs: NonZeroUsize::new(1),
+            jobs,
         };
         for fx in &kicad_fixtures {
             let _ = write_reference_svg(fx, &cfg);
@@ -1672,7 +1630,7 @@ fn main() -> ExitCode {
             output_dir: None,
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
-            jobs: NonZeroUsize::new(1),
+            jobs,
         }
     };
 
@@ -1681,7 +1639,7 @@ fn main() -> ExitCode {
     let mut any_non_baseline_failed = false;
 
     for eng in engines {
-        let report = if args.run_scenarios {
+        let report = if args.run_scenarios() {
             let report = run_suite(eng.router.as_ref(), &scenarios_list, &suite_cfg);
             println!("{}", report.summary_table());
             report
@@ -1729,13 +1687,9 @@ fn main() -> ExitCode {
         &runs,
     );
 
-    if let Err(e) = write_file(&args.out_dir.join("metrics.json"), &metrics_json)
-        .and_then(|_| write_file(&args.out_dir.join("index.html"), &dashboard_html))
-        .and_then(|_| write_file(&args.out_dir.join(".nojekyll"), ""))
-    {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
+    write_file(&args.out_dir.join("metrics.json"), &metrics_json)?;
+    write_file(&args.out_dir.join("index.html"), &dashboard_html)?;
+    write_file(&args.out_dir.join(".nojekyll"), "")?;
 
     println!(
         "Published static evidence site to: {}",
@@ -1743,15 +1697,38 @@ fn main() -> ExitCode {
     );
 
     if args.strict && any_non_baseline_failed {
-        eprintln!("error: one or more non-baseline routing engines failed DRC (--strict)");
-        return ExitCode::FAILURE;
+        bail!("one or more non-baseline routing engines failed DRC (--strict)");
     }
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
+
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory as _, FromArgMatches as _};
+
     use super::*;
+
+    /// Parse CLI arguments in tests with all `Arg::env` bindings stripped so ambient CI
+    /// `GITHUB_*` environment variables cannot leak into unit tests.
+    fn parse_args_from<I, S>(iter: I) -> std::result::Result<CliArgs, clap::Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString> + Clone,
+    {
+        let argv =
+            std::iter::once(OsString::from("pcb-bench")).chain(iter.into_iter().map(Into::into));
+        let cmd = CliArgs::command().mut_args(|arg| arg.env(None::<&str>));
+        let matches = cmd.try_get_matches_from(argv)?;
+        CliArgs::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn cli_command_debug_assert() {
+        CliArgs::command().debug_assert();
+    }
 
     #[test]
     fn format_unix_timestamp_handles_epoch_leaps_and_centuries() {
@@ -1781,20 +1758,24 @@ mod tests {
     fn parse_args_from_defaults_preserve_ci_behavior() {
         let args = parse_args_from::<[&str; 0], &str>([]).unwrap();
         assert_eq!(args.out_dir, PathBuf::from("target/pcb-pages"));
-        assert_eq!(args.fixtures_dir, Some(default_fixtures_dir()));
+        assert_eq!(args.fixtures_dir(), Some(default_fixtures_dir()));
         assert!(args.fixture_filters.is_empty());
-        assert!(args.run_scenarios);
-        assert!(args.write_svgs);
+        assert!(args.run_scenarios());
+        assert!(args.write_svgs());
         assert!(!args.strict);
-        assert!(!args.show_help);
+        assert_eq!(args.effective_jobs(), NonZeroUsize::new(1));
+        assert!(args.commit.is_none());
+        assert!(args.git_ref.is_none());
+        assert!(args.repo.is_none());
 
         let ci_args = parse_args_from(["--out", "_site"]).unwrap();
         assert_eq!(ci_args.out_dir, PathBuf::from("_site"));
-        assert_eq!(ci_args.fixtures_dir, Some(default_fixtures_dir()));
+        assert_eq!(ci_args.fixtures_dir(), Some(default_fixtures_dir()));
         assert!(ci_args.fixture_filters.is_empty());
-        assert!(ci_args.run_scenarios);
-        assert!(ci_args.write_svgs);
+        assert!(ci_args.run_scenarios());
+        assert!(ci_args.write_svgs());
         assert!(!ci_args.strict);
+        assert_eq!(ci_args.effective_jobs(), NonZeroUsize::new(1));
     }
 
     #[test]
@@ -1811,46 +1792,184 @@ mod tests {
             "drum_sequencer",
         ])
         .unwrap();
-        assert!(!multi.run_scenarios);
-        assert!(!multi.write_svgs);
+        assert!(!multi.run_scenarios());
+        assert!(!multi.write_svgs());
         assert_eq!(
             multi.fixture_filters,
             vec!["combined_unit", "drum_sequencer"]
         );
+
+        let custom_dir = parse_args_from(["--fixtures", "/tmp/custom-fixtures"]).unwrap();
+        assert_eq!(
+            custom_dir.fixtures_dir(),
+            Some(PathBuf::from("/tmp/custom-fixtures"))
+        );
+
+        let no_fixtures = parse_args_from(["--no-fixtures"]).unwrap();
+        assert_eq!(no_fixtures.fixtures_dir(), None);
     }
 
     #[test]
     fn parse_args_from_supports_no_scenarios_no_svg_and_help() {
         let args = parse_args_from(["--no-scenarios", "--no-svg", "--strict"]).unwrap();
-        assert!(!args.run_scenarios);
-        assert!(!args.write_svgs);
+        assert!(!args.run_scenarios());
+        assert!(!args.write_svgs());
         assert!(args.strict);
-        assert!(!args.show_help);
 
-        let help_long = parse_args_from(["--help"]).unwrap();
-        assert!(help_long.show_help);
+        let help_long = parse_args_from(["--help"]).unwrap_err();
+        assert_eq!(help_long.kind(), ErrorKind::DisplayHelp);
 
-        let help_short = parse_args_from(["-h"]).unwrap();
-        assert!(help_short.show_help);
+        let help_short = parse_args_from(["-h"]).unwrap_err();
+        assert_eq!(help_short.kind(), ErrorKind::DisplayHelp);
     }
 
     #[test]
     fn parse_args_from_rejects_missing_or_conflicting_fixture_flags() {
         let missing = parse_args_from(["--fixture"]).unwrap_err();
-        assert!(missing.contains("--fixture"), "unexpected error: {missing}");
+        assert_eq!(missing.kind(), ErrorKind::InvalidValue);
+        assert!(
+            missing.to_string().contains("--fixture"),
+            "unexpected error: {missing}"
+        );
 
         let empty = parse_args_from(["--fixture", ""]).unwrap_err();
-        assert!(empty.contains("non-empty"), "unexpected error: {empty}");
+        assert_eq!(empty.kind(), ErrorKind::ValueValidation);
+        assert!(
+            empty.to_string().contains("non-empty"),
+            "unexpected error: {empty}"
+        );
 
         let conflict =
             parse_args_from(["--no-fixtures", "--fixture", "sample_breakout"]).unwrap_err();
+        assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
         assert!(
-            conflict.contains("--no-fixtures"),
+            conflict.to_string().contains("--no-fixtures"),
             "unexpected error: {conflict}"
         );
 
+        let dir_conflict =
+            parse_args_from(["--no-fixtures", "--fixtures", "/tmp/kicad"]).unwrap_err();
+        assert_eq!(dir_conflict.kind(), ErrorKind::ArgumentConflict);
+
         let unknown = parse_args_from(["--bogus"]).unwrap_err();
-        assert!(unknown.contains("--bogus"), "unexpected error: {unknown}");
+        assert_eq!(unknown.kind(), ErrorKind::UnknownArgument);
+        assert!(
+            unknown.to_string().contains("--bogus"),
+            "unexpected error: {unknown}"
+        );
+    }
+
+    #[test]
+    fn parse_args_from_supports_jobs_and_serial_flags_and_rejects_conflicts() {
+        let default_args = parse_args_from::<[&str; 0], &str>([]).unwrap();
+        assert_eq!(default_args.jobs, 1);
+        assert!(!default_args.serial);
+        assert_eq!(default_args.effective_jobs(), NonZeroUsize::new(1));
+
+        let auto_long = parse_args_from(["--jobs", "0"]).unwrap();
+        assert_eq!(auto_long.effective_jobs(), None);
+
+        let auto_short = parse_args_from(["-j", "0"]).unwrap();
+        assert_eq!(auto_short.effective_jobs(), None);
+
+        let one = parse_args_from(["--jobs", "1"]).unwrap();
+        assert_eq!(one.effective_jobs(), NonZeroUsize::new(1));
+
+        let four = parse_args_from(["-j", "4"]).unwrap();
+        assert_eq!(four.effective_jobs(), NonZeroUsize::new(4));
+
+        let serial = parse_args_from(["--serial"]).unwrap();
+        assert!(serial.serial);
+        assert_eq!(serial.effective_jobs(), NonZeroUsize::new(1));
+
+        for conflict_argv in [
+            ["--jobs", "4", "--serial"],
+            ["-j", "0", "--serial"],
+            ["--jobs", "1", "--serial"],
+        ] {
+            let err = parse_args_from(conflict_argv).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        }
+
+        let neg = parse_args_from(["--jobs=-1"]).unwrap_err();
+        assert_eq!(neg.kind(), ErrorKind::ValueValidation);
+
+        let non_num = parse_args_from(["--jobs", "many"]).unwrap_err();
+        assert_eq!(non_num.kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn cli_wires_github_env_vars_and_resolves_empty_or_missing_fallbacks() {
+        let cmd = CliArgs::command();
+        let env_for = |id: &str| {
+            cmd.get_arguments()
+                .find(|a| a.get_id() == id)
+                .and_then(|a| a.get_env())
+        };
+        assert_eq!(env_for("commit"), Some(OsStr::new("GITHUB_SHA")));
+        assert_eq!(env_for("git_ref"), Some(OsStr::new("GITHUB_REF_NAME")));
+        assert_eq!(env_for("repo"), Some(OsStr::new("GITHUB_REPOSITORY")));
+
+        // None values fall back to git detection / default repo.
+        let mut none_args = parse_args_from::<[&str; 0], &str>([]).unwrap();
+        none_args.resolve_git_metadata_with(|| "detected_sha".into(), || "detected_branch".into());
+        assert_eq!(none_args.commit(), "detected_sha");
+        assert_eq!(none_args.git_ref(), "detected_branch");
+        assert_eq!(none_args.repo(), DEFAULT_REPO);
+
+        // Empty-string values (e.g. `GITHUB_SHA=""` or `--commit ""`) also fall back.
+        let mut empty_args = parse_args_from(["--commit", "", "--ref", "", "--repo", ""]).unwrap();
+        assert_eq!(empty_args.commit.as_deref(), Some(""));
+        assert_eq!(empty_args.git_ref.as_deref(), Some(""));
+        assert_eq!(empty_args.repo.as_deref(), Some(""));
+        empty_args.resolve_git_metadata_with(|| "fallback_sha".into(), || "fallback_branch".into());
+        assert_eq!(empty_args.commit(), "fallback_sha");
+        assert_eq!(empty_args.git_ref(), "fallback_branch");
+        assert_eq!(empty_args.repo(), DEFAULT_REPO);
+
+        // Non-empty explicit values are preserved without invoking fallbacks.
+        let mut explicit = parse_args_from([
+            "--commit",
+            "deadbeef",
+            "--ref",
+            "release/v1",
+            "--repo",
+            "acme/pcb",
+        ])
+        .unwrap();
+        explicit.resolve_git_metadata_with(
+            || panic!("detect_sha should not be called when commit is non-empty"),
+            || panic!("detect_branch should not be called when ref is non-empty"),
+        );
+        assert_eq!(explicit.commit(), "deadbeef");
+        assert_eq!(explicit.git_ref(), "release/v1");
+        assert_eq!(explicit.repo(), "acme/pcb");
+    }
+
+    #[test]
+    fn write_file_and_load_pour_config_attach_path_context_on_error() {
+        let err = write_file(Path::new("/nonexistent_dir_147/out.txt"), "hello").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("failed to write"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("/nonexistent_dir_147/out.txt"),
+            "unexpected error: {msg}"
+        );
+
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let bad_json = tmp_dir.path().join("bad.json");
+        fs::write(&bad_json, "{ not valid json").unwrap();
+        let bad_args = parse_args_from(["--pour-config", bad_json.to_str().unwrap()]).unwrap();
+        let parse_err = load_pour_config(&bad_args).unwrap_err();
+        let parse_msg = format!("{parse_err:#}");
+        assert!(
+            parse_msg.contains("failed to parse --pour-config"),
+            "unexpected error: {parse_msg}"
+        );
+        assert!(
+            parse_msg.contains("bad.json"),
+            "unexpected error: {parse_msg}"
+        );
     }
 
     #[test]
@@ -1940,8 +2059,8 @@ mod tests {
         assert!(html_no_scenarios.contains(r#"id="kicad-heading""#));
         assert!(html_no_scenarios.contains(r#"class="filter-bar""#));
 
-        // Default write_svgs = true emits SVG paths in JSON and zoom buttons in HTML.
-        args.write_svgs = true;
+        // Default write_svgs() = true emits SVG paths in JSON and zoom buttons in HTML.
+        args.no_svg = false;
         let json_with_svg =
             render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
         let parsed_with_svg: serde_json::Value = serde_json::from_str(&json_with_svg).unwrap();
@@ -2006,17 +2125,21 @@ mod tests {
         assert_eq!(both.pour_config, Some(PathBuf::from("pour.json")));
 
         let missing = parse_args_from(["--pour-config"]).unwrap_err();
-        assert!(missing.contains("--pour-config"));
+        assert_eq!(missing.kind(), ErrorKind::InvalidValue);
+        assert!(missing.to_string().contains("--pour-config"));
 
         let empty = parse_args_from(["--pour-config", ""]).unwrap_err();
-        assert!(empty.contains("non-empty"));
+        assert_eq!(empty.kind(), ErrorKind::ValueValidation);
+        assert!(empty.to_string().contains("non-empty"));
 
         let conflict_emi = parse_args_from(["--no-pour", "--emi-stitch"]).unwrap_err();
-        assert!(conflict_emi.contains("--no-pour"));
+        assert_eq!(conflict_emi.kind(), ErrorKind::ArgumentConflict);
+        assert!(conflict_emi.to_string().contains("--no-pour"));
 
         let conflict_cfg =
             parse_args_from(["--no-pour", "--pour-config", "pour.json"]).unwrap_err();
-        assert!(conflict_cfg.contains("--no-pour"));
+        assert_eq!(conflict_cfg.kind(), ErrorKind::ArgumentConflict);
+        assert!(conflict_cfg.to_string().contains("--no-pour"));
     }
 
     #[test]

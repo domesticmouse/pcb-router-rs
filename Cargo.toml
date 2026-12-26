@@ -19,6 +19,8 @@ license = "Apache-2.0"
 repository = "https://github.com/domesticmouse/pcb-router-rs"
 
 [workspace.dependencies]
+anyhow = "1.0.103"
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive", "env"] }
 criterion = { version = "0.8", default-features = false, features = ["rayon"] }
 i_overlay = "9.5.0"
 proptest = { version = "1", default-features = false, features = ["std"] }

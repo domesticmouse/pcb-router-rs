@@ -7,6 +7,8 @@ repository.workspace = true
 description = "Generates the static HTML/SVG/JSON routing evidence dashboard for GitHub Pages."
 
 [dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
 pcb-core = { path = "../pcb-core" }
 pcb-harness = { path = "../pcb-harness" }
 pcb-pour = { path = "../pcb-pour" }
