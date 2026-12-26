@@ -8,14 +8,15 @@ use pcb_core::distance::{
 };
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
 use pcb_core::{
-    Board, LayerRole, NetId, Nm, Point, Rect, RouteError, RouteSeed, Segment, Track, Via,
+    Board, IndexedPlaneTrunk, LayerRole, NetId, Nm, Point, Rect, RouteError, RouteSeed, Segment,
+    Track, Via, resolve_layer_index,
 };
 
 use crate::GridConfig;
 use crate::astar::HeapItem;
 use crate::obstacles::PadObstacleGrid;
 use crate::pour_penalties::{AntipadWebGrid, PourPenaltyGrid};
-use crate::seed::{FixedCopperObstacles, IndexedPlaneTrunk, resolve_layer_index};
+use crate::seed::FixedCopperObstacles;
 
 /// Soft orthogonal step penalty applied on `LayerRole::Power` layers when
 /// `RouteSeed::allow_power_layer_tracks` is `true` (ADR-0009).

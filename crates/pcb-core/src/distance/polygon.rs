@@ -2,6 +2,7 @@ use std::ops::ControlFlow;
 
 use crate::board::{Keepout, Pad};
 use crate::geom::{Point, Polygon, Rect, Segment};
+use crate::solution::FilledPolygon;
 use crate::spatial::{IndexedFilledPolygon, IndexedPolygon};
 use crate::units::Nm;
 
@@ -1407,9 +1408,60 @@ pub fn indexed_filled_polygon_within_polygon_nm(
     .is_break()
 }
 
+/// Filled-region distance in nanometers from point `p` to a hole-aware [`FilledPolygon`]
+/// (`0.0` when `p` lies inside `fp.outer` and outside all interior `fp.holes`, or on a boundary).
+pub fn point_to_filled_polygon_distance_nm(p: Point, fp: &FilledPolygon) -> f64 {
+    if !fp.outer.contains_point(p) {
+        return point_to_polygon_distance_nm(p, &fp.outer);
+    }
+    for hole in &fp.holes {
+        if hole.contains_point(p) {
+            return point_to_polygon_boundary_distance_nm(p, hole);
+        }
+    }
+    0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_to_filled_polygon_distance_covers_copper_outer_and_holes() {
+        let fp = FilledPolygon::new(
+            Polygon::from_rect(Rect::from_mm(0.0, 0.0, 10.0, 10.0)),
+            vec![
+                Polygon::from_rect(Rect::from_mm(2.0, 2.0, 4.0, 4.0)),
+                Polygon::from_rect(Rect::from_mm(6.0, 6.0, 8.0, 8.0)),
+            ],
+        );
+
+        // Inside solid copper -> 0.0.
+        assert_eq!(
+            point_to_filled_polygon_distance_nm(Point::mm(1.0, 1.0), &fp),
+            0.0
+        );
+        // On hole boundary -> 0.0.
+        assert_eq!(
+            point_to_filled_polygon_distance_nm(Point::mm(2.0, 3.0), &fp),
+            0.0
+        );
+        // Outside outer boundary -> distance to outer.
+        assert_eq!(
+            point_to_filled_polygon_distance_nm(Point::mm(-0.5, 5.0), &fp),
+            500_000.0
+        );
+        // Inside first hole -> distance to first hole perimeter.
+        assert_eq!(
+            point_to_filled_polygon_distance_nm(Point::mm(3.0, 3.0), &fp),
+            1_000_000.0
+        );
+        // Inside second hole -> distance to second hole perimeter.
+        assert_eq!(
+            point_to_filled_polygon_distance_nm(Point::mm(6.25, 7.0), &fp),
+            250_000.0
+        );
+    }
 
     #[test]
     fn expand_rect_by_nm_handles_finite_negative_and_non_finite_bounds() {

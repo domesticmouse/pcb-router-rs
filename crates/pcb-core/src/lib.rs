@@ -11,6 +11,8 @@ pub mod geom;
 pub mod ids;
 /// Common [`Router`] trait and error type implemented by routing engines.
 pub mod router;
+/// Shared [`RouteSeed`], [`FilledPolygon`], and pour-aware routing helpers.
+pub mod seed;
 /// Routed copper output types (`Track`, `Via`, `FilledZone`, `RoutingSolution`) and debug overlays.
 pub mod solution;
 pub mod spatial;
@@ -25,6 +27,12 @@ pub use board::{
 pub use geom::{Point, Polygon, Rect, Segment};
 pub use ids::{LayerId, NetId, PadId};
 pub use router::{PlaneTrunk, RouteError, RouteSeed, Router, SeededRouter};
+pub use seed::{
+    CONTACT_EPS_NM, IndexedPlaneTrunk, IndexedTrack, IndexedVia, SeededComponent,
+    build_net_components, pad_contacts_filled_polygon, penalized_pour_zone_flags,
+    resolve_layer_index, resolve_via_span_indices, track_contacts_filled_polygon,
+    via_contacts_filled_polygon,
+};
 pub use solution::{
     DebugLayer, DebugOverlay, DebugPrimitive, FilledPolygon, FilledZone, FilledZoneKind,
     RouteOutput, RouteStats, RoutingSolution, Track, Via,

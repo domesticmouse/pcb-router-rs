@@ -2,7 +2,9 @@ use std::cmp::Reverse;
 
 use pcb_core::distance::{point_to_pad_distance_nm, point_to_polygon_distance_nm};
 use pcb_core::spatial::IndexedPolygon;
-use pcb_core::{Board, LayerRole, NetId, Nm, PadConnection, Point, Rect, Via};
+use pcb_core::{
+    Board, LayerRole, NetId, Nm, PadConnection, Point, Rect, Via, penalized_pour_zone_flags,
+};
 
 use crate::GridConfig;
 use crate::grid::{GridGeom, build_disk_halo};
@@ -43,7 +45,7 @@ impl PourPenaltyGrid {
             };
         }
 
-        let penalized_flags = compute_penalized_zone_flags(board);
+        let penalized_flags = penalized_pour_zone_flags(board);
         if !penalized_flags.iter().any(|&f| f) {
             return Self {
                 penalized_zone: Vec::new(),
@@ -140,92 +142,6 @@ impl PourPenaltyGrid {
     pub(crate) fn heap_bytes(&self) -> usize {
         self.penalized_zone.capacity() * std::mem::size_of::<u32>()
     }
-}
-
-/// Three-case asymmetric reference-layer selection (ADR-0011):
-///
-/// For each net with at least one **Zone Outline**:
-/// 1. If the net has ANY **Zone Outline** on a `LayerRole::Power` layer -> no zone of that net is penalized.
-/// 2. Else if its `Signal`/`Mixed` **Zone Outlines** do NOT cover every `Signal`/`Mixed` layer ->
-///    all of its `Signal`/`Mixed` **Zone Outlines** are penalized.
-/// 3. Else (covers ALL `Signal`/`Mixed` layers) -> only its **Zone Outlines** on the single
-///    `Signal`/`Mixed` layer with the fewest **Surface-Mount Pads (SMD)** (tie-breaking toward
-///    `B.Cu`, then bottom-most stackup index) are penalized.
-pub(crate) fn compute_penalized_zone_flags(board: &Board) -> Vec<bool> {
-    let mut flags = vec![false; board.zones.len()];
-    if board.zones.is_empty() {
-        return flags;
-    }
-
-    // Identify all routable (`Signal` / `Mixed`) stackup layers and count SMD pads per layer.
-    let mut routable_layers: Vec<(usize, pcb_core::LayerId, usize, bool)> = Vec::new();
-    for (li, layer) in board.layers.iter().enumerate() {
-        if matches!(layer.role, LayerRole::Signal | LayerRole::Mixed) {
-            let smd_count = board
-                .pads
-                .iter()
-                .filter(|p| p.is_smd() && p.layers.contains(layer.id))
-                .count();
-            let is_b_cu = layer.name == "B.Cu";
-            routable_layers.push((li, layer.id, smd_count, is_b_cu));
-        }
-    }
-    if routable_layers.is_empty() {
-        return flags;
-    }
-
-    // Best single reference layer for Case 3 (fewest SMDs, tie-break `B.Cu`, then bottom-most).
-    let best_ref_layer_id = routable_layers
-        .iter()
-        .min_by_key(|&&(li, _lid, smd_count, is_b_cu)| (smd_count, !is_b_cu, Reverse(li)))
-        .map(|&(_, lid, _, _)| lid);
-
-    // Collect distinct nets that own at least one zone.
-    let mut zone_nets: Vec<NetId> = board.zones.iter().map(|z| z.net).collect();
-    zone_nets.sort_unstable();
-    zone_nets.dedup();
-
-    for net_id in zone_nets {
-        let has_power_zone = board.zones.iter().any(|z| {
-            z.net == net_id
-                && board
-                    .layers
-                    .iter()
-                    .find(|l| l.id == z.layer)
-                    .is_some_and(|l| l.role == LayerRole::Power)
-        });
-        if has_power_zone {
-            // Case 1: dedicated Power-layer plane exists for this net.
-            continue;
-        }
-
-        let covers_all_routable = routable_layers.iter().all(|&(_, lid, _, _)| {
-            board
-                .zones
-                .iter()
-                .any(|z| z.net == net_id && z.layer == lid)
-        });
-
-        if covers_all_routable {
-            // Case 3: penalize only the single fewest-SMD reference layer.
-            if let Some(ref_lid) = best_ref_layer_id {
-                for (zi, z) in board.zones.iter().enumerate() {
-                    if z.net == net_id && z.layer == ref_lid {
-                        flags[zi] = true;
-                    }
-                }
-            }
-        } else {
-            // Case 2: partial-layer pour -> penalize all Signal/Mixed layers carrying this net's zones.
-            for (zi, z) in board.zones.iter().enumerate() {
-                if z.net == net_id && routable_layers.iter().any(|&(_, lid, _, _)| lid == z.layer) {
-                    flags[zi] = true;
-                }
-            }
-        }
-    }
-
-    flags
 }
 
 /// Per-`Power`-layer **Anti-Pad** web proximity grid (ADR-0009, ADR-0011).
@@ -727,7 +643,7 @@ mod tests {
         ));
         let board1 = b1.build();
         assert_eq!(
-            compute_penalized_zone_flags(&board1),
+            penalized_pour_zone_flags(&board1),
             vec![false, false, false]
         );
         let geom1 =
@@ -750,7 +666,7 @@ mod tests {
             Nm::from_um(500),
         ));
         let board2 = b2.build();
-        assert_eq!(compute_penalized_zone_flags(&board2), vec![true]);
+        assert_eq!(penalized_pour_zone_flags(&board2), vec![true]);
         let geom2 =
             GridGeom::try_new(board2.outline, board2.layers.len(), Nm::from_um(500)).unwrap();
         let grid2 = PourPenaltyGrid::new(geom2, &board2, &GridConfig::default());
@@ -788,7 +704,7 @@ mod tests {
             Nm::from_um(500),
         ));
         let board3 = b3.build();
-        assert_eq!(compute_penalized_zone_flags(&board3), vec![false, true]);
+        assert_eq!(penalized_pour_zone_flags(&board3), vec![false, true]);
 
         // Case 3b: 2-layer dual-sided pour with SMDs only on B.Cu -> F.Cu has fewer SMDs (0 < 2).
         let mut b3b = Board::builder("case3b", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
@@ -820,7 +736,7 @@ mod tests {
             Nm::from_um(500),
         ));
         let board3b = b3b.build();
-        assert_eq!(compute_penalized_zone_flags(&board3b), vec![true, false]);
+        assert_eq!(penalized_pour_zone_flags(&board3b), vec![true, false]);
     }
 
     #[test]
@@ -1021,7 +937,7 @@ mod tests {
         ));
         let board = b.build();
 
-        let flags = compute_penalized_zone_flags(&board);
+        let flags = penalized_pour_zone_flags(&board);
         assert_eq!(flags, vec![true, false, true]);
     }
 
