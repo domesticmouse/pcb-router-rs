@@ -261,10 +261,9 @@ pub(super) fn resolve_design_rules(
     if let Some(board_floor) = rules.min_trace_width {
         for net in nets.iter_mut() {
             if net.min_trace_width.is_none()
-                && let Some(w) = net.trace_width
-                && w < board_floor
+                && let Some(w) = &mut net.trace_width
             {
-                net.trace_width = Some(board_floor);
+                *w = (*w).max(board_floor);
             }
         }
     }
@@ -653,5 +652,42 @@ mod tests {
         assert!(has_override);
         assert_eq!(net_target, Some(Nm::from_mm(0.2)));
         assert_eq!(net_floor, Some(Nm::from_mm(0.2)));
+    }
+
+    #[test]
+    fn apply_net_target_and_floor_boundary_equality_preserves_inheritance() {
+        // When target_ov == board_floor and net_floor is None, net_floor stays None.
+        let mut net_target = None;
+        let mut net_floor = None;
+        let mut has_override = false;
+        apply_net_target_and_floor(
+            Some(Nm::from_mm(0.2)),
+            None,
+            Nm::from_mm(0.25),
+            Some(Nm::from_mm(0.2)),
+            &mut net_target,
+            &mut net_floor,
+            &mut has_override,
+        );
+        assert!(has_override);
+        assert_eq!(net_target, Some(Nm::from_mm(0.2)));
+        assert_eq!(net_floor, None);
+
+        // When floor_ov == board_target and net_target is None, net_target stays None.
+        let mut net_target = None;
+        let mut net_floor = None;
+        let mut has_override = false;
+        apply_net_target_and_floor(
+            None,
+            Some(Nm::from_mm(0.25)),
+            Nm::from_mm(0.25),
+            Some(Nm::from_mm(0.15)),
+            &mut net_target,
+            &mut net_floor,
+            &mut has_override,
+        );
+        assert!(has_override);
+        assert_eq!(net_target, None);
+        assert_eq!(net_floor, Some(Nm::from_mm(0.25)));
     }
 }

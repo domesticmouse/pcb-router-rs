@@ -450,5 +450,34 @@ mod tests {
             ],
             "reverse 2-pitch diagonal stub must record all 3 snapped cells"
         );
+
+        // 3. Necked stub (stub_width < active_w) routes check cells to necked_stub_checks,
+        //    leaving stub_check_cells empty (kills `< -> >` in record_stub_check_cells).
+        let neck_w = Nm::from_mm(0.15);
+        let computed_neck = engine.compute_contact_only_stubs(
+            n1,
+            w,
+            &[vec![c_lo]],
+            &[],
+            &[ResolvedPadEntry {
+                pad_idx: 2,
+                cell_idx: engine.idx(4, 4, 0),
+                is_tier3: false,
+                stub_width: neck_w,
+            }],
+        );
+        assert_eq!(computed_neck.stub_segments.len(), 1);
+        assert_eq!(computed_neck.stub_segments[0].width, neck_w);
+        assert!(computed_neck.stub_check_cells.is_empty());
+        assert_eq!(computed_neck.necked_stub_checks.len(), 1);
+        assert_eq!(computed_neck.necked_stub_checks[0].stub_idx, 0);
+        assert_eq!(
+            computed_neck.necked_stub_checks[0].cells,
+            vec![
+                engine.idx(4, 4, 0),
+                engine.idx(5, 5, 0),
+                engine.idx(6, 6, 0),
+            ]
+        );
     }
 }

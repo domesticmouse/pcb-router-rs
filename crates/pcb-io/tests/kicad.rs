@@ -1805,6 +1805,27 @@ fn per_net_rule_overrides_merge_field_by_field_and_respect_precedence() {
     let mut opts = KicadLoadOptions::default();
     assert!(opts.rules_override.is_empty());
     assert!(NetRuleOverride::default().is_empty());
+    assert!(
+        !NetRuleOverride {
+            trace_width: Some(Nm::from_mm(0.3)),
+            ..NetRuleOverride::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !NetRuleOverride {
+            min_trace_width: Some(Nm::from_mm(0.2)),
+            ..NetRuleOverride::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !NetRuleOverride {
+            clearance: Some(Nm::from_mm(0.2)),
+            ..NetRuleOverride::default()
+        }
+        .is_empty()
+    );
 
     // Override only trace_width on GND: clearance from .kicad_pro Power netclass is preserved.
     opts.rules_override.nets.insert(
@@ -1980,6 +2001,20 @@ fn per_net_rule_overrides_clamp_min_trace_width_and_target_width() {
         .expect("SIG1 net");
     assert_eq!(sig1_inherit.trace_width, Some(Nm::from_mm(0.35)));
     assert_eq!(sig1_inherit.min_trace_width, Some(Nm::from_mm(0.35)));
+
+    // 4. Board-level min_trace_width override raises a narrower `.kicad_pro` named netclass target.
+    let mut board_floor_opts = KicadLoadOptions::default();
+    board_floor_opts.rules_override.min_trace_width = Some(Nm::from_mm(0.45));
+    let loaded_bf = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &board_floor_opts).unwrap();
+    let gnd_bf = loaded_bf
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("GND net");
+    assert_eq!(gnd_bf.trace_width, Some(Nm::from_mm(0.45)));
+    assert_eq!(gnd_bf.min_trace_width, None);
+    assert!(loaded_bf.board.validate().is_ok());
 }
 
 #[test]

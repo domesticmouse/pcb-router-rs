@@ -1419,51 +1419,37 @@ fn collect_route_halo_cells(
     // Stamp exact continuous clearance halos around emitted off-grid Tier-2/Tier-3 pad stubs
     // using each stub's actual width so necked stubs do not over-inflate foreign clearance halos.
     let (in_tt, out_tt, in_tv, out_tv) = stub_radii;
-    if !route.stub_segments.is_empty() && out_tt.max(out_tv) > 0.0 {
-        let diag_pad = (geom.pitch as f64) * std::f64::consts::SQRT_2;
-        for stub in &route.stub_segments {
-            let shrink = (route_active_w.half_f64() - stub.width.half_f64()).max(0.0);
-            let eff_in_tt = if in_tt > 0.0 {
-                (in_tt - shrink).max(0.0)
-            } else {
-                0.0
-            };
-            let eff_out_tt = (out_tt - shrink).max(0.0);
-            let eff_in_tv = if in_tv > 0.0 {
-                (in_tv - shrink).max(0.0)
-            } else {
-                0.0
-            };
-            let eff_out_tv = (out_tv - shrink).max(0.0);
-            let max_stub_r = eff_out_tt.max(eff_out_tv);
-            if max_stub_r <= 0.0 || (eff_out_tt <= eff_in_tt && eff_out_tv <= eff_in_tv) {
-                continue;
-            }
-            let seg = stub.seg;
-            let l = stub.layer;
-            let (x0, x1, y0, y1) = geom.bbox_cell_range(seg.bbox(), max_stub_r + diag_pad);
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let pt = geom.cell_point(x, y);
-                    let d = point_to_segment_distance_nm(pt, seg);
-                    if (eff_in_tt <= 0.0 || d >= eff_in_tt) && d < eff_out_tt {
-                        stamped_t.push(geom.idx(x, y, l) as u32);
+    for stub in &route.stub_segments {
+        let shrink = (route_active_w.half_f64() - stub.width.half_f64()).max(0.0);
+        let eff_in_tt = (in_tt - shrink).max(0.0);
+        let eff_out_tt = (out_tt - shrink).max(0.0);
+        let eff_in_tv = (in_tv - shrink).max(0.0);
+        let eff_out_tv = (out_tv - shrink).max(0.0);
+        let max_stub_r = eff_out_tt.max(eff_out_tv);
+        let seg = stub.seg;
+        let l = stub.layer;
+        let (x0, x1, y0, y1) = geom.bbox_cell_range(seg.bbox(), max_stub_r);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let pt = geom.cell_point(x, y);
+                let d = point_to_segment_distance_nm(pt, seg);
+                if d >= eff_in_tt && d < eff_out_tt {
+                    stamped_t.push(geom.idx(x, y, l) as u32);
+                }
+                if d >= eff_in_tv && d < eff_out_tv {
+                    stamped_v.push(geom.idx(x, y, l) as u32);
+                }
+                if x + 1 < geom.nx && y + 1 < geom.ny {
+                    let p11 = geom.cell_point(x + 1, y + 1);
+                    let p10 = geom.cell_point(x + 1, y);
+                    let p01 = geom.cell_point(x, y + 1);
+                    let ds = segment_to_segment_distance_nm(Segment::new(pt, p11), seg);
+                    if ds >= eff_in_tt && ds < eff_out_tt {
+                        stamped_slash.push(geom.idx(x, y, l) as u32);
                     }
-                    if (eff_in_tv <= 0.0 || d >= eff_in_tv) && d < eff_out_tv {
-                        stamped_v.push(geom.idx(x, y, l) as u32);
-                    }
-                    if x + 1 < geom.nx && y + 1 < geom.ny && d < eff_out_tt + diag_pad {
-                        let p11 = geom.cell_point(x + 1, y + 1);
-                        let p10 = geom.cell_point(x + 1, y);
-                        let p01 = geom.cell_point(x, y + 1);
-                        let ds = segment_to_segment_distance_nm(Segment::new(pt, p11), seg);
-                        if (eff_in_tt <= 0.0 || ds >= eff_in_tt) && ds < eff_out_tt {
-                            stamped_slash.push(geom.idx(x, y, l) as u32);
-                        }
-                        let db = segment_to_segment_distance_nm(Segment::new(p10, p01), seg);
-                        if (eff_in_tt <= 0.0 || db >= eff_in_tt) && db < eff_out_tt {
-                            stamped_bslash.push(geom.idx(x, y, l) as u32);
-                        }
+                    let db = segment_to_segment_distance_nm(Segment::new(p10, p01), seg);
+                    if db >= eff_in_tt && db < eff_out_tt {
+                        stamped_bslash.push(geom.idx(x, y, l) as u32);
                     }
                 }
             }
@@ -2859,5 +2845,335 @@ mod tests {
         eng.rollback_annular_net_deltas();
         eng.stamp_net(&r_pwr, -1);
         eng.stamp_net(&r_sig_close, -1);
+
+        // 3. When occ_track[check_cell] == 1 (no foreign overlap), has_conflict must return false
+        //    even if a close foreign route is in `routes` (kills `> 1 -> >= 1` in has_conflict).
+        eng.occ_track[check_cell] = 1;
+        assert!(!eng.has_conflict(&r_pwr, &routes_close, 1));
+        eng.occ_track[check_cell] = 0;
+
+        // 4. Exhaustive boundary checks on `necked_stub_conflicts_with_routes` for paths (via step +
+        //    exact boundary), foreign stubs (layer + exact/inside), vias (span bounds + exact/inside),
+        //    and seeded_vias (span bounds + exact/inside).
+        let mut b4 = Board::builder("necked_boundaries", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(4)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.2),
+                clearance: Nm::from_mm(0.2),
+                via_diameter: Nm::from_mm(0.6),
+                via_drill: Nm::from_mm(0.3),
+                ..Default::default()
+            });
+        let na = b4.add_net("A");
+        let nb = b4.add_net_with_rules("B", Some(Nm::from_mm(0.8)), None);
+        let board4 = b4.build();
+        let eng4 = GridEngine::new(&board4, &cfg).expect("eng4");
+        let rule_a = eng4.rule_index_for_net(na);
+        let stub_l1 = StubSegment {
+            seg: Segment::new(Point::mm(4.0, 5.0), Point::mm(5.0, 5.0)),
+            layer: 1,
+            width: Nm::from_mm(0.2), // half = 0.1 mm
+        };
+        let empty_other = || NetRoute {
+            net_id: na,
+            rule_idx: rule_a,
+            paths: Vec::new(),
+            track_cells: Vec::new(),
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: Vec::new(),
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+
+        // 4a. Foreign path: cross-layer via step (l=0 -> l=1) right on top of stub is NOT a track
+        //     on layer 1 (kills `&& -> ||` on w[0].l == stub.layer && w[1].l == stub.layer).
+        let mut other_via_step = empty_other();
+        other_via_step.paths.push(vec![
+            Cell { x: 18, y: 20, l: 0 },
+            Cell { x: 18, y: 20, l: 1 },
+        ]);
+        assert!(!eng4.necked_stub_conflicts_with_routes(
+            nb,
+            &stub_l1,
+            &[Some(other_via_step), None],
+            1
+        ));
+
+        // 4b. Foreign path exact boundary: req_track = 0.1 + 0.1 + 0.2 = 0.4 mm.
+        //     Use pitch=0.2mm so grid row at +0.4mm hits exact equality (d == req_track -> false).
+        let cfg_02 = GridConfig {
+            pitch: Nm::from_mm(0.2),
+            ..Default::default()
+        };
+        let eng4_02 = GridEngine::new(&board4, &cfg_02).expect("eng4_02");
+        let mut other_exact_path = empty_other();
+        // stub_l1 at y=5.0mm (row 25); row 27 is y=5.4mm (exact d = 0.4mm == req_track).
+        other_exact_path.paths.push(vec![
+            Cell { x: 20, y: 27, l: 1 },
+            Cell { x: 25, y: 27, l: 1 },
+        ]);
+        assert!(!eng4_02.necked_stub_conflicts_with_routes(
+            nb,
+            &stub_l1,
+            &[Some(other_exact_path), None],
+            1
+        ));
+
+        // 4c. Foreign stub: wrong layer -> false; exact boundary (d = 0.1 + 0.15 + 0.2 = 0.45mm) -> false;
+        //     inside (d = 0.449mm) -> true.
+        let mut other_stub_wrong_l = empty_other();
+        other_stub_wrong_l.stub_segments.push(StubSegment {
+            seg: Segment::new(Point::mm(4.0, 5.0), Point::mm(5.0, 5.0)),
+            layer: 0,
+            width: Nm::from_mm(0.3),
+        });
+        assert!(!eng4.necked_stub_conflicts_with_routes(
+            nb,
+            &stub_l1,
+            &[Some(other_stub_wrong_l), None],
+            1
+        ));
+        let mut other_stub_exact = empty_other();
+        other_stub_exact.stub_segments.push(StubSegment {
+            seg: Segment::new(Point::mm(4.0, 5.45), Point::mm(5.0, 5.45)),
+            layer: 1,
+            width: Nm::from_mm(0.3),
+        });
+        assert!(!eng4.necked_stub_conflicts_with_routes(
+            nb,
+            &stub_l1,
+            &[Some(other_stub_exact), None],
+            1
+        ));
+        let mut other_stub_close = empty_other();
+        other_stub_close.stub_segments.push(StubSegment {
+            seg: Segment::new(Point::mm(4.0, 5.449), Point::mm(5.0, 5.449)),
+            layer: 1,
+            width: Nm::from_mm(0.3),
+        });
+        assert!(eng4.necked_stub_conflicts_with_routes(
+            nb,
+            &stub_l1,
+            &[Some(other_stub_close), None],
+            1
+        ));
+
+        // 4d. Foreign grid via: req_via = 0.1 + 0.3 + 0.2 = 0.6 mm.
+        //     Disjoint spans (0..=0, 2..=3) right on stub -> false; covering spans (0..=1, 1..=2)
+        //     at exact boundary (y = 5.6mm, row 28 on 0.2mm pitch) -> false; inside (y = 5.4mm, row 27) -> true.
+        for bad_span in [(0, 0), (2, 3)] {
+            let mut o = empty_other();
+            o.vias.push((22, 25, bad_span.0, bad_span.1));
+            assert!(!eng4_02.necked_stub_conflicts_with_routes(nb, &stub_l1, &[Some(o), None], 1));
+        }
+        for ok_span in [(0, 1), (1, 2)] {
+            let mut o_exact = empty_other();
+            o_exact.vias.push((22, 28, ok_span.0, ok_span.1)); // y = 5.6mm -> d == 0.6mm
+            assert!(!eng4_02.necked_stub_conflicts_with_routes(
+                nb,
+                &stub_l1,
+                &[Some(o_exact), None],
+                1
+            ));
+            let mut o_close = empty_other();
+            o_close.vias.push((22, 27, ok_span.0, ok_span.1)); // y = 5.4mm -> d == 0.4mm < 0.6mm
+            assert!(eng4_02.necked_stub_conflicts_with_routes(
+                nb,
+                &stub_l1,
+                &[Some(o_close), None],
+                1
+            ));
+        }
+
+        // 4e. Foreign seeded via: diam = 0.8mm (half = 0.4mm) -> req = 0.1 + 0.4 + 0.2 = 0.7mm.
+        for bad_span in [(0, 0), (2, 3)] {
+            let mut o = empty_other();
+            o.seeded_vias.push((
+                Point::mm(4.5, 5.0),
+                Nm::from_mm(0.8),
+                bad_span.0,
+                bad_span.1,
+            ));
+            assert!(!eng4.necked_stub_conflicts_with_routes(nb, &stub_l1, &[Some(o), None], 1));
+        }
+        for ok_span in [(0, 1), (1, 2)] {
+            let mut o_exact = empty_other();
+            o_exact
+                .seeded_vias
+                .push((Point::mm(4.5, 5.7), Nm::from_mm(0.8), ok_span.0, ok_span.1));
+            assert!(!eng4.necked_stub_conflicts_with_routes(
+                nb,
+                &stub_l1,
+                &[Some(o_exact), None],
+                1
+            ));
+            let mut o_close = empty_other();
+            o_close.seeded_vias.push((
+                Point::mm(4.5, 5.699),
+                Nm::from_mm(0.8),
+                ok_span.0,
+                ok_span.1,
+            ));
+            assert!(eng4.necked_stub_conflicts_with_routes(
+                nb,
+                &stub_l1,
+                &[Some(o_close), None],
+                1
+            ));
+        }
+    }
+
+    #[test]
+    fn collect_route_halo_cells_necked_stub_shrink_exact_boundaries_and_grid_edge() {
+        // 11x11 grid at 0.25mm pitch (0..=2.5mm).
+        let geom =
+            GridGeom::try_new(Rect::from_mm(0.0, 0.0, 2.5, 2.5), 1, Nm::from_um(250)).unwrap();
+        let empty_table = HaloTable {
+            tt: Vec::new(),
+            tv: Vec::new(),
+            vt: Vec::new(),
+            vv: Vec::new(),
+            track_to_slash: Vec::new(),
+            track_to_bslash: Vec::new(),
+            slash_to_track: Vec::new(),
+            bslash_to_track: Vec::new(),
+            slash_to_via: Vec::new(),
+            bslash_to_via: Vec::new(),
+            via_to_slash: Vec::new(),
+            via_to_bslash: Vec::new(),
+        };
+
+        // Active width = 0.8mm (half = 400um), necked stub width = 0.3mm (half = 150um) -> shrink = 250um.
+        // Annulus stub_radii = (500um, 750um, 750um, 1000um) ->
+        //   eff_in_tt = 250um, eff_out_tt = 500um; eff_in_tv = 500um, eff_out_tv = 750um.
+        let active_w = Nm::from_um(800);
+        let stub_w = Nm::from_um(300);
+        let stub_seg = Segment::new(Point::mm(1.0, 1.25), Point::mm(1.5, 1.25));
+        let route = NetRoute {
+            net_id: NetId(1),
+            rule_idx: 0,
+            paths: Vec::new(),
+            track_cells: Vec::new(),
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: vec![StubSegment {
+                seg: stub_seg,
+                layer: 0,
+                width: stub_w,
+            }],
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+        let (mut st, mut sv, mut ss, mut sb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        collect_route_halo_cells(
+            geom,
+            &route,
+            &empty_table,
+            false,
+            active_w,
+            (500_000.0, 750_000.0, 750_000.0, 1_000_000.0),
+            (0.0, 0.0, 0.0, 0.0),
+            Nm::from_um(600),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        // On-segment cell (5, 5) has d=0 < eff_in_tt (250um) -> NOT in st or sv.
+        assert!(!st.contains(&(geom.idx(5, 5, 0) as u32)));
+        assert!(!sv.contains(&(geom.idx(5, 5, 0) as u32)));
+        // Cell (5, 6) has d=250um == eff_in_tt, < eff_out_tt (500um) -> IN st, NOT in sv (d < 500um).
+        assert!(st.contains(&(geom.idx(5, 6, 0) as u32)));
+        assert!(!sv.contains(&(geom.idx(5, 6, 0) as u32)));
+        // Cell (5, 7) has d=500um == eff_out_tt -> NOT in st (kills `< -> <=`), IN sv (d == eff_in_tv).
+        assert!(!st.contains(&(geom.idx(5, 7, 0) as u32)));
+        assert!(sv.contains(&(geom.idx(5, 7, 0) as u32)));
+        // Cell (5, 8) has d=750um == eff_out_tv -> NOT in sv (kills `< -> <=`).
+        assert!(!sv.contains(&(geom.idx(5, 8, 0) as u32)));
+        // Diagonal squares at row 6 (y=1.5..1.75, ds=db=250um in [250, 500)) -> IN ss & sb.
+        assert!(ss.contains(&(geom.idx(4, 6, 0) as u32)));
+        assert!(sb.contains(&(geom.idx(4, 6, 0) as u32)));
+        // Diagonal squares at row 7 (y=1.75..2.0, ds=db=500um == eff_out_tt) -> NOT in ss or sb (kills `< -> <=`).
+        assert!(!ss.contains(&(geom.idx(4, 7, 0) as u32)));
+        assert!(!sb.contains(&(geom.idx(4, 7, 0) as u32)));
+
+        // Top-right corner stub at (2.5, 2.5) exercises `x + 1 < geom.nx && y + 1 < geom.ny`
+        // (kills `< -> <=` and `+ -> *` on both bounds).
+        let corner_route = NetRoute {
+            stub_segments: vec![StubSegment {
+                seg: Segment::new(Point::mm(2.25, 2.25), Point::mm(2.5, 2.5)),
+                layer: 0,
+                width: active_w,
+            }],
+            ..route
+        };
+        collect_route_halo_cells(
+            geom,
+            &corner_route,
+            &empty_table,
+            false,
+            active_w,
+            (0.0, 300_000.0, 0.0, 300_000.0),
+            (0.0, 0.0, 0.0, 0.0),
+            Nm::from_um(600),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        for &sq in ss.iter().chain(&sb) {
+            let c = geom.cell_of(sq as usize);
+            assert!(c.x + 1 < geom.nx && c.y + 1 < geom.ny);
+        }
+        // Square (9, 9) IS valid (x+1=10 < 11, y+1=10 < 11) and must be present.
+        assert!(ss.contains(&(geom.idx(9, 9, 0) as u32)));
+        assert!(sb.contains(&(geom.idx(9, 9, 0) as u32)));
+
+        // Pin-point corner hits on square (5, 5) = [1.25..1.50, 1.25..1.50] with radius 200um < 250um
+        // kill `x + 1 -> x * 1` and `y + 1 -> y * 1` on p11, p10, and p01.
+        for (p, expect_slash) in [
+            (Point::mm(1.50, 1.50), true),  // p11 = (x+1, y+1)
+            (Point::mm(1.50, 1.25), false), // p10 = (x+1, y)
+            (Point::mm(1.25, 1.50), false), // p01 = (x, y+1)
+        ] {
+            let pt_route = NetRoute {
+                stub_segments: vec![StubSegment {
+                    seg: Segment::new(p, p),
+                    layer: 0,
+                    width: active_w,
+                }],
+                ..corner_route.clone()
+            };
+            collect_route_halo_cells(
+                geom,
+                &pt_route,
+                &empty_table,
+                false,
+                active_w,
+                (0.0, 200_000.0, 0.0, 200_000.0),
+                (0.0, 0.0, 0.0, 0.0),
+                Nm::from_um(600),
+                &mut st,
+                &mut sv,
+                &mut ss,
+                &mut sb,
+            );
+            let sq55 = geom.idx(5, 5, 0) as u32;
+            if expect_slash {
+                assert!(ss.contains(&sq55), "p11 corner must stamp slash sq(5,5)");
+            } else {
+                assert!(
+                    sb.contains(&sq55),
+                    "p10/p01 corner at {p:?} must stamp bslash sq(5,5)"
+                );
+            }
+        }
     }
 }
