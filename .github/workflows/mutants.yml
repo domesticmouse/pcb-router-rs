@@ -23,17 +23,22 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  mutants-pr:
-    name: PR diff mutants
+  mutants-pr-plan:
+    name: PR diff mutants (plan)
     if: github.event_name == 'pull_request'
-    concurrency:
-      group: mutants-pr-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
+    outputs:
+      skipped: ${{ steps.plan.outputs.skipped }}
+      mutant_count: ${{ steps.plan.outputs.mutant_count }}
+      total_shards: ${{ steps.plan.outputs.total_shards }}
+      shards: ${{ steps.plan.outputs.shards }}
     env:
-      CARGO_INCREMENTAL: "1"
       SKIP_MUTANTS: ${{ contains(github.event.pull_request.labels.*.name, 'skip-mutants-refactor') }}
     steps:
       - name: Skip mutation testing for mechanical refactor
@@ -60,6 +65,8 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         if: env.SKIP_MUTANTS != 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
 
       - name: Install cargo-mutants
         if: env.SKIP_MUTANTS != 'true'
@@ -67,38 +74,127 @@ jobs:
         with:
           tool: cargo-mutants
 
+      - name: Plan PR diff shards
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${SKIP_MUTANTS}" = "true" ]; then
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            echo "mutant_count=0" >> "$GITHUB_OUTPUT"
+            echo "total_shards=0" >> "$GITHUB_OUTPUT"
+            echo "shards=[0]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git diff "${BASE_SHA}...HEAD" > git.diff
+          cargo mutants --list --in-diff git.diff > mutants.list
+          mutant_count=$(grep -c . mutants.list || true)
+
+          mutants_per_shard=250
+          max_shards=12
+          if [ "${mutant_count}" -eq 0 ]; then
+            total_shards=0
+            shards="[0]"
+          else
+            total_shards=$(( (mutant_count + mutants_per_shard - 1) / mutants_per_shard ))
+            if [ "${total_shards}" -gt "${max_shards}" ]; then
+              total_shards="${max_shards}"
+            fi
+            shards="["
+            i=0
+            while [ "${i}" -lt "${total_shards}" ]; do
+              [ "${i}" -gt 0 ] && shards="${shards},"
+              shards="${shards}${i}"
+              i=$((i + 1))
+            done
+            shards="${shards}]"
+          fi
+
+          echo "Discovered ${mutant_count} mutants -> ${total_shards} shard(s): ${shards}"
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+          echo "mutant_count=${mutant_count}" >> "$GITHUB_OUTPUT"
+          echo "total_shards=${total_shards}" >> "$GITHUB_OUTPUT"
+          echo "shards=${shards}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Mutation Testing Plan (PR \`--in-diff\`)"
+            echo ""
+            echo "- **Mutants in diff:** ${mutant_count}"
+            echo "- **Shards:** ${total_shards}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mutants-pr-shard:
+    name: PR diff mutants shard ${{ matrix.shard }}/${{ needs.mutants-pr-plan.outputs.total_shards }}
+    needs: mutants-pr-plan
+    if: github.event_name == 'pull_request' && needs.mutants-pr-plan.outputs.skipped != 'true' && needs.mutants-pr-plan.outputs.total_shards != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.mutants-pr-plan.outputs.shards || '[0]') }}
+    env:
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ matrix.shard == 0 }}
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
       - name: Generate PR diff
-        if: env.SKIP_MUTANTS != 'true'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: git diff "${BASE_SHA}...HEAD" > git.diff
 
       - name: Run cargo-mutants on PR diff
-        if: env.SKIP_MUTANTS != 'true'
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: ${{ needs.mutants-pr-plan.outputs.total_shards }}
         run: |
+          args=(--in-place --in-diff git.diff)
+          if [ "${TOTAL_SHARDS}" -gt 1 ]; then
+            args+=(--shard "${SHARD}/${TOTAL_SHARDS}" --sharding round-robin)
+          fi
           set +e
-          cargo mutants --in-place --in-diff git.diff
+          cargo mutants "${args[@]}"
           status=$?
           set -e
           echo "cargo-mutants exited with status ${status}"
           case "${status}" in
             0) ;;
             2)
-              echo "::error::Missed mutants detected (exit 2). Inspect mutants-pr artifact and step summary."
+              echo "::error::Missed mutants detected on shard ${SHARD}/${TOTAL_SHARDS} (exit 2). Inspect mutants-pr-shard-${SHARD} artifact and step summary."
               exit "${status}"
               ;;
             3)
-              echo "::error::Mutant test timeouts detected (exit 3). Inspect mutants-pr artifact and step summary."
+              echo "::error::Mutant test timeouts detected on shard ${SHARD}/${TOTAL_SHARDS} (exit 3). Inspect mutants-pr-shard-${SHARD} artifact and step summary."
               exit "${status}"
               ;;
             *) exit "${status}" ;;
           esac
 
       - name: Publish mutation summary
-        if: always() && env.SKIP_MUTANTS != 'true'
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: ${{ needs.mutants-pr-plan.outputs.total_shards }}
         run: |
           {
-            echo "## Mutation Testing Summary (PR \`--in-diff\`)"
+            echo "## Mutation Testing Summary (PR \`--in-diff\`, Shard ${SHARD}/${TOTAL_SHARDS})"
             echo ""
             if [ ! -d mutants.out ]; then
               echo "_No \`mutants.out/\` directory was produced (no mutable Rust changes in diff or early error)._"
@@ -128,13 +224,46 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload mutants.out artifact
-        if: always() && env.SKIP_MUTANTS != 'true'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutants-pr
+          name: mutants-pr-shard-${{ matrix.shard }}
           path: mutants.out
           retention-days: 14
           if-no-files-found: ignore
+
+  mutants-pr:
+    name: PR diff mutants
+    needs: [mutants-pr-plan, mutants-pr-shard]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify mutation testing gate
+        env:
+          PLAN_RESULT: ${{ needs.mutants-pr-plan.result }}
+          SHARD_RESULT: ${{ needs.mutants-pr-shard.result }}
+          SKIPPED: ${{ needs.mutants-pr-plan.outputs.skipped }}
+          MUTANT_COUNT: ${{ needs.mutants-pr-plan.outputs.mutant_count }}
+          TOTAL_SHARDS: ${{ needs.mutants-pr-plan.outputs.total_shards }}
+        run: |
+          if [ "${PLAN_RESULT}" != "success" ]; then
+            echo "::error::PR diff mutation plan job finished with result: ${PLAN_RESULT}"
+            exit 1
+          fi
+          if [ "${SKIPPED}" = "true" ]; then
+            echo "Mutation testing skipped via 'skip-mutants-refactor' label."
+            exit 0
+          fi
+          if [ "${TOTAL_SHARDS}" = "0" ]; then
+            echo "No mutable Rust changes discovered in PR diff (0 mutants)."
+            exit 0
+          fi
+          if [ "${SHARD_RESULT}" != "success" ]; then
+            echo "::error::One or more PR diff mutation shards failed (${SHARD_RESULT}) across ${TOTAL_SHARDS} shards (${MUTANT_COUNT} mutants)."
+            exit 1
+          fi
+          echo "All ${TOTAL_SHARDS} PR diff mutation shard(s) passed (${MUTANT_COUNT} mutants)."
 
   mutants-sweep:
     name: Full sweep shard ${{ matrix.shard }}/4 (advisory)
