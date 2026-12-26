@@ -194,6 +194,34 @@ pub(crate) struct EngineRun {
     pub(crate) fixture_report: FixtureSuiteReport,
 }
 
+pub(crate) struct EngineTotals {
+    pub(crate) passed: usize,
+    pub(crate) total: usize,
+    pub(crate) total_wirelength_mm: f64,
+    pub(crate) total_vias: usize,
+    pub(crate) total_drc_violations: usize,
+    pub(crate) total_elapsed_ms: f64,
+    pub(crate) total_drc_elapsed_ms: f64,
+}
+
+impl EngineRun {
+    pub(crate) fn totals(&self) -> EngineTotals {
+        let outcomes = &self.report.outcomes;
+        EngineTotals {
+            passed: outcomes.iter().filter(|o| o.passed()).count(),
+            total: outcomes.len(),
+            total_wirelength_mm: outcomes
+                .iter()
+                .map(|o| o.drc.metrics.total_wirelength_mm)
+                .sum(),
+            total_vias: outcomes.iter().map(|o| o.drc.metrics.via_count).sum(),
+            total_drc_violations: outcomes.iter().map(|o| o.drc.error_count()).sum(),
+            total_elapsed_ms: outcomes.iter().map(|o| o.stats.elapsed_ms).sum(),
+            total_drc_elapsed_ms: outcomes.iter().map(|o| o.drc_elapsed_ms).sum(),
+        }
+    }
+}
+
 fn detect_git_sha() -> String {
     Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -452,28 +480,7 @@ fn render_metrics_json(
     let engines = runs
         .iter()
         .map(|run| {
-            let passed = run.report.outcomes.iter().filter(|o| o.passed()).count();
-            let total = run.report.outcomes.len();
-            let total_len: f64 = run
-                .report
-                .outcomes
-                .iter()
-                .map(|o| o.drc.metrics.total_wirelength_mm)
-                .sum();
-            let total_vias: usize = run
-                .report
-                .outcomes
-                .iter()
-                .map(|o| o.drc.metrics.via_count)
-                .sum();
-            let total_drc: usize = run
-                .report
-                .outcomes
-                .iter()
-                .map(|o| o.drc.error_count())
-                .sum();
-            let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
-            let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
+            let totals = run.totals();
 
             let outcomes = run
                 .report
@@ -513,13 +520,13 @@ fn render_metrics_json(
                 slug: &run.slug,
                 tagline: run.tagline,
                 is_baseline: run.is_baseline,
-                passed,
-                total,
-                total_wirelength_mm: round_decimals(total_len, 3),
-                total_vias,
-                total_drc_violations: total_drc,
-                total_elapsed_ms: round_decimals(total_ms, 3),
-                total_drc_elapsed_ms: round_decimals(total_drc_ms, 3),
+                passed: totals.passed,
+                total: totals.total,
+                total_wirelength_mm: round_decimals(totals.total_wirelength_mm, 3),
+                total_vias: totals.total_vias,
+                total_drc_violations: totals.total_drc_violations,
+                total_elapsed_ms: round_decimals(totals.total_elapsed_ms, 3),
+                total_drc_elapsed_ms: round_decimals(totals.total_drc_elapsed_ms, 3),
                 outcomes,
             }
         })
@@ -757,7 +764,7 @@ fn main() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::{OsStr, OsString};
 
     use clap::error::ErrorKind;
@@ -767,7 +774,7 @@ mod tests {
 
     /// Parse CLI arguments in tests with all `Arg::env` bindings stripped so ambient CI
     /// `GITHUB_*` environment variables cannot leak into unit tests.
-    fn parse_args_from<I, S>(iter: I) -> std::result::Result<CliArgs, clap::Error>
+    pub(crate) fn parse_args_from<I, S>(iter: I) -> std::result::Result<CliArgs, clap::Error>
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString> + Clone,

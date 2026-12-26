@@ -248,28 +248,7 @@ pub(crate) fn render_dashboard_html(
     let engines = runs
         .iter()
         .map(|run| {
-            let passed = run.report.outcomes.iter().filter(|o| o.passed()).count();
-            let total = run.report.outcomes.len();
-            let total_len: f64 = run
-                .report
-                .outcomes
-                .iter()
-                .map(|o| o.drc.metrics.total_wirelength_mm)
-                .sum();
-            let total_vias: usize = run
-                .report
-                .outcomes
-                .iter()
-                .map(|o| o.drc.metrics.via_count)
-                .sum();
-            let total_drc: usize = run
-                .report
-                .outcomes
-                .iter()
-                .map(|o| o.drc.error_count())
-                .sum();
-            let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
-            let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
+            let totals = run.totals();
             let peak_heap = run
                 .report
                 .outcomes
@@ -283,13 +262,13 @@ pub(crate) fn render_dashboard_html(
                 slug: &run.slug,
                 tagline: run.tagline,
                 is_baseline: run.is_baseline,
-                passed,
-                total,
-                total_len_fmt: format!("{total_len:.2}"),
-                total_vias,
-                total_drc,
-                total_ms_fmt: format!("{total_ms:.2}"),
-                total_drc_ms_fmt: format!("{total_drc_ms:.2}"),
+                passed: totals.passed,
+                total: totals.total,
+                total_len_fmt: format!("{:.2}", totals.total_wirelength_mm),
+                total_vias: totals.total_vias,
+                total_drc: totals.total_drc_violations,
+                total_ms_fmt: format!("{:.2}", totals.total_elapsed_ms),
+                total_drc_ms_fmt: format!("{:.2}", totals.total_drc_elapsed_ms),
                 peak_heap,
                 has_gallery: run.report.gallery_path.is_some(),
             }
@@ -496,7 +475,6 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
 
-    use clap::{CommandFactory as _, FromArgMatches as _};
     use pcb_harness::{
         HarnessConfig, NaiveStraightRouter, default_fixtures_dir, load_kicad_fixtures_filtered,
         run_kicad_suite, run_suite, scenarios,
@@ -510,11 +488,7 @@ mod tests {
         I: IntoIterator<Item = S>,
         S: Into<OsString> + Clone,
     {
-        let argv =
-            std::iter::once(OsString::from("pcb-bench")).chain(iter.into_iter().map(Into::into));
-        let cmd = CliArgs::command().mut_args(|arg| arg.env(None::<&str>));
-        let matches = cmd.try_get_matches_from(argv).unwrap();
-        CliArgs::from_arg_matches(&matches).unwrap()
+        crate::tests::parse_args_from(iter).unwrap()
     }
 
     fn serial_no_output_cfg() -> HarnessConfig {
