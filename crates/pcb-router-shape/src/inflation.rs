@@ -39,7 +39,8 @@ pub const fn is_octilinear(a: Point, b: Point) -> bool {
 pub fn octilinear_distance_nm(a: Point, b: Point) -> f64 {
     let dx = (b.x.0 - a.x.0).abs() as f64;
     let dy = (b.y.0 - a.y.0).abs() as f64;
-    let (lo, hi) = if dx < dy { (dx, dy) } else { (dy, dx) };
+    let lo = dx.min(dy);
+    let hi = dx.max(dy);
     (hi - lo) + lo * SQRT_2
 }
 
@@ -408,7 +409,7 @@ pub fn inflate_polygon_edges(poly: &Polygon, offset: Nm, side: OffsetSide) -> Ve
     // For a CCW polygon (area2 > 0):
     //   left normal (-dy, dx) points INWARD; right normal (dy, -dx) points OUTWARD.
     // For a CW polygon (area2 < 0), the directions invert.
-    let use_left_normal = (area2 > 0) == (side == OffsetSide::Inward);
+    let use_left_normal = area2.is_positive() == (side == OffsetSide::Inward);
     let dist = offset.0.max(0) as f64 + 1.0;
 
     let mut out = Vec::with_capacity(poly.vertices.len());
@@ -442,7 +443,7 @@ fn line_intersection(a: Segment, b: Segment) -> Option<Point> {
     let dbx = (b.end.x.0 - b.start.x.0) as f64;
     let dby = (b.end.y.0 - b.start.y.0) as f64;
     let denom = dax * dby - day * dbx;
-    if denom.abs() < 1e-6 {
+    if denom == 0.0 {
         return None;
     }
     let rx = (b.start.x.0 - a.start.x.0) as f64;
@@ -450,9 +451,6 @@ fn line_intersection(a: Segment, b: Segment) -> Option<Point> {
     let t = (rx * dby - ry * dbx) / denom;
     let ix = (a.start.x.0 as f64 + t * dax).round();
     let iy = (a.start.y.0 as f64 + t * day).round();
-    if !ix.is_finite() || !iy.is_finite() {
-        return None;
-    }
     Some(Point::nm(ix as i64, iy as i64))
 }
 
@@ -476,7 +474,7 @@ pub fn polygon_walkaround_vertices(poly: &Polygon, offset: Nm, side: OffsetSide)
         return Vec::new();
     }
 
-    let ccw = area2 > 0;
+    let ccw = area2.is_positive();
     let max_miter_sq = {
         let lim = (offset.0.max(0) as f64 + 1.0) * 4.0;
         lim * lim
@@ -495,16 +493,17 @@ pub fn polygon_walkaround_vertices(poly: &Polygon, offset: Nm, side: OffsetSide)
             Point::nm(prev.end.x.0 - prev.start.x.0, prev.end.y.0 - prev.start.y.0),
             Point::nm(curr.end.x.0 - curr.start.x.0, curr.end.y.0 - curr.start.y.0),
         );
-        let is_concave_on_side = if ccw {
-            (side == OffsetSide::Inward && cross > 0) || (side == OffsetSide::Outward && cross < 0)
+        let is_concave_on_side = if ccw == (side == OffsetSide::Inward) {
+            cross.is_positive()
         } else {
-            (side == OffsetSide::Inward && cross < 0) || (side == OffsetSide::Outward && cross > 0)
+            cross.is_negative()
         };
 
         if is_concave_on_side {
             if let Some(hit) = line_intersection(prev, curr) {
-                let d_sq = (hit.x.0 - prev.end.x.0) as f64 * (hit.x.0 - prev.end.x.0) as f64
-                    + (hit.y.0 - prev.end.y.0) as f64 * (hit.y.0 - prev.end.y.0) as f64;
+                let dx = (hit.x.0 - prev.end.x.0) as f64;
+                let dy = (hit.y.0 - prev.end.y.0) as f64;
+                let d_sq = dx * dx + dy * dy;
                 if d_sq <= max_miter_sq {
                     push_unique(&mut vertices, hit);
                     continue;
@@ -763,5 +762,456 @@ mod tests {
 
         // Already octilinear => no midpoint needed.
         assert_eq!(octilinear_doglegs(a, Point::mm(4.0, 5.0)), [None, None]);
+        assert_eq!(octilinear_doglegs(a, a), [None, None]);
+
+        // Exact coordinates for positive and negative deltas.
+        assert_eq!(m1, Point::mm(3.0, 4.0));
+        assert_eq!(m2, Point::mm(4.0, 2.0));
+        assert_eq!(
+            octilinear_doglegs(b, a),
+            [Some(Point::mm(4.0, 2.0)), Some(Point::mm(3.0, 4.0))]
+        );
+    }
+
+    #[test]
+    fn dirs8_and_octilinear_distance_exact() {
+        assert_eq!(
+            DIRS8,
+            [
+                (1, 0),
+                (1, 1),
+                (0, 1),
+                (-1, 1),
+                (-1, 0),
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+            ]
+        );
+
+        let a = Point::nm(100, 200);
+        assert_eq!(octilinear_distance_nm(a, a), 0.0);
+        // dx < dy: dx = 400, dy = 800 -> 400 + 400 * SQRT_2
+        let d1 = octilinear_distance_nm(a, Point::nm(500, 1000));
+        assert!((d1 - (400.0 + 400.0 * SQRT_2)).abs() < 1e-9);
+        // Symmetric with negative deltas.
+        let d1_rev = octilinear_distance_nm(Point::nm(500, 1000), a);
+        assert!((d1_rev - d1).abs() < 1e-9);
+        // dx > dy: dx = 800, dy = 300 -> 500 + 300 * SQRT_2
+        let d2 = octilinear_distance_nm(a, Point::nm(900, 500));
+        assert!((d2 - (500.0 + 300.0 * SQRT_2)).abs() < 1e-9);
+        // Pure diagonal: dx == dy == 500
+        let d3 = octilinear_distance_nm(a, Point::nm(600, 700));
+        assert!((d3 - 500.0 * SQRT_2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn oct_envelope_exact_planes_for_all_constructors() {
+        // Non-symmetric center where cx != cy, cx + cy != 0, cx - cy != 0.
+        let cx = 3_000_000i64;
+        let cy = 7_000_000i64;
+        let pos = Point::nm(cx, cy);
+
+        // 1. Circle envelope.
+        let c_env = OctEnvelope::from_circle(pos, Nm(300_000), Nm(200_000));
+        let rd_c = (SQRT_2 * 500_000.0).ceil() as i64 + 2;
+        assert_eq!(
+            c_env,
+            OctEnvelope {
+                x_min: cx - 500_001,
+                x_max: cx + 500_001,
+                y_min: cy - 500_001,
+                y_max: cy + 500_001,
+                u_min: (cx + cy) - rd_c,
+                u_max: (cx + cy) + rd_c,
+                v_min: (cx - cy) - rd_c,
+                v_max: (cx - cy) + rd_c,
+            }
+        );
+
+        // 2. Rect envelope.
+        let rect = Rect {
+            min: Point::nm(2_000_000, 3_000_000),
+            max: Point::nm(6_000_000, 5_000_000),
+        };
+        let r_env = OctEnvelope::from_rect(rect, Nm(300_000));
+        let rd_r = (SQRT_2 * 300_000.0).ceil() as i64 + 2;
+        assert_eq!(
+            r_env,
+            OctEnvelope {
+                x_min: 2_000_000 - 300_001,
+                x_max: 6_000_000 + 300_001,
+                y_min: 3_000_000 - 300_001,
+                y_max: 5_000_000 + 300_001,
+                u_min: 5_000_000 - rd_r,
+                u_max: 11_000_000 + rd_r,
+                v_min: (2_000_000 - 5_000_000) - rd_r,
+                v_max: (6_000_000 - 3_000_000) + rd_r,
+            }
+        );
+
+        // 3. Segment envelope (asymmetric endpoints; reversed segment must match identically).
+        let seg = Segment::new(
+            Point::nm(1_000_000, 3_000_000),
+            Point::nm(4_000_000, 8_000_000),
+        );
+        let s_env = OctEnvelope::from_segment(seg, Nm(125_000), Nm(300_000));
+        let rd_s = (SQRT_2 * 425_000.0).ceil() as i64 + 2;
+        assert_eq!(
+            s_env,
+            OctEnvelope {
+                x_min: 1_000_000 - 425_001,
+                x_max: 4_000_000 + 425_001,
+                y_min: 3_000_000 - 425_001,
+                y_max: 8_000_000 + 425_001,
+                u_min: 4_000_000 - rd_s,
+                u_max: 12_000_000 + rd_s,
+                v_min: -4_000_000 - rd_s,
+                v_max: -2_000_000 + rd_s,
+            }
+        );
+        let seg_rev = Segment::new(seg.end, seg.start);
+        assert_eq!(
+            OctEnvelope::from_segment(seg_rev, Nm(125_000), Nm(300_000)),
+            s_env
+        );
+
+        // 4. Convex polygon envelope (vertex 0 sets u_min and v_max; non-zero coords).
+        assert_eq!(
+            OctEnvelope::from_convex_polygon(&Polygon::new(vec![]), Nm(100_000)),
+            None
+        );
+        let tri = Polygon::new(vec![
+            Point::nm(6_000_000, 2_000_000), // u=8M (min), v=4M (max)
+            Point::nm(7_000_000, 5_000_000), // u=12M, v=2M
+            Point::nm(5_000_000, 8_000_000), // u=13M (max), v=-3M (min)
+        ]);
+        let p_env = OctEnvelope::from_convex_polygon(&tri, Nm(300_000)).expect("non-empty");
+        assert_eq!(
+            p_env,
+            OctEnvelope {
+                x_min: 5_000_000 - 300_001,
+                x_max: 7_000_000 + 300_001,
+                y_min: 2_000_000 - 300_001,
+                y_max: 8_000_000 + 300_001,
+                u_min: 8_000_000 - rd_r,
+                u_max: 13_000_000 + rd_r,
+                v_min: -3_000_000 - rd_r,
+                v_max: 4_000_000 + rd_r,
+            }
+        );
+
+        // 5. Pad envelopes: Rect, horizontal Oval, vertical Oval, and RoundRect.
+        let mut rect_pad = make_pad(
+            PadShape::Rect {
+                width: Nm(1_600_000),
+                height: Nm(800_000),
+            },
+            0,
+        );
+        rect_pad.position = pos;
+        let rp_env = OctEnvelope::from_pad(&rect_pad, Nm(200_000));
+        let rp_diag = (SQRT_2 * (FRAC_1_SQRT_2 * 1_200_000.0 + 200_000.0)).ceil() as i64 + 2;
+        assert_eq!(
+            rp_env,
+            OctEnvelope {
+                x_min: cx - 1_000_001,
+                x_max: cx + 1_000_001,
+                y_min: cy - 600_001,
+                y_max: cy + 600_001,
+                u_min: (cx + cy) - rp_diag,
+                u_max: (cx + cy) + rp_diag,
+                v_min: (cx - cy) - rp_diag,
+                v_max: (cx - cy) + rp_diag,
+            }
+        );
+
+        // Horizontal Oval (width > height) and Vertical Oval (height > width) at 0° and 30°.
+        let mut h_oval = make_pad(
+            PadShape::Oval {
+                width: Nm(2_000_000),
+                height: Nm(800_000),
+            },
+            0,
+        );
+        h_oval.position = pos;
+        let ho_env = OctEnvelope::from_pad(&h_oval, Nm(200_000));
+        let ho_diag =
+            (SQRT_2 * (FRAC_1_SQRT_2 * 600_000.0 + 400_000.0 + 200_000.0)).ceil() as i64 + 2;
+        assert_eq!(
+            ho_env,
+            OctEnvelope {
+                x_min: cx - 1_200_001,
+                x_max: cx + 1_200_001,
+                y_min: cy - 600_001,
+                y_max: cy + 600_001,
+                u_min: (cx + cy) - ho_diag,
+                u_max: (cx + cy) + ho_diag,
+                v_min: (cx - cy) - ho_diag,
+                v_max: (cx - cy) + ho_diag,
+            }
+        );
+
+        let mut v_oval = make_pad(
+            PadShape::Oval {
+                width: Nm(800_000),
+                height: Nm(2_000_000),
+            },
+            0,
+        );
+        v_oval.position = pos;
+        let vo_env = OctEnvelope::from_pad(&v_oval, Nm(200_000));
+        assert_eq!(
+            vo_env,
+            OctEnvelope {
+                x_min: cx - 600_001,
+                x_max: cx + 600_001,
+                y_min: cy - 1_200_001,
+                y_max: cy + 1_200_001,
+                u_min: (cx + cy) - ho_diag,
+                u_max: (cx + cy) + ho_diag,
+                v_min: (cx - cy) - ho_diag,
+                v_max: (cx - cy) + ho_diag,
+            }
+        );
+
+        // RoundRect at 0°.
+        let mut rr_pad = make_pad(
+            PadShape::RoundRect {
+                width: Nm(1_600_000),
+                height: Nm(1_000_000),
+                corner_radius: Nm(200_000),
+            },
+            0,
+        );
+        rr_pad.position = pos;
+        let rr_env = OctEnvelope::from_pad(&rr_pad, Nm(200_000));
+        // ihw = 600k, ihh = 300k, r = 200k => diag support = FRAC_1_SQRT_2 * 900k + 200k
+        let rr_diag =
+            (SQRT_2 * (FRAC_1_SQRT_2 * 900_000.0 + 200_000.0 + 200_000.0)).ceil() as i64 + 2;
+        assert_eq!(
+            rr_env,
+            OctEnvelope {
+                x_min: cx - 1_000_001,
+                x_max: cx + 1_000_001,
+                y_min: cy - 700_001,
+                y_max: cy + 700_001,
+                u_min: (cx + cy) - rr_diag,
+                u_max: (cx + cy) + rr_diag,
+                v_min: (cx - cy) - rr_diag,
+                v_max: (cx - cy) + rr_diag,
+            }
+        );
+    }
+
+    #[test]
+    fn oct_envelope_corners_unique_corners_and_contains_point() {
+        // Non-degenerate octagon centered at (30, 70).
+        let env = OctEnvelope {
+            x_min: 20,
+            x_max: 40,
+            y_min: 60,
+            y_max: 80,
+            u_min: 85,
+            u_max: 115,
+            v_min: -55,
+            v_max: -25,
+        };
+        assert_eq!(
+            env.corners(),
+            [
+                Point::nm(40, 65),
+                Point::nm(40, 75),
+                Point::nm(35, 80),
+                Point::nm(25, 80),
+                Point::nm(20, 75),
+                Point::nm(20, 65),
+                Point::nm(25, 60),
+                Point::nm(35, 60),
+            ]
+        );
+        assert_eq!(env.unique_corners().len(), 8);
+        assert_eq!(env.unique_corners(), env.corners().to_vec());
+
+        // Square envelope collapses 8 corners down to 4 unique corners (including first == last).
+        let sq = OctEnvelope {
+            x_min: 0,
+            x_max: 10,
+            y_min: 0,
+            y_max: 10,
+            u_min: 0,
+            u_max: 20,
+            v_min: -10,
+            v_max: 10,
+        };
+        assert_eq!(
+            sq.unique_corners(),
+            vec![
+                Point::nm(10, 0),
+                Point::nm(10, 10),
+                Point::nm(0, 10),
+                Point::nm(0, 0),
+            ]
+        );
+
+        // Single-point degenerate envelope retains its 1 corner.
+        let pt = OctEnvelope {
+            x_min: 5,
+            x_max: 5,
+            y_min: 5,
+            y_max: 5,
+            u_min: 10,
+            u_max: 10,
+            v_min: 0,
+            v_max: 0,
+        };
+        assert_eq!(pt.unique_corners(), vec![Point::nm(5, 5)]);
+
+        // contains_point: interior, on each of the 8 planes, and 1 nm outside each plane.
+        assert!(env.contains_point(Point::nm(30, 70)));
+        // x_min / x_max
+        assert!(env.contains_point(Point::nm(20, 70)));
+        assert!(!env.contains_point(Point::nm(19, 70)));
+        assert!(env.contains_point(Point::nm(40, 70)));
+        assert!(!env.contains_point(Point::nm(41, 70)));
+        // y_min / y_max
+        assert!(env.contains_point(Point::nm(30, 60)));
+        assert!(!env.contains_point(Point::nm(30, 59)));
+        assert!(env.contains_point(Point::nm(30, 80)));
+        assert!(!env.contains_point(Point::nm(30, 81)));
+        // u_min / u_max
+        assert!(env.contains_point(Point::nm(22, 63))); // u = 85, v = -41
+        assert!(!env.contains_point(Point::nm(21, 63))); // u = 84
+        assert!(env.contains_point(Point::nm(38, 77))); // u = 115, v = -39
+        assert!(!env.contains_point(Point::nm(39, 77))); // u = 116
+        // v_min / v_max
+        assert!(env.contains_point(Point::nm(22, 77))); // u = 99, v = -55
+        assert!(!env.contains_point(Point::nm(21, 77))); // v = -56
+        assert!(env.contains_point(Point::nm(38, 63))); // u = 101, v = -25
+        assert!(!env.contains_point(Point::nm(39, 63))); // v = -24
+    }
+
+    #[test]
+    fn polygon_area_convexity_and_diagonal_edge_inflation() {
+        // Degenerate polygons (< 3 vertices).
+        assert_eq!(polygon_signed_area_2x(&Polygon::new(vec![])), 0);
+        assert_eq!(
+            polygon_signed_area_2x(&Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0)])),
+            0
+        );
+        assert!(!is_polygon_convex(&Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+        ])));
+
+        // Triangle (n == 3).
+        let tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(10, 0), Point::nm(0, 10)]);
+        assert_eq!(polygon_signed_area_2x(&tri), 100);
+        assert!(is_polygon_convex(&tri));
+
+        // Convex 4-gon (n > 3).
+        let sq = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(10, 10),
+            Point::nm(0, 10),
+        ]);
+        assert!(is_polygon_convex(&sq));
+
+        // Concave 4-gon (arrowhead) with reflex vertex at index 2.
+        let dart = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(3, 3),
+            Point::nm(0, 10),
+        ]);
+        assert!(!is_polygon_convex(&dart));
+
+        // Diagonal edge inflation checks exact +1 nm snap and round_away_from_zero for both signs.
+        let edges = inflate_polygon_edges(&tri, Nm(10), OffsetSide::Outward);
+        assert_eq!(edges.len(), 3);
+        // Bottom edge (0,0)->(10,0): outward normal (0, -1), dist = 11 => oy = -11.
+        assert_eq!(
+            edges[0],
+            Segment::new(Point::nm(0, -11), Point::nm(10, -11))
+        );
+        // Hypotenuse (10,0)->(0,10): outward normal (+1/sqrt2, +1/sqrt2), dist = 11 => +7.778 -> ceil = +8.
+        assert_eq!(edges[1], Segment::new(Point::nm(18, 8), Point::nm(8, 18)));
+        // Left edge (0,10)->(0,0): outward normal (-1, 0), dist = 11 => ox = -11.
+        assert_eq!(
+            edges[2],
+            Segment::new(Point::nm(-11, 10), Point::nm(-11, 0))
+        );
+
+        // Inward hypotenuse has negative fractional normal (-7.778 -> floor = -8).
+        let inward_edges = inflate_polygon_edges(&tri, Nm(10), OffsetSide::Inward);
+        assert_eq!(
+            inward_edges[1],
+            Segment::new(Point::nm(2, -8), Point::nm(-8, 2))
+        );
+    }
+
+    #[test]
+    fn polygon_walkaround_vertices_winding_miter_limit_and_wraparound_dedup() {
+        // 1. Triangle walkaround (m == 3): CCW inward emits 3 mitered corners, outward emits 6 beveled corners.
+        let tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(100, 0), Point::nm(0, 100)]);
+        let tri_in = polygon_walkaround_vertices(&tri, Nm(10), OffsetSide::Inward);
+        assert_eq!(tri_in.len(), 3);
+        let tri_out = polygon_walkaround_vertices(&tri, Nm(10), OffsetSide::Outward);
+        assert_eq!(tri_out.len(), 6);
+
+        // 2. CW inward L-shape verifies CW + Inward branch and exact vertex count.
+        let l_cw = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(0.0, 20.0),
+            Point::mm(10.0, 20.0),
+            Point::mm(10.0, 10.0),
+            Point::mm(20.0, 10.0),
+            Point::mm(20.0, 0.0),
+        ]);
+        let l_cw_in = polygon_walkaround_vertices(&l_cw, Nm::from_um(500), OffsetSide::Inward);
+        // 5 convex corners (mitered -> 1 vertex each) + 1 reflex corner (beveled -> 2 vertices) = 7 vertices.
+        assert_eq!(l_cw_in.len(), 7);
+        for &v in &l_cw_in {
+            assert!(l_cw.contains_point(v));
+        }
+
+        // 3. Miter limit boundary test: offset = 10 nm -> dist = 11 nm -> lim = 44 nm (max_miter_sq = 1936).
+        // Wedge with acute corner miter distance d_sq = 35^2 + 21^2 = 1666 (<= 1936, mitered -> 3 vertices).
+        let wedge_within = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(1000, 0),
+            Point::nm(1000, 600),
+        ]);
+        let w_verts = polygon_walkaround_vertices(&wedge_within, Nm(10), OffsetSide::Inward);
+        assert_eq!(w_verts.len(), 3);
+        assert!(w_verts.contains(&Point::nm(41, 11)), "got {w_verts:?}");
+
+        // Sharper wedge with acute corner miter distance d_sq = 42^2 + 21^2 = 2205 (> 1936, beveled -> 4 vertices).
+        let wedge_exceeds = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(1000, 0),
+            Point::nm(1000, 500),
+        ]);
+        let w_bevel = polygon_walkaround_vertices(&wedge_exceeds, Nm(10), OffsetSide::Inward);
+        assert_eq!(w_bevel.len(), 4);
+
+        // 4. Wraparound dedup when first == last (len > 1) and single-vertex retention (len == 1).
+        let thin_rect = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(10, 0),
+            Point::nm(10, 2),
+            Point::nm(0, 2),
+        ]);
+        assert_eq!(
+            polygon_walkaround_vertices(&thin_rect, Nm(0), OffsetSide::Inward),
+            vec![Point::nm(1, 1), Point::nm(9, 1)]
+        );
+
+        let tiny_tri = Polygon::new(vec![Point::nm(0, 0), Point::nm(4, 0), Point::nm(0, 4)]);
+        assert_eq!(
+            polygon_walkaround_vertices(&tiny_tri, Nm(0), OffsetSide::Inward),
+            vec![Point::nm(1, 1)]
+        );
     }
 }

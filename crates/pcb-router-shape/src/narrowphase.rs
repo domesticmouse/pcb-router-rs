@@ -1324,4 +1324,1113 @@ mod tests {
             "statically legal segment produced DRC errors: {non_conn_errors:?}"
         );
     }
+
+    #[test]
+    fn polygon_outline_signed_board_margin_and_counters() {
+        let mut b =
+            Board::builder("poly_outline", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let n1 = b.add_net("N1");
+        let mut board = b.build();
+        board.outline_polygon = Some(Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0)));
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        // Segment well inside polygon outline: legal, 1 dist_call.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(5.0, 5.0), Point::mm(15.0, 5.0)),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 0,
+                dist_calls: 1,
+            }
+        );
+
+        // Segment with start outside, end inside -> BoardEdge before distance check.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(-1.0, 5.0), Point::mm(5.0, 5.0)),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c
+            ),
+            Err(StaticBlocker::BoardEdge)
+        );
+        assert_eq!(c.dist_calls, 0);
+
+        // Segment with start inside, end outside -> BoardEdge before distance check.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(5.0, 5.0), Point::mm(21.0, 5.0)),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c
+            ),
+            Err(StaticBlocker::BoardEdge)
+        );
+        assert_eq!(c.dist_calls, 0);
+
+        // Segment at exact boundary x = 0.6 mm (0.5 edge + 0.1 half-w) -> legal; 1 nm closer -> BoardEdge.
+        let x_seg_ok = Nm::from_mm(0.6).0;
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(
+                    Point::nm(x_seg_ok, 4_000_000),
+                    Point::nm(x_seg_ok, 8_000_000)
+                ),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 1);
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(
+                    Point::nm(x_seg_ok - 1, 4_000_000),
+                    Point::nm(x_seg_ok - 1, 8_000_000)
+                ),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::BoardEdge)
+        );
+
+        // Via well inside polygon outline: legal, 1 dist_call.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::mm(10.0, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 0,
+                dist_calls: 1,
+            }
+        );
+
+        // Via at exact boundary x = 0.8 mm (0.5 edge + 0.3 radius) -> legal; 1 nm closer -> BoardEdge.
+        let x_via_ok = Nm::from_mm(0.8).0;
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::nm(x_via_ok, 10_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::nm(x_via_ok - 1, 10_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::BoardEdge)
+        );
+    }
+
+    #[test]
+    fn rect_outline_four_edges_pruning_fast_path_and_odd_sizes() {
+        let mut b =
+            Board::builder("rect_outline", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let n1 = b.add_net("N1");
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        // Segment width = 200_000 nm -> half_w_ceil = 100_000, edge_req_ceil = 600_001.
+        // Inner safe box: [600_001 .. 19_399_999] x [600_001 .. 19_399_999].
+        let seg_inner_min = 600_001;
+        let seg_inner_max = 20_000_000 - 600_001;
+        for seg in [
+            Segment::new(
+                Point::nm(seg_inner_min, 5_000_000),
+                Point::nm(seg_inner_min, 10_000_000),
+            ),
+            Segment::new(
+                Point::nm(seg_inner_max, 5_000_000),
+                Point::nm(seg_inner_max, 10_000_000),
+            ),
+            Segment::new(
+                Point::nm(5_000_000, seg_inner_min),
+                Point::nm(10_000_000, seg_inner_min),
+            ),
+            Segment::new(
+                Point::nm(5_000_000, seg_inner_max),
+                Point::nm(10_000_000, seg_inner_max),
+            ),
+        ] {
+            let mut c = NarrowphaseCounters::default();
+            assert_eq!(
+                check_segment_static_counted(&idx, seg, Nm::from_um(200), 0, n1, &mut c),
+                Ok(())
+            );
+            assert_eq!(c.dist_calls, 0);
+        }
+
+        // Violate each of the 4 rectangular edges individually by 1 nm.
+        for seg in [
+            Segment::new(
+                Point::nm(599_999, 5_000_000),
+                Point::nm(599_999, 10_000_000),
+            ),
+            Segment::new(
+                Point::nm(19_400_001, 5_000_000),
+                Point::nm(19_400_001, 10_000_000),
+            ),
+            Segment::new(
+                Point::nm(5_000_000, 599_999),
+                Point::nm(10_000_000, 599_999),
+            ),
+            Segment::new(
+                Point::nm(5_000_000, 19_400_001),
+                Point::nm(10_000_000, 19_400_001),
+            ),
+        ] {
+            let mut c = NarrowphaseCounters::default();
+            assert_eq!(
+                check_segment_static_counted(&idx, seg, Nm::from_um(200), 0, n1, &mut c),
+                Err(StaticBlocker::BoardEdge)
+            );
+            assert_eq!(c.dist_calls, 1);
+        }
+
+        // Odd segment width = 200_001 nm -> half_w_ceil = 100_001, edge_req_ceil = 600_002.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(
+                    Point::nm(600_001, 5_000_000),
+                    Point::nm(600_001, 10_000_000)
+                ),
+                Nm(200_001),
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 1);
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(
+                    Point::nm(600_002, 5_000_000),
+                    Point::nm(600_002, 10_000_000)
+                ),
+                Nm(200_001),
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 0);
+
+        // Via diameter = 600_000 nm -> via_radius_ceil = 300_000, edge_req_ceil = 800_001.
+        let via_inner_min = 800_001;
+        let via_inner_max = 20_000_000 - 800_001;
+        for pos in [
+            Point::nm(via_inner_min, 10_000_000),
+            Point::nm(via_inner_max, 10_000_000),
+            Point::nm(10_000_000, via_inner_min),
+            Point::nm(10_000_000, via_inner_max),
+        ] {
+            let mut c = NarrowphaseCounters::default();
+            assert_eq!(
+                check_via_static_counted(
+                    &idx,
+                    pos,
+                    Nm::from_um(600),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                    &mut c
+                ),
+                Ok(())
+            );
+            assert_eq!(c.dist_calls, 0);
+        }
+
+        // Via at exact legal boundary x = 800_000 triggers exact check and passes.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::nm(800_000, 10_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 1);
+
+        // Violate each of the 4 rectangular edges individually for a via.
+        for pos in [
+            Point::nm(799_999, 10_000_000),
+            Point::nm(19_200_001, 10_000_000),
+            Point::nm(10_000_000, 799_999),
+            Point::nm(10_000_000, 19_200_001),
+        ] {
+            let mut c = NarrowphaseCounters::default();
+            assert_eq!(
+                check_via_static_counted(
+                    &idx,
+                    pos,
+                    Nm::from_um(600),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                    &mut c
+                ),
+                Err(StaticBlocker::BoardEdge)
+            );
+            assert_eq!(c.dist_calls, 1);
+            assert!(!is_via_statically_legal(
+                &idx,
+                pos,
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ));
+        }
+
+        // Odd via diameter = 600_001 nm -> via_radius_ceil = 300_001, edge_req_ceil = 800_002.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::nm(800_001, 10_000_000),
+                Nm(600_001),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 1);
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::nm(800_002, 10_000_000),
+                Nm(600_001),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 0);
+    }
+
+    #[test]
+    fn cutout_and_keepout_boundaries_and_counters() {
+        // Cutout counters for segment and via.
+        let mut b =
+            Board::builder("cutout_cnt", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let n1 = b.add_net("N1");
+        b.add_cutout(Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0)));
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(6.0, 12.6), Point::mm(14.0, 12.6)),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 1,
+                dist_calls: 1,
+            }
+        );
+
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::mm(10.0, 12.8),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 1,
+                dist_calls: 1,
+            }
+        );
+
+        // Keepout boundaries and broadphase query expansion counters.
+        let mut kb =
+            Board::builder("ko_cnt", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let kn1 = kb.add_net("N1");
+        kb.add_keepout_with_restrictions(
+            "track_ko",
+            Rect::from_mm(4.0, 4.0, 6.0, 6.0),
+            LayerSet::Single(LayerId(0)),
+            KeepoutRestrictions {
+                tracks: true,
+                vias: false,
+                copper_pours: false,
+            },
+        );
+        kb.add_keepout_with_restrictions(
+            "via_ko",
+            Rect::from_mm(10.0, 10.0, 12.0, 12.0),
+            LayerSet::Single(LayerId(1)),
+            KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        let kboard = kb.build();
+        let kidx = StaticIndex::build(&kboard, &RouteSeed::default()).expect("static index");
+
+        // Segment exact boundary at y = 6.1 mm (keepout max_y 6.0 + half_w 0.1): legal.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &kidx,
+                Segment::new(
+                    Point::nm(4_000_000, 6_100_000),
+                    Point::nm(6_000_000, 6_100_000)
+                ),
+                Nm::from_um(200),
+                0,
+                kn1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 1,
+                dist_calls: 1,
+            }
+        );
+
+        // 1 nm past exact boundary (y = 6_100_001) still intersects broadphase query (half_w_ceil + 1).
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &kidx,
+                Segment::new(
+                    Point::nm(4_000_000, 6_100_001),
+                    Point::nm(6_000_000, 6_100_001)
+                ),
+                Nm::from_um(200),
+                0,
+                kn1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 1);
+
+        // Via exact boundary at x = 12.3 mm (keepout max_x 12.0 + via_radius 0.3): legal.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &kidx,
+                Point::nm(12_300_000, 11_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                1,
+                1,
+                kn1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 1,
+                dist_calls: 1,
+            }
+        );
+
+        // 1 nm past exact boundary (x = 12_300_001) still intersects broadphase query (via_radius_ceil + 1).
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &kidx,
+                Point::nm(12_300_001, 11_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                1,
+                1,
+                kn1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 1);
+    }
+
+    #[test]
+    fn pad_drill_and_via_in_pad_boundaries_and_counters() {
+        let mut b =
+            Board::builder("pads_drills", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        // Pad 0: foreign circular SMD pad at (10, 10) mm, radius 0.5 mm.
+        b.add_smd_circle_pad(
+            "P0",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n2),
+        );
+        // Pad 1: same-net rectangular SMD pad at (5, 5) mm, 1.0 x 1.0 mm ([4.5..5.5]).
+        b.add_smd_rect_pad(
+            "P1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n1),
+        );
+        // Pad 2: same-net THT pad at (15, 5) mm, outer 1.6 mm, drill 0.8 mm (drill max_x = 15.4 mm).
+        b.add_tht_pad(
+            "P2",
+            Point::mm(15.0, 5.0),
+            Nm::from_mm(1.6),
+            Nm::from_mm(0.8),
+            Some(n1),
+        );
+        // Pad 3: foreign THT pad at (15, 15) mm, outer 1.6 mm, drill 0.8 mm.
+        b.add_tht_pad(
+            "P3",
+            Point::mm(15.0, 15.0),
+            Nm::from_mm(1.6),
+            Nm::from_mm(0.8),
+            Some(n2),
+        );
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+
+        // Segment vs foreign pad counters.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(8.0, 10.8), Point::mm(12.0, 10.8)),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 1,
+                dist_calls: 1,
+            }
+        );
+
+        // Via vs foreign SMD pad: exact boundary x = 10.0 + 0.5 + 0.3 + 0.2 = 11.0 mm.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::mm(11.0, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 2, // drill_tree + pad_tree[0]
+                dist_calls: 1,
+            }
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::nm(11_000_000 - 1, 10_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1
+            ),
+            Err(StaticBlocker::Pad(0))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(11.5, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1
+            ),
+            Ok(())
+        );
+
+        // Via vs same-net SMD via-in-pad: exact boundary x = 5.5 + 0.3 = 5.8 mm.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::mm(5.8, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 1);
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::nm(5_800_000 - 1, 5_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1
+            ),
+            Err(StaticBlocker::ViaInPad(1))
+        );
+
+        // Via with odd drill = 300_001 nm -> via_drill_radius_ceil = 150_001, q_drill expands by 150_002.
+        // Same-net THT Pad 2 has drill max_x = 15_400_000 and is skipped in pad_tree, so dist_calls
+        // comes purely from drill_tree.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::nm(15_400_000 + 150_002, 5_000_000),
+                Nm::from_um(600),
+                Nm(300_001),
+                0,
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 2,
+                dist_calls: 1,
+            }
+        );
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::nm(15_400_000 + 150_003, 5_000_000),
+                Nm::from_um(600),
+                Nm(300_001),
+                0,
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 0);
+
+        // has_same_net_tht_pad: exact center vs off-center vs foreign THT.
+        assert!(has_same_net_tht_pad(&idx, Point::mm(15.0, 5.0), n1));
+        assert!(!has_same_net_tht_pad(&idx, Point::mm(15.1, 5.0), n1));
+        assert!(!has_same_net_tht_pad(&idx, Point::mm(15.0, 15.0), n1));
+    }
+
+    #[test]
+    fn locked_tracks_vias_and_zones_boundaries_and_counters() {
+        let mut b = Board::builder("locked_bounds", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .layers(4)
+            .rules(test_rules());
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        let board = b.build();
+
+        let seed = RouteSeed {
+            locked_tracks: vec![Track {
+                net: n2,
+                layer: LayerId(0),
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(8.0, 5.0),
+                width: Nm::from_um(200),
+            }],
+            locked_vias: vec![
+                // Interior-span foreign buried via on layers 1..=2.
+                Via {
+                    net: n2,
+                    position: Point::mm(12.0, 5.0),
+                    diameter: Nm::from_um(600),
+                    drill: Nm::from_um(300),
+                    start_layer: LayerId(1),
+                    end_layer: LayerId(2),
+                },
+                // Interior-span same-net buried via on layers 1..=2.
+                Via {
+                    net: n1,
+                    position: Point::mm(16.0, 5.0),
+                    diameter: Nm::from_um(600),
+                    drill: Nm::from_um(300),
+                    start_layer: LayerId(1),
+                    end_layer: LayerId(2),
+                },
+            ],
+            ..Default::default()
+        };
+        let locked_zones = vec![FilledZone {
+            net: n2,
+            layer: LayerId(0),
+            clearance: Some(Nm::from_um(200)),
+            kind: FilledZoneKind::Pour,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                3.0, 12.0, 7.0, 16.0,
+            )))],
+        }];
+        let idx = StaticIndex::build_with_zones(&board, &seed, &locked_zones)
+            .expect("static index with zones");
+
+        // 1. Segment vs foreign locked track (y = 5.0, width 0.2 -> boundary y = 5.4 mm).
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(3.0, 5.4), Point::mm(7.0, 5.4)),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 3, // lt + lv + lz
+                dist_calls: 1,
+            }
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(
+                    Point::nm(3_000_000, 5_400_000 - 1),
+                    Point::nm(7_000_000, 5_400_000 - 1)
+                ),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::LockedTrack(0))
+        );
+
+        // 2. Segment vs foreign buried locked via (span 1..=2, pos (12, 5), boundary y = 5.6 mm).
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(11.0, 5.0), Point::mm(13.0, 5.0)),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(11.0, 5.0), Point::mm(13.0, 5.0)),
+                Nm::from_um(200),
+                3,
+                n1
+            ),
+            Ok(())
+        );
+        // Same-net segment on spanned layer 1 is allowed without distance check.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(11.0, 5.0), Point::mm(13.0, 5.0)),
+                Nm::from_um(200),
+                1,
+                n2,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 0);
+        // Foreign segment on spanned layer 1 at exact boundary y = 5.6 mm vs 1 nm closer.
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(11.0, 5.6), Point::mm(13.0, 5.6)),
+                Nm::from_um(200),
+                1,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 1, // lv_tree only on layer 1
+                dist_calls: 1,
+            }
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(
+                    Point::nm(11_000_000, 5_600_000 - 1),
+                    Point::nm(13_000_000, 5_600_000 - 1)
+                ),
+                Nm::from_um(200),
+                1,
+                n1
+            ),
+            Err(StaticBlocker::LockedVia(0))
+        );
+
+        // 3. Segment vs foreign locked zone ([3..7] x [12..16], clearance 0.2, boundary y = 16.3 mm).
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(Point::mm(4.0, 16.3), Point::mm(6.0, 16.3)),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 3,
+                dist_calls: 1,
+            }
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(
+                    Point::nm(4_000_000, 16_300_000 - 1),
+                    Point::nm(6_000_000, 16_300_000 - 1)
+                ),
+                Nm::from_um(200),
+                0,
+                n1
+            ),
+            Err(StaticBlocker::LockedZone(0))
+        );
+        // Zero-width segment inside zone clearance still rejected (threshold = req + 0, not req * 0).
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(4.0, 16.1), Point::mm(6.0, 16.1)),
+                Nm::ZERO,
+                0,
+                n1
+            ),
+            Err(StaticBlocker::LockedZone(0))
+        );
+
+        // 4. Via vs locked track (y = 5.0, width 0.2, via radius 0.3, clr 0.2 -> boundary y = 5.6 mm).
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::mm(5.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n2,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(c.dist_calls, 0);
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::mm(5.0, 5.6),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 3,
+                dist_calls: 1,
+            }
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::nm(5_000_000, 5_600_000 - 1),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1
+            ),
+            Err(StaticBlocker::LockedTrack(0))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(5.0, 5.8),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1
+            ),
+            Ok(())
+        );
+
+        // 5. Via vs locked vias (span overlap boundaries, drill boundary, foreign copper boundary).
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(12.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(12.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::DrillOverlapLockedVia(0))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(12.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                2,
+                3,
+                n1
+            ),
+            Err(StaticBlocker::DrillOverlapLockedVia(0))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(12.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                3,
+                3,
+                n1
+            ),
+            Ok(())
+        );
+        // Same-net locked via 1 at (16, 5): exact drill boundary at x = 16.3 mm (0.15 + 0.15).
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::mm(16.3, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                1,
+                1,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 1,
+                dist_calls: 1,
+            }
+        );
+        // Foreign locked via 0 at (12, 5): exact copper boundary at x = 12.8 mm (0.3 + 0.3 + 0.2).
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(12.8, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                1,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::nm(12_800_000 - 1, 5_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                1,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::LockedVia(0))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(12.9, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                1,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+
+        // 6. Via vs foreign locked zone (boundary y = 16.0 + 0.2 + 0.3 = 16.5 mm).
+        let mut c = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::mm(5.0, 16.5),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1,
+                &mut c
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            c,
+            NarrowphaseCounters {
+                aabb_queries: 3,
+                dist_calls: 1,
+            }
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::nm(5_000_000, 16_500_000 - 1),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1
+            ),
+            Err(StaticBlocker::LockedZone(0))
+        );
+        // Zero-diameter via inside zone clearance still rejected (threshold = req + 0, not req * 0).
+        assert_eq!(
+            check_via_static(&idx, Point::mm(5.0, 16.1), Nm::ZERO, Nm::ZERO, 0, 0, n1),
+            Err(StaticBlocker::LockedZone(0))
+        );
+    }
 }

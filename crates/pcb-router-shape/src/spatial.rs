@@ -1201,4 +1201,270 @@ mod tests {
         };
         assert!(StaticIndex::build(&board, &bad_seed).is_err());
     }
+
+    #[test]
+    fn dyn_track_and_via_accessors_liveness_and_span_predicates() {
+        let outline = Rect::from_mm(0.0, 0.0, 12.0, 9.0);
+        let mut grid = CoarseBinGrid::with_default_bin_size(outline, 4);
+        assert_eq!(grid.layer_count(), 4);
+        assert_eq!(grid.grid_dims(), (4, 3));
+
+        // Odd width / diameter verify ceiling-half rounding and monotonic max tracking.
+        let seg = Segment::new(Point::mm(1.0, 1.0), Point::mm(2.0, 1.0));
+        let tid = grid.insert_track(seg, Nm(251), 1, NetId(1));
+        assert_eq!(grid.max_track_half_w_nm(), 126);
+        let track = grid.track(tid).expect("live track should be retrievable");
+        assert!(track.is_alive());
+        assert_eq!(track.bbox, seg.bbox().expand(Nm(126)));
+
+        let vid = grid.insert_via(Point::mm(1.5, 1.5), Nm(601), Nm(300), 1, 2, NetId(2));
+        assert_eq!(grid.max_via_radius_nm(), 301);
+        let via = grid.via(vid).expect("live via should be retrievable");
+        assert!(via.is_alive());
+
+        // Via span [1, 2] boundary checks.
+        assert!(!via.spans_layer(0));
+        assert!(via.spans_layer(1));
+        assert!(via.spans_layer(2));
+        assert!(!via.spans_layer(3));
+
+        assert!(!via.spans_overlap(0, 0));
+        assert!(via.spans_overlap(0, 1));
+        assert!(via.spans_overlap(1, 2));
+        assert!(via.spans_overlap(2, 3));
+        assert!(!via.spans_overlap(3, 3));
+
+        assert!(grid.remove_track(tid));
+        assert!(grid.track(tid).is_none());
+        assert!(!grid.tracks[tid.0 as usize].is_alive());
+
+        assert!(grid.remove_via(vid));
+        assert!(grid.via(vid).is_none());
+        assert!(!grid.vias[vid.0 as usize].is_alive());
+    }
+
+    #[test]
+    fn coarse_bin_grid_targeted_queries_disjoint_filtering_and_shared_bin_removal() {
+        // Non-square 4x3 bin grid across 3 layers so layer_off and row_off strides are distinct.
+        let outline = Rect::from_mm(0.0, 0.0, 12.0, 9.0);
+        let mut grid = CoarseBinGrid::with_default_bin_size(outline, 3);
+        assert_eq!(grid.grid_dims(), (4, 3));
+
+        // Track and via strictly inside bin (2, 2) => x in [6..9 mm], y in [6..9 mm].
+        let tid_l1 = grid.insert_track(
+            Segment::new(Point::mm(7.0, 7.0), Point::mm(8.0, 7.0)),
+            Nm::from_um(200),
+            1,
+            NetId(1),
+        );
+        let vid_b22 = grid.insert_via(
+            Point::mm(7.5, 7.5),
+            Nm::from_um(400),
+            Nm::from_um(200),
+            0,
+            2,
+            NetId(1),
+        );
+
+        let bin22_rect = Rect::from_mm(6.5, 6.5, 8.5, 8.5);
+        let mut hits_t = Vec::new();
+        grid.query_tracks(1, bin22_rect, |id, _| hits_t.push(id));
+        assert_eq!(hits_t, vec![tid_l1]);
+
+        let mut hits_v = Vec::new();
+        grid.query_vias(bin22_rect, |id, _| hits_v.push(id));
+        assert_eq!(hits_v, vec![vid_b22]);
+
+        // Two tracks and two vias sharing bin (0, 0); verify disjoint bbox filtering and
+        // exact slot removal (removing the first must leave the second intact).
+        let t1 = grid.insert_track(
+            Segment::new(Point::mm(0.4, 0.4), Point::mm(0.8, 0.4)),
+            Nm::from_um(200),
+            0,
+            NetId(1),
+        );
+        let t2 = grid.insert_track(
+            Segment::new(Point::mm(0.4, 1.0), Point::mm(0.8, 1.0)),
+            Nm::from_um(200),
+            0,
+            NetId(2),
+        );
+        let v1 = grid.insert_via(
+            Point::mm(0.5, 0.5),
+            Nm::from_um(400),
+            Nm::from_um(200),
+            0,
+            1,
+            NetId(1),
+        );
+        let v2 = grid.insert_via(
+            Point::mm(0.5, 1.2),
+            Nm::from_um(400),
+            Nm::from_um(200),
+            0,
+            1,
+            NetId(2),
+        );
+
+        // Query inside bin (0, 0) but disjoint from all item bboxes in that bin.
+        let disjoint_in_bin00 = Rect::from_mm(2.0, 2.0, 2.5, 2.5);
+        hits_t.clear();
+        grid.query_tracks(0, disjoint_in_bin00, |id, _| hits_t.push(id));
+        assert!(hits_t.is_empty());
+
+        hits_v.clear();
+        grid.query_vias(disjoint_in_bin00, |id, _| hits_v.push(id));
+        assert!(hits_v.is_empty());
+
+        // Remove first item in bin (0, 0); second item must remain queryable.
+        assert!(grid.remove_track(t1));
+        hits_t.clear();
+        grid.query_tracks(0, Rect::from_mm(0.0, 0.0, 2.9, 2.9), |id, _| {
+            hits_t.push(id);
+        });
+        assert_eq!(hits_t, vec![t2]);
+
+        assert!(grid.remove_via(v1));
+        hits_v.clear();
+        grid.query_vias(Rect::from_mm(0.0, 0.0, 2.9, 2.9), |id, _| hits_v.push(id));
+        assert_eq!(hits_v, vec![v2]);
+    }
+
+    #[test]
+    fn coarse_bin_grid_history_bounds_and_non_zero_layer_indexing() {
+        // 4 layers x 4x4 bins = 64 bits (1 word), so any single out-of-bounds coordinate
+        // either panics or aliases a distinct in-bounds bit.
+        let outline = Rect::from_mm(0.0, 0.0, 12.0, 12.0);
+        let mut grid = CoarseBinGrid::with_default_bin_size(outline, 4);
+        assert_eq!(grid.grid_dims(), (4, 4));
+
+        // Out-of-bounds marks must be ignored without panicking or aliasing adjacent bins.
+        grid.mark_bin_history(4, 0, 0);
+        grid.mark_bin_history(0, 4, 0); // would alias (0, 0, 1)
+        grid.mark_bin_history(0, 0, 4); // would alias (1, 0, 0)
+        assert!(!grid.bin_has_history(0, 0, 1));
+        assert!(!grid.bin_has_history(1, 0, 0));
+
+        // Mark the aliased in-bounds bins, then verify out-of-bounds reads return false.
+        grid.mark_bin_history(0, 0, 1);
+        grid.mark_bin_history(1, 0, 0);
+        assert!(!grid.bin_has_history(4, 0, 0));
+        assert!(!grid.bin_has_history(0, 4, 0));
+        assert!(!grid.bin_has_history(0, 0, 4));
+
+        // Non-square 4x3 grid across 3 layers: verify layer_idx > 0 indexing for
+        // mark_bin_history and rect_has_history.
+        let rect_outline = Rect::from_mm(0.0, 0.0, 12.0, 9.0);
+        let mut grid2 = CoarseBinGrid::with_default_bin_size(rect_outline, 3);
+        grid2.mark_bin_history(1, 2, 1);
+        assert!(grid2.bin_has_history(1, 2, 1));
+        assert!(!grid2.bin_has_history(0, 2, 1));
+        assert!(!grid2.bin_has_history(2, 2, 1));
+
+        let bin21_rect = Rect::from_mm(6.5, 3.5, 8.5, 5.5);
+        assert!(grid2.rect_has_history(1, bin21_rect));
+        assert!(!grid2.rect_has_history(0, bin21_rect));
+    }
+
+    #[test]
+    fn static_index_seed_ripup_policy_drills_outline_poly_and_odd_track_width() {
+        let outline_poly = pcb_core::Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 15.0),
+            Point::mm(0.0, 20.0),
+        ]);
+        let mut b = Board::builder("static_seed_policy", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .outline_polygon(outline_poly);
+        let n1 = b.add_net("SIG1");
+        let n2 = b.add_net("SIG2");
+        b.add_tht_pad(
+            "J1.1",
+            Point::mm(3.0, 3.0),
+            Nm::from_mm(1.6),
+            Nm::from_um(800),
+            Some(n1),
+        );
+        let board = b.build();
+
+        let track_n1 = pcb_core::Track {
+            net: n1,
+            layer: pcb_core::LayerId(0),
+            start: Point::mm(5.0, 5.0),
+            end: Point::mm(5.0, 6.0),
+            width: Nm(251), // half_w = ceil(251 / 2) = 126 nm
+        };
+        let track_n2 = pcb_core::Track {
+            net: n2,
+            layer: pcb_core::LayerId(0),
+            start: Point::mm(10.0, 5.0),
+            end: Point::mm(10.0, 6.0),
+            width: Nm::from_um(200),
+        };
+        let via_n1 = pcb_core::Via {
+            net: n1,
+            position: Point::mm(7.0, 7.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: pcb_core::LayerId(0),
+            end_layer: pcb_core::LayerId(1),
+        };
+        let via_n2 = pcb_core::Via {
+            net: n2,
+            position: Point::mm(12.0, 7.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(250),
+            start_layer: pcb_core::LayerId(0),
+            end_layer: pcb_core::LayerId(1),
+        };
+
+        // Case A: allow_ripup = false, skip_nets empty -> all existing tracks/vias become locked.
+        let seed_no_ripup = RouteSeed {
+            existing_tracks: vec![track_n1.clone()],
+            existing_vias: vec![via_n1.clone()],
+            allow_ripup: false,
+            ..Default::default()
+        };
+        let idx_a = StaticIndex::build(&board, &seed_no_ripup).expect("valid index A");
+        assert!(idx_a.outline_poly().is_some());
+        assert_eq!(idx_a.max_pad_drill_nm(), 800_000);
+        assert_eq!(idx_a.max_locked_via_drill_nm(), 300_000);
+        assert_eq!(idx_a.locked_tracks().len(), 1);
+        assert_eq!(idx_a.locked_vias().len(), 1);
+
+        // Verify exact odd-width ceiling half-width (126 nm) in locked_track_trees[0].
+        let mut hits = Vec::new();
+        idx_a.locked_track_trees()[0].query(
+            Rect::new(
+                Point::nm(5_000_126, 5_000_000),
+                Point::nm(5_000_200, 6_000_000),
+            ),
+            |i| hits.push(i),
+        );
+        assert_eq!(hits, vec![0]);
+
+        hits.clear();
+        idx_a.locked_track_trees()[0].query(
+            Rect::new(
+                Point::nm(5_000_127, 5_000_000),
+                Point::nm(5_000_200, 6_000_000),
+            ),
+            |i| hits.push(i),
+        );
+        assert!(hits.is_empty());
+
+        // Case B: allow_ripup = true, skip_nets = [n1] -> only skipped net enters static index.
+        let seed_skip_n1 = RouteSeed {
+            existing_tracks: vec![track_n1, track_n2],
+            existing_vias: vec![via_n1, via_n2],
+            allow_ripup: true,
+            skip_nets: vec![n1],
+            ..Default::default()
+        };
+        let idx_b = StaticIndex::build(&board, &seed_skip_n1).expect("valid index B");
+        assert_eq!(idx_b.locked_tracks().len(), 1);
+        assert_eq!(idx_b.locked_tracks()[0].track.net, n1);
+        assert_eq!(idx_b.locked_vias().len(), 1);
+        assert_eq!(idx_b.locked_vias()[0].via.net, n1);
+    }
 }
