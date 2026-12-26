@@ -425,47 +425,6 @@ fn build_gallery_html(router_name: &str, outcomes: &[ScenarioOutcome]) -> String
     html
 }
 
-/// Deliberately naive straight-line router useful as a baseline reference and
-/// for verifying that DRC violations and diagnostic SVGs are emitted cleanly.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct NaiveStraightRouter;
-
-impl Router for NaiveStraightRouter {
-    fn name(&self) -> &str {
-        "naive-straight"
-    }
-
-    fn route(&self, board: &pcb_core::Board) -> Result<RouteOutput, pcb_core::RouteError> {
-        board.validate()?;
-        let top_layer = board
-            .top_layer()
-            .expect("validated board has at least one copper layer");
-        let mut sol = RoutingSolution::new();
-        for net in &board.nets {
-            let pads: Vec<_> = board.pads_on_net(net.id).collect();
-            for pair in pads.windows(2) {
-                sol.tracks.push(pcb_core::Track {
-                    net: net.id,
-                    layer: top_layer,
-                    start: pair[0].position,
-                    end: pair[1].position,
-                    width: board.effective_trace_width(net.id),
-                });
-            }
-        }
-        Ok(RouteOutput {
-            solution: sol,
-            stats: RouteStats {
-                elapsed_ms: 0.01,
-                iterations: 1,
-                estimated_heap_bytes: None,
-                notes: vec!["straight-line baseline".into()],
-            },
-            debug: Default::default(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,10 +432,51 @@ mod tests {
     use pcb_drc::ViolationKind;
     use pcb_io::{KicadMetadata, RuleSource};
 
+    /// Minimal straight-line stub router for exercising harness runners, SVG
+    /// emission, and DRC failure reporting in unit tests.
+    #[derive(Copy, Clone, Debug, Default)]
+    struct StubRouter;
+
+    impl Router for StubRouter {
+        fn name(&self) -> &str {
+            "stub-router"
+        }
+
+        fn route(&self, board: &pcb_core::Board) -> Result<RouteOutput, pcb_core::RouteError> {
+            board.validate()?;
+            let top_layer = board
+                .top_layer()
+                .expect("validated board has at least one copper layer");
+            let mut sol = RoutingSolution::new();
+            for net in &board.nets {
+                let pads: Vec<_> = board.pads_on_net(net.id).collect();
+                for pair in pads.windows(2) {
+                    sol.tracks.push(pcb_core::Track {
+                        net: net.id,
+                        layer: top_layer,
+                        start: pair[0].position,
+                        end: pair[1].position,
+                        width: board.effective_trace_width(net.id),
+                    });
+                }
+            }
+            Ok(RouteOutput {
+                solution: sol,
+                stats: RouteStats {
+                    elapsed_ms: 0.01,
+                    iterations: 1,
+                    estimated_heap_bytes: None,
+                    notes: vec!["stub".into()],
+                },
+                debug: Default::default(),
+            })
+        }
+    }
+
     #[test]
-    fn harness_verifies_naive_router_and_writes_svg_gallery() {
+    fn harness_verifies_stub_router_and_writes_svg_gallery() {
         let report = run_suite(
-            &NaiveStraightRouter,
+            &StubRouter,
             &scenarios::all_scenarios(),
             &HarnessConfig::default(),
         );
@@ -613,7 +613,7 @@ mod tests {
             write_reference_svgs: false,
             jobs: None,
         };
-        let out_skip = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_skip);
+        let out_skip = run_kicad_fixture(&StubRouter, &fixture, &cfg_skip);
         assert!(out_skip.svg_path.as_ref().unwrap().exists());
         assert!(out_skip.reference_svg_path.is_none());
         assert!(!ref_svg.exists());
@@ -626,7 +626,7 @@ mod tests {
         // Existing reference SVG is not overwritten when write_reference_svgs = false.
         fs::create_dir_all(ref_svg.parent().unwrap()).unwrap();
         fs::write(&ref_svg, "<!-- sentinel -->").unwrap();
-        let out_keep = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_skip);
+        let out_keep = run_kicad_fixture(&StubRouter, &fixture, &cfg_skip);
         assert!(out_keep.reference_svg_path.is_none());
         assert_eq!(fs::read_to_string(&ref_svg).unwrap(), "<!-- sentinel -->");
 
@@ -636,7 +636,7 @@ mod tests {
             ..HarnessConfig::default()
         };
         assert!(cfg_write.write_reference_svgs);
-        let out_write = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg_write);
+        let out_write = run_kicad_fixture(&StubRouter, &fixture, &cfg_write);
         assert_eq!(out_write.reference_svg_path.as_ref(), Some(&ref_svg));
         let written = fs::read_to_string(&ref_svg).unwrap();
         assert!(written.contains("<svg"));
@@ -703,7 +703,7 @@ mod tests {
             write_reference_svgs: false,
             jobs: None,
         };
-        let mut outcome = run_kicad_fixture(&NaiveStraightRouter, &fixture, &cfg);
+        let mut outcome = run_kicad_fixture(&StubRouter, &fixture, &cfg);
         outcome.drc_elapsed_ms = 2.34;
         outcome.reference_drc_elapsed_ms = 4.56;
         outcome.stats.estimated_heap_bytes = Some(58_930_000);
@@ -905,43 +905,6 @@ mod tests {
         assert_eq!(
             explicit.board.rules.min_via_annular_ring,
             Some(Nm::from_mm(0.1))
-        );
-    }
-
-    #[test]
-    fn naive_straight_router_uses_board_top_layer() {
-        let mut b = Board::builder("custom_top", Rect::from_mm(0.0, 0.0, 20.0, 10.0))
-            .custom_layers(vec![
-                pcb_core::Layer::new(LayerId(1), "F.Cu"),
-                pcb_core::Layer::new(LayerId(3), "B.Cu"),
-            ]);
-        let n1 = b.add_net("N1");
-        b.add_smd_circle_pad(
-            "P1",
-            Point::mm(4.0, 5.0),
-            Nm::from_mm(1.0),
-            LayerId(1),
-            Some(n1),
-        );
-        b.add_smd_circle_pad(
-            "P2",
-            Point::mm(16.0, 5.0),
-            Nm::from_mm(1.0),
-            LayerId(1),
-            Some(n1),
-        );
-        let board = b.build();
-        assert_eq!(board.top_layer(), Some(LayerId(1)));
-
-        let out = NaiveStraightRouter.route(&board).unwrap();
-        assert_eq!(out.solution.tracks.len(), 1);
-        assert_eq!(out.solution.tracks[0].layer, LayerId(1));
-
-        let report = check_drc(&board, &out.solution);
-        assert!(
-            report.is_clean(),
-            "expected clean DRC on custom stackup, got: {:?}",
-            report.violations
         );
     }
 
@@ -1267,7 +1230,7 @@ mod tests {
                 if let Some(barrier) = &self.barrier {
                     barrier.wait();
                 }
-                NaiveStraightRouter.route(board)
+                StubRouter.route(board)
             }
         }
 
@@ -1374,7 +1337,7 @@ mod tests {
             }
 
             fn route(&self, board: &Board) -> Result<RouteOutput, pcb_core::RouteError> {
-                let mut out = NaiveStraightRouter.route(board)?;
+                let mut out = StubRouter.route(board)?;
                 out.stats.elapsed_ms = self.elapsed_ms;
                 Ok(out)
             }
