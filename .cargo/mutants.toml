@@ -23,11 +23,14 @@ exclude_re = [
     "in GridEngine<'a>::build_debug_overlay$",
 ]
 
-# Skip only the disk-heavy 10-fixture KiCad tests while keeping all unit tests,
-# doc-tests, and fast canonical/poured scenarios active.
+# Skip the disk-heavy 10-fixture KiCad tests and redundant suite wrappers
+# (whose coverage is duplicated by fast unit/individual scenario tests) while
+# keeping all unit tests, doc-tests, and canonical/poured scenarios active.
 additional_cargo_test_args = [
     "--",
     "--skip", "grid_router_evaluates_kicad_fixtures",
     "--skip", "parses_all_workspace_kicad_fixtures",
+    "--skip", "all_ten_kicad_fixtures_have_expected_layer_roles_zone_rules_and_pad_overrides",
     "--skip", "all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline",
+    "--skip", "assert_pour_suite_clean_passes_all_six_scenarios",
 ]
