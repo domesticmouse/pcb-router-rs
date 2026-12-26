@@ -3,7 +3,10 @@ use std::path::Path;
 
 use pcb_core::{LayerId, Nm, PadId, PadShape};
 use pcb_drc::check_drc;
-use pcb_io::{KicadError, KicadLoadOptions, RuleSource, load_kicad_pcb_file, parse_kicad_pcb_str};
+use pcb_io::{
+    KicadError, KicadLoadOptions, NetRuleOverride, RuleSource, load_kicad_pcb_file,
+    parse_kicad_pcb_str,
+};
 
 const SAMPLE_KICAD_8: &str = r#"(kicad_pcb
   (version 20240108)
@@ -1718,4 +1721,364 @@ fn all_ten_kicad_fixtures_have_expected_layer_roles_zone_rules_and_pad_overrides
             }
         }
     }
+}
+
+#[test]
+fn kicad_pro_named_netclass_track_width_clamped_up_to_board_min_trace_width() {
+    let pro = r#"{
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_track_width": 0.2
+                }
+            }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "track_width": 0.25,
+                    "clearance": 0.2
+                },
+                {
+                    "name": "Thin",
+                    "track_width": 0.12,
+                    "clearance": 0.15
+                }
+            ],
+            "netclass_assignments": {
+                "SIG1": "Thin"
+            }
+        }
+    }"#;
+
+    let loaded =
+        parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded.metadata.rule_source, RuleSource::KicadPro);
+    assert_eq!(loaded.board.rules.min_trace_width, Some(Nm::from_mm(0.2)));
+
+    let sig1 = loaded
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "SIG1")
+        .expect("SIG1 net");
+    assert_eq!(sig1.trace_width, Some(Nm::from_mm(0.2)));
+    assert_eq!(sig1.min_trace_width, None);
+    assert_eq!(sig1.clearance, Some(Nm::from_mm(0.15)));
+    assert_eq!(
+        loaded.board.effective_min_trace_width(sig1.id),
+        Nm::from_mm(0.2)
+    );
+    assert!(loaded.board.validate().is_ok());
+}
+
+#[test]
+fn per_net_rule_overrides_merge_field_by_field_and_respect_precedence() {
+    let pro = r#"{
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_track_width": 0.15
+                }
+            }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "track_width": 0.25,
+                    "clearance": 0.2
+                },
+                {
+                    "name": "Power",
+                    "track_width": 0.6,
+                    "clearance": 0.3
+                }
+            ],
+            "netclass_assignments": {
+                "GND": "Power"
+            }
+        }
+    }"#;
+
+    let mut opts = KicadLoadOptions::default();
+    assert!(opts.rules_override.is_empty());
+    assert!(NetRuleOverride::default().is_empty());
+    assert!(
+        !NetRuleOverride {
+            trace_width: Some(Nm::from_mm(0.3)),
+            ..NetRuleOverride::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !NetRuleOverride {
+            min_trace_width: Some(Nm::from_mm(0.2)),
+            ..NetRuleOverride::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !NetRuleOverride {
+            clearance: Some(Nm::from_mm(0.2)),
+            ..NetRuleOverride::default()
+        }
+        .is_empty()
+    );
+
+    // Override only trace_width on GND: clearance from .kicad_pro Power netclass is preserved.
+    opts.rules_override.nets.insert(
+        "GND".to_string(),
+        NetRuleOverride {
+            trace_width: Some(Nm::from_mm(0.8)),
+            ..NetRuleOverride::default()
+        },
+    );
+    assert!(!opts.rules_override.is_empty());
+
+    let loaded = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &opts).unwrap();
+    assert_eq!(loaded.metadata.rule_source, RuleSource::Override);
+    assert!(loaded.warnings.is_empty());
+
+    let gnd = loaded
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("GND net");
+    assert_eq!(gnd.trace_width, Some(Nm::from_mm(0.8)));
+    assert_eq!(gnd.min_trace_width, None);
+    assert_eq!(gnd.clearance, Some(Nm::from_mm(0.3)));
+
+    // Override only clearance on GND: trace_width from .kicad_pro Power netclass is preserved.
+    let mut clr_opts = KicadLoadOptions::default();
+    clr_opts.rules_override.nets.insert(
+        "GND".to_string(),
+        NetRuleOverride {
+            clearance: Some(Nm::from_mm(0.4)),
+            ..NetRuleOverride::default()
+        },
+    );
+    let loaded_clr = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &clr_opts).unwrap();
+    assert_eq!(loaded_clr.metadata.rule_source, RuleSource::Override);
+    let gnd_clr = loaded_clr
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("GND net");
+    assert_eq!(gnd_clr.trace_width, Some(Nm::from_mm(0.6)));
+    assert_eq!(gnd_clr.clearance, Some(Nm::from_mm(0.4)));
+
+    // Empty NetRuleOverride on a matching net does not promote RuleSource to Override.
+    let mut empty_net_opts = KicadLoadOptions::default();
+    empty_net_opts
+        .rules_override
+        .nets
+        .insert("GND".to_string(), NetRuleOverride::default());
+    let loaded_empty = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &empty_net_opts).unwrap();
+    assert_eq!(loaded_empty.metadata.rule_source, RuleSource::KicadPro);
+}
+
+#[test]
+fn per_net_rule_overrides_clamp_min_trace_width_and_target_width() {
+    let pro = r#"{
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_track_width": 0.2
+                }
+            }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "track_width": 0.25,
+                    "clearance": 0.2
+                },
+                {
+                    "name": "Power",
+                    "track_width": 0.3,
+                    "clearance": 0.25
+                }
+            ],
+            "netclass_assignments": {
+                "GND": "Power"
+            }
+        }
+    }"#;
+
+    // 1. min_trace_width override exceeding .kicad_pro net target raises net.trace_width;
+    //    trace_width override lowered below board min_trace_width lowers net.min_trace_width.
+    let mut opts = KicadLoadOptions::default();
+    opts.rules_override.nets.insert(
+        "GND".to_string(),
+        NetRuleOverride {
+            min_trace_width: Some(Nm::from_mm(0.4)),
+            ..NetRuleOverride::default()
+        },
+    );
+    opts.rules_override.nets.insert(
+        "SIG1".to_string(),
+        NetRuleOverride {
+            trace_width: Some(Nm::from_mm(0.12)),
+            ..NetRuleOverride::default()
+        },
+    );
+
+    let loaded = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &opts).unwrap();
+    assert!(loaded.board.validate().is_ok());
+
+    let gnd = loaded
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("GND net");
+    assert_eq!(gnd.min_trace_width, Some(Nm::from_mm(0.4)));
+    assert_eq!(gnd.trace_width, Some(Nm::from_mm(0.4)));
+    assert_eq!(
+        loaded.board.effective_min_trace_width(gnd.id),
+        Nm::from_mm(0.4)
+    );
+    assert_eq!(loaded.board.effective_trace_width(gnd.id), Nm::from_mm(0.4));
+
+    let sig1 = loaded
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "SIG1")
+        .expect("SIG1 net");
+    assert_eq!(sig1.trace_width, Some(Nm::from_mm(0.12)));
+    assert_eq!(sig1.min_trace_width, Some(Nm::from_mm(0.12)));
+    assert_eq!(
+        loaded.board.effective_min_trace_width(sig1.id),
+        Nm::from_mm(0.12)
+    );
+    assert_eq!(
+        loaded.board.effective_trace_width(sig1.id),
+        Nm::from_mm(0.12)
+    );
+
+    // 2. Both trace_width and min_trace_width set with min > target: target is raised to min.
+    let mut both_opts = KicadLoadOptions::default();
+    both_opts.rules_override.nets.insert(
+        "SIG1".to_string(),
+        NetRuleOverride {
+            trace_width: Some(Nm::from_mm(0.18)),
+            min_trace_width: Some(Nm::from_mm(0.32)),
+            clearance: None,
+        },
+    );
+    let loaded_both = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &both_opts).unwrap();
+    let sig1_both = loaded_both
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "SIG1")
+        .expect("SIG1 net");
+    assert_eq!(sig1_both.trace_width, Some(Nm::from_mm(0.32)));
+    assert_eq!(sig1_both.min_trace_width, Some(Nm::from_mm(0.32)));
+
+    // 3. min_trace_width alone on a net inheriting board rules.trace_width (0.25mm):
+    //    raises net.trace_width to match when min > board rules.trace_width.
+    let mut inherit_opts = KicadLoadOptions::default();
+    inherit_opts.rules_override.nets.insert(
+        "SIG1".to_string(),
+        NetRuleOverride {
+            min_trace_width: Some(Nm::from_mm(0.35)),
+            ..NetRuleOverride::default()
+        },
+    );
+    let loaded_inherit = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &inherit_opts).unwrap();
+    let sig1_inherit = loaded_inherit
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "SIG1")
+        .expect("SIG1 net");
+    assert_eq!(sig1_inherit.trace_width, Some(Nm::from_mm(0.35)));
+    assert_eq!(sig1_inherit.min_trace_width, Some(Nm::from_mm(0.35)));
+
+    // 4. Board-level min_trace_width override raises a narrower `.kicad_pro` named netclass target.
+    let mut board_floor_opts = KicadLoadOptions::default();
+    board_floor_opts.rules_override.min_trace_width = Some(Nm::from_mm(0.45));
+    let loaded_bf = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &board_floor_opts).unwrap();
+    let gnd_bf = loaded_bf
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("GND net");
+    assert_eq!(gnd_bf.trace_width, Some(Nm::from_mm(0.45)));
+    assert_eq!(gnd_bf.min_trace_width, None);
+    assert!(loaded_bf.board.validate().is_ok());
+}
+
+#[test]
+fn per_net_rule_override_warns_on_unknown_net() {
+    let mut opts = KicadLoadOptions::default();
+    opts.rules_override.nets.insert(
+        "NO_SUCH_NET".to_string(),
+        NetRuleOverride {
+            trace_width: Some(Nm::from_mm(0.5)),
+            ..NetRuleOverride::default()
+        },
+    );
+
+    let loaded = parse_kicad_pcb_str(SAMPLE_KICAD_8, None, &opts).unwrap();
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("NO_SUCH_NET") && w.to_lowercase().contains("unknown")),
+        "expected unknown net warning, got: {:?}",
+        loaded.warnings
+    );
+    // No matching net override and no board-level override => RuleSource is not Override.
+    assert_ne!(loaded.metadata.rule_source, RuleSource::Override);
+}
+
+#[test]
+fn load_kicad_pcb_file_warns_when_sibling_kicad_dru_exists() {
+    let tmp_dir = std::env::temp_dir().join(format!("pcb_io_dru_warn_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let pcb_path = tmp_dir.join("sample.kicad_pcb");
+    let dru_path = tmp_dir.join("sample.kicad_dru");
+    fs::write(&pcb_path, SAMPLE_KICAD_8).expect("write .kicad_pcb");
+
+    // Without sibling .kicad_dru: no .kicad_dru warning.
+    let loaded_no_dru =
+        load_kicad_pcb_file(&pcb_path, &KicadLoadOptions::default()).expect("load without dru");
+    assert!(
+        !loaded_no_dru
+            .warnings
+            .iter()
+            .any(|w| w.contains("kicad_dru")),
+        "unexpected .kicad_dru warning when absent: {:?}",
+        loaded_no_dru.warnings
+    );
+
+    // With sibling .kicad_dru: non-fatal ParseWarning noting custom rules were not applied.
+    fs::write(
+        &dru_path,
+        "(version 1)\n(rule \"custom\" (constraint track_width (min 0.3mm)))\n",
+    )
+    .expect("write .kicad_dru");
+    let loaded_with_dru =
+        load_kicad_pcb_file(&pcb_path, &KicadLoadOptions::default()).expect("load with dru");
+    assert!(
+        loaded_with_dru
+            .warnings
+            .iter()
+            .any(|w| w.contains(".kicad_dru") && w.to_lowercase().contains("not applied")),
+        "expected .kicad_dru warning, got: {:?}",
+        loaded_with_dru.warnings
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

@@ -256,6 +256,41 @@ pub(super) fn resolve_design_rules(
         rules.allow_blind_buried_vias = abb;
         has_override = true;
     }
+
+    // Ensure any `.kicad_pro` per-net targets remain >= an overridden board DRC floor.
+    if let Some(board_floor) = rules.min_trace_width {
+        for net in nets.iter_mut() {
+            if net.min_trace_width.is_none()
+                && let Some(w) = &mut net.trace_width
+            {
+                *w = (*w).max(board_floor);
+            }
+        }
+    }
+
+    // Per-net overrides merged field-by-field on top of `.kicad_pro` netclasses.
+    for (net_name, net_ov) in &overrides.nets {
+        let Some(net) = nets.iter_mut().find(|n| n.name == *net_name) else {
+            warnings.push(format!(
+                "per-net rule override references unknown net '{net_name}'"
+            ));
+            continue;
+        };
+        apply_net_target_and_floor(
+            net_ov.trace_width,
+            net_ov.min_trace_width,
+            rules.trace_width,
+            rules.min_trace_width,
+            &mut net.trace_width,
+            &mut net.min_trace_width,
+            &mut has_override,
+        );
+        if let Some(c) = net_ov.clearance {
+            net.clearance = Some(c);
+            has_override = true;
+        }
+    }
+
     if has_override {
         source = RuleSource::Override;
     }
@@ -303,6 +338,38 @@ fn apply_target_and_floor(
     if let Some(f) = floor_ov {
         *floor = Some(f);
         *target = (*target).max(f);
+        *has_override = true;
+    }
+}
+
+fn apply_net_target_and_floor(
+    target_ov: Option<Nm>,
+    floor_ov: Option<Nm>,
+    board_target: Nm,
+    board_floor: Option<Nm>,
+    net_target: &mut Option<Nm>,
+    net_floor: &mut Option<Nm>,
+    has_override: &mut bool,
+) {
+    if let Some(t) = target_ov {
+        *net_target = Some(t);
+        if floor_ov.is_none() {
+            if let Some(f) = *net_floor {
+                *net_floor = Some(f.min(t));
+            } else if let Some(bf) = board_floor
+                && t < bf
+            {
+                *net_floor = Some(t);
+            }
+        }
+        *has_override = true;
+    }
+    if let Some(f) = floor_ov {
+        *net_floor = Some(f);
+        let eff_target = net_target.unwrap_or(board_target);
+        if f > eff_target {
+            *net_target = Some(f);
+        }
         *has_override = true;
     }
 }
@@ -518,7 +585,7 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
                         eff_clr = cls.clearance;
                     }
                 }
-                net.trace_width = eff_tw;
+                net.trace_width = eff_tw.map(|w| rules.min_trace_width.map_or(w, |f| w.max(f)));
                 net.clearance = eff_clr;
                 applied = true;
             }
@@ -560,4 +627,67 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         }
     }
     p.iter().all(|&c| c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_net_target_and_floor_lowers_existing_net_floor_when_only_target_lowered() {
+        let mut net_target = Some(Nm::from_mm(0.5));
+        let mut net_floor = Some(Nm::from_mm(0.3));
+        let mut has_override = false;
+
+        apply_net_target_and_floor(
+            Some(Nm::from_mm(0.2)),
+            None,
+            Nm::from_mm(0.25),
+            Some(Nm::from_mm(0.15)),
+            &mut net_target,
+            &mut net_floor,
+            &mut has_override,
+        );
+
+        assert!(has_override);
+        assert_eq!(net_target, Some(Nm::from_mm(0.2)));
+        assert_eq!(net_floor, Some(Nm::from_mm(0.2)));
+    }
+
+    #[test]
+    fn apply_net_target_and_floor_boundary_equality_preserves_inheritance() {
+        // When target_ov == board_floor and net_floor is None, net_floor stays None.
+        let mut net_target = None;
+        let mut net_floor = None;
+        let mut has_override = false;
+        apply_net_target_and_floor(
+            Some(Nm::from_mm(0.2)),
+            None,
+            Nm::from_mm(0.25),
+            Some(Nm::from_mm(0.2)),
+            &mut net_target,
+            &mut net_floor,
+            &mut has_override,
+        );
+        assert!(has_override);
+        assert_eq!(net_target, Some(Nm::from_mm(0.2)));
+        assert_eq!(net_floor, None);
+
+        // When floor_ov == board_target and net_target is None, net_target stays None.
+        let mut net_target = None;
+        let mut net_floor = None;
+        let mut has_override = false;
+        apply_net_target_and_floor(
+            None,
+            Some(Nm::from_mm(0.25)),
+            Nm::from_mm(0.25),
+            Some(Nm::from_mm(0.15)),
+            &mut net_target,
+            &mut net_floor,
+            &mut has_override,
+        );
+        assert!(has_override);
+        assert_eq!(net_target, None);
+        assert_eq!(net_floor, Some(Nm::from_mm(0.25)));
+    }
 }

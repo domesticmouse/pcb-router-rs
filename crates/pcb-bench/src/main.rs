@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use clap::Parser;
 use pcb_core::Router;
+use pcb_drc::RouteMetrics;
 use pcb_harness::{
     FixtureSuiteReport, HarnessConfig, KicadFixture, Scenario, SuiteReport, default_fixtures_dir,
     load_kicad_fixtures_filtered, run_kicad_suite, run_suite, sanitize_path_segment, scenarios,
@@ -358,6 +359,25 @@ struct MetricsEngine<'a> {
 }
 
 #[derive(Serialize)]
+struct MetricsWidthFidelity {
+    under_target_wirelength_mm: f64,
+    under_target_track_count: usize,
+    wide_net_target_compliance_pct: Option<f64>,
+}
+
+impl From<&RouteMetrics> for MetricsWidthFidelity {
+    fn from(metrics: &RouteMetrics) -> Self {
+        Self {
+            under_target_wirelength_mm: round_decimals(metrics.under_target_wirelength_mm, 3),
+            under_target_track_count: metrics.under_target_track_count,
+            wide_net_target_compliance_pct: metrics
+                .wide_net_target_compliance_pct
+                .map(|pct| round_decimals(pct, 2)),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct MetricsScenarioOutcome<'a> {
     scenario_id: &'a str,
     passed: bool,
@@ -366,6 +386,8 @@ struct MetricsScenarioOutcome<'a> {
     wirelength_mm: f64,
     signal_wirelength_mm: f64,
     poured_net_wirelength_mm: f64,
+    #[serde(flatten)]
+    width_fidelity: MetricsWidthFidelity,
     tracks: usize,
     vias: usize,
     signal_via_count: usize,
@@ -405,6 +427,8 @@ struct MetricsKicadReference {
     wirelength_mm: f64,
     signal_wirelength_mm: f64,
     poured_net_wirelength_mm: f64,
+    #[serde(flatten)]
+    width_fidelity: MetricsWidthFidelity,
     tracks: usize,
     vias: usize,
     signal_via_count: usize,
@@ -430,6 +454,8 @@ struct MetricsKicadResult<'a> {
     wirelength_mm: f64,
     signal_wirelength_mm: f64,
     poured_net_wirelength_mm: f64,
+    #[serde(flatten)]
+    width_fidelity: MetricsWidthFidelity,
     wirelength_delta_mm: f64,
     wirelength_ratio: Option<f64>,
     tracks: usize,
@@ -490,6 +516,7 @@ fn render_metrics_json(
                         o.drc.metrics.poured_net_wirelength_mm,
                         3,
                     ),
+                    width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
                     tracks: o.drc.metrics.track_count,
                     vias: o.drc.metrics.via_count,
                     signal_via_count: o.drc.metrics.signal_via_count,
@@ -552,6 +579,7 @@ fn render_metrics_json(
                             o.drc.metrics.poured_net_wirelength_mm,
                             3,
                         ),
+                        width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
                         wirelength_delta_mm: round_decimals(o.comparison.wirelength_delta_mm, 3),
                         wirelength_ratio: o
                             .comparison
@@ -603,6 +631,7 @@ fn render_metrics_json(
                         fx.reference_drc.metrics.poured_net_wirelength_mm,
                         3,
                     ),
+                    width_fidelity: MetricsWidthFidelity::from(&fx.reference_drc.metrics),
                     tracks: fx.reference_drc.metrics.track_count,
                     vias: fx.reference_drc.metrics.via_count,
                     signal_via_count: fx.reference_drc.metrics.signal_via_count,
@@ -1349,5 +1378,78 @@ pub(crate) mod tests {
         assert!(html.contains("zones "));
         assert!(html.contains("dead 0"));
         assert!(html.contains("warn 0"));
+    }
+
+    #[test]
+    fn render_metrics_and_html_surface_width_fidelity_metrics() {
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let mut fixture = fixtures.into_iter().next().unwrap();
+        fixture.reference_drc.metrics.under_target_wirelength_mm = 1.25;
+        fixture.reference_drc.metrics.under_target_track_count = 2;
+        fixture.reference_drc.metrics.wide_net_target_compliance_pct = Some(87.5);
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+        };
+        let sc = scenarios::all_scenarios()
+            .into_iter()
+            .take(1)
+            .collect::<Vec<_>>();
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
+        report.outcomes[0].drc.metrics.under_target_wirelength_mm = 0.75;
+        report.outcomes[0].drc.metrics.under_target_track_count = 1;
+        report.outcomes[0]
+            .drc
+            .metrics
+            .wide_net_target_compliance_pct = Some(92.345);
+
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
+        fx_report.outcomes[0].drc.metrics.under_target_wirelength_mm = 2.5;
+        fx_report.outcomes[0].drc.metrics.under_target_track_count = 3;
+        fx_report.outcomes[0]
+            .drc
+            .metrics
+            .wide_net_target_compliance_pct = Some(75.0);
+
+        let runs = vec![EngineRun {
+            slug: "naive-straight".into(),
+            tagline: "baseline",
+            is_baseline: true,
+            report,
+            fixture_report: fx_report,
+        }];
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+        let fx_slice = std::slice::from_ref(&fixture);
+
+        let json_str = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        let sc_out = &parsed["engines"][0]["outcomes"][0];
+        assert_eq!(sc_out["under_target_wirelength_mm"], 0.75);
+        assert_eq!(sc_out["under_target_track_count"], 1);
+        assert_eq!(sc_out["wide_net_target_compliance_pct"], 92.35);
+
+        let ref_out = &parsed["kicad_fixtures"][0]["reference"];
+        assert_eq!(ref_out["under_target_wirelength_mm"], 1.25);
+        assert_eq!(ref_out["under_target_track_count"], 2);
+        assert_eq!(ref_out["wide_net_target_compliance_pct"], 87.5);
+
+        let fx_out = &parsed["kicad_fixtures"][0]["results"][0];
+        assert_eq!(fx_out["under_target_wirelength_mm"], 2.5);
+        assert_eq!(fx_out["under_target_track_count"], 3);
+        assert_eq!(fx_out["wide_net_target_compliance_pct"], 75.0);
+
+        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        assert!(html.contains("under_target 0.75mm (1) · wide_ok 92.3%"));
+        assert!(html.contains("under_target 1.25mm (2) · wide_ok 87.5%"));
+        assert!(html.contains("under_target 2.50mm (3) · wide_ok 75.0%"));
     }
 }

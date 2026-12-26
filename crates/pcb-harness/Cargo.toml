@@ -16,6 +16,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+pcb-pour = { path = "../pcb-pour" }
+pcb-router-grid = { path = "../pcb-router-grid" }
 tempfile = { workspace = true }
 
 [lints]

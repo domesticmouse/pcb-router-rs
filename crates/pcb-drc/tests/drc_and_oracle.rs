@@ -1199,7 +1199,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         track_valid[ti] = true;
 
         let min_width = board.effective_min_trace_width(track.net);
-        if track.width < min_width {
+        if track.width <= Nm::ZERO || track.width < min_width {
             violations.push(DrcViolation {
                 severity: Severity::Error,
                 kind: ViolationKind::TrackWidthTooSmall {
@@ -1918,6 +1918,11 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
     }
     let mut signal_wirelength_mm = 0.0;
     let mut poured_net_wirelength_mm = 0.0;
+    let mut under_target_wirelength_mm = 0.0;
+    let mut under_target_track_count = 0usize;
+    let mut wide_net_total_mm = 0.0;
+    let mut wide_net_compliant_mm = 0.0;
+    let default_target_width = board.rules.trace_width;
     for t in &solution.tracks {
         let len_mm = t.length_nm() / 1_000_000.0;
         if poured_nets.contains(&t.net) {
@@ -1925,8 +1930,22 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         } else {
             signal_wirelength_mm += len_mm;
         }
+        let target_width = board.effective_trace_width(t.net);
+        let is_under_target = t.width < target_width;
+        if is_under_target {
+            under_target_wirelength_mm += len_mm;
+            under_target_track_count += 1;
+        }
+        if target_width > default_target_width {
+            wide_net_total_mm += len_mm;
+            if !is_under_target {
+                wide_net_compliant_mm += len_mm;
+            }
+        }
     }
     let total_wirelength_mm = signal_wirelength_mm + poured_net_wirelength_mm;
+    let wide_net_target_compliance_pct = (wide_net_total_mm > 0.0)
+        .then(|| (100.0 * wide_net_compliant_mm / wide_net_total_mm).clamp(0.0, 100.0));
     let stitching_via_count = classify_stitching_vias(board, solution)
         .into_iter()
         .filter(|&b| b)
@@ -1948,6 +1967,9 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             total_wirelength_mm,
             signal_wirelength_mm,
             poured_net_wirelength_mm,
+            under_target_wirelength_mm,
+            under_target_track_count,
+            wide_net_target_compliance_pct,
             track_count: solution.tracks.len(),
             via_count: solution.vias.len(),
             signal_via_count,
@@ -5349,4 +5371,298 @@ fn classify_stitching_vias_rejects_invalid_end_layer_and_custom_copper() {
 
     let flags = classify_stitching_vias(&board, &sol);
     assert_eq!(flags, vec![false, false, true]);
+}
+
+#[test]
+fn zero_and_negative_width_tracks_fail_drc_even_when_min_trace_width_is_zero() {
+    let rules = pcb_core::DesignRules {
+        min_trace_width: Some(Nm::ZERO),
+        ..Default::default()
+    };
+
+    let mut b =
+        Board::builder("zero_width_guard", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(rules);
+    let n1 = b.add_net("SIG1");
+    let n2 = b.add_net("SIG2");
+    b.add_smd_circle_pad(
+        "P1",
+        Point::mm(2.0, 3.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    b.add_smd_circle_pad(
+        "P2",
+        Point::mm(18.0, 3.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    b.add_smd_circle_pad(
+        "P3",
+        Point::mm(2.0, 7.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n2),
+    );
+    b.add_smd_circle_pad(
+        "P4",
+        Point::mm(18.0, 7.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n2),
+    );
+    let board = b.build();
+
+    let sol = RoutingSolution {
+        tracks: vec![
+            // Zero-width track: MUST emit TrackWidthTooSmall (Error) even though min_trace_width == 0
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 3.0),
+                end: Point::mm(10.0, 3.0),
+                width: Nm::ZERO,
+            },
+            // Negative-width track: MUST emit TrackWidthTooSmall (Error)
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(10.0, 3.0),
+                end: Point::mm(18.0, 3.0),
+                width: Nm(-100),
+            },
+            // Positive under-target track (0.10mm < 0.25mm target, >= 0.0mm DRC floor): MUST NOT fail DRC
+            Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 7.0),
+                end: Point::mm(18.0, 7.0),
+                width: Nm::from_mm(0.10),
+            },
+        ],
+        vias: vec![],
+        zones: vec![],
+    };
+
+    let rep = check_drc(&board, &sol);
+    let width_errors: Vec<_> = rep
+        .violations
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::TrackWidthTooSmall { .. }))
+        .collect();
+    assert_eq!(
+        width_errors.len(),
+        2,
+        "expected TrackWidthTooSmall for zero and negative width tracks only, got: {width_errors:#?}"
+    );
+    assert!(width_errors.iter().all(|v| v.severity == Severity::Error));
+    assert!(width_errors.iter().any(|v| matches!(
+        v.kind,
+        ViolationKind::TrackWidthTooSmall { actual_nm: 0, .. }
+    )));
+    assert!(width_errors.iter().any(|v| matches!(
+        v.kind,
+        ViolationKind::TrackWidthTooSmall {
+            actual_nm: -100,
+            ..
+        }
+    )));
+
+    let oracle = brute_force_check_drc(&board, &sol);
+    assert_eq!(rep, oracle, "indexed DRC must match brute-force oracle 1:1");
+}
+
+#[test]
+fn route_metrics_width_fidelity_no_wide_nets_full_width_and_mixed_neckdown() {
+    // Case 1: No wide nets -> wide_net_target_compliance_pct is None.
+    {
+        let rules = pcb_core::DesignRules {
+            min_trace_width: Some(Nm::from_mm(0.15)),
+            ..Default::default()
+        };
+        let mut b =
+            Board::builder("no_wide_nets", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(rules);
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(12.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig),
+        );
+        let board = b.build();
+
+        let sol_full = RoutingSolution {
+            tracks: vec![Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(12.0, 5.0),
+                width: board.rules.trace_width,
+            }],
+            vias: vec![],
+            zones: vec![],
+        };
+        let rep_full = check_drc(&board, &sol_full);
+        assert!(rep_full.is_clean());
+        assert_eq!(rep_full.metrics.under_target_track_count, 0);
+        assert!((rep_full.metrics.under_target_wirelength_mm - 0.0).abs() < 1e-9);
+        assert_eq!(rep_full.metrics.wide_net_target_compliance_pct, None);
+
+        // Under-target track on a non-wide net still counts toward under_target_* but wide_net compliance stays None.
+        let sol_under = RoutingSolution {
+            tracks: vec![Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 5.0),
+                end: Point::mm(12.0, 5.0),
+                width: Nm::from_mm(0.20),
+            }],
+            vias: vec![],
+            zones: vec![],
+        };
+        let rep_under = check_drc(&board, &sol_under);
+        assert!(rep_under.is_clean());
+        assert_eq!(rep_under.metrics.under_target_track_count, 1);
+        assert!((rep_under.metrics.under_target_wirelength_mm - 10.0).abs() < 1e-6);
+        assert_eq!(rep_under.metrics.wide_net_target_compliance_pct, None);
+    }
+
+    // Case 2 & 3: Wide net VCC (0.80mm target, 0.20mm floor) + signal net SIG (0.25mm target).
+    let rules = pcb_core::DesignRules {
+        trace_width: Nm::from_mm(0.25),
+        min_trace_width: Some(Nm::from_mm(0.20)),
+        ..Default::default()
+    };
+    let mut b =
+        Board::builder("wide_net_metrics", Rect::from_mm(0.0, 0.0, 30.0, 15.0)).rules(rules);
+    let vcc = b.add_net_with_rules("VCC", Some(Nm::from_mm(0.80)), None);
+    let sig = b.add_net("SIG");
+    b.add_smd_circle_pad(
+        "P1",
+        Point::mm(3.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(vcc),
+    );
+    b.add_smd_circle_pad(
+        "P2",
+        Point::mm(13.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(vcc),
+    );
+    b.add_smd_circle_pad(
+        "P3",
+        Point::mm(3.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(sig),
+    );
+    b.add_smd_circle_pad(
+        "P4",
+        Point::mm(8.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(sig),
+    );
+    let board = b.build();
+
+    // Wide net with zero emitted tracks -> wide_net_target_compliance_pct is None.
+    let sol_no_wide_tracks = RoutingSolution {
+        tracks: vec![Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(3.0, 10.0),
+            end: Point::mm(8.0, 10.0),
+            width: Nm::from_mm(0.25),
+        }],
+        vias: vec![],
+        zones: vec![],
+    };
+    let rep_empty_wide = check_drc(&board, &sol_no_wide_tracks);
+    assert_eq!(rep_empty_wide.metrics.wide_net_target_compliance_pct, None);
+
+    // Full-width wide net -> Some(100.0), under_target_* == 0.
+    let sol_full_wide = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: vcc,
+                layer: LayerId::TOP,
+                start: Point::mm(3.0, 5.0),
+                end: Point::mm(13.0, 5.0),
+                width: Nm::from_mm(0.80),
+            },
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(3.0, 10.0),
+                end: Point::mm(8.0, 10.0),
+                width: Nm::from_mm(0.25),
+            },
+        ],
+        vias: vec![],
+        zones: vec![],
+    };
+    let rep_full_wide = check_drc(&board, &sol_full_wide);
+    assert!(rep_full_wide.is_clean());
+    assert_eq!(rep_full_wide.metrics.under_target_track_count, 0);
+    assert!((rep_full_wide.metrics.under_target_wirelength_mm - 0.0).abs() < 1e-9);
+    assert_eq!(
+        rep_full_wide.metrics.wide_net_target_compliance_pct,
+        Some(100.0)
+    );
+
+    // Mixed neckdown (2.0mm @ 0.25mm) + full trunk (8.0mm @ 0.80mm) on VCC -> 80.0% compliance.
+    let sol_mixed = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: vcc,
+                layer: LayerId::TOP,
+                start: Point::mm(3.0, 5.0),
+                end: Point::mm(5.0, 5.0),
+                width: Nm::from_mm(0.25),
+            },
+            Track {
+                net: vcc,
+                layer: LayerId::TOP,
+                start: Point::mm(5.0, 5.0),
+                end: Point::mm(13.0, 5.0),
+                width: Nm::from_mm(0.80),
+            },
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(3.0, 10.0),
+                end: Point::mm(8.0, 10.0),
+                width: Nm::from_mm(0.25),
+            },
+        ],
+        vias: vec![],
+        zones: vec![],
+    };
+    let rep_mixed = check_drc(&board, &sol_mixed);
+    assert!(rep_mixed.is_clean());
+    assert_eq!(rep_mixed.warning_count(), 0);
+    assert_eq!(rep_mixed.metrics.under_target_track_count, 1);
+    assert!((rep_mixed.metrics.under_target_wirelength_mm - 2.0).abs() < 1e-6);
+    let pct = rep_mixed
+        .metrics
+        .wide_net_target_compliance_pct
+        .expect("wide net has emitted tracks");
+    assert!((pct - 80.0).abs() < 1e-6, "expected 80.0%, got {pct}");
+
+    let oracle_mixed = brute_force_check_drc(&board, &sol_mixed);
+    assert_eq!(
+        rep_mixed, oracle_mixed,
+        "indexed DRC must match brute-force oracle 1:1"
+    );
 }

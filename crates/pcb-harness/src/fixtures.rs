@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pcb_core::{Board, Nm, RouteOutput, RouteStats, Router, RoutingSolution};
-use pcb_drc::{DrcReport, check_drc};
-use pcb_io::{DesignRulesOverride, KicadLoadOptions, KicadMetadata, load_kicad_pcb_file};
+use pcb_drc::{DrcReport, RouteMetrics, check_drc};
+use pcb_io::{
+    DesignRulesOverride, KicadLoadOptions, KicadMetadata, NetRuleOverride, load_kicad_pcb_file,
+};
 use pcb_svg::render_svg;
 use serde::Deserialize;
 
@@ -27,6 +29,13 @@ pub struct FixtureExpectation {
     pub max_elapsed_ms: Option<f64>,
     /// Optional upper bound on advisory `Severity::Warning` count in `DrcReport`.
     pub max_drc_warnings: Option<usize>,
+    /// Optional upper bound on total centerline length (in mm) of emitted tracks narrower
+    /// than their net's **Routing Target** (`metrics.under_target_wirelength_mm <= max`).
+    pub max_under_target_wirelength_mm: Option<f64>,
+    /// Optional lower bound on length-weighted percentage (`0.0..=100.0`) of wide-net track
+    /// length routed at or above its **Routing Target** (evaluated when
+    /// `metrics.wide_net_target_compliance_pct` is `Some(pct)`).
+    pub min_wide_net_compliance_pct: Option<f64>,
     /// Options passed to `pcb_io::load_kicad_pcb_file`.
     pub load_options: KicadLoadOptions,
 }
@@ -268,9 +277,10 @@ impl FixtureSuiteReport {
                     o.drc.metrics.drc_warnings,
                 );
             }
+            let width_str = format_width_fidelity_summary(&o.drc.metrics);
             let _ = writeln!(
                 out,
-                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}{pour_str}",
+                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}{pour_str}{width_str}",
                 o.fixture_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
@@ -456,6 +466,8 @@ pub fn load_kicad_fixtures_filtered(
             .unwrap_or_else(|| FixtureExpectation {
                 expect_pass: manifest.default_expect_pass,
                 max_drc_warnings: manifest.default_max_drc_warnings,
+                max_under_target_wirelength_mm: manifest.default_max_under_target_wirelength_mm,
+                min_wide_net_compliance_pct: manifest.default_min_wide_net_compliance_pct,
                 ..Default::default()
             });
 
@@ -573,6 +585,22 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             drc.warning_count()
         ));
     }
+    if let Some(max_under_mm) = fixture.expectation.max_under_target_wirelength_mm
+        && drc.metrics.under_target_wirelength_mm > max_under_mm
+    {
+        budget_violations.push(format!(
+            "under-target wirelength {:.3}mm > max {:.3}mm",
+            drc.metrics.under_target_wirelength_mm, max_under_mm
+        ));
+    }
+    if let Some(min_pct) = fixture.expectation.min_wide_net_compliance_pct
+        && let Some(actual_pct) = drc.metrics.wide_net_target_compliance_pct
+        && actual_pct < min_pct
+    {
+        budget_violations.push(format!(
+            "wide-net target compliance {actual_pct:.1}% < min {min_pct:.1}%"
+        ));
+    }
 
     let svg_path = if let Some(base_dir) = &cfg.output_dir {
         let mut svg_opts = cfg.svg_options.clone();
@@ -677,6 +705,8 @@ pub fn assert_kicad_fixtures<R: Router + ?Sized>(router: &R) -> FixtureSuiteRepo
 struct FixtureManifest {
     default_expect_pass: bool,
     default_max_drc_warnings: Option<usize>,
+    default_max_under_target_wirelength_mm: Option<f64>,
+    default_min_wide_net_compliance_pct: Option<f64>,
     entries: BTreeMap<String, FixtureExpectation>,
 }
 
@@ -694,6 +724,10 @@ struct RawManifestDefaults {
     expect_pass: bool,
     #[serde(default)]
     max_drc_warnings: Option<usize>,
+    #[serde(default)]
+    max_under_target_wirelength_mm: Option<f64>,
+    #[serde(default)]
+    min_wide_net_compliance_pct: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -711,9 +745,23 @@ struct RawFixtureEntry {
     #[serde(default)]
     max_drc_warnings: Option<usize>,
     #[serde(default)]
+    max_under_target_wirelength_mm: Option<f64>,
+    #[serde(default)]
+    min_wide_net_compliance_pct: Option<f64>,
+    #[serde(default)]
     ignore_nets: Vec<String>,
     #[serde(default)]
     rules: Option<RawManifestRules>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawManifestNetRule {
+    #[serde(default)]
+    trace_width_mm: Option<f64>,
+    #[serde(default)]
+    min_trace_width_mm: Option<f64>,
+    #[serde(default)]
+    clearance_mm: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -742,6 +790,24 @@ struct RawManifestRules {
     allow_via_in_pad: Option<bool>,
     #[serde(default)]
     allow_blind_buried_vias: Option<bool>,
+    #[serde(default)]
+    nets: BTreeMap<String, RawManifestNetRule>,
+}
+
+pub(crate) fn format_width_fidelity_summary(m: &RouteMetrics) -> String {
+    if m.under_target_track_count == 0 && m.wide_net_target_compliance_pct.is_none() {
+        return String::new();
+    }
+    match m.wide_net_target_compliance_pct {
+        Some(pct) => format!(
+            "  [under_target={:.2}mm ({}) wide_ok={pct:.1}%]",
+            m.under_target_wirelength_mm, m.under_target_track_count
+        ),
+        None => format!(
+            "  [under_target={:.2}mm ({})]",
+            m.under_target_wirelength_mm, m.under_target_track_count
+        ),
+    }
 }
 
 fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
@@ -756,6 +822,8 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
 
     let default_expect_pass = raw.defaults.expect_pass;
     let default_max_drc_warnings = raw.defaults.max_drc_warnings;
+    let default_max_under_target_wirelength_mm = raw.defaults.max_under_target_wirelength_mm;
+    let default_min_wide_net_compliance_pct = raw.defaults.min_wide_net_compliance_pct;
     let mut entries = BTreeMap::new();
     for (key, val) in raw.fixtures {
         let mut exp = FixtureExpectation {
@@ -765,6 +833,12 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
             max_via_delta: val.max_via_delta.map(|v| v.round() as isize),
             max_elapsed_ms: val.max_elapsed_ms,
             max_drc_warnings: val.max_drc_warnings.or(default_max_drc_warnings),
+            max_under_target_wirelength_mm: val
+                .max_under_target_wirelength_mm
+                .or(default_max_under_target_wirelength_mm),
+            min_wide_net_compliance_pct: val
+                .min_wide_net_compliance_pct
+                .or(default_min_wide_net_compliance_pct),
             load_options: KicadLoadOptions {
                 ignore_nets: val.ignore_nets,
                 ..KicadLoadOptions::default()
@@ -785,6 +859,20 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                 min_via_annular_ring: rules_val.min_via_annular_ring_mm.map(Nm::from_mm),
                 allow_via_in_pad: rules_val.allow_via_in_pad,
                 allow_blind_buried_vias: rules_val.allow_blind_buried_vias,
+                nets: rules_val
+                    .nets
+                    .into_iter()
+                    .map(|(net_name, net_rule)| {
+                        (
+                            net_name,
+                            NetRuleOverride {
+                                trace_width: net_rule.trace_width_mm.map(Nm::from_mm),
+                                min_trace_width: net_rule.min_trace_width_mm.map(Nm::from_mm),
+                                clearance: net_rule.clearance_mm.map(Nm::from_mm),
+                            },
+                        )
+                    })
+                    .collect(),
             };
         }
 
@@ -794,6 +882,8 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
     Ok(FixtureManifest {
         default_expect_pass,
         default_max_drc_warnings,
+        default_max_under_target_wirelength_mm,
+        default_min_wide_net_compliance_pct,
         entries,
     })
 }

@@ -13,8 +13,10 @@ use pcb_core::{Board, LayerId, NetId, Nm, Rect};
 pub(crate) struct NetIndex {
     slots: NetSlotMap,
     trace_widths: Vec<Nm>,
+    target_trace_widths: Vec<Nm>,
     clearances: Vec<Nm>,
     base_trace_width: Nm,
+    base_target_trace_width: Nm,
     /// BVH base floor (`board.rules.effective_min_clearance()`), guaranteeing
     /// `excess_clearance >= 0` even for named netclasses tighter than `rules.clearance`.
     base_clearance: Nm,
@@ -31,6 +33,7 @@ enum NetSlotMap {
 impl NetIndex {
     pub(crate) fn new(board: &Board) -> Self {
         let base_trace_width = board.rules.effective_min_trace_width();
+        let base_target_trace_width = board.rules.trace_width;
         let base_clearance = board.rules.effective_min_clearance();
         let default_clearance = board.rules.clearance.max(base_clearance);
         let n = board.nets.len();
@@ -53,9 +56,11 @@ impl NetIndex {
         };
 
         let mut trace_widths = Vec::with_capacity(n);
+        let mut target_trace_widths = Vec::with_capacity(n);
         let mut clearances = Vec::with_capacity(n);
         for net in &board.nets {
             trace_widths.push(board.effective_min_trace_width(net.id));
+            target_trace_widths.push(net.trace_width.unwrap_or(base_target_trace_width));
             clearances.push(
                 net.clearance
                     .unwrap_or(board.rules.clearance)
@@ -66,8 +71,10 @@ impl NetIndex {
         Self {
             slots,
             trace_widths,
+            target_trace_widths,
             clearances,
             base_trace_width,
+            base_target_trace_width,
             base_clearance,
             default_clearance,
         }
@@ -88,6 +95,13 @@ impl NetIndex {
     pub(crate) fn trace_width(&self, id: NetId) -> Nm {
         self.slot(id)
             .map_or(self.base_trace_width, |s| self.trace_widths[s])
+    }
+
+    #[inline]
+    pub(crate) fn target_trace_width(&self, id: NetId) -> Nm {
+        self.slot(id).map_or(self.base_target_trace_width, |s| {
+            self.target_trace_widths[s]
+        })
     }
 
     #[inline]

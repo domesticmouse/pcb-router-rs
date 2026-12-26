@@ -195,6 +195,16 @@ pub struct RouteMetrics {
     pub signal_wirelength_mm: f64,
     /// Routed track centerline length on poured nets in millimeters.
     pub poured_net_wirelength_mm: f64,
+    /// Total centerline length (in mm) of emitted tracks narrower than their net's **Routing Target**
+    /// (`track.width < board.effective_trace_width(track.net)`).
+    pub under_target_wirelength_mm: f64,
+    /// Number of emitted track segments narrower than their net's **Routing Target**
+    /// (`track.width < board.effective_trace_width(track.net)`).
+    pub under_target_track_count: usize,
+    /// Length-weighted percentage (`0.0..=100.0`) of emitted track length on wide nets
+    /// (`board.effective_trace_width(net) > board.rules.trace_width`) routed at or above their
+    /// **Routing Target** (`None` when there are no wide nets or zero emitted track length on them).
+    pub wide_net_target_compliance_pct: Option<f64>,
     /// Number of routed track segments.
     pub track_count: usize,
     /// Total number of routed vias (`signal_via_count + stitching_via_count`).
@@ -498,6 +508,11 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
 
     let mut signal_wirelength_mm = 0.0;
     let mut poured_net_wirelength_mm = 0.0;
+    let mut under_target_wirelength_mm = 0.0;
+    let mut under_target_track_count = 0usize;
+    let mut wide_net_total_mm = 0.0;
+    let mut wide_net_compliant_mm = 0.0;
+    let default_target_width = board.rules.trace_width;
     for track in &solution.tracks {
         let len_mm = track.length_nm() / 1_000_000.0;
         if poured_nets.contains(&track.net) {
@@ -505,8 +520,22 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         } else {
             signal_wirelength_mm += len_mm;
         }
+        let target_width = ctx.net_index.target_trace_width(track.net);
+        let is_under_target = track.width < target_width;
+        if is_under_target {
+            under_target_wirelength_mm += len_mm;
+            under_target_track_count += 1;
+        }
+        if target_width > default_target_width {
+            wide_net_total_mm += len_mm;
+            if !is_under_target {
+                wide_net_compliant_mm += len_mm;
+            }
+        }
     }
     let total_wirelength_mm = signal_wirelength_mm + poured_net_wirelength_mm;
+    let wide_net_target_compliance_pct = (wide_net_total_mm > 0.0)
+        .then(|| (100.0 * wide_net_compliant_mm / wide_net_total_mm).clamp(0.0, 100.0));
 
     let stitching_flags =
         classify_stitching_vias_with_index(board, solution, &ctx.net_index, Some(&indexed_zones));
@@ -524,6 +553,9 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             total_wirelength_mm,
             signal_wirelength_mm,
             poured_net_wirelength_mm,
+            under_target_wirelength_mm,
+            under_target_track_count,
+            wide_net_target_compliance_pct,
             track_count: solution.tracks.len(),
             via_count: solution.vias.len(),
             signal_via_count,

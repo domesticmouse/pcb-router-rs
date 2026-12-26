@@ -35,7 +35,7 @@ use pcb_core::{
 use rustc_hash::FxHashMap;
 
 use crate::PourError;
-use crate::config::PourPipelineConfig;
+use crate::config::{PourPipelineConfig, resolve_escape_max_radius_nm};
 use crate::filler::fill_candidate_zones;
 use crate::stitch::make_through_via;
 
@@ -377,6 +377,7 @@ pub(crate) fn run_plane_fanout(
     // 2. Collect qualifying outer-layer SMD pads and their target inner layer(s).
     struct FanoutTask {
         net_priority: u32,
+        track_w: Nm,
         net_id: NetId,
         pad_idx: usize,
         pad_layer: LayerId,
@@ -443,8 +444,10 @@ pub(crate) fn run_plane_fanout(
 
         if !target_layers.is_empty() {
             let net_priority = max_priority_by_net.get(&net_id).copied().unwrap_or(0);
+            let track_w = board.effective_trace_width(net_id);
             tasks.push(FanoutTask {
                 net_priority,
+                track_w,
                 net_id,
                 pad_idx,
                 pad_layer,
@@ -453,10 +456,18 @@ pub(crate) fn run_plane_fanout(
         }
     }
 
-    // Deterministic ordering: descending net priority, net_id, pad coordinates, pad_idx.
+    // Deterministic ordering: descending net priority, descending track width, net_id,
+    // pad coordinates, pad_idx (ADR-0014).
     tasks.sort_by_key(|t| {
         let p = board.pads[t.pad_idx].position;
-        (Reverse(t.net_priority), t.net_id, p.x.0, p.y.0, t.pad_idx)
+        (
+            Reverse(t.net_priority),
+            Reverse(t.track_w),
+            t.net_id,
+            p.x.0,
+            p.y.0,
+            t.pad_idx,
+        )
     });
 
     // Build AabbTrees for pads and keepouts for fast local legality queries.
@@ -518,13 +529,15 @@ pub(crate) fn run_plane_fanout(
         let net_id = task.net_id;
         let pad_layer = task.pad_layer;
 
-        let eff_clr = board.effective_clearance(Some(net_id), None).0;
+        let eff_clr = board.effective_clearance(Some(net_id), None);
         let via_d = board.rules.via_diameter.0;
-        let track_w = board.effective_trace_width(net_id);
-        let max_radius = config
-            .fanout_max_radius_nm
-            .unwrap_or_else(|| 2_i64.saturating_mul(via_d.saturating_add(eff_clr)))
-            .max(0);
+        let track_w = task.track_w;
+        let max_radius = resolve_escape_max_radius_nm(
+            config.fanout_max_radius_nm,
+            board.rules.via_diameter,
+            track_w,
+            eff_clr,
+        );
 
         let pad_layer_trackable =
             layer_allows_tracks(board, pad_layer, config.allow_power_layer_tracks);
@@ -572,67 +585,18 @@ pub(crate) fn run_plane_fanout(
             continue;
         }
 
-        // Priority 2: Dedicated Through-Via within `max_radius`.
-        let mut placed_dedicated = false;
+        // Priority 2/3: Width-first down `board.neckdown_width_ladder(net_id, pad)` (ADR-0014):
+        // at each width `w`, try dedicated Through-Via + escape stub across concentric rings
+        // (shortest clear ring wins), then fallback to sharing a nearby same-net fanout via or
+        // THT pad within `max_radius` (nearest target wins). Step narrower only if neither fits.
+        let mut placed = false;
         if pad_layer_trackable {
+            let width_ladder = board.neckdown_width_ladder(net_id, pad);
             let mut radii: Vec<i64> = (RING_STEP_NM..max_radius)
                 .step_by(RING_STEP_NM as usize)
                 .collect();
             radii.push(max_radius);
 
-            'ring: for r in radii {
-                for &angle in &SEARCH_ANGLES_RAD {
-                    let cx = pad.position.x.0 + ((r as f64) * angle.cos()).round() as i64;
-                    let cy = pad.position.y.0 + ((r as f64) * angle.sin()).round() as i64;
-                    let pt = Point::nm(cx, cy);
-                    if !hits_target(pt) {
-                        continue;
-                    }
-                    if !is_via_legal_local(
-                        board,
-                        net_id,
-                        pt,
-                        &nearby_pads,
-                        &nearby_keepouts,
-                        &out.tracks,
-                        &out.vias,
-                    ) {
-                        continue;
-                    }
-                    let stub = Track {
-                        net: net_id,
-                        layer: pad_layer,
-                        start: pad.position,
-                        end: pt,
-                        width: track_w,
-                    };
-                    if !is_track_legal_local(
-                        board,
-                        &stub,
-                        &nearby_pads,
-                        &nearby_keepouts,
-                        &out.tracks,
-                        &out.vias,
-                    ) {
-                        continue;
-                    }
-                    if let Some(via) = make_through_via(board, net_id, pt) {
-                        out.tracks.push(stub);
-                        out.vias.push(via);
-                        out.dedicated_count += 1;
-                        placed_dedicated = true;
-                        break 'ring;
-                    }
-                }
-            }
-        }
-        if placed_dedicated {
-            continue;
-        }
-
-        // Priority 3: Fallback to sharing a nearby same-net fanout via or THT pad within `max_radius`.
-        let mut placed_shared = false;
-        if pad_layer_trackable {
             let max_r_f64 = max_radius as f64 + 1.0;
             let mut share_targets: Vec<(f64, Point)> = Vec::new();
 
@@ -667,31 +631,81 @@ pub(crate) fn run_plane_fanout(
                     .then_with(|| a.1.y.cmp(&b.1.y))
             });
 
-            for (_, target_pt) in share_targets {
-                let stub = Track {
-                    net: net_id,
-                    layer: pad_layer,
-                    start: pad.position,
-                    end: target_pt,
-                    width: track_w,
-                };
-                if is_track_legal_local(
-                    board,
-                    &stub,
-                    &nearby_pads,
-                    &nearby_keepouts,
-                    &out.tracks,
-                    &out.vias,
-                ) {
-                    out.tracks.push(stub);
-                    out.shared_count += 1;
-                    placed_shared = true;
-                    break;
+            'width: for w in width_ladder {
+                // Priority 2: Dedicated Through-Via + escape stub at width `w`.
+                for &r in &radii {
+                    for &angle in &SEARCH_ANGLES_RAD {
+                        let cx = pad.position.x.0 + ((r as f64) * angle.cos()).round() as i64;
+                        let cy = pad.position.y.0 + ((r as f64) * angle.sin()).round() as i64;
+                        let pt = Point::nm(cx, cy);
+                        if !hits_target(pt) {
+                            continue;
+                        }
+                        if !is_via_legal_local(
+                            board,
+                            net_id,
+                            pt,
+                            &nearby_pads,
+                            &nearby_keepouts,
+                            &out.tracks,
+                            &out.vias,
+                        ) {
+                            continue;
+                        }
+                        let stub = Track {
+                            net: net_id,
+                            layer: pad_layer,
+                            start: pad.position,
+                            end: pt,
+                            width: w,
+                        };
+                        if !is_track_legal_local(
+                            board,
+                            &stub,
+                            &nearby_pads,
+                            &nearby_keepouts,
+                            &out.tracks,
+                            &out.vias,
+                        ) {
+                            continue;
+                        }
+                        if let Some(via) = make_through_via(board, net_id, pt) {
+                            out.tracks.push(stub);
+                            out.vias.push(via);
+                            out.dedicated_count += 1;
+                            placed = true;
+                            break 'width;
+                        }
+                    }
+                }
+
+                // Priority 3: Fallback to sharing a nearby same-net fanout via or THT pad at `w`.
+                for &(_, target_pt) in &share_targets {
+                    let stub = Track {
+                        net: net_id,
+                        layer: pad_layer,
+                        start: pad.position,
+                        end: target_pt,
+                        width: w,
+                    };
+                    if is_track_legal_local(
+                        board,
+                        &stub,
+                        &nearby_pads,
+                        &nearby_keepouts,
+                        &out.tracks,
+                        &out.vias,
+                    ) {
+                        out.tracks.push(stub);
+                        out.shared_count += 1;
+                        placed = true;
+                        break 'width;
+                    }
                 }
             }
         }
 
-        if !placed_shared {
+        if !placed {
             out.unfanned_count += 1;
         }
     }
@@ -2022,6 +2036,244 @@ mod tests {
         assert!(
             !res.tracks.iter().any(|t| t.start == Point::mm(22.0, 5.5)),
             "G5 must remain unfanned"
+        );
+    }
+
+    #[test]
+    fn width_first_neckdown_fans_out_wide_net_from_narrow_flanked_smd_pad() {
+        let mut b = Board::builder("fanout_neckdown", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let pwr = b.add_net("PWR");
+        let sig = b.add_net("SIG");
+
+        // Narrow 0.3 mm x 0.8 mm SMD pad on F.Cu over inner Power Split Plane.
+        b.add_smd_rect_pad(
+            "P_PWR",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(0.3),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(pwr),
+        );
+        // Flanking foreign pads leaving a 1.10 mm horizontal gap (x in [9.45, 10.55]):
+        // 0.8 mm stub needs 0.4 + 0.2 = 0.60 mm each side (1.20 mm gap) -> illegal;
+        // 0.3 mm stub needs 0.15 + 0.2 = 0.35 mm each side (0.70 mm gap) -> legal!
+        b.add_smd_rect_pad(
+            "FLANK_L",
+            Point::mm(9.30, 8.0),
+            Nm::from_mm(0.3),
+            Nm::from_mm(2.0),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_rect_pad(
+            "FLANK_R",
+            Point::mm(10.70, 8.0),
+            Nm::from_mm(0.3),
+            Nm::from_mm(2.0),
+            LayerId(0),
+            Some(sig),
+        );
+
+        let full = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 23.5, 15.5));
+        b.add_zone(pwr, LayerId(1), full, Nm::from_um(250));
+
+        let mut board = b.build();
+        board.rules.trace_width = Nm::from_mm(0.25);
+        board.rules.clearance = Nm::from_mm(0.2);
+        board.rules.min_clearance = Some(Nm::from_mm(0.2));
+        board.rules.via_diameter = Nm::from_mm(0.5);
+        board.rules.via_drill = Nm::from_mm(0.25);
+        board.rules.allow_via_in_pad = false;
+        let pwr_net = board.nets.iter_mut().find(|n| n.id == pwr).unwrap();
+        pwr_net.trace_width = Some(Nm::from_mm(0.8));
+        pwr_net.min_trace_width = Some(Nm::from_mm(0.2));
+
+        let res = run_plane_fanout(&board, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(
+            res.dedicated_count, 1,
+            "flanked pad should fan out via neckdown"
+        );
+        assert_eq!(res.unfanned_count, 0);
+        assert_eq!(res.tracks.len(), 1);
+        let stub_w = res.tracks[0].width;
+        assert!(
+            stub_w < Nm::from_mm(0.8) && stub_w >= Nm::from_mm(0.2),
+            "expected necked stub width in [0.2 mm, 0.8 mm), got {stub_w:?}"
+        );
+        assert_eq!(
+            stub_w,
+            Nm::from_mm(0.3),
+            "width-first ladder should pick pad min_extent 0.3 mm before narrower steps"
+        );
+    }
+
+    #[test]
+    fn dynamic_max_radius_scales_for_wide_traces_and_respects_explicit_override() {
+        use pcb_core::KeepoutRestrictions;
+
+        let mut b = Board::builder("fanout_max_radius", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let pwr = b.add_net("PWR");
+
+        b.add_smd_circle_pad(
+            "P_PWR",
+            Point::mm(12.0, 8.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(pwr),
+        );
+        // Via keepout around the pad blocking all vias within radius ~1.65 mm
+        // (old default for via_d=0.5, clr=0.2 was 2*(0.5+0.2) = 1.4 mm;
+        //  new default for track_w=1.0, via_d=0.5, clr=0.2 is 2*(1.0+0.2) = 2.4 mm).
+        let via_ko = KeepoutRestrictions {
+            tracks: false,
+            vias: true,
+            copper_pours: false,
+        };
+        b.add_keepout_with_restrictions(
+            "KO_VIA",
+            Rect::from_mm(10.6, 6.6, 13.4, 9.4),
+            LayerSet::All,
+            via_ko,
+        );
+        b.add_zone(
+            pwr,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.5, 0.5, 23.5, 15.5)),
+            Nm::from_um(250),
+        );
+
+        let mut board = b.build();
+        board.rules.clearance = Nm::from_mm(0.2);
+        board.rules.min_clearance = Some(Nm::from_mm(0.2));
+        board.rules.via_diameter = Nm::from_mm(0.5);
+        board.rules.via_drill = Nm::from_mm(0.25);
+        board.rules.allow_via_in_pad = false;
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == pwr)
+            .unwrap()
+            .trace_width = Some(Nm::from_mm(1.0));
+
+        // Default None scales max_radius to 2 * (1.0 + 0.2) = 2.4 mm -> succeeds past keepout.
+        let res_default = run_plane_fanout(&board, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(
+            res_default.dedicated_count, 1,
+            "dynamic max_radius should reach past the 1.4 mm keepout for a 1.0 mm trace"
+        );
+        assert!(
+            res_default.vias[0]
+                .position
+                .distance_nm(Point::mm(12.0, 8.0))
+                > 1_400_000.0
+        );
+
+        // Explicit Some(1.4 mm) overrides verbatim -> cannot reach past keepout.
+        let cfg_override = PourPipelineConfig {
+            fanout_max_radius_nm: Some(1_400_000),
+            ..Default::default()
+        };
+        let res_override = run_plane_fanout(&board, &cfg_override).unwrap();
+        assert_eq!(res_override.dedicated_count, 0);
+        assert_eq!(res_override.unfanned_count, 1);
+    }
+
+    #[test]
+    fn equal_priority_fanout_orders_wider_trace_net_before_narrower_net() {
+        use pcb_core::KeepoutRestrictions;
+
+        let mut b = Board::builder("fanout_wide_first", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Power));
+        // NARROW has lower NetId than WIDE, both have equal zone priority 0.
+        let narrow = b.add_net("NARROW");
+        let wide = b.add_net("WIDE");
+
+        b.add_smd_circle_pad(
+            "P_NARROW",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(narrow),
+        );
+        b.add_smd_circle_pad(
+            "P_WIDE",
+            Point::mm(12.0, 8.0),
+            Nm::from_mm(0.6),
+            LayerId(0),
+            Some(wide),
+        );
+
+        // Surround everything except a tiny window around (11.0, 8.0) with via keepouts so
+        // only ONE of the two pads can place a via in the contested slot.
+        let via_ko = KeepoutRestrictions {
+            tracks: false,
+            vias: true,
+            copper_pours: false,
+        };
+        b.add_keepout_with_restrictions(
+            "KO_L",
+            Rect::from_mm(0.0, 0.0, 10.65, 16.0),
+            LayerSet::All,
+            via_ko,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_R",
+            Rect::from_mm(11.35, 0.0, 24.0, 16.0),
+            LayerSet::All,
+            via_ko,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_T",
+            Rect::from_mm(10.65, 0.0, 11.35, 7.65),
+            LayerSet::All,
+            via_ko,
+        );
+        b.add_keepout_with_restrictions(
+            "KO_B",
+            Rect::from_mm(10.65, 8.35, 11.35, 16.0),
+            LayerSet::All,
+            via_ko,
+        );
+
+        let full = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 23.5, 15.5));
+        b.add_zone(narrow, LayerId(1), full.clone(), Nm::from_um(250));
+        b.add_zone(wide, LayerId(2), full, Nm::from_um(250));
+
+        let mut board = b.build();
+        board.rules.clearance = Nm::from_mm(0.2);
+        board.rules.min_clearance = Some(Nm::from_mm(0.2));
+        board.rules.via_diameter = Nm::from_mm(0.5);
+        board.rules.via_drill = Nm::from_mm(0.25);
+        board.rules.allow_via_in_pad = false;
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == narrow)
+            .unwrap()
+            .trace_width = Some(Nm::from_mm(0.2));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == wide)
+            .unwrap()
+            .trace_width = Some(Nm::from_mm(0.8));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == wide)
+            .unwrap()
+            .min_trace_width = Some(Nm::from_mm(0.2));
+
+        let res = run_plane_fanout(&board, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(
+            res.dedicated_count, 1,
+            "only one via fits in the contested slot"
+        );
+        assert_eq!(
+            res.vias[0].net, wide,
+            "wider equal-priority net must claim the contested fanout via before narrower net"
         );
     }
 }

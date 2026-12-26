@@ -16,7 +16,7 @@ use pcb_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::config::PourPipelineConfig;
+use crate::config::{PourPipelineConfig, resolve_escape_max_radius_nm};
 use crate::connectivity::{NetIslandRef, analyze_net_components};
 use crate::filler::fill_zones;
 use crate::stitch::{is_track_legal, is_via_legal, make_through_via, stitch_net_pours};
@@ -182,14 +182,16 @@ pub(crate) fn recover_tier1_dogbone(
         .max_by_key(|&c| (comp_pad_count[c], comp_area[c]))
         .unwrap_or(0);
 
-    let eff_clr = board.effective_clearance(Some(net_id), None).0;
+    let eff_clr = board.effective_clearance(Some(net_id), None);
     let via_d = board.rules.via_diameter.0;
     let via_r = (via_d + 1) / 2;
     let track_w = board.effective_trace_width(net_id);
-    let max_radius = config
-        .dogbone_max_radius_nm
-        .unwrap_or_else(|| 2_i64.saturating_mul(via_d.saturating_add(eff_clr)))
-        .max(via_d);
+    let max_radius = resolve_escape_max_radius_nm(
+        config.dogbone_max_radius_nm,
+        board.rules.via_diameter,
+        track_w,
+        eff_clr,
+    );
 
     const RING_STEP_NM: i64 = 125_000; // 0.125 mm
     const NUM_ANGLES: usize = 16; // includes all 8 octilinear directions
@@ -234,8 +236,9 @@ pub(crate) fn recover_tier1_dogbone(
             continue;
         }
 
-        // 2. Search concentric off-grid rings for the shortest legal dog-bone stub + via
-        //    (or direct same-layer stub into a live pour on `pad_layer`).
+        // 2. Search concentric off-grid rings width-first down `neckdown_width_ladder` for the
+        //    shortest legal dog-bone stub + via (or direct same-layer stub into a live pour on
+        //    `pad_layer`, preferred over a via on the same ring) (ADR-0014).
         let pad_r = pad.shape.bounding_radius_nm().ceil() as i64;
         let min_via_r = if board.rules.allow_via_in_pad && pad.drill.is_none() {
             RING_STEP_NM
@@ -243,95 +246,101 @@ pub(crate) fn recover_tier1_dogbone(
             pad_r.saturating_add(via_r).saturating_add(25_000)
         };
 
-        let mut best_via_candidate: Option<(i64, Point, usize)> = None;
-        let mut best_stub_only: Option<(i64, Point, usize)> = None;
+        let width_ladder = board.neckdown_width_ladder(net_id, pad);
+        for w in width_ladder {
+            let mut best_via_candidate: Option<(i64, Point, usize)> = None;
+            let mut best_stub_only: Option<(i64, Point, usize)> = None;
 
-        let mut r = RING_STEP_NM;
-        while r <= max_radius {
-            for k in 0..NUM_ANGLES {
-                let angle = (k as f64) * (2.0 * PI / (NUM_ANGLES as f64));
-                let cx = pad.position.x.0 + ((r as f64) * angle.cos()).round() as i64;
-                let cy = pad.position.y.0 + ((r as f64) * angle.sin()).round() as i64;
-                let pt = Point::nm(cx, cy);
+            let mut r = RING_STEP_NM;
+            while r <= max_radius {
+                for k in 0..NUM_ANGLES {
+                    let angle = (k as f64) * (2.0 * PI / (NUM_ANGLES as f64));
+                    let cx = pad.position.x.0 + ((r as f64) * angle.cos()).round() as i64;
+                    let cy = pad.position.y.0 + ((r as f64) * angle.sin()).round() as i64;
+                    let pt = Point::nm(cx, cy);
 
-                // Check direct same-layer stub to live pour (no via needed!).
-                if best_stub_only.is_none() {
-                    let cur_my = find(&mut parent, analysis.pad_comp[pi]);
-                    let mut same_layer_hit = None;
-                    for (idx, isl) in islands.iter().enumerate() {
-                        if isl.layer == pad_layer && isl.polygon.contains_point(pt) {
-                            let rc = find(&mut parent, analysis.island_comp[idx]);
-                            if rc != cur_my && analysis.comp_has_pad[analysis.island_comp[idx]] {
-                                same_layer_hit = Some(rc);
-                                break;
+                    // Check direct same-layer stub to live pour (no via needed!).
+                    if best_stub_only.is_none() {
+                        let cur_my = find(&mut parent, analysis.pad_comp[pi]);
+                        let mut same_layer_hit = None;
+                        for (idx, isl) in islands.iter().enumerate() {
+                            if isl.layer == pad_layer && isl.polygon.contains_point(pt) {
+                                let rc = find(&mut parent, analysis.island_comp[idx]);
+                                if rc != cur_my && analysis.comp_has_pad[analysis.island_comp[idx]]
+                                {
+                                    same_layer_hit = Some(rc);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(hit_comp) = same_layer_hit {
+                            let cand = Track {
+                                net: net_id,
+                                layer: pad_layer,
+                                start: pad.position,
+                                end: pt,
+                                width: w,
+                            };
+                            if is_track_legal(board, &cand, tracks, vias) {
+                                best_stub_only = Some((r, pt, hit_comp));
                             }
                         }
                     }
-                    if let Some(hit_comp) = same_layer_hit {
+
+                    // Check dog-bone stub + Through-Via.
+                    if r >= min_via_r
+                        && best_via_candidate.is_none()
+                        && let Some(hit_comp) = via_hits_other_comp(pt, &mut parent)
+                        && is_via_legal(board, net_id, pt, tracks, vias)
+                    {
                         let cand = Track {
                             net: net_id,
                             layer: pad_layer,
                             start: pad.position,
                             end: pt,
-                            width: track_w,
+                            width: w,
                         };
                         if is_track_legal(board, &cand, tracks, vias) {
-                            best_stub_only = Some((r, pt, hit_comp));
+                            best_via_candidate = Some((r, pt, hit_comp));
                         }
                     }
                 }
 
-                // Check dog-bone stub + Through-Via.
-                if r >= min_via_r
-                    && best_via_candidate.is_none()
-                    && let Some(hit_comp) = via_hits_other_comp(pt, &mut parent)
-                    && is_via_legal(board, net_id, pt, tracks, vias)
-                {
-                    let cand = Track {
-                        net: net_id,
-                        layer: pad_layer,
-                        start: pad.position,
-                        end: pt,
-                        width: track_w,
-                    };
-                    if is_track_legal(board, &cand, tracks, vias) {
-                        best_via_candidate = Some((r, pt, hit_comp));
-                    }
+                if best_stub_only.is_some() || best_via_candidate.is_some() {
+                    break;
                 }
+                r = r.saturating_add(RING_STEP_NM);
             }
 
-            if best_stub_only.is_some() || best_via_candidate.is_some() {
+            if let Some((_, pt, hit_comp)) = best_stub_only {
+                tracks.push(Track {
+                    net: net_id,
+                    layer: pad_layer,
+                    start: pad.position,
+                    end: pt,
+                    width: w,
+                });
+                stats.tier1_tracks += 1;
+                stats.modified = true;
+                union(&mut parent, analysis.pad_comp[pi], hit_comp);
+                break;
+            } else if let Some((_, pt, hit_comp)) = best_via_candidate
+                && let Some(via) = make_through_via(board, net_id, pt)
+            {
+                tracks.push(Track {
+                    net: net_id,
+                    layer: pad_layer,
+                    start: pad.position,
+                    end: pt,
+                    width: w,
+                });
+                vias.push(via);
+                stats.tier1_tracks += 1;
+                stats.tier1_vias += 1;
+                stats.modified = true;
+                union(&mut parent, analysis.pad_comp[pi], hit_comp);
                 break;
             }
-            r = r.saturating_add(RING_STEP_NM);
-        }
-
-        if let Some((_, pt, hit_comp)) = best_stub_only {
-            tracks.push(Track {
-                net: net_id,
-                layer: pad_layer,
-                start: pad.position,
-                end: pt,
-                width: track_w,
-            });
-            stats.tier1_tracks += 1;
-            stats.modified = true;
-            union(&mut parent, analysis.pad_comp[pi], hit_comp);
-        } else if let Some((_, pt, hit_comp)) = best_via_candidate
-            && let Some(via) = make_through_via(board, net_id, pt)
-        {
-            tracks.push(Track {
-                net: net_id,
-                layer: pad_layer,
-                start: pad.position,
-                end: pt,
-                width: track_w,
-            });
-            vias.push(via);
-            stats.tier1_tracks += 1;
-            stats.tier1_vias += 1;
-            stats.modified = true;
-            union(&mut parent, analysis.pad_comp[pi], hit_comp);
         }
     }
 }
@@ -1798,5 +1807,111 @@ mod tests {
                 "re-pour after stitching must carve clearance hole in foreign L2 zone"
             );
         }
+    }
+
+    #[test]
+    fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
+        let pwr = Net {
+            id: NetId(0),
+            name: "PWR".into(),
+            trace_width: Some(Nm::from_mm(0.8)),
+            min_trace_width: Some(Nm::from_mm(0.2)),
+            clearance: None,
+        };
+        let sig = net(1, "SIG");
+
+        // Stranded F.Cu narrow rect pad flanked by foreign pads leaving a 1.10 mm gap:
+        // 0.8 mm stub needs 1.20 mm gap (fails); 0.3 mm stub needs 0.70 mm gap (succeeds).
+        let stranded = Pad {
+            id: PadId(0),
+            name: "P_STRANDED".into(),
+            position: Point::mm(10.0, 10.0),
+            shape: PadShape::Rect {
+                width: Nm::from_mm(0.3),
+                height: Nm::from_mm(0.8),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Single(LayerId(0)),
+            net: Some(NetId(0)),
+            drill: None,
+            zone_connect: None,
+        };
+        let flank_l = Pad {
+            id: PadId(1),
+            name: "FLANK_L".into(),
+            position: Point::mm(9.30, 10.0),
+            shape: PadShape::Rect {
+                width: Nm::from_mm(0.3),
+                height: Nm::from_mm(2.0),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Single(LayerId(0)),
+            net: Some(NetId(1)),
+            drill: None,
+            zone_connect: None,
+        };
+        let flank_r = Pad {
+            id: PadId(2),
+            name: "FLANK_R".into(),
+            position: Point::mm(10.70, 10.0),
+            shape: PadShape::Rect {
+                width: Nm::from_mm(0.3),
+                height: Nm::from_mm(2.0),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Single(LayerId(0)),
+            net: Some(NetId(1)),
+            drill: None,
+            zone_connect: None,
+        };
+        // Primary pad connected to B.Cu pour.
+        let primary = tht_pad(3, NetId(0), 4_000_000, 10_000_000, 1_200_000);
+
+        let mut board = two_layer_board(vec![pwr, sig], vec![stranded, flank_l, flank_r, primary]);
+        board.rules.trace_width = Nm::from_mm(0.25);
+        board.rules.clearance = Nm::from_mm(0.2);
+        board.rules.min_clearance = Some(Nm::from_mm(0.2));
+        board.rules.via_diameter = Nm::from_mm(0.5);
+        board.rules.via_drill = Nm::from_mm(0.25);
+        board.rules.allow_via_in_pad = false;
+
+        let pour = PourResult {
+            zones: vec![filled_zone(
+                NetId(0),
+                LayerId(1),
+                vec![rect_poly(1_000_000, 1_000_000, 19_000_000, 19_000_000)],
+            )],
+            dead_copper: Vec::new(),
+        };
+
+        let mut tracks = Vec::new();
+        let mut vias = Vec::new();
+        let mut stats = RecoveryStats::default();
+        recover_tier1_dogbone(
+            &board,
+            NetId(0),
+            &pour,
+            &mut tracks,
+            &mut vias,
+            &PourPipelineConfig::default(),
+            &mut stats,
+        );
+
+        assert!(
+            stats.modified,
+            "tier-1 dogbone should recover flanked pad via neckdown"
+        );
+        assert_eq!(stats.tier1_tracks, 1);
+        assert_eq!(stats.tier1_vias, 1);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            tracks[0].width,
+            Nm::from_mm(0.3),
+            "tier-1 dogbone should pick pad min_extent 0.3 mm on the width-first ladder"
+        );
+        assert_eq!(
+            missing_pad_connections(&board, NetId(0), &tracks, &vias, &pour),
+            0
+        );
     }
 }

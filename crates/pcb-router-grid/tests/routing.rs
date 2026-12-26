@@ -1639,3 +1639,277 @@ fn tier2_stub_occupancy_blocks_foreign_crossing_and_collinear_tier1_emits_zero_s
         out2.drc.violations
     );
 }
+
+#[test]
+fn fine_pitch_pad_entry_neckdown_emits_narrow_stub_and_full_width_trunk() {
+    // 0.8 mm power net entering the middle pad of a tight 0.5 mm-pitch SMD row:
+    // adjacent foreign pads sit 0.5 mm away on both sides, so a 0.8 mm stub cannot clear
+    // them (0.4 + 0.125 + 0.2 = 0.725 mm > 0.5 mm), while a necked stub (e.g. 0.25 mm)
+    // exits cleanly to a full-0.8 mm-legal handoff cell and routes the trunk at 0.8 mm.
+    let mut b = Board::builder("fine_pitch_neckdown", Rect::from_mm(0.0, 0.0, 20.0, 12.0))
+        .layers(2)
+        .rules(DesignRules {
+            trace_width: Nm::from_mm(0.2),
+            min_trace_width: Some(Nm::from_mm(0.15)),
+            clearance: Nm::from_mm(0.15),
+            edge_clearance: Nm::from_mm(0.3),
+            ..Default::default()
+        });
+    let pwr = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.8)), None);
+    let sig_l = b.add_net("SIG_L");
+    let sig_r = b.add_net("SIG_R");
+
+    // 0.5 mm-pitch SMD row centered at y=6.0: pads 0.22 mm x 0.8 mm at x = 4.5, 5.0, 5.5
+    let fine_shape = PadShape::Rect {
+        width: Nm::from_mm(0.22),
+        height: Nm::from_mm(0.8),
+    };
+    b.add_pad(
+        "U1.1",
+        Point::mm(4.5, 6.0),
+        fine_shape,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(sig_l),
+        None,
+    );
+    b.add_pad(
+        "U1.2",
+        Point::mm(5.0, 6.0),
+        fine_shape,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(pwr),
+        None,
+    );
+    b.add_pad(
+        "U1.3",
+        Point::mm(5.5, 6.0),
+        fine_shape,
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(sig_r),
+        None,
+    );
+
+    // Large remote destination pad for PWR
+    b.add_smd_circle_pad(
+        "J1.1",
+        Point::mm(15.0, 6.0),
+        Nm::from_mm(1.4),
+        LayerId(0),
+        Some(pwr),
+    );
+    // Remote pads for SIG_L and SIG_R so they also route cleanly
+    b.add_smd_circle_pad(
+        "R1.1",
+        Point::mm(2.0, 3.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig_l),
+    );
+    b.add_smd_circle_pad(
+        "R2.1",
+        Point::mm(8.0, 9.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig_r),
+    );
+
+    let board = b.build();
+    let cfg = GridConfig::default();
+    let router = GridRouter::new(cfg.clone());
+    let routed = router
+        .route(&board)
+        .expect("fine-pitch neckdown board must route");
+
+    let pwr_tracks: Vec<&Track> = routed
+        .solution
+        .tracks
+        .iter()
+        .filter(|t| t.net == pwr)
+        .collect();
+    assert!(!pwr_tracks.is_empty(), "PWR net must emit tracks");
+
+    let floor = board.effective_min_trace_width(pwr);
+    let target_w = board.effective_trace_width(pwr);
+    let necked: Vec<&&Track> = pwr_tracks.iter().filter(|t| t.width < target_w).collect();
+    let full: Vec<&&Track> = pwr_tracks.iter().filter(|t| t.width == target_w).collect();
+
+    assert!(
+        !necked.is_empty(),
+        "expected at least one necked stub on PWR, got widths: {:?}",
+        pwr_tracks.iter().map(|t| t.width).collect::<Vec<_>>()
+    );
+    assert!(
+        !full.is_empty(),
+        "expected full 0.8 mm trunk segments on PWR, got widths: {:?}",
+        pwr_tracks.iter().map(|t| t.width).collect::<Vec<_>>()
+    );
+    for t in &necked {
+        assert!(
+            t.width >= floor,
+            "necked stub width {} must be >= floor {}",
+            t.width,
+            floor
+        );
+        let len = t.start.distance_nm(t.end);
+        assert!(
+            len <= cfg.max_neckdown_length.0 as f64 + 1.0,
+            "necked stub length {len} nm exceeds max_neckdown_length {}",
+            cfg.max_neckdown_length
+        );
+    }
+
+    let outcome = run_scenario(
+        &router,
+        &Scenario {
+            id: "fine_pitch_neckdown",
+            description: "0.8 mm power net necking down into 0.5 mm-pitch SMD row",
+            board,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+    assert!(
+        outcome.drc.is_clean(),
+        "expected 0 DRC violations, got: {:?}",
+        outcome.drc.violations
+    );
+}
+
+#[test]
+fn ample_clearance_small_pad_emits_full_width_no_proactive_neckdown() {
+    // 0.8 mm power net entering an isolated 0.3 mm pad with ample surrounding clearance:
+    // must NOT proactively narrow just because active_w > pad.shape.min_extent().
+    let mut b = Board::builder("ample_clearance_wide", Rect::from_mm(0.0, 0.0, 16.0, 10.0))
+        .layers(2)
+        .rules(DesignRules {
+            trace_width: Nm::from_mm(0.2),
+            min_trace_width: Some(Nm::from_mm(0.15)),
+            clearance: Nm::from_mm(0.2),
+            edge_clearance: Nm::from_mm(0.3),
+            ..Default::default()
+        });
+    let pwr = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.8)), None);
+
+    b.add_smd_circle_pad(
+        "P_SMALL",
+        Point::mm(4.0, 5.0),
+        Nm::from_mm(0.3),
+        LayerId(0),
+        Some(pwr),
+    );
+    b.add_smd_circle_pad(
+        "P_LARGE",
+        Point::mm(12.0, 5.0),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(pwr),
+    );
+
+    let board = b.build();
+    let router = GridRouter::default();
+    let routed = router.route(&board).expect("ample clearance must route");
+
+    let target_w = board.effective_trace_width(pwr);
+    assert!(
+        !routed.solution.tracks.is_empty(),
+        "expected routed tracks on PWR"
+    );
+    for t in &routed.solution.tracks {
+        assert_eq!(
+            t.width, target_w,
+            "must not proactively narrow when full width {target_w} is legal; got {}",
+            t.width
+        );
+    }
+
+    let outcome = run_scenario(
+        &router,
+        &Scenario {
+            id: "ample_clearance_wide",
+            description: "0.8 mm net on isolated 0.3 mm pad must not proactively narrow",
+            board,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(
+        outcome.drc.is_clean(),
+        "expected 0 DRC violations, got: {:?}",
+        outcome.drc.violations
+    );
+}
+
+#[test]
+fn wide_trace_via_landing_respects_active_width_pad_clearance() {
+    // Regression for active_w (0.8 mm) > via_diameter (0.6 mm):
+    // A foreign SMD pad on L1 sits 0.525 mm from the shortest via column (8.0, 5.0),
+    // which is legal for a 0.6 mm via (0.3 + 0.2 = 0.500 mm <= 0.525 mm) but illegal
+    // for an 0.8 mm track leaving that via on L1 (0.4 + 0.2 = 0.600 mm > 0.525 mm).
+    let mut b = Board::builder("wide_via_landing", Rect::from_mm(0.0, 0.0, 16.0, 10.0))
+        .layers(2)
+        .rules(DesignRules {
+            trace_width: Nm::from_mm(0.25),
+            clearance: Nm::from_mm(0.2),
+            via_diameter: Nm::from_mm(0.6),
+            via_drill: Nm::from_mm(0.3),
+            edge_clearance: Nm::from_mm(0.3),
+            ..Default::default()
+        });
+    let pwr = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.8)), None);
+    let foreign = b.add_net("FOREIGN");
+
+    b.add_smd_circle_pad(
+        "P_SRC",
+        Point::mm(3.0, 5.0),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(pwr),
+    );
+    b.add_smd_circle_pad(
+        "P_DST",
+        Point::mm(13.0, 5.0),
+        Nm::from_mm(1.2),
+        LayerId(1),
+        Some(pwr),
+    );
+    // Keepout on L0 forces transition to L1 at or before x = 8.0 mm.
+    b.add_keepout(
+        "KO_L0",
+        Rect::from_mm(8.5, 0.0, 16.0, 10.0),
+        LayerSet::Single(LayerId(0)),
+    );
+    // Foreign pad on L1 with bottom edge at y = 5.525 mm (center 5.75 mm, height 0.45 mm):
+    // distance to (8.0, 5.0) is 0.525 mm -> via-legal (0.500 mm), track-illegal (0.600 mm).
+    b.add_pad(
+        "F_L1",
+        Point::mm(8.0, 5.75),
+        PadShape::Rect {
+            width: Nm::from_mm(0.6),
+            height: Nm::from_mm(0.45),
+        },
+        0,
+        LayerSet::Single(LayerId(1)),
+        Some(foreign),
+        None,
+    );
+
+    let board = b.build();
+    let router = GridRouter::default();
+    let outcome = run_scenario(
+        &router,
+        &Scenario {
+            id: "wide_via_landing",
+            description: "0.8 mm trace (> 0.6 mm via) must not land a via on a track-blocked cell",
+            board,
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(outcome.error.is_none(), "route error: {:?}", outcome.error);
+    assert!(
+        outcome.drc.is_clean(),
+        "expected 0 DRC violations, got: {:?}",
+        outcome.drc.violations
+    );
+}

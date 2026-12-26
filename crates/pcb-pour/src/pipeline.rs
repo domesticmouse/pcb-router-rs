@@ -130,9 +130,9 @@ fn pour_err_to_route_err(err: PourError) -> RouteError {
     RouteError::RoutingFailed(format!("pour failed: {err}"))
 }
 
-/// Identify all poured nets sorted by `(Reverse(max_priority), net_id)` and the subset of
-/// poured nets whose connectable pads all lie inside or project onto a same-net **Zone Outline**
-/// (ADR-0008).
+/// Identify all poured nets sorted by `(Reverse(max_priority), Reverse(track_w), net_id)` and
+/// the subset of poured nets whose connectable pads all lie inside or project onto a same-net
+/// **Zone Outline** (ADR-0008, ADR-0014).
 fn classify_poured_nets(board: &Board) -> (Vec<NetId>, Vec<NetId>) {
     let mut max_priority_by_net: FxHashMap<NetId, u32> = FxHashMap::default();
     for z in &board.zones {
@@ -142,13 +142,13 @@ fn classify_poured_nets(board: &Board) -> (Vec<NetId>, Vec<NetId>) {
             .or_insert(z.priority);
     }
 
-    let mut ordered_poured: Vec<(u32, NetId)> = max_priority_by_net
+    let mut ordered_poured: Vec<(u32, Nm, NetId)> = max_priority_by_net
         .into_iter()
-        .map(|(net, prio)| (prio, net))
+        .map(|(net, prio)| (prio, board.effective_trace_width(net), net))
         .collect();
-    ordered_poured.sort_by_key(|&(prio, net)| (Reverse(prio), net));
+    ordered_poured.sort_by_key(|&(prio, track_w, net)| (Reverse(prio), Reverse(track_w), net));
 
-    let ordered_nets: Vec<NetId> = ordered_poured.iter().map(|&(_, net)| net).collect();
+    let ordered_nets: Vec<NetId> = ordered_poured.iter().map(|&(_, _, net)| net).collect();
     let mut deferred_nets = Vec::new();
 
     for &net_id in &ordered_nets {
@@ -1366,5 +1366,60 @@ mod tests {
             .unwrap();
         assert!(n2.contains("tier2_runs=1 "), "note={n2}");
         assert!(n2.contains("tier3_iters=1 "), "note={n2}");
+    }
+
+    #[test]
+    fn classify_poured_nets_orders_wider_trace_first_on_equal_priority() {
+        let mut b = Board::builder("prio_wide", Rect::from_mm(0.0, 0.0, 30.0, 20.0));
+        let high_narrow = b.add_net("HIGH_NARROW");
+        let eq_narrow = b.add_net("EQ_NARROW");
+        let eq_wide = b.add_net("EQ_WIDE");
+        let low_wide = b.add_net("LOW_WIDE");
+
+        let rect = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 29.0, 19.0));
+        for (net, prio) in [
+            (high_narrow, 5),
+            (eq_narrow, 1),
+            (eq_wide, 1),
+            (low_wide, 0),
+        ] {
+            let mut z =
+                pcb_core::ZoneOutline::new(net, LayerId::BOTTOM, rect.clone(), Nm::from_um(250));
+            z.priority = prio;
+            b.add_zone_outline(z);
+        }
+
+        let mut board = b.build();
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == high_narrow)
+            .unwrap()
+            .trace_width = Some(Nm::from_mm(0.2));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == eq_narrow)
+            .unwrap()
+            .trace_width = Some(Nm::from_mm(0.2));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == eq_wide)
+            .unwrap()
+            .trace_width = Some(Nm::from_mm(0.8));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == low_wide)
+            .unwrap()
+            .trace_width = Some(Nm::from_mm(1.0));
+
+        let (ordered, _) = classify_poured_nets(&board);
+        assert_eq!(
+            ordered,
+            vec![high_narrow, eq_wide, eq_narrow, low_wide],
+            "higher priority must win first; equal priority must order wider trace_width first"
+        );
     }
 }
