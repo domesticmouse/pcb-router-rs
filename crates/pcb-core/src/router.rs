@@ -93,6 +93,29 @@ pub struct RouteSeed {
     pub allow_ripup: bool,
 }
 
+impl RouteSeed {
+    /// Validate that every [`LayerId`] referenced by `locked_tracks`, `locked_vias`,
+    /// `existing_tracks`, `existing_vias`, and `plane_trunks` exists in `board.layers`.
+    pub fn validate_layers(&self, board: &Board) -> Result<(), RouteError> {
+        for tr in &self.locked_tracks {
+            crate::seed::resolve_layer_index(board, tr.layer)?;
+        }
+        for v in &self.locked_vias {
+            crate::seed::resolve_via_span_indices(board, v)?;
+        }
+        for tr in &self.existing_tracks {
+            crate::seed::resolve_layer_index(board, tr.layer)?;
+        }
+        for v in &self.existing_vias {
+            crate::seed::resolve_via_span_indices(board, v)?;
+        }
+        for pt in &self.plane_trunks {
+            crate::seed::resolve_layer_index(board, pt.layer)?;
+        }
+        Ok(())
+    }
+}
+
 /// Extension of [`Router`] accepting pre-seeded copper, deferred nets, and plane trunks.
 ///
 /// Routing engines implement `SeededRouter` to participate in multi-stage poured-board
@@ -162,5 +185,72 @@ mod tests {
         let out = router.route(&board).expect("default seeded route succeeds");
         assert!(out.solution.tracks.is_empty());
         assert!(out.solution.vias.is_empty());
+    }
+
+    #[test]
+    fn route_seed_validate_layers_checks_all_fields() {
+        let board = Board::builder("seed_val", crate::Rect::from_mm(0.0, 0.0, 10.0, 10.0)).build();
+        let valid_track = Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: crate::Point::mm(1.0, 1.0),
+            end: crate::Point::mm(2.0, 1.0),
+            width: crate::Nm::from_um(200),
+        };
+        let bad_track = Track {
+            layer: LayerId(99),
+            ..valid_track.clone()
+        };
+        let valid_via = Via {
+            net: NetId(1),
+            position: crate::Point::mm(1.0, 1.0),
+            diameter: crate::Nm::from_um(600),
+            drill: crate::Nm::from_um(300),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+        let bad_via = Via {
+            end_layer: LayerId(99),
+            ..valid_via.clone()
+        };
+        let valid_trunk = PlaneTrunk {
+            net: NetId(1),
+            layer: LayerId(1),
+            polygons: Vec::new(),
+        };
+        let bad_trunk = PlaneTrunk {
+            layer: LayerId(99),
+            ..valid_trunk.clone()
+        };
+
+        let ok_seed = RouteSeed {
+            locked_tracks: vec![valid_track.clone()],
+            locked_vias: vec![valid_via.clone()],
+            existing_tracks: vec![valid_track],
+            existing_vias: vec![valid_via],
+            plane_trunks: vec![valid_trunk],
+            ..Default::default()
+        };
+        assert!(ok_seed.validate_layers(&board).is_ok());
+
+        let mut s = ok_seed.clone();
+        s.locked_tracks.push(bad_track.clone());
+        assert!(s.validate_layers(&board).is_err());
+
+        let mut s = ok_seed.clone();
+        s.locked_vias.push(bad_via.clone());
+        assert!(s.validate_layers(&board).is_err());
+
+        let mut s = ok_seed.clone();
+        s.existing_tracks.push(bad_track);
+        assert!(s.validate_layers(&board).is_err());
+
+        let mut s = ok_seed.clone();
+        s.existing_vias.push(bad_via);
+        assert!(s.validate_layers(&board).is_err());
+
+        let mut s = ok_seed;
+        s.plane_trunks.push(bad_trunk);
+        assert!(s.validate_layers(&board).is_err());
     }
 }

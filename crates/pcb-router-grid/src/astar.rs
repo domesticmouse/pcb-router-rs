@@ -6,21 +6,16 @@ use pcb_core::distance::{
     segment_to_pad_distance_nm,
 };
 use pcb_core::{
-    DebugOverlay, NetId, Nm, Pad, Point, Rect, RouteError, RoutingSolution, Segment, Track, Via,
+    CONTACT_EPS_NM, DebugOverlay, NetId, Nm, Pad, Point, Rect, RouteError, RoutingSolution,
+    SeededComponent, Segment, Track, Via, build_net_components, resolve_layer_index,
+    resolve_via_span_indices,
 };
 
 use crate::grid::{
     Cell, GridEngine, GridGeom, NeckedStubCheck, NetRoute, ResolvedPadEntry, StubSegment,
     net_bbox_perimeter,
 };
-use crate::seed::{
-    FixedTrackOverride, SeededComponent, build_net_components, resolve_layer_index,
-    resolve_via_span_indices,
-};
-
-/// Contact tolerance (10 nm) matching `pcb_drc::connectivity::CONTACT_EPS_NM` for
-/// direct same-net pad-to-pad **Electrical Contact** and contact-only stub emission.
-pub(crate) const CONTACT_EPS_NM: f64 = 10.0;
+use crate::seed::FixedTrackOverride;
 
 // 8 planar octilinear directions: E, NE, N, NW, W, SW, S, SE
 const DIRS: [(i32, i32); 8] = [
@@ -3343,7 +3338,7 @@ mod tests {
         let track_ov = eng.pad_obstacles.begin_net(eng.geom, &board, n1).unwrap();
         let fixed_ov = eng.fixed_copper.begin_net(eng.geom, &board, n1);
 
-        let comp = crate::seed::SeededComponent {
+        let comp = SeededComponent {
             local_pads: Vec::new(),
             fixed_track_indices: vec![0],
             fixed_via_indices: vec![0, 1, 2, 3],
@@ -3544,7 +3539,7 @@ mod tests {
             .begin_net(eng_bb.geom, &board_bb, n1_bb)
             .unwrap();
         let fixed_ov_bb = eng_bb.fixed_copper.begin_net(eng_bb.geom, &board_bb, n1_bb);
-        let comp_bb = crate::seed::SeededComponent {
+        let comp_bb = SeededComponent {
             local_pads: Vec::new(),
             fixed_track_indices: Vec::new(),
             fixed_via_indices: Vec::new(),

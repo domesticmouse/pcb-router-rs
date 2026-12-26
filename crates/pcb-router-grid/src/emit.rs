@@ -2,11 +2,10 @@ use pcb_core::distance::{
     point_to_pad_distance_nm, point_to_segment_distance_nm, segment_to_pad_distance_nm,
 };
 use pcb_core::{
-    DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, Point, Rect, RoutingSolution,
-    Segment, Track, Via,
+    CONTACT_EPS_NM, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, Point, Rect,
+    RoutingSolution, Segment, Track, Via,
 };
 
-use crate::astar::CONTACT_EPS_NM;
 use crate::grid::{Cell, GridEngine, NeckedStubCheck, NetRoute, ResolvedPadEntry, StubSegment};
 
 /// Output of [`GridEngine::compute_contact_only_stubs`].
