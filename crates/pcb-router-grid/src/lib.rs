@@ -102,10 +102,16 @@ impl SeededRouter for GridRouter {
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 iterations,
                 estimated_heap_bytes,
-                notes: vec![format!(
-                    "grid={}x{}x{} pitch={}",
-                    engine.geom.nx, engine.geom.ny, engine.geom.nl, self.config.pitch
-                )],
+                notes: vec![
+                    format!(
+                        "grid={}x{}x{} pitch={}",
+                        engine.geom.nx, engine.geom.ny, engine.geom.nl, self.config.pitch
+                    ),
+                    format!(
+                        "astar_pops={} heap_pops={}",
+                        engine.total_astar_pops, engine.total_astar_heap_pops
+                    ),
+                ],
             },
             debug,
         })

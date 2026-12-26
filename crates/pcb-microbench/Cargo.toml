@@ -14,6 +14,7 @@ pcb-drc = { path = "../pcb-drc" }
 pcb-harness = { path = "../pcb-harness" }
 pcb-pour = { path = "../pcb-pour" }
 pcb-router-grid = { path = "../pcb-router-grid" }
+rustc-hash = { workspace = true }
 
 [[bench]]
 name = "grid_routing"

@@ -480,6 +480,9 @@ pub(crate) struct GridEngine<'a> {
     /// Deterministic counter of initial A* heap seeds pushed across `astar_search_to_tree` calls.
     #[cfg(test)]
     pub(crate) total_astar_heap_seeds: u64,
+    /// PROTOTYPE instrumentation: valid A* pops and total heap pops.
+    pub(crate) total_astar_pops: u64,
+    pub(crate) total_astar_heap_pops: u64,
 }
 
 impl<'a> GridEngine<'a> {
@@ -703,6 +706,8 @@ impl<'a> GridEngine<'a> {
             ripup_vias,
             #[cfg(test)]
             total_astar_heap_seeds: 0,
+            total_astar_pops: 0,
+            total_astar_heap_pops: 0,
         };
 
         // Populate static_flags at base `board.rules.trace_width` (not global max_trace_w).

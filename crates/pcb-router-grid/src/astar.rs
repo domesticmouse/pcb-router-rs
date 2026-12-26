@@ -1293,10 +1293,12 @@ impl<'a> GridEngine<'a> {
         }
 
         while let Some(item) = self.heap.pop() {
+            self.total_astar_heap_pops += 1;
             let item_idx = item.idx as usize;
             if item.g != self.g_score[item_idx] {
                 continue;
             }
+            self.total_astar_pops += 1;
             if self.tree_gen[item_idx] == tree_epoch {
                 // Reconstruct path from goal back to source.
                 let mut rev = Vec::new();
