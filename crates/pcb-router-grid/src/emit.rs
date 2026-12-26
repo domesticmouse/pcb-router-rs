@@ -7,13 +7,13 @@ use pcb_core::{
 };
 
 use crate::astar::CONTACT_EPS_NM;
-use crate::grid::{Cell, GridEngine, NetRoute, ResolvedPadEntry, StubSegment};
+use crate::grid::{Cell, GridEngine, NeckedStubCheck, NetRoute, ResolvedPadEntry, StubSegment};
 
 /// Output of [`GridEngine::compute_contact_only_stubs`].
 pub(crate) struct ComputedStubs {
     pub(crate) stub_segments: Vec<StubSegment>,
     pub(crate) stub_check_cells: Vec<usize>,
-    pub(crate) necked_stub_checks: Vec<(usize, Vec<usize>)>,
+    pub(crate) necked_stub_checks: Vec<NeckedStubCheck>,
 }
 
 impl<'a> GridEngine<'a> {
@@ -120,7 +120,7 @@ impl<'a> GridEngine<'a> {
         let mut seen_pairs: Vec<(usize, usize)> = Vec::new();
         let mut stub_segments: Vec<StubSegment> = Vec::new();
         let mut stub_check_cells: Vec<usize> = Vec::new();
-        let mut necked_stub_checks: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut necked_stub_checks: Vec<NeckedStubCheck> = Vec::new();
 
         for entry in pad_entries {
             if endpoint_cells.binary_search(&entry.cell_idx).is_err() {
@@ -164,43 +164,23 @@ impl<'a> GridEngine<'a> {
             }
 
             seen_pairs.push((entry.pad_idx, entry.cell_idx));
-            let stub = Segment::new(pt, pad.position);
-            let stub_idx = stub_segments.len();
-            stub_segments.push(StubSegment {
-                seg: stub,
+            let stub_seg = StubSegment {
+                seg: Segment::new(pt, pad.position),
                 layer: c.l,
                 width: entry.stub_width,
-            });
+            };
+            let stub_idx = stub_segments.len();
+            stub_segments.push(stub_seg);
 
             // Record snapped interior grid cells along the stub so PathFinder conflict checks
             // detect foreign tracks crossing a multi-pitch Tier-2 stub symmetrically.
-            let (px, py) = self.snap_point(pad.position);
-            let steps = px.abs_diff(c.x).saturating_add(py.abs_diff(c.y)).max(1) as usize;
-            if entry.stub_width < width {
-                let mut cells = Vec::with_capacity(steps + 1);
-                for s in 0..=steps {
-                    let t = s as f64 / steps as f64;
-                    let sample = Point::nm(
-                        (pt.x.0 as f64 + (pad.position.x.0 - pt.x.0) as f64 * t).round() as i64,
-                        (pt.y.0 as f64 + (pad.position.y.0 - pt.y.0) as f64 * t).round() as i64,
-                    );
-                    let (sx, sy) = self.snap_point(sample);
-                    cells.push(self.idx(sx, sy, c.l));
-                }
-                cells.sort_unstable();
-                cells.dedup();
-                necked_stub_checks.push((stub_idx, cells));
-            } else {
-                for s in 0..=steps {
-                    let t = s as f64 / steps as f64;
-                    let sample = Point::nm(
-                        (pt.x.0 as f64 + (pad.position.x.0 - pt.x.0) as f64 * t).round() as i64,
-                        (pt.y.0 as f64 + (pad.position.y.0 - pt.y.0) as f64 * t).round() as i64,
-                    );
-                    let (sx, sy) = self.snap_point(sample);
-                    stub_check_cells.push(self.idx(sx, sy, c.l));
-                }
-            }
+            self.record_stub_check_cells(
+                &stub_seg,
+                stub_idx,
+                width,
+                &mut stub_check_cells,
+                &mut necked_stub_checks,
+            );
         }
 
         stub_check_cells.sort_unstable();
@@ -209,6 +189,44 @@ impl<'a> GridEngine<'a> {
             stub_segments,
             stub_check_cells,
             necked_stub_checks,
+        }
+    }
+
+    /// Sample snapped interior grid cells along `stub`, routing full-width stubs to
+    /// `stub_check_cells` and necked stubs (`stub.width < active_w`) to `necked_stub_checks`.
+    pub(crate) fn record_stub_check_cells(
+        &self,
+        stub: &StubSegment,
+        stub_idx: usize,
+        active_w: Nm,
+        stub_check_cells: &mut Vec<usize>,
+        necked_stub_checks: &mut Vec<NeckedStubCheck>,
+    ) {
+        let seg = stub.seg;
+        let (sx0, sy0) = self.snap_point(seg.start);
+        let (sx1, sy1) = self.snap_point(seg.end);
+        let steps = sx0.abs_diff(sx1).saturating_add(sy0.abs_diff(sy1)).max(1) as usize;
+        let push_samples = |target: &mut Vec<usize>| {
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let sample = Point::nm(
+                    (seg.start.x.0 as f64 + (seg.end.x.0 - seg.start.x.0) as f64 * t).round()
+                        as i64,
+                    (seg.start.y.0 as f64 + (seg.end.y.0 - seg.start.y.0) as f64 * t).round()
+                        as i64,
+                );
+                let (cx, cy) = self.snap_point(sample);
+                target.push(self.idx(cx, cy, stub.layer));
+            }
+        };
+        if stub.width < active_w {
+            let mut cells = Vec::with_capacity(steps + 1);
+            push_samples(&mut cells);
+            cells.sort_unstable();
+            cells.dedup();
+            necked_stub_checks.push(NeckedStubCheck { stub_idx, cells });
+        } else {
+            push_samples(stub_check_cells);
         }
     }
 

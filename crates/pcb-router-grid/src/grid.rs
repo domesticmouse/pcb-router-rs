@@ -51,6 +51,14 @@ pub(crate) struct StubSegment {
     pub(crate) width: Nm,
 }
 
+/// Snapped interior grid cells along a necked stub paired with its index into
+/// [`NetRoute::stub_segments`] for lazy exact geometric conflict confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NeckedStubCheck {
+    pub(crate) stub_idx: usize,
+    pub(crate) cells: Vec<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NetRoute {
     pub(crate) net_id: NetId,
@@ -70,9 +78,9 @@ pub(crate) struct NetRoute {
     pub(crate) stub_segments: Vec<StubSegment>,
     /// Snapped interior grid cells along full-width `stub_segments` for O(1) PathFinder conflict checks.
     pub(crate) stub_check_cells: Vec<usize>,
-    /// Snapped interior grid cells along necked (`stub.width < active_w`) stubs, paired with their
-    /// index into `stub_segments` for lazy exact geometric conflict confirmation when `occ_track > 1`.
-    pub(crate) necked_stub_checks: Vec<(usize, Vec<usize>)>,
+    /// Snapped interior grid cells along necked (`stub.width < active_w`) stubs for lazy exact
+    /// geometric conflict confirmation when `occ_track > 1`.
+    pub(crate) necked_stub_checks: Vec<NeckedStubCheck>,
     /// Optional off-grid ripupable seeded vias `(position, diameter, l_lo, l_hi)`.
     pub(crate) seeded_vias: Vec<(Point, Nm, u8, u8)>,
     /// Original seeded geometry preserved verbatim if a ripupable net is never ripped up.
@@ -1259,11 +1267,11 @@ impl<'a> GridEngine<'a> {
                 return true;
             }
         }
-        for (stub_idx, cells) in &route.necked_stub_checks {
-            if cells.iter().any(|&idx| self.occ_track[idx] > 1)
+        for check in &route.necked_stub_checks {
+            if check.cells.iter().any(|&idx| self.occ_track[idx] > 1)
                 && self.necked_stub_conflicts_with_routes(
                     route.net_id,
-                    &route.stub_segments[*stub_idx],
+                    &route.stub_segments[check.stub_idx],
                     routes,
                     self_slot,
                 )
@@ -2776,7 +2784,10 @@ mod tests {
                 width: Nm::from_mm(0.25),
             }],
             stub_check_cells: Vec::new(),
-            necked_stub_checks: vec![(0, vec![check_cell])],
+            necked_stub_checks: vec![NeckedStubCheck {
+                stub_idx: 0,
+                cells: vec![check_cell],
+            }],
             seeded_vias: Vec::new(),
             seeded_geometry: None,
         };

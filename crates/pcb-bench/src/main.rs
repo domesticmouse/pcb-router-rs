@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use clap::Parser;
 use pcb_core::Router;
+use pcb_drc::RouteMetrics;
 use pcb_harness::{
     FixtureSuiteReport, HarnessConfig, KicadFixture, NaiveStraightRouter, Scenario, SuiteReport,
     default_fixtures_dir, load_kicad_fixtures_filtered, run_kicad_suite, run_suite,
@@ -365,6 +366,25 @@ struct MetricsEngine<'a> {
 }
 
 #[derive(Serialize)]
+struct MetricsWidthFidelity {
+    under_target_wirelength_mm: f64,
+    under_target_track_count: usize,
+    wide_net_target_compliance_pct: Option<f64>,
+}
+
+impl From<&RouteMetrics> for MetricsWidthFidelity {
+    fn from(metrics: &RouteMetrics) -> Self {
+        Self {
+            under_target_wirelength_mm: round_decimals(metrics.under_target_wirelength_mm, 3),
+            under_target_track_count: metrics.under_target_track_count,
+            wide_net_target_compliance_pct: metrics
+                .wide_net_target_compliance_pct
+                .map(|pct| round_decimals(pct, 2)),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct MetricsScenarioOutcome<'a> {
     scenario_id: &'a str,
     passed: bool,
@@ -373,9 +393,8 @@ struct MetricsScenarioOutcome<'a> {
     wirelength_mm: f64,
     signal_wirelength_mm: f64,
     poured_net_wirelength_mm: f64,
-    under_target_wirelength_mm: f64,
-    under_target_track_count: usize,
-    wide_net_target_compliance_pct: Option<f64>,
+    #[serde(flatten)]
+    width_fidelity: MetricsWidthFidelity,
     tracks: usize,
     vias: usize,
     signal_via_count: usize,
@@ -415,9 +434,8 @@ struct MetricsKicadReference {
     wirelength_mm: f64,
     signal_wirelength_mm: f64,
     poured_net_wirelength_mm: f64,
-    under_target_wirelength_mm: f64,
-    under_target_track_count: usize,
-    wide_net_target_compliance_pct: Option<f64>,
+    #[serde(flatten)]
+    width_fidelity: MetricsWidthFidelity,
     tracks: usize,
     vias: usize,
     signal_via_count: usize,
@@ -443,9 +461,8 @@ struct MetricsKicadResult<'a> {
     wirelength_mm: f64,
     signal_wirelength_mm: f64,
     poured_net_wirelength_mm: f64,
-    under_target_wirelength_mm: f64,
-    under_target_track_count: usize,
-    wide_net_target_compliance_pct: Option<f64>,
+    #[serde(flatten)]
+    width_fidelity: MetricsWidthFidelity,
     wirelength_delta_mm: f64,
     wirelength_ratio: Option<f64>,
     tracks: usize,
@@ -506,16 +523,7 @@ fn render_metrics_json(
                         o.drc.metrics.poured_net_wirelength_mm,
                         3,
                     ),
-                    under_target_wirelength_mm: round_decimals(
-                        o.drc.metrics.under_target_wirelength_mm,
-                        3,
-                    ),
-                    under_target_track_count: o.drc.metrics.under_target_track_count,
-                    wide_net_target_compliance_pct: o
-                        .drc
-                        .metrics
-                        .wide_net_target_compliance_pct
-                        .map(|pct| round_decimals(pct, 2)),
+                    width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
                     tracks: o.drc.metrics.track_count,
                     vias: o.drc.metrics.via_count,
                     signal_via_count: o.drc.metrics.signal_via_count,
@@ -578,16 +586,7 @@ fn render_metrics_json(
                             o.drc.metrics.poured_net_wirelength_mm,
                             3,
                         ),
-                        under_target_wirelength_mm: round_decimals(
-                            o.drc.metrics.under_target_wirelength_mm,
-                            3,
-                        ),
-                        under_target_track_count: o.drc.metrics.under_target_track_count,
-                        wide_net_target_compliance_pct: o
-                            .drc
-                            .metrics
-                            .wide_net_target_compliance_pct
-                            .map(|pct| round_decimals(pct, 2)),
+                        width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
                         wirelength_delta_mm: round_decimals(o.comparison.wirelength_delta_mm, 3),
                         wirelength_ratio: o
                             .comparison
@@ -639,16 +638,7 @@ fn render_metrics_json(
                         fx.reference_drc.metrics.poured_net_wirelength_mm,
                         3,
                     ),
-                    under_target_wirelength_mm: round_decimals(
-                        fx.reference_drc.metrics.under_target_wirelength_mm,
-                        3,
-                    ),
-                    under_target_track_count: fx.reference_drc.metrics.under_target_track_count,
-                    wide_net_target_compliance_pct: fx
-                        .reference_drc
-                        .metrics
-                        .wide_net_target_compliance_pct
-                        .map(|pct| round_decimals(pct, 2)),
+                    width_fidelity: MetricsWidthFidelity::from(&fx.reference_drc.metrics),
                     tracks: fx.reference_drc.metrics.track_count,
                     vias: fx.reference_drc.metrics.via_count,
                     signal_via_count: fx.reference_drc.metrics.signal_via_count,

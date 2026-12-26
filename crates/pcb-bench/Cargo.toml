@@ -11,6 +11,7 @@ anyhow = { workspace = true }
 askama = { workspace = true }
 clap = { workspace = true }
 pcb-core = { path = "../pcb-core" }
+pcb-drc = { path = "../pcb-drc" }
 pcb-harness = { path = "../pcb-harness" }
 pcb-pour = { path = "../pcb-pour" }
 pcb-router-grid = { path = "../pcb-router-grid" }

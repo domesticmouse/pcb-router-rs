@@ -10,7 +10,8 @@ use pcb_core::{
 };
 
 use crate::grid::{
-    Cell, GridEngine, GridGeom, NetRoute, ResolvedPadEntry, StubSegment, net_bbox_perimeter,
+    Cell, GridEngine, GridGeom, NeckedStubCheck, NetRoute, ResolvedPadEntry, StubSegment,
+    net_bbox_perimeter,
 };
 use crate::seed::{
     FixedTrackOverride, SeededComponent, build_net_components, resolve_layer_index,
@@ -246,16 +247,16 @@ impl<'a> GridEngine<'a> {
         self_slot: usize,
         congested_cells: &mut Vec<u32>,
     ) {
-        for (stub_idx, cells) in &route.necked_stub_checks {
-            if cells.iter().any(|&idx| self.occ_track[idx] > 1)
+        for check in &route.necked_stub_checks {
+            if check.cells.iter().any(|&idx| self.occ_track[idx] > 1)
                 && self.necked_stub_conflicts_with_routes(
                     route.net_id,
-                    &route.stub_segments[*stub_idx],
+                    &route.stub_segments[check.stub_idx],
                     routes,
                     self_slot,
                 )
             {
-                for &idx in cells {
+                for &idx in &check.cells {
                     if self.occ_track[idx] > 1 {
                         congested_cells.push(idx as u32);
                     }
@@ -307,48 +308,23 @@ impl<'a> GridEngine<'a> {
         let active_w = self.rule_halos[rule_idx].trace_width;
         let mut stub_segments: Vec<StubSegment> = Vec::with_capacity(net_tracks.len());
         let mut stub_check_cells: Vec<usize> = Vec::new();
-        let mut necked_stub_checks: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut necked_stub_checks: Vec<NeckedStubCheck> = Vec::new();
         for tr in &net_tracks {
             let l = resolve_layer_index(self.board, tr.layer)?;
-            let seg = tr.segment();
-            let stub_idx = stub_segments.len();
-            stub_segments.push(StubSegment {
-                seg,
+            let stub_seg = StubSegment {
+                seg: tr.segment(),
                 layer: l,
                 width: tr.width,
-            });
-            let (sx0, sy0) = self.snap_point(seg.start);
-            let (sx1, sy1) = self.snap_point(seg.end);
-            let steps = sx0.abs_diff(sx1).saturating_add(sy0.abs_diff(sy1)).max(1) as usize;
-            if tr.width < active_w {
-                let mut cells = Vec::with_capacity(steps + 1);
-                for s in 0..=steps {
-                    let t = s as f64 / steps as f64;
-                    let sample = Point::nm(
-                        (seg.start.x.0 as f64 + (seg.end.x.0 - seg.start.x.0) as f64 * t).round()
-                            as i64,
-                        (seg.start.y.0 as f64 + (seg.end.y.0 - seg.start.y.0) as f64 * t).round()
-                            as i64,
-                    );
-                    let (cx, cy) = self.snap_point(sample);
-                    cells.push(self.idx(cx, cy, l));
-                }
-                cells.sort_unstable();
-                cells.dedup();
-                necked_stub_checks.push((stub_idx, cells));
-            } else {
-                for s in 0..=steps {
-                    let t = s as f64 / steps as f64;
-                    let sample = Point::nm(
-                        (seg.start.x.0 as f64 + (seg.end.x.0 - seg.start.x.0) as f64 * t).round()
-                            as i64,
-                        (seg.start.y.0 as f64 + (seg.end.y.0 - seg.start.y.0) as f64 * t).round()
-                            as i64,
-                    );
-                    let (cx, cy) = self.snap_point(sample);
-                    stub_check_cells.push(self.idx(cx, cy, l));
-                }
-            }
+            };
+            let stub_idx = stub_segments.len();
+            stub_segments.push(stub_seg);
+            self.record_stub_check_cells(
+                &stub_seg,
+                stub_idx,
+                active_w,
+                &mut stub_check_cells,
+                &mut necked_stub_checks,
+            );
         }
         stub_check_cells.sort_unstable();
         stub_check_cells.dedup();
@@ -1061,45 +1037,21 @@ impl<'a> GridEngine<'a> {
             // Tier 2 at full `active_w`: unblocked full-`active_w`-legal handoff cells within
             // `tier2_radius` pitches and `max_neckdown_length`, restricted to the nearest clear
             // ring (`<= min_dist + 0.5 * pitch`).
-            tier2_candidates.clear();
-            let mut min_dist = f64::INFINITY;
-            for dy in -tier2_radius..=tier2_radius {
-                for dx in -tier2_radius..=tier2_radius {
-                    let Some((nx, ny)) = self.offset_xy(gx, gy, dx, dy) else {
-                        continue;
-                    };
-                    let cell_idx = self.idx(nx, ny, l);
-                    if self.is_track_cell_statically_blocked(nx, ny, l, cell_idx, active_w)
-                        || self
-                            .pad_obstacles
-                            .is_track_blocked(cell_idx, track_override)
-                        || self.fixed_copper.is_track_blocked(cell_idx, fixed_override)
-                    {
-                        continue;
-                    }
-                    let pt = self.cell_point(nx, ny);
-                    let d = pt.distance_nm(pad.position);
-                    if d > max_neck_f {
-                        continue;
-                    }
-                    let seg = Segment::new(pt, pad.position);
-                    if self.is_stub_clear(seg, l, net_id, active_w, active_clr, edge_t) {
-                        min_dist = min_dist.min(d);
-                        tier2_candidates.push((d, cell_idx));
-                    }
-                }
-            }
-            let dist_cutoff = min_dist + 0.5 * pitch_f;
-            for &(d, cell_idx) in &tier2_candidates {
-                if d <= dist_cutoff {
-                    out.push(ResolvedPadEntry {
-                        pad_idx,
-                        cell_idx,
-                        is_tier3: false,
-                        stub_width: active_w,
-                    });
-                }
-            }
+            self.collect_tier2_entries_on_layer(
+                net_id,
+                active_w,
+                active_clr,
+                active_w,
+                edge_t,
+                pad_idx,
+                Cell { x: gx, y: gy, l },
+                tier2_radius,
+                max_neck_f,
+                track_override,
+                fixed_override,
+                &mut tier2_candidates,
+                out,
+            );
         }
 
         // Pass 2 (Neckdown): Only when full `active_w` found no legal Tier-1 or Tier-2 entry on
@@ -1114,52 +1066,21 @@ impl<'a> GridEngine<'a> {
                     if !pad.layers.contains(lid) || self.layer_track_disallowed[l as usize] {
                         continue;
                     }
-                    tier2_candidates.clear();
-                    let mut min_dist = f64::INFINITY;
-                    for dy in -tier2_radius..=tier2_radius {
-                        for dx in -tier2_radius..=tier2_radius {
-                            let Some((nx, ny)) = self.offset_xy(gx, gy, dx, dy) else {
-                                continue;
-                            };
-                            let cell_idx = self.idx(nx, ny, l);
-                            if self.is_track_cell_statically_blocked(nx, ny, l, cell_idx, active_w)
-                                || self
-                                    .pad_obstacles
-                                    .is_track_blocked(cell_idx, track_override)
-                                || self.fixed_copper.is_track_blocked(cell_idx, fixed_override)
-                            {
-                                continue;
-                            }
-                            let pt = self.cell_point(nx, ny);
-                            let d = pt.distance_nm(pad.position);
-                            if d > max_neck_f {
-                                continue;
-                            }
-                            let seg = Segment::new(pt, pad.position);
-                            if self.is_stub_clear(
-                                seg,
-                                l,
-                                net_id,
-                                candidate_w,
-                                active_clr,
-                                cand_edge_t,
-                            ) {
-                                min_dist = min_dist.min(d);
-                                tier2_candidates.push((d, cell_idx));
-                            }
-                        }
-                    }
-                    let dist_cutoff = min_dist + 0.5 * pitch_f;
-                    for &(d, cell_idx) in &tier2_candidates {
-                        if d <= dist_cutoff {
-                            out.push(ResolvedPadEntry {
-                                pad_idx,
-                                cell_idx,
-                                is_tier3: false,
-                                stub_width: candidate_w,
-                            });
-                        }
-                    }
+                    self.collect_tier2_entries_on_layer(
+                        net_id,
+                        active_w,
+                        active_clr,
+                        candidate_w,
+                        cand_edge_t,
+                        pad_idx,
+                        Cell { x: gx, y: gy, l },
+                        tier2_radius,
+                        max_neck_f,
+                        track_override,
+                        fixed_override,
+                        &mut tier2_candidates,
+                        out,
+                    );
                 }
                 if out.len() > start_len {
                     break;
@@ -1193,6 +1114,69 @@ impl<'a> GridEngine<'a> {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    /// Scan full-`active_w`-legal Tier-2 handoff cells on `center.l` around `(center.x, center.y)`
+    /// within `tier2_radius` pitches and `max_neck_f` nm, verifying stub clearance at `candidate_w`
+    /// and emitting the nearest clear ring (`<= min_dist + 0.5 * pitch`).
+    #[expect(clippy::too_many_arguments)]
+    fn collect_tier2_entries_on_layer(
+        &self,
+        net_id: NetId,
+        active_w: Nm,
+        active_clr: Nm,
+        candidate_w: Nm,
+        edge_t: f64,
+        pad_idx: usize,
+        center: Cell,
+        tier2_radius: i32,
+        max_neck_f: f64,
+        track_override: Option<&[bool]>,
+        fixed_override: Option<&FixedTrackOverride>,
+        candidates: &mut Vec<(f64, usize)>,
+        out: &mut Vec<ResolvedPadEntry>,
+    ) {
+        let pad = &self.board.pads[pad_idx];
+        let pitch_f = self.geom.pitch as f64;
+        candidates.clear();
+        let mut min_dist = f64::INFINITY;
+        for dy in -tier2_radius..=tier2_radius {
+            for dx in -tier2_radius..=tier2_radius {
+                let Some((nx, ny)) = self.offset_xy(center.x, center.y, dx, dy) else {
+                    continue;
+                };
+                let cell_idx = self.idx(nx, ny, center.l);
+                if self.is_track_cell_statically_blocked(nx, ny, center.l, cell_idx, active_w)
+                    || self
+                        .pad_obstacles
+                        .is_track_blocked(cell_idx, track_override)
+                    || self.fixed_copper.is_track_blocked(cell_idx, fixed_override)
+                {
+                    continue;
+                }
+                let pt = self.cell_point(nx, ny);
+                let d = pt.distance_nm(pad.position);
+                if d > max_neck_f {
+                    continue;
+                }
+                let seg = Segment::new(pt, pad.position);
+                if self.is_stub_clear(seg, center.l, net_id, candidate_w, active_clr, edge_t) {
+                    min_dist = min_dist.min(d);
+                    candidates.push((d, cell_idx));
+                }
+            }
+        }
+        let dist_cutoff = min_dist + 0.5 * pitch_f;
+        for &(d, cell_idx) in candidates.iter() {
+            if d <= dist_cutoff {
+                out.push(ResolvedPadEntry {
+                    pad_idx,
+                    cell_idx,
+                    is_tier3: false,
+                    stub_width: candidate_w,
+                });
             }
         }
     }

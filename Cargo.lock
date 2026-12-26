@@ -452,6 +452,7 @@ dependencies = [
  "askama",
  "clap",
  "pcb-core",
+ "pcb-drc",
  "pcb-harness",
  "pcb-pour",
  "pcb-router-grid",
