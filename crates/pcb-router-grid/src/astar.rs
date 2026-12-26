@@ -1480,9 +1480,10 @@ impl<'a> GridEngine<'a> {
                             continue;
                         }
                         let nidx = self.idx(c.x, c.y, next_l);
-                        // Do not land on a track-disallowed or track-blocked cell (which can
-                        // happen when `active_w > via_diameter`) unless `nidx` is a target cell
-                        // (e.g., a legal drop-via into a Power-layer Plane Trunk or pad entry).
+                        // A non-target via landing on `next_l` must also be track-legal at
+                        // `active_w` because A* will emit a planar track starting at `nidx`.
+                        // Via legality alone is insufficient when `active_w > via_diameter`
+                        // (wider track endcap than via barrel) or inside a tracks-only keepout.
                         if self.tree_gen[nidx] != tree_epoch
                             && (self
                                 .is_track_cell_statically_blocked(c.x, c.y, next_l, nidx, active_w)
@@ -3696,5 +3697,81 @@ mod tests {
         assert_eq!(eng.g_score[dst_hist], 103);
 
         eng.pad_obstacles.end_net(eng.geom, &board, n1);
+    }
+
+    #[test]
+    fn wide_trace_via_does_not_land_on_track_blocked_non_target_cell() {
+        // Regression test for combined_unit CI failure: when active_w (0.80mm) > via_diameter
+        // (0.60mm), a cell on L1 can be via-legal (d = 0.525mm >= 0.30 + 0.20 = 0.50mm) yet
+        // track-blocked (d = 0.525mm < 0.40 + 0.20 = 0.60mm) by a foreign SMD pad on L1.
+        // A* must not drop a via onto that non-target cell and emit a 0.80mm track from it.
+        let mut b = Board::builder("wide_via_landing", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(2)
+            .rules(pcb_core::DesignRules {
+                trace_width: Nm::from_mm(0.25),
+                clearance: Nm::from_mm(0.20),
+                via_diameter: Nm::from_mm(0.60),
+                via_drill: Nm::from_mm(0.30),
+                edge_clearance: Nm::from_mm(0.30),
+                ..pcb_core::DesignRules::default()
+            });
+        let n_wide = b.add_net("PWR");
+        let n_foreign = b.add_net("SIG");
+
+        // Foreign SMD pad on L1 at (5.0, 5.75), height 0.45mm (half-height 0.225mm).
+        // Distance from cell (5.0, 5.0) to pad edge is 0.75 - 0.225 = 0.525mm:
+        //   via-legal:     0.525 >= 0.30 + 0.20 = 0.500mm
+        //   track-blocked: 0.525 <  0.40 + 0.20 = 0.600mm
+        b.add_smd_rect_pad(
+            "FOREIGN.1",
+            Point::mm(5.0, 5.75),
+            Nm::from_mm(0.60),
+            Nm::from_mm(0.45),
+            LayerId(1),
+            Some(n_foreign),
+        );
+        let mut board = b.build();
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_wide)
+            .unwrap()
+            .trace_width = Some(Nm::from_mm(0.80));
+
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.25),
+            ..GridConfig::default()
+        };
+        let mut eng = GridEngine::new(&board, &cfg).unwrap();
+        let active_w = board.effective_trace_width(n_wide);
+        let ov = eng
+            .pad_obstacles
+            .begin_net(eng.geom, &board, n_wide)
+            .unwrap();
+
+        let (cx, cy) = eng.snap_point(Point::mm(5.0, 5.0));
+        let src_l0 = eng.idx(cx, cy, 0);
+        let landing_l1 = eng.idx(cx, cy, 1);
+        let dst_l1 = eng.idx(cx, cy - 4, 1); // (5.0, 4.0) on L1
+
+        assert!(
+            !eng.pad_obstacles.is_via_blocked(landing_l1),
+            "landing cell must be via-legal to exercise the wide-trace via-landing bug"
+        );
+        assert!(
+            eng.pad_obstacles
+                .is_track_blocked(landing_l1, ov.as_deref()),
+            "landing cell must be track-blocked at active_w = 0.80mm"
+        );
+
+        let path = eng
+            .astar_search(&[src_l0], &[dst_l1], &[], active_w, ov.as_deref(), 400)
+            .unwrap();
+        assert!(
+            !path.contains(&Cell { x: cx, y: cy, l: 1 }),
+            "A* must not drop a via onto a track-blocked non-target cell on L1; got path={path:?}"
+        );
+
+        eng.pad_obstacles.end_net(eng.geom, &board, n_wide);
     }
 }
