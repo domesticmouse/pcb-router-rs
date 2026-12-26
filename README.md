@@ -63,6 +63,14 @@ cargo mutants --package pcb-core
 
 [`.github/workflows/mutants.yml`](.github/workflows/mutants.yml) runs `cargo mutants --in-diff` on pull requests and a 4-shard round-robin full sweep weekly (and on manual `workflow_dispatch`, with an optional `package` input).
 
+### Git Pre-Commit Hook
+
+Enable the repository's pre-commit formatting hook (`cargo fmt --all -- --check`) once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## Adding a New Routing Engine
 
 1. Create `crates/pcb-router-<style>` depending on `pcb-core` (and `pcb-harness` as a dev-dependency).
