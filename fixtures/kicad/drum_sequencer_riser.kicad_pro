@@ -271,13 +271,36 @@
         "via_diameter": 0.6,
         "via_drill": 0.3,
         "wire_width": 6
+      },
+      {
+        "bus_width": null,
+        "clearance": null,
+        "diff_pair_gap": null,
+        "diff_pair_via_gap": null,
+        "diff_pair_width": null,
+        "line_style": null,
+        "microvia_diameter": null,
+        "microvia_drill": null,
+        "name": "Power",
+        "pcb_color": "rgba(0, 0, 0, 0.000)",
+        "priority": 0,
+        "schematic_color": "rgba(0, 0, 0, 0.000)",
+        "track_width": 0.5,
+        "tuning_profile": "",
+        "via_diameter": null,
+        "via_drill": null,
+        "wire_width": null
       }
     ],
     "meta": {
       "version": 5
     },
     "net_colors": null,
-    "netclass_assignments": null,
+    "netclass_assignments": {
+      "+12V": [
+        "Power"
+      ]
+    },
     "netclass_patterns": []
   },
   "pcbnew": {
