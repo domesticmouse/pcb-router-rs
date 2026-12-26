@@ -1352,9 +1352,9 @@ impl<'a> GridEngine<'a> {
                         // Via legality alone is insufficient when `active_w > via_diameter`
                         // (wider track endcap than via barrel) or inside a tracks-only keepout.
                         if self.tree_gen[nidx] != tree_epoch
-                            && (self.is_track_cell_statically_blocked(
-                                c.x, c.y, next_l, nidx, active_w,
-                            ) || self.pad_obstacles.is_track_blocked(nidx, track_override)
+                            && (self
+                                .is_track_cell_statically_blocked(c.x, c.y, next_l, nidx, active_w)
+                                || self.pad_obstacles.is_track_blocked(nidx, track_override)
                                 || self.fixed_copper.is_track_blocked(nidx, fixed_override))
                         {
                             continue;
@@ -3613,7 +3613,8 @@ mod tests {
             "landing cell must be via-legal to exercise the wide-trace via-landing bug"
         );
         assert!(
-            eng.pad_obstacles.is_track_blocked(landing_l1, ov.as_deref()),
+            eng.pad_obstacles
+                .is_track_blocked(landing_l1, ov.as_deref()),
             "landing cell must be track-blocked at active_w = 0.80mm"
         );
 
@@ -3621,11 +3622,7 @@ mod tests {
             .astar_search(&[src_l0], &[dst_l1], &[], active_w, ov.as_deref(), 400)
             .unwrap();
         assert!(
-            !path.contains(&Cell {
-                x: cx,
-                y: cy,
-                l: 1
-            }),
+            !path.contains(&Cell { x: cx, y: cy, l: 1 }),
             "A* must not drop a via onto a track-blocked non-target cell on L1; got path={path:?}"
         );
 
