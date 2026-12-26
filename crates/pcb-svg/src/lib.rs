@@ -523,13 +523,25 @@ pub fn render_svg(
                 let (x1, y1) = map_pt(track.start);
                 let (x2, y2) = map_pt(track.end);
                 let sw = (track.width.as_mm() * scale).max(1.0);
-                let _ = writeln!(
-                    svg,
-                    r#"    <line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke-width="{sw:.2}"><title>{} on {} ({:.3}mm)</title></line>"#,
-                    track.net,
-                    escape_xml(&layer.name),
-                    track.width.as_mm()
-                );
+                let target_width = board.effective_trace_width(track.net);
+                if track.width < target_width {
+                    let _ = writeln!(
+                        svg,
+                        r#"    <line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke-width="{sw:.2}" data-neckdown="true"><title>{} on {} ({:.3}mm / target {:.3}mm, neckdown)</title></line>"#,
+                        track.net,
+                        escape_xml(&layer.name),
+                        track.width.as_mm(),
+                        target_width.as_mm()
+                    );
+                } else {
+                    let _ = writeln!(
+                        svg,
+                        r#"    <line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke-width="{sw:.2}"><title>{} on {} ({:.3}mm)</title></line>"#,
+                        track.net,
+                        escape_xml(&layer.name),
+                        track.width.as_mm()
+                    );
+                }
             }
             let _ = writeln!(svg, "  </g>");
         }
@@ -1165,5 +1177,76 @@ mod tests {
         assert!(svg_mixed.contains("FAIL (1 err, 1 warn)"));
         assert!(svg_mixed.contains(r#"id="drc-warnings""#));
         assert!(svg_mixed.contains(r#"id="drc-violations""#));
+    }
+
+    #[test]
+    fn renders_neckdown_attribute_and_enriched_title_only_on_under_target_tracks() {
+        let mut b = Board::builder("svg_neckdown", Rect::from_mm(0.0, 0.0, 20.0, 12.0));
+        let vcc = b.add_net_with_rules("VCC", Some(Nm::from_mm(0.80)), None);
+        let sig = b.add_net("SIG");
+        let board = b.build();
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                // Under-target neckdown stub on wide net VCC (0.25mm < 0.80mm target)
+                Track {
+                    net: vcc,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.0, 4.0),
+                    end: Point::mm(4.0, 4.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // Full-width trunk on wide net VCC (0.80mm == 0.80mm target)
+                Track {
+                    net: vcc,
+                    layer: LayerId::TOP,
+                    start: Point::mm(4.0, 4.0),
+                    end: Point::mm(18.0, 4.0),
+                    width: Nm::from_mm(0.80),
+                },
+                // Full-width track on normal signal net SIG (0.25mm == 0.25mm target)
+                Track {
+                    net: sig,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.0, 8.0),
+                    end: Point::mm(18.0, 8.0),
+                    width: board.rules.trace_width,
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+
+        let svg = render_svg(&board, Some(&sol), None, None, &SvgOptions::default());
+
+        // Layer-coded color is preserved on the tracks group.
+        assert!(svg.contains(r##"id="tracks-F.Cu" stroke="#ef4444""##));
+
+        // Neckdown track carries data-neckdown="true" and enriched target-width title.
+        assert!(
+            svg.contains(&format!(
+                r#"data-neckdown="true"><title>{vcc} on F.Cu (0.250mm / target 0.800mm, neckdown)</title></line>"#
+            )),
+            "expected neckdown attribute and enriched title in SVG:\n{svg}"
+        );
+        assert_eq!(
+            svg.matches(r#"data-neckdown="true""#).count(),
+            1,
+            "only the single under-target track should carry data-neckdown"
+        );
+
+        // Full-width tracks keep standard title and omit data-neckdown.
+        assert!(
+            svg.contains(&format!(
+                r#"><title>{vcc} on F.Cu (0.800mm)</title></line>"#
+            )),
+            "expected standard title on full-width VCC trunk"
+        );
+        assert!(
+            svg.contains(&format!(
+                r#"><title>{sig} on F.Cu (0.250mm)</title></line>"#
+            )),
+            "expected standard title on full-width SIG track"
+        );
     }
 }

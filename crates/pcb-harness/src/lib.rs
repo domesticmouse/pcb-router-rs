@@ -180,9 +180,10 @@ impl SuiteReport {
                     o.drc.metrics.drc_warnings,
                 );
             }
+            let width_str = fixtures::format_width_fidelity_summary(&o.drc.metrics);
             let _ = writeln!(
                 out,
-                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms  drc_ms={:.2}ms{heap_str}{pour_str}",
+                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms  drc_ms={:.2}ms{heap_str}{pour_str}{width_str}",
                 o.scenario_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
@@ -1419,5 +1420,230 @@ mod tests {
                 assert!(outcome.reference_svg_path.as_ref().unwrap().exists());
             }
         }
+    }
+
+    #[test]
+    fn manifest_parses_per_net_rules_and_converts_to_design_rules_override() {
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let dir = tmp_dir.path();
+
+        let pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "") (net 1 "VCC") (net 2 "SIG")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "R" (at 4 5) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VCC")))
+          (footprint "R" (at 16 5) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VCC")))
+          (segment (start 4 5) (end 16 5) (width 0.25) (layer "F.Cu") (net 1))
+        )"#;
+        fs::write(dir.join("net_rules_board.kicad_pcb"), pcb).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+              "defaults": {
+                "expect_pass": false,
+                "max_under_target_wirelength_mm": 0.0
+              },
+              "fixtures": {
+                "net_rules_board": {
+                  "rules": {
+                    "trace_width_mm": 0.25,
+                    "min_trace_width_mm": 0.15,
+                    "nets": {
+                      "VCC": {
+                        "trace_width_mm": 0.8,
+                        "min_trace_width_mm": 0.2,
+                        "clearance_mm": 0.3
+                      }
+                    }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let fixtures = load_kicad_fixtures(dir).unwrap();
+        let fx = fixtures.iter().find(|f| f.id == "net_rules_board").unwrap();
+        let vcc_override = fx
+            .expectation
+            .load_options
+            .rules_override
+            .nets
+            .get("VCC")
+            .expect("VCC override should be parsed from manifest rules.nets");
+        assert_eq!(vcc_override.trace_width, Some(Nm::from_mm(0.8)));
+        assert_eq!(vcc_override.min_trace_width, Some(Nm::from_mm(0.2)));
+        assert_eq!(vcc_override.clearance, Some(Nm::from_mm(0.3)));
+
+        let vcc_id = fx
+            .board
+            .nets
+            .iter()
+            .find(|n| n.name == "VCC")
+            .expect("VCC net")
+            .id;
+        assert_eq!(fx.board.effective_trace_width(vcc_id), Nm::from_mm(0.8));
+        assert_eq!(fx.board.effective_min_trace_width(vcc_id), Nm::from_mm(0.2));
+        assert_eq!(
+            fx.board.effective_clearance(Some(vcc_id), None),
+            Nm::from_mm(0.3)
+        );
+        assert_eq!(fx.expectation.max_under_target_wirelength_mm, Some(0.0));
+        assert_eq!(fx.expectation.min_wide_net_compliance_pct, None);
+    }
+
+    #[test]
+    fn manifest_width_fidelity_budgets_inherited_overridable_and_enforced() {
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let dir = tmp_dir.path();
+
+        let pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "") (net 1 "VCC")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "R" (at 4 5) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VCC")))
+          (footprint "R" (at 16 5) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VCC")))
+          (segment (start 4 5) (end 16 5) (width 0.8) (layer "F.Cu") (net 1))
+        )"#;
+        fs::write(dir.join("inherits_budget.kicad_pcb"), pcb).unwrap();
+        fs::write(dir.join("overrides_budget.kicad_pcb"), pcb).unwrap();
+        fs::write(dir.join("unlisted_budget.kicad_pcb"), pcb).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+              "defaults": {
+                "expect_pass": true,
+                "max_under_target_wirelength_mm": 0.0,
+                "min_wide_net_compliance_pct": 80.0
+              },
+              "fixtures": {
+                "inherits_budget": {
+                  "rules": {
+                    "trace_width_mm": 0.25,
+                    "min_trace_width_mm": 0.15,
+                    "nets": {
+                      "VCC": { "trace_width_mm": 0.8, "min_trace_width_mm": 0.2 }
+                    }
+                  }
+                },
+                "overrides_budget": {
+                  "max_under_target_wirelength_mm": 5.0,
+                  "min_wide_net_compliance_pct": 50.0,
+                  "rules": {
+                    "trace_width_mm": 0.25,
+                    "min_trace_width_mm": 0.15,
+                    "nets": {
+                      "VCC": { "trace_width_mm": 0.8, "min_trace_width_mm": 0.2 }
+                    }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let fixtures = load_kicad_fixtures(dir).unwrap();
+        let inh = fixtures.iter().find(|f| f.id == "inherits_budget").unwrap();
+        let ovr = fixtures
+            .iter()
+            .find(|f| f.id == "overrides_budget")
+            .unwrap();
+        let unl = fixtures.iter().find(|f| f.id == "unlisted_budget").unwrap();
+        assert_eq!(inh.expectation.max_under_target_wirelength_mm, Some(0.0));
+        assert_eq!(inh.expectation.min_wide_net_compliance_pct, Some(80.0));
+        assert_eq!(ovr.expectation.max_under_target_wirelength_mm, Some(5.0));
+        assert_eq!(ovr.expectation.min_wide_net_compliance_pct, Some(50.0));
+        assert_eq!(unl.expectation.max_under_target_wirelength_mm, Some(0.0));
+        assert_eq!(unl.expectation.min_wide_net_compliance_pct, Some(80.0));
+
+        // Router that emits 4 mm at 0.4 mm (under 0.8 mm target) + 8 mm at 0.8 mm (66.7% compliance).
+        struct SplitWidthRouter;
+        impl Router for SplitWidthRouter {
+            fn name(&self) -> &str {
+                "split-width"
+            }
+            fn route(&self, board: &Board) -> Result<RouteOutput, pcb_core::RouteError> {
+                let net = board.nets[0].id;
+                let mut sol = RoutingSolution::new();
+                sol.tracks.push(pcb_core::Track {
+                    net,
+                    layer: LayerId::TOP,
+                    start: Point::mm(4.0, 5.0),
+                    end: Point::mm(8.0, 5.0),
+                    width: Nm::from_mm(0.4),
+                });
+                sol.tracks.push(pcb_core::Track {
+                    net,
+                    layer: LayerId::TOP,
+                    start: Point::mm(8.0, 5.0),
+                    end: Point::mm(16.0, 5.0),
+                    width: Nm::from_mm(0.8),
+                });
+                Ok(RouteOutput {
+                    solution: sol,
+                    stats: RouteStats::default(),
+                    debug: Default::default(),
+                })
+            }
+        }
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: None,
+        };
+
+        // Against strict defaults (max_under_target=0.0, min_compliance=80.0%) -> both budgets fail.
+        let strict_out = run_kicad_fixture(&SplitWidthRouter, inh, &cfg);
+        assert!(
+            strict_out.passed(),
+            "DRC must be clean (0.4mm >= 0.2mm floor)"
+        );
+        assert_eq!(strict_out.status(false), FixtureStatus::Fail);
+        assert!(
+            strict_out
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("under-target wirelength")),
+            "expected under-target wirelength violation, got: {:?}",
+            strict_out.budget_violations
+        );
+        assert!(
+            strict_out
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("wide-net target compliance")),
+            "expected wide-net compliance violation, got: {:?}",
+            strict_out.budget_violations
+        );
+
+        // Against relaxed overrides (max_under_target=5.0, min_compliance=50.0%) -> passes!
+        let relaxed_out = run_kicad_fixture(&SplitWidthRouter, ovr, &cfg);
+        assert!(relaxed_out.passed());
+        assert!(relaxed_out.budget_violations.is_empty());
+        assert_eq!(relaxed_out.status(false), FixtureStatus::Pass);
+
+        // Summary table surfaces width-fidelity metrics.
+        let report = FixtureSuiteReport {
+            router_name: "split-width".into(),
+            outcomes: vec![relaxed_out],
+        };
+        let table = report.summary_table(false);
+        assert!(
+            table.contains("under_target=4.00mm (1) wide_ok=66.7%"),
+            "unexpected summary table: {table}"
+        );
+
+        // When no wide nets exist (wide_net_target_compliance_pct == None), min_wide_net_compliance_pct does not fail.
+        let no_wide_out = run_kicad_fixture(&NaiveStraightRouter, unl, &cfg);
+        assert!(no_wide_out.passed());
+        assert_eq!(no_wide_out.drc.metrics.wide_net_target_compliance_pct, None);
+        assert!(no_wide_out.budget_violations.is_empty());
+        assert_eq!(no_wide_out.status(false), FixtureStatus::Pass);
     }
 }

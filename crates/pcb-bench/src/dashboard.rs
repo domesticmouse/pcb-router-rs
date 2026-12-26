@@ -79,6 +79,7 @@ struct ScenarioOutcomeView<'a> {
     drc_ms_2: String,
     heap: Option<String>,
     pour_note: Option<String>,
+    width_note: Option<String>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
 }
@@ -123,6 +124,7 @@ struct KicadReferenceView<'a> {
     drc_ms_1: String,
     drc_ms_2: String,
     pour_note: String,
+    width_note: Option<String>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
 }
@@ -162,6 +164,7 @@ struct KicadOutcomeView<'a> {
     drc_ms_2: String,
     heap: Option<String>,
     pour_note: Option<String>,
+    width_note: Option<String>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
 }
@@ -232,6 +235,30 @@ impl PourBreakdown {
         } else {
             None
         }
+    }
+}
+
+struct WidthFidelitySummary {
+    under_target_wirelength_mm: f64,
+    under_target_track_count: usize,
+    wide_net_target_compliance_pct: Option<f64>,
+}
+
+impl WidthFidelitySummary {
+    fn format_optional_note(&self) -> Option<String> {
+        if self.under_target_track_count == 0 && self.wide_net_target_compliance_pct.is_none() {
+            return None;
+        }
+        Some(match self.wide_net_target_compliance_pct {
+            Some(pct) => format!(
+                " · under_target {:.2}mm ({}) · wide_ok {:.1}%",
+                self.under_target_wirelength_mm, self.under_target_track_count, pct
+            ),
+            None => format!(
+                " · under_target {:.2}mm ({})",
+                self.under_target_wirelength_mm, self.under_target_track_count
+            ),
+        })
     }
 }
 
@@ -310,6 +337,15 @@ pub(crate) fn render_dashboard_html(
                             drc_warnings: o.drc.metrics.drc_warnings,
                         }
                         .format_optional_note(),
+                        width_note: WidthFidelitySummary {
+                            under_target_wirelength_mm: o.drc.metrics.under_target_wirelength_mm,
+                            under_target_track_count: o.drc.metrics.under_target_track_count,
+                            wide_net_target_compliance_pct: o
+                                .drc
+                                .metrics
+                                .wide_net_target_compliance_pct,
+                        }
+                        .format_optional_note(),
                         svg_rel: args
                             .write_svgs()
                             .then(|| format!("{}/{}.svg", run.slug, sc.id)),
@@ -360,6 +396,15 @@ pub(crate) fn render_dashboard_html(
                     fx.reference_drc.metrics.dead_copper_islands,
                     fx.reference_drc.metrics.drc_warnings,
                 ),
+                width_note: WidthFidelitySummary {
+                    under_target_wirelength_mm: fx.reference_drc.metrics.under_target_wirelength_mm,
+                    under_target_track_count: fx.reference_drc.metrics.under_target_track_count,
+                    wide_net_target_compliance_pct: fx
+                        .reference_drc
+                        .metrics
+                        .wide_net_target_compliance_pct,
+                }
+                .format_optional_note(),
                 svg_rel: args
                     .write_svgs()
                     .then(|| format!("kicad-reference/{}.svg", fx.id)),
@@ -425,6 +470,15 @@ pub(crate) fn render_dashboard_html(
                             zone_count: o.drc.metrics.zone_count,
                             dead_copper_islands: o.drc.metrics.dead_copper_islands,
                             drc_warnings: o.drc.metrics.drc_warnings,
+                        }
+                        .format_optional_note(),
+                        width_note: WidthFidelitySummary {
+                            under_target_wirelength_mm: o.drc.metrics.under_target_wirelength_mm,
+                            under_target_track_count: o.drc.metrics.under_target_track_count,
+                            wide_net_target_compliance_pct: o
+                                .drc
+                                .metrics
+                                .wide_net_target_compliance_pct,
                         }
                         .format_optional_note(),
                         svg_rel: args

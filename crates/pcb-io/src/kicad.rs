@@ -57,6 +57,25 @@ impl fmt::Display for RuleSource {
     }
 }
 
+/// Optional per-net design rule overrides when loading a KiCad board.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetRuleOverride {
+    /// Preferred **Routing Target** trace width override for this net.
+    pub trace_width: Option<Nm>,
+    /// Optional **DRC Floor** minimum trace width override for this net.
+    pub min_trace_width: Option<Nm>,
+    /// Preferred **Edge-to-Edge Clearance** override for this net.
+    pub clearance: Option<Nm>,
+}
+
+impl NetRuleOverride {
+    /// Returns `true` when no per-net override fields are set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.trace_width.is_none() && self.min_trace_width.is_none() && self.clearance.is_none()
+    }
+}
+
 /// Optional per-rule overrides when loading a KiCad board.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesignRulesOverride {
@@ -84,6 +103,28 @@ pub struct DesignRulesOverride {
     pub allow_via_in_pad: Option<bool>,
     /// Override for allowing **Blind/Buried Vias**.
     pub allow_blind_buried_vias: Option<bool>,
+    /// Per-net rule overrides keyed by KiCad net name, merged field-by-field on top of `.kicad_pro`.
+    pub nets: BTreeMap<String, NetRuleOverride>,
+}
+
+impl DesignRulesOverride {
+    /// Returns `true` when no board-level or per-net override fields are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.trace_width.is_none()
+            && self.clearance.is_none()
+            && self.via_diameter.is_none()
+            && self.via_drill.is_none()
+            && self.edge_clearance.is_none()
+            && self.min_trace_width.is_none()
+            && self.min_clearance.is_none()
+            && self.min_via_diameter.is_none()
+            && self.min_via_drill.is_none()
+            && self.min_via_annular_ring.is_none()
+            && self.allow_via_in_pad.is_none()
+            && self.allow_blind_buried_vias.is_none()
+            && self.nets.is_empty()
+    }
 }
 
 /// Options controlling how a `.kicad_pcb` file is imported.
@@ -187,7 +228,17 @@ pub fn load_kicad_pcb_file(
             .map(ToOwned::to_owned);
     }
 
-    parse_kicad_pcb_str(&pcb_src, pro_src.as_deref(), &opts)
+    let mut loaded = parse_kicad_pcb_str(&pcb_src, pro_src.as_deref(), &opts)?;
+
+    let dru_path = path.with_extension("kicad_dru");
+    if dru_path.exists() {
+        loaded.warnings.push(format!(
+            "sibling {} found; custom .kicad_dru rules were not applied",
+            dru_path.display()
+        ));
+    }
+
+    Ok(loaded)
 }
 
 /// Parse a `.kicad_pcb` string (and optional sibling `.kicad_pro` JSON string) into a

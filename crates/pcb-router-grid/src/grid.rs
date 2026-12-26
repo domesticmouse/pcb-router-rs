@@ -40,6 +40,15 @@ pub(crate) struct ResolvedPadEntry {
     pub(crate) pad_idx: usize,
     pub(crate) cell_idx: usize,
     pub(crate) is_tier3: bool,
+    pub(crate) stub_width: Nm,
+}
+
+/// An off-grid pad-entry or ripupable stub segment with its copper layer and emitted width.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StubSegment {
+    pub(crate) seg: Segment,
+    pub(crate) layer: u8,
+    pub(crate) width: Nm,
 }
 
 #[derive(Clone, Debug)]
@@ -57,10 +66,13 @@ pub(crate) struct NetRoute {
     pub(crate) diag_bslash_cells: Vec<usize>,
     /// All `(x, y)` columns where this net placed a via (spanning layers).
     pub(crate) vias: Vec<(u32, u32, u8, u8)>,
-    /// Contact-only off-grid pad stub segments `(segment, layer_idx)` emitted for this net.
-    pub(crate) stub_segments: Vec<(Segment, u8)>,
-    /// Snapped interior grid cells along `stub_segments` for symmetric PathFinder conflict checks.
+    /// Contact-only off-grid pad stub segments emitted for this net.
+    pub(crate) stub_segments: Vec<StubSegment>,
+    /// Snapped interior grid cells along full-width `stub_segments` for O(1) PathFinder conflict checks.
     pub(crate) stub_check_cells: Vec<usize>,
+    /// Snapped interior grid cells along necked (`stub.width < active_w`) stubs, paired with their
+    /// index into `stub_segments` for lazy exact geometric conflict confirmation when `occ_track > 1`.
+    pub(crate) necked_stub_checks: Vec<(usize, Vec<usize>)>,
     /// Optional off-grid ripupable seeded vias `(position, diameter, l_lo, l_hi)`.
     pub(crate) seeded_vias: Vec<(Point, Nm, u8, u8)>,
     /// Original seeded geometry preserved verbatim if a ripupable net is never ripped up.
@@ -1015,6 +1027,7 @@ impl<'a> GridEngine<'a> {
             route,
             &halos.table,
             true,
+            halos.trace_width,
             (0.0, halos.r_tt, 0.0, halos.r_tv),
             (0.0, halos.r_vt, 0.0, halos.r_vv),
             self.board.rules.via_diameter,
@@ -1111,6 +1124,7 @@ impl<'a> GridEngine<'a> {
                 other,
                 &ann.table,
                 false,
+                other_halos.trace_width,
                 (ann.inner_tt, ann.outer_tt, ann.inner_tv, ann.outer_tv),
                 (other_halos.r_vt, req_vt, other_halos.r_vv, req_vv),
                 self.board.rules.via_diameter,
@@ -1162,7 +1176,79 @@ impl<'a> GridEngine<'a> {
         self.geom.offset_xy(x, y, dx, dy)
     }
 
-    pub(crate) fn has_conflict(&self, route: &NetRoute) -> bool {
+    /// Exact geometric clearance check for a necked stub (`stub.width < active_w`) against all
+    /// foreign routes' tracks, stubs, and vias on `stub.layer`, avoiding false-positive PathFinder
+    /// oscillation from `active_w`-inflated foreign halos.
+    pub(crate) fn necked_stub_conflicts_with_routes(
+        &self,
+        net_id: NetId,
+        stub: &StubSegment,
+        routes: &[Option<NetRoute>],
+        self_slot: usize,
+    ) -> bool {
+        let stub_half = stub.width.half_f64();
+        let via_half = self.board.rules.via_diameter.half_f64();
+        for (slot, maybe_other) in routes.iter().enumerate() {
+            if slot == self_slot {
+                continue;
+            }
+            let Some(other) = maybe_other else {
+                continue;
+            };
+            let eff_clr = self
+                .board
+                .effective_clearance(Some(net_id), Some(other.net_id))
+                .0 as f64;
+            let other_half = self.rule_halos[other.rule_idx].trace_width.half_f64();
+            let req_track = stub_half + other_half + eff_clr;
+            for path in &other.paths {
+                for w in path.windows(2) {
+                    if w[0].l == stub.layer && w[1].l == stub.layer {
+                        let seg = Segment::new(
+                            self.cell_point(w[0].x, w[0].y),
+                            self.cell_point(w[1].x, w[1].y),
+                        );
+                        if segment_to_segment_distance_nm(stub.seg, seg) < req_track {
+                            return true;
+                        }
+                    }
+                }
+            }
+            for ostub in &other.stub_segments {
+                if ostub.layer == stub.layer {
+                    let req = stub_half + ostub.width.half_f64() + eff_clr;
+                    if segment_to_segment_distance_nm(stub.seg, ostub.seg) < req {
+                        return true;
+                    }
+                }
+            }
+            let req_via = stub_half + via_half + eff_clr;
+            for &(vx, vy, l_lo, l_hi) in &other.vias {
+                if stub.layer >= l_lo && stub.layer <= l_hi {
+                    let vpos = self.cell_point(vx, vy);
+                    if point_to_segment_distance_nm(vpos, stub.seg) < req_via {
+                        return true;
+                    }
+                }
+            }
+            for &(vpos, diam, l_lo, l_hi) in &other.seeded_vias {
+                if stub.layer >= l_lo && stub.layer <= l_hi {
+                    let req = stub_half + diam.half_f64() + eff_clr;
+                    if point_to_segment_distance_nm(vpos, stub.seg) < req {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn has_conflict(
+        &self,
+        route: &NetRoute,
+        routes: &[Option<NetRoute>],
+        self_slot: usize,
+    ) -> bool {
         for &idx in &route.track_cells {
             if self.occ_track[idx] > 1 {
                 return true;
@@ -1170,6 +1256,18 @@ impl<'a> GridEngine<'a> {
         }
         for &idx in &route.stub_check_cells {
             if self.occ_track[idx] > 1 {
+                return true;
+            }
+        }
+        for (stub_idx, cells) in &route.necked_stub_checks {
+            if cells.iter().any(|&idx| self.occ_track[idx] > 1)
+                && self.necked_stub_conflicts_with_routes(
+                    route.net_id,
+                    &route.stub_segments[*stub_idx],
+                    routes,
+                    self_slot,
+                )
+            {
                 return true;
             }
         }
@@ -1211,6 +1309,7 @@ fn collect_route_halo_cells(
     route: &NetRoute,
     table: &HaloTable,
     include_self_diag: bool,
+    route_active_w: Nm,
     stub_radii: (f64, f64, f64, f64),
     via_radii: (f64, f64, f64, f64),
     base_via_d: Nm,
@@ -1310,33 +1409,51 @@ fn collect_route_halo_cells(
     }
 
     // Stamp exact continuous clearance halos around emitted off-grid Tier-2/Tier-3 pad stubs
-    // so foreign tracks, vias, and diagonals cannot cut across multi-pitch stubs.
+    // using each stub's actual width so necked stubs do not over-inflate foreign clearance halos.
     let (in_tt, out_tt, in_tv, out_tv) = stub_radii;
-    let max_stub_r = out_tt.max(out_tv);
-    if !route.stub_segments.is_empty() && max_stub_r > 0.0 {
+    if !route.stub_segments.is_empty() && out_tt.max(out_tv) > 0.0 {
         let diag_pad = (geom.pitch as f64) * std::f64::consts::SQRT_2;
-        for &(seg, l) in &route.stub_segments {
+        for stub in &route.stub_segments {
+            let shrink = (route_active_w.half_f64() - stub.width.half_f64()).max(0.0);
+            let eff_in_tt = if in_tt > 0.0 {
+                (in_tt - shrink).max(0.0)
+            } else {
+                0.0
+            };
+            let eff_out_tt = (out_tt - shrink).max(0.0);
+            let eff_in_tv = if in_tv > 0.0 {
+                (in_tv - shrink).max(0.0)
+            } else {
+                0.0
+            };
+            let eff_out_tv = (out_tv - shrink).max(0.0);
+            let max_stub_r = eff_out_tt.max(eff_out_tv);
+            if max_stub_r <= 0.0 || (eff_out_tt <= eff_in_tt && eff_out_tv <= eff_in_tv) {
+                continue;
+            }
+            let seg = stub.seg;
+            let l = stub.layer;
             let (x0, x1, y0, y1) = geom.bbox_cell_range(seg.bbox(), max_stub_r + diag_pad);
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let pt = geom.cell_point(x, y);
                     let d = point_to_segment_distance_nm(pt, seg);
-                    if (in_tt <= 0.0 || d >= in_tt) && d < out_tt {
+                    if (eff_in_tt <= 0.0 || d >= eff_in_tt) && d < eff_out_tt {
                         stamped_t.push(geom.idx(x, y, l) as u32);
                     }
-                    if (in_tv <= 0.0 || d >= in_tv) && d < out_tv {
+                    if (eff_in_tv <= 0.0 || d >= eff_in_tv) && d < eff_out_tv {
                         stamped_v.push(geom.idx(x, y, l) as u32);
                     }
-                    if x + 1 < geom.nx && y + 1 < geom.ny && d < out_tt + diag_pad {
+                    if x + 1 < geom.nx && y + 1 < geom.ny && d < eff_out_tt + diag_pad {
                         let p11 = geom.cell_point(x + 1, y + 1);
                         let p10 = geom.cell_point(x + 1, y);
                         let p01 = geom.cell_point(x, y + 1);
                         let ds = segment_to_segment_distance_nm(Segment::new(pt, p11), seg);
-                        if (in_tt <= 0.0 || ds >= in_tt) && ds < out_tt {
+                        if (eff_in_tt <= 0.0 || ds >= eff_in_tt) && ds < eff_out_tt {
                             stamped_slash.push(geom.idx(x, y, l) as u32);
                         }
                         let db = segment_to_segment_distance_nm(Segment::new(p10, p01), seg);
-                        if (in_tt <= 0.0 || db >= in_tt) && db < out_tt {
+                        if (eff_in_tt <= 0.0 || db >= eff_in_tt) && db < eff_out_tt {
                             stamped_bslash.push(geom.idx(x, y, l) as u32);
                         }
                     }
@@ -1714,6 +1831,7 @@ mod tests {
             vias: vec![],
             stub_segments: vec![],
             stub_check_cells: vec![],
+            necked_stub_checks: vec![],
             seeded_vias: vec![],
             seeded_geometry: None,
         };
@@ -1727,22 +1845,23 @@ mod tests {
             vias: vec![],
             stub_segments: vec![],
             stub_check_cells: vec![],
+            necked_stub_checks: vec![],
             seeded_vias: vec![],
             seeded_geometry: None,
         };
 
         engine.stamp_net(&r_slash, 1);
-        assert!(!engine.has_conflict(&r_slash));
+        assert!(!engine.has_conflict(&r_slash, &[], 0));
         assert_eq!(engine.occ_diag_slash[sq], 1);
         assert_eq!(engine.occ_diag_bslash[sq], 1);
 
         engine.stamp_net(&r_bslash, 1);
         assert!(
-            engine.has_conflict(&r_slash),
+            engine.has_conflict(&r_slash, &[], 0),
             "slash route must detect X-crossing"
         );
         assert!(
-            engine.has_conflict(&r_bslash),
+            engine.has_conflict(&r_bslash, &[], 1),
             "bslash route must detect X-crossing"
         );
 
@@ -1764,19 +1883,20 @@ mod tests {
             vias: vec![],
             stub_segments: vec![],
             stub_check_cells: vec![stub_c],
+            necked_stub_checks: vec![],
             seeded_vias: vec![],
             seeded_geometry: None,
         };
         engine.occ_track[stub_c] = 1;
-        assert!(!engine.has_conflict(&r_stub));
+        assert!(!engine.has_conflict(&r_stub, &[], 0));
         engine.occ_track[stub_c] = 2;
-        assert!(engine.has_conflict(&r_stub));
+        assert!(engine.has_conflict(&r_stub, &[], 0));
         engine.occ_track[stub_c] = 0;
 
         engine.occ_diag_bslash[sq] = 1;
-        assert!(!engine.has_conflict(&r_bslash));
+        assert!(!engine.has_conflict(&r_bslash, &[], 1));
         engine.occ_diag_bslash[sq] = 2;
-        assert!(engine.has_conflict(&r_bslash));
+        assert!(engine.has_conflict(&r_bslash, &[], 1));
         engine.occ_diag_bslash[sq] = 0;
     }
 
@@ -1973,6 +2093,7 @@ mod tests {
             vias: vec![],
             stub_segments: vec![],
             stub_check_cells: vec![],
+            necked_stub_checks: vec![],
             seeded_vias: vec![],
             seeded_geometry: None,
         };
@@ -2115,8 +2236,13 @@ mod tests {
             diag_slash_cells: vec![],
             diag_bslash_cells: vec![],
             vias: vec![],
-            stub_segments: vec![(stub_seg, 0)],
+            stub_segments: vec![StubSegment {
+                seg: stub_seg,
+                layer: 0,
+                width: board.rules.trace_width,
+            }],
             stub_check_cells: vec![],
+            necked_stub_checks: vec![],
             seeded_vias: vec![],
             seeded_geometry: None,
         };
@@ -2126,6 +2252,7 @@ mod tests {
             &stub_route,
             &empty_table,
             false,
+            board.rules.trace_width,
             (0.0, 0.0, 0.0, 0.0),
             (0.0, 0.0, 0.0, 0.0),
             board.rules.via_diameter,
@@ -2143,6 +2270,7 @@ mod tests {
             &stub_route,
             &empty_table,
             false,
+            board.rules.trace_width,
             (0.0, 1.2 * pitch_f, 0.0, 1.7 * pitch_f),
             (0.0, 0.0, 0.0, 0.0),
             board.rules.via_diameter,
@@ -2164,6 +2292,7 @@ mod tests {
             &stub_route,
             &empty_table,
             false,
+            board.rules.trace_width,
             (0.8 * pitch_f, 1.6 * pitch_f, 1.2 * pitch_f, 2.2 * pitch_f),
             (0.0, 0.0, 0.0, 0.0),
             board.rules.via_diameter,
@@ -2410,6 +2539,7 @@ mod tests {
             vias: Vec::new(),
             stub_segments: Vec::new(),
             stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
             seeded_vias: vec![(Point::mm(5.0, 5.0), Nm::from_um(600), 0, 1)],
             seeded_geometry: None,
         };
@@ -2433,11 +2563,11 @@ mod tests {
         let (vx, vy) = eng2.snap_point(Point::mm(5.0, 5.0));
         let via_id = eng2.idx(vx, vy, 0);
         eng2.occ_via[via_id] = 0;
-        assert!(!eng2.has_conflict(&other));
+        assert!(!eng2.has_conflict(&other, &[], 0));
         eng2.occ_via[via_id] = 1;
-        assert!(!eng2.has_conflict(&other));
+        assert!(!eng2.has_conflict(&other, &[], 0));
         eng2.occ_via[via_id] = 2;
-        assert!(eng2.has_conflict(&other));
+        assert!(eng2.has_conflict(&other, &[], 0));
     }
 
     #[test]
@@ -2469,6 +2599,7 @@ mod tests {
             vias: Vec::new(),
             stub_segments: Vec::new(),
             stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
             seeded_vias: vec![(pos, diam, 0, 1)],
             seeded_geometry: None,
         };
@@ -2485,6 +2616,7 @@ mod tests {
             &r_big,
             &empty_table,
             false,
+            Nm::from_um(250),
             (0.0, 0.0, 0.0, 0.0),
             (0.0, 0.0, 0.0, 0.0),
             base_via_d,
@@ -2505,6 +2637,7 @@ mod tests {
                 &route,
                 &empty_table,
                 false,
+                Nm::from_um(250),
                 (0.0, 0.0, 0.0, 0.0),
                 via_radii,
                 base_via_d,
@@ -2594,5 +2727,126 @@ mod tests {
             Nm::from_um(600),
             (0.0, 100_000.0, 0.0, 100_000.0),
         );
+    }
+
+    #[test]
+    fn lazy_exact_conflict_confirmation_prevents_false_positives_on_necked_stubs() {
+        use pcb_core::DesignRules;
+
+        // Board with base signal width 0.2 mm, clearance 0.2 mm, and wide power net 0.8 mm.
+        // Wide net B has a necked 0.25 mm stub at y = 5.0 mm (x = 4.0..5.0 mm).
+        // Foreign signal net A (0.2 mm) runs parallel at y = 5.5 mm (distance = 0.50 mm):
+        //   - Full-width B (0.8 mm) vs A (0.2 mm) requires 0.4 + 0.1 + 0.2 = 0.70 mm -> A's
+        //     annular halo inflates onto B's stub check cells (occ_track > 1).
+        //   - Necked stub (0.25 mm) vs A (0.2 mm) requires 0.125 + 0.1 + 0.2 = 0.425 mm ->
+        //     0.50 mm >= 0.425 mm, so lazy exact confirmation MUST report NO conflict!
+        // Moving A to y = 5.25 mm (distance = 0.25 mm < 0.425 mm) MUST report a real conflict.
+        let mut b = Board::builder("necked_conflict", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.2),
+                clearance: Nm::from_mm(0.2),
+                ..Default::default()
+            });
+        let n_sig = b.add_net("SIG");
+        let n_pwr = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.8)), None);
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.25),
+            ..Default::default()
+        };
+        let mut eng = GridEngine::new(&board, &cfg).expect("engine");
+
+        let sig_rule = eng.rule_index_for_net(n_sig);
+        let pwr_rule = eng.rule_index_for_net(n_pwr);
+
+        let stub_seg = Segment::new(Point::mm(4.0, 5.0), Point::mm(5.0, 5.0));
+        let check_cell = eng.idx(18, 20, 0); // (4.5 mm, 5.0 mm)
+        let r_pwr = NetRoute {
+            net_id: n_pwr,
+            rule_idx: pwr_rule,
+            paths: Vec::new(),
+            track_cells: Vec::new(),
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: vec![StubSegment {
+                seg: stub_seg,
+                layer: 0,
+                width: Nm::from_mm(0.25),
+            }],
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: vec![(0, vec![check_cell])],
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+
+        // 1. Foreign track at y = 5.5 mm (grid row 22): 0.50 mm away -> false-positive in occ_track,
+        //    but lazy exact check confirms clearance (0.50 >= 0.425) -> has_conflict == false.
+        let r_sig_clear = NetRoute {
+            net_id: n_sig,
+            rule_idx: sig_rule,
+            paths: vec![vec![
+                Cell { x: 16, y: 22, l: 0 },
+                Cell { x: 20, y: 22, l: 0 },
+            ]],
+            track_cells: (16..=20).map(|x| eng.idx(x, 22, 0)).collect(),
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: Vec::new(),
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+
+        let routes_clear = vec![Some(r_sig_clear.clone()), Some(r_pwr.clone())];
+        eng.stamp_net(&r_sig_clear, 1);
+        eng.stamp_net(&r_pwr, 1);
+        eng.apply_annular_net_deltas(&routes_clear, 1, pwr_rule);
+        assert!(
+            eng.occ_track[check_cell] > 1,
+            "foreign 0.8mm-inflated annular halo must overlap necked stub check cell"
+        );
+        assert!(
+            !eng.has_conflict(&r_pwr, &routes_clear, 1),
+            "lazy exact confirmation must suppress false-positive conflict on necked stub"
+        );
+        eng.rollback_annular_net_deltas();
+        eng.stamp_net(&r_pwr, -1);
+        eng.stamp_net(&r_sig_clear, -1);
+
+        // 2. Foreign track at y = 5.25 mm (grid row 21): 0.25 mm away < 0.425 mm -> real conflict!
+        let r_sig_close = NetRoute {
+            net_id: n_sig,
+            rule_idx: sig_rule,
+            paths: vec![vec![
+                Cell { x: 16, y: 21, l: 0 },
+                Cell { x: 20, y: 21, l: 0 },
+            ]],
+            track_cells: (16..=20).map(|x| eng.idx(x, 21, 0)).collect(),
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: Vec::new(),
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+
+        let routes_close = vec![Some(r_sig_close.clone()), Some(r_pwr.clone())];
+        eng.stamp_net(&r_sig_close, 1);
+        eng.stamp_net(&r_pwr, 1);
+        eng.apply_annular_net_deltas(&routes_close, 1, pwr_rule);
+        assert!(eng.occ_track[check_cell] > 1);
+        assert!(
+            eng.has_conflict(&r_pwr, &routes_close, 1),
+            "lazy exact confirmation must report genuine clearance violation on necked stub"
+        );
+        eng.rollback_annular_net_deltas();
+        eng.stamp_net(&r_pwr, -1);
+        eng.stamp_net(&r_sig_close, -1);
     }
 }

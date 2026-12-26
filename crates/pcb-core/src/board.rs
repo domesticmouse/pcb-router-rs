@@ -189,6 +189,17 @@ impl PadShape {
         }
     }
 
+    /// Smallest unrotated copper dimension (`diameter` for circles, `min(width, height)` otherwise).
+    #[inline]
+    pub fn min_extent(&self) -> Nm {
+        match *self {
+            Self::Circle { diameter } => diameter,
+            Self::Rect { width, height }
+            | Self::Oval { width, height }
+            | Self::RoundRect { width, height, .. } => width.min(height),
+        }
+    }
+
     /// Approximate outer radius (used for fast bounding checks).
     pub fn bounding_radius_nm(&self) -> f64 {
         match *self {
@@ -906,6 +917,33 @@ impl Board {
                 .unwrap_or(self.rules.trace_width),
             None => self.rules.effective_min_trace_width(),
         }
+    }
+
+    /// Descending **Neckdown** width ladder for a net entering or escaping `pad`.
+    ///
+    /// Evaluates `[active_w, pad.shape.min_extent(), rules.trace_width, floor]`,
+    /// clamped to `[floor, active_w]`, sorted strictly descending, and deduplicated.
+    /// When `effective_min_trace_width(net_id) == Nm::ZERO`, `floor` falls back to
+    /// `rules.trace_width` (capped at `active_w`) so routers never emit zero-width copper.
+    pub fn neckdown_width_ladder(&self, net_id: NetId, pad: &Pad) -> Vec<Nm> {
+        let active_w = self.effective_trace_width(net_id);
+        let raw_floor = self.effective_min_trace_width(net_id);
+        let floor = if raw_floor > Nm::ZERO {
+            raw_floor
+        } else {
+            self.rules.trace_width
+        }
+        .min(active_w);
+
+        let mut ladder = vec![
+            active_w,
+            pad.shape.min_extent().clamp(floor, active_w),
+            self.rules.trace_width.clamp(floor, active_w),
+            floor,
+        ];
+        ladder.sort_unstable_by(|a, b| b.cmp(a));
+        ladder.dedup();
+        ladder
     }
 
     /// Effective **Edge-to-Edge Clearance** between two nets:
@@ -3221,6 +3259,161 @@ mod tests {
                 field: "min_trace_width",
                 value: Nm(-1),
             })
+        );
+    }
+
+    #[test]
+    fn pad_shape_min_extent_all_variants() {
+        assert_eq!(
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.8)
+            }
+            .min_extent(),
+            Nm::from_mm(0.8)
+        );
+        assert_eq!(
+            PadShape::Rect {
+                width: Nm::from_mm(1.2),
+                height: Nm::from_mm(0.3)
+            }
+            .min_extent(),
+            Nm::from_mm(0.3)
+        );
+        assert_eq!(
+            PadShape::Oval {
+                width: Nm::from_mm(0.4),
+                height: Nm::from_mm(1.0)
+            }
+            .min_extent(),
+            Nm::from_mm(0.4)
+        );
+        assert_eq!(
+            PadShape::RoundRect {
+                width: Nm::from_mm(0.9),
+                height: Nm::from_mm(0.25),
+                corner_radius: Nm::from_mm(0.05)
+            }
+            .min_extent(),
+            Nm::from_mm(0.25)
+        );
+    }
+
+    #[test]
+    fn neckdown_width_ladder_descending_clamped_and_deduped() {
+        let mut b =
+            Board::builder("ladder", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(DesignRules {
+                trace_width: Nm::from_mm(0.25),
+                min_trace_width: Some(Nm::from_mm(0.15)),
+                ..DesignRules::default()
+            });
+        let pwr = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.80)), None);
+        let pad_mid = b.add_pad(
+            "U1.1",
+            Point::mm(5.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(0.40),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(pwr),
+            None,
+        );
+        let pad_wide = b.add_pad(
+            "U1.2",
+            Point::mm(10.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.20),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(pwr),
+            None,
+        );
+        let pad_tiny = b.add_pad(
+            "U1.3",
+            Point::mm(15.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(0.60),
+                height: Nm::from_mm(0.10),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(pwr),
+            None,
+        );
+        let board = b.build();
+
+        let pad = |id: PadId| board.pads.iter().find(|p| p.id == id).unwrap();
+        // Standard 4-step ladder: [0.80, 0.40, 0.25, 0.15]
+        assert_eq!(
+            board.neckdown_width_ladder(pwr, pad(pad_mid)),
+            vec![
+                Nm::from_mm(0.80),
+                Nm::from_mm(0.40),
+                Nm::from_mm(0.25),
+                Nm::from_mm(0.15),
+            ]
+        );
+        // Pad wider than active_w clamps to active_w and dedups: [0.80, 0.25, 0.15]
+        assert_eq!(
+            board.neckdown_width_ladder(pwr, pad(pad_wide)),
+            vec![Nm::from_mm(0.80), Nm::from_mm(0.25), Nm::from_mm(0.15)]
+        );
+        // Pad narrower than floor clamps to floor and dedups: [0.80, 0.25, 0.15]
+        assert_eq!(
+            board.neckdown_width_ladder(pwr, pad(pad_tiny)),
+            vec![Nm::from_mm(0.80), Nm::from_mm(0.25), Nm::from_mm(0.15)]
+        );
+    }
+
+    #[test]
+    fn neckdown_width_ladder_zero_floor_falls_back_to_board_trace_width() {
+        let mut b = Board::builder("ladder_zero_floor", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(
+            DesignRules {
+                trace_width: Nm::from_mm(0.25),
+                min_trace_width: Some(Nm::ZERO),
+                ..DesignRules::default()
+            },
+        );
+        let pwr = b.add_net_with_rules("PWR", Some(Nm::from_mm(0.80)), None);
+        let narrow = b.add_net_with_rules("NARROW", Some(Nm::from_mm(0.20)), None);
+        let pad_pwr = b.add_pad(
+            "U1.1",
+            Point::mm(5.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(0.40),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(pwr),
+            None,
+        );
+        let pad_narrow = b.add_pad(
+            "U1.2",
+            Point::mm(10.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(0.15),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(narrow),
+            None,
+        );
+        let board = b.build();
+
+        let pad = |id: PadId| board.pads.iter().find(|p| p.id == id).unwrap();
+        // raw_floor == 0 -> falls back to board.rules.trace_width (0.25mm), never emitting 0nm.
+        assert_eq!(
+            board.neckdown_width_ladder(pwr, pad(pad_pwr)),
+            vec![Nm::from_mm(0.80), Nm::from_mm(0.40), Nm::from_mm(0.25)]
+        );
+        // When active_w < board.rules.trace_width and raw_floor == 0, clamp floor to active_w.
+        assert_eq!(
+            board.neckdown_width_ladder(narrow, pad(pad_narrow)),
+            vec![Nm::from_mm(0.20)]
         );
     }
 }

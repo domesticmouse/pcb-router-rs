@@ -7,7 +7,14 @@ use pcb_core::{
 };
 
 use crate::astar::CONTACT_EPS_NM;
-use crate::grid::{Cell, GridEngine, NetRoute, ResolvedPadEntry};
+use crate::grid::{Cell, GridEngine, NetRoute, ResolvedPadEntry, StubSegment};
+
+/// Output of [`GridEngine::compute_contact_only_stubs`].
+pub(crate) struct ComputedStubs {
+    pub(crate) stub_segments: Vec<StubSegment>,
+    pub(crate) stub_check_cells: Vec<usize>,
+    pub(crate) necked_stub_checks: Vec<(usize, Vec<usize>)>,
+}
 
 impl<'a> GridEngine<'a> {
     pub(crate) fn emit_net_geometry(&self, route: &NetRoute, solution: &mut RoutingSolution) {
@@ -25,13 +32,13 @@ impl<'a> GridEngine<'a> {
             });
         }
 
-        for &(seg, l) in &route.stub_segments {
+        for stub in &route.stub_segments {
             solution.tracks.push(Track {
                 net: route.net_id,
-                layer: self.board.layers[l as usize].id,
-                start: seg.start,
-                end: seg.end,
-                width,
+                layer: self.board.layers[stub.layer as usize].id,
+                start: stub.seg.start,
+                end: stub.seg.end,
+                width: stub.width,
             });
         }
     }
@@ -79,13 +86,13 @@ impl<'a> GridEngine<'a> {
         }
     }
 
-    /// Compute deduplicated contact-only off-grid pad stubs `(Segment, layer_idx)` and their
-    /// snapped interior grid check cells for `route` so both occupancy stamping and geometry
-    /// emission share the exact same single source of truth.
+    /// Compute deduplicated contact-only off-grid pad stubs (`StubSegment`), O(1) check cells for
+    /// full-width stubs, and per-stub check cells for necked (`stub_width < width`) stubs so both
+    /// occupancy stamping and geometry emission share the exact same single source of truth.
     ///
-    /// Checks Electrical Contact (`<= CONTACT_EPS_NM`) against ANY emitted track passing through
-    /// `pt` (including the interior of collinear-merged tracks on 0-step short-circuits) as well
-    /// as any coaxial via spanning `c.l` at `pt`.
+    /// Preserves Electrical Contact (`<= CONTACT_EPS_NM`) skip behavior for full-width entries
+    /// (`entry.stub_width == width`) against ANY emitted track passing through `pt` or coaxial via
+    /// spanning `c.l` at `pt`, while always emitting `StubSegment` for Tier-2 necked entries.
     pub(crate) fn compute_contact_only_stubs(
         &self,
         net_id: NetId,
@@ -93,7 +100,7 @@ impl<'a> GridEngine<'a> {
         paths: &[Vec<Cell>],
         vias: &[(u32, u32, u8, u8)],
         pad_entries: &[ResolvedPadEntry],
-    ) -> (Vec<(Segment, u8)>, Vec<usize>) {
+    ) -> ComputedStubs {
         let mut endpoint_cells: Vec<usize> = Vec::with_capacity(paths.len() * 2);
         for path in paths {
             if let Some(&first) = path.first() {
@@ -111,8 +118,9 @@ impl<'a> GridEngine<'a> {
 
         let half_v = self.board.rules.via_diameter.half_f64();
         let mut seen_pairs: Vec<(usize, usize)> = Vec::new();
-        let mut stub_segments: Vec<(Segment, u8)> = Vec::new();
+        let mut stub_segments: Vec<StubSegment> = Vec::new();
         let mut stub_check_cells: Vec<usize> = Vec::new();
+        let mut necked_stub_checks: Vec<(usize, Vec<usize>)> = Vec::new();
 
         for entry in pad_entries {
             if endpoint_cells.binary_search(&entry.cell_idx).is_err() {
@@ -127,53 +135,81 @@ impl<'a> GridEngine<'a> {
             if pt == pad.position {
                 continue;
             }
-            let layer = self.board.layers[c.l as usize].id;
 
-            let track_contacts = net_tracks.iter().any(|t| {
-                if t.layer != layer {
-                    return false;
+            if entry.stub_width == width {
+                let layer = self.board.layers[c.l as usize].id;
+                let track_contacts = net_tracks.iter().any(|t| {
+                    if t.layer != layer {
+                        return false;
+                    }
+                    let seg = Segment::new(t.start, t.end);
+                    point_to_segment_distance_nm(pt, seg) <= CONTACT_EPS_NM
+                        && segment_to_pad_distance_nm(seg, pad) - t.width.half_f64()
+                            <= CONTACT_EPS_NM
+                });
+                if track_contacts {
+                    continue;
                 }
-                let seg = Segment::new(t.start, t.end);
-                point_to_segment_distance_nm(pt, seg) <= CONTACT_EPS_NM
-                    && segment_to_pad_distance_nm(seg, pad) - t.width.half_f64() <= CONTACT_EPS_NM
-            });
-            if track_contacts {
-                continue;
-            }
 
-            let via_contacts = vias.iter().any(|&(vx, vy, l_lo, l_hi)| {
-                vx == c.x
-                    && vy == c.y
-                    && c.l >= l_lo
-                    && c.l <= l_hi
-                    && point_to_pad_distance_nm(pt, pad) - half_v <= CONTACT_EPS_NM
-            });
-            if via_contacts {
-                continue;
+                let via_contacts = vias.iter().any(|&(vx, vy, l_lo, l_hi)| {
+                    vx == c.x
+                        && vy == c.y
+                        && c.l >= l_lo
+                        && c.l <= l_hi
+                        && point_to_pad_distance_nm(pt, pad) - half_v <= CONTACT_EPS_NM
+                });
+                if via_contacts {
+                    continue;
+                }
             }
 
             seen_pairs.push((entry.pad_idx, entry.cell_idx));
             let stub = Segment::new(pt, pad.position);
-            stub_segments.push((stub, c.l));
+            let stub_idx = stub_segments.len();
+            stub_segments.push(StubSegment {
+                seg: stub,
+                layer: c.l,
+                width: entry.stub_width,
+            });
 
             // Record snapped interior grid cells along the stub so PathFinder conflict checks
             // detect foreign tracks crossing a multi-pitch Tier-2 stub symmetrically.
             let (px, py) = self.snap_point(pad.position);
             let steps = px.abs_diff(c.x).saturating_add(py.abs_diff(c.y)).max(1) as usize;
-            for s in 0..=steps {
-                let t = s as f64 / steps as f64;
-                let sample = Point::nm(
-                    (pt.x.0 as f64 + (pad.position.x.0 - pt.x.0) as f64 * t).round() as i64,
-                    (pt.y.0 as f64 + (pad.position.y.0 - pt.y.0) as f64 * t).round() as i64,
-                );
-                let (sx, sy) = self.snap_point(sample);
-                stub_check_cells.push(self.idx(sx, sy, c.l));
+            if entry.stub_width < width {
+                let mut cells = Vec::with_capacity(steps + 1);
+                for s in 0..=steps {
+                    let t = s as f64 / steps as f64;
+                    let sample = Point::nm(
+                        (pt.x.0 as f64 + (pad.position.x.0 - pt.x.0) as f64 * t).round() as i64,
+                        (pt.y.0 as f64 + (pad.position.y.0 - pt.y.0) as f64 * t).round() as i64,
+                    );
+                    let (sx, sy) = self.snap_point(sample);
+                    cells.push(self.idx(sx, sy, c.l));
+                }
+                cells.sort_unstable();
+                cells.dedup();
+                necked_stub_checks.push((stub_idx, cells));
+            } else {
+                for s in 0..=steps {
+                    let t = s as f64 / steps as f64;
+                    let sample = Point::nm(
+                        (pt.x.0 as f64 + (pad.position.x.0 - pt.x.0) as f64 * t).round() as i64,
+                        (pt.y.0 as f64 + (pad.position.y.0 - pt.y.0) as f64 * t).round() as i64,
+                    );
+                    let (sx, sy) = self.snap_point(sample);
+                    stub_check_cells.push(self.idx(sx, sy, c.l));
+                }
             }
         }
 
         stub_check_cells.sort_unstable();
         stub_check_cells.dedup();
-        (stub_segments, stub_check_cells)
+        ComputedStubs {
+            stub_segments,
+            stub_check_cells,
+            necked_stub_checks,
+        }
     }
 
     fn push_track_segment(
@@ -301,68 +337,69 @@ mod tests {
         let c1 = Cell { x: 6, y: 6, l: 1 };
         let idx1 = engine.idx(6, 6, 1);
         let paths = vec![vec![c1]];
+        let w = board.rules.trace_width;
         let entry_p0 = vec![ResolvedPadEntry {
             pad_idx: 0,
             cell_idx: idx1,
             is_tier3: false,
+            stub_width: w,
         }];
         // Matching via covering l=1 (exact lower bound l_lo=1 and exact upper bound l_hi=1) -> 0 stubs
         for span in [(1, 2), (0, 1), (0, 2)] {
-            let (stubs, _) = engine.compute_contact_only_stubs(
+            let computed = engine.compute_contact_only_stubs(
                 n1,
-                board.rules.trace_width,
+                w,
                 &paths,
                 &[(6, 6, span.0, span.1)],
                 &entry_p0,
             );
-            assert!(stubs.is_empty(), "via span {span:?} should contact P0");
+            assert!(
+                computed.stub_segments.is_empty(),
+                "via span {span:?} should contact P0"
+            );
         }
         // Mismatched vx, mismatched vy, c.l < l_lo, c.l > l_hi -> each emits 1 stub
         for bad_via in [(5, 6, 0, 3), (6, 5, 0, 3), (6, 6, 2, 3), (6, 6, 0, 0)] {
-            let (stubs, _) = engine.compute_contact_only_stubs(
-                n1,
-                board.rules.trace_width,
-                &paths,
-                &[bad_via],
-                &entry_p0,
+            let computed = engine.compute_contact_only_stubs(n1, w, &paths, &[bad_via], &entry_p0);
+            assert_eq!(
+                computed.stub_segments.len(),
+                1,
+                "bad via {bad_via:?} must not suppress stub"
             );
-            assert_eq!(stubs.len(), 1, "bad via {bad_via:?} must not suppress stub");
         }
         // Coaxial via on P1 where dist - half_v > CONTACT_EPS_NM -> emits 1 stub
         let entry_p1 = vec![ResolvedPadEntry {
             pad_idx: 1,
             cell_idx: idx1,
             is_tier3: false,
+            stub_width: w,
         }];
-        let (stubs_far, _) = engine.compute_contact_only_stubs(
-            n1,
-            board.rules.trace_width,
-            &paths,
-            &[(6, 6, 0, 3)],
-            &entry_p1,
-        );
+        let computed_far =
+            engine.compute_contact_only_stubs(n1, w, &paths, &[(6, 6, 0, 3)], &entry_p1);
         assert_eq!(
-            stubs_far.len(),
+            computed_far.stub_segments.len(),
             1,
             "too-far via must not suppress stub for P1"
         );
 
         // 2. Multi-pitch diagonal stub from (4,4,0) -> P2 near (6,6,0) and reverse (8,8,0) -> P2:
         let c_lo = Cell { x: 4, y: 4, l: 0 };
-        let (stubs_diag, cells_diag) = engine.compute_contact_only_stubs(
+        let computed_diag = engine.compute_contact_only_stubs(
             n1,
-            board.rules.trace_width,
+            w,
             &[vec![c_lo]],
             &[],
             &[ResolvedPadEntry {
                 pad_idx: 2,
                 cell_idx: engine.idx(4, 4, 0),
                 is_tier3: false,
+                stub_width: w,
             }],
         );
-        assert_eq!(stubs_diag.len(), 1);
+        assert_eq!(computed_diag.stub_segments.len(), 1);
+        assert!(computed_diag.necked_stub_checks.is_empty());
         assert_eq!(
-            cells_diag,
+            computed_diag.stub_check_cells,
             vec![
                 engine.idx(4, 4, 0),
                 engine.idx(5, 5, 0),
@@ -372,20 +409,22 @@ mod tests {
         );
 
         let c_hi = Cell { x: 8, y: 8, l: 0 };
-        let (stubs_rev, cells_rev) = engine.compute_contact_only_stubs(
+        let computed_rev = engine.compute_contact_only_stubs(
             n1,
-            board.rules.trace_width,
+            w,
             &[vec![c_hi]],
             &[],
             &[ResolvedPadEntry {
                 pad_idx: 2,
                 cell_idx: engine.idx(8, 8, 0),
                 is_tier3: false,
+                stub_width: w,
             }],
         );
-        assert_eq!(stubs_rev.len(), 1);
+        assert_eq!(computed_rev.stub_segments.len(), 1);
+        assert!(computed_rev.necked_stub_checks.is_empty());
         assert_eq!(
-            cells_rev,
+            computed_rev.stub_check_cells,
             vec![
                 engine.idx(6, 6, 0),
                 engine.idx(7, 7, 0),

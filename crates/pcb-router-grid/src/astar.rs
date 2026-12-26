@@ -9,7 +9,9 @@ use pcb_core::{
     DebugOverlay, NetId, Nm, Pad, Point, Rect, RouteError, RoutingSolution, Segment, Track, Via,
 };
 
-use crate::grid::{Cell, GridEngine, GridGeom, NetRoute, ResolvedPadEntry, net_bbox_perimeter};
+use crate::grid::{
+    Cell, GridEngine, GridGeom, NetRoute, ResolvedPadEntry, StubSegment, net_bbox_perimeter,
+};
 use crate::seed::{
     FixedTrackOverride, SeededComponent, build_net_components, resolve_layer_index,
     resolve_via_span_indices,
@@ -237,6 +239,31 @@ impl<'a> GridEngine<'a> {
         }
     }
 
+    fn collect_necked_stub_conflicts(
+        &self,
+        route: &NetRoute,
+        routes: &[Option<NetRoute>],
+        self_slot: usize,
+        congested_cells: &mut Vec<u32>,
+    ) {
+        for (stub_idx, cells) in &route.necked_stub_checks {
+            if cells.iter().any(|&idx| self.occ_track[idx] > 1)
+                && self.necked_stub_conflicts_with_routes(
+                    route.net_id,
+                    &route.stub_segments[*stub_idx],
+                    routes,
+                    self_slot,
+                )
+            {
+                for &idx in cells {
+                    if self.occ_track[idx] > 1 {
+                        congested_cells.push(idx as u32);
+                    }
+                }
+            }
+        }
+    }
+
     /// Build an initial ripupable [`NetRoute`] from `existing_tracks`/`existing_vias` for `net_id`
     /// when `seed.allow_ripup == true` and the net is already fully connected.
     fn build_initial_ripup_route(&self, net_id: NetId) -> Result<Option<NetRoute>, RouteError> {
@@ -277,25 +304,50 @@ impl<'a> GridEngine<'a> {
         }
 
         let rule_idx = self.rule_index_for_net(net_id);
-        let mut stub_segments: Vec<(Segment, u8)> = Vec::with_capacity(net_tracks.len());
+        let active_w = self.rule_halos[rule_idx].trace_width;
+        let mut stub_segments: Vec<StubSegment> = Vec::with_capacity(net_tracks.len());
         let mut stub_check_cells: Vec<usize> = Vec::new();
+        let mut necked_stub_checks: Vec<(usize, Vec<usize>)> = Vec::new();
         for tr in &net_tracks {
             let l = resolve_layer_index(self.board, tr.layer)?;
             let seg = tr.segment();
-            stub_segments.push((seg, l));
+            let stub_idx = stub_segments.len();
+            stub_segments.push(StubSegment {
+                seg,
+                layer: l,
+                width: tr.width,
+            });
             let (sx0, sy0) = self.snap_point(seg.start);
             let (sx1, sy1) = self.snap_point(seg.end);
             let steps = sx0.abs_diff(sx1).saturating_add(sy0.abs_diff(sy1)).max(1) as usize;
-            for s in 0..=steps {
-                let t = s as f64 / steps as f64;
-                let sample = Point::nm(
-                    (seg.start.x.0 as f64 + (seg.end.x.0 - seg.start.x.0) as f64 * t).round()
-                        as i64,
-                    (seg.start.y.0 as f64 + (seg.end.y.0 - seg.start.y.0) as f64 * t).round()
-                        as i64,
-                );
-                let (cx, cy) = self.snap_point(sample);
-                stub_check_cells.push(self.idx(cx, cy, l));
+            if tr.width < active_w {
+                let mut cells = Vec::with_capacity(steps + 1);
+                for s in 0..=steps {
+                    let t = s as f64 / steps as f64;
+                    let sample = Point::nm(
+                        (seg.start.x.0 as f64 + (seg.end.x.0 - seg.start.x.0) as f64 * t).round()
+                            as i64,
+                        (seg.start.y.0 as f64 + (seg.end.y.0 - seg.start.y.0) as f64 * t).round()
+                            as i64,
+                    );
+                    let (cx, cy) = self.snap_point(sample);
+                    cells.push(self.idx(cx, cy, l));
+                }
+                cells.sort_unstable();
+                cells.dedup();
+                necked_stub_checks.push((stub_idx, cells));
+            } else {
+                for s in 0..=steps {
+                    let t = s as f64 / steps as f64;
+                    let sample = Point::nm(
+                        (seg.start.x.0 as f64 + (seg.end.x.0 - seg.start.x.0) as f64 * t).round()
+                            as i64,
+                        (seg.start.y.0 as f64 + (seg.end.y.0 - seg.start.y.0) as f64 * t).round()
+                            as i64,
+                    );
+                    let (cx, cy) = self.snap_point(sample);
+                    stub_check_cells.push(self.idx(cx, cy, l));
+                }
             }
         }
         stub_check_cells.sort_unstable();
@@ -317,6 +369,7 @@ impl<'a> GridEngine<'a> {
             vias: Vec::new(),
             stub_segments,
             stub_check_cells,
+            necked_stub_checks,
             seeded_vias,
             seeded_geometry: Some((net_tracks, net_vias)),
         }))
@@ -364,7 +417,7 @@ impl<'a> GridEngine<'a> {
 
                 let needs_route = match &routes[ni] {
                     None => true,
-                    Some(existing) => self.has_conflict(existing),
+                    Some(existing) => self.has_conflict(existing, &routes, ni),
                 };
                 if !needs_route {
                     if exceeds_base {
@@ -390,8 +443,10 @@ impl<'a> GridEngine<'a> {
             // Check convergence across all nets (cells, stubs, and diagonal edges), temporarily
             // applying outer annular deltas for nets exceeding the base rule so all conflicts
             // are detected and escalate PathFinder history symmetrically.
-            self.congested_cells.clear();
-            self.congested_diag.clear();
+            let mut congested_cells = std::mem::take(&mut self.congested_cells);
+            let mut congested_diag = std::mem::take(&mut self.congested_diag);
+            congested_cells.clear();
+            congested_diag.clear();
             let geom = self.geom;
             for slot in 0..routes.len() {
                 let Some(rule_idx) = routes[slot].as_ref().map(|r| r.rule_idx) else {
@@ -409,14 +464,24 @@ impl<'a> GridEngine<'a> {
                         &self.occ_diag_slash,
                         &self.occ_diag_bslash,
                         route,
-                        &mut self.congested_cells,
-                        &mut self.congested_diag,
+                        &mut congested_cells,
+                        &mut congested_diag,
                     );
+                    if !route.necked_stub_checks.is_empty() {
+                        self.collect_necked_stub_conflicts(
+                            route,
+                            &routes,
+                            slot,
+                            &mut congested_cells,
+                        );
+                    }
                 }
                 if exceeds_base {
                     self.rollback_annular_net_deltas();
                 }
             }
+            self.congested_cells = congested_cells;
+            self.congested_diag = congested_diag;
 
             if (self.congested_cells.is_empty() && self.congested_diag.is_empty()) || !any_rerouted
             {
@@ -480,6 +545,7 @@ impl<'a> GridEngine<'a> {
             vias: Vec::new(),
             stub_segments: Vec::new(),
             stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
             seeded_vias: Vec::new(),
             seeded_geometry: None,
         };
@@ -712,7 +778,7 @@ impl<'a> GridEngine<'a> {
         vias.sort_unstable();
         vias.dedup();
 
-        let (stub_segments, stub_check_cells) =
+        let computed =
             self.compute_contact_only_stubs(net_id, active_w, &paths, &vias, &pad_entries);
 
         Ok(NetRoute {
@@ -723,8 +789,9 @@ impl<'a> GridEngine<'a> {
             diag_slash_cells,
             diag_bslash_cells,
             vias,
-            stub_segments,
-            stub_check_cells,
+            stub_segments: computed.stub_segments,
+            stub_check_cells: computed.stub_check_cells,
+            necked_stub_checks: computed.necked_stub_checks,
             seeded_vias: Vec::new(),
             seeded_geometry: None,
         })
@@ -891,15 +958,20 @@ impl<'a> GridEngine<'a> {
         (cells, tier3)
     }
 
-    /// Three-tier legal pad entry resolver for a single pad:
-    /// 1. **Tier 1:** Unblocked grid cells directly achieving **Electrical Contact** with the pad
-    ///    copper (preferring cells strictly on/inside the pad copper before track-endcap reach).
-    /// 2. **Tier 2 (only if Tier 1 is empty on that layer):** Nearest clear unblocked grid cells
-    ///    within 2 grid pitches whose straight stub `pt -> pad.position` passes exact clearance
-    ///    checks against board edges, `tracks`-blocking **Keepouts**, and foreign pads.
-    /// 3. **Tier 3 (only if Tiers 1 & 2 are empty across all layers of the pad):** Nearest snapped
-    ///    cell `(gx, gy, l)` marked `is_tier3 = true` to preserve routability on pinched or
-    ///    overhanging pads (ADR-0001).
+    /// Three-tier legal pad entry resolver for a single pad with cross-layer width-first
+    /// **Neckdown** (ADR-0014):
+    /// 1. **Tier 1 (full `active_w`):** Unblocked grid cells directly achieving **Electrical Contact**
+    ///    with the pad copper (preferring cells strictly on/inside the pad copper before track-endcap
+    ///    reach).
+    /// 2. **Tier 2 (cross-layer width-first down `Board::neckdown_width_ladder`):** Nearest clear
+    ///    full-`active_w`-legal handoff cells within the per-pad dynamic search radius and
+    ///    `cfg.max_neckdown_length` whose straight stub `pt -> pad.position` passes exact clearance
+    ///    checks at `candidate_w` against board edges, `tracks`-blocking **Keepouts**, fixed copper,
+    ///    and foreign pads. Full `active_w` (Tier 1, then Tier 2) is evaluated across all routable
+    ///    layers of the pad before stepping down the width ladder.
+    /// 3. **Tier 3 (only if even `floor` finds no full-`active_w`-legal handoff cell across all
+    ///    routable layers):** Nearest snapped cell `(gx, gy, l)` marked `is_tier3 = true` with
+    ///    `stub_width = floor` to preserve routability on pinched or overhanging pads (ADR-0001).
     #[expect(clippy::too_many_arguments)]
     fn resolve_pad_entries_for_pad(
         &self,
@@ -915,13 +987,23 @@ impl<'a> GridEngine<'a> {
         let active_half_t = active_w.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + active_half_t;
         let pitch_f = self.geom.pitch as f64;
+        let max_neck_f = self.cfg.max_neckdown_length.0.max(0) as f64;
+        let req_r = ((active_w.0 + active_clr.0) as f64 / pitch_f).ceil() as i32 + 1;
+        let cap_r = (max_neck_f / pitch_f).floor() as i32;
+        let tier2_radius = req_r.max(2).min(cap_r.max(2));
+
         let (gx, gy) = self.snap_point(pad.position);
         let (t1_x0, t1_x1, t1_y0, t1_y1) = self.geom.bbox_cell_range(pad.bbox(), active_half_t);
+
+        let ladder = self.board.neckdown_width_ladder(net_id, pad);
+        let floor = *ladder.last().unwrap_or(&active_w);
 
         let start_len = out.len();
         let mut tier1_endcap_entries: Vec<ResolvedPadEntry> = Vec::new();
         let mut tier2_candidates: Vec<(f64, usize)> = Vec::new();
 
+        // Pass 1: Evaluate full `active_w` (Tier 1, then Tier 2) across ALL routable layers
+        // before considering any neckdown step.
         for l in 0..self.geom.nl {
             let lid = self.board.layers[l as usize].id;
             if !pad.layers.contains(lid) || self.layer_track_disallowed[l as usize] {
@@ -948,6 +1030,7 @@ impl<'a> GridEngine<'a> {
                             pad_idx,
                             cell_idx,
                             is_tier3: false,
+                            stub_width: active_w,
                         });
                     } else if d <= active_half_t
                         && self.is_stub_clear(
@@ -963,6 +1046,7 @@ impl<'a> GridEngine<'a> {
                             pad_idx,
                             cell_idx,
                             is_tier3: false,
+                            stub_width: active_w,
                         });
                     }
                 }
@@ -974,13 +1058,13 @@ impl<'a> GridEngine<'a> {
                 continue;
             }
 
-            // Tier 2: unblocked grid cells within 2 grid pitches with verified clear straight
-            // stub, restricted to the nearest clear ring (`<= min_dist + 0.5 * pitch`) so A*
-            // never picks a far 2-pitch corner when a shorter legal stub exists.
+            // Tier 2 at full `active_w`: unblocked full-`active_w`-legal handoff cells within
+            // `tier2_radius` pitches and `max_neckdown_length`, restricted to the nearest clear
+            // ring (`<= min_dist + 0.5 * pitch`).
             tier2_candidates.clear();
             let mut min_dist = f64::INFINITY;
-            for dy in -2..=2 {
-                for dx in -2..=2 {
+            for dy in -tier2_radius..=tier2_radius {
+                for dx in -tier2_radius..=tier2_radius {
                     let Some((nx, ny)) = self.offset_xy(gx, gy, dx, dy) else {
                         continue;
                     };
@@ -994,9 +1078,12 @@ impl<'a> GridEngine<'a> {
                         continue;
                     }
                     let pt = self.cell_point(nx, ny);
+                    let d = pt.distance_nm(pad.position);
+                    if d > max_neck_f {
+                        continue;
+                    }
                     let seg = Segment::new(pt, pad.position);
                     if self.is_stub_clear(seg, l, net_id, active_w, active_clr, edge_t) {
-                        let d = pt.distance_nm(pad.position);
                         min_dist = min_dist.min(d);
                         tier2_candidates.push((d, cell_idx));
                     }
@@ -1009,12 +1096,79 @@ impl<'a> GridEngine<'a> {
                         pad_idx,
                         cell_idx,
                         is_tier3: false,
+                        stub_width: active_w,
                     });
                 }
             }
         }
 
-        // Tier 3 fallback only when no layer had any legal Tier-1 or Tier-2 entry.
+        // Pass 2 (Neckdown): Only when full `active_w` found no legal Tier-1 or Tier-2 entry on
+        // any routable layer, step strictly widest-first down `ladder` across all routable layers.
+        // Every candidate handoff cell must still pass full-`active_w` legality; only the stub
+        // segment `pt -> pad.position` is checked at `candidate_w`.
+        if out.len() == start_len {
+            for &candidate_w in ladder.iter().filter(|&&w| w < active_w) {
+                let cand_edge_t = self.board.rules.edge_clearance.0 as f64 + candidate_w.half_f64();
+                for l in 0..self.geom.nl {
+                    let lid = self.board.layers[l as usize].id;
+                    if !pad.layers.contains(lid) || self.layer_track_disallowed[l as usize] {
+                        continue;
+                    }
+                    tier2_candidates.clear();
+                    let mut min_dist = f64::INFINITY;
+                    for dy in -tier2_radius..=tier2_radius {
+                        for dx in -tier2_radius..=tier2_radius {
+                            let Some((nx, ny)) = self.offset_xy(gx, gy, dx, dy) else {
+                                continue;
+                            };
+                            let cell_idx = self.idx(nx, ny, l);
+                            if self.is_track_cell_statically_blocked(nx, ny, l, cell_idx, active_w)
+                                || self
+                                    .pad_obstacles
+                                    .is_track_blocked(cell_idx, track_override)
+                                || self.fixed_copper.is_track_blocked(cell_idx, fixed_override)
+                            {
+                                continue;
+                            }
+                            let pt = self.cell_point(nx, ny);
+                            let d = pt.distance_nm(pad.position);
+                            if d > max_neck_f {
+                                continue;
+                            }
+                            let seg = Segment::new(pt, pad.position);
+                            if self.is_stub_clear(
+                                seg,
+                                l,
+                                net_id,
+                                candidate_w,
+                                active_clr,
+                                cand_edge_t,
+                            ) {
+                                min_dist = min_dist.min(d);
+                                tier2_candidates.push((d, cell_idx));
+                            }
+                        }
+                    }
+                    let dist_cutoff = min_dist + 0.5 * pitch_f;
+                    for &(d, cell_idx) in &tier2_candidates {
+                        if d <= dist_cutoff {
+                            out.push(ResolvedPadEntry {
+                                pad_idx,
+                                cell_idx,
+                                is_tier3: false,
+                                stub_width: candidate_w,
+                            });
+                        }
+                    }
+                }
+                if out.len() > start_len {
+                    break;
+                }
+            }
+        }
+
+        // Tier 3 unverified fallback only when even `floor` found no full-`active_w`-legal handoff
+        // cell within `max_neckdown_length` across all routable layers.
         if out.len() == start_len {
             for l in 0..self.geom.nl {
                 let lid = self.board.layers[l as usize].id;
@@ -1023,6 +1177,7 @@ impl<'a> GridEngine<'a> {
                         pad_idx,
                         cell_idx: self.idx(gx, gy, l),
                         is_tier3: true,
+                        stub_width: floor,
                     });
                 }
             }
@@ -1034,6 +1189,7 @@ impl<'a> GridEngine<'a> {
                             pad_idx,
                             cell_idx: self.idx(gx, gy, l),
                             is_tier3: true,
+                            stub_width: floor,
                         });
                     }
                 }
@@ -1340,10 +1496,14 @@ impl<'a> GridEngine<'a> {
                             continue;
                         }
                         let nidx = self.idx(c.x, c.y, next_l);
-                        // Do not land on a track-disallowed layer unless `nidx` is a target cell
-                        // (e.g., a legal drop-via into a Power-layer Plane Trunk).
-                        if self.layer_track_disallowed[next_l as usize]
-                            && self.tree_gen[nidx] != tree_epoch
+                        // Do not land on a track-disallowed or track-blocked cell (which can
+                        // happen when `active_w > via_diameter`) unless `nidx` is a target cell
+                        // (e.g., a legal drop-via into a Power-layer Plane Trunk or pad entry).
+                        if self.tree_gen[nidx] != tree_epoch
+                            && (self
+                                .is_track_cell_statically_blocked(c.x, c.y, next_l, nidx, active_w)
+                                || self.pad_obstacles.is_track_blocked(nidx, track_override)
+                                || self.fixed_copper.is_track_blocked(nidx, fixed_override))
                         {
                             continue;
                         }
@@ -1366,10 +1526,21 @@ impl<'a> GridEngine<'a> {
                             }
                         };
 
-                        let ng = item
-                            .g
-                            .saturating_add(via_cost)
-                            .saturating_add(via_congestion);
+                        let mut landing_cong = via_congestion;
+                        if self.tree_gen[nidx] != tree_epoch
+                            && active_w > self.board.rules.via_diameter
+                        {
+                            let occ = self.occ_track[nidx] as u32;
+                            if occ > 0 {
+                                landing_cong = landing_cong
+                                    .saturating_add(occ.saturating_mul(present_penalty))
+                                    .saturating_add(self.history[nidx]);
+                            } else {
+                                landing_cong = landing_cong.saturating_add(self.history[nidx] / 4);
+                            }
+                        }
+
+                        let ng = item.g.saturating_add(via_cost).saturating_add(landing_cong);
                         let prev_g = if self.seen_gen[nidx] == epoch {
                             self.g_score[nidx]
                         } else {
@@ -2099,6 +2270,7 @@ mod tests {
             vias: vec![(1, 4, 0, 1)],
             stub_segments: vec![],
             stub_check_cells: vec![sc],
+            necked_stub_checks: vec![],
             seeded_vias: vec![],
             seeded_geometry: None,
         };
@@ -2819,6 +2991,7 @@ mod tests {
             vias: Vec::new(),
             stub_segments: Vec::new(),
             stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
             seeded_vias: vec![
                 (p0, Nm::from_um(600), 0, 0),
                 (p1, Nm::from_um(600), 0, 0),

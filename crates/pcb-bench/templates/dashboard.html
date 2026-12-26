@@ -368,7 +368,7 @@
             <span>{{ o.engine_name }}</span>
             <span class="badge {{ o.badge_class() }}">{{ o.status_label() }}</span>
           </div>
-          <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm · tracks {{ o.tracks }} · vias {{ o.vias }} · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {{ heap }}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}</div>
+          <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm · tracks {{ o.tracks }} · vias {{ o.vias }} · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {{ heap }}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}{% if let Some(width) = o.width_note %}{{ width }}{% endif %}</div>
 {%- if let Some(svg) = o.svg_rel %}
           <button type="button" class="svg-btn" data-src="{{ svg }}" data-title="{{ o.engine_name }} :: {{ sc.id }}" aria-label="Zoom {{ o.engine_name }} on {{ sc.id }}">
             <img src="{{ svg }}" alt="{{ o.engine_name }} routing for {{ sc.id }}" loading="lazy"/>
@@ -433,7 +433,7 @@
             <span>kicad-reference<span class="badge badge-ref">existing</span></span>
             <span class="badge {{ fx.reference.badge_class() }}">{{ fx.reference.status_label() }}</span>
           </div>
-          <div class="card-stats">nets {{ fx.reference.routed_nets }}/{{ fx.reference.total_nets }} · len {{ fx.reference.len_2 }}mm · tracks {{ fx.reference.tracks }} · vias {{ fx.reference.vias }} · zones {{ fx.reference.zones }} · drc {{ fx.reference.drc }} · drc {{ fx.reference.drc_ms_2 }}ms{{ fx.reference.pour_note }}</div>
+          <div class="card-stats">nets {{ fx.reference.routed_nets }}/{{ fx.reference.total_nets }} · len {{ fx.reference.len_2 }}mm · tracks {{ fx.reference.tracks }} · vias {{ fx.reference.vias }} · zones {{ fx.reference.zones }} · drc {{ fx.reference.drc }} · drc {{ fx.reference.drc_ms_2 }}ms{{ fx.reference.pour_note }}{% if let Some(width) = fx.reference.width_note %}{{ width }}{% endif %}</div>
 {%- if let Some(svg) = fx.reference.svg_rel %}
           <button type="button" class="svg-btn" data-src="{{ svg }}" data-title="kicad-reference :: {{ fx.id }}" aria-label="Zoom kicad-reference on {{ fx.id }}">
             <img src="{{ svg }}" alt="Existing KiCad routing for {{ fx.id }}" loading="lazy"/>
@@ -449,7 +449,7 @@
             <span>{{ o.engine_name }}</span>
             <span class="badge {{ o.badge_class }}">{{ o.status_label }}</span>
           </div>
-          <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm ({{ o.pct }}) · vias {{ o.vias }} ({{ o.via_delta }}) · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {{ heap }}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}</div>
+          <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm ({{ o.pct }}) · vias {{ o.vias }} ({{ o.via_delta }}) · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {{ heap }}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}{% if let Some(width) = o.width_note %}{{ width }}{% endif %}</div>
 {%- if let Some(svg) = o.svg_rel %}
           <button type="button" class="svg-btn" data-src="{{ svg }}" data-title="{{ o.engine_name }} :: {{ fx.id }}" aria-label="Zoom {{ o.engine_name }} on {{ fx.id }}">
             <img src="{{ svg }}" alt="{{ o.engine_name }} routing for {{ fx.id }}" loading="lazy"/>

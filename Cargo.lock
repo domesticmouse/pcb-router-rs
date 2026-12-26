@@ -483,6 +483,8 @@ dependencies = [
  "pcb-core",
  "pcb-drc",
  "pcb-io",
+ "pcb-pour",
+ "pcb-router-grid",
  "pcb-svg",
  "rayon",
  "serde",

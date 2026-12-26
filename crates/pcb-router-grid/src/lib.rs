@@ -39,6 +39,8 @@ pub struct GridConfig {
     /// when a foreign **Through-Via** leaves less than `zone.min_thickness` of copper web
     /// (capped at `2 * antipad_web_cost`; `0` disables).
     pub antipad_web_cost: u32,
+    /// Maximum continuous Euclidean length of a pad-entry **Neckdown** or Tier-2 off-grid stub.
+    pub max_neckdown_length: Nm,
     /// Emit PathFinder congestion history heatmap in `RouteOutput::debug`.
     pub emit_debug_overlay: bool,
 }
@@ -55,6 +57,7 @@ impl Default for GridConfig {
             layer_bias_cost: 15,
             pour_cross_cost: 40,
             antipad_web_cost: 150,
+            max_neckdown_length: Nm::from_mm(2.0),
             emit_debug_overlay: true,
         }
     }

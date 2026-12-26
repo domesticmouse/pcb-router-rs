@@ -1,6 +1,7 @@
 //! Unified configuration for [`PourPipeline`](crate::PourPipeline) and
 //! [`PostPourRouter`](crate::PostPourRouter) aligned with ADRs 0008–0012.
 
+use pcb_core::Nm;
 use serde::{Deserialize, Serialize};
 
 /// Default minimum padless **Dead Copper** island area to rescue and multi-stitch (`10 mm²`).
@@ -158,10 +159,12 @@ pub struct PourPipelineConfig {
     /// Maximum outer Tier 3 targeted rip-up-and-reroute iterations (`3` default, ADR-0008).
     pub max_recovery_iterations: u32,
     /// Optional maximum radial search distance for pre-route **Plane Fanout** escape vias, in
-    /// nanometers. When `None`, defaults to `2 * (via_diameter + effective_clearance)` (ADR-0009).
+    /// nanometers. When `None`, defaults to `2 * (via_diameter.max(track_w) + effective_clearance)`
+    /// capped at `(2 * (via_diameter + effective_clearance)).max(3.0 mm)` (ADR-0009, ADR-0014).
     pub fanout_max_radius_nm: Option<i64>,
     /// Optional maximum radial search distance for Tier 1 off-grid dog-bone fanout vias, in
-    /// nanometers. When `None`, defaults to `2 * (via_diameter + effective_clearance)`.
+    /// nanometers. When `None`, defaults to `2 * (via_diameter.max(track_w) + effective_clearance)`
+    /// capped at `(2 * (via_diameter + effective_clearance)).max(3.0 mm)` (ADR-0014).
     pub dogbone_max_radius_nm: Option<i64>,
     /// Allow routing tracks on `LayerRole::Power` layers as a penalized fallback
     /// (`false` default, ADR-0009).
@@ -186,6 +189,27 @@ impl Default for PourPipelineConfig {
             emi: EmiStitchingConfig::default(),
         }
     }
+}
+
+/// Resolve the radial search limit for **Plane Fanout** and Tier-1 off-grid dog-bone escape stubs.
+///
+/// Explicit `Some(r)` overrides verbatim (clamped at `>= 0`). When `None`, defaults to
+/// `2 * (via_diameter.max(track_w) + eff_clr)` capped at
+/// `(2 * (via_diameter + eff_clr)).max(3.0 mm)` (ADR-0014).
+pub(crate) fn resolve_escape_max_radius_nm(
+    override_nm: Option<i64>,
+    via_diameter: Nm,
+    track_w: Nm,
+    eff_clr: Nm,
+) -> i64 {
+    if let Some(r) = override_nm {
+        return r.max(0);
+    }
+    let scaled = 2_i64.saturating_mul(via_diameter.0.max(track_w.0).saturating_add(eff_clr.0));
+    let cap = 2_i64
+        .saturating_mul(via_diameter.0.saturating_add(eff_clr.0))
+        .max(Nm::from_mm(3.0).0);
+    scaled.min(cap).max(0)
 }
 
 #[cfg(test)]
@@ -258,5 +282,40 @@ mod tests {
             })
         );
         assert!(partial.emi.edge_fence.is_none());
+    }
+
+    #[test]
+    fn resolve_escape_max_radius_scales_and_caps_and_honors_override() {
+        let clr = Nm::from_mm(0.2);
+
+        // Narrow trace (track_w < via_diameter): 2 * (0.6 + 0.2) = 1.6 mm.
+        assert_eq!(
+            resolve_escape_max_radius_nm(None, Nm::from_mm(0.6), Nm::from_mm(0.2), clr),
+            Nm::from_mm(1.6).0
+        );
+        // Wide trace (track_w > via_diameter): 2 * (1.0 + 0.2) = 2.4 mm.
+        assert_eq!(
+            resolve_escape_max_radius_nm(None, Nm::from_mm(0.6), Nm::from_mm(1.0), clr),
+            Nm::from_mm(2.4).0
+        );
+        // Very wide trace: 2 * (2.5 + 0.2) = 5.4 mm -> capped at 3.0 mm.
+        assert_eq!(
+            resolve_escape_max_radius_nm(None, Nm::from_mm(0.6), Nm::from_mm(2.5), clr),
+            Nm::from_mm(3.0).0
+        );
+        // Huge via: 2 * (2.0 + 0.2) = 4.4 mm -> cap is max(4.4 mm, 3.0 mm) = 4.4 mm.
+        assert_eq!(
+            resolve_escape_max_radius_nm(None, Nm::from_mm(2.0), Nm::from_mm(0.2), clr),
+            Nm::from_mm(4.4).0
+        );
+        // Explicit Some(r) overrides verbatim.
+        assert_eq!(
+            resolve_escape_max_radius_nm(Some(900_000), Nm::from_mm(0.6), Nm::from_mm(1.0), clr),
+            900_000
+        );
+        assert_eq!(
+            resolve_escape_max_radius_nm(Some(0), Nm::from_mm(0.6), Nm::from_mm(1.0), clr),
+            0
+        );
     }
 }

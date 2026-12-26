@@ -100,7 +100,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
 
         let min_width = net_index.trace_width(track.net);
-        if track.width < min_width {
+        if track.width <= Nm::ZERO || track.width < min_width {
             violations.push(DrcViolation {
                 severity: Severity::Error,
                 kind: ViolationKind::TrackWidthTooSmall {
