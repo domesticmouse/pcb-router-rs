@@ -13,7 +13,7 @@
 //! layers.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::ops::ControlFlow;
 
@@ -24,6 +24,7 @@ use pcb_core::distance::{
 };
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{Board, FilledZoneKind, LayerId, LayerRole, NetId, Nm, Point, Rect, Track, Via};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{
     DEFAULT_VIA_FENCE_EXTRA_INSET_NM, EmiStitchingConfig, GridPattern, ReturnPathStitchConfig,
@@ -176,8 +177,8 @@ fn resolve_target_nets(
     pour: &PourResult,
     config: &EmiStitchingConfig,
 ) -> Vec<NetId> {
-    let valid_layers: HashSet<LayerId> = board.layers.iter().map(|l| l.id).collect();
-    let mut layers_by_net: HashMap<NetId, HashSet<LayerId>> = HashMap::new();
+    let valid_layers: FxHashSet<LayerId> = board.layers.iter().map(|l| l.id).collect();
+    let mut layers_by_net: FxHashMap<NetId, FxHashSet<LayerId>> = FxHashMap::default();
 
     for zone in &pour.zones {
         if zone.kind != FilledZoneKind::Pour || !valid_layers.contains(&zone.layer) {
@@ -196,7 +197,7 @@ fn resolve_target_nets(
         .as_ref()
         .map(|names| names.iter().map(String::as_str).collect());
 
-    let mut max_prio: HashMap<NetId, u32> = HashMap::new();
+    let mut max_prio: FxHashMap<NetId, u32> = FxHashMap::default();
     for z in &board.zones {
         max_prio
             .entry(z.net)
@@ -228,15 +229,17 @@ fn resolve_target_nets(
 /// and neighborhood queries.
 struct NetPourIndex<'a> {
     /// `by_net[net_id]` maps `LayerId` -> indexed polygons + bounding boxes on that layer.
-    by_net: HashMap<NetId, HashMap<LayerId, Vec<(IndexedFilledPolygon<'a>, Rect)>>>,
+    by_net: FxHashMap<NetId, FxHashMap<LayerId, Vec<(IndexedFilledPolygon<'a>, Rect)>>>,
 }
 
 impl<'a> NetPourIndex<'a> {
     fn build(board: &Board, pour: &'a PourResult, target_nets: &[NetId]) -> Self {
-        let valid_layers: HashSet<LayerId> = board.layers.iter().map(|l| l.id).collect();
-        let target_set: HashSet<NetId> = target_nets.iter().copied().collect();
-        let mut by_net: HashMap<NetId, HashMap<LayerId, Vec<(IndexedFilledPolygon<'a>, Rect)>>> =
-            HashMap::new();
+        let valid_layers: FxHashSet<LayerId> = board.layers.iter().map(|l| l.id).collect();
+        let target_set: FxHashSet<NetId> = target_nets.iter().copied().collect();
+        let mut by_net: FxHashMap<
+            NetId,
+            FxHashMap<LayerId, Vec<(IndexedFilledPolygon<'a>, Rect)>>,
+        > = FxHashMap::default();
 
         for zone in &pour.zones {
             if zone.kind != FilledZoneKind::Pour
@@ -331,7 +334,7 @@ struct ForeignPowerZoneIndex<'a> {
 
 impl<'a> ForeignPowerZoneIndex<'a> {
     fn build(board: &Board, pour: &'a PourResult) -> Self {
-        let power_layers: HashSet<LayerId> = board
+        let power_layers: FxHashSet<LayerId> = board
             .layers
             .iter()
             .filter(|l| l.role == LayerRole::Power)
@@ -344,7 +347,7 @@ impl<'a> ForeignPowerZoneIndex<'a> {
 
         // Resolve conservative `(max clearance, max min_thickness)` per `(layer, net)` from
         // declared ZoneOutlines on `LayerRole::Power` layers.
-        let mut rules_by_layer_net: HashMap<(LayerId, NetId), (i64, i64)> = HashMap::new();
+        let mut rules_by_layer_net: FxHashMap<(LayerId, NetId), (i64, i64)> = FxHashMap::default();
         for z in &board.zones {
             if !power_layers.contains(&z.layer) {
                 continue;
@@ -706,7 +709,7 @@ fn run_return_path_pass(
         return 0;
     };
 
-    let layer_idx_map: HashMap<LayerId, usize> = board
+    let layer_idx_map: FxHashMap<LayerId, usize> = board
         .layers
         .iter()
         .enumerate()
@@ -714,7 +717,7 @@ fn run_return_path_pass(
         .collect();
 
     // Index tracks by net for fast lookup of tracks touching each signal Through-Via.
-    let mut tracks_by_net: HashMap<NetId, Vec<&Track>> = HashMap::new();
+    let mut tracks_by_net: FxHashMap<NetId, Vec<&Track>> = FxHashMap::default();
     for tr in tracks {
         tracks_by_net.entry(tr.net).or_default().push(tr);
     }

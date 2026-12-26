@@ -40,6 +40,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check microbenchmarks compile
+        run: cargo check --benches -p pcb-microbench
+
       - name: Generate routing evidence site
         run: cargo run --release -p pcb-bench -- --out _site
 

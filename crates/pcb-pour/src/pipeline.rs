@@ -2,13 +2,13 @@
 //! (ADR-0008, ADR-0012).
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection, Point,
     RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter, Via,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::PourPipelineConfig;
 use crate::emi::{EmiStitchOutcome, run_emi_stitching};
@@ -134,7 +134,7 @@ fn pour_err_to_route_err(err: PourError) -> RouteError {
 /// poured nets whose connectable pads all lie inside or project onto a same-net **Zone Outline**
 /// (ADR-0008).
 fn classify_poured_nets(board: &Board) -> (Vec<NetId>, Vec<NetId>) {
-    let mut max_priority_by_net: HashMap<NetId, u32> = HashMap::new();
+    let mut max_priority_by_net: FxHashMap<NetId, u32> = FxHashMap::default();
     for z in &board.zones {
         max_priority_by_net
             .entry(z.net)
@@ -246,9 +246,9 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
 
         // Stage 0: Pre-route Plane Fanout and effective inner Power-layer PlaneTrunks (ADR-0009).
         let fanout = run_plane_fanout(board, &self.config).map_err(pour_err_to_route_err)?;
-        let nets_with_plane_trunks: HashSet<NetId> =
+        let nets_with_plane_trunks: FxHashSet<NetId> =
             fanout.plane_trunks.iter().map(|t| t.net).collect();
-        let locked_fanout_tracks: HashSet<(NetId, LayerId, Point, Point)> = fanout
+        let locked_fanout_tracks: FxHashSet<(NetId, LayerId, Point, Point)> = fanout
             .tracks
             .iter()
             .map(|tr| (tr.net, tr.layer, tr.start, tr.end))
@@ -294,7 +294,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let mut total_recovery_vias = 0usize;
         let mut total_tier2_runs = 0u32;
         let mut total_tier3_iters = 0u32;
-        let mut higher_priority_nets: HashSet<NetId> = HashSet::new();
+        let mut higher_priority_nets: FxHashSet<NetId> = FxHashSet::default();
 
         for &net_id in &ordered_poured {
             // Phase A + Phase B stitching.

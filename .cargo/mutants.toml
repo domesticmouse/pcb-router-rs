@@ -14,6 +14,8 @@ exclude_globs = [
     "crates/pcb-svg/**",
     # Test harness and scenario runner infrastructure rather than production logic.
     "crates/pcb-harness/**",
+    # Isolated Tier 3 microbenchmark crate (criterion + cc/alloca).
+    "crates/pcb-microbench/**",
 ]
 
 exclude_re = [

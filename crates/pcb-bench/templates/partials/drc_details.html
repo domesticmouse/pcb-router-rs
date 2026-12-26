@@ -1,0 +1,11 @@
+          <details class="drc-list"{% if drc.open %} open{% endif %}>
+            <summary>{{ drc.summary }}</summary>
+            <ul>
+{%- for msg in drc.items %}
+              <li>{{ msg }}</li>
+{%- endfor %}
+{%- if drc.remaining > 0 %}
+              <li>... and {{ drc.remaining }} more</li>
+{%- endif %}
+            </ul>
+          </details>

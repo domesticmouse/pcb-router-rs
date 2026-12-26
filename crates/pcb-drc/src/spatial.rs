@@ -1,6 +1,6 @@
 //! Internal `O(1)` net lookup (`NetIndex`) and pre-indexed zone descriptors for `pcb-drc`.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{Board, LayerId, NetId, Nm, Rect};
@@ -8,7 +8,7 @@ use pcb_core::{Board, LayerId, NetId, Nm, Rect};
 /// Fast `O(1)` lookup table for per-net rules and net-slot indices within `pcb-drc`.
 ///
 /// Uses a dense 1-based fast path when `board.nets` is contiguous `1..=N`,
-/// automatically falling back to a first-wins `HashMap<NetId, usize>` for
+/// automatically falling back to a first-wins `FxHashMap<NetId, usize>` for
 /// sparse, 0-based, out-of-order, or duplicate unvalidated `NetId`s.
 pub(crate) struct NetIndex {
     slots: NetSlotMap,
@@ -25,7 +25,7 @@ pub(crate) struct NetIndex {
 enum NetSlotMap {
     /// `board.nets[i].id == NetId((i + 1) as u32)` for all `i in 0..len`.
     DenseOneBased(usize),
-    Sparse(HashMap<NetId, usize>),
+    Sparse(FxHashMap<NetId, usize>),
 }
 
 impl NetIndex {
@@ -44,7 +44,7 @@ impl NetIndex {
         let slots = if is_dense {
             NetSlotMap::DenseOneBased(n)
         } else {
-            let mut map = HashMap::with_capacity(n);
+            let mut map = FxHashMap::with_capacity_and_hasher(n, Default::default());
             for (i, net) in board.nets.iter().enumerate() {
                 // First-wins semantics matching `board.nets.iter().find(...)`.
                 map.entry(net.id).or_insert(i);

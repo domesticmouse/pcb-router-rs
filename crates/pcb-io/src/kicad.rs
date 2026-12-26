@@ -147,41 +147,20 @@ pub struct LoadedKicadBoard {
 }
 
 /// Error returned when reading or importing a KiCad board fails.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum KicadError {
     /// Filesystem I/O error while reading a `.kicad_pcb` file.
+    #[error("I/O error: {0}")]
     Io(String),
     /// S-expression syntax error while parsing a `.kicad_pcb` file.
-    SExpr(SExprError),
+    #[error("{0}")]
+    SExpr(#[from] SExprError),
     /// Structural `.kicad_pcb` format error (e.g., missing root `(kicad_pcb ...)`).
+    #[error("invalid .kicad_pcb format: {0}")]
     InvalidFormat(String),
     /// Imported board failed [`Board::validate`] structural invariants.
-    Validation(BoardValidationError),
-}
-
-impl fmt::Display for KicadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(msg) => write!(f, "I/O error: {msg}"),
-            Self::SExpr(err) => write!(f, "{err}"),
-            Self::InvalidFormat(msg) => write!(f, "invalid .kicad_pcb format: {msg}"),
-            Self::Validation(err) => write!(f, "board validation failed: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for KicadError {}
-
-impl From<SExprError> for KicadError {
-    fn from(value: SExprError) -> Self {
-        Self::SExpr(value)
-    }
-}
-
-impl From<BoardValidationError> for KicadError {
-    fn from(value: BoardValidationError) -> Self {
-        Self::Validation(value)
-    }
+    #[error("board validation failed: {0}")]
+    Validation(#[from] BoardValidationError),
 }
 
 /// Load a `.kicad_pcb` file from disk, automatically picking up a sibling `.kicad_pro`
@@ -799,4 +778,59 @@ pub fn parse_kicad_pcb_str(
         metadata,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn kicad_error_display_and_source_chaining() {
+        let io_err = KicadError::Io("failed to read foo.kicad_pcb: not found".to_string());
+        assert_eq!(
+            io_err.to_string(),
+            "I/O error: failed to read foo.kicad_pcb: not found"
+        );
+        assert!(io_err.source().is_none());
+
+        let sexpr_inner = SExprError {
+            line: 7,
+            message: "unterminated quoted string".to_string(),
+        };
+        let sexpr_err: KicadError = sexpr_inner.clone().into();
+        assert_eq!(
+            sexpr_err.to_string(),
+            "s-expr parse error at line 7: unterminated quoted string"
+        );
+        let sexpr_source = sexpr_err
+            .source()
+            .expect("KicadError::SExpr must expose Error::source()");
+        assert_eq!(
+            sexpr_source.downcast_ref::<SExprError>(),
+            Some(&sexpr_inner)
+        );
+
+        let fmt_err = KicadError::InvalidFormat("missing root kicad_pcb".to_string());
+        assert_eq!(
+            fmt_err.to_string(),
+            "invalid .kicad_pcb format: missing root kicad_pcb"
+        );
+        assert!(fmt_err.source().is_none());
+
+        let val_inner = BoardValidationError::EmptyLayers;
+        let val_err: KicadError = val_inner.clone().into();
+        assert_eq!(
+            val_err.to_string(),
+            format!("board validation failed: {val_inner}")
+        );
+        let val_source = val_err
+            .source()
+            .expect("KicadError::Validation must expose Error::source()");
+        assert_eq!(
+            val_source.downcast_ref::<BoardValidationError>(),
+            Some(&val_inner)
+        );
+    }
 }

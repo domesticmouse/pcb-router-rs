@@ -8,7 +8,7 @@ pub mod connectivity;
 mod spatial;
 mod zones;
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
 use pcb_core::{Board, FilledZoneKind, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
@@ -486,7 +486,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
     }
 
     // 9. Poured-board metrics breakdown (wirelength split + geometric Stitching Via classification).
-    let mut poured_nets: HashSet<NetId> = HashSet::new();
+    let mut poured_nets: FxHashSet<NetId> = FxHashSet::default();
     for zo in &board.zones {
         poured_nets.insert(zo.net);
     }

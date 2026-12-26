@@ -7,6 +7,9 @@ repository.workspace = true
 description = "Generates the static HTML/SVG/JSON routing evidence dashboard for GitHub Pages."
 
 [dependencies]
+anyhow = { workspace = true }
+askama = { workspace = true }
+clap = { workspace = true }
 pcb-core = { path = "../pcb-core" }
 pcb-harness = { path = "../pcb-harness" }
 pcb-pour = { path = "../pcb-pour" }
@@ -14,6 +17,9 @@ pcb-router-grid = { path = "../pcb-router-grid" }
 pcb-svg = { path = "../pcb-svg" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
