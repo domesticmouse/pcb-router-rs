@@ -43,6 +43,14 @@ semicolon_if_nothing_returned = "warn"
 [profile.dev.package."*"]
 opt-level = 3
 
+# Optimize workspace crates during `cargo test` so full-board KiCad fixture
+# integration tests run in minutes instead of ~45 min while keeping debug
+# assertions and overflow checks active.
+[profile.test]
+opt-level = 2
+
+# Inherit from `dev` (opt-level = 0 for workspace crates, opt-level = 3 for
+# external deps) so per-mutant incremental rebuilds stay fast.
 [profile.mutants]
-inherits = "test"
+inherits = "dev"
 debug = "none"
