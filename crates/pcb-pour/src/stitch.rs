@@ -676,7 +676,7 @@ pub(crate) fn stitch_net_pours(
         let mut vias_for_island = 0usize;
 
         while let Some((pt, _margin)) = max_margin_interior_point(&candidate_region) {
-            if place_stitch_via(
+            if !place_stitch_via(
                 pt,
                 vias,
                 &mut legal_region,
@@ -684,8 +684,9 @@ pub(crate) fn stitch_net_pours(
                 &mut comp_is_live,
                 &mut outcome,
             ) {
-                vias_for_island += 1;
+                break;
             }
+            vias_for_island += 1;
             // Enforce `island_stitch_spacing_nm` minimum spacing between multi-stitch vias
             // inside this rescued island (if only 1 legal site fits, loop ends with 1 via).
             let spacing_disk = circumscribed_circle(pt, spacing);

@@ -347,7 +347,12 @@ pub fn difference_with_contours(
 /// Outward-conservative circumscribed regular `CIRCLE_SIDES`-gon centered at `center`
 /// with exact Euclidean clearance radius `radius_nm`.
 pub fn circumscribed_circle(center: Point, radius_nm: i64) -> IntContour<i64> {
-    let r_v = circumscribed_radius(radius_nm, CIRCLE_SIDES) as f64;
+    let r = circumscribed_radius(radius_nm, CIRCLE_SIDES);
+    debug_assert!(
+        radius_nm <= 0 || r >= radius_nm,
+        "circumscribed radius {r} must be >= {radius_nm}"
+    );
+    let r_v = r as f64;
     let step = 2.0 * PI / (CIRCLE_SIDES as f64);
     let mut pts = Vec::with_capacity(CIRCLE_SIDES);
     for k in 0..CIRCLE_SIDES {
