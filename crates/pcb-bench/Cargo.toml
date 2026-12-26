@@ -8,6 +8,7 @@ description = "Generates the static HTML/SVG/JSON routing evidence dashboard for
 
 [dependencies]
 anyhow = { workspace = true }
+askama = { workspace = true }
 clap = { workspace = true }
 pcb-core = { path = "../pcb-core" }
 pcb-harness = { path = "../pcb-harness" }

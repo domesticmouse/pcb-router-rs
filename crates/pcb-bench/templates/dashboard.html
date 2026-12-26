@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>pcb-router-rs — Algorithm Evidence Dashboard</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b1120;
+    --surface: #111827;
+    --surface-2: #1e293b;
+    --border: #273549;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --pass: #4ade80;
+    --pass-bg: rgba(74, 222, 128, 0.14);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
+    --fail: #f87171;
+    --fail-bg: rgba(248, 113, 113, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 20px 24px;
+  }
+  .wrap { max-width: 1440px; margin: 0 auto; }
+  .head-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+  }
+  h1 { margin: 0; font-size: 22px; letter-spacing: -0.01em; }
+  h2 { margin: 28px 0 12px; font-size: 16px; color: #f8fafc; }
+  h3 { margin: 0; font-size: 15px; }
+  .meta-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 13px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 14px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .swatch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  main { padding: 20px 24px 64px; }
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  th, td {
+    padding: 10px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  th {
+    background: var(--surface-2);
+    font-weight: 600;
+    color: #cbd5e1;
+  }
+  tr:last-child td { border-bottom: none; }
+  .num { text-align: right; font-family: var(--mono); }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .badge-pass { background: var(--pass-bg); color: var(--pass); }
+  .badge-warn { background: var(--warn-bg); color: var(--warn); }
+  .badge-fail { background: var(--fail-bg); color: var(--fail); }
+  .badge-ref { background: rgba(56, 189, 248, 0.16); color: var(--accent); font-weight: 600; margin-left: 6px; }
+  .badge-base { background: rgba(148, 163, 184, 0.16); color: var(--muted); font-weight: 500; margin-left: 6px; }
+  .delta-good { color: var(--pass); }
+  .delta-warn { color: var(--warn); }
+  .delta-bad { color: var(--fail); }
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0 18px;
+  }
+  .filter-btn {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-family: var(--mono);
+    cursor: pointer;
+  }
+  .filter-btn[aria-pressed="true"] {
+    background: var(--surface-2);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .scenario-section {
+    margin-top: 24px;
+    padding: 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .scenario-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .scenario-sub { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .scenario-specs { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 16px;
+  }
+  .card {
+    background: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .card[hidden] { display: none; }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 9px 12px;
+    background: var(--surface-2);
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .card-stats {
+    padding: 6px 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: #cbd5e1;
+    border-bottom: 1px solid var(--border);
+  }
+  .svg-btn {
+    background: transparent;
+    border: none;
+    padding: 8px;
+    cursor: zoom-in;
+    display: block;
+    width: 100%;
+  }
+  .svg-btn img {
+    max-width: 100%;
+    height: auto;
+    display: block;
+    margin: 0 auto;
+    border-radius: 4px;
+  }
+  details.drc-list {
+    border-top: 1px solid var(--border);
+    padding: 8px 12px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  details.drc-list summary {
+    cursor: pointer;
+    color: var(--fail);
+  }
+  details.drc-list ul {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    color: #fca5a5;
+  }
+  dialog#lightbox {
+    background: #0f172a;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 0;
+    max-width: min(94vw, 1280px);
+    max-height: 92vh;
+  }
+  dialog#lightbox::backdrop {
+    background: rgba(2, 6, 23, 0.78);
+    backdrop-filter: blur(2px);
+  }
+  .lb-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    padding: 10px 14px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 13px;
+  }
+  .lb-actions { display: flex; gap: 12px; align-items: center; }
+  .lb-close {
+    background: transparent;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 10px;
+    cursor: pointer;
+    font-family: var(--mono);
+  }
+  .lb-body { padding: 12px; overflow: auto; text-align: center; }
+  .lb-body img { max-width: 100%; height: auto; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="head-row">
+      <h1><a href="https://github.com/{{ repo }}">{{ repo }}</a> — Routing Evidence</h1>
+      <div class="meta-bar">
+        <span>branch: <code>{{ git_ref }}</code></span>
+        <span>commit: {% if is_local_commit %}<code>{{ short_sha }}</code>{% else %}<a href="https://github.com/{{ repo }}/commit/{{ commit }}"><code>{{ short_sha }}</code></a>{% endif %}</span>
+        <span>built: <code>{{ generated_at }}</code></span>
+        <a href="metrics.json">metrics.json</a>
+      </div>
+    </div>
+    <div class="legend" aria-label="Layer color legend">
+      <span class="swatch"><span class="dot" style="background:{{ color_top }}"></span>F.Cu (Top)</span>
+      <span class="swatch"><span class="dot" style="background:{{ color_bottom }}"></span>B.Cu (Bottom)</span>
+      <span class="swatch"><span class="dot" style="background:{{ color_in1 }}"></span>In1.Cu</span>
+      <span class="swatch"><span class="dot" style="background:{{ color_in2 }}"></span>In2.Cu</span>
+      <span class="swatch"><span class="dot" style="background:#d4a017"></span>THT Pad</span>
+      <span class="swatch"><span class="dot" style="background:#e2e8f0"></span>Via</span>
+      <span class="swatch"><span class="dot" style="background:#2dd4bf"></span>Stitching Via</span>
+      <span class="swatch"><span class="dot" style="background:#f97316"></span>Keepout</span>
+      <span class="swatch"><span class="dot" style="background:#f59e0b"></span>Congestion</span>
+      <span class="swatch"><span class="dot" style="background:#fbbf24"></span>DRC Warning</span>
+      <span class="swatch"><span class="dot" style="background:#ff2a2a"></span>DRC Violation</span>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+{%- if !scenarios.is_empty() %}
+  <section aria-labelledby="engines-heading">
+    <h2 id="engines-heading">Routing Engines Summary</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Engine</th>
+            <th>Description</th>
+            <th class="num">Passed</th>
+            <th class="num">Total Length</th>
+            <th class="num">Total Vias</th>
+            <th class="num">DRC Violations</th>
+            <th class="num">Total Time</th>
+            <th class="num">Total DRC Time</th>
+            <th class="num">Peak Heap</th>
+            <th>Gallery</th>
+          </tr>
+        </thead>
+        <tbody>
+{%- for eng in engines %}
+          <tr>
+            <td><code>{{ eng.name }}</code>{% if eng.is_baseline %}<span class="badge badge-base">baseline</span>{% endif %}</td>
+            <td style="white-space:normal;color:var(--muted)">{{ eng.tagline }}</td>
+            <td class="num"><span class="badge {{ eng.badge_class() }}">{{ eng.passed }}/{{ eng.total }}</span></td>
+            <td class="num">{{ eng.total_len_fmt }} mm</td>
+            <td class="num">{{ eng.total_vias }}</td>
+            <td class="num">{{ eng.total_drc }}</td>
+            <td class="num">{{ eng.total_ms_fmt }} ms</td>
+            <td class="num">{{ eng.total_drc_ms_fmt }} ms</td>
+            <td class="num">{% match eng.peak_heap %}{% when Some with (heap) %}{{ heap }}{% when None %}&mdash;{% endmatch %}</td>
+            <td>{% if eng.has_gallery %}<a href="{{ eng.slug }}/index.html">Open gallery &rarr;</a>{% else %}&mdash;{% endif %}</td>
+          </tr>
+{%- endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  <section aria-labelledby="matrix-heading">
+    <h2 id="matrix-heading">Scenario Matrix</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Scenario</th>
+            <th class="num">Board</th>
+            <th class="num">Layers / Nets</th>
+{%- for eng in engines %}
+            <th><code>{{ eng.name }}</code></th>
+{%- endfor %}
+          </tr>
+        </thead>
+        <tbody>
+{%- for sc in scenarios %}
+          <tr>
+            <td><a href="#scenario-{{ sc.id }}"><code>{{ sc.id }}</code></a></td>
+            <td class="num">{{ sc.width_mm_int }}&times;{{ sc.height_mm_int }} mm</td>
+            <td class="num">{{ sc.layers }}L / {{ sc.nets }}N</td>
+{%- for o in sc.outcomes %}
+            <td><span class="badge {{ o.badge_class() }}">{{ o.status_label() }}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ o.len_1 }}mm · {{ o.vias }}v · {{ o.drc }} drc · {{ o.ms_1 }}ms · drc {{ o.drc_ms_1 }}ms{% if let Some(heap) = o.heap %} · {{ heap }}{% endif %}</span></td>
+{%- endfor %}
+          </tr>
+{%- endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  <section aria-labelledby="visual-heading">
+    <h2 id="visual-heading">Visual Evidence (Click any board to zoom)</h2>
+{% include "partials/filter_bar.html" %}
+{%- for sc in scenarios %}
+    <div class="scenario-section" id="scenario-{{ sc.id }}">
+      <div class="scenario-head">
+        <div>
+          <h3><code>{{ sc.id }}</code></h3>
+          <div class="scenario-sub">{{ sc.description }}</div>
+        </div>
+        <div class="scenario-specs">{{ sc.width_mm_int }}&times;{{ sc.height_mm_int }} mm · {{ sc.layers }} layers · {{ sc.nets }} nets · {{ sc.pads }} pads</div>
+      </div>
+      <div class="cards">
+{%- for o in sc.outcomes %}
+        <article class="card" data-engine="{{ o.engine_slug }}">
+          <div class="card-head">
+            <span>{{ o.engine_name }}</span>
+            <span class="badge {{ o.badge_class() }}">{{ o.status_label() }}</span>
+          </div>
+          <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm · tracks {{ o.tracks }} · vias {{ o.vias }} · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {{ heap }}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}</div>
+{%- if let Some(svg) = o.svg_rel %}
+          <button type="button" class="svg-btn" data-src="{{ svg }}" data-title="{{ o.engine_name }} :: {{ sc.id }}" aria-label="Zoom {{ o.engine_name }} on {{ sc.id }}">
+            <img src="{{ svg }}" alt="{{ o.engine_name }} routing for {{ sc.id }}" loading="lazy"/>
+          </button>
+{%- endif %}
+{%- if let Some(drc) = o.drc_details %}
+{% include "partials/drc_details.html" %}
+{%- endif %}
+        </article>
+{%- endfor %}
+      </div>
+    </div>
+{%- endfor %}
+  </section>
+{%- endif %}
+{%- if !kicad_fixtures.is_empty() %}
+  <section aria-labelledby="kicad-heading">
+    <h2 id="kicad-heading">KiCad Fixtures (vs Existing .kicad_pcb Routing)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Fixture</th>
+            <th class="num">Board</th>
+            <th class="num">Layers / Nets</th>
+            <th><code>kicad-reference</code><span class="badge badge-ref">existing</span></th>
+{%- for eng in engines %}
+            <th><code>{{ eng.name }}</code></th>
+{%- endfor %}
+          </tr>
+        </thead>
+        <tbody>
+{%- for fx in kicad_fixtures %}
+          <tr>
+            <td><a href="#kicad-{{ fx.id }}"><code>{{ fx.id }}</code></a></td>
+            <td class="num">{{ fx.width_mm_1 }}&times;{{ fx.height_mm_1 }} mm</td>
+            <td class="num">{{ fx.layers }}L / {{ fx.nets }}N</td>
+            <td><span class="badge {{ fx.reference.badge_class() }}">{{ fx.reference.status_label() }}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ fx.reference.len_1 }}mm · {{ fx.reference.vias }}v{% if fx.reference.zones > 0 %} · {{ fx.reference.zones }}z{% endif %} · {{ fx.reference.drc }} drc · drc {{ fx.reference.drc_ms_1 }}ms</span></td>
+{%- for o in fx.outcomes %}
+            <td><span class="badge {{ o.badge_class }}">{{ o.status_label }}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ o.len_1 }}mm (<span class="{{ o.pct_class }}">{{ o.pct }}</span>) · {{ o.vias }}v ({{ o.via_delta }}) · {{ o.drc }} drc · {{ o.ms_1 }}ms · drc {{ o.drc_ms_1 }}ms{% if let Some(heap) = o.heap %} · {{ heap }}{% endif %}</span></td>
+{%- endfor %}
+          </tr>
+{%- endfor %}
+        </tbody>
+      </table>
+    </div>
+{%- if scenarios.is_empty() %}
+{% include "partials/filter_bar.html" %}
+{%- endif %}
+{%- for fx in kicad_fixtures %}
+    <div class="scenario-section" id="kicad-{{ fx.id }}">
+      <div class="scenario-head">
+        <div>
+          <h3><code>{{ fx.id }}</code></h3>
+          <div class="scenario-sub">{{ fx.description }}</div>
+        </div>
+        <div class="scenario-specs">{{ fx.width_mm_1 }}&times;{{ fx.height_mm_1 }} mm · {{ fx.layers }} layers · {{ fx.nets }} nets · {{ fx.pads }} pads · rules: {{ fx.rule_source }}</div>
+      </div>
+      <div class="cards">
+        <article class="card" data-engine="kicad-reference">
+          <div class="card-head">
+            <span>kicad-reference<span class="badge badge-ref">existing</span></span>
+            <span class="badge {{ fx.reference.badge_class() }}">{{ fx.reference.status_label() }}</span>
+          </div>
+          <div class="card-stats">nets {{ fx.reference.routed_nets }}/{{ fx.reference.total_nets }} · len {{ fx.reference.len_2 }}mm · tracks {{ fx.reference.tracks }} · vias {{ fx.reference.vias }} · zones {{ fx.reference.zones }} · drc {{ fx.reference.drc }} · drc {{ fx.reference.drc_ms_2 }}ms{{ fx.reference.pour_note }}</div>
+{%- if let Some(svg) = fx.reference.svg_rel %}
+          <button type="button" class="svg-btn" data-src="{{ svg }}" data-title="kicad-reference :: {{ fx.id }}" aria-label="Zoom kicad-reference on {{ fx.id }}">
+            <img src="{{ svg }}" alt="Existing KiCad routing for {{ fx.id }}" loading="lazy"/>
+          </button>
+{%- endif %}
+{%- if let Some(drc) = fx.reference.drc_details %}
+{% include "partials/drc_details.html" %}
+{%- endif %}
+        </article>
+{%- for o in fx.outcomes %}
+        <article class="card" data-engine="{{ o.engine_slug }}">
+          <div class="card-head">
+            <span>{{ o.engine_name }}</span>
+            <span class="badge {{ o.badge_class }}">{{ o.status_label }}</span>
+          </div>
+          <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm ({{ o.pct }}) · vias {{ o.vias }} ({{ o.via_delta }}) · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {{ heap }}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}</div>
+{%- if let Some(svg) = o.svg_rel %}
+          <button type="button" class="svg-btn" data-src="{{ svg }}" data-title="{{ o.engine_name }} :: {{ fx.id }}" aria-label="Zoom {{ o.engine_name }} on {{ fx.id }}">
+            <img src="{{ svg }}" alt="{{ o.engine_name }} routing for {{ fx.id }}" loading="lazy"/>
+          </button>
+{%- endif %}
+{%- if let Some(drc) = o.drc_details %}
+{% include "partials/drc_details.html" %}
+{%- endif %}
+        </article>
+{%- endfor %}
+      </div>
+    </div>
+{%- endfor %}
+  </section>
+{%- endif %}
+</main>
+<dialog id="lightbox" aria-labelledby="lb-title">
+  <div class="lb-bar">
+    <span id="lb-title"></span>
+    <div class="lb-actions">
+      <a id="lb-raw" href="#" target="_blank" rel="noopener">Open raw SVG</a>
+      <button type="button" class="lb-close" id="lb-close">Close (Esc)</button>
+    </div>
+  </div>
+  <div class="lb-body"><img id="lb-img" alt=""/></div>
+</dialog>
+<script>
+  const buttons = document.querySelectorAll('.filter-btn');
+  const cards = document.querySelectorAll('.card[data-engine]');
+  for (const btn of buttons) {
+    btn.addEventListener('click', () => {
+      const chosen = btn.dataset.engine;
+      for (const b of buttons) b.setAttribute('aria-pressed', String(b === btn));
+      for (const c of cards) {
+        c.hidden = chosen !== 'all' && c.dataset.engine !== chosen && c.dataset.engine !== 'kicad-reference';
+      }
+    });
+  }
+  const dlg = document.getElementById('lightbox');
+  const lbImg = document.getElementById('lb-img');
+  const lbTitle = document.getElementById('lb-title');
+  const lbRaw = document.getElementById('lb-raw');
+  document.querySelectorAll('.svg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      lbImg.src = btn.dataset.src;
+      lbImg.alt = btn.dataset.title;
+      lbTitle.textContent = btn.dataset.title;
+      lbRaw.href = btn.dataset.src;
+      dlg.showModal();
+    });
+  });
+  document.getElementById('lb-close').addEventListener('click', () => dlg.close());
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+</script>
+</body>
+</html>

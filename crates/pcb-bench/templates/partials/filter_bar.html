@@ -1,0 +1,6 @@
+    <div class="filter-bar" role="group" aria-label="Filter routing engines">
+      <button type="button" class="filter-btn" data-engine="all" aria-pressed="true">All engines</button>
+{%- for eng in engines %}
+      <button type="button" class="filter-btn" data-engine="{{ eng.slug }}" aria-pressed="false">{{ eng.name }}</button>
+{%- endfor %}
+    </div>

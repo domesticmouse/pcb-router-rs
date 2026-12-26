@@ -1,0 +1,715 @@
+use askama::Template;
+use pcb_harness::{FixtureStatus, KicadFixture, Scenario, format_heap_bytes};
+use pcb_svg::{LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP};
+
+use crate::{CliArgs, EngineRun};
+
+const MAX_DISPLAYED_DRC_VIOLATIONS: usize = 12;
+
+#[derive(Template)]
+#[template(path = "dashboard.html")]
+struct DashboardTemplate<'a> {
+    repo: &'a str,
+    git_ref: &'a str,
+    commit: &'a str,
+    short_sha: String,
+    is_local_commit: bool,
+    generated_at: &'a str,
+    color_top: &'static str,
+    color_bottom: &'static str,
+    color_in1: &'static str,
+    color_in2: &'static str,
+    engines: Vec<EngineSummaryView<'a>>,
+    scenarios: Vec<ScenarioView<'a>>,
+    kicad_fixtures: Vec<KicadFixtureView<'a>>,
+}
+
+struct EngineSummaryView<'a> {
+    name: &'a str,
+    slug: &'a str,
+    tagline: &'a str,
+    is_baseline: bool,
+    passed: usize,
+    total: usize,
+    total_len_fmt: String,
+    total_vias: usize,
+    total_drc: usize,
+    total_ms_fmt: String,
+    total_drc_ms_fmt: String,
+    peak_heap: Option<String>,
+    has_gallery: bool,
+}
+
+impl EngineSummaryView<'_> {
+    fn badge_class(&self) -> &'static str {
+        if self.passed == self.total {
+            "badge-pass"
+        } else {
+            "badge-fail"
+        }
+    }
+}
+
+struct ScenarioView<'a> {
+    id: &'a str,
+    description: &'a str,
+    width_mm_int: String,
+    height_mm_int: String,
+    layers: usize,
+    nets: usize,
+    pads: usize,
+    outcomes: Vec<ScenarioOutcomeView<'a>>,
+}
+
+struct ScenarioOutcomeView<'a> {
+    engine_slug: &'a str,
+    engine_name: &'a str,
+    passed: bool,
+    routed_nets: usize,
+    total_nets: usize,
+    len_1: String,
+    len_2: String,
+    tracks: usize,
+    vias: usize,
+    drc: usize,
+    iterations: u32,
+    ms_1: String,
+    ms_2: String,
+    drc_ms_1: String,
+    drc_ms_2: String,
+    heap: Option<String>,
+    pour_note: Option<String>,
+    svg_rel: Option<String>,
+    drc_details: Option<DrcDetailsView<'a>>,
+}
+
+impl ScenarioOutcomeView<'_> {
+    fn badge_class(&self) -> &'static str {
+        if self.passed {
+            "badge-pass"
+        } else {
+            "badge-fail"
+        }
+    }
+
+    fn status_label(&self) -> &'static str {
+        if self.passed { "PASS" } else { "FAIL" }
+    }
+}
+
+struct KicadFixtureView<'a> {
+    id: &'a str,
+    description: &'a str,
+    width_mm_1: String,
+    height_mm_1: String,
+    layers: usize,
+    nets: usize,
+    pads: usize,
+    rule_source: String,
+    reference: KicadReferenceView<'a>,
+    outcomes: Vec<KicadOutcomeView<'a>>,
+}
+
+struct KicadReferenceView<'a> {
+    clean: bool,
+    routed_nets: usize,
+    total_nets: usize,
+    len_1: String,
+    len_2: String,
+    tracks: usize,
+    vias: usize,
+    zones: usize,
+    drc: usize,
+    drc_ms_1: String,
+    drc_ms_2: String,
+    pour_note: String,
+    svg_rel: Option<String>,
+    drc_details: Option<DrcDetailsView<'a>>,
+}
+
+impl KicadReferenceView<'_> {
+    fn badge_class(&self) -> &'static str {
+        if self.clean {
+            "badge-pass"
+        } else {
+            "badge-warn"
+        }
+    }
+
+    fn status_label(&self) -> &'static str {
+        if self.clean { "CLEAN" } else { "DRC" }
+    }
+}
+
+struct KicadOutcomeView<'a> {
+    engine_slug: &'a str,
+    engine_name: &'a str,
+    badge_class: &'static str,
+    status_label: &'static str,
+    routed_nets: usize,
+    total_nets: usize,
+    len_1: String,
+    len_2: String,
+    pct: String,
+    pct_class: &'static str,
+    vias: usize,
+    via_delta: String,
+    drc: usize,
+    iterations: u32,
+    ms_1: String,
+    ms_2: String,
+    drc_ms_1: String,
+    drc_ms_2: String,
+    heap: Option<String>,
+    pour_note: Option<String>,
+    svg_rel: Option<String>,
+    drc_details: Option<DrcDetailsView<'a>>,
+}
+
+struct DrcDetailsView<'a> {
+    open: bool,
+    summary: String,
+    items: Vec<&'a str>,
+    remaining: usize,
+}
+
+impl<'a> DrcDetailsView<'a> {
+    fn from_messages(
+        messages: impl Iterator<Item = &'a str>,
+        total_count: usize,
+        suffix: &str,
+    ) -> Option<Self> {
+        if total_count == 0 {
+            return None;
+        }
+        let items = messages.take(MAX_DISPLAYED_DRC_VIOLATIONS).collect();
+        let remaining = total_count.saturating_sub(MAX_DISPLAYED_DRC_VIOLATIONS);
+        Some(Self {
+            open: false,
+            summary: format!("{total_count} DRC violation(s){suffix}"),
+            items,
+            remaining,
+        })
+    }
+
+    fn from_router_error(err: &'a str) -> Self {
+        Self {
+            open: true,
+            summary: "Router error".to_string(),
+            items: vec![err],
+            remaining: 0,
+        }
+    }
+}
+
+struct PourBreakdown {
+    signal_wirelength_mm: f64,
+    poured_net_wirelength_mm: f64,
+    signal_via_count: usize,
+    stitching_via_count: usize,
+    zone_count: usize,
+    dead_copper_islands: usize,
+    drc_warnings: usize,
+}
+
+impl PourBreakdown {
+    fn format_optional_note(&self) -> Option<String> {
+        if self.zone_count > 0
+            || self.stitching_via_count > 0
+            || self.dead_copper_islands > 0
+            || self.drc_warnings > 0
+        {
+            Some(format!(
+                " · sig/pour {:.2}/{:.2}mm · sig_vias {} · stitch {} · zones {} · dead {} · warn {}",
+                self.signal_wirelength_mm,
+                self.poured_net_wirelength_mm,
+                self.signal_via_count,
+                self.stitching_via_count,
+                self.zone_count,
+                self.dead_copper_islands,
+                self.drc_warnings,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn render_dashboard_html(
+    args: &CliArgs,
+    generated_at: &str,
+    scenarios_list: &[Scenario],
+    kicad_fixtures: &[KicadFixture],
+    runs: &[EngineRun],
+) -> String {
+    let short_sha: String = args.commit().chars().take(7).collect();
+    let is_local_commit = args.commit() == "local";
+
+    let engines = runs
+        .iter()
+        .map(|run| {
+            let passed = run.report.outcomes.iter().filter(|o| o.passed()).count();
+            let total = run.report.outcomes.len();
+            let total_len: f64 = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.metrics.total_wirelength_mm)
+                .sum();
+            let total_vias: usize = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.metrics.via_count)
+                .sum();
+            let total_drc: usize = run
+                .report
+                .outcomes
+                .iter()
+                .map(|o| o.drc.error_count())
+                .sum();
+            let total_ms: f64 = run.report.outcomes.iter().map(|o| o.stats.elapsed_ms).sum();
+            let total_drc_ms: f64 = run.report.outcomes.iter().map(|o| o.drc_elapsed_ms).sum();
+            let peak_heap = run
+                .report
+                .outcomes
+                .iter()
+                .filter_map(|o| o.stats.estimated_heap_bytes)
+                .max()
+                .map(format_heap_bytes);
+
+            EngineSummaryView {
+                name: &run.report.router_name,
+                slug: &run.slug,
+                tagline: run.tagline,
+                is_baseline: run.is_baseline,
+                passed,
+                total,
+                total_len_fmt: format!("{total_len:.2}"),
+                total_vias,
+                total_drc,
+                total_ms_fmt: format!("{total_ms:.2}"),
+                total_drc_ms_fmt: format!("{total_drc_ms:.2}"),
+                peak_heap,
+                has_gallery: run.report.gallery_path.is_some(),
+            }
+        })
+        .collect();
+
+    let scenarios = scenarios_list
+        .iter()
+        .enumerate()
+        .map(|(si, sc)| {
+            let outcomes = runs
+                .iter()
+                .map(|run| {
+                    let o = &run.report.outcomes[si];
+                    ScenarioOutcomeView {
+                        engine_slug: &run.slug,
+                        engine_name: &run.report.router_name,
+                        passed: o.passed(),
+                        routed_nets: o.drc.metrics.routed_nets,
+                        total_nets: o.drc.metrics.total_nets,
+                        len_1: format!("{:.1}", o.drc.metrics.total_wirelength_mm),
+                        len_2: format!("{:.2}", o.drc.metrics.total_wirelength_mm),
+                        tracks: o.drc.metrics.track_count,
+                        vias: o.drc.metrics.via_count,
+                        drc: o.drc.error_count(),
+                        iterations: o.stats.iterations,
+                        ms_1: format!("{:.1}", o.stats.elapsed_ms),
+                        ms_2: format!("{:.2}", o.stats.elapsed_ms),
+                        drc_ms_1: format!("{:.1}", o.drc_elapsed_ms),
+                        drc_ms_2: format!("{:.2}", o.drc_elapsed_ms),
+                        heap: o.stats.estimated_heap_bytes.map(format_heap_bytes),
+                        pour_note: PourBreakdown {
+                            signal_wirelength_mm: o.drc.metrics.signal_wirelength_mm,
+                            poured_net_wirelength_mm: o.drc.metrics.poured_net_wirelength_mm,
+                            signal_via_count: o.drc.metrics.signal_via_count,
+                            stitching_via_count: o.drc.metrics.stitching_via_count,
+                            zone_count: o.drc.metrics.zone_count,
+                            dead_copper_islands: o.drc.metrics.dead_copper_islands,
+                            drc_warnings: o.drc.metrics.drc_warnings,
+                        }
+                        .format_optional_note(),
+                        svg_rel: args
+                            .write_svgs()
+                            .then(|| format!("{}/{}.svg", run.slug, sc.id)),
+                        drc_details: DrcDetailsView::from_messages(
+                            o.drc.violations.iter().map(|v| v.message.as_str()),
+                            o.drc.violations.len(),
+                            "",
+                        ),
+                    }
+                })
+                .collect();
+
+            ScenarioView {
+                id: sc.id,
+                description: sc.description,
+                width_mm_int: format!("{:.0}", sc.board.outline.width().as_mm()),
+                height_mm_int: format!("{:.0}", sc.board.outline.height().as_mm()),
+                layers: sc.board.layers.len(),
+                nets: sc.board.nets.len(),
+                pads: sc.board.pads.len(),
+                outcomes,
+            }
+        })
+        .collect();
+
+    let kicad_fixtures = kicad_fixtures
+        .iter()
+        .enumerate()
+        .map(|(fi, fx)| {
+            let reference = KicadReferenceView {
+                clean: fx.reference_drc.is_clean(),
+                routed_nets: fx.reference_drc.metrics.routed_nets,
+                total_nets: fx.reference_drc.metrics.total_nets,
+                len_1: format!("{:.1}", fx.reference_drc.metrics.total_wirelength_mm),
+                len_2: format!("{:.2}", fx.reference_drc.metrics.total_wirelength_mm),
+                tracks: fx.reference_drc.metrics.track_count,
+                vias: fx.reference_drc.metrics.via_count,
+                zones: fx.reference.zones.len(),
+                drc: fx.reference_drc.error_count(),
+                drc_ms_1: format!("{:.1}", fx.reference_drc_elapsed_ms),
+                drc_ms_2: format!("{:.2}", fx.reference_drc_elapsed_ms),
+                pour_note: format!(
+                    " · sig/pour {:.2}/{:.2}mm · sig_vias {} · stitch {} · dead {} · warn {}",
+                    fx.reference_drc.metrics.signal_wirelength_mm,
+                    fx.reference_drc.metrics.poured_net_wirelength_mm,
+                    fx.reference_drc.metrics.signal_via_count,
+                    fx.reference_drc.metrics.stitching_via_count,
+                    fx.reference_drc.metrics.dead_copper_islands,
+                    fx.reference_drc.metrics.drc_warnings,
+                ),
+                svg_rel: args
+                    .write_svgs()
+                    .then(|| format!("kicad-reference/{}.svg", fx.id)),
+                drc_details: DrcDetailsView::from_messages(
+                    fx.reference_drc
+                        .violations
+                        .iter()
+                        .map(|v| v.message.as_str()),
+                    fx.reference_drc.violations.len(),
+                    " on reference",
+                ),
+            };
+
+            let outcomes = runs
+                .iter()
+                .map(|run| {
+                    let o = &run.fixture_report.outcomes[fi];
+                    let st = o.status(args.strict);
+                    let badge_class = match st {
+                        FixtureStatus::Pass | FixtureStatus::UnexpectedPass => "badge-pass",
+                        FixtureStatus::ExpectedFail => "badge-warn",
+                        FixtureStatus::Fail => "badge-fail",
+                    };
+                    let pct_class = match o.comparison.wirelength_ratio {
+                        Some(r) if r <= 1.05 => "delta-good",
+                        Some(r) if r <= 1.25 => "delta-warn",
+                        Some(_) => "delta-bad",
+                        None => "",
+                    };
+                    let drc_details = match &o.error {
+                        Some(err) => Some(DrcDetailsView::from_router_error(err)),
+                        None => DrcDetailsView::from_messages(
+                            o.drc.violations.iter().map(|v| v.message.as_str()),
+                            o.drc.violations.len(),
+                            "",
+                        ),
+                    };
+                    KicadOutcomeView {
+                        engine_slug: &run.slug,
+                        engine_name: &run.report.router_name,
+                        badge_class,
+                        status_label: st.label(),
+                        routed_nets: o.drc.metrics.routed_nets,
+                        total_nets: o.drc.metrics.total_nets,
+                        len_1: format!("{:.1}", o.drc.metrics.total_wirelength_mm),
+                        len_2: format!("{:.2}", o.drc.metrics.total_wirelength_mm),
+                        pct: o.comparison.format_wirelength_pct(),
+                        pct_class,
+                        vias: o.drc.metrics.via_count,
+                        via_delta: o.comparison.format_via_delta(),
+                        drc: o.drc.error_count(),
+                        iterations: o.stats.iterations,
+                        ms_1: format!("{:.1}", o.stats.elapsed_ms),
+                        ms_2: format!("{:.2}", o.stats.elapsed_ms),
+                        drc_ms_1: format!("{:.1}", o.drc_elapsed_ms),
+                        drc_ms_2: format!("{:.2}", o.drc_elapsed_ms),
+                        heap: o.stats.estimated_heap_bytes.map(format_heap_bytes),
+                        pour_note: PourBreakdown {
+                            signal_wirelength_mm: o.drc.metrics.signal_wirelength_mm,
+                            poured_net_wirelength_mm: o.drc.metrics.poured_net_wirelength_mm,
+                            signal_via_count: o.drc.metrics.signal_via_count,
+                            stitching_via_count: o.drc.metrics.stitching_via_count,
+                            zone_count: o.drc.metrics.zone_count,
+                            dead_copper_islands: o.drc.metrics.dead_copper_islands,
+                            drc_warnings: o.drc.metrics.drc_warnings,
+                        }
+                        .format_optional_note(),
+                        svg_rel: args
+                            .write_svgs()
+                            .then(|| format!("kicad/{}/{}.svg", run.slug, fx.id)),
+                        drc_details,
+                    }
+                })
+                .collect();
+
+            KicadFixtureView {
+                id: &fx.id,
+                description: &fx.description,
+                width_mm_1: format!("{:.1}", fx.board.outline.width().as_mm()),
+                height_mm_1: format!("{:.1}", fx.board.outline.height().as_mm()),
+                layers: fx.board.layers.len(),
+                nets: fx.board.nets.len(),
+                pads: fx.board.pads.len(),
+                rule_source: fx.metadata.rule_source.to_string(),
+                reference,
+                outcomes,
+            }
+        })
+        .collect();
+
+    DashboardTemplate {
+        repo: args.repo(),
+        git_ref: args.git_ref(),
+        commit: args.commit(),
+        short_sha,
+        is_local_commit,
+        generated_at,
+        color_top: LAYER_COLOR_TOP,
+        color_bottom: LAYER_COLOR_BOTTOM,
+        color_in1: LAYER_COLOR_INNER[0],
+        color_in2: LAYER_COLOR_INNER[1],
+        engines,
+        scenarios,
+        kicad_fixtures,
+    }
+    .render()
+    .expect("dashboard template rendering")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::num::NonZeroUsize;
+    use std::path::PathBuf;
+
+    use clap::{CommandFactory as _, FromArgMatches as _};
+    use pcb_harness::{
+        HarnessConfig, NaiveStraightRouter, default_fixtures_dir, load_kicad_fixtures_filtered,
+        run_kicad_suite, run_suite, scenarios,
+    };
+    use pcb_svg::SvgOptions;
+
+    use super::*;
+
+    fn parse_args_from<I, S>(iter: I) -> CliArgs
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString> + Clone,
+    {
+        let argv =
+            std::iter::once(OsString::from("pcb-bench")).chain(iter.into_iter().map(Into::into));
+        let cmd = CliArgs::command().mut_args(|arg| arg.env(None::<&str>));
+        let matches = cmd.try_get_matches_from(argv).unwrap();
+        CliArgs::from_arg_matches(&matches).unwrap()
+    }
+
+    fn serial_no_output_cfg() -> HarnessConfig {
+        HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+        }
+    }
+
+    #[test]
+    fn dashboard_escapes_html_special_chars_in_metadata_engines_and_errors() {
+        let sc = scenarios::all_scenarios()
+            .into_iter()
+            .take(1)
+            .collect::<Vec<_>>();
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let mut fixture = fixtures.into_iter().next().unwrap();
+        fixture.description = r#"Board <script>alert("x")</script> & 'quoted'"#.to_string();
+
+        let cfg = serial_no_output_cfg();
+        let mut report = run_suite(&NaiveStraightRouter, &sc, &cfg);
+        report.router_name = r#"engine<&>"'name"#.to_string();
+        let mut fx_report =
+            run_kicad_suite(&NaiveStraightRouter, std::slice::from_ref(&fixture), &cfg);
+        fx_report.router_name = report.router_name.clone();
+        fx_report.outcomes[0].error =
+            Some(r#"boom <img src=x onerror="alert('1')"> & more"#.into());
+
+        let runs = vec![EngineRun {
+            slug: r#"slug"&'<>id"#.into(),
+            tagline: r#"Tagline <b>bold</b> & "quotes" 'single'"#,
+            is_baseline: true,
+            report,
+            fixture_report: fx_report,
+        }];
+
+        let args = parse_args_from([
+            "--commit",
+            r#"abc<123>&"'456"#,
+            "--ref",
+            r#"feat/<xss>&"'ref"#,
+            "--repo",
+            r#"owner/repo<&>"'"#,
+        ]);
+        let html = render_dashboard_html(
+            &args,
+            r#"2026-01-01<script>&"'"#,
+            &sc,
+            std::slice::from_ref(&fixture),
+            &runs,
+        );
+
+        // No raw injected tags or unescaped attribute payloads may appear.
+        assert!(!html.contains(r#"<script>alert("x")</script>"#));
+        assert!(!html.contains(r#"<img src=x onerror="alert('1')">"#));
+        assert!(!html.contains("<b>bold</b>"));
+        assert!(!html.contains(r#"owner/repo<&>"'"#));
+
+        // Escaped 5-char HTML entities are present for injected content.
+        assert!(
+            html.contains(
+                "&#60;script&#62;alert(&#34;x&#34;)&#60;/script&#62; &#38; &#39;quoted&#39;"
+            ),
+            "expected escaped script/quote payload in HTML"
+        );
+        assert!(
+            html.contains(
+                "boom &#60;img src=x onerror=&#34;alert(&#39;1&#39;)&#34;&#62; &#38; more"
+            ),
+            "expected escaped router error payload in HTML"
+        );
+        assert!(
+            html.contains("engine&#60;&#38;&#62;&#34;&#39;name"),
+            "expected escaped engine name in HTML"
+        );
+        assert!(
+            html.contains(
+                "Tagline &#60;b&#62;bold&#60;/b&#62; &#38; &#34;quotes&#34; &#39;single&#39;"
+            ),
+            "expected escaped tagline in HTML"
+        );
+    }
+
+    #[test]
+    fn dashboard_renders_commit_link_for_remote_and_plain_code_for_local() {
+        let remote_args = parse_args_from([
+            "--no-svg",
+            "--commit",
+            "0123456789abcdef",
+            "--ref",
+            "main",
+            "--repo",
+            "acme/pcb",
+        ]);
+        let remote_html =
+            render_dashboard_html(&remote_args, "2026-01-01T00:00:00Z", &[], &[], &[]);
+        assert!(remote_html.contains(
+            r#"<a href="https://github.com/acme/pcb/commit/0123456789abcdef"><code>0123456</code></a>"#
+        ));
+
+        let local_args = parse_args_from([
+            "--no-svg", "--commit", "local", "--ref", "dev", "--repo", "acme/pcb",
+        ]);
+        let local_html = render_dashboard_html(&local_args, "2026-01-01T00:00:00Z", &[], &[], &[]);
+        assert!(local_html.contains("<span>commit: <code>local</code></span>"));
+        assert!(!local_html.contains("/commit/local"));
+    }
+
+    #[test]
+    fn dashboard_renders_filter_bar_once_and_supports_gallery_drc_truncation_and_router_errors() {
+        let sc = scenarios::all_scenarios()
+            .into_iter()
+            .take(1)
+            .collect::<Vec<_>>();
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let fixture = fixtures.into_iter().next().unwrap();
+        let cfg = serial_no_output_cfg();
+
+        let mut report = run_suite(&NaiveStraightRouter, &sc, &cfg);
+        report.gallery_path = Some(PathBuf::from("naive-straight/index.html"));
+        // Populate 15 DRC violations to exercise the 12-item cap + "... and 3 more" summary.
+        if let Some(sample_v) = report.outcomes[0].drc.violations.first().cloned() {
+            report.outcomes[0].drc.violations = (0..15)
+                .map(|i| {
+                    let mut v = sample_v.clone();
+                    v.message = format!("violation #{i}");
+                    v
+                })
+                .collect();
+        }
+        // Trigger pour/warning breakdown via drc_warnings > 0.
+        report.outcomes[0].drc.metrics.drc_warnings = 2;
+
+        let mut fx_report =
+            run_kicad_suite(&NaiveStraightRouter, std::slice::from_ref(&fixture), &cfg);
+        fx_report.outcomes[0].error = Some("simulated router timeout".to_string());
+
+        let runs = vec![EngineRun {
+            slug: "naive-straight".into(),
+            tagline: "baseline engine",
+            is_baseline: true,
+            report,
+            fixture_report: fx_report,
+        }];
+        let args = parse_args_from(["--commit", "abc1234", "--ref", "main", "--repo", "o/r"]);
+
+        let html = render_dashboard_html(
+            &args,
+            "2026-01-01T00:00:00Z",
+            &sc,
+            std::slice::from_ref(&fixture),
+            &runs,
+        );
+
+        // Filter bar appears exactly once when both scenarios and fixtures are present.
+        assert_eq!(html.matches(r#"class="filter-bar""#).count(), 1);
+        assert!(html.contains(
+            r#"<button type="button" class="filter-btn" data-engine="all" aria-pressed="true">All engines</button>"#
+        ));
+        assert!(html.contains(
+            r#"<button type="button" class="filter-btn" data-engine="naive-straight" aria-pressed="false">naive-straight</button>"#
+        ));
+
+        // Baseline badge, gallery link, and missing peak heap em-dash fallback.
+        assert!(html.contains(r#"<span class="badge badge-base">baseline</span>"#));
+        assert!(html.contains(r#"<a href="naive-straight/index.html">Open gallery &rarr;</a>"#));
+        assert!(html.contains(r#"<td class="num">&mdash;</td>"#));
+
+        // Pour/warning note on scenario card when drc_warnings > 0.
+        assert!(html.contains("warn 2"));
+
+        // Router error renders open details block on KiCad fixture card.
+        assert!(html.contains(r#"<details class="drc-list" open>"#));
+        assert!(html.contains("<summary>Router error</summary>"));
+        assert!(html.contains("<li>simulated router timeout</li>"));
+
+        // DRC violation truncation when > 12 violations exist.
+        if !runs[0].report.outcomes[0].drc.violations.is_empty() {
+            assert!(html.contains("<summary>15 DRC violation(s)</summary>"));
+            assert!(html.contains("<li>violation #11</li>"));
+            assert!(!html.contains("<li>violation #12</li>"));
+            assert!(html.contains("<li>... and 3 more</li>"));
+        }
+
+        // Lightbox dialog, script, and stylesheet are present.
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("<style>"));
+        assert!(html.contains(r#"<dialog id="lightbox""#));
+        assert!(html.contains("document.querySelectorAll('.filter-btn')"));
+        assert!(html.contains(r#"<a href="metrics.json">metrics.json</a>"#));
+    }
+}
