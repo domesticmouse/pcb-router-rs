@@ -476,10 +476,12 @@ mod tests {
     use std::path::PathBuf;
 
     use pcb_harness::{
-        HarnessConfig, NaiveStraightRouter, default_fixtures_dir, load_kicad_fixtures_filtered,
-        run_kicad_suite, run_suite, scenarios,
+        HarnessConfig, default_fixtures_dir, load_kicad_fixtures_filtered, run_kicad_suite,
+        run_suite, scenarios,
     };
     use pcb_svg::SvgOptions;
+
+    use crate::tests::StubRouter;
 
     use super::*;
 
@@ -513,10 +515,9 @@ mod tests {
         fixture.description = r#"Board <script>alert("x")</script> & 'quoted'"#.to_string();
 
         let cfg = serial_no_output_cfg();
-        let mut report = run_suite(&NaiveStraightRouter, &sc, &cfg);
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
         report.router_name = r#"engine<&>"'name"#.to_string();
-        let mut fx_report =
-            run_kicad_suite(&NaiveStraightRouter, std::slice::from_ref(&fixture), &cfg);
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
         fx_report.router_name = report.router_name.clone();
         fx_report.outcomes[0].error =
             Some(r#"boom <img src=x onerror="alert('1')"> & more"#.into());
@@ -613,8 +614,8 @@ mod tests {
         let fixture = fixtures.into_iter().next().unwrap();
         let cfg = serial_no_output_cfg();
 
-        let mut report = run_suite(&NaiveStraightRouter, &sc, &cfg);
-        report.gallery_path = Some(PathBuf::from("naive-straight/index.html"));
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
+        report.gallery_path = Some(PathBuf::from("stub-router/index.html"));
         // Populate 15 DRC violations to exercise the 12-item cap + "... and 3 more" summary.
         if let Some(sample_v) = report.outcomes[0].drc.violations.first().cloned() {
             report.outcomes[0].drc.violations = (0..15)
@@ -628,12 +629,11 @@ mod tests {
         // Trigger pour/warning breakdown via drc_warnings > 0.
         report.outcomes[0].drc.metrics.drc_warnings = 2;
 
-        let mut fx_report =
-            run_kicad_suite(&NaiveStraightRouter, std::slice::from_ref(&fixture), &cfg);
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
         fx_report.outcomes[0].error = Some("simulated router timeout".to_string());
 
         let runs = vec![EngineRun {
-            slug: "naive-straight".into(),
+            slug: "stub-router".into(),
             tagline: "baseline engine",
             is_baseline: true,
             report,
@@ -655,12 +655,12 @@ mod tests {
             r#"<button type="button" class="filter-btn" data-engine="all" aria-pressed="true">All engines</button>"#
         ));
         assert!(html.contains(
-            r#"<button type="button" class="filter-btn" data-engine="naive-straight" aria-pressed="false">naive-straight</button>"#
+            r#"<button type="button" class="filter-btn" data-engine="stub-router" aria-pressed="false">stub-router</button>"#
         ));
 
         // Baseline badge, gallery link, and missing peak heap em-dash fallback.
         assert!(html.contains(r#"<span class="badge badge-base">baseline</span>"#));
-        assert!(html.contains(r#"<a href="naive-straight/index.html">Open gallery &rarr;</a>"#));
+        assert!(html.contains(r#"<a href="stub-router/index.html">Open gallery &rarr;</a>"#));
         assert!(html.contains(r#"<td class="num">&mdash;</td>"#));
 
         // Pour/warning note on scenario card when drc_warnings > 0.

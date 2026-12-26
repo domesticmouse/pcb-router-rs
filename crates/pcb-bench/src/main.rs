@@ -8,9 +8,9 @@ use anyhow::{Context as _, Result, bail};
 use clap::Parser;
 use pcb_core::Router;
 use pcb_harness::{
-    FixtureSuiteReport, HarnessConfig, KicadFixture, NaiveStraightRouter, Scenario, SuiteReport,
-    default_fixtures_dir, load_kicad_fixtures_filtered, run_kicad_suite, run_suite,
-    sanitize_path_segment, scenarios, write_reference_svg,
+    FixtureSuiteReport, HarnessConfig, KicadFixture, Scenario, SuiteReport, default_fixtures_dir,
+    load_kicad_fixtures_filtered, run_kicad_suite, run_suite, sanitize_path_segment, scenarios,
+    write_reference_svg,
 };
 use pcb_pour::{EmiStitchingConfig, PourPipeline, PourPipelineConfig};
 use pcb_router_grid::GridRouter;
@@ -311,14 +311,7 @@ fn registered_engines(pour_config: Option<PourPipelineConfig>) -> Vec<Registered
             is_baseline: false,
         },
     };
-    vec![
-        primary,
-        RegisteredEngine {
-            router: Box::new(NaiveStraightRouter),
-            tagline: "Unrouted straight-line reference baseline (intentionally triggers keepout/clearance DRC)",
-            is_baseline: true,
-        },
-    ]
+    vec![primary]
 }
 
 fn round_decimals(value: f64, places: u32) -> f64 {
@@ -786,6 +779,48 @@ pub(crate) mod tests {
         CliArgs::from_arg_matches(&matches)
     }
 
+    #[derive(Copy, Clone, Debug, Default)]
+    pub(crate) struct StubRouter;
+
+    impl Router for StubRouter {
+        fn name(&self) -> &str {
+            "stub-router"
+        }
+
+        fn route(
+            &self,
+            board: &pcb_core::Board,
+        ) -> Result<pcb_core::RouteOutput, pcb_core::RouteError> {
+            board.validate()?;
+            let top_layer = board
+                .top_layer()
+                .expect("validated board has at least one copper layer");
+            let mut sol = pcb_core::RoutingSolution::new();
+            for net in &board.nets {
+                let pads: Vec<_> = board.pads_on_net(net.id).collect();
+                for pair in pads.windows(2) {
+                    sol.tracks.push(pcb_core::Track {
+                        net: net.id,
+                        layer: top_layer,
+                        start: pair[0].position,
+                        end: pair[1].position,
+                        width: board.effective_trace_width(net.id),
+                    });
+                }
+            }
+            Ok(pcb_core::RouteOutput {
+                solution: sol,
+                stats: pcb_core::RouteStats {
+                    elapsed_ms: 0.01,
+                    iterations: 1,
+                    estimated_heap_bytes: None,
+                    notes: vec!["stub".into()],
+                },
+                debug: Default::default(),
+            })
+        }
+    }
+
     #[test]
     fn cli_command_debug_assert() {
         CliArgs::command().debug_assert();
@@ -1051,19 +1086,18 @@ pub(crate) mod tests {
             .into_iter()
             .take(1)
             .collect::<Vec<_>>();
-        let mut report = run_suite(&NaiveStraightRouter, &sc, &cfg);
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
         report.outcomes[0].drc_elapsed_ms = 0.75;
         report.outcomes[0].stats.estimated_heap_bytes = Some(4_194_304);
 
-        let mut fx_report =
-            run_kicad_suite(&NaiveStraightRouter, std::slice::from_ref(&fixture), &cfg);
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
         fx_report.outcomes[0].drc_elapsed_ms = 1.85;
         fx_report.outcomes[0].reference_drc_elapsed_ms = 3.21;
         fx_report.outcomes[0].stats.estimated_heap_bytes = None;
 
         let mut runs = vec![EngineRun {
-            slug: "naive-straight".into(),
-            tagline: "baseline",
+            slug: "stub-router".into(),
+            tagline: "stub",
             is_baseline: true,
             report,
             fixture_report: fx_report,
@@ -1127,7 +1161,7 @@ pub(crate) mod tests {
         let parsed_with_svg: serde_json::Value = serde_json::from_str(&json_with_svg).unwrap();
         assert_eq!(
             parsed_with_svg["engines"][0]["outcomes"][0]["svg"],
-            "naive-straight/direct_two_pad.svg"
+            "stub-router/direct_two_pad.svg"
         );
         assert_eq!(
             parsed_with_svg["kicad_fixtures"][0]["reference"]["svg"],
@@ -1135,7 +1169,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             parsed_with_svg["kicad_fixtures"][0]["results"][0]["svg"],
-            "kicad/naive-straight/sample_breakout.svg"
+            "kicad/stub-router/sample_breakout.svg"
         );
         assert_eq!(
             parsed_with_svg["kicad_fixtures"][0]["results"][0]["estimated_heap_bytes"],
@@ -1242,22 +1276,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn registered_engines_preserves_slug_and_keeps_naive_baseline_unpoured() {
+    fn registered_engines_preserves_slug_and_respects_pour_config() {
         let poured = registered_engines(Some(PourPipelineConfig::default()));
-        assert_eq!(poured.len(), 2);
+        assert_eq!(poured.len(), 1);
         assert_eq!(poured[0].router.name(), "grid-pathfinder");
         assert!(!poured[0].is_baseline);
-        assert_eq!(poured[1].router.name(), "naive-straight");
-        assert!(poured[1].is_baseline);
 
-        // Verify PourPipeline produces filled zones on a poured scenario while NaiveStraightRouter stays un-poured.
+        // Verify PourPipeline produces filled zones on a poured scenario while --no-pour stays un-poured.
         let sc = scenarios::single_layer_pour_thermals();
         let out_grid = poured[0].router.route(&sc.board).unwrap();
         assert!(!out_grid.solution.zones.is_empty());
-        let out_naive = poured[1].router.route(&sc.board).unwrap();
-        assert!(out_naive.solution.zones.is_empty());
 
         let unpoured = registered_engines(None);
+        assert_eq!(unpoured.len(), 1);
         assert_eq!(unpoured[0].router.name(), "grid-pathfinder");
         let out_grid_nopour = unpoured[0].router.route(&sc.board).unwrap();
         assert!(out_grid_nopour.solution.zones.is_empty());
