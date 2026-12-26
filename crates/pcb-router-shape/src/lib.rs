@@ -10,16 +10,34 @@
 //! - Strict zero-slack (`actual >= required`) `pcb_core::distance` narrowphase legality
 //!   verification across pads, **Keepouts**, **Signed Board Margin**, **Drill Overlap**,
 //!   via-in-pad gating, and locked seeded copper.
+//! - Hybrid C2 continuous strictly-octilinear A\* ([`run_hybrid_c2_astar`], [`AstarScratch`]),
+//!   sparse obstacle-derived [`EscapeRails`], static-triggered **Neckdown** escapes
+//!   ([`compute_pad_escapes`]), and stateless `Send + Sync` [`ShapeRouter`].
 
 #![warn(missing_docs)]
 
+/// Hybrid C2 continuous strictly-octilinear A\* search and reusable [`AstarScratch`].
+pub mod astar;
+/// Stateless `Send + Sync` [`ShapeRouter`] and [`ShapeConfig`].
+pub mod engine;
+/// Static-triggered, cross-layer width-first stub-only **Neckdown** pad escape solver.
+pub mod escape;
 /// Octilinear obstacle inflation (`OctEnvelope`) and per-edge polygonal offset synthesis.
 pub mod inflation;
 /// Exact zero-slack `pcb_core::distance` static narrowphase legality checks.
 pub mod narrowphase;
+/// Sparse per-layer obstacle-derived escape rails for Hybrid C2 A\*.
+pub mod rails;
 /// Static (`AabbTree`) and dynamic (`DynamicSpatialIndex` / `CoarseBinGrid`) spatial indices.
 pub mod spatial;
 
+pub use astar::{
+    ASTAR_SCRATCH_SOFT_SHRINK_CAP, AstarCounters, AstarEndpoint, AstarFailReason, AstarParams,
+    AstarPath, AstarScratch, DynamicCostHook, DynamicEval, HeapItem, SearchNode, StateKey,
+    StrictDynamicEvaluator, run_hybrid_c2_astar,
+};
+pub use engine::{ShapeConfig, ShapeRouter, ShapeRouterConfig};
+pub use escape::{PadEscape, PadEscapeSet, compute_necked_fallback, compute_pad_escapes};
 pub use inflation::{
     DIRS8, OctEnvelope, OffsetSide, inflate_polygon_edges, is_octilinear, is_polygon_convex,
     octilinear_distance_nm, octilinear_doglegs, polygon_signed_area_2x,
@@ -30,6 +48,7 @@ pub use narrowphase::{
     check_via_static, check_via_static_counted, has_same_net_tht_pad, is_segment_statically_legal,
     is_via_statically_legal,
 };
+pub use rails::{EscapeRails, LayerRails};
 pub use spatial::{
     CoarseBinGrid, DEFAULT_BIN_SIZE_NM, DynTrack, DynTrackId, DynVia, DynViaId,
     DynamicSpatialIndex, LockedZoneEntry, StaticIndex,
