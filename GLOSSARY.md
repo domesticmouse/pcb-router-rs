@@ -145,3 +145,7 @@ _Avoid_: Preferred width, routing default
 **Routing Target**:
 The preferred copper dimension (trace width, via diameter, or via drill) that a router aims to emit by default for a board or net, constrained to be at least the corresponding **DRC Floor**.
 _Avoid_: Hard minimum, DRC minimum
+
+**Neckdown**:
+A localized reduction in a trace's width below its net's **Routing Target** — bounded below by its **DRC Floor** — used on a short pad-entry or **Plane Fanout** escape stub when full target width cannot clear nearby copper, **Keepouts**, or board edges.
+_Avoid_: Trace thinning, tapered trace, corridor narrowing
