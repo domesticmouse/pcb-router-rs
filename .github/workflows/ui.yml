@@ -1,0 +1,63 @@
+name: macOS Desktop UI CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/pcb-ui/**"
+      - "crates/pcb-core/**"
+      - "crates/pcb-trace/**"
+      - "crates/pcb-pour/**"
+      - "crates/pcb-router-*/**"
+      - "crates/pcb-io/**"
+      - "crates/pcb-svg/**"
+      - "crates/pcb-drc/**"
+      - "crates/pcb-harness/**"
+      - ".github/workflows/ui.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "crates/pcb-ui/**"
+      - "crates/pcb-core/**"
+      - "crates/pcb-trace/**"
+      - "crates/pcb-pour/**"
+      - "crates/pcb-router-*/**"
+      - "crates/pcb-io/**"
+      - "crates/pcb-svg/**"
+      - "crates/pcb-drc/**"
+      - "crates/pcb-harness/**"
+      - ".github/workflows/ui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ui-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pcb-ui:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/pcb-ui
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path crates/pcb-ui/Cargo.toml -- --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path crates/pcb-ui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --manifest-path crates/pcb-ui/Cargo.toml -- --nocapture
