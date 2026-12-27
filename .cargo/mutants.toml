@@ -1,5 +1,5 @@
-# Mutation testing configuration for the 5 core logic crates:
-# pcb-core, pcb-drc, pcb-io, pcb-pour, and pcb-router-grid.
+# Mutation testing configuration for the 6 core logic crates:
+# pcb-core, pcb-drc, pcb-io, pcb-pour, pcb-router-grid, and pcb-router-shape.
 test_tool = "cargo"
 test_workspace = false
 profile = "mutants"
@@ -21,8 +21,9 @@ exclude_globs = [
 exclude_re = [
     # Heap footprint telemetry estimates (RouteStats.estimated_heap_bytes); not routing correctness.
     "::heap_bytes\\b",
-    # SVG debug overlay builder for visual diagnostics; not routing or DRC correctness.
+    # SVG debug overlay builders for visual diagnostics; not routing or DRC correctness.
     "in GridEngine<'a>::build_debug_overlay$",
+    "in ShapeEngine<'a>::build_debug_overlay$",
 ]
 
 # Skip the disk-heavy 10-fixture KiCad tests and redundant suite wrappers
@@ -31,6 +32,7 @@ exclude_re = [
 additional_cargo_test_args = [
     "--",
     "--skip", "grid_router_evaluates_kicad_fixtures",
+    "--skip", "shape_router_evaluates_kicad_fixtures",
     "--skip", "parses_all_workspace_kicad_fixtures",
     "--skip", "all_ten_kicad_fixtures_have_expected_layer_roles_zone_rules_and_pad_overrides",
     "--skip", "all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline",

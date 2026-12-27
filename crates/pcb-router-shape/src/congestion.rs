@@ -626,14 +626,14 @@ impl ConflictReport {
         self.conflicts.len()
     }
 
-    /// Build the conditional `"shape-conflicts"` [`DebugLayer`] (`#ef4444` `Rect`s).
+    /// Build the conditional `"shape-conflicts"` [`DebugLayer`] (`#ef4444` `Rect`s, opacity `0.35`).
     pub fn to_debug_layer(&self) -> DebugLayer {
         let mut layer = DebugLayer::new("shape-conflicts");
         for c in &self.conflicts {
             layer.primitives.push(DebugPrimitive::Rect {
                 rect: c.overlap_bbox,
                 fill: "#ef4444".to_string(),
-                opacity: 0.45,
+                opacity: 0.35,
             });
         }
         layer
@@ -1036,7 +1036,18 @@ mod tests {
         assert!(report.conflicting_nets.contains(&n2));
         assert!(cands > 0);
         assert!(dcalls > 0);
-        assert_eq!(report.to_debug_layer().primitives.len(), 2);
+        let conf_layer = report.to_debug_layer();
+        assert_eq!(conf_layer.name, "shape-conflicts");
+        assert_eq!(conf_layer.primitives.len(), 2);
+        for p in &conf_layer.primitives {
+            match p {
+                DebugPrimitive::Rect { fill, opacity, .. } => {
+                    assert_eq!(fill, "#ef4444");
+                    assert!((*opacity - 0.35).abs() < 1e-6);
+                }
+                other => panic!("expected Rect in shape-conflicts, got {other:?}"),
+            }
+        }
 
         let neighbors = find_stagnation_neighbor_nets(
             &mut dyn_idx,
