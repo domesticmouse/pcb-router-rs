@@ -13,7 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::config::PourPipelineConfig;
 use crate::emi::{EmiStitchOutcome, run_emi_stitching};
 use crate::fanout::run_plane_fanout;
-use crate::filler::fill_zones;
+use crate::filler::PourContext;
 use crate::recovery::{
     RecoveryStats, missing_pad_connections, recover_tier1_dogbone, recover_tier2_pour_aware,
     recover_tier3_bounded_ripup,
@@ -292,14 +292,20 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let mut tracks = inner_out.solution.tracks;
         let mut vias = inner_out.solution.vias;
 
-        // Stage 2: Initial copper pour fill.
+        // Stage 2: Initial copper pour fill via reusable `PourContext` + value-typed `PourState`.
         let stage2_start = Instant::now();
-        let mut pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+        let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
+        let mut state = ctx
+            .fill_initial(board, &tracks, &vias)
+            .map_err(pour_err_to_route_err)?;
         let stage2_ms = duration_to_ms(stage2_start.elapsed());
         let mut fill_calls: u32 = 1;
+        let pour_live_bytes = ctx.live_heap_bytes(&state);
+        peak_heap_bytes =
+            Some(peak_heap_bytes.map_or(pour_live_bytes, |cur| cur.max(pour_live_bytes)));
 
         // Stage 3: Process poured nets in descending priority order `(Reverse(max_priority), net_id)`
-        // with two-phase stitching, Tier 1–3 recovery, and intermediate re-pours.
+        // with two-phase stitching, Tier 1–3 recovery, and centralized dirty-layer refills.
         let stage3_start = Instant::now();
         let mut total_stitch_vias = 0usize;
         let mut total_rescued_islands = 0usize;
@@ -311,55 +317,87 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
 
         for &net_id in &ordered_poured {
             // Phase A + Phase B stitching.
-            let stitch_out =
-                stitch_net_pours(board, net_id, &pour, &tracks, &mut vias, &self.config)
-                    .map_err(pour_err_to_route_err)?;
+            let vias_before_stitch = vias.len();
+            let stitch_out = stitch_net_pours(
+                board,
+                net_id,
+                &state.result,
+                &ctx,
+                &tracks,
+                &mut vias,
+                &self.config,
+            )
+            .map_err(pour_err_to_route_err)?;
             total_stitch_vias += stitch_out.placed_vias;
             total_rescued_islands += stitch_out.rescued_islands;
 
             if stitch_out.placed_vias != 0 {
-                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                fill_calls += 1;
-            }
-
-            // Tier 1 -> Tier 2 -> Tier 3 recovery if pad-bearing components remain disconnected.
-            let mut rec_stats = RecoveryStats::default();
-            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) != 0 {
-                recover_tier1_dogbone(
-                    board,
-                    net_id,
-                    &pour,
-                    &mut tracks,
-                    &mut vias,
-                    &self.config,
-                    &mut rec_stats,
-                );
-                if rec_stats.modified {
-                    pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                let dirty = ctx.dirty_layers_for_copper(board, &[], &vias[vias_before_stitch..]);
+                let (next_state, did_fill) = ctx
+                    .refill_for_changes(board, &state, &dirty, &tracks, &vias)
+                    .map_err(pour_err_to_route_err)?;
+                state = next_state;
+                if did_fill {
                     fill_calls += 1;
                 }
             }
 
-            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) != 0 {
+            // Tier 1 -> Tier 2 -> Tier 3 recovery if pad-bearing components remain disconnected.
+            let mut rec_stats = RecoveryStats::default();
+            let tracks_before_t1 = tracks.len();
+            let vias_before_t1 = vias.len();
+            let mut missing = recover_tier1_dogbone(
+                board,
+                net_id,
+                &state.result,
+                &ctx.legality,
+                &mut tracks,
+                &mut vias,
+                &self.config,
+                &mut rec_stats,
+            );
+            if rec_stats.modified {
+                let dirty = ctx.dirty_layers_for_copper(
+                    board,
+                    &tracks[tracks_before_t1..],
+                    &vias[vias_before_t1..],
+                );
+                let (next_state, did_fill) = ctx
+                    .refill_for_changes(board, &state, &dirty, &tracks, &vias)
+                    .map_err(pour_err_to_route_err)?;
+                state = next_state;
+                if did_fill {
+                    fill_calls += 1;
+                }
+                missing = missing_pad_connections(board, net_id, &tracks, &vias, &state.result);
+            }
+
+            if missing != 0 {
+                rec_stats.modified = false;
                 recover_tier2_pour_aware(
                     &self.inner,
                     board,
                     net_id,
-                    &mut pour,
+                    &ctx,
+                    &mut state,
                     &mut tracks,
                     &mut vias,
                     &self.config,
                     &mut rec_stats,
                 )
                 .map_err(pour_err_to_route_err)?;
+                if rec_stats.modified {
+                    missing = missing_pad_connections(board, net_id, &tracks, &vias, &state.result);
+                }
             }
 
-            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) != 0 {
+            if missing != 0 {
                 recover_tier3_bounded_ripup(
                     &self.inner,
                     board,
                     net_id,
-                    &mut pour,
+                    &ctx,
+                    &mut state,
                     &mut tracks,
                     &mut vias,
                     &locked_fanout_tracks,
@@ -374,6 +412,9 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             if let Some(h) = rec_stats.peak_heap_bytes {
                 peak_heap_bytes = Some(peak_heap_bytes.map_or(h, |cur| cur.max(h)));
             }
+            let cur_pour_bytes = ctx.live_heap_bytes(&state);
+            peak_heap_bytes =
+                Some(peak_heap_bytes.map_or(cur_pour_bytes, |cur| cur.max(cur_pour_bytes)));
             total_recovery_tracks += rec_stats.tier1_tracks;
             total_recovery_vias += rec_stats.tier1_vias;
             total_tier2_runs += rec_stats.tier2_runs;
@@ -389,16 +430,36 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let mut emi_out = EmiStitchOutcome::default();
         let stage3b_ms = if self.config.emi.is_enabled() {
             let stage3b_start = Instant::now();
-            emi_out = run_emi_stitching(board, &pour, &tracks, &mut vias, &self.config.emi)
-                .map_err(pour_err_to_route_err)?;
+            let vias_before_emi = vias.len();
+            emi_out = run_emi_stitching(
+                board,
+                &state.result,
+                &tracks,
+                &mut vias,
+                &self.config.emi,
+                &ctx.legality,
+            )
+            .map_err(pour_err_to_route_err)?;
             if emi_out.total_placed() != 0 {
-                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                fill_calls += 1;
+                let dirty = ctx.dirty_layers_for_copper(board, &[], &vias[vias_before_emi..]);
+                let (next_state, did_fill) = ctx
+                    .refill_for_changes(board, &state, &dirty, &tracks, &vias)
+                    .map_err(pour_err_to_route_err)?;
+                state = next_state;
+                if did_fill {
+                    fill_calls += 1;
+                }
             }
             Some(duration_to_ms(stage3b_start.elapsed()))
         } else {
             None
         };
+
+        let cur_pour_bytes = ctx.live_heap_bytes(&state);
+        peak_heap_bytes =
+            Some(peak_heap_bytes.map_or(cur_pour_bytes, |cur| cur.max(cur_pour_bytes)));
+
+        let pour = state.result;
 
         let debug = build_merged_overlay(
             inner_out.debug,
@@ -505,9 +566,16 @@ impl<R: Router> Router for PostPourRouter<R> {
 
         let (ordered_poured, _) = classify_poured_nets(board);
         let stage2_start = Instant::now();
-        let mut pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+        let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
+        let mut state = ctx
+            .fill_initial(board, &tracks, &vias)
+            .map_err(pour_err_to_route_err)?;
         let stage2_ms = duration_to_ms(stage2_start.elapsed());
         let mut fill_calls: u32 = 1;
+        let mut peak_heap_bytes = inner_out.stats.estimated_heap_bytes;
+        let pour_live_bytes = ctx.live_heap_bytes(&state);
+        peak_heap_bytes =
+            Some(peak_heap_bytes.map_or(pour_live_bytes, |cur| cur.max(pour_live_bytes)));
 
         let stage3_start = Instant::now();
         let mut total_stitch_vias = 0usize;
@@ -516,51 +584,98 @@ impl<R: Router> Router for PostPourRouter<R> {
         let mut total_tier1_vias = 0usize;
 
         for &net_id in &ordered_poured {
-            let stitch_out =
-                stitch_net_pours(board, net_id, &pour, &tracks, &mut vias, &self.config)
-                    .map_err(pour_err_to_route_err)?;
+            let vias_before_stitch = vias.len();
+            let stitch_out = stitch_net_pours(
+                board,
+                net_id,
+                &state.result,
+                &ctx,
+                &tracks,
+                &mut vias,
+                &self.config,
+            )
+            .map_err(pour_err_to_route_err)?;
             total_stitch_vias += stitch_out.placed_vias;
             total_rescued_islands += stitch_out.rescued_islands;
 
             if stitch_out.placed_vias != 0 {
-                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                fill_calls += 1;
-            }
-
-            let mut rec_stats = RecoveryStats::default();
-            if missing_pad_connections(board, net_id, &tracks, &vias, &pour) != 0 {
-                recover_tier1_dogbone(
-                    board,
-                    net_id,
-                    &pour,
-                    &mut tracks,
-                    &mut vias,
-                    &self.config,
-                    &mut rec_stats,
-                );
-                total_tier1_tracks += rec_stats.tier1_tracks;
-                total_tier1_vias += rec_stats.tier1_vias;
-                if rec_stats.modified {
-                    pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                let dirty = ctx.dirty_layers_for_copper(board, &[], &vias[vias_before_stitch..]);
+                let (next_state, did_fill) = ctx
+                    .refill_for_changes(board, &state, &dirty, &tracks, &vias)
+                    .map_err(pour_err_to_route_err)?;
+                state = next_state;
+                if did_fill {
                     fill_calls += 1;
                 }
             }
+
+            let mut rec_stats = RecoveryStats::default();
+            let tracks_before_t1 = tracks.len();
+            let vias_before_t1 = vias.len();
+            let _ = recover_tier1_dogbone(
+                board,
+                net_id,
+                &state.result,
+                &ctx.legality,
+                &mut tracks,
+                &mut vias,
+                &self.config,
+                &mut rec_stats,
+            );
+            total_tier1_tracks += rec_stats.tier1_tracks;
+            total_tier1_vias += rec_stats.tier1_vias;
+            if rec_stats.modified {
+                let dirty = ctx.dirty_layers_for_copper(
+                    board,
+                    &tracks[tracks_before_t1..],
+                    &vias[vias_before_t1..],
+                );
+                let (next_state, did_fill) = ctx
+                    .refill_for_changes(board, &state, &dirty, &tracks, &vias)
+                    .map_err(pour_err_to_route_err)?;
+                state = next_state;
+                if did_fill {
+                    fill_calls += 1;
+                }
+            }
+            let cur_pour_bytes = ctx.live_heap_bytes(&state);
+            peak_heap_bytes =
+                Some(peak_heap_bytes.map_or(cur_pour_bytes, |cur| cur.max(cur_pour_bytes)));
         }
         let stage3_ms = duration_to_ms(stage3_start.elapsed());
 
         let mut emi_out = EmiStitchOutcome::default();
         let stage3b_ms = if self.config.emi.is_enabled() {
             let stage3b_start = Instant::now();
-            emi_out = run_emi_stitching(board, &pour, &tracks, &mut vias, &self.config.emi)
-                .map_err(pour_err_to_route_err)?;
+            let vias_before_emi = vias.len();
+            emi_out = run_emi_stitching(
+                board,
+                &state.result,
+                &tracks,
+                &mut vias,
+                &self.config.emi,
+                &ctx.legality,
+            )
+            .map_err(pour_err_to_route_err)?;
             if emi_out.total_placed() != 0 {
-                pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
-                fill_calls += 1;
+                let dirty = ctx.dirty_layers_for_copper(board, &[], &vias[vias_before_emi..]);
+                let (next_state, did_fill) = ctx
+                    .refill_for_changes(board, &state, &dirty, &tracks, &vias)
+                    .map_err(pour_err_to_route_err)?;
+                state = next_state;
+                if did_fill {
+                    fill_calls += 1;
+                }
             }
             Some(duration_to_ms(stage3b_start.elapsed()))
         } else {
             None
         };
+
+        let cur_pour_bytes = ctx.live_heap_bytes(&state);
+        peak_heap_bytes =
+            Some(peak_heap_bytes.map_or(cur_pour_bytes, |cur| cur.max(cur_pour_bytes)));
+        let pour = state.result;
 
         let debug =
             build_merged_overlay(inner_out.debug, &[], &pour, self.config.emit_debug_overlay);
@@ -617,7 +732,7 @@ impl<R: Router> Router for PostPourRouter<R> {
             stats: RouteStats {
                 elapsed_ms: duration_to_ms(started.elapsed()),
                 iterations: inner_out.stats.iterations,
-                estimated_heap_bytes: inner_out.stats.estimated_heap_bytes,
+                estimated_heap_bytes: peak_heap_bytes,
                 notes,
                 phases,
             },
@@ -807,7 +922,11 @@ mod tests {
         let pipe_on = PourPipeline::new(MockRouter::new("mock"));
         let out_on = pipe_on.route(&board).expect("poured route succeeds");
         assert_eq!(out_on.stats.iterations, 3);
-        assert_eq!(out_on.stats.estimated_heap_bytes, Some(4096));
+        assert!(
+            out_on.stats.estimated_heap_bytes.unwrap_or(0) >= 4096,
+            "peak heap must include max(inner_heap=4096, pour_live_bytes), got {:?}",
+            out_on.stats.estimated_heap_bytes
+        );
         assert!(out_on.stats.notes.iter().any(|n| n == "inner-seeded-note"));
         assert!(
             out_on
@@ -1444,8 +1563,8 @@ mod tests {
         assert!(n1.contains("tier2_runs=0 "), "note={n1}");
         assert!(n1.contains("tier3_iters=0 "), "note={n1}");
         assert!(
-            n1.contains("fill_calls=2 fanout_fill_calls=0"),
-            "expected stage2 + tier1 fills, note={n1}"
+            n1.contains("fill_calls=1 fanout_fill_calls=0"),
+            "same-net GND-only Tier 1 uses re_extract_only (only stage2 fill), note={n1}"
         );
 
         let post1 = PostPourRouter::new(MockRouter::new("mock"));
@@ -1459,8 +1578,8 @@ mod tests {
         assert!(!pn1.contains("tier1_tracks=0 "), "note={pn1}");
         assert!(!pn1.contains("tier1_vias=0 "), "note={pn1}");
         assert!(
-            pn1.contains("fill_calls=2"),
-            "expected stage2 + tier1 fills in post-pour, note={pn1}"
+            pn1.contains("fill_calls=1"),
+            "same-net GND-only Tier 1 uses re_extract_only in post-pour, note={pn1}"
         );
         assert_eq!(
             pout1
@@ -1567,8 +1686,8 @@ mod tests {
         assert!(n2.contains("tier2_runs=1 "), "note={n2}");
         assert!(n2.contains("tier3_iters=1 "), "note={n2}");
         assert!(
-            n2.contains("fill_calls=3 fanout_fill_calls=0"),
-            "expected stage2 + tier2 + tier3 fills, note={n2}"
+            n2.contains("fill_calls=2 fanout_fill_calls=0"),
+            "expected stage2 + tier3 fills (same-net tier2 uses re_extract_only), note={n2}"
         );
     }
 

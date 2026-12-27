@@ -16,13 +16,15 @@ use pcb_core::{
     Board, FilledPolygon, FilledZone, FilledZoneKind, IslandRemoval, LayerId, NetId, Nm, Pad,
     Point, Rect, Track, Via,
 };
+use rayon::prelude::*;
 
-use crate::{DeadCopperIsland, PourResult};
+use crate::{DeadCopperIsland, PourResult, should_parallelize};
 
 /// Contact tolerance (10 nm) matching `pcb-drc::connectivity::CONTACT_EPS_NM`.
 const CONTACT_EPS_NM: f64 = 10.0;
 
 /// A candidate filled zone group before dead-copper pruning.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CandidateZone {
     pub(crate) net: NetId,
     pub(crate) layer: LayerId,
@@ -391,15 +393,23 @@ fn build_net_connectivity(
     (uf, z_off, total)
 }
 
-/// Partition `candidates` into live **Filled Copper Zones** and **Dead Copper** islands
+/// Partition `candidates_by_layer` into live **Filled Copper Zones** and **Dead Copper** islands
 /// (applying each candidate zone's `island_removal` policy while exposing both pruned
 /// and retained dead islands in [`PourResult::dead_copper`]).
+///
+/// When executing inside a multi-threaded caller Rayon pool, builds [`IndexedFilledPolygon`]s
+/// and runs per-net connectivity analysis in parallel while collecting results in deterministic
+/// candidate/polygon and first-seen `zone_nets` order.
 pub(crate) fn extract_and_prune_dead_copper(
     board: &Board,
     tracks: &[Track],
     vias: &[Via],
-    candidates: Vec<CandidateZone>,
+    candidates_by_layer: &[Vec<CandidateZone>],
 ) -> PourResult {
+    let candidates: Vec<&CandidateZone> = candidates_by_layer
+        .iter()
+        .flat_map(|layer_cands| layer_cands.iter())
+        .collect();
     if candidates.is_empty() {
         return PourResult::default();
     }
@@ -418,44 +428,59 @@ pub(crate) fn extract_and_prune_dead_copper(
         bbox: Rect,
     }
 
-    let mut flat_polys: Vec<FlatPoly<'_>> = Vec::new();
-    for (ci, cand) in candidates.iter().enumerate() {
+    let mut poly_tasks: Vec<(usize, usize, &CandidateZone, &FilledPolygon)> = Vec::new();
+    for (ci, &cand) in candidates.iter().enumerate() {
         for (pi, poly) in cand.polygons.iter().enumerate() {
-            if !poly.is_valid() {
-                continue;
+            if poly.is_valid() {
+                poly_tasks.push((ci, pi, cand, poly));
             }
-            let indexed = IndexedFilledPolygon::new(poly);
-            let Some(raw_bbox) = indexed.bbox() else {
-                continue;
-            };
-            flat_polys.push(FlatPoly {
-                cand_idx: ci,
-                poly_idx: pi,
-                net: cand.net,
-                layer: cand.layer,
-                island_removal: cand.island_removal,
-                indexed,
-                bbox: raw_bbox.expand(eps),
-            });
         }
     }
+
+    fn build_flat_poly<'a>(
+        &(ci, pi, cand, poly): &(usize, usize, &'a CandidateZone, &'a FilledPolygon),
+        eps: Nm,
+    ) -> Option<FlatPoly<'a>> {
+        let indexed = IndexedFilledPolygon::new(poly);
+        let raw_bbox = indexed.bbox()?;
+        Some(FlatPoly {
+            cand_idx: ci,
+            poly_idx: pi,
+            net: cand.net,
+            layer: cand.layer,
+            island_removal: cand.island_removal,
+            indexed,
+            bbox: raw_bbox.expand(eps),
+        })
+    }
+
+    let flat_polys: Vec<FlatPoly<'_>> = if should_parallelize(poly_tasks.len()) {
+        poly_tasks
+            .par_iter()
+            .filter_map(|task| build_flat_poly(task, eps))
+            .collect()
+    } else {
+        poly_tasks
+            .iter()
+            .filter_map(|task| build_flat_poly(task, eps))
+            .collect()
+    };
 
     // Track per-candidate-polygon disposition: `keep[cand_idx][poly_idx]`.
     let mut keep: Vec<Vec<bool>> = candidates
         .iter()
         .map(|c| vec![true; c.polygons.len()])
         .collect();
-    let mut dead_copper: Vec<DeadCopperIsland> = Vec::new();
 
-    // Collect distinct nets present in candidate zones in deterministic order.
+    // Collect distinct nets present in candidate zones in deterministic first-seen order.
     let mut zone_nets: Vec<NetId> = Vec::new();
-    for cand in &candidates {
+    for &cand in &candidates {
         if !zone_nets.contains(&cand.net) {
             zone_nets.push(cand.net);
         }
     }
 
-    for net_id in zone_nets {
+    let analyze_net = |&net_id: &NetId| -> Vec<(usize, usize, DeadCopperIsland)> {
         let pads: Vec<&Pad> = board
             .pads
             .iter()
@@ -465,7 +490,7 @@ pub(crate) fn extract_and_prune_dead_copper(
         // Consistent with ADR-0007 / pcb-drc: 0-pad nets have no pad-based connectivity
         // requirement and are not flagged as Dead Copper.
         if pads.is_empty() {
-            continue;
+            return Vec::new();
         }
 
         let net_tracks: Vec<&Track> = tracks.iter().filter(|t| t.net == net_id).collect();
@@ -478,7 +503,7 @@ pub(crate) fn extract_and_prune_dead_copper(
             .collect();
 
         if net_polys.is_empty() {
-            continue;
+            return Vec::new();
         }
 
         let poly_entries: Vec<(LayerId, Option<(&IndexedFilledPolygon<'_>, Rect)>)> = net_polys
@@ -506,6 +531,7 @@ pub(crate) fn extract_and_prune_dead_copper(
         }
 
         // Extract every dead copper island and decide pruning per `island_removal`.
+        let mut net_dead = Vec::new();
         for (local_i, &flat_i) in net_polys.iter().enumerate() {
             let root = uf.find(z_off + local_i);
             if root_has_pad[root] {
@@ -518,29 +544,48 @@ pub(crate) fn extract_and_prune_dead_copper(
                 IslandRemoval::Never => false,
                 IslandRemoval::MinArea(min_area) => area_nm2 < min_area,
             };
-            if pruned {
-                keep[fp.cand_idx][fp.poly_idx] = false;
+            net_dead.push((
+                fp.cand_idx,
+                fp.poly_idx,
+                DeadCopperIsland {
+                    net: fp.net,
+                    layer: fp.layer,
+                    polygon: candidates[fp.cand_idx].polygons[fp.poly_idx].clone(),
+                    area_nm2,
+                    pruned,
+                },
+            ));
+        }
+        net_dead
+    };
+
+    let per_net_dead: Vec<Vec<(usize, usize, DeadCopperIsland)>> =
+        if should_parallelize(zone_nets.len()) {
+            zone_nets.par_iter().map(analyze_net).collect()
+        } else {
+            zone_nets.iter().map(analyze_net).collect()
+        };
+
+    let mut dead_copper: Vec<DeadCopperIsland> = Vec::new();
+    for net_dead in per_net_dead {
+        for (ci, pi, island) in net_dead {
+            if island.pruned {
+                keep[ci][pi] = false;
             }
-            dead_copper.push(DeadCopperIsland {
-                net: fp.net,
-                layer: fp.layer,
-                polygon: candidates[fp.cand_idx].polygons[fp.poly_idx].clone(),
-                area_nm2,
-                pruned,
-            });
+            dead_copper.push(island);
         }
     }
 
     drop(flat_polys);
 
     let mut zones = Vec::with_capacity(candidates.len());
-    for (ci, cand) in candidates.into_iter().enumerate() {
+    for (ci, &cand) in candidates.iter().enumerate() {
         let polygons: Vec<FilledPolygon> = cand
             .polygons
-            .into_iter()
+            .iter()
             .enumerate()
             .filter(|(pi, _)| keep[ci][*pi])
-            .map(|(_, p)| p)
+            .map(|(_, p)| p.clone())
             .collect();
         if !polygons.is_empty() {
             zones.push(FilledZone {
@@ -1008,13 +1053,13 @@ mod tests {
             &board,
             &tracks,
             &vias,
-            vec![CandidateZone {
+            &[vec![CandidateZone {
                 net: gnd,
                 layer: l0,
                 clearance: None,
                 island_removal: IslandRemoval::MinArea(exact_area),
                 polygons: vec![isl4.clone()],
-            }],
+            }]],
         );
         assert_eq!(res.dead_copper.len(), 1);
         assert!(

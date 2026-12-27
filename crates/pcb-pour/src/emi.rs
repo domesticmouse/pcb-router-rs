@@ -18,10 +18,7 @@ use std::f64::consts::PI;
 use std::ops::ControlFlow;
 
 use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
-use pcb_core::distance::{
-    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
-    point_to_segment_distance_nm,
-};
+use pcb_core::distance::point_to_segment_distance_nm;
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{Board, FilledZoneKind, LayerId, LayerRole, NetId, Nm, Point, Rect, Track, Via};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -34,12 +31,9 @@ use crate::geom::{
     CIRCLE_SIDES, circumscribed_radius, offset_shapes_inward_conservative,
     offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
 };
+use crate::legality::{LEGAL_SAFETY_EPS_NM, StaticLegalityIndex};
 use crate::stitch::make_through_via;
 use crate::{PourError, PourResult};
-
-/// Extra safety margin (in nm) added to exact DRC checks so floating-point rounding never
-/// produces a hairline violation.
-const LEGAL_SAFETY_EPS_NM: f64 = 16.0;
 
 /// Contact epsilon (in nm) for checking whether a track connects to a signal **Through-Via**.
 const TRACK_VIA_CONTACT_EPS_NM: f64 = 16.0;
@@ -81,6 +75,7 @@ pub(crate) fn run_emi_stitching(
     tracks: &[Track],
     vias: &mut Vec<Via>,
     config: &EmiStitchingConfig,
+    legality: &StaticLegalityIndex,
 ) -> Result<EmiStitchOutcome, PourError> {
     if !config.is_enabled() {
         return Ok(EmiStitchOutcome::default());
@@ -102,6 +97,7 @@ pub(crate) fn run_emi_stitching(
         target_nets: &target_nets,
         pour_index: &pour_index,
         power_web_index: &power_web_index,
+        legality,
         config,
     };
     let mut newly_placed: Vec<Via> = Vec::new();
@@ -157,6 +153,7 @@ struct EmiContext<'a> {
     target_nets: &'a [NetId],
     pour_index: &'a NetPourIndex<'a>,
     power_web_index: &'a ForeignPowerZoneIndex<'a>,
+    legality: &'a StaticLegalityIndex,
     config: &'a EmiStitchingConfig,
 }
 
@@ -507,103 +504,6 @@ impl<'a> ForeignPowerZoneIndex<'a> {
     }
 }
 
-/// Exact DRC-matching legality check for placing an optional EMI **Through-Via** of `net_id`
-/// at `pos`, applying `extra_clearance_nm` on top of DRC clearances (ADR-0010).
-fn is_emi_via_legal(
-    board: &Board,
-    net_id: NetId,
-    pos: Point,
-    tracks: &[Track],
-    vias: &[Via],
-    extra_clearance_nm: i64,
-) -> bool {
-    let via_r = board.rules.via_diameter.half_f64();
-    let drill_r = board.rules.via_drill.half_f64();
-    let copper_r = via_r.max(drill_r);
-    let extra = extra_clearance_nm.max(0) as f64;
-
-    // 1. Board edge & interior cutouts margin (`max(min_edge_clearance, extra_clearance) + copper_r`).
-    let edge_clr = board
-        .rules
-        .edge_clearance
-        .0
-        .max(0)
-        .max(extra_clearance_nm.max(0)) as f64;
-    let edge_req = edge_clr + copper_r + LEGAL_SAFETY_EPS_NM;
-    if point_to_board_margin_nm(pos, board) < edge_req {
-        return false;
-    }
-
-    // 2. Via keepouts on any spanned layer (Through-Via spans all layers).
-    for ko in &board.keepouts {
-        if !ko.restrictions.vias {
-            continue;
-        }
-        if point_to_keepout_distance_nm(pos, ko) < copper_r + extra + LEGAL_SAFETY_EPS_NM {
-            return false;
-        }
-    }
-
-    // 3. Pads (foreign clearances + extra, NPTH drills, same-net THT drill overlap, via-in-pad).
-    for pad in &board.pads {
-        if pad.net == Some(net_id) {
-            if let Some(drill) = pad.drill {
-                let min_drill_dist = drill_r + drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-                if pos.distance_nm(pad.position) < min_drill_dist {
-                    return false;
-                }
-            } else if !board.rules.allow_via_in_pad
-                && point_to_pad_distance_nm(pos, pad) < copper_r + LEGAL_SAFETY_EPS_NM
-            {
-                return false;
-            }
-        } else {
-            let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64 + extra;
-            if point_to_pad_distance_nm(pos, pad) < copper_r + clr + LEGAL_SAFETY_EPS_NM {
-                return false;
-            }
-            if let Some(drill) = pad.drill {
-                let min_d = drill.half_f64() + copper_r + clr + LEGAL_SAFETY_EPS_NM;
-                if pos.distance_nm(pad.position) < min_d {
-                    return false;
-                }
-            }
-        }
-    }
-
-    // 4. Foreign tracks on any layer.
-    for track in tracks {
-        if track.net == net_id {
-            continue;
-        }
-        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64 + extra;
-        let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        if point_to_segment_distance_nm(pos, track.segment()) < req {
-            return false;
-        }
-    }
-
-    // 5. Existing vias (foreign clearance + extra; same-net drill overlap).
-    for via in vias {
-        let dist = pos.distance_nm(via.position);
-        if via.net == net_id {
-            let min_drill = drill_r + via.drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-            if dist < min_drill {
-                return false;
-            }
-        } else {
-            let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64 + extra;
-            let other_r = via.diameter.max(via.drill).half_f64();
-            let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
-            if dist < req {
-                return false;
-            }
-        }
-    }
-
-    true
-}
-
 /// Returns `true` if any existing same-net (`net_id`) via or **Through-Hole Pad (THT)**
 /// lies strictly within `dedup_radius_nm` **Centerline Distance** of `pos`.
 fn has_same_net_via_or_tht_within(
@@ -703,6 +603,7 @@ fn run_return_path_pass(
         target_nets,
         pour_index,
         power_web_index,
+        legality,
         config: emi_cfg,
     } = *ctx;
     let (Some(top_layer), Some(bottom_layer)) = (board.top_layer(), board.bottom_layer()) else {
@@ -894,7 +795,7 @@ fn run_return_path_pass(
                     continue;
                 }
 
-                if !is_emi_via_legal(board, task.ref_net, pt, tracks, vias, extra) {
+                if !legality.is_via_legal(board, task.ref_net, pt, tracks, vias, extra) {
                     continue;
                 }
                 if !power_web_index.is_safe(board, task.ref_net, pt, newly_placed) {
@@ -1095,6 +996,7 @@ fn run_via_fence_pass(
         target_nets,
         pour_index,
         power_web_index,
+        legality,
         config: emi_cfg,
     } = *ctx;
     if fence_cfg.spacing_nm <= 0 || fence_cfg.max_vias == Some(0) {
@@ -1161,7 +1063,7 @@ fn run_via_fence_pass(
                     if pour_index.covered_layer_count(net_id, pt) < 2 {
                         continue;
                     }
-                    if !is_emi_via_legal(board, net_id, pt, tracks, vias, extra) {
+                    if !legality.is_via_legal(board, net_id, pt, tracks, vias, extra) {
                         continue;
                     }
                     if !power_web_index.is_safe(board, net_id, pt, newly_placed) {
@@ -1199,6 +1101,7 @@ fn run_stitch_grid_pass(
         target_nets,
         pour_index,
         power_web_index,
+        legality,
         config: emi_cfg,
     } = *ctx;
     if grid_cfg.pitch_nm <= 0 || grid_cfg.max_vias == Some(0) {
@@ -1238,7 +1141,7 @@ fn run_stitch_grid_pass(
                 // Strict skip on blocked lattice points (no sliding).
                 if pour_index.covered_layer_count(net_id, pt) >= 2
                     && !has_same_net_via_or_tht_within(board, net_id, pt, vias, dedup_r)
-                    && is_emi_via_legal(board, net_id, pt, tracks, vias, extra)
+                    && legality.is_via_legal(board, net_id, pt, tracks, vias, extra)
                     && power_web_index.is_safe(board, net_id, pt, newly_placed)
                     && let Some(via) = make_through_via(board, net_id, pt)
                 {
@@ -1255,10 +1158,40 @@ fn run_stitch_grid_pass(
 
 #[cfg(test)]
 mod tests {
+    use pcb_core::distance::point_to_board_margin_nm;
     use pcb_core::{Board, Layer, LayerId, LayerRole, Nm, Point, Polygon, Rect, Track, Via};
 
     use super::*;
     use crate::filler::fill_zones;
+
+    fn run_emi_stitching(
+        board: &Board,
+        pour: &PourResult,
+        tracks: &[Track],
+        vias: &mut Vec<Via>,
+        config: &EmiStitchingConfig,
+    ) -> Result<EmiStitchOutcome, PourError> {
+        let legality = StaticLegalityIndex::new(board);
+        super::run_emi_stitching(board, pour, tracks, vias, config, &legality)
+    }
+
+    fn is_emi_via_legal(
+        board: &Board,
+        net_id: NetId,
+        pos: Point,
+        tracks: &[Track],
+        vias: &[Via],
+        extra_clearance_nm: i64,
+    ) -> bool {
+        StaticLegalityIndex::new(board).is_via_legal(
+            board,
+            net_id,
+            pos,
+            tracks,
+            vias,
+            extra_clearance_nm,
+        )
+    }
 
     /// Build a simple 2-layer board with full F.Cu + B.Cu GND pours and 2 GND THT pads
     /// at the left edge so the pours are live.

@@ -12,26 +12,20 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 
 use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
-use pcb_core::distance::{
-    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
-    point_to_segment_distance_nm, segment_to_board_margin_nm, segment_to_keepout_distance_nm,
-    segment_to_pad_distance_nm, segment_to_segment_distance_nm,
-};
-use pcb_core::{Board, NetId, Point, Track, Via};
+use pcb_core::{Board, NetId, Point, Rect, Track, Via};
 
 use crate::config::PourPipelineConfig;
 use crate::connectivity::{NetIslandRef, analyze_net_components};
+use crate::filler::PourContext;
 use crate::geom::{
-    board_substrate_inset_by, circumscribed_circle, circumscribed_pad_halo,
+    CIRCLE_SIDES, IntBbox, circumscribed_circle, circumscribed_pad_halo, circumscribed_radius,
     circumscribed_track_halo, circumscribed_via_halo, difference_shapes, difference_with_contours,
     filled_polygon_to_int_shape, intersect_shapes, max_margin_interior_point,
-    offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour, union_shapes,
+    offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
+    union_all_shapes,
 };
+use crate::legality::StaticLegalityIndex;
 use crate::{PourError, PourResult};
-
-/// Extra safety margin (in nm) added to exact DRC checks so floating-point rounding never
-/// produces a hairline violation.
-const LEGAL_SAFETY_EPS_NM: f64 = 16.0;
 
 /// Outcome of running Phase A + Phase B stitching on a single poured net.
 #[derive(Clone, Debug, Default)]
@@ -57,174 +51,182 @@ pub(crate) fn make_through_via(board: &Board, net_id: NetId, position: Point) ->
     })
 }
 
-/// Exact DRC-matching legality check for placing a full-stackup **Through-Via** of `net_id`
-/// at `pos` with **Routing Target** dimensions (`via_diameter`, `via_drill`).
-pub(crate) fn is_via_legal(
+/// Compute the conservative exact-integer polygon of DRC-legal center points for a full-stackup
+/// **Through-Via** of `net_id` strictly scoped to `candidate_area ∩ via_substrate`.
+///
+/// Queries `legality.ko_tree()` / `legality.pad_tree()` and culls dynamic `tracks`/`vias`
+/// against the expanded `region` bounding box (`circumscribed_radius(feature_half_r + req,
+/// CIRCLE_SIDES) + 1`), producing exact parity with full-board `legal_via_region ∩ candidate_area`
+/// while avoiding full-board `i_overlay` sweeps.
+pub(crate) fn legal_via_region_for_area(
     board: &Board,
     net_id: NetId,
-    pos: Point,
+    candidate_area: &IntShapes<i64>,
+    via_substrate: &IntShapes<i64>,
+    legality: &StaticLegalityIndex,
     tracks: &[Track],
     vias: &[Via],
-) -> bool {
-    let via_r = board.rules.via_diameter.half_f64();
-    let drill_r = board.rules.via_drill.half_f64();
-    let copper_r = via_r.max(drill_r);
-
-    // 1. Board edge & interior cutouts margin.
-    let edge_req = board.rules.edge_clearance.0 as f64 + copper_r + LEGAL_SAFETY_EPS_NM;
-    if point_to_board_margin_nm(pos, board) < edge_req {
-        return false;
+) -> Result<IntShapes<i64>, PourError> {
+    if candidate_area.is_empty() {
+        return Ok(Vec::new());
     }
 
-    // 2. Via keepouts on any spanned layer (Through-Via spans all layers).
-    for ko in &board.keepouts {
+    let mut region = intersect_shapes(candidate_area, via_substrate);
+    if region.is_empty() {
+        return Ok(region);
+    }
+
+    let Some(area_bb) = IntBbox::from_shapes(&region) else {
+        return Ok(Vec::new());
+    };
+
+    let copper_d = board.rules.via_diameter.max(board.rules.via_drill).0;
+    let via_r = (copper_d + 1) / 2;
+    let drill_r = (board.rules.via_drill.0 + 1) / 2;
+    let net_clearances = legality.net_clearances();
+
+    // 1. Subtract intersecting via Keepouts expanded outward by via_r.
+    let ko_expand = circumscribed_radius(via_r, CIRCLE_SIDES).saturating_add(1);
+    let ko_query_bb = area_bb.expand(ko_expand);
+    let ko_query = Rect::new(
+        Point::nm(ko_query_bb.min_x, ko_query_bb.min_y),
+        Point::nm(ko_query_bb.max_x, ko_query_bb.max_y),
+    );
+    let mut ko_shapes: IntShapes<i64> = Vec::new();
+    legality.ko_tree().query(ko_query, |ki| {
+        let ko = &board.keepouts[ki as usize];
         if !ko.restrictions.vias {
-            continue;
+            return;
         }
-        if point_to_keepout_distance_nm(pos, ko) < copper_r + LEGAL_SAFETY_EPS_NM {
-            return false;
-        }
-    }
-
-    // 3. Pads (foreign clearances, NPTH drills, same-net THT drill overlap, same-net SMD via-in-pad).
-    for pad in &board.pads {
-        if pad.net == Some(net_id) {
-            if let Some(drill) = pad.drill {
-                let min_drill_dist = drill_r + drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-                if pos.distance_nm(pad.position) < min_drill_dist {
-                    return false;
-                }
-            } else if !board.rules.allow_via_in_pad
-                && point_to_pad_distance_nm(pos, pad) < copper_r + LEGAL_SAFETY_EPS_NM
-            {
-                return false;
-            }
+        let contour = if let Some(ref poly) = ko.polygon {
+            polygon_to_ccw_contour(poly)
         } else {
-            let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
-            if point_to_pad_distance_nm(pos, pad) < copper_r + clr + LEGAL_SAFETY_EPS_NM {
-                return false;
-            }
-            if let Some(drill) = pad.drill {
-                let min_d = drill.half_f64() + copper_r + clr + LEGAL_SAFETY_EPS_NM;
-                if pos.distance_nm(pad.position) < min_d {
-                    return false;
-                }
-            }
+            rect_to_ccw_contour(ko.rect)
+        };
+        if let Some(c) = contour {
+            ko_shapes.push(vec![c]);
+        }
+    });
+    if !ko_shapes.is_empty() {
+        let expanded_ko = offset_shapes_outward_conservative(&ko_shapes, via_r)?;
+        region = difference_shapes(&region, &expanded_ko);
+        if region.is_empty() {
+            return Ok(region);
         }
     }
 
-    // 4. Foreign tracks on any layer.
+    let Some(area_bb) = IntBbox::from_shapes(&region) else {
+        return Ok(Vec::new());
+    };
+
+    // 2. Collect obstacle halos for tracks, vias, and pads intersecting the expanded area bbox.
+    let mut obstacles: Vec<IntContour<i64>> = Vec::new();
+
     for track in tracks {
         if track.net == net_id {
             continue;
         }
-        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
-        let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        if point_to_segment_distance_nm(pos, track.segment()) < req {
-            return false;
+        let req = net_clearances
+            .effective_clearance(Some(net_id), Some(track.net))
+            .0
+            .saturating_add(via_r);
+        let cull_r = track
+            .width
+            .0
+            .saturating_add(circumscribed_radius(req, CIRCLE_SIDES))
+            .saturating_add(2);
+        let tr_bb = IntBbox {
+            min_x: track.start.x.0.min(track.end.x.0),
+            min_y: track.start.y.0.min(track.end.y.0),
+            max_x: track.start.x.0.max(track.end.x.0),
+            max_y: track.start.y.0.max(track.end.y.0),
+        };
+        if tr_bb.expand(cull_r).intersects(area_bb) {
+            obstacles.push(circumscribed_track_halo(track, req));
         }
     }
 
-    // 5. Existing vias (foreign clearance + same-net drill overlap).
     for via in vias {
-        let dist = pos.distance_nm(via.position);
         if via.net == net_id {
-            let min_drill = drill_r + via.drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-            if dist < min_drill {
-                return false;
+            let min_drill = drill_r.saturating_add((via.drill.0 + 1) / 2);
+            let cull_r = circumscribed_radius(min_drill, CIRCLE_SIDES).saturating_add(1);
+            let v_bb = IntBbox {
+                min_x: via.position.x.0,
+                min_y: via.position.y.0,
+                max_x: via.position.x.0,
+                max_y: via.position.y.0,
+            };
+            if v_bb.expand(cull_r).intersects(area_bb) {
+                obstacles.push(circumscribed_circle(via.position, min_drill));
             }
         } else {
-            let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
-            let other_r = via.diameter.max(via.drill).half_f64();
-            let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
-            if dist < req {
-                return false;
+            let req = net_clearances
+                .effective_clearance(Some(net_id), Some(via.net))
+                .0
+                .saturating_add(via_r);
+            let cull_r = via
+                .diameter
+                .max(via.drill)
+                .0
+                .saturating_add(circumscribed_radius(req, CIRCLE_SIDES))
+                .saturating_add(2);
+            let v_bb = IntBbox {
+                min_x: via.position.x.0,
+                min_y: via.position.y.0,
+                max_x: via.position.x.0,
+                max_y: via.position.y.0,
+            };
+            if v_bb.expand(cull_r).intersects(area_bb) {
+                obstacles.push(circumscribed_via_halo(via, req));
             }
         }
     }
 
-    true
-}
-
-/// Exact DRC-matching legality check for placing a straight track segment `candidate`.
-pub(crate) fn is_track_legal(
-    board: &Board,
-    candidate: &Track,
-    tracks: &[Track],
-    vias: &[Via],
-) -> bool {
-    let net_id = candidate.net;
-    let layer = candidate.layer;
-    let seg = candidate.segment();
-    let half_w = candidate.width.half_f64();
-
-    // 1. Board edge & interior cutouts margin.
-    let edge_req = board.rules.edge_clearance.0 as f64 + half_w + LEGAL_SAFETY_EPS_NM;
-    if segment_to_board_margin_nm(seg, board) < edge_req {
-        return false;
-    }
-
-    // 2. Track keepouts on `layer`.
-    for ko in &board.keepouts {
-        if !ko.restrictions.tracks || !ko.layers.contains(layer) {
-            continue;
-        }
-        if segment_to_keepout_distance_nm(seg, ko) < half_w + LEGAL_SAFETY_EPS_NM {
-            return false;
-        }
-    }
-
-    // 3. Foreign / unconnected / NPTH pads on `layer` (and all-layer drill barrels).
-    for pad in &board.pads {
+    // Query `pad_tree` with conservative expansion covering circumscribed pad/drill radii + max clearance.
+    let pad_query_expand = circumscribed_radius(
+        legality
+            .max_pad_extent()
+            .saturating_add(legality.max_board_clr())
+            .saturating_add(via_r),
+        CIRCLE_SIDES,
+    )
+    .saturating_add(1);
+    let pad_query_bb = area_bb.expand(pad_query_expand);
+    let pad_query = Rect::new(
+        Point::nm(pad_query_bb.min_x, pad_query_bb.min_y),
+        Point::nm(pad_query_bb.max_x, pad_query_bb.max_y),
+    );
+    legality.pad_tree().query(pad_query, |pi| {
+        let pad = &board.pads[pi as usize];
         if pad.net == Some(net_id) {
-            continue;
-        }
-        let flashed = pad.layers.contains(layer);
-        if !flashed && pad.drill.is_none() {
-            continue;
-        }
-        let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
-        if flashed && segment_to_pad_distance_nm(seg, pad) < half_w + clr + LEGAL_SAFETY_EPS_NM {
-            return false;
-        }
-        if let Some(drill) = pad.drill {
-            let req = half_w + drill.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-            if point_to_segment_distance_nm(pad.position, seg) < req {
-                return false;
+            if let Some(drill) = pad.drill {
+                let min_drill = drill_r.saturating_add((drill.0 + 1) / 2);
+                obstacles.push(circumscribed_circle(pad.position, min_drill));
+            } else if !board.rules.allow_via_in_pad {
+                obstacles.push(circumscribed_pad_halo(pad, via_r));
+            }
+        } else {
+            let req = net_clearances
+                .effective_clearance(Some(net_id), pad.net)
+                .0
+                .saturating_add(via_r);
+            obstacles.push(circumscribed_pad_halo(pad, req));
+            if let Some(drill) = pad.drill {
+                let r = ((drill.0 + 1) / 2).saturating_add(req);
+                obstacles.push(circumscribed_circle(pad.position, r));
             }
         }
+    });
+
+    if !obstacles.is_empty() {
+        region = difference_with_contours(&region, &obstacles);
     }
 
-    // 4. Foreign tracks on `layer`.
-    for track in tracks {
-        if track.layer != layer || track.net == net_id {
-            continue;
-        }
-        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
-        let req = half_w + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        if segment_to_segment_distance_nm(seg, track.segment()) < req {
-            return false;
-        }
-    }
-
-    // 5. Foreign vias spanning `layer`.
-    for via in vias {
-        if !via.spans_layer(layer) || via.net == net_id {
-            continue;
-        }
-        let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
-        let other_r = via.diameter.max(via.drill).half_f64();
-        let req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
-        if point_to_segment_distance_nm(via.position, seg) < req {
-            return false;
-        }
-    }
-
-    true
+    Ok(region)
 }
 
-/// Compute the conservative exact-integer polygon of all DRC-legal center points for a
-/// full-stackup **Through-Via** of `net_id` at **Routing Target** dimensions.
+/// Legacy unculled full-board legal via region retained in tests as an exact equivalence oracle.
+#[cfg(test)]
 pub(crate) fn legal_via_region(
     board: &Board,
     net_id: NetId,
@@ -236,12 +238,11 @@ pub(crate) fn legal_via_region(
     let drill_r = (board.rules.via_drill.0 + 1) / 2;
     let edge_margin = board.rules.edge_clearance.0.max(0).saturating_add(via_r);
 
-    let mut region = board_substrate_inset_by(board, edge_margin)?;
+    let mut region = crate::geom::board_substrate_inset_by(board, edge_margin)?;
     if region.is_empty() {
         return Ok(region);
     }
 
-    // Subtract via Keepouts expanded outward by via_r.
     let mut ko_shapes: IntShapes<i64> = Vec::new();
     for ko in &board.keepouts {
         if !ko.restrictions.vias {
@@ -264,9 +265,7 @@ pub(crate) fn legal_via_region(
         }
     }
 
-    // Collect circular / capsule obstacle halos for tracks, vias, and pads.
     let mut obstacles: Vec<IntContour<i64>> = Vec::new();
-
     for track in tracks {
         if track.net == net_id {
             continue;
@@ -326,6 +325,7 @@ pub(crate) fn stitch_net_pours(
     board: &Board,
     net_id: NetId,
     pour: &PourResult,
+    ctx: &PourContext,
     tracks: &[Track],
     vias: &mut Vec<Via>,
     config: &PourPipelineConfig,
@@ -385,11 +385,6 @@ pub(crate) fn stitch_net_pours(
     let island_bboxes: Vec<Option<pcb_core::Rect>> =
         islands.iter().map(|isl| isl.polygon.bbox()).collect();
 
-    let mut legal_region = legal_via_region(board, net_id, tracks, vias)?;
-    if legal_region.is_empty() {
-        return Ok(StitchOutcome::default());
-    }
-
     let drill_overlap_r = board.rules.via_drill.0.max(1);
     let mut comp_parent: Vec<usize> = (0..analysis.component_count).collect();
     let mut comp_is_live: Vec<bool> = analysis.comp_has_pad.clone();
@@ -417,16 +412,17 @@ pub(crate) fn stitch_net_pours(
 
     let mut outcome = StitchOutcome::default();
 
-    // Helper: record a newly placed stitching via, update legal_region, and merge all
-    // components whose islands contain `pt`.
+    // Helper: record a newly placed stitching via and merge all components whose islands contain `pt`.
     let place_stitch_via = |pt: Point,
                             vias: &mut Vec<Via>,
-                            legal_region: &mut IntShapes<i64>,
                             comp_parent: &mut [usize],
                             comp_is_live: &mut [bool],
                             outcome: &mut StitchOutcome|
      -> bool {
-        if !is_via_legal(board, net_id, pt, tracks, vias) {
+        if !ctx
+            .legality
+            .is_via_legal(board, net_id, pt, tracks, vias, 0)
+        {
             return false;
         }
         let Some(via) = make_through_via(board, net_id, pt) else {
@@ -434,10 +430,6 @@ pub(crate) fn stitch_net_pours(
         };
         vias.push(via);
         outcome.placed_vias += 1;
-
-        // Subtract drill-overlap zone around the new via from `legal_region`.
-        let block = circumscribed_circle(pt, drill_overlap_r);
-        *legal_region = difference_with_contours(legal_region, &[block]);
 
         // Merge every component whose island contains `pt` (handles N-layer simultaneously).
         let mut first_comp: Option<usize> = None;
@@ -458,15 +450,13 @@ pub(crate) fn stitch_net_pours(
     // Phase A: Minimum-via spanning forest unifying pad-bearing components
     // =========================================================================
     if has_multi_pad_comps {
-        #[derive(Clone)]
-        struct BridgeEdge {
+        struct RawOverlap {
             comp_a: usize,
             comp_b: usize,
-            point: Point,
-            margin: f64,
+            overlap: IntShapes<i64>,
         }
 
-        let mut edges: Vec<BridgeEdge> = Vec::new();
+        let mut raw_overlaps: Vec<RawOverlap> = Vec::new();
         for i in 0..islands.len() {
             let (Some(sh_a), Some(bb_a)) = (&island_shapes[i], island_bboxes[i]) else {
                 continue;
@@ -487,119 +477,153 @@ pub(crate) fn stitch_net_pours(
                     continue;
                 }
                 let overlap = intersect_shapes(sh_a, sh_b);
-                if overlap.is_empty() {
-                    continue;
-                }
-                let legal_overlap = intersect_shapes(&overlap, &legal_region);
-                if let Some((pt, margin)) = max_margin_interior_point(&legal_overlap) {
-                    edges.push(BridgeEdge {
+                if !overlap.is_empty() {
+                    raw_overlaps.push(RawOverlap {
                         comp_a: ca,
                         comp_b: cb,
-                        point: pt,
-                        margin,
+                        overlap,
                     });
                 }
             }
         }
 
-        // Deterministic sort: highest margin first, then coordinate tie-break.
-        edges.sort_by(|a, b| {
-            b.margin
-                .total_cmp(&a.margin)
-                .then_with(|| a.point.x.cmp(&b.point.x))
-                .then_with(|| a.point.y.cmp(&b.point.y))
-        });
+        if !raw_overlaps.is_empty() {
+            let overlap_slices: Vec<IntShapes<i64>> =
+                raw_overlaps.iter().map(|r| r.overlap.clone()).collect();
+            let phase_a_area = union_all_shapes(&overlap_slices);
+            let phase_a_legal = legal_via_region_for_area(
+                board,
+                net_id,
+                &phase_a_area,
+                &ctx.via_substrate,
+                &ctx.legality,
+                tracks,
+                vias,
+            )?;
 
-        // Stepping-stone BFS merges (handles both 1-hop direct bridges and multi-hop
-        // stepping-stone paths through padless islands, preferring fewer hops then wider margin).
-        loop {
-            let mut live_roots: Vec<usize> = Vec::new();
-            for c in 0..analysis.component_count {
-                let r = find(&mut comp_parent, c);
-                if comp_is_live[r] && !live_roots.contains(&r) {
-                    live_roots.push(r);
-                }
-            }
-            if live_roots.len() < 2 {
-                break;
-            }
-
-            // Build adjacency over current component roots.
-            let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); analysis.component_count];
-            for (ei, edge) in edges.iter().enumerate() {
-                let ra = find(&mut comp_parent, edge.comp_a);
-                let rb = find(&mut comp_parent, edge.comp_b);
-                if ra != rb {
-                    adj[ra].push((rb, ei));
-                    adj[rb].push((ra, ei));
-                }
+            #[derive(Clone)]
+            struct BridgeEdge {
+                comp_a: usize,
+                comp_b: usize,
+                point: Point,
+                margin: f64,
             }
 
-            // Find shortest-hop path connecting any two distinct live roots.
-            let mut best_path: Option<(usize, f64, Vec<usize>)> = None;
-            for &start in &live_roots {
-                let mut dist = vec![usize::MAX; analysis.component_count];
-                let mut prev_node = vec![usize::MAX; analysis.component_count];
-                let mut prev_edge = vec![usize::MAX; analysis.component_count];
-                let mut q = VecDeque::new();
-                dist[start] = 0;
-                q.push_back(start);
-
-                while let Some(u) = q.pop_front() {
-                    if u != start && comp_is_live[u] {
-                        let hops = dist[u];
-                        let mut path_edges = Vec::with_capacity(hops);
-                        let mut cur = u;
-                        let mut min_margin = f64::INFINITY;
-                        while cur != start {
-                            let ei = prev_edge[cur];
-                            min_margin = min_margin.min(edges[ei].margin);
-                            path_edges.push(ei);
-                            cur = prev_node[cur];
-                        }
-                        let better = match &best_path {
-                            None => true,
-                            Some((bh, bm, _)) => hops < *bh || (hops == *bh && min_margin > *bm),
-                        };
-                        if better {
-                            best_path = Some((hops, min_margin, path_edges));
-                        }
-                        break;
-                    }
-                    if let Some((bh, _, _)) = &best_path
-                        && dist[u] >= *bh
-                    {
-                        continue;
-                    }
-                    for &(v, ei) in &adj[u] {
-                        if dist[v] == usize::MAX {
-                            dist[v] = dist[u] + 1;
-                            prev_node[v] = u;
-                            prev_edge[v] = ei;
-                            q.push_back(v);
-                        }
+            let mut edges: Vec<BridgeEdge> = Vec::new();
+            if !phase_a_legal.is_empty() {
+                for ro in &raw_overlaps {
+                    let legal_overlap = intersect_shapes(&ro.overlap, &phase_a_legal);
+                    if let Some((pt, margin)) = max_margin_interior_point(&legal_overlap) {
+                        edges.push(BridgeEdge {
+                            comp_a: ro.comp_a,
+                            comp_b: ro.comp_b,
+                            point: pt,
+                            margin,
+                        });
                     }
                 }
             }
 
-            let Some((_, _, path_edges)) = best_path else {
-                break;
-            };
-            let mut any_placed = false;
-            for ei in path_edges {
-                if place_stitch_via(
-                    edges[ei].point,
-                    vias,
-                    &mut legal_region,
-                    &mut comp_parent,
-                    &mut comp_is_live,
-                    &mut outcome,
-                ) {
-                    any_placed = true;
+            // Deterministic sort: highest margin first, then coordinate tie-break.
+            edges.sort_by(|a, b| {
+                b.margin
+                    .total_cmp(&a.margin)
+                    .then_with(|| a.point.x.cmp(&b.point.x))
+                    .then_with(|| a.point.y.cmp(&b.point.y))
+            });
+
+            // Stepping-stone BFS merges (handles both 1-hop direct bridges and multi-hop
+            // stepping-stone paths through padless islands, preferring fewer hops then wider margin).
+            loop {
+                let mut live_roots: Vec<usize> = Vec::new();
+                for c in 0..analysis.component_count {
+                    let r = find(&mut comp_parent, c);
+                    if comp_is_live[r] && !live_roots.contains(&r) {
+                        live_roots.push(r);
+                    }
                 }
-            }
-            if !any_placed {
-                break;
+                if live_roots.len() < 2 {
+                    break;
+                }
+
+                // Build adjacency over current component roots.
+                let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); analysis.component_count];
+                for (ei, edge) in edges.iter().enumerate() {
+                    let ra = find(&mut comp_parent, edge.comp_a);
+                    let rb = find(&mut comp_parent, edge.comp_b);
+                    if ra != rb {
+                        adj[ra].push((rb, ei));
+                        adj[rb].push((ra, ei));
+                    }
+                }
+
+                // Find shortest-hop path connecting any two distinct live roots.
+                let mut best_path: Option<(usize, f64, Vec<usize>)> = None;
+                for &start in &live_roots {
+                    let mut dist = vec![usize::MAX; analysis.component_count];
+                    let mut prev_node = vec![usize::MAX; analysis.component_count];
+                    let mut prev_edge = vec![usize::MAX; analysis.component_count];
+                    let mut q = VecDeque::new();
+                    dist[start] = 0;
+                    q.push_back(start);
+
+                    while let Some(u) = q.pop_front() {
+                        if u != start && comp_is_live[u] {
+                            let hops = dist[u];
+                            let mut path_edges = Vec::with_capacity(hops);
+                            let mut cur = u;
+                            let mut min_margin = f64::INFINITY;
+                            while cur != start {
+                                let ei = prev_edge[cur];
+                                min_margin = min_margin.min(edges[ei].margin);
+                                path_edges.push(ei);
+                                cur = prev_node[cur];
+                            }
+                            let better = match &best_path {
+                                None => true,
+                                Some((bh, bm, _)) => {
+                                    hops < *bh || (hops == *bh && min_margin > *bm)
+                                }
+                            };
+                            if better {
+                                best_path = Some((hops, min_margin, path_edges));
+                            }
+                            break;
+                        }
+                        if let Some((bh, _, _)) = &best_path
+                            && dist[u] >= *bh
+                        {
+                            continue;
+                        }
+                        for &(v, ei) in &adj[u] {
+                            if dist[v] == usize::MAX {
+                                dist[v] = dist[u] + 1;
+                                prev_node[v] = u;
+                                prev_edge[v] = ei;
+                                q.push_back(v);
+                            }
+                        }
+                    }
+                }
+
+                let Some((_, _, path_edges)) = best_path else {
+                    break;
+                };
+                let mut any_placed = false;
+                for ei in path_edges {
+                    if place_stitch_via(
+                        edges[ei].point,
+                        vias,
+                        &mut comp_parent,
+                        &mut comp_is_live,
+                        &mut outcome,
+                    ) {
+                        any_placed = true;
+                    }
+                }
+                if !any_placed {
+                    break;
+                }
             }
         }
     }
@@ -623,9 +647,6 @@ pub(crate) fn stitch_net_pours(
     let spacing = config.island_stitch_spacing_nm.max(drill_overlap_r);
 
     for i in dead_indices {
-        if legal_region.is_empty() {
-            break;
-        }
         let r = find(&mut comp_parent, analysis.island_comp[i]);
         if comp_is_live[r] {
             continue;
@@ -634,8 +655,8 @@ pub(crate) fn stitch_net_pours(
             continue;
         };
 
-        // Union all live islands on opposite layers that overlap this dead island's bbox.
-        let mut live_opposite: IntShapes<i64> = Vec::new();
+        // Batch-union all live islands on opposite layers that overlap this dead island's bbox.
+        let mut live_overlaps: Vec<IntShapes<i64>> = Vec::new();
         for j in 0..islands.len() {
             if islands[j].layer == islands[i].layer {
                 continue;
@@ -652,26 +673,32 @@ pub(crate) fn stitch_net_pours(
             }
             let ov = intersect_shapes(sh_dead, sh_live);
             if !ov.is_empty() {
-                live_opposite = union_shapes(&live_opposite, &ov);
+                live_overlaps.push(ov);
             }
         }
 
+        if live_overlaps.is_empty() {
+            continue;
+        }
+
+        let live_opposite = union_all_shapes(&live_overlaps);
         if live_opposite.is_empty() {
             continue;
         }
 
-        let mut candidate_region = intersect_shapes(&live_opposite, &legal_region);
+        let mut candidate_region = legal_via_region_for_area(
+            board,
+            net_id,
+            &live_opposite,
+            &ctx.via_substrate,
+            &ctx.legality,
+            tracks,
+            vias,
+        )?;
         let mut vias_for_island = 0usize;
 
         while let Some((pt, _margin)) = max_margin_interior_point(&candidate_region) {
-            if !place_stitch_via(
-                pt,
-                vias,
-                &mut legal_region,
-                &mut comp_parent,
-                &mut comp_is_live,
-                &mut outcome,
-            ) {
+            if !place_stitch_via(pt, vias, &mut comp_parent, &mut comp_is_live, &mut outcome) {
                 break;
             }
             vias_for_island += 1;
@@ -702,6 +729,41 @@ mod tests {
     use crate::{DeadCopperIsland, PourResult};
 
     use super::*;
+
+    fn is_via_legal(
+        board: &Board,
+        net_id: NetId,
+        pos: Point,
+        tracks: &[Track],
+        vias: &[Via],
+    ) -> bool {
+        StaticLegalityIndex::new(board).is_via_legal(board, net_id, pos, tracks, vias, 0)
+    }
+
+    fn is_track_legal(board: &Board, candidate: &Track, tracks: &[Track], vias: &[Via]) -> bool {
+        StaticLegalityIndex::new(board).is_track_legal(
+            board,
+            candidate.net,
+            candidate.layer,
+            candidate.start,
+            candidate.end,
+            candidate.width,
+            tracks,
+            vias,
+        )
+    }
+
+    fn stitch_net_pours(
+        board: &Board,
+        net_id: NetId,
+        pour: &PourResult,
+        tracks: &[Track],
+        vias: &mut Vec<Via>,
+        config: &PourPipelineConfig,
+    ) -> Result<StitchOutcome, PourError> {
+        let ctx = PourContext::new(board)?;
+        super::stitch_net_pours(board, net_id, pour, &ctx, tracks, vias, config)
+    }
 
     fn pt(x: i64, y: i64) -> Point {
         Point::new(Nm(x), Nm(y))
@@ -1731,5 +1793,258 @@ mod tests {
         let out = stitch_net_pours(&board, gnd, &pour, &[], &mut vias, &cfg).expect("phase b");
         assert_eq!(out.rescued_islands, 2);
         assert_eq!(out.placed_vias, 2);
+    }
+
+    #[test]
+    fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
+        let mut b = Board::builder("lvr_parity", Rect::from_mm(0.0, 0.0, 24.0, 24.0));
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        let hv = b.add_net("HV");
+        let mut board = b.build();
+        board.rules.edge_clearance = Nm(500_000);
+        board.rules.clearance = Nm(200_000);
+        // Use odd diameters/drills so `(d + 1) / 2` differs from `(d * 1) / 2`.
+        board.rules.via_diameter = Nm(600_001);
+        board.rules.via_drill = Nm(300_001);
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == hv)
+            .unwrap()
+            .clearance = Some(Nm(450_000));
+
+        // Rect + polygon keepouts (one inside candidate area, one far away, one tracks-only).
+        board.keepouts = vec![
+            Keepout {
+                name: "ko_in".into(),
+                rect: Rect::from_mm(4.0, 4.0, 6.0, 6.0),
+                polygon: None,
+                layers: LayerSet::All,
+                restrictions: KeepoutRestrictions {
+                    tracks: false,
+                    vias: true,
+                    copper_pours: false,
+                },
+            },
+            Keepout {
+                name: "ko_poly_edge".into(),
+                rect: Rect::from_mm(0.0, 0.0, 0.0, 0.0),
+                polygon: Some(Polygon::new(vec![
+                    Point::mm(9.5, 9.5),
+                    Point::mm(12.0, 9.5),
+                    Point::mm(11.0, 12.0),
+                ])),
+                layers: LayerSet::All,
+                restrictions: KeepoutRestrictions {
+                    tracks: false,
+                    vias: true,
+                    copper_pours: false,
+                },
+            },
+            Keepout {
+                name: "ko_far".into(),
+                rect: Rect::from_mm(18.0, 18.0, 21.0, 21.0),
+                polygon: None,
+                layers: LayerSet::All,
+                restrictions: KeepoutRestrictions {
+                    tracks: false,
+                    vias: true,
+                    copper_pours: false,
+                },
+            },
+            Keepout {
+                name: "ko_tracks_only".into(),
+                rect: Rect::from_mm(5.0, 7.0, 7.0, 9.0),
+                polygon: None,
+                layers: LayerSet::All,
+                restrictions: KeepoutRestrictions {
+                    tracks: true,
+                    vias: false,
+                    copper_pours: false,
+                },
+            },
+        ];
+
+        // Pads inside, straddling, and outside candidate area: SMD, rotated rect, THT, NPTH.
+        board.pads = vec![
+            Pad {
+                id: PadId(0),
+                name: "GND_SMD".into(),
+                position: Point::mm(6.0, 8.0),
+                shape: PadShape::Circle {
+                    diameter: Nm(800_000),
+                },
+                rotation_mdeg: 0,
+                drill: None,
+                layers: LayerSet::Single(LayerId::TOP),
+                net: Some(gnd),
+                zone_connect: None,
+            },
+            Pad {
+                id: PadId(1),
+                name: "GND_THT".into(),
+                position: Point::mm(8.0, 5.0),
+                shape: PadShape::Circle {
+                    diameter: Nm(1_000_000),
+                },
+                rotation_mdeg: 0,
+                drill: Some(Nm(500_001)),
+                layers: LayerSet::All,
+                net: Some(gnd),
+                zone_connect: None,
+            },
+            Pad {
+                id: PadId(2),
+                name: "HV_ROT_STRADDLE".into(),
+                position: Point::mm(10.6, 5.5),
+                shape: PadShape::Rect {
+                    width: Nm(1_200_000),
+                    height: Nm(500_000),
+                },
+                rotation_mdeg: 30_000,
+                drill: None,
+                layers: LayerSet::Single(LayerId::TOP),
+                net: Some(hv),
+                zone_connect: None,
+            },
+            Pad {
+                id: PadId(3),
+                name: "NPTH_LARGE_DRILL".into(),
+                position: Point::mm(7.0, 10.5),
+                shape: PadShape::Circle {
+                    diameter: Nm(400_000),
+                },
+                rotation_mdeg: 0,
+                drill: Some(Nm(1_600_001)),
+                layers: LayerSet::All,
+                net: None,
+                zone_connect: None,
+            },
+            Pad {
+                id: PadId(4),
+                name: "SIG_FAR".into(),
+                position: Point::mm(20.0, 20.0),
+                shape: PadShape::Circle {
+                    diameter: Nm(1_000_000),
+                },
+                rotation_mdeg: 0,
+                drill: None,
+                layers: LayerSet::Single(LayerId::TOP),
+                net: Some(sig),
+                zone_connect: None,
+            },
+        ];
+
+        let tracks = vec![
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 7.0),
+                end: Point::mm(9.0, 7.0),
+                width: Nm(300_000),
+            },
+            Track {
+                net: gnd,
+                layer: LayerId::TOP,
+                start: Point::mm(3.0, 3.0),
+                end: Point::mm(8.0, 8.0),
+                width: Nm(300_000),
+            },
+            Track {
+                net: hv,
+                layer: LayerId::BOTTOM,
+                start: Point::mm(18.0, 2.0),
+                end: Point::mm(22.0, 2.0),
+                width: Nm(300_000),
+            },
+        ];
+        let vias = vec![
+            Via {
+                net: gnd,
+                position: Point::mm(4.0, 9.0),
+                diameter: Nm(600_001),
+                drill: Nm(300_001),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+            Via {
+                net: hv,
+                position: Point::mm(10.2, 8.0),
+                diameter: Nm(600_000),
+                drill: Nm(300_000),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+            Via {
+                net: sig,
+                position: Point::mm(20.0, 4.0),
+                diameter: Nm(600_000),
+                drill: Nm(300_000),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+        ];
+
+        // Candidate area covering [2..10, 2..10] plus a second disjoint island [14..16, 14..16].
+        let candidate_area = vec![
+            vec![vec![
+                i_overlay::i_float::int::point::IntPoint::new(2_000_000, 2_000_000),
+                i_overlay::i_float::int::point::IntPoint::new(10_000_000, 2_000_000),
+                i_overlay::i_float::int::point::IntPoint::new(10_000_000, 10_000_000),
+                i_overlay::i_float::int::point::IntPoint::new(2_000_000, 10_000_000),
+            ]],
+            vec![vec![
+                i_overlay::i_float::int::point::IntPoint::new(14_000_000, 14_000_000),
+                i_overlay::i_float::int::point::IntPoint::new(16_000_000, 14_000_000),
+                i_overlay::i_float::int::point::IntPoint::new(16_000_000, 16_000_000),
+                i_overlay::i_float::int::point::IntPoint::new(14_000_000, 16_000_000),
+            ]],
+        ];
+
+        for allow_vip in [false, true] {
+            board.rules.allow_via_in_pad = allow_vip;
+            let ctx = PourContext::new(&board).unwrap();
+            let scoped = legal_via_region_for_area(
+                &board,
+                gnd,
+                &candidate_area,
+                &ctx.via_substrate,
+                &ctx.legality,
+                &tracks,
+                &vias,
+            )
+            .unwrap();
+            let unculled = legal_via_region(&board, gnd, &tracks, &vias).unwrap();
+            let expected = intersect_shapes(&unculled, &candidate_area);
+
+            let scoped_polys = crate::geom::int_shapes_to_filled_polygons(&scoped);
+            let expected_polys = crate::geom::int_shapes_to_filled_polygons(&expected);
+            assert_eq!(
+                scoped_polys, expected_polys,
+                "overlap-scoped legal_via_region diverged (allow_via_in_pad={allow_vip})"
+            );
+            assert!(
+                !scoped_polys.is_empty(),
+                "test board should produce non-empty legal via region"
+            );
+        }
+
+        // Empty candidate area short-circuits to empty.
+        let ctx = PourContext::new(&board).unwrap();
+        let empty_area: IntShapes<i64> = Vec::new();
+        assert!(
+            legal_via_region_for_area(
+                &board,
+                gnd,
+                &empty_area,
+                &ctx.via_substrate,
+                &ctx.legality,
+                &tracks,
+                &vias,
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 }

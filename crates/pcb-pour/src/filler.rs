@@ -1,22 +1,28 @@
 //! Core zone-filling algorithm implementing ADR-0006.
 
 use std::cmp::Reverse;
+use std::mem::size_of;
 
-use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
+use i_overlay::i_float::int::point::IntPoint;
+use i_overlay::i_shape::int::shape::{IntContour, IntShape, IntShapes};
 use pcb_core::{
-    Board, IslandRemoval, LayerId, NetId, Nm, Pad, PadConnection, Track, Via, ZoneOutline,
+    Board, FilledPolygon, FilledZone, IslandRemoval, Layer, LayerId, NetId, Nm, Pad, PadConnection,
+    Point, Polygon, Track, Via, ZoneOutline,
 };
-use rustc_hash::FxHashMap;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::connectivity::{CandidateZone, extract_and_prune_dead_copper};
 use crate::geom::{
-    IntBbox, board_substrate_inset, circumscribed_circle, circumscribed_pad_halo,
-    circumscribed_track_halo, circumscribed_via_halo, difference_shapes, difference_with_contours,
-    int_shapes_to_filled_polygons, intersect_shapes, morphological_opening,
-    offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
-    thermal_spokes_for_pad, union_contours, union_shapes_and_contours, validate_board_coordinates,
+    IntBbox, board_substrate_inset, board_substrate_inset_by, circumscribed_circle,
+    circumscribed_pad_halo, circumscribed_track_halo, circumscribed_via_halo, difference_shapes,
+    difference_with_contours, int_shapes_to_filled_polygons, intersect_shapes,
+    morphological_opening, offset_shapes_outward_conservative, polygon_to_ccw_contour,
+    rect_to_ccw_contour, thermal_spokes_for_pad, union_contours, union_shapes_and_contours,
+    validate_board_coordinates,
 };
-use crate::{PourError, PourResult};
+use crate::legality::{NetClearanceLookup, StaticLegalityIndex};
+use crate::{DeadCopperIsland, PourError, PourResult, should_parallelize};
 
 /// Fill all declared **Zone Outlines** (`board.zones`) against the board's substrate,
 /// pads, **Keepouts**, and existing routed `tracks` and `vias`.
@@ -33,27 +39,16 @@ pub fn fill_zones(board: &Board, tracks: &[Track], vias: &[Via]) -> Result<PourR
 
     // Multi-layer connectivity check and Dead Copper extraction / pruning.
     Ok(extract_and_prune_dead_copper(
-        board, tracks, vias, candidates,
+        board,
+        tracks,
+        vias,
+        std::slice::from_ref(&candidates),
     ))
 }
 
-/// Fill all declared **Zone Outlines** (`board.zones`) into candidate **Filled Copper Zones**
-/// with `(Reverse(priority), zone_index)` precedence, board-edge/cutout insets, **Keepouts**,
-/// obstacle halos, morphological opening, and **Thermal Relief** spokes, *without* running
-/// **Dead Copper** pruning.
-///
-/// Used by pre-route **Plane Fanout** and **Split Plane** `PlaneTrunk` construction (ADR-0009),
-/// where inner planes have not yet received outer-layer fanout vias.
-pub(crate) fn fill_candidate_zones(
-    board: &Board,
-    tracks: &[Track],
-    vias: &[Via],
-) -> Result<Vec<CandidateZone>, PourError> {
-    if board.zones.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // 1. Validate zone outlines and layers upfront.
+/// Validate all declared **Zone Outlines** (`board.zones`) upfront so `PourError` parity is
+/// preserved regardless of which layers are included in a fill pass.
+fn validate_zone_outlines(board: &Board) -> Result<(), PourError> {
     for (zi, zone) in board.zones.iter().enumerate() {
         if !board.layers.iter().any(|l| l.id == zone.layer) {
             return Err(PourError::InvalidLayer { layer: zone.layer });
@@ -89,6 +84,37 @@ pub(crate) fn fill_candidate_zones(
             });
         }
     }
+    Ok(())
+}
+
+/// Fill all declared **Zone Outlines** (`board.zones`) into candidate **Filled Copper Zones**
+/// with `(Reverse(priority), zone_index)` precedence, board-edge/cutout insets, **Keepouts**,
+/// obstacle halos, morphological opening, and **Thermal Relief** spokes, *without* running
+/// **Dead Copper** pruning.
+pub(crate) fn fill_candidate_zones(
+    board: &Board,
+    tracks: &[Track],
+    vias: &[Via],
+) -> Result<Vec<CandidateZone>, PourError> {
+    fill_candidate_zones_for_layers(board, tracks, vias, |_| true)
+}
+
+/// Layer-filtered variant of [`fill_candidate_zones`] that still validates all `board.zones`
+/// upfront (`PourError` parity), fills only copper layers matching `include_layer`, executes
+/// independent layers in parallel under a multi-threaded caller Rayon pool, and collects
+/// results in deterministic board stackup order.
+pub(crate) fn fill_candidate_zones_for_layers(
+    board: &Board,
+    tracks: &[Track],
+    vias: &[Via],
+    include_layer: impl Fn(&Layer) -> bool + Sync,
+) -> Result<Vec<CandidateZone>, PourError> {
+    if board.zones.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 1. Validate zone outlines and layers upfront across all `board.zones`.
+    validate_zone_outlines(board)?;
 
     // 2. Upfront coordinate bounds check against ±2^62 nm.
     validate_board_coordinates(board, tracks, vias)?;
@@ -109,55 +135,387 @@ pub(crate) fn fill_candidate_zones(
         vias,
     };
 
-    // 4. Fill each copper layer independently in board stackup order.
-    let mut candidates: Vec<CandidateZone> = Vec::new();
+    // 4. Collect included zoned layers in deterministic board stackup order.
+    let mut layer_tasks: Vec<(LayerId, Vec<(usize, &ZoneOutline)>)> = Vec::new();
     for layer in &board.layers {
+        if !include_layer(layer) {
+            continue;
+        }
         let layer_zones: Vec<(usize, &ZoneOutline)> = board
             .zones
             .iter()
             .enumerate()
             .filter(|(_, z)| z.layer == layer.id)
             .collect();
-        if layer_zones.is_empty() {
-            continue;
+        if !layer_zones.is_empty() {
+            layer_tasks.push((layer.id, layer_zones));
         }
-        fill_layer_zones(&ctx, layer.id, &layer_zones, &mut candidates)?;
+    }
+    if layer_tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let per_layer: Vec<Vec<CandidateZone>> = if should_parallelize(layer_tasks.len()) {
+        layer_tasks
+            .par_iter()
+            .map(|(layer_id, layer_zones)| {
+                let mut layer_out = Vec::new();
+                fill_layer_zones(&ctx, *layer_id, layer_zones, &mut layer_out)?;
+                Ok(layer_out)
+            })
+            .collect::<Result<Vec<_>, PourError>>()?
+    } else {
+        layer_tasks
+            .iter()
+            .map(|(layer_id, layer_zones)| {
+                let mut layer_out = Vec::new();
+                fill_layer_zones(&ctx, *layer_id, layer_zones, &mut layer_out)?;
+                Ok(layer_out)
+            })
+            .collect::<Result<Vec<_>, PourError>>()?
+    };
+
+    let mut candidates = Vec::new();
+    for layer_cands in per_layer {
+        candidates.extend(layer_cands);
     }
 
     Ok(candidates)
 }
 
-/// Fast net-clearance resolver matching `pcb-drc::spatial::NetIndex`.
-struct NetClearanceLookup {
-    default_clearance: Nm,
-    per_net: FxHashMap<NetId, Nm>,
+/// Value-typed pour state pairing per-layer candidate zones with their extracted [`PourResult`].
+///
+/// Passed by value / `&mut` across stitching and Tier 1–3 recovery so rejected speculative
+/// candidates can be dropped immediately without mutable rollback state.
+pub(crate) struct PourState {
+    /// Candidate zones indexed by board stackup layer position (`0..board.layers.len()`).
+    pub(crate) candidates_by_layer: Vec<Vec<CandidateZone>>,
+    /// Live zones and dead-copper islands extracted from `candidates_by_layer`.
+    pub(crate) result: PourResult,
 }
 
-impl NetClearanceLookup {
-    fn new(board: &Board) -> Self {
-        let base = board.rules.effective_min_clearance();
-        let default_clearance = board.rules.clearance.max(base);
-        let mut per_net = FxHashMap::with_capacity_and_hasher(board.nets.len(), Default::default());
-        for net in &board.nets {
-            per_net
-                .entry(net.id)
-                .or_insert_with(|| net.clearance.unwrap_or(board.rules.clearance).max(base));
+impl PourState {
+    /// Estimated live heap allocation of this pour state in bytes.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let poly_bytes = |p: &FilledPolygon| -> usize {
+            p.outer.vertices.capacity() * size_of::<Point>()
+                + p.holes.capacity() * size_of::<Polygon>()
+                + p.holes
+                    .iter()
+                    .map(|h| h.vertices.capacity() * size_of::<Point>())
+                    .sum::<usize>()
+        };
+        let cand_bytes: usize = self.candidates_by_layer.capacity()
+            * size_of::<Vec<CandidateZone>>()
+            + self
+                .candidates_by_layer
+                .iter()
+                .map(|layer| {
+                    layer.capacity() * size_of::<CandidateZone>()
+                        + layer
+                            .iter()
+                            .map(|c| {
+                                c.polygons.capacity() * size_of::<FilledPolygon>()
+                                    + c.polygons.iter().map(poly_bytes).sum::<usize>()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+        let zone_bytes: usize = self.result.zones.capacity() * size_of::<FilledZone>()
+            + self
+                .result
+                .zones
+                .iter()
+                .map(|z| {
+                    z.polygons.capacity() * size_of::<FilledPolygon>()
+                        + z.polygons.iter().map(poly_bytes).sum::<usize>()
+                })
+                .sum::<usize>();
+        let dead_bytes: usize = self.result.dead_copper.capacity() * size_of::<DeadCopperIsland>()
+            + self
+                .result
+                .dead_copper
+                .iter()
+                .map(|dc| poly_bytes(&dc.polygon))
+                .sum::<usize>();
+        cand_bytes + zone_bytes + dead_bytes
+    }
+}
+
+/// Lightweight, immutable (`Sync`) board-invariant pour context constructed once at Stage 2
+/// and shared across `PourPipeline` and `PostPourRouter`.
+pub(crate) struct PourContext {
+    pub(crate) legal_substrate: IntShapes<i64>,
+    pub(crate) via_substrate: IntShapes<i64>,
+    pub(crate) legality: StaticLegalityIndex,
+    pub(crate) layer_zone_nets: Vec<FxHashSet<NetId>>,
+}
+
+impl PourContext {
+    /// Build board-invariant substrates, static legality index, and per-layer zone-net metadata.
+    pub(crate) fn new(board: &Board) -> Result<Self, PourError> {
+        validate_zone_outlines(board)?;
+        validate_board_coordinates(board, &[], &[])?;
+
+        let legal_substrate = board_substrate_inset(board)?;
+        let copper_d = board.rules.via_diameter.max(board.rules.via_drill).0;
+        let via_r = (copper_d + 1) / 2;
+        let edge_margin = board.rules.edge_clearance.0.max(0).saturating_add(via_r);
+        let via_substrate = board_substrate_inset_by(board, edge_margin)?;
+        let legality = StaticLegalityIndex::new(board);
+
+        let mut layer_zone_nets: Vec<FxHashSet<NetId>> = (0..board.layers.len())
+            .map(|_| FxHashSet::default())
+            .collect();
+        for z in &board.zones {
+            if let Some(li) = board.layers.iter().position(|l| l.id == z.layer) {
+                layer_zone_nets[li].insert(z.net);
+            }
         }
-        Self {
-            default_clearance,
-            per_net,
-        }
+
+        Ok(Self {
+            legal_substrate,
+            via_substrate,
+            legality,
+            layer_zone_nets,
+        })
     }
 
-    #[inline]
-    fn clearance(&self, net: Option<NetId>) -> Nm {
-        net.and_then(|n| self.per_net.get(&n).copied())
-            .unwrap_or(self.default_clearance)
+    /// Fill all zoned layers for the initial Stage 2 pour and extract live/dead copper.
+    pub(crate) fn fill_initial(
+        &self,
+        board: &Board,
+        tracks: &[Track],
+        vias: &[Via],
+    ) -> Result<PourState, PourError> {
+        if board.zones.is_empty() {
+            return Ok(PourState {
+                candidates_by_layer: vec![Vec::new(); board.layers.len()],
+                result: PourResult::default(),
+            });
+        }
+        validate_board_coordinates(board, tracks, vias)?;
+        if self.legal_substrate.is_empty() {
+            return Ok(PourState {
+                candidates_by_layer: vec![Vec::new(); board.layers.len()],
+                result: PourResult::default(),
+            });
+        }
+
+        let all_dirty = vec![true; board.layers.len()];
+        let candidates_by_layer =
+            self.fill_selected_layers(board, None, &all_dirty, tracks, vias)?;
+        let result = extract_and_prune_dead_copper(board, tracks, vias, &candidates_by_layer);
+        Ok(PourState {
+            candidates_by_layer,
+            result,
+        })
     }
 
+    /// Re-extract or selectively refill dirty layers after dynamic copper mutations.
+    ///
+    /// Returns `(next_state, did_fill)` where `did_fill == false` means the zero-`i_overlay`
+    /// `re_extract_only` fast path ran because no mutated `(net, layer)` touched a foreign zone.
+    pub(crate) fn refill_for_changes(
+        &self,
+        board: &Board,
+        prev: &PourState,
+        dirty_layers: &[bool],
+        tracks: &[Track],
+        vias: &[Via],
+    ) -> Result<(PourState, bool), PourError> {
+        let has_dirty_zoned_layer = (0..board.layers.len()).any(|li| {
+            dirty_layers.get(li).copied().unwrap_or(false) && !self.layer_zone_nets[li].is_empty()
+        });
+
+        if !has_dirty_zoned_layer || self.legal_substrate.is_empty() {
+            let result =
+                extract_and_prune_dead_copper(board, tracks, vias, &prev.candidates_by_layer);
+            return Ok((
+                PourState {
+                    candidates_by_layer: prev.candidates_by_layer.clone(),
+                    result,
+                },
+                false,
+            ));
+        }
+
+        validate_board_coordinates(board, tracks, vias)?;
+        let candidates_by_layer = self.fill_selected_layers(
+            board,
+            Some(&prev.candidates_by_layer),
+            dirty_layers,
+            tracks,
+            vias,
+        )?;
+        let result = extract_and_prune_dead_copper(board, tracks, vias, &candidates_by_layer);
+        Ok((
+            PourState {
+                candidates_by_layer,
+                result,
+            },
+            true,
+        ))
+    }
+
+    /// Compute the per-stackup-layer dirty mask for a set of mutated `(net, layer)` pairs.
+    ///
+    /// Layer `li` is dirty iff `layer_zone_nets[li]` contains any `zone_net != changed_net`.
+    pub(crate) fn dirty_layers_for_nets(
+        &self,
+        board: &Board,
+        changed_net_layers: &[(NetId, LayerId)],
+    ) -> Vec<bool> {
+        let mut dirty = vec![false; board.layers.len()];
+        for &(changed_net, layer_id) in changed_net_layers {
+            if let Some(li) = board.layers.iter().position(|l| l.id == layer_id)
+                && !dirty[li]
+                && self.layer_zone_nets[li]
+                    .iter()
+                    .any(|&zone_net| zone_net != changed_net)
+            {
+                dirty[li] = true;
+            }
+        }
+        dirty
+    }
+
+    /// Compute the dirty-layer mask for newly added tracks and vias (convenience helper for
+    /// stitching, Tier 1, and EMI stages).
+    pub(crate) fn dirty_layers_for_copper(
+        &self,
+        board: &Board,
+        changed_tracks: &[Track],
+        changed_vias: &[Via],
+    ) -> Vec<bool> {
+        let mut dirty = vec![false; board.layers.len()];
+        for tr in changed_tracks {
+            if let Some(li) = board.layers.iter().position(|l| l.id == tr.layer)
+                && !dirty[li]
+                && self.layer_zone_nets[li]
+                    .iter()
+                    .any(|&zone_net| zone_net != tr.net)
+            {
+                dirty[li] = true;
+            }
+        }
+        for v in changed_vias {
+            for (li, layer) in board.layers.iter().enumerate() {
+                if !dirty[li]
+                    && v.spans_layer(layer.id)
+                    && self.layer_zone_nets[li]
+                        .iter()
+                        .any(|&zone_net| zone_net != v.net)
+                {
+                    dirty[li] = true;
+                }
+            }
+        }
+        dirty
+    }
+
+    /// Estimated live heap allocation of this context in bytes.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let shapes_bytes = |shapes: &IntShapes<i64>| -> usize {
+            shapes.capacity() * size_of::<IntShape<i64>>()
+                + shapes
+                    .iter()
+                    .map(|sh| {
+                        sh.capacity() * size_of::<IntContour<i64>>()
+                            + sh.iter()
+                                .map(|c| c.capacity() * size_of::<IntPoint<i64>>())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+        };
+        let layer_net_bytes: usize = self.layer_zone_nets.capacity()
+            * size_of::<FxHashSet<NetId>>()
+            + self
+                .layer_zone_nets
+                .iter()
+                .map(|s| s.capacity() * (size_of::<NetId>() + 1))
+                .sum::<usize>();
+        shapes_bytes(&self.legal_substrate)
+            + shapes_bytes(&self.via_substrate)
+            + self.legality.heap_bytes()
+            + layer_net_bytes
+    }
+
+    /// Simultaneous live pour residency (`PourContext` + committed `PourState`) in bytes.
     #[inline]
-    fn effective_clearance(&self, a: Option<NetId>, b: Option<NetId>) -> Nm {
-        self.clearance(a).max(self.clearance(b))
+    pub(crate) fn live_heap_bytes(&self, state: &PourState) -> u64 {
+        (self.heap_bytes() + state.heap_bytes()) as u64
+    }
+
+    fn fill_selected_layers(
+        &self,
+        board: &Board,
+        prev_by_layer: Option<&[Vec<CandidateZone>]>,
+        dirty_layers: &[bool],
+        tracks: &[Track],
+        vias: &[Via],
+    ) -> Result<Vec<Vec<CandidateZone>>, PourError> {
+        let ctx = LayerFillContext {
+            board,
+            legal_substrate: &self.legal_substrate,
+            net_clearances: self.legality.net_clearances(),
+            tracks,
+            vias,
+        };
+
+        type LayerFillTask<'a> = (usize, LayerId, Vec<(usize, &'a ZoneOutline)>);
+        let mut dirty_tasks: Vec<LayerFillTask<'_>> = Vec::new();
+        for (li, layer) in board.layers.iter().enumerate() {
+            if !dirty_layers.get(li).copied().unwrap_or(false) {
+                continue;
+            }
+            let layer_zones: Vec<(usize, &ZoneOutline)> = board
+                .zones
+                .iter()
+                .enumerate()
+                .filter(|(_, z)| z.layer == layer.id)
+                .collect();
+            if !layer_zones.is_empty() {
+                dirty_tasks.push((li, layer.id, layer_zones));
+            }
+        }
+
+        let computed: Vec<(usize, Vec<CandidateZone>)> = if should_parallelize(dirty_tasks.len()) {
+            dirty_tasks
+                .par_iter()
+                .map(|(li, layer_id, layer_zones)| {
+                    let mut out = Vec::new();
+                    fill_layer_zones(&ctx, *layer_id, layer_zones, &mut out)?;
+                    Ok((*li, out))
+                })
+                .collect::<Result<Vec<_>, PourError>>()?
+        } else {
+            dirty_tasks
+                .iter()
+                .map(|(li, layer_id, layer_zones)| {
+                    let mut out = Vec::new();
+                    fill_layer_zones(&ctx, *layer_id, layer_zones, &mut out)?;
+                    Ok((*li, out))
+                })
+                .collect::<Result<Vec<_>, PourError>>()?
+        };
+
+        let mut next: Vec<Vec<CandidateZone>> = match prev_by_layer {
+            Some(prev) => (0..board.layers.len())
+                .map(|li| {
+                    if dirty_layers.get(li).copied().unwrap_or(false) {
+                        Vec::new()
+                    } else {
+                        prev.get(li).cloned().unwrap_or_default()
+                    }
+                })
+                .collect(),
+            None => (0..board.layers.len()).map(|_| Vec::new()).collect(),
+        };
+        for (li, layer_cands) in computed {
+            next[li] = layer_cands;
+        }
+        Ok(next)
     }
 }
 
@@ -802,5 +1160,422 @@ mod tests {
         let exp_f_min_x = expected_foreign_circle.iter().map(|p| p.x).min().unwrap();
         let exp_f_max_x = expected_foreign_circle.iter().map(|p| p.x).max().unwrap();
         assert_eq!((min_x, max_x), (exp_f_min_x, exp_f_max_x));
+    }
+
+    #[test]
+    fn fill_candidate_zones_for_layers_validates_excluded_layers() {
+        // 1. InvalidLayer on a zone excluded by `layer_predicate` must still return InvalidLayer.
+        let (mut board_bad_layer, gnd, _) = base_board();
+        board_bad_layer.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId(99),
+            outline: rect_poly(2.0, 2.0, 18.0, 18.0),
+            priority: 0,
+            clearance: Nm(200_000),
+            pad_connection: PadConnection::Solid,
+            min_thickness: Nm(100_000),
+            thermal_gap: Nm(200_000),
+            thermal_bridge_width: Nm(200_000),
+            island_removal: IslandRemoval::Never,
+        });
+        assert_eq!(
+            fill_candidate_zones_for_layers(&board_bad_layer, &[], &[], |l| l.id == LayerId::TOP),
+            Err(PourError::InvalidLayer { layer: LayerId(99) })
+        );
+
+        // 2. InvalidZoneOutline on an excluded layer (F.Cu when predicate only includes B.Cu)
+        // must still be rejected upfront.
+        let (mut board_bad_outline, gnd, _) = base_board();
+        board_bad_outline.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId::TOP,
+            outline: Polygon::new(vec![Point::mm(2.0, 2.0), Point::mm(10.0, 2.0)]),
+            priority: 0,
+            clearance: Nm(200_000),
+            pad_connection: PadConnection::Solid,
+            min_thickness: Nm(100_000),
+            thermal_gap: Nm(200_000),
+            thermal_bridge_width: Nm(200_000),
+            island_removal: IslandRemoval::Never,
+        });
+        assert!(matches!(
+            fill_candidate_zones_for_layers(&board_bad_outline, &[], &[], |l| {
+                l.id == LayerId::BOTTOM
+            }),
+            Err(PourError::InvalidZoneOutline { zone_index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
+        use pcb_core::LayerRole;
+        use std::num::NonZeroUsize;
+
+        let mk_zone =
+            |net: NetId, layer: LayerId, priority: u32, x0: f64, y0: f64, x1: f64, y1: f64| {
+                ZoneOutline {
+                    net,
+                    layer,
+                    outline: rect_poly(x0, y0, x1, y1),
+                    priority,
+                    clearance: Nm(200_000),
+                    pad_connection: PadConnection::Thermal,
+                    min_thickness: Nm(100_000),
+                    thermal_gap: Nm(200_000),
+                    thermal_bridge_width: Nm(250_000),
+                    island_removal: IslandRemoval::Always,
+                }
+            };
+
+        // (a) Single-layer zone: fill_initial, same-net track -> re_extract_only,
+        // unpoured-layer track -> re_extract_only, foreign track on poured layer -> dirty refill.
+        {
+            let (mut board, gnd, sig) = base_board();
+            board.pads.push(Pad {
+                id: PadId(0),
+                name: "U1.1".into(),
+                position: Point::mm(5.0, 10.0),
+                shape: PadShape::Circle {
+                    diameter: Nm(1_000_000),
+                },
+                rotation_mdeg: 0,
+                drill: None,
+                layers: LayerSet::Single(LayerId::TOP),
+                net: Some(gnd),
+                zone_connect: None,
+            });
+            board
+                .zones
+                .push(mk_zone(gnd, LayerId::TOP, 0, 1.0, 1.0, 19.0, 19.0));
+
+            let ctx = PourContext::new(&board).unwrap();
+            assert!(ctx.heap_bytes() > 0);
+            let mut state = ctx.fill_initial(&board, &[], &[]).unwrap();
+            assert_eq!(state.result, fill_zones(&board, &[], &[]).unwrap());
+            assert!(state.heap_bytes() > 0);
+            assert_eq!(
+                ctx.live_heap_bytes(&state),
+                (ctx.heap_bytes() + state.heap_bytes()) as u64
+            );
+
+            // Same-net track on F.Cu does not dirty any foreign zone -> did_fill == false.
+            let t_same = vec![Track {
+                net: gnd,
+                layer: LayerId::TOP,
+                start: Point::mm(5.0, 10.0),
+                end: Point::mm(12.0, 10.0),
+                width: Nm(250_000),
+            }];
+            let dirty_same = ctx.dirty_layers_for_copper(&board, &t_same, &[]);
+            assert!(dirty_same.iter().all(|&d| !d));
+            let (next_same, did_fill) = ctx
+                .refill_for_changes(&board, &state, &dirty_same, &t_same, &[])
+                .unwrap();
+            assert!(!did_fill);
+            assert_eq!(next_same.result, fill_zones(&board, &t_same, &[]).unwrap());
+            state = next_same;
+
+            // Foreign track on unpoured B.Cu -> did_fill == false.
+            let t_bot = vec![
+                t_same[0].clone(),
+                Track {
+                    net: sig,
+                    layer: LayerId::BOTTOM,
+                    start: Point::mm(4.0, 4.0),
+                    end: Point::mm(16.0, 4.0),
+                    width: Nm(250_000),
+                },
+            ];
+            let dirty_bot = ctx.dirty_layers_for_copper(&board, &t_bot[1..], &[]);
+            assert!(dirty_bot.iter().all(|&d| !d));
+            let (next_bot, did_fill) = ctx
+                .refill_for_changes(&board, &state, &dirty_bot, &t_bot, &[])
+                .unwrap();
+            assert!(!did_fill);
+            assert_eq!(next_bot.result, fill_zones(&board, &t_bot, &[]).unwrap());
+            state = next_bot;
+
+            // Foreign track on poured F.Cu -> did_fill == true and matches uncached fill_zones.
+            let mut t_foreign = t_bot;
+            t_foreign.push(Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(10.0, 2.0),
+                end: Point::mm(10.0, 18.0),
+                width: Nm(400_000),
+            });
+            let dirty_top = ctx.dirty_layers_for_copper(&board, &t_foreign[2..], &[]);
+            assert_eq!(dirty_top, vec![true, false]);
+            let (next_top, did_fill) = ctx
+                .refill_for_changes(&board, &state, &dirty_top, &t_foreign, &[])
+                .unwrap();
+            assert!(did_fill);
+            assert_eq!(
+                next_top.result,
+                fill_zones(&board, &t_foreign, &[]).unwrap()
+            );
+        }
+
+        // (b) Multi-priority same-layer cascading zones (high-priority VCC inside lower-priority GND).
+        {
+            let mut b = Board::builder("multi_prio", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+            let gnd = b.add_net("GND");
+            let vcc = b.add_net("VCC");
+            let sig = b.add_net("SIG");
+            let mut board = b.build();
+            board.pads = vec![
+                Pad {
+                    id: PadId(0),
+                    name: "P_GND".into(),
+                    position: Point::mm(4.0, 10.0),
+                    shape: PadShape::Circle {
+                        diameter: Nm(1_000_000),
+                    },
+                    rotation_mdeg: 0,
+                    drill: None,
+                    layers: LayerSet::Single(LayerId::TOP),
+                    net: Some(gnd),
+                    zone_connect: None,
+                },
+                Pad {
+                    id: PadId(1),
+                    name: "P_VCC".into(),
+                    position: Point::mm(12.0, 10.0),
+                    shape: PadShape::Circle {
+                        diameter: Nm(1_000_000),
+                    },
+                    rotation_mdeg: 0,
+                    drill: None,
+                    layers: LayerSet::Single(LayerId::TOP),
+                    net: Some(vcc),
+                    zone_connect: None,
+                },
+            ];
+            board.zones = vec![
+                mk_zone(gnd, LayerId::TOP, 0, 1.0, 1.0, 19.0, 19.0),
+                mk_zone(vcc, LayerId::TOP, 2, 8.0, 4.0, 16.0, 16.0),
+            ];
+
+            let ctx = PourContext::new(&board).unwrap();
+            let state0 = ctx.fill_initial(&board, &[], &[]).unwrap();
+            assert_eq!(state0.result, fill_zones(&board, &[], &[]).unwrap());
+
+            // Adding a VCC track on F.Cu is foreign to GND on F.Cu -> F.Cu is dirty, cascading both zones.
+            let tracks = vec![
+                Track {
+                    net: vcc,
+                    layer: LayerId::TOP,
+                    start: Point::mm(12.0, 10.0),
+                    end: Point::mm(15.0, 10.0),
+                    width: Nm(300_000),
+                },
+                Track {
+                    net: sig,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.0, 2.0),
+                    end: Point::mm(10.0, 18.0),
+                    width: Nm(300_000),
+                },
+            ];
+            let dirty = ctx.dirty_layers_for_copper(&board, &tracks, &[]);
+            assert_eq!(dirty, vec![true, false]);
+            let (state1, did_fill) = ctx
+                .refill_for_changes(&board, &state0, &dirty, &tracks, &[])
+                .unwrap();
+            assert!(did_fill);
+            assert_eq!(state1.result, fill_zones(&board, &tracks, &[]).unwrap());
+        }
+
+        // (c) 2-layer GND-only board: same-net stitch via + Tier 1 dogbone track -> re_extract_only!
+        {
+            let (mut board, gnd, _) = base_board();
+            board.pads = vec![
+                Pad {
+                    id: PadId(0),
+                    name: "P1".into(),
+                    position: Point::mm(4.0, 10.0),
+                    shape: PadShape::Circle {
+                        diameter: Nm(1_000_000),
+                    },
+                    rotation_mdeg: 0,
+                    drill: None,
+                    layers: LayerSet::Single(LayerId::TOP),
+                    net: Some(gnd),
+                    zone_connect: None,
+                },
+                Pad {
+                    id: PadId(1),
+                    name: "P2".into(),
+                    position: Point::mm(16.0, 10.0),
+                    shape: PadShape::Circle {
+                        diameter: Nm(1_000_000),
+                    },
+                    rotation_mdeg: 0,
+                    drill: None,
+                    layers: LayerSet::Single(LayerId::BOTTOM),
+                    net: Some(gnd),
+                    zone_connect: None,
+                },
+            ];
+            board.zones = vec![
+                mk_zone(gnd, LayerId::TOP, 0, 1.0, 1.0, 19.0, 19.0),
+                mk_zone(gnd, LayerId::BOTTOM, 0, 1.0, 1.0, 19.0, 19.0),
+            ];
+
+            let ctx = PourContext::new(&board).unwrap();
+            let state0 = ctx.fill_initial(&board, &[], &[]).unwrap();
+            assert_eq!(state0.result, fill_zones(&board, &[], &[]).unwrap());
+
+            let added_tracks = vec![Track {
+                net: gnd,
+                layer: LayerId::TOP,
+                start: Point::mm(4.0, 10.0),
+                end: Point::mm(6.0, 10.0),
+                width: Nm(250_000),
+            }];
+            let added_vias = vec![Via {
+                net: gnd,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm(600_000),
+                drill: Nm(300_000),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            }];
+            let dirty = ctx.dirty_layers_for_copper(&board, &added_tracks, &added_vias);
+            assert_eq!(dirty, vec![false, false]);
+            let (state1, did_fill) = ctx
+                .refill_for_changes(&board, &state0, &dirty, &added_tracks, &added_vias)
+                .unwrap();
+            assert!(!did_fill);
+            assert_eq!(
+                state1.result,
+                fill_zones(&board, &added_tracks, &added_vias).unwrap()
+            );
+        }
+
+        // (d) 4-layer mixed-zone split planes + parallel caller-pool parity.
+        {
+            let mut b = Board::builder("four_layer_split", Rect::from_mm(0.0, 0.0, 24.0, 24.0));
+            let gnd = b.add_net("GND");
+            let vcc = b.add_net("VCC");
+            let v33 = b.add_net("3V3");
+            let sig = b.add_net("SIG");
+            let mut board = b.build();
+            board.layers = vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+            ];
+            board.pads = vec![
+                Pad {
+                    id: PadId(0),
+                    name: "J1.1".into(),
+                    position: Point::mm(5.0, 12.0),
+                    shape: PadShape::Circle {
+                        diameter: Nm(1_200_000),
+                    },
+                    rotation_mdeg: 0,
+                    drill: Some(Nm(600_000)),
+                    layers: LayerSet::All,
+                    net: Some(gnd),
+                    zone_connect: None,
+                },
+                Pad {
+                    id: PadId(1),
+                    name: "J1.2".into(),
+                    position: Point::mm(10.0, 12.0),
+                    shape: PadShape::Circle {
+                        diameter: Nm(1_200_000),
+                    },
+                    rotation_mdeg: 0,
+                    drill: Some(Nm(600_000)),
+                    layers: LayerSet::All,
+                    net: Some(vcc),
+                    zone_connect: None,
+                },
+                Pad {
+                    id: PadId(2),
+                    name: "J1.3".into(),
+                    position: Point::mm(18.0, 12.0),
+                    shape: PadShape::Circle {
+                        diameter: Nm(1_200_000),
+                    },
+                    rotation_mdeg: 0,
+                    drill: Some(Nm(600_000)),
+                    layers: LayerSet::All,
+                    net: Some(v33),
+                    zone_connect: None,
+                },
+            ];
+            board.zones = vec![
+                mk_zone(gnd, LayerId(0), 0, 1.0, 1.0, 23.0, 23.0),
+                mk_zone(gnd, LayerId(1), 0, 1.0, 1.0, 23.0, 23.0),
+                mk_zone(vcc, LayerId(2), 0, 1.0, 1.0, 13.0, 23.0),
+                mk_zone(v33, LayerId(2), 0, 14.0, 1.0, 23.0, 23.0),
+                mk_zone(gnd, LayerId(3), 0, 1.0, 1.0, 23.0, 23.0),
+            ];
+
+            let ctx = PourContext::new(&board).unwrap();
+            let state0 = ctx.fill_initial(&board, &[], &[]).unwrap();
+            assert_eq!(state0.result, fill_zones(&board, &[], &[]).unwrap());
+
+            // 1. GND via dirties ONLY In2.Cu (foreign to VCC and 3V3; same-net on F.Cu/In1/B.Cu).
+            let via_gnd = vec![Via {
+                net: gnd,
+                position: Point::mm(11.0, 6.0),
+                diameter: Nm(600_000),
+                drill: Nm(300_000),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            }];
+            let dirty_via = ctx.dirty_layers_for_copper(&board, &[], &via_gnd);
+            assert_eq!(dirty_via, vec![false, false, true, false]);
+            let (state1, did_fill) = ctx
+                .refill_for_changes(&board, &state0, &dirty_via, &[], &via_gnd)
+                .unwrap();
+            assert!(did_fill);
+            assert_eq!(state1.result, fill_zones(&board, &[], &via_gnd).unwrap());
+
+            // 2. SIG track on F.Cu dirties ONLY F.Cu.
+            let tracks_sig = vec![Track {
+                net: sig,
+                layer: LayerId(0),
+                start: Point::mm(3.0, 4.0),
+                end: Point::mm(20.0, 4.0),
+                width: Nm(300_000),
+            }];
+            let dirty_sig = ctx.dirty_layers_for_copper(&board, &tracks_sig, &[]);
+            assert_eq!(dirty_sig, vec![true, false, false, false]);
+            let (state2, did_fill) = ctx
+                .refill_for_changes(&board, &state1, &dirty_sig, &tracks_sig, &via_gnd)
+                .unwrap();
+            assert!(did_fill);
+            assert_eq!(
+                state2.result,
+                fill_zones(&board, &tracks_sig, &via_gnd).unwrap()
+            );
+
+            // 3. `dirty_layers_for_nets` with `changed_net_layers` dirties only matching layers.
+            let dirty_net = ctx.dirty_layers_for_nets(&board, &[(gnd, LayerId(2))]);
+            assert_eq!(dirty_net, vec![false, false, true, false]);
+
+            // 4. Parallel 4-thread caller pool produces bit-identical initial + incremental results.
+            let parallel_res = pcb_harness::with_thread_pool(NonZeroUsize::new(4), || {
+                let p_ctx = PourContext::new(&board).unwrap();
+                let p_s0 = p_ctx.fill_initial(&board, &[], &[]).unwrap();
+                let (p_s1, df1) = p_ctx
+                    .refill_for_changes(&board, &p_s0, &dirty_via, &[], &via_gnd)
+                    .unwrap();
+                assert!(df1);
+                let (p_s2, df2) = p_ctx
+                    .refill_for_changes(&board, &p_s1, &dirty_sig, &tracks_sig, &via_gnd)
+                    .unwrap();
+                assert!(df2);
+                (p_s0.result, p_s2.result)
+            });
+            assert_eq!(parallel_res.0, state0.result);
+            assert_eq!(parallel_res.1, state2.result);
+        }
     }
 }

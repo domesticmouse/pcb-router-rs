@@ -18,8 +18,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{PourPipelineConfig, resolve_escape_max_radius_nm};
 use crate::connectivity::{NetIslandRef, analyze_net_components};
-use crate::filler::fill_zones;
-use crate::stitch::{is_track_legal, is_via_legal, make_through_via, stitch_net_pours};
+use crate::filler::{PourContext, PourState};
+use crate::legality::StaticLegalityIndex;
+use crate::stitch::{make_through_via, stitch_net_pours};
 use crate::{PourError, PourResult};
 
 /// Telemetry accumulated during Tier 1–3 recovery for a poured net.
@@ -118,27 +119,29 @@ fn pad_primary_layer(board: &Board, pad: &Pad, allow_power_layer_tracks: bool) -
 
 /// Tier 1: Off-grid dog-bone fanout for stranded pads on `net_id`.
 ///
+/// Shares a single live-island [`NetComponentAnalysis`] between disconnect detection and dog-bone
+/// placement, returning the number of missing pad connections observed *before* Tier 1 ran.
+///
 /// For each pad in a minority pad-bearing component, searches concentric off-grid rings
 /// within `dogbone_max_radius_nm` (default `2 * (via_diameter + eff_clearance)`) for the
 /// shortest DRC-legal escape stub + **Through-Via** (or direct via-in-pad when permitted,
 /// or direct same-layer stub into a live pour) that joins it to another pad-bearing component.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn recover_tier1_dogbone(
     board: &Board,
     net_id: NetId,
     pour: &PourResult,
+    legality: &StaticLegalityIndex,
     tracks: &mut Vec<Track>,
     vias: &mut Vec<Via>,
     config: &PourPipelineConfig,
     stats: &mut RecoveryStats,
-) {
+) -> usize {
     let islands = live_islands_for_net(pour, net_id);
-    if islands.is_empty() {
-        return;
-    }
-
     let analysis = analyze_net_components(board, net_id, tracks, vias, &islands);
-    if analysis.pad_bearing_count < 2 {
-        return;
+    let missing_before = analysis.pad_bearing_count.saturating_sub(1);
+    if missing_before == 0 {
+        return 0;
     }
 
     let pads: Vec<&Pad> = board
@@ -226,7 +229,7 @@ pub(crate) fn recover_tier1_dogbone(
         // 1. Direct via-in-pad when permitted.
         if board.rules.allow_via_in_pad
             && pad.drill.is_none()
-            && is_via_legal(board, net_id, pad.position, tracks, vias)
+            && legality.is_via_legal(board, net_id, pad.position, tracks, vias, 0)
             && let Some(hit_comp) = via_hits_other_comp(pad.position, &mut parent)
             && let Some(via) = make_through_via(board, net_id, pad.position)
         {
@@ -274,17 +277,19 @@ pub(crate) fn recover_tier1_dogbone(
                                 }
                             }
                         }
-                        if let Some(hit_comp) = same_layer_hit {
-                            let cand = Track {
-                                net: net_id,
-                                layer: pad_layer,
-                                start: pad.position,
-                                end: pt,
-                                width: w,
-                            };
-                            if is_track_legal(board, &cand, tracks, vias) {
-                                best_stub_only = Some((r, pt, hit_comp));
-                            }
+                        if let Some(hit_comp) = same_layer_hit
+                            && legality.is_track_legal(
+                                board,
+                                net_id,
+                                pad_layer,
+                                pad.position,
+                                pt,
+                                w,
+                                tracks,
+                                vias,
+                            )
+                        {
+                            best_stub_only = Some((r, pt, hit_comp));
                         }
                     }
 
@@ -292,18 +297,19 @@ pub(crate) fn recover_tier1_dogbone(
                     if r >= min_via_r
                         && best_via_candidate.is_none()
                         && let Some(hit_comp) = via_hits_other_comp(pt, &mut parent)
-                        && is_via_legal(board, net_id, pt, tracks, vias)
+                        && legality.is_via_legal(board, net_id, pt, tracks, vias, 0)
+                        && legality.is_track_legal(
+                            board,
+                            net_id,
+                            pad_layer,
+                            pad.position,
+                            pt,
+                            w,
+                            tracks,
+                            vias,
+                        )
                     {
-                        let cand = Track {
-                            net: net_id,
-                            layer: pad_layer,
-                            start: pad.position,
-                            end: pt,
-                            width: w,
-                        };
-                        if is_track_legal(board, &cand, tracks, vias) {
-                            best_via_candidate = Some((r, pt, hit_comp));
-                        }
+                        best_via_candidate = Some((r, pt, hit_comp));
                     }
                 }
 
@@ -344,6 +350,8 @@ pub(crate) fn recover_tier1_dogbone(
             }
         }
     }
+
+    missing_before
 }
 
 /// Tier 2: Pour-aware fallback trace via `inner.route_seeded` with `PlaneTrunk`s and
@@ -353,13 +361,14 @@ pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
     inner: &R,
     board: &Board,
     net_id: NetId,
-    pour: &mut PourResult,
+    ctx: &PourContext,
+    state: &mut PourState,
     tracks: &mut Vec<Track>,
     vias: &mut Vec<Via>,
     config: &PourPipelineConfig,
     stats: &mut RecoveryStats,
 ) -> Result<(), PourError> {
-    let before_missing = missing_pad_connections(board, net_id, tracks, vias, pour);
+    let before_missing = missing_pad_connections(board, net_id, tracks, vias, &state.result);
     if before_missing == 0 {
         return Ok(());
     }
@@ -370,7 +379,7 @@ pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
         .map(|n| n.id)
         .filter(|&id| id != net_id)
         .collect();
-    let plane_trunks = plane_trunks_for_net(pour, net_id);
+    let plane_trunks = plane_trunks_for_net(&state.result, net_id);
 
     let seed = RouteSeed {
         locked_tracks: tracks.clone(),
@@ -388,21 +397,49 @@ pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
         return Ok(());
     };
     stats.inner_iterations = stats.inner_iterations.saturating_add(out.stats.iterations);
-    stats.record_heap(out.stats.estimated_heap_bytes);
+    let pour_live_bytes = ctx.live_heap_bytes(state);
+    stats.record_heap(
+        out.stats
+            .estimated_heap_bytes
+            .map(|h| h.saturating_add(pour_live_bytes)),
+    );
 
-    let new_pour = fill_zones(board, &out.solution.tracks, &out.solution.vias)?;
-    stats.fill_calls += 1;
+    // Tier 2 uses `allow_ripup: false` and skips all other nets, so only `net_id` copper changed.
+    let mut changed_net_layers: Vec<(NetId, LayerId)> = Vec::new();
+    for tr in out.solution.tracks.iter().filter(|t| t.net == net_id) {
+        changed_net_layers.push((net_id, tr.layer));
+    }
+    for v in out.solution.vias.iter().filter(|v| v.net == net_id) {
+        for layer in &board.layers {
+            if v.spans_layer(layer.id) {
+                changed_net_layers.push((net_id, layer.id));
+            }
+        }
+    }
+    let dirty_layers = ctx.dirty_layers_for_nets(board, &changed_net_layers);
+
+    let (cand_state, did_fill) = ctx.refill_for_changes(
+        board,
+        state,
+        &dirty_layers,
+        &out.solution.tracks,
+        &out.solution.vias,
+    )?;
+    if did_fill {
+        stats.fill_calls += 1;
+    }
+
     let after_missing = missing_pad_connections(
         board,
         net_id,
         &out.solution.tracks,
         &out.solution.vias,
-        &new_pour,
+        &cand_state.result,
     );
     if after_missing < before_missing {
         *tracks = out.solution.tracks;
         *vias = out.solution.vias;
-        *pour = new_pour;
+        *state = cand_state;
         stats.modified = true;
     }
 
@@ -498,7 +535,8 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
     inner: &R,
     board: &Board,
     net_id: NetId,
-    pour: &mut PourResult,
+    ctx: &PourContext,
+    state: &mut PourState,
     tracks: &mut Vec<Track>,
     vias: &mut Vec<Via>,
     locked_fanout_tracks: &FxHashSet<(NetId, LayerId, Point, Point)>,
@@ -510,25 +548,22 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
         return Ok(());
     }
 
-    let initial_missing = missing_pad_connections(board, net_id, tracks, vias, pour);
+    let initial_missing = missing_pad_connections(board, net_id, tracks, vias, &state.result);
     if initial_missing == 0 {
         return Ok(());
     }
 
     let mut best_missing = initial_missing;
     let mut best_wirelength: f64 = tracks.iter().map(Track::length_nm).sum();
-    let mut best_tracks = tracks.clone();
-    let mut best_vias = vias.clone();
-    let mut best_pour = pour.clone();
 
     for iter in 0..config.max_recovery_iterations {
         let per_pad_count = ((iter as usize) + 1) * 2;
         let selected_blockers = select_blocking_foreign_nets_per_pad(
             board,
             net_id,
-            &best_pour,
-            &best_tracks,
-            &best_vias,
+            &state.result,
+            tracks,
+            vias,
             higher_priority_nets,
             per_pad_count,
         );
@@ -539,7 +574,7 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
 
         let mut locked_tracks = Vec::new();
         let mut existing_tracks = Vec::new();
-        for tr in &best_tracks {
+        for tr in tracks.iter() {
             let is_locked_fanout =
                 locked_fanout_tracks.contains(&(tr.net, tr.layer, tr.start, tr.end));
             if !is_locked_fanout && (selected_blockers.contains(&tr.net) || tr.net == net_id) {
@@ -551,7 +586,7 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
 
         let mut locked_vias = Vec::new();
         let mut existing_vias = Vec::new();
-        for v in &best_vias {
+        for v in vias.iter() {
             if selected_blockers.contains(&v.net) {
                 existing_vias.push(v.clone());
             } else {
@@ -569,7 +604,20 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
 
         // Supply live pours of `net_id` as PlaneTrunks so `net_id` only needs to route its
         // stranded components into the pour while blocking signal nets shift out of the way.
-        let plane_trunks = plane_trunks_for_net(&best_pour, net_id);
+        let plane_trunks = plane_trunks_for_net(&state.result, net_id);
+
+        // Collect `(net, layer)` pairs from ripped-up copper before moving into `seed`.
+        let mut changed_net_layers: Vec<(NetId, LayerId)> = Vec::new();
+        for tr in &existing_tracks {
+            changed_net_layers.push((tr.net, tr.layer));
+        }
+        for v in &existing_vias {
+            for layer in &board.layers {
+                if v.spans_layer(layer.id) {
+                    changed_net_layers.push((v.net, layer.id));
+                }
+            }
+        }
 
         let seed = RouteSeed {
             locked_tracks,
@@ -586,48 +634,100 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
             continue;
         };
         stats.inner_iterations = stats.inner_iterations.saturating_add(out.stats.iterations);
-        stats.record_heap(out.stats.estimated_heap_bytes);
+        let pour_live_bytes = ctx.live_heap_bytes(state);
+        stats.record_heap(
+            out.stats
+                .estimated_heap_bytes
+                .map(|h| h.saturating_add(pour_live_bytes)),
+        );
 
         let mut cand_tracks = out.solution.tracks;
         let mut cand_vias = out.solution.vias;
-        let mut cand_pour = fill_zones(board, &cand_tracks, &cand_vias)?;
-        stats.fill_calls += 1;
+
+        for tr in &cand_tracks {
+            if tr.net == net_id || selected_blockers.contains(&tr.net) {
+                changed_net_layers.push((tr.net, tr.layer));
+            }
+        }
+        for v in &cand_vias {
+            if v.net == net_id || selected_blockers.contains(&v.net) {
+                for layer in &board.layers {
+                    if v.spans_layer(layer.id) {
+                        changed_net_layers.push((v.net, layer.id));
+                    }
+                }
+            }
+        }
+        let dirty_layers = ctx.dirty_layers_for_nets(board, &changed_net_layers);
+
+        let (mut cand_state, did_fill) =
+            ctx.refill_for_changes(board, state, &dirty_layers, &cand_tracks, &cand_vias)?;
+        if did_fill {
+            stats.fill_calls += 1;
+        }
 
         // Re-stitch and try Tier 1 dog-bone on the newly opened space.
+        let vias_before_stitch = cand_vias.len();
         let stitch_out = stitch_net_pours(
             board,
             net_id,
-            &cand_pour,
+            &cand_state.result,
+            ctx,
             &cand_tracks,
             &mut cand_vias,
             config,
         )?;
         if stitch_out.placed_vias != 0 {
-            cand_pour = fill_zones(board, &cand_tracks, &cand_vias)?;
-            stats.fill_calls += 1;
+            let stitch_dirty =
+                ctx.dirty_layers_for_copper(board, &[], &cand_vias[vias_before_stitch..]);
+            let (next_state, did_fill) = ctx.refill_for_changes(
+                board,
+                &cand_state,
+                &stitch_dirty,
+                &cand_tracks,
+                &cand_vias,
+            )?;
+            cand_state = next_state;
+            if did_fill {
+                stats.fill_calls += 1;
+            }
         }
+        let tracks_before_t1 = cand_tracks.len();
+        let vias_before_t1 = cand_vias.len();
         let mut tmp_stats = RecoveryStats::default();
         recover_tier1_dogbone(
             board,
             net_id,
-            &cand_pour,
+            &cand_state.result,
+            &ctx.legality,
             &mut cand_tracks,
             &mut cand_vias,
             config,
             &mut tmp_stats,
         );
         if tmp_stats.modified {
-            cand_pour = fill_zones(board, &cand_tracks, &cand_vias)?;
-            stats.fill_calls += 1;
+            let t1_dirty = ctx.dirty_layers_for_copper(
+                board,
+                &cand_tracks[tracks_before_t1..],
+                &cand_vias[vias_before_t1..],
+            );
+            let (next_state, did_fill) =
+                ctx.refill_for_changes(board, &cand_state, &t1_dirty, &cand_tracks, &cand_vias)?;
+            cand_state = next_state;
+            if did_fill {
+                stats.fill_calls += 1;
+            }
         }
 
         // Verify none of the ripped-up blocking nets became disconnected.
         let blocker_missing: usize = selected_blockers
             .iter()
-            .map(|&bn| missing_pad_connections(board, bn, &cand_tracks, &cand_vias, &cand_pour))
+            .map(|&bn| {
+                missing_pad_connections(board, bn, &cand_tracks, &cand_vias, &cand_state.result)
+            })
             .sum();
         let net_missing =
-            missing_pad_connections(board, net_id, &cand_tracks, &cand_vias, &cand_pour);
+            missing_pad_connections(board, net_id, &cand_tracks, &cand_vias, &cand_state.result);
         let total_missing = net_missing + blocker_missing;
         let cand_wl: f64 = cand_tracks.iter().map(Track::length_nm).sum();
 
@@ -636,20 +736,14 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
         {
             best_missing = total_missing;
             best_wirelength = cand_wl;
-            best_tracks = cand_tracks;
-            best_vias = cand_vias;
-            best_pour = cand_pour;
+            *tracks = cand_tracks;
+            *vias = cand_vias;
+            *state = cand_state;
             stats.modified = true;
             if best_missing == 0 {
                 break;
             }
         }
-    }
-
-    if stats.modified {
-        *tracks = best_tracks;
-        *vias = best_vias;
-        *pour = best_pour;
     }
 
     Ok(())
@@ -658,12 +752,94 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filler::fill_zones;
     use pcb_core::{
         DesignRules, FilledPolygon, FilledZone, FilledZoneKind, IslandRemoval, Layer, LayerSet,
         Net, Nm, PadConnection, PadId, PadShape, Polygon, Rect, RouteError, RouteOutput,
         RouteStats, Router, RoutingSolution, ZoneOutline,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn recover_tier1_dogbone(
+        board: &Board,
+        net_id: NetId,
+        pour: &PourResult,
+        tracks: &mut Vec<Track>,
+        vias: &mut Vec<Via>,
+        config: &PourPipelineConfig,
+        stats: &mut RecoveryStats,
+    ) {
+        let legality = StaticLegalityIndex::new(board);
+        let _ = super::recover_tier1_dogbone(
+            board, net_id, pour, &legality, tracks, vias, config, stats,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn recover_tier2_pour_aware<R: SeededRouter>(
+        inner: &R,
+        board: &Board,
+        net_id: NetId,
+        pour: &mut PourResult,
+        tracks: &mut Vec<Track>,
+        vias: &mut Vec<Via>,
+        config: &PourPipelineConfig,
+        stats: &mut RecoveryStats,
+    ) -> Result<(), PourError> {
+        let ctx = PourContext::new(board)?;
+        let mut state = if board.zones.is_empty() {
+            PourState {
+                candidates_by_layer: vec![Vec::new(); board.layers.len()],
+                result: pour.clone(),
+            }
+        } else {
+            ctx.fill_initial(board, tracks, vias)?
+        };
+        super::recover_tier2_pour_aware(
+            inner, board, net_id, &ctx, &mut state, tracks, vias, config, stats,
+        )?;
+        *pour = state.result;
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn recover_tier3_bounded_ripup<R: SeededRouter>(
+        inner: &R,
+        board: &Board,
+        net_id: NetId,
+        pour: &mut PourResult,
+        tracks: &mut Vec<Track>,
+        vias: &mut Vec<Via>,
+        locked_fanout_tracks: &FxHashSet<(NetId, LayerId, Point, Point)>,
+        higher_priority_nets: &FxHashSet<NetId>,
+        config: &PourPipelineConfig,
+        stats: &mut RecoveryStats,
+    ) -> Result<(), PourError> {
+        let ctx = PourContext::new(board)?;
+        let mut state = if board.zones.is_empty() {
+            PourState {
+                candidates_by_layer: vec![Vec::new(); board.layers.len()],
+                result: pour.clone(),
+            }
+        } else {
+            ctx.fill_initial(board, tracks, vias)?
+        };
+        super::recover_tier3_bounded_ripup(
+            inner,
+            board,
+            net_id,
+            &ctx,
+            &mut state,
+            tracks,
+            vias,
+            locked_fanout_tracks,
+            higher_priority_nets,
+            config,
+            stats,
+        )?;
+        *pour = state.result;
+        Ok(())
+    }
 
     fn filled_zone(net: NetId, layer: LayerId, polygons: Vec<FilledPolygon>) -> FilledZone {
         FilledZone {
@@ -1252,7 +1428,11 @@ mod tests {
         assert_eq!(stats.tier2_runs, 1);
         assert!(!stats.modified);
         assert!(tracks.is_empty());
-        assert_eq!(stats.peak_heap_bytes, Some(512));
+        assert!(
+            stats.peak_heap_bytes.unwrap_or(0) >= 512,
+            "simultaneous Tier 2 peak heap must include inner router heap + live pour bytes, got {:?}",
+            stats.peak_heap_bytes
+        );
     }
 
     #[test]
@@ -1712,7 +1892,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(st.tier3_iters, 2);
-            assert_eq!(st.fill_calls, 2);
+            assert_eq!(st.fill_calls, 0);
             assert!(st.modified);
             assert_eq!(tr.len(), 2);
         }
@@ -1895,12 +2075,12 @@ mod tests {
                 "Tier 3 internal Tier 1 dog-bone must place a via"
             );
             assert_eq!(
-                st.fill_calls, 2,
-                "Tier 3 initial fill + internal Tier 1 re-pour must record 2 fill_calls"
+                st.fill_calls, 0,
+                "same-net GND-only Tier 3 + internal Tier 1 uses re_extract_only (0 i_overlay fills)"
             );
         }
 
-        // 7. Verify Tier 2 increments fill_calls on fill_zones.
+        // 7. Verify Tier 2 uses re_extract_only on same-net-only board (0 i_overlay fills).
         {
             let mut board_t2 = two_layer_board(
                 vec![net(0, "GND")],
@@ -1946,7 +2126,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(st.tier2_runs, 1);
-            assert_eq!(st.fill_calls, 1);
+            assert_eq!(st.fill_calls, 0);
             assert!(st.modified);
         }
     }
@@ -2055,5 +2235,475 @@ mod tests {
             missing_pad_connections(&board, NetId(0), &tracks, &vias, &pour),
             0
         );
+    }
+
+    #[test]
+    fn tier2_and_tier3_speculative_rejection_preserves_committed_state_and_tiebreak() {
+        // Board with GND (net 0: 2 pads on F.Cu) and a foreign VCC zone on F.Cu + signal blocker net 1.
+        let mut board = two_layer_board(
+            vec![net(0, "GND"), net(1, "SIG"), net(2, "VCC")],
+            vec![
+                smd_pad(0, NetId(0), LayerId(0), 2_000_000, 10_000_000, 400_000),
+                smd_pad(1, NetId(0), LayerId(0), 10_000_000, 10_000_000, 400_000),
+                smd_pad(2, NetId(1), LayerId(0), 10_000_000, 11_000_000, 400_000),
+                smd_pad(3, NetId(1), LayerId(0), 12_000_000, 11_000_000, 400_000),
+                smd_pad(4, NetId(2), LayerId(0), 17_000_000, 17_000_000, 600_000),
+            ],
+        );
+        // Foreign VCC zone on F.Cu so any GND track on F.Cu dirties F.Cu (`did_fill == true`).
+        board.zones = vec![make_zone_outline(
+            NetId(2),
+            LayerId(0),
+            1_000_000,
+            1_000_000,
+            19_000_000,
+            19_000_000,
+        )];
+
+        let ctx = PourContext::new(&board).unwrap();
+        let initial_tracks = vec![Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: Point::nm(10_000_000, 11_000_000),
+            end: Point::nm(12_000_000, 11_000_000),
+            width: Nm(200_000),
+        }];
+        let mut state = ctx.fill_initial(&board, &initial_tracks, &[]).unwrap();
+        let committed_result_before = state.result.clone();
+        let committed_cands_before = state.candidates_by_layer.clone();
+
+        // 1. Tier 2 speculative rejection: router returns a non-improving GND track on F.Cu.
+        //    Must increment `fill_calls` (evaluated on dirty F.Cu) yet leave `tracks` and
+        //    committed `state` untouched.
+        let mut tracks = initial_tracks.clone();
+        let mut vias = Vec::new();
+        let mut stats = RecoveryStats::default();
+        let rejecting_t2 = MockRouter::new(|_, _, _| {
+            route_out(
+                vec![Track {
+                    net: NetId(0),
+                    layer: LayerId(0),
+                    start: Point::nm(2_000_000, 10_000_000),
+                    end: Point::nm(4_000_000, 10_000_000),
+                    width: Nm(200_000),
+                }],
+                Vec::new(),
+                RouteStats::default(),
+            )
+        });
+        super::recover_tier2_pour_aware(
+            &rejecting_t2,
+            &board,
+            NetId(0),
+            &ctx,
+            &mut state,
+            &mut tracks,
+            &mut vias,
+            &PourPipelineConfig::default(),
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(stats.tier2_runs, 1);
+        assert_eq!(stats.fill_calls, 1);
+        assert!(!stats.modified);
+        assert_eq!(tracks, initial_tracks);
+        assert_eq!(state.result, committed_result_before);
+        assert_eq!(state.candidates_by_layer, committed_cands_before);
+
+        // 2. Tier 3 speculative rejection & wirelength tie-break:
+        //    - Attempt 1: connects GND with a 10mm track + preserves SIG (total_missing 1 -> 0 -> ACCEPTED!)
+        //      Wait: to test rejection BEFORE acceptance, run 3 iterations where:
+        //      - Iter 0: breaks SIG (total_missing stays 1, wirelength longer) -> REJECTED, state unchanged!
+        //      - Iter 1: connects SIG only (same total_missing = 1, wirelength 2_000_000 vs 2_000_000 -> NOT > 1.0 nm shorter) -> REJECTED!
+        //      - Iter 2: connects SIG with a shorter track? Better: start with a 3 mm SIG track (detour),
+        //        Iter 0 worsens missing (2 > 1) -> rejected,
+        //        Iter 1 ties missing (1 == 1) with 2_999_999.5 nm (within 1.0 nm) -> rejected,
+        //        Iter 2 ties missing (1 == 1) with 2_000_000 nm (> 1.0 nm shorter) -> ACCEPTED and state updated!
+        let detour_sig = vec![
+            Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::nm(10_000_000, 11_000_000),
+                end: Point::nm(11_000_000, 12_000_000),
+                width: Nm(200_000),
+            },
+            Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::nm(11_000_000, 12_000_000),
+                end: Point::nm(12_000_000, 11_000_000),
+                width: Nm(200_000),
+            },
+        ];
+        let mut t3_state = ctx.fill_initial(&board, &detour_sig, &[]).unwrap();
+        let t3_state_before_res = t3_state.result.clone();
+        let t3_state_before_cands = t3_state.candidates_by_layer.clone();
+        let mut t3_tracks = detour_sig.clone();
+        let mut t3_vias = Vec::new();
+        let mut t3_stats = RecoveryStats::default();
+        let cfg = PourPipelineConfig {
+            max_recovery_iterations: 2,
+            ..PourPipelineConfig::default()
+        };
+
+        // Case A: Both iterations fail to improve (iter 0 worsens missing; iter 1 ties missing with identical wl).
+        let call_a = std::sync::atomic::AtomicUsize::new(0);
+        let t3_reject_router = MockRouter::new(move |_, _, _| {
+            let idx = call_a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if idx == 0 {
+                // Drops SIG completely -> total_missing = 2 (worse than 1) -> REJECTED.
+                route_out(Vec::new(), Vec::new(), RouteStats::default())
+            } else {
+                // Returns exact same detour SIG -> total_missing = 1, wl identical -> REJECTED.
+                route_out(detour_sig.clone(), Vec::new(), RouteStats::default())
+            }
+        });
+        super::recover_tier3_bounded_ripup(
+            &t3_reject_router,
+            &board,
+            NetId(0),
+            &ctx,
+            &mut t3_state,
+            &mut t3_tracks,
+            &mut t3_vias,
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &cfg,
+            &mut t3_stats,
+        )
+        .unwrap();
+        assert_eq!(t3_stats.tier3_iters, 2);
+        assert!(t3_stats.fill_calls >= 2);
+        assert!(!t3_stats.modified);
+        assert_eq!(t3_state.result, t3_state_before_res);
+        assert_eq!(t3_state.candidates_by_layer, t3_state_before_cands);
+
+        // Case B: Iter 0 ties missing (1 == 1) with a straight 2 mm SIG track (> 1.0 nm shorter than ~2.828 mm detour)
+        // -> ACCEPTED in-place and `t3_state.result` matches uncached `fill_zones`!
+        let mut t3_stats_b = RecoveryStats::default();
+        let straight_sig = vec![Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: Point::nm(10_000_000, 11_000_000),
+            end: Point::nm(12_000_000, 11_000_000),
+            width: Nm(200_000),
+        }];
+        let straight_sig_ret = straight_sig.clone();
+        let t3_tiebreak_router = MockRouter::new(move |_, _, _| {
+            route_out(straight_sig_ret.clone(), Vec::new(), RouteStats::default())
+        });
+        let cfg_one = PourPipelineConfig {
+            max_recovery_iterations: 1,
+            ..PourPipelineConfig::default()
+        };
+        super::recover_tier3_bounded_ripup(
+            &t3_tiebreak_router,
+            &board,
+            NetId(0),
+            &ctx,
+            &mut t3_state,
+            &mut t3_tracks,
+            &mut t3_vias,
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &cfg_one,
+            &mut t3_stats_b,
+        )
+        .unwrap();
+        assert!(t3_stats_b.modified);
+        assert_eq!(t3_tracks, straight_sig);
+        assert_eq!(
+            t3_state.result,
+            crate::fill_zones(&board, &t3_tracks, &t3_vias).unwrap()
+        );
+    }
+
+    #[test]
+    fn tier2_and_tier3_dirty_layer_filtering_and_internal_tier1_fill_calls_are_exact() {
+        // Board with GND (0), blocker SIG (1), foreign zone VCC (2), and unrelated locked net AUX (3).
+        let mut board = two_layer_board(
+            vec![net(0, "GND"), net(1, "SIG"), net(2, "VCC"), net(3, "AUX")],
+            vec![
+                smd_pad(0, NetId(0), LayerId(0), 2_000_000, 10_000_000, 400_000),
+                smd_pad(1, NetId(0), LayerId(0), 10_000_000, 10_000_000, 400_000),
+                smd_pad(2, NetId(1), LayerId(0), 10_000_000, 12_000_000, 400_000),
+                smd_pad(3, NetId(1), LayerId(0), 12_000_000, 12_000_000, 400_000),
+                smd_pad(4, NetId(2), LayerId(1), 17_000_000, 17_000_000, 600_000),
+            ],
+        );
+        // Foreign VCC zone ONLY on Layer 1 (Layer 0 has NO zones).
+        board.zones = vec![make_zone_outline(
+            NetId(2),
+            LayerId(1),
+            1_000_000,
+            1_000_000,
+            19_000_000,
+            19_000_000,
+        )];
+        let ctx = PourContext::new(&board).unwrap();
+
+        let locked_aux_track = Track {
+            net: NetId(3),
+            layer: LayerId(1),
+            start: Point::nm(3_000_000, 3_000_000),
+            end: Point::nm(6_000_000, 3_000_000),
+            width: Nm(200_000),
+        };
+        let locked_aux_via = Via {
+            net: NetId(3),
+            position: Point::nm(3_000_000, 5_000_000),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+        let sig_l0_track = Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: Point::nm(10_000_000, 12_000_000),
+            end: Point::nm(12_000_000, 12_000_000),
+            width: Nm(200_000),
+        };
+
+        // 1. Tier 2 with a locked foreign via (AUX) on L1 and no GND vias -> must NOT dirty L1!
+        {
+            let mut tracks = Vec::new();
+            let mut vias = vec![locked_aux_via.clone()];
+            let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+            let mut stats = RecoveryStats::default();
+            let ret_vias = vias.clone();
+            let t2_router = MockRouter::new(move |_, _, _| {
+                route_out(Vec::new(), ret_vias.clone(), RouteStats::default())
+            });
+            super::recover_tier2_pour_aware(
+                &t2_router,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &PourPipelineConfig::default(),
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!(stats.fill_calls, 0);
+        }
+
+        let cfg1 = PourPipelineConfig {
+            max_recovery_iterations: 1,
+            ..PourPipelineConfig::default()
+        };
+
+        // Put AUX in `higher_priority_nets` so `select_blocking_foreign_nets_per_pad` never rips it up.
+        let aux_locked: FxHashSet<NetId> = [NetId(3)].into_iter().collect();
+
+        // 2. Tier 3 with locked AUX track on L1 (no AUX via) while SIG only touches L0 -> fill_calls == 0.
+        {
+            let mut tracks = vec![sig_l0_track.clone(), locked_aux_track.clone()];
+            let mut vias = Vec::new();
+            let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+            let mut stats = RecoveryStats::default();
+            let ret_tracks = tracks.clone();
+            let r = MockRouter::new(move |_, _, _| {
+                route_out(ret_tracks.clone(), Vec::new(), RouteStats::default())
+            });
+            super::recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &FxHashSet::default(),
+                &aux_locked,
+                &cfg1,
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!(stats.fill_calls, 0);
+        }
+
+        // 3. Tier 3 with locked AUX via on L1 (no AUX track) while SIG only touches L0 -> fill_calls == 0.
+        {
+            let mut tracks = vec![sig_l0_track.clone()];
+            let mut vias = vec![locked_aux_via.clone()];
+            let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+            let mut stats = RecoveryStats::default();
+            let ret_tracks = tracks.clone();
+            let ret_vias = vias.clone();
+            let r = MockRouter::new(move |_, _, _| {
+                route_out(ret_tracks.clone(), ret_vias.clone(), RouteStats::default())
+            });
+            super::recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &FxHashSet::default(),
+                &aux_locked,
+                &cfg1,
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!(stats.fill_calls, 0);
+        }
+
+        // 4. Tier 3 reroutes SIG blocker from L0 onto L1 (foreign VCC zone on L1) -> fill_calls == 1.
+        {
+            let mut tracks = vec![sig_l0_track.clone()];
+            let mut vias = Vec::new();
+            let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+            let mut stats = RecoveryStats::default();
+            let rerouted_l1 = vec![Track {
+                net: NetId(1),
+                layer: LayerId(1),
+                start: Point::nm(10_000_000, 12_000_000),
+                end: Point::nm(12_000_000, 12_000_000),
+                width: Nm(200_000),
+            }];
+            let r = MockRouter::new(move |_, _, _| {
+                route_out(rerouted_l1.clone(), Vec::new(), RouteStats::default())
+            });
+            super::recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &FxHashSet::default(),
+                &FxHashSet::default(),
+                &cfg1,
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!(stats.fill_calls, 1);
+        }
+
+        // 5. Tier 3 keeps SIG on L0 and places a new GND via spanning L0..L1 (foreign VCC on L1) -> fill_calls == 1.
+        {
+            let mut tracks = vec![sig_l0_track.clone()];
+            let mut vias = Vec::new();
+            let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+            let mut stats = RecoveryStats::default();
+            let ret_tracks = tracks.clone();
+            let new_gnd_via = vec![Via {
+                net: NetId(0),
+                position: Point::nm(6_000_000, 10_000_000),
+                diameter: Nm(600_000),
+                drill: Nm(300_000),
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            }];
+            let r = MockRouter::new(move |_, _, _| {
+                route_out(
+                    ret_tracks.clone(),
+                    new_gnd_via.clone(),
+                    RouteStats::default(),
+                )
+            });
+            super::recover_tier3_bounded_ripup(
+                &r,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &FxHashSet::default(),
+                &FxHashSet::default(),
+                &cfg1,
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!(stats.fill_calls, 1);
+        }
+
+        // 6. Tier 3 moves a blocking SIG track on L0 (foreign VCC zone on L0, GND zone on L1)
+        //    so internal Tier 1 dogbone places a GND stub+via on L0, dirtying L0 a second time
+        //    -> `stats.fill_calls == 2` (kills `+=` -> `-=` and `*=` at internal Tier 1 refill!).
+        {
+            let mut b6 = two_layer_board(
+                vec![net(0, "GND"), net(1, "SIG"), net(2, "VCC")],
+                vec![
+                    tht_pad(0, NetId(0), 4_000_000, 10_000_000, 1_200_000),
+                    smd_pad(1, NetId(0), LayerId(0), 12_000_000, 10_000_000, 400_000),
+                    smd_pad(2, NetId(1), LayerId(0), 11_000_000, 14_000_000, 400_000),
+                    smd_pad(3, NetId(1), LayerId(0), 13_000_000, 14_000_000, 400_000),
+                    smd_pad(4, NetId(2), LayerId(0), 17_000_000, 17_000_000, 600_000),
+                ],
+            );
+            // Foreign VCC zone on L0; GND zone on L1.
+            b6.zones = vec![
+                make_zone_outline(
+                    NetId(2),
+                    LayerId(0),
+                    1_000_000,
+                    1_000_000,
+                    19_000_000,
+                    19_000_000,
+                ),
+                make_zone_outline(
+                    NetId(0),
+                    LayerId(1),
+                    1_000_000,
+                    1_000_000,
+                    19_000_000,
+                    19_000_000,
+                ),
+            ];
+            let ctx6 = PourContext::new(&b6).unwrap();
+            let blocker_near_pad = Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::nm(11_000_000, 10_400_000),
+                end: Point::nm(13_000_000, 10_400_000),
+                width: Nm(200_000),
+            };
+            let mut tracks6 = vec![blocker_near_pad];
+            let mut vias6 = Vec::new();
+            let mut state6 = ctx6.fill_initial(&b6, &tracks6, &vias6).unwrap();
+            let mut stats6 = RecoveryStats::default();
+            let moved_sig = vec![Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::nm(11_000_000, 14_000_000),
+                end: Point::nm(13_000_000, 14_000_000),
+                width: Nm(200_000),
+            }];
+            let r6 = MockRouter::new(move |_, _, _| {
+                route_out(moved_sig.clone(), Vec::new(), RouteStats::default())
+            });
+            super::recover_tier3_bounded_ripup(
+                &r6,
+                &b6,
+                NetId(0),
+                &ctx6,
+                &mut state6,
+                &mut tracks6,
+                &mut vias6,
+                &FxHashSet::default(),
+                &FxHashSet::default(),
+                &cfg1,
+                &mut stats6,
+            )
+            .unwrap();
+            assert!(stats6.modified);
+            assert_eq!(stats6.fill_calls, 2);
+            assert_eq!(
+                missing_pad_connections(&b6, NetId(0), &tracks6, &vias6, &state6.result),
+                0
+            );
+            assert_eq!(
+                state6.result,
+                crate::fill_zones(&b6, &tracks6, &vias6).unwrap()
+            );
+        }
     }
 }

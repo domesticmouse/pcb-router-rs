@@ -268,6 +268,43 @@ pub fn union_shapes(a: &IntShapes<i64>, b: &IntShapes<i64>) -> IntShapes<i64> {
     overlay.overlay(OverlayRule::Union, FillRule::NonZero)
 }
 
+/// Batch boolean union of multiple normalized `IntShapes<i64>` sets in a single `i_overlay`
+/// sweep (`OverlayRule::Subject` / `FillRule::NonZero`).
+pub(crate) fn union_all_shapes(shapes: &[IntShapes<i64>]) -> IntShapes<i64> {
+    let mut first_non_empty: Option<&IntShapes<i64>> = None;
+    let mut non_empty_count = 0usize;
+    let mut cap = 0usize;
+    for s in shapes {
+        if s.is_empty() {
+            continue;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(s);
+        }
+        non_empty_count += 1;
+        for shape in s {
+            for contour in shape {
+                cap = cap.saturating_add(contour.len());
+            }
+        }
+    }
+    if non_empty_count == 0 {
+        return Vec::new();
+    }
+    if non_empty_count == 1 {
+        return first_non_empty.unwrap().clone();
+    }
+    let mut overlay = Overlay::new_custom(cap, overlay_options(), Default::default());
+    for s in shapes {
+        for shape in s {
+            for contour in shape {
+                overlay.add_contour(contour, ShapeType::Subject);
+            }
+        }
+    }
+    overlay.overlay(OverlayRule::Subject, FillRule::NonZero)
+}
+
 /// Boolean union of an `IntShapes<i64>` set and a list of CCW contours.
 pub fn union_shapes_and_contours(
     subj: &IntShapes<i64>,
@@ -465,6 +502,9 @@ pub fn intersect_shapes(a: &IntShapes<i64>, b: &IntShapes<i64>) -> IntShapes<i64
 }
 
 /// Boolean difference `subj \ clip` of two `IntShapes<i64>` sets.
+///
+/// Uses exact inclusive AABB pre-filtering so subject shapes disjoint from every clip shape
+/// pass through untouched without entering the sweep.
 pub fn difference_shapes(subj: &IntShapes<i64>, clip: &IntShapes<i64>) -> IntShapes<i64> {
     if subj.is_empty() {
         return Vec::new();
@@ -472,9 +512,74 @@ pub fn difference_shapes(subj: &IntShapes<i64>, clip: &IntShapes<i64>) -> IntSha
     if clip.is_empty() {
         return subj.clone();
     }
-    let mut overlay =
-        Overlay::from_subj_and_clip_custom(subj, clip, overlay_options(), Default::default());
-    overlay.overlay(OverlayRule::Difference, FillRule::NonZero)
+
+    let mut clip_bboxes: Vec<(&IntShape<i64>, IntBbox)> = Vec::with_capacity(clip.len());
+    let mut clip_bb: Option<IntBbox> = None;
+    for shape in clip {
+        if let Some(bb) = IntBbox::from_shape(shape) {
+            clip_bb = Some(match clip_bb {
+                Some(cur) => cur.union(bb),
+                None => bb,
+            });
+            clip_bboxes.push((shape, bb));
+        }
+    }
+    let Some(clip_bb) = clip_bb else {
+        return subj.clone();
+    };
+
+    let mut untouched: IntShapes<i64> = Vec::new();
+    let mut active_subj: Vec<&IntShape<i64>> = Vec::new();
+    let mut active_subj_bb: Option<IntBbox> = None;
+    let mut cap = 0usize;
+
+    for shape in subj {
+        let Some(sbb) = IntBbox::from_shape(shape) else {
+            continue;
+        };
+        let hits_any_clip =
+            sbb.intersects(clip_bb) && clip_bboxes.iter().any(|&(_, cbb)| sbb.intersects(cbb));
+        if !hits_any_clip {
+            untouched.push(shape.clone());
+        } else {
+            active_subj.push(shape);
+            active_subj_bb = Some(match active_subj_bb {
+                Some(cur) => cur.union(sbb),
+                None => sbb,
+            });
+            for c in shape {
+                cap = cap.saturating_add(c.len());
+            }
+        }
+    }
+    let Some(active_subj_bb) = active_subj_bb else {
+        return untouched;
+    };
+
+    let mut active_clips: Vec<&IntShape<i64>> = Vec::new();
+    for &(shape, cbb) in &clip_bboxes {
+        if cbb.intersects(active_subj_bb) {
+            active_clips.push(shape);
+            for c in shape {
+                cap = cap.saturating_add(c.len());
+            }
+        }
+    }
+
+    let mut overlay = Overlay::new_custom(cap, overlay_options(), Default::default());
+    for shape in active_subj {
+        for c in shape {
+            overlay.add_contour(c, ShapeType::Subject);
+        }
+    }
+    for shape in active_clips {
+        for c in shape {
+            overlay.add_contour(c, ShapeType::Clip);
+        }
+    }
+    let mut out = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
+    out.extend(untouched);
+    out
 }
 
 /// Boolean difference `subj \ union(clip_contours)` in a single sweep.
@@ -1826,5 +1931,73 @@ mod tests {
             .map(|p| p.area_nm2())
             .sum();
         assert_eq!(diff_none_area, 1_000 * 1_000);
+    }
+
+    #[test]
+    fn difference_shapes_aabb_culling_and_union_all_shapes_equivalence() {
+        let mk_sq = |x0: i64, y0: i64, x1: i64, y1: i64| -> IntContour<i64> {
+            vec![
+                IntPoint::new(x0, y0),
+                IntPoint::new(x1, y0),
+                IntPoint::new(x1, y1),
+                IntPoint::new(x0, y1),
+            ]
+        };
+
+        // 1. difference_shapes: empty subject / empty clip / wholly disjoint clip / partial overlap.
+        let s_left = vec![mk_sq(0, 0, 2_000, 2_000)];
+        let s_right = vec![mk_sq(10_000, 0, 12_000, 2_000)];
+        let subj = vec![s_left.clone(), s_right.clone()];
+        let clip_overlap = vec![vec![mk_sq(1_000, 0, 2_000, 2_000)]];
+        let clip_far = vec![vec![mk_sq(50_000, 50_000, 51_000, 51_000)]];
+
+        assert!(difference_shapes(&Vec::new(), &clip_overlap).is_empty());
+        assert_eq!(difference_shapes(&subj, &Vec::new()), subj);
+        assert_eq!(difference_shapes(&subj, &clip_far), subj);
+
+        // Mixed overlapping + untouched shapes: untouched `s_right` preserved verbatim, `s_left` cut in half.
+        let clip_mixed = vec![clip_overlap[0].clone(), clip_far[0].clone()];
+        let diff_mixed = difference_shapes(&subj, &clip_mixed);
+        let diff_area: u128 = int_shapes_to_filled_polygons(&diff_mixed)
+            .iter()
+            .map(|p| p.area_nm2())
+            .sum();
+        assert_eq!(diff_area, 1_000 * 2_000 + 2_000 * 2_000);
+        assert!(
+            diff_mixed.contains(&s_right),
+            "disjoint subject shape must be forwarded untouched"
+        );
+
+        // 2. union_all_shapes: 0, 1, and multiple overlapping/hole-bearing shapes match iterative union_shapes.
+        assert!(union_all_shapes(&[]).is_empty());
+        assert_eq!(
+            union_all_shapes(&[vec![s_left.clone()]]),
+            vec![s_left.clone()]
+        );
+
+        let hole_cw = vec![
+            IntPoint::new(500, 500),
+            IntPoint::new(500, 1_500),
+            IntPoint::new(1_500, 1_500),
+            IntPoint::new(1_500, 500),
+        ];
+        let shape_with_hole = vec![vec![mk_sq(0, 0, 4_000, 4_000), hole_cw]];
+        let shape_overlap = vec![vec![mk_sq(3_000, 0, 6_000, 4_000)]];
+        let shape_disjoint = vec![vec![mk_sq(10_000, 0, 12_000, 2_000)]];
+
+        let inputs = vec![
+            shape_with_hole.clone(),
+            shape_overlap.clone(),
+            shape_disjoint.clone(),
+        ];
+        let batched = union_all_shapes(&inputs);
+        let mut iterative = union_shapes(&shape_with_hole, &shape_overlap);
+        iterative = union_shapes(&iterative, &shape_disjoint);
+
+        let batched_polys = int_shapes_to_filled_polygons(&batched);
+        let iterative_polys = int_shapes_to_filled_polygons(&iterative);
+        assert_eq!(batched_polys, iterative_polys);
+        let total_area: u128 = batched_polys.iter().map(|p| p.area_nm2()).sum();
+        assert_eq!(total_area, 6_000 * 4_000 - 1_000 * 1_000 + 2_000 * 2_000);
     }
 }

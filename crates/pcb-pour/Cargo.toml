@@ -9,6 +9,7 @@ description = "Exact-integer copper pour filler for pcb-router-rs"
 [dependencies]
 pcb-core = { path = "../pcb-core" }
 i_overlay = { workspace = true }
+rayon = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
