@@ -35,6 +35,14 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "gpui-kit": {
+      "commit": "10a5cc3f2794878997426825764b2b044ca16476",
+      "computedHash": "e9238116d6b19e7fc8aa45875ef8bde091de9a96f97c2c118ac442d20b8d3b6c",
+      "ref": "main",
+      "skillPath": "packs/gpui/gpui-kit/SKILL.md",
+      "source": "domesticmouse/skills",
+      "sourceType": "github"
+    },
     "grill-me": {
       "commit": "688f28b1fffc493a91d0d92f4a41ec1a8a853194",
       "computedHash": "ab1acb9fbd9eaee03da254abb8a8de228d1e7a07475fe959da4a5eefa34ea4b9",
