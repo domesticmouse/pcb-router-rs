@@ -18,6 +18,8 @@
 
 /// Hybrid C2 continuous strictly-octilinear A\* search and reusable [`AstarScratch`].
 pub mod astar;
+#[doc(hidden)]
+pub mod bench_support;
 /// Decoupled PathFinder negotiated congestion, sparse history map, and exact conflict detection.
 pub mod congestion;
 /// Stateless `Send + Sync` [`ShapeRouter`] and [`ShapeConfig`].
