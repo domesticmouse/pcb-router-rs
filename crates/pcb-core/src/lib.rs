@@ -35,6 +35,6 @@ pub use seed::{
 };
 pub use solution::{
     DebugLayer, DebugOverlay, DebugPrimitive, FilledPolygon, FilledZone, FilledZoneKind,
-    RouteOutput, RouteStats, RoutingSolution, Track, Via,
+    PhaseTiming, RouteOutput, RouteStats, RoutingSolution, Track, Via,
 };
 pub use units::Nm;

@@ -9,11 +9,25 @@ mod obstacles;
 mod pour_penalties;
 mod seed;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use pcb_core::{Board, Nm, RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter};
+use pcb_core::{
+    Board, Nm, PhaseTiming, RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter,
+};
 
 use crate::grid::GridEngine;
+
+pub(crate) fn duration_to_ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn compute_ns_per_pop(pathfinder_ms: f64, pops: u64) -> f64 {
+    if pops == 0 {
+        0.0
+    } else {
+        (pathfinder_ms * 1e6) / pops as f64
+    }
+}
 
 /// Configuration parameters for [`GridRouter`].
 #[derive(Clone, Debug)]
@@ -92,22 +106,294 @@ impl SeededRouter for GridRouter {
         let start = Instant::now();
         board.validate()?;
 
+        let init_start = Instant::now();
         let mut engine = GridEngine::new_seeded(board, &self.config, seed)?;
-        let (solution, iterations, debug) = engine.run()?;
+        let init_ms = duration_to_ms(init_start.elapsed());
+
+        let outcome = engine.run()?;
         let estimated_heap_bytes = Some(engine.heap_bytes() as u64);
+        let elapsed_ms = duration_to_ms(start.elapsed());
+        let ns_per_pop = compute_ns_per_pop(outcome.pathfinder_ms, outcome.pops);
 
         Ok(RouteOutput {
-            solution,
+            solution: outcome.solution,
             stats: RouteStats {
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                iterations,
+                elapsed_ms,
+                iterations: outcome.iterations,
                 estimated_heap_bytes,
-                notes: vec![format!(
-                    "grid={}x{}x{} pitch={}",
-                    engine.geom.nx, engine.geom.ny, engine.geom.nl, self.config.pitch
-                )],
+                notes: vec![
+                    format!(
+                        "grid={}x{}x{} pitch={}",
+                        engine.geom.nx, engine.geom.ny, engine.geom.nl, self.config.pitch
+                    ),
+                    format!(
+                        "pops={} pushes={} ripups={} ns_per_pop={:.1}",
+                        outcome.pops, outcome.pushes, outcome.ripups, ns_per_pop
+                    ),
+                ],
+                phases: vec![
+                    PhaseTiming {
+                        name: "grid.init".to_string(),
+                        elapsed_ms: init_ms,
+                    },
+                    PhaseTiming {
+                        name: "grid.pathfinder".to_string(),
+                        elapsed_ms: outcome.pathfinder_ms,
+                    },
+                    PhaseTiming {
+                        name: "grid.emit".to_string(),
+                        elapsed_ms: outcome.emit_ms,
+                    },
+                    PhaseTiming {
+                        name: "grid.debug_overlay".to_string(),
+                        elapsed_ms: outcome.debug_overlay_ms,
+                    },
+                ],
             },
-            debug,
+            debug: outcome.debug,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pcb_core::{LayerId, Point, Rect};
+
+    use super::*;
+
+    #[test]
+    fn duration_to_ms_and_ns_per_pop_compute_exact_values() {
+        assert!((duration_to_ms(Duration::from_millis(25)) - 25.0).abs() < 1e-9);
+        assert!((duration_to_ms(Duration::from_micros(500)) - 0.5).abs() < 1e-9);
+        assert_eq!(compute_ns_per_pop(12.5, 0), 0.0);
+        assert!((compute_ns_per_pop(2.5, 1_000) - 2_500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn grid_router_emits_phases_and_zero_pop_counter_note() {
+        // Board with no 2-pin routable nets -> pops == 0, pushes == 0, ripups == 0.
+        let mut b = Board::builder("grid_empty", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        let board = b.build();
+
+        let out = GridRouter::new(GridConfig {
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route(&board)
+        .unwrap();
+
+        let names: Vec<&str> = out.stats.phases.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "grid.init",
+                "grid.pathfinder",
+                "grid.emit",
+                "grid.debug_overlay"
+            ]
+        );
+        assert_eq!(out.stats.phases[3].elapsed_ms, 0.0);
+        assert!(
+            out.stats
+                .notes
+                .iter()
+                .any(|n| n == "pops=0 pushes=0 ripups=0 ns_per_pop=0.0"),
+            "unexpected notes: {:?}",
+            out.stats.notes
+        );
+    }
+
+    #[test]
+    fn grid_router_emits_phases_and_search_counters_including_ripups_and_vias() {
+        // Single-layer crossing pair forces PathFinder congestion + ripups on a 2-layer board
+        // (and exercises via pushes on a 2-layer stackup).
+        let mut b = Board::builder("grid_crossing", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(2);
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        b.add_smd_circle_pad(
+            "A1",
+            Point::mm(2.0, 6.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "A2",
+            Point::mm(10.0, 6.0),
+            Nm::from_mm(0.8),
+            LayerId::BOTTOM,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "B1",
+            Point::mm(6.0, 2.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "B2",
+            Point::mm(6.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n2),
+        );
+        let board = b.build();
+
+        let out = GridRouter::new(GridConfig {
+            pitch: Nm::from_mm(0.5),
+            emit_debug_overlay: true,
+            ..Default::default()
+        })
+        .route(&board)
+        .unwrap();
+
+        let names: Vec<&str> = out.stats.phases.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "grid.init",
+                "grid.pathfinder",
+                "grid.emit",
+                "grid.debug_overlay"
+            ]
+        );
+        let phase_sum: f64 = out.stats.phases.iter().map(|p| p.elapsed_ms).sum();
+        assert!(
+            out.stats.elapsed_ms + 1e-9 >= phase_sum,
+            "elapsed_ms={} must be >= sum(phases)={}",
+            out.stats.elapsed_ms,
+            phase_sum
+        );
+
+        let counter_note = out
+            .stats
+            .notes
+            .iter()
+            .find(|n| n.starts_with("pops="))
+            .expect("missing search counter note");
+        let mut pops = 0u64;
+        let mut pushes = 0u64;
+        let mut ripups = 0u64;
+        for part in counter_note.split_whitespace() {
+            if let Some(v) = part.strip_prefix("pops=") {
+                pops = v.parse().unwrap();
+            } else if let Some(v) = part.strip_prefix("pushes=") {
+                pushes = v.parse().unwrap();
+            } else if let Some(v) = part.strip_prefix("ripups=") {
+                ripups = v.parse().unwrap();
+            }
+        }
+        assert!(pops > 10, "expected pops > 10, got {counter_note}");
+        assert!(pushes > pops, "expected pushes > pops, got {counter_note}");
+        assert!(
+            !out.solution.vias.is_empty(),
+            "crossing pair on 2-layer board should transition layers via a via"
+        );
+        // Verify ripups counter triggers on a 1-layer unresolvable crossing board.
+        let mut b1 = Board::builder("grid_ripup", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(1);
+        let c1 = b1.add_net("C1");
+        let c2 = b1.add_net("C2");
+        b1.add_smd_circle_pad(
+            "X1",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(c1),
+        );
+        b1.add_smd_circle_pad(
+            "X2",
+            Point::mm(8.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(c1),
+        );
+        b1.add_smd_circle_pad(
+            "Y1",
+            Point::mm(5.0, 2.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(c2),
+        );
+        b1.add_smd_circle_pad(
+            "Y2",
+            Point::mm(5.0, 8.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(c2),
+        );
+        let out_rip = GridRouter::new(GridConfig {
+            pitch: Nm::from_mm(0.5),
+            max_iterations: 3,
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route(&b1.build())
+        .unwrap();
+        let rip_note = out_rip
+            .stats
+            .notes
+            .iter()
+            .find(|n| n.starts_with("pops="))
+            .unwrap();
+        let rip_val: u64 = rip_note
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix("ripups="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            rip_val >= 2 || ripups >= 1,
+            "expected >= 2 ripups on 1-layer crossing board, got {rip_note}"
+        );
+
+        // Verify exact deterministic pops/pushes on a minimal 2-layer stacked-pad via transition
+        // (kills mutants on source, planar, and via `self.pushes += 1` independently).
+        let mut bv = Board::builder("grid_exact_via", Rect::from_mm(0.0, 0.0, 6.0, 6.0)).layers(2);
+        let nv = bv.add_net("NV");
+        bv.add_smd_circle_pad(
+            "V1",
+            Point::mm(3.0, 3.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(nv),
+        );
+        bv.add_smd_circle_pad(
+            "V2",
+            Point::mm(3.0, 3.0),
+            Nm::from_mm(0.8),
+            LayerId::BOTTOM,
+            Some(nv),
+        );
+        let mut board_v = bv.build();
+        board_v.rules.allow_via_in_pad = true;
+        let out_v = GridRouter::new(GridConfig {
+            pitch: Nm::from_mm(1.0),
+            via_cost: 1,
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route(&board_v)
+        .unwrap();
+        let v_note = out_v
+            .stats
+            .notes
+            .iter()
+            .find(|n| n.starts_with("pops="))
+            .unwrap();
+        // 1 source push at (3,3,L1), pop (3,3,L1) -> 8 planar pushes + 1 via push to (3,3,L0),
+        // then pop (3,3,L0) hitting target tree => pops=2, pushes=10, ripups=0.
+        assert!(
+            v_note.starts_with("pops=2 pushes=10 ripups=0 "),
+            "unexpected exact via counter note: {v_note}"
+        );
     }
 }

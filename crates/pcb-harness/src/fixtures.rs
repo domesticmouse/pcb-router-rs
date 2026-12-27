@@ -730,7 +730,12 @@ pub fn run_kicad_suite<R: Router + ?Sized>(
         }
     }
 
-    let outcomes = crate::map_suite(fixtures, cfg.jobs, |f| run_kicad_fixture(router, f, cfg));
+    let outcomes = crate::map_suite_lpt(
+        fixtures,
+        cfg.jobs,
+        |f| f.board.pads.len() * f.board.layers.len() * (1 + f.board.zones.len()),
+        |f| run_kicad_fixture(router, f, cfg),
+    );
     FixtureSuiteReport {
         router_name,
         outcomes,

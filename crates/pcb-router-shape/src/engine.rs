@@ -3,14 +3,14 @@
 //! and rip-up-and-reroute (ADR-0015 / #176, #179, #185).
 
 use std::mem::size_of;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, IndexedPlaneTrunk, LayerRole, NetId, Nm, Pad,
-    Point, Rect, RouteError, RouteOutput, RouteSeed, RouteStats, Router, RoutingSolution,
-    SeededComponent, SeededRouter, Segment, Track, Via, build_net_components, resolve_layer_index,
-    resolve_via_span_indices,
+    PhaseTiming, Point, Rect, RouteError, RouteOutput, RouteSeed, RouteStats, Router,
+    RoutingSolution, SeededComponent, SeededRouter, Segment, Track, Via, build_net_components,
+    resolve_layer_index, resolve_via_span_indices,
 };
 use rustc_hash::FxHashSet;
 
@@ -160,18 +160,23 @@ impl SeededRouter for ShapeRouter {
         board.validate()?;
         seed.validate_layers(board)?;
 
+        let init_start = Instant::now();
         let mut engine = ShapeEngine::new(board, &self.config, seed)?;
+        let init_ms = duration_to_ms(init_start.elapsed());
+
         let outcome = engine.run_pathfinder(seed)?;
         let peak_heap = engine.peak_heap_bytes();
         let c = engine.counters;
 
-        let (elapsed_ms, ns_per_pop) = route_timing_metrics(start.elapsed(), c.pops);
-
-        let debug = if self.config.emit_debug_overlay {
-            engine.build_debug_overlay(&outcome.final_conflicts)
+        let (debug, debug_overlay_ms) = if self.config.emit_debug_overlay {
+            let dbg_start = Instant::now();
+            let overlay = engine.build_debug_overlay(&outcome.final_conflicts);
+            (overlay, duration_to_ms(dbg_start.elapsed()))
         } else {
-            DebugOverlay::default()
+            (DebugOverlay::default(), 0.0)
         };
+
+        let (elapsed_ms, ns_per_pop) = route_timing_metrics(start.elapsed(), c.pops);
 
         Ok(RouteOutput {
             solution: outcome.solution,
@@ -192,6 +197,24 @@ impl SeededRouter for ShapeRouter {
                     ns_per_pop,
                     peak_heap,
                 )],
+                phases: vec![
+                    PhaseTiming {
+                        name: "shape.init".to_string(),
+                        elapsed_ms: init_ms,
+                    },
+                    PhaseTiming {
+                        name: "shape.pathfinder".to_string(),
+                        elapsed_ms: outcome.pathfinder_ms,
+                    },
+                    PhaseTiming {
+                        name: "shape.post_opt".to_string(),
+                        elapsed_ms: outcome.post_opt_ms,
+                    },
+                    PhaseTiming {
+                        name: "shape.debug_overlay".to_string(),
+                        elapsed_ms: debug_overlay_ms,
+                    },
+                ],
             },
             debug,
         })
@@ -275,6 +298,8 @@ struct PathFinderOutcome {
     iterations: u32,
     final_conflicts: ConflictReport,
     final_unrouted: usize,
+    pathfinder_ms: f64,
+    post_opt_ms: f64,
 }
 
 struct IndexedTrunkAccel<'a> {
@@ -575,12 +600,15 @@ impl<'a> ShapeEngine<'a> {
     }
 
     fn run_pathfinder(&mut self, seed: &RouteSeed) -> Result<PathFinderOutcome, RouteError> {
+        let pf_start = Instant::now();
         if self.routable_layers.is_empty() {
             return Ok(PathFinderOutcome {
                 solution: self.locked_solution(),
                 iterations: 0,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
+                pathfinder_ms: duration_to_ms(pf_start.elapsed()),
+                post_opt_ms: 0.0,
             });
         }
 
@@ -594,6 +622,8 @@ impl<'a> ShapeEngine<'a> {
                 iterations: 0,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
+                pathfinder_ms: duration_to_ms(pf_start.elapsed()),
+                post_opt_ms: 0.0,
             });
         }
 
@@ -689,6 +719,8 @@ impl<'a> ShapeEngine<'a> {
                 iterations: 0,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
+                pathfinder_ms: duration_to_ms(pf_start.elapsed()),
+                post_opt_ms: 0.0,
             });
         }
 
@@ -859,6 +891,8 @@ impl<'a> ShapeEngine<'a> {
                 iterations: iterations_run,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
+                pathfinder_ms: duration_to_ms(pf_start.elapsed()),
+                post_opt_ms: 0.0,
             });
         };
 
@@ -873,9 +907,11 @@ impl<'a> ShapeEngine<'a> {
                 snap.unrouted_connections,
             );
         }
+        let pathfinder_ms = duration_to_ms(pf_start.elapsed());
 
         // Run single-pass post-routing optimization once after PathFinder finishes, in
         // deterministic ascending `NetId` order (ADR-0015 / #178, #187).
+        let post_opt_start = Instant::now();
         self.run_post_optimization(&mut net_states, &best_snap.conflicts);
         let post_route_bytes = total_route_heap_bytes(&net_states, None);
         self.sample_heap(post_route_bytes);
@@ -907,6 +943,7 @@ impl<'a> ShapeEngine<'a> {
             &verbatim_tracks,
             &mut all_vias,
         );
+        let post_opt_ms = duration_to_ms(post_opt_start.elapsed());
 
         Ok(PathFinderOutcome {
             solution: RoutingSolution {
@@ -917,6 +954,8 @@ impl<'a> ShapeEngine<'a> {
             iterations: iterations_run,
             final_conflicts: best_snap.conflicts,
             final_unrouted: best_snap.unrouted_connections,
+            pathfinder_ms,
+            post_opt_ms,
         })
     }
 
@@ -1903,8 +1942,12 @@ fn all_escapes(set: &PadEscapeSet) -> Vec<PadEscape> {
         .collect()
 }
 
-fn route_timing_metrics(elapsed: std::time::Duration, pops: u64) -> (f64, f64) {
-    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+fn duration_to_ms(elapsed: Duration) -> f64 {
+    elapsed.as_secs_f64() * 1000.0
+}
+
+fn route_timing_metrics(elapsed: Duration, pops: u64) -> (f64, f64) {
+    let elapsed_ms = duration_to_ms(elapsed);
     let ns_per_pop = if pops > 0 {
         (elapsed.as_nanos() as f64) / (pops as f64)
     } else {
@@ -5038,5 +5081,126 @@ mod slice6_engine_tests {
             circle_count > 0,
             "expected walkaround waypoint Circle primitives"
         );
+    }
+
+    #[test]
+    fn shape_router_emits_structured_phases_for_normal_and_early_return_paths() {
+        // 1. Normal routed board with emit_debug_overlay = true vs false.
+        let mut b = Board::builder("shape_phases", Rect::from_mm(0.0, 0.0, 20.0, 12.0));
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(3.0, 6.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(17.0, 6.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        let board = b.build();
+
+        let out_on = ShapeRouter::new().route(&board).unwrap();
+        let names: Vec<&str> = out_on
+            .stats
+            .phases
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "shape.init",
+                "shape.pathfinder",
+                "shape.post_opt",
+                "shape.debug_overlay"
+            ]
+        );
+        let phase_sum: f64 = out_on.stats.phases.iter().map(|p| p.elapsed_ms).sum();
+        assert!(
+            out_on.stats.elapsed_ms + 1e-9 >= phase_sum,
+            "elapsed_ms={} must be >= sum(phases)={}",
+            out_on.stats.elapsed_ms,
+            phase_sum
+        );
+
+        let out_off = ShapeRouter::with_config(ShapeConfig {
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route(&board)
+        .unwrap();
+        assert_eq!(out_off.stats.phases.len(), 4);
+        assert_eq!(out_off.stats.phases[3].name, "shape.debug_overlay");
+        assert_eq!(out_off.stats.phases[3].elapsed_ms, 0.0);
+
+        // 2. Early return (empty base_net_order via skip_nets): post_opt == 0.0.
+        let seed_skip = RouteSeed {
+            skip_nets: vec![n1],
+            ..Default::default()
+        };
+        let out_skip = ShapeRouter::new().route_seeded(&board, &seed_skip).unwrap();
+        assert_eq!(
+            out_skip
+                .stats
+                .phases
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "shape.init",
+                "shape.pathfinder",
+                "shape.post_opt",
+                "shape.debug_overlay"
+            ]
+        );
+        assert_eq!(out_skip.stats.phases[2].elapsed_ms, 0.0);
+
+        // 3. Early return (no routable layers): post_opt == 0.0.
+        let mut b_pwr =
+            Board::builder("power_only", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).custom_layers(vec![
+                pcb_core::Layer::with_role(LayerId::TOP, "In1.Cu", LayerRole::Power),
+            ]);
+        let np = b_pwr.add_net("NP");
+        b_pwr.add_smd_circle_pad(
+            "A",
+            Point::mm(2.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(np),
+        );
+        b_pwr.add_smd_circle_pad(
+            "B",
+            Point::mm(8.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(np),
+        );
+        let out_pwr = ShapeRouter::new().route(&b_pwr.build()).unwrap();
+        assert_eq!(out_pwr.stats.phases[2].elapsed_ms, 0.0);
+
+        // 4. Early return (net_states.is_empty because touching pads form 1 component): post_opt == 0.0.
+        let mut b_touch = Board::builder("touching", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let nt = b_touch.add_net("NT");
+        b_touch.add_smd_circle_pad(
+            "T1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(nt),
+        );
+        b_touch.add_smd_circle_pad(
+            "T2",
+            Point::mm(5.4, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(nt),
+        );
+        let out_touch = ShapeRouter::new().route(&b_touch.build()).unwrap();
+        assert_eq!(out_touch.stats.phases[2].elapsed_ms, 0.0);
     }
 }

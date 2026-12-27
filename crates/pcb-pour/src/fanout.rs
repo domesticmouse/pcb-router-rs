@@ -80,6 +80,8 @@ pub(crate) struct PlaneFanoutOutput {
     pub(crate) shared_count: usize,
     /// Number of qualifying SMD pads that could not be fanned out (handed off to signal routing).
     pub(crate) unfanned_count: usize,
+    /// Number of `fill_candidate_zones` (`i_overlay`) passes executed during Stage 0 fanout.
+    pub(crate) fill_calls: u32,
 }
 
 fn layer_role(board: &Board, layer_id: LayerId) -> LayerRole {
@@ -315,7 +317,10 @@ pub(crate) fn run_plane_fanout(
     //    precedence, without dead-copper pruning.
     let pre_candidates = fill_candidate_zones(board, &[], &[])?;
     if pre_candidates.is_empty() {
-        return Ok(PlaneFanoutOutput::default());
+        return Ok(PlaneFanoutOutput {
+            fill_calls: 1,
+            ..PlaneFanoutOutput::default()
+        });
     }
 
     // Group zone outlines per layer sorted by `(Reverse(priority), zone_index)`.
@@ -520,7 +525,10 @@ pub(crate) fn run_plane_fanout(
         )
         .0;
 
-    let mut out = PlaneFanoutOutput::default();
+    let mut out = PlaneFanoutOutput {
+        fill_calls: 1,
+        ..PlaneFanoutOutput::default()
+    };
     let mut nearby_pads: Vec<&Pad> = Vec::new();
     let mut nearby_keepouts: Vec<&Keepout> = Vec::new();
 
@@ -716,6 +724,7 @@ pub(crate) fn run_plane_fanout(
         let trunk_candidates = if out.tracks.is_empty() && out.vias.is_empty() {
             pre_candidates
         } else {
+            out.fill_calls += 1;
             fill_candidate_zones(board, &out.tracks, &out.vias)?
         };
         for cand in trunk_candidates {
@@ -2275,5 +2284,59 @@ mod tests {
             res.vias[0].net, wide,
             "wider equal-priority net must claim the contested fanout via before narrower net"
         );
+        assert_eq!(
+            res.fill_calls, 2,
+            "inner Power layer with placed fanout via must execute 2 fill_candidate_zones passes"
+        );
+    }
+
+    #[test]
+    fn fanout_fill_calls_counts_zero_one_and_two_passes() {
+        // 0 passes: 2-layer board has no inner layers.
+        let mut b0 = Board::builder("two_layer_no_inner", Rect::from_mm(0.0, 0.0, 16.0, 12.0));
+        let gnd0 = b0.add_net("GND");
+        b0.add_zone(
+            gnd0,
+            LayerId::BOTTOM,
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 15.0, 11.0)),
+            Nm::from_um(250),
+        );
+        let res0 = run_plane_fanout(&b0.build(), &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res0.fill_calls, 0);
+
+        // 1 pass: 4-layer board with inner Power zone, no qualifying SMD pads -> reuses pre_candidates.
+        let mut b1 = Board::builder("inner_no_smd", Rect::from_mm(0.0, 0.0, 16.0, 12.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let gnd1 = b1.add_net("GND");
+        b1.add_tht_pad(
+            "G1",
+            Point::mm(8.0, 6.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd1),
+        );
+        b1.add_zone(
+            gnd1,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 15.0, 11.0)),
+            Nm::from_um(250),
+        );
+        let res1 = run_plane_fanout(&b1.build(), &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res1.fill_calls, 1);
+
+        // 1 pass (early empty pre_candidates): inner zone shrunk smaller than min_thickness.
+        let mut b_empty = Board::builder("inner_empty_cand", Rect::from_mm(0.0, 0.0, 16.0, 12.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let gnd_e = b_empty.add_net("GND");
+        let mut tiny = ZoneOutline::new(
+            gnd_e,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.05, 0.05, 0.15, 0.15)),
+            Nm::from_um(250),
+        );
+        tiny.min_thickness = Nm::from_mm(1.0);
+        b_empty.add_zone_outline(tiny);
+        let res_empty = run_plane_fanout(&b_empty.build(), &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res_empty.fill_calls, 1);
     }
 }

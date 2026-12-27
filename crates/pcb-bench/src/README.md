@@ -8,7 +8,8 @@ Binary source for `pcb-bench`, which runs registered routing engines against syn
 - `[main.rs:CliArgs]` — `pub(crate) struct CliArgs` (Clap `Parser`, command `pcb-bench`) supporting flags `[main.rs:--out]` (default `target/pcb-pages`), `[main.rs:--fixtures]`, `[main.rs:--no-fixtures]`, `[main.rs:--fixture]` (repeatable), `[main.rs:--engine]` (repeatable), `[main.rs:--no-scenarios]`, `[main.rs:--no-svg]`, `[main.rs:--no-pour]`, `[main.rs:--emi-stitch]`, `[main.rs:--pour-config]`, `[main.rs:--commit]` (env `GITHUB_SHA`), `[main.rs:--ref]` (env `GITHUB_REF_NAME`), `[main.rs:--repo]` (env `GITHUB_REPOSITORY`), `[main.rs:--strict]`, `[main.rs:--jobs]` / `[main.rs:-j]` (default `1`), and `[main.rs:--serial]`.
 - `[main.rs:EngineRun]` — `pub(crate) struct EngineRun` (`slug`, `tagline`, `is_baseline`, `report`, `fixture_report`) with `[main.rs:EngineRun::totals]` and `[main.rs:EngineRun::peak_heap_bytes]`.
 - `[main.rs:EngineTotals]` — `pub(crate) struct EngineTotals` aggregating `passed`, `total`, `total_wirelength_mm`, `total_vias`, `total_drc_violations`, `total_elapsed_ms`, and `total_drc_elapsed_ms`.
-- `[main.rs:render_metrics_json]` — Serializes `metrics.json` from `[main.rs:MetricsReport]`, `[main.rs:MetricsScenario]`, `[main.rs:MetricsEngine]`, `[main.rs:MetricsWidthFidelity]`, `[main.rs:MetricsScenarioOutcome]`, `[main.rs:MetricsKicadFixture]`, `[main.rs:MetricsKicadReference]`, and `[main.rs:MetricsKicadResult]`.
+- `[main.rs:render_metrics_json]` — Serializes `metrics.json` from `[main.rs:MetricsReport]`, `[main.rs:MetricsScenario]`, `[main.rs:MetricsEngine]`, `[main.rs:MetricsWidthFidelity]`, `[main.rs:MetricsPhaseTiming]`, `[main.rs:MetricsScenarioOutcome]` (including `phases`), `[main.rs:MetricsKicadFixture]`, `[main.rs:MetricsKicadReference]`, and `[main.rs:MetricsKicadResult]` (including `phases`).
+- `scripts/compare_bench_baseline.py` — Standalone Python 3 stdlib CLI comparing candidate vs. locked baseline `metrics.json` per `(fixture_id, engine)` pair, printing total and `pcb-pour` stage speedups plus per-phase `elapsed_ms` deltas, and gating on DRC cleanliness (`expect_pass == true`), errors, `routed_nets`, `budget_violations`, vias, and wirelength (`+0.001 mm` tolerance, or `abs(diff) <= 1e-6` under `--exact`).
 - `[dashboard.rs:render_dashboard_html]` — `pub(crate) fn render_dashboard_html(args: &CliArgs, generated_at: &str, scenarios_list: &[Scenario], kicad_fixtures: &[KicadFixture], runs: &[EngineRun]) -> String` rendering the static HTML dashboard via Askama template `dashboard.html`.
 
 ## Invariants
@@ -41,4 +42,4 @@ Binary source for `pcb-bench`, which runs registered routing engines against syn
 - `[main.rs:write_file]` — Writes `metrics.json`, `index.html`, and empty `.nojekyll` into `[main.rs:--out]`.
 
 ## Verification
-- Run: `cargo test -p pcb-bench`
+- Run: `cargo test -p pcb-bench` (and `cargo test -p pcb-bench --release --test determinism -- --ignored` for full KiCad `1T == 4T` determinism checks; `python3 scripts/compare_bench_baseline.py <baseline/metrics.json> <candidate/metrics.json> [--exact]` for regression gating).
