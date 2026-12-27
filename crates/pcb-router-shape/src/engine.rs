@@ -1879,6 +1879,7 @@ mod tests {
         // Iter-1 cap leaves 1 conflict, 0 ripups, and emits both debug layers.
         let r1 = ShapeRouter::with_config(ShapeConfig {
             max_iterations: 1,
+            max_pops_per_connection: 2_000,
             emit_debug_overlay: true,
             ..Default::default()
         });
@@ -1998,6 +1999,7 @@ mod tests {
         let board2 = b2.build();
         let cfg2 = ShapeConfig {
             max_iterations: 6,
+            max_pops_per_connection: 2_000,
             ..Default::default()
         };
         let mut eng2 = ShapeEngine::new(&board2, &cfg2, &RouteSeed::default()).unwrap();
