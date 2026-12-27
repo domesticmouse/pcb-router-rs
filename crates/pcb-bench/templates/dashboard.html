@@ -186,6 +186,14 @@
     color: #cbd5e1;
     border-bottom: 1px solid var(--border);
   }
+  .card-notes {
+    padding: 5px 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+    word-break: break-word;
+  }
   .svg-btn {
     background: transparent;
     border: none;
@@ -369,6 +377,9 @@
             <span class="badge {{ o.badge_class() }}">{{ o.status_label() }}</span>
           </div>
           <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm · tracks {{ o.tracks }} · vias {{ o.vias }} · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {{ heap }}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}{% if let Some(width) = o.width_note %}{{ width }}{% endif %}</div>
+{%- if !o.notes.is_empty() %}
+          <div class="card-notes">{% for note in o.notes %}{% if !loop.first %}<br/>{% endif %}{{ note }}{% endfor %}</div>
+{%- endif %}
 {%- if let Some(svg) = o.svg_rel %}
           <button type="button" class="svg-btn" data-src="{{ svg }}" data-title="{{ o.engine_name }} :: {{ sc.id }}" aria-label="Zoom {{ o.engine_name }} on {{ sc.id }}">
             <img src="{{ svg }}" alt="{{ o.engine_name }} routing for {{ sc.id }}" loading="lazy"/>
@@ -408,7 +419,7 @@
             <td class="num">{{ fx.layers }}L / {{ fx.nets }}N</td>
             <td><span class="badge {{ fx.reference.badge_class() }}">{{ fx.reference.status_label() }}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ fx.reference.len_1 }}mm · {{ fx.reference.vias }}v{% if fx.reference.zones > 0 %} · {{ fx.reference.zones }}z{% endif %} · {{ fx.reference.drc }} drc · drc {{ fx.reference.drc_ms_1 }}ms</span></td>
 {%- for o in fx.outcomes %}
-            <td><span class="badge {{ o.badge_class }}">{{ o.status_label }}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ o.len_1 }}mm (<span class="{{ o.pct_class }}">{{ o.pct }}</span>) · {{ o.vias }}v ({{ o.via_delta }}) · {{ o.drc }} drc · {{ o.ms_1 }}ms · drc {{ o.drc_ms_1 }}ms{% if let Some(heap) = o.heap %} · {{ heap }}{% endif %}</span></td>
+            <td><span class="badge {{ o.badge_class }}">{{ o.status_label }}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ o.len_1 }}mm (<span class="{{ o.pct_class }}">{{ o.pct }}</span>) · {{ o.vias }}v ({{ o.via_delta }}) · {{ o.drc }} drc · {{ o.ms_1 }}ms · drc {{ o.drc_ms_1 }}ms{% if let Some(heap) = o.heap %} · {% if o.heap_class.is_empty() %}{{ heap }}{% else %}<span class="{{ o.heap_class }}">{{ heap }}</span>{% endif %}{% endif %}</span></td>
 {%- endfor %}
           </tr>
 {%- endfor %}
@@ -449,7 +460,10 @@
             <span>{{ o.engine_name }}</span>
             <span class="badge {{ o.badge_class }}">{{ o.status_label }}</span>
           </div>
-          <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm ({{ o.pct }}) · vias {{ o.vias }} ({{ o.via_delta }}) · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {{ heap }}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}{% if let Some(width) = o.width_note %}{{ width }}{% endif %}</div>
+          <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm ({{ o.pct }}) · vias {{ o.vias }} ({{ o.via_delta }}) · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {% if o.heap_class.is_empty() %}{{ heap }}{% else %}<span class="{{ o.heap_class }}">{{ heap }}</span>{% endif %}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}{% if let Some(width) = o.width_note %}{{ width }}{% endif %}</div>
+{%- if !o.notes.is_empty() %}
+          <div class="card-notes">{% for note in o.notes %}{% if !loop.first %}<br/>{% endif %}{{ note }}{% endfor %}</div>
+{%- endif %}
 {%- if let Some(svg) = o.svg_rel %}
           <button type="button" class="svg-btn" data-src="{{ svg }}" data-title="{{ o.engine_name }} :: {{ fx.id }}" aria-label="Zoom {{ o.engine_name }} on {{ fx.id }}">
             <img src="{{ svg }}" alt="{{ o.engine_name }} routing for {{ fx.id }}" loading="lazy"/>
@@ -457,6 +471,16 @@
 {%- endif %}
 {%- if let Some(drc) = o.drc_details %}
 {% include "partials/drc_details.html" %}
+{%- endif %}
+{%- if !o.budget_violations.is_empty() %}
+          <details class="drc-list" open>
+            <summary>{{ o.budget_violations.len() }} budget violation(s)</summary>
+            <ul>
+{%- for msg in o.budget_violations %}
+              <li>{{ msg }}</li>
+{%- endfor %}
+            </ul>
+          </details>
 {%- endif %}
         </article>
 {%- endfor %}

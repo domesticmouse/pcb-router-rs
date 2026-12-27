@@ -456,6 +456,7 @@ dependencies = [
  "pcb-harness",
  "pcb-pour",
  "pcb-router-grid",
+ "pcb-router-shape",
  "pcb-svg",
  "serde",
  "serde_json",

@@ -15,6 +15,7 @@ pcb-drc = { path = "../pcb-drc" }
 pcb-harness = { path = "../pcb-harness" }
 pcb-pour = { path = "../pcb-pour" }
 pcb-router-grid = { path = "../pcb-router-grid" }
+pcb-router-shape = { path = "../pcb-router-shape" }
 pcb-svg = { path = "../pcb-svg" }
 serde = { workspace = true }
 serde_json = { workspace = true }

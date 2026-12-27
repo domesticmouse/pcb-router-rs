@@ -15,6 +15,7 @@ use pcb_harness::{
 };
 use pcb_pour::{EmiStitchingConfig, PourPipeline, PourPipelineConfig};
 use pcb_router_grid::GridRouter;
+use pcb_router_shape::ShapeRouter;
 use pcb_svg::SvgOptions;
 use serde::Serialize;
 
@@ -67,6 +68,14 @@ pub(crate) struct CliArgs {
     )]
     fixture_filters: Vec<String>,
 
+    /// Run only the specified routing engine(s) (repeatable; defaults to all registered engines).
+    #[arg(
+        long = "engine",
+        value_name = "NAME",
+        value_parser = parse_non_empty_string,
+    )]
+    engine_filters: Vec<String>,
+
     /// Skip built-in synthetic routing scenarios.
     #[arg(long)]
     no_scenarios: bool,
@@ -75,7 +84,7 @@ pub(crate) struct CliArgs {
     #[arg(long)]
     no_svg: bool,
 
-    /// Run the primary router without the copper pour pipeline.
+    /// Run registered routers without the copper pour pipeline.
     #[arg(long, conflicts_with_all = ["emi_stitch", "pour_config"])]
     no_pour: bool,
 
@@ -221,6 +230,20 @@ impl EngineRun {
             total_drc_elapsed_ms: outcomes.iter().map(|o| o.drc_elapsed_ms).sum(),
         }
     }
+
+    pub(crate) fn peak_heap_bytes(&self) -> Option<u64> {
+        self.report
+            .outcomes
+            .iter()
+            .filter_map(|o| o.stats.estimated_heap_bytes)
+            .chain(
+                self.fixture_report
+                    .outcomes
+                    .iter()
+                    .filter_map(|o| o.stats.estimated_heap_bytes),
+            )
+            .max()
+    }
 }
 
 fn detect_git_sha() -> String {
@@ -298,21 +321,71 @@ fn load_pour_config(args: &CliArgs) -> Result<Option<PourPipelineConfig>> {
 }
 
 /// Register every routing engine to benchmark and compare on the evidence site.
-/// Add future crates (e.g. `pcb-router-shape`, `pcb-router-topo`) here.
+/// Add future crates (e.g. `pcb-router-topo`) here.
 fn registered_engines(pour_config: Option<PourPipelineConfig>) -> Vec<RegisteredEngine> {
-    let primary = match pour_config {
-        Some(cfg) => RegisteredEngine {
-            router: Box::new(PourPipeline::with_config(GridRouter::default(), cfg)),
-            tagline: "Multi-layer octilinear A* with PathFinder negotiated congestion, Plane Fanout & copper pour pipeline",
-            is_baseline: false,
-        },
-        None => RegisteredEngine {
-            router: Box::new(GridRouter::default()),
-            tagline: "Multi-layer octilinear A* with PathFinder negotiated congestion & dog-bone via fanout (un-poured)",
-            is_baseline: false,
-        },
-    };
-    vec![primary]
+    match pour_config {
+        Some(cfg) => vec![
+            RegisteredEngine {
+                router: Box::new(PourPipeline::with_config(
+                    GridRouter::default(),
+                    cfg.clone(),
+                )),
+                tagline: "Multi-layer octilinear A* with PathFinder negotiated congestion, Plane Fanout & copper pour pipeline",
+                is_baseline: false,
+            },
+            RegisteredEngine {
+                router: Box::new(PourPipeline::with_config(ShapeRouter::default(), cfg)),
+                tagline: "Gridless Hybrid C2 continuous octilinear A* with PathFinder negotiated congestion, Plane Fanout & copper pour pipeline",
+                is_baseline: false,
+            },
+        ],
+        None => vec![
+            RegisteredEngine {
+                router: Box::new(GridRouter::default()),
+                tagline: "Multi-layer octilinear A* with PathFinder negotiated congestion & dog-bone via fanout (un-poured)",
+                is_baseline: false,
+            },
+            RegisteredEngine {
+                router: Box::new(ShapeRouter::default()),
+                tagline: "Gridless Hybrid C2 continuous octilinear A* with PathFinder negotiated congestion (un-poured)",
+                is_baseline: false,
+            },
+        ],
+    }
+}
+
+/// Filter `engines` according to repeatable `--engine <NAME>` CLI flags.
+///
+/// When `filters` is empty, all registered engines are returned unchanged.
+/// If any requested engine name is not registered, returns a clear error listing
+/// the unknown name(s) and all available registered engine names.
+fn select_engines(
+    engines: Vec<RegisteredEngine>,
+    filters: &[String],
+) -> Result<Vec<RegisteredEngine>> {
+    if filters.is_empty() {
+        return Ok(engines);
+    }
+
+    let available: Vec<&str> = engines.iter().map(|e| e.router.name()).collect();
+    let mut unknown = Vec::new();
+    for name in filters {
+        if !available.contains(&name.as_str()) && !unknown.contains(&name.as_str()) {
+            unknown.push(name.as_str());
+        }
+    }
+    if !unknown.is_empty() {
+        bail!(
+            "unknown --engine value(s): {} (available: {})",
+            unknown.join(", "),
+            available.join(", "),
+        );
+    }
+
+    Ok(engines
+        .into_iter()
+        .filter(|e| filters.iter().any(|f| f == e.router.name()))
+        .collect())
 }
 
 fn round_decimals(value: f64, places: u32) -> f64 {
@@ -355,6 +428,7 @@ struct MetricsEngine<'a> {
     total_drc_violations: usize,
     total_elapsed_ms: f64,
     total_drc_elapsed_ms: f64,
+    peak_heap_bytes: Option<u64>,
     outcomes: Vec<MetricsScenarioOutcome<'a>>,
 }
 
@@ -400,6 +474,7 @@ struct MetricsScenarioOutcome<'a> {
     elapsed_ms: f64,
     drc_elapsed_ms: f64,
     estimated_heap_bytes: Option<u64>,
+    notes: &'a [String],
     svg: Option<String>,
 }
 
@@ -472,6 +547,9 @@ struct MetricsKicadResult<'a> {
     elapsed_ms: f64,
     drc_elapsed_ms: f64,
     estimated_heap_bytes: Option<u64>,
+    max_heap_mib: Option<f64>,
+    budget_violations: &'a [String],
+    notes: &'a [String],
     svg: Option<String>,
     error: Option<&'a str>,
 }
@@ -529,6 +607,7 @@ fn render_metrics_json(
                     elapsed_ms: round_decimals(o.stats.elapsed_ms, 3),
                     drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
                     estimated_heap_bytes: o.stats.estimated_heap_bytes,
+                    notes: &o.stats.notes,
                     svg: args
                         .write_svgs()
                         .then(|| format!("{}/{}.svg", run.slug, o.scenario_id)),
@@ -547,6 +626,7 @@ fn render_metrics_json(
                 total_drc_violations: totals.total_drc_violations,
                 total_elapsed_ms: round_decimals(totals.total_elapsed_ms, 3),
                 total_drc_elapsed_ms: round_decimals(totals.total_drc_elapsed_ms, 3),
+                peak_heap_bytes: run.peak_heap_bytes(),
                 outcomes,
             }
         })
@@ -599,6 +679,12 @@ fn render_metrics_json(
                         elapsed_ms: round_decimals(o.stats.elapsed_ms, 3),
                         drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
                         estimated_heap_bytes: o.stats.estimated_heap_bytes,
+                        max_heap_mib: fx
+                            .expectation
+                            .for_engine(&run.report.router_name)
+                            .max_heap_mib,
+                        budget_violations: &o.budget_violations,
+                        notes: &o.stats.notes,
                         svg: args
                             .write_svgs()
                             .then(|| format!("kicad/{}/{}.svg", run.slug, fx.id)),
@@ -675,6 +761,7 @@ fn main() -> Result<()> {
     args.resolve_git_metadata();
 
     let pour_config = load_pour_config(&args)?;
+    let engines = select_engines(registered_engines(pour_config), &args.engine_filters)?;
 
     fs::create_dir_all(&args.out_dir)
         .with_context(|| format!("failed to create {}", args.out_dir.display()))?;
@@ -717,7 +804,6 @@ fn main() -> Result<()> {
         }
     };
 
-    let engines = registered_engines(pour_config);
     let mut runs = Vec::with_capacity(engines.len());
     let mut any_non_baseline_failed = false;
 
@@ -885,6 +971,7 @@ pub(crate) mod tests {
         assert_eq!(args.out_dir, PathBuf::from("target/pcb-pages"));
         assert_eq!(args.fixtures_dir(), Some(default_fixtures_dir()));
         assert!(args.fixture_filters.is_empty());
+        assert!(args.engine_filters.is_empty());
         assert!(args.run_scenarios());
         assert!(args.write_svgs());
         assert!(!args.strict);
@@ -1307,20 +1394,157 @@ pub(crate) mod tests {
     #[test]
     fn registered_engines_preserves_slug_and_respects_pour_config() {
         let poured = registered_engines(Some(PourPipelineConfig::default()));
-        assert_eq!(poured.len(), 1);
-        assert_eq!(poured[0].router.name(), "grid-pathfinder");
-        assert!(!poured[0].is_baseline);
+        let poured_names: Vec<&str> = poured.iter().map(|e| e.router.name()).collect();
+        assert_eq!(poured_names, vec!["grid-pathfinder", "shape-pathfinder"]);
+        assert!(poured.iter().all(|e| !e.is_baseline));
 
         // Verify PourPipeline produces filled zones on a poured scenario while --no-pour stays un-poured.
         let sc = scenarios::single_layer_pour_thermals();
-        let out_grid = poured[0].router.route(&sc.board).unwrap();
-        assert!(!out_grid.solution.zones.is_empty());
+        for eng in &poured {
+            let out = eng.router.route(&sc.board).unwrap();
+            assert!(
+                !out.solution.zones.is_empty(),
+                "{} should produce filled zones when poured",
+                eng.router.name()
+            );
+        }
 
         let unpoured = registered_engines(None);
-        assert_eq!(unpoured.len(), 1);
-        assert_eq!(unpoured[0].router.name(), "grid-pathfinder");
-        let out_grid_nopour = unpoured[0].router.route(&sc.board).unwrap();
-        assert!(out_grid_nopour.solution.zones.is_empty());
+        let unpoured_names: Vec<&str> = unpoured.iter().map(|e| e.router.name()).collect();
+        assert_eq!(unpoured_names, vec!["grid-pathfinder", "shape-pathfinder"]);
+        assert!(unpoured.iter().all(|e| !e.is_baseline));
+        for eng in &unpoured {
+            let out = eng.router.route(&sc.board).unwrap();
+            assert!(
+                out.solution.zones.is_empty(),
+                "{} should not produce filled zones when --no-pour",
+                eng.router.name()
+            );
+        }
+    }
+
+    #[test]
+    fn engine_cli_flag_and_select_engines_handle_all_single_repeatable_and_unknown() {
+        // Default: no --engine selects all registered engines.
+        let def_args = parse_args_from::<[&str; 0], &str>([]).unwrap();
+        assert!(def_args.engine_filters.is_empty());
+        let all = select_engines(registered_engines(None), &def_args.engine_filters).unwrap();
+        let all_names: Vec<&str> = all.iter().map(|e| e.router.name()).collect();
+        assert_eq!(all_names, vec!["grid-pathfinder", "shape-pathfinder"]);
+
+        // Single --engine filter.
+        let single_args = parse_args_from(["--engine", "shape-pathfinder"]).unwrap();
+        assert_eq!(single_args.engine_filters, vec!["shape-pathfinder"]);
+        let single = select_engines(registered_engines(None), &single_args.engine_filters).unwrap();
+        let single_names: Vec<&str> = single.iter().map(|e| e.router.name()).collect();
+        assert_eq!(single_names, vec!["shape-pathfinder"]);
+
+        // Repeatable --engine filter (and duplicate deduplication preserving registration order).
+        let multi_args = parse_args_from([
+            "--engine",
+            "shape-pathfinder",
+            "--engine",
+            "grid-pathfinder",
+            "--engine",
+            "shape-pathfinder",
+        ])
+        .unwrap();
+        let multi = select_engines(registered_engines(None), &multi_args.engine_filters).unwrap();
+        let multi_names: Vec<&str> = multi.iter().map(|e| e.router.name()).collect();
+        assert_eq!(multi_names, vec!["grid-pathfinder", "shape-pathfinder"]);
+
+        // Empty --engine value is rejected by clap.
+        let empty = parse_args_from(["--engine", ""]).unwrap_err();
+        assert_eq!(empty.kind(), ErrorKind::ValueValidation);
+        assert!(
+            empty.to_string().contains("non-empty"),
+            "unexpected error: {empty}"
+        );
+
+        // Unknown --engine value fails fast with a clear error listing available engines.
+        let unknown_args =
+            parse_args_from(["--engine", "shape-pathfinder", "--engine", "bogus-router"]).unwrap();
+        let err = select_engines(registered_engines(None), &unknown_args.engine_filters)
+            .err()
+            .expect("unknown engine must return an error");
+        let msg = err.to_string();
+        assert!(msg.contains("bogus-router"), "unexpected error: {msg}");
+        assert!(msg.contains("grid-pathfinder"), "unexpected error: {msg}");
+        assert!(msg.contains("shape-pathfinder"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn render_metrics_and_html_surface_peak_heap_budgets_and_stats_notes() {
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let mut fixture = fixtures.into_iter().next().unwrap();
+        fixture.expectation.max_heap_mib = Some(64.0);
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+        };
+        let sc = scenarios::all_scenarios()
+            .into_iter()
+            .take(1)
+            .collect::<Vec<_>>();
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
+        report.outcomes[0].stats.estimated_heap_bytes = Some(524_288); // 512.0 KiB
+        report.outcomes[0].stats.notes =
+            vec!["iters=2 conflicts=0 pops=140 ns/pop=420 peak_heap=524288B".to_string()];
+
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
+        fx_report.outcomes[0].stats.estimated_heap_bytes = Some(12 * 1024 * 1024); // 12.0 MiB
+        fx_report.outcomes[0].stats.notes = vec![
+            "iters=4 conflicts=0 unrouted=0 pops=900 ns/pop=510 peak_heap=12582912B".to_string(),
+            "pour: zones=1 stitch=2".to_string(),
+        ];
+
+        let runs = vec![EngineRun {
+            slug: "shape-pathfinder".into(),
+            tagline: "shape",
+            is_baseline: false,
+            report,
+            fixture_report: fx_report,
+        }];
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+        let fx_slice = std::slice::from_ref(&fixture);
+
+        let json_str = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["engines"][0]["peak_heap_bytes"], 12 * 1024 * 1024);
+        assert_eq!(
+            parsed["engines"][0]["outcomes"][0]["notes"][0],
+            "iters=2 conflicts=0 pops=140 ns/pop=420 peak_heap=524288B"
+        );
+        assert_eq!(
+            parsed["kicad_fixtures"][0]["results"][0]["max_heap_mib"],
+            64.0
+        );
+        assert_eq!(
+            parsed["kicad_fixtures"][0]["results"][0]["notes"][0],
+            "iters=4 conflicts=0 unrouted=0 pops=900 ns/pop=510 peak_heap=12582912B"
+        );
+        assert_eq!(
+            parsed["kicad_fixtures"][0]["results"][0]["notes"][1],
+            "pour: zones=1 stitch=2"
+        );
+
+        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
+        assert!(html.contains("512.0 KiB"));
+        assert!(html.contains("12.0 MiB / 64 MiB"));
+        assert!(html.contains(r#"class="delta-good">12.0 MiB / 64 MiB</span>"#));
+        assert!(html.contains("iters=2 conflicts=0 pops=140 ns/pop=420 peak_heap=524288B"));
+        assert!(
+            html.contains("iters=4 conflicts=0 unrouted=0 pops=900 ns/pop=510 peak_heap=12582912B")
+        );
+        assert!(html.contains("pour: zones=1 stitch=2"));
     }
 
     #[test]

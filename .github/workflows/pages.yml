@@ -44,7 +44,7 @@ jobs:
         run: cargo check --benches -p pcb-microbench
 
       - name: Generate routing evidence site
-        run: cargo run --release -p pcb-bench -- --out _site
+        run: cargo run --release -p pcb-bench -- -j 1 --out _site
 
       - name: Upload evidence archive (PR & run review)
         uses: actions/upload-artifact@v4
