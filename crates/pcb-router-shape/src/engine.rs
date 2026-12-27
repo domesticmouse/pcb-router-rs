@@ -7,9 +7,10 @@ use std::time::Instant;
 
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
-    Board, DebugOverlay, IndexedPlaneTrunk, LayerRole, NetId, Nm, Pad, Point, Rect, RouteError,
-    RouteOutput, RouteSeed, RouteStats, Router, RoutingSolution, SeededComponent, SeededRouter,
-    Segment, Track, Via, build_net_components, resolve_layer_index, resolve_via_span_indices,
+    Board, DebugLayer, DebugOverlay, DebugPrimitive, IndexedPlaneTrunk, LayerRole, NetId, Nm, Pad,
+    Point, Rect, RouteError, RouteOutput, RouteSeed, RouteStats, Router, RoutingSolution,
+    SeededComponent, SeededRouter, Segment, Track, Via, build_net_components, resolve_layer_index,
+    resolve_via_span_indices,
 };
 use rustc_hash::FxHashSet;
 
@@ -22,7 +23,9 @@ use crate::congestion::{
     detect_dynamic_conflicts, find_stagnation_neighbor_nets, history_increment_nm,
 };
 use crate::escape::{PadEscape, PadEscapeSet, compute_necked_fallback, compute_pad_escapes};
-use crate::inflation::octilinear_distance_nm;
+use crate::inflation::{
+    OctEnvelope, OffsetSide, octilinear_distance_nm, polygon_walkaround_vertices,
+};
 use crate::narrowphase::check_via_static_counted;
 use crate::post_opt::{
     NetRouteBundle, PostOptConfig, PostOptContext, canonicalize_solution_with_verbatim,
@@ -88,6 +91,9 @@ pub struct ShapeConfig {
     pub enable_trace_spreading: bool,
     /// Emit debug overlay primitives in `RouteOutput::debug`.
     pub emit_debug_overlay: bool,
+    /// Opt-in emission of the `"shape-rails"` routing graph overlay (escape rails and
+    /// walkaround waypoints, default `false`; requires `emit_debug_overlay == true`).
+    pub emit_routing_graph_overlay: bool,
 }
 
 impl Default for ShapeConfig {
@@ -110,6 +116,7 @@ impl Default for ShapeConfig {
             enable_via_minimization: true,
             enable_trace_spreading: true,
             emit_debug_overlay: true,
+            emit_routing_graph_overlay: false,
         }
     }
 }
@@ -160,11 +167,11 @@ impl SeededRouter for ShapeRouter {
 
         let (elapsed_ms, ns_per_pop) = route_timing_metrics(start.elapsed(), c.pops);
 
-        let mut debug = DebugOverlay::default();
-        if self.config.emit_debug_overlay {
-            debug.push_layer(engine.history.to_debug_layer());
-            debug.push_layer(outcome.final_conflicts.to_debug_layer());
-        }
+        let debug = if self.config.emit_debug_overlay {
+            engine.build_debug_overlay(&outcome.final_conflicts)
+        } else {
+            DebugOverlay::default()
+        };
 
         Ok(RouteOutput {
             solution: outcome.solution,
@@ -426,6 +433,111 @@ impl<'a> ShapeEngine<'a> {
 
     const fn peak_heap_bytes(&self) -> usize {
         self.peak_heap_bytes
+    }
+
+    fn build_debug_overlay(&self, final_conflicts: &ConflictReport) -> DebugOverlay {
+        let mut overlay = DebugOverlay::new();
+        overlay.push_layer(self.history.to_debug_layer());
+        overlay.push_layer(final_conflicts.to_debug_layer());
+
+        if self.config.emit_routing_graph_overlay {
+            let mut rails_layer = DebugLayer::new("shape-rails");
+            let mut xs: Vec<i64> = Vec::new();
+            let mut ys: Vec<i64> = Vec::new();
+            for l in 0..self.board.layers.len() {
+                let lr = self.rails.layer(l as u8);
+                xs.extend_from_slice(&lr.corridor_x);
+                ys.extend_from_slice(&lr.corridor_y);
+            }
+            xs.sort_unstable();
+            xs.dedup();
+            ys.sort_unstable();
+            ys.dedup();
+
+            let outline = self.board.outline;
+            for x in xs {
+                rails_layer.primitives.push(DebugPrimitive::Line {
+                    start: Point::new(Nm(x), outline.min.y),
+                    end: Point::new(Nm(x), outline.max.y),
+                    color: "#38bdf8".to_string(),
+                    width: Nm::from_um(50),
+                    opacity: 0.30,
+                });
+            }
+            for y in ys {
+                rails_layer.primitives.push(DebugPrimitive::Line {
+                    start: Point::new(outline.min.x, Nm(y)),
+                    end: Point::new(outline.max.x, Nm(y)),
+                    color: "#38bdf8".to_string(),
+                    width: Nm::from_um(50),
+                    opacity: 0.30,
+                });
+            }
+
+            let half_w = (self.board.rules.trace_width.0.max(0) + 1) / 2;
+            let pad_inflate = Nm(half_w.saturating_add(self.board.rules.clearance.0.max(0)));
+            let ko_inflate = Nm(half_w);
+            let cutout_inflate = Nm(self
+                .board
+                .rules
+                .edge_clearance
+                .0
+                .max(0)
+                .saturating_add(half_w));
+
+            let mut waypoints: Vec<(i64, i64)> = Vec::new();
+            let mut push_wp = |pt: Point| {
+                if pt.x.0 >= outline.min.x.0
+                    && pt.x.0 <= outline.max.x.0
+                    && pt.y.0 >= outline.min.y.0
+                    && pt.y.0 <= outline.max.y.0
+                {
+                    waypoints.push((pt.x.0, pt.y.0));
+                }
+            };
+
+            for pad in &self.board.pads {
+                let env = OctEnvelope::from_pad(pad, pad_inflate);
+                for c in env.corners() {
+                    push_wp(c);
+                }
+            }
+            for ko in &self.board.keepouts {
+                if !ko.restrictions.tracks {
+                    continue;
+                }
+                if let Some(poly) = &ko.polygon {
+                    for v in polygon_walkaround_vertices(poly, ko_inflate, OffsetSide::Outward) {
+                        push_wp(v);
+                    }
+                } else {
+                    let env = OctEnvelope::from_rect(ko.rect, ko_inflate);
+                    for c in env.corners() {
+                        push_wp(c);
+                    }
+                }
+            }
+            for cutout in &self.board.cutouts {
+                for v in polygon_walkaround_vertices(cutout, cutout_inflate, OffsetSide::Outward) {
+                    push_wp(v);
+                }
+            }
+
+            waypoints.sort_unstable();
+            waypoints.dedup();
+            for (wx, wy) in waypoints {
+                rails_layer.primitives.push(DebugPrimitive::Circle {
+                    center: Point::nm(wx, wy),
+                    radius: Nm::from_um(100),
+                    color: "#38bdf8".to_string(),
+                    opacity: 0.40,
+                });
+            }
+
+            overlay.push_layer(rails_layer);
+        }
+
+        overlay
     }
 
     fn astar_params(&self, max_pops: u64, heuristic_weight: f64) -> AstarParams {
@@ -4726,6 +4838,205 @@ mod slice6_engine_tests {
         assert!(
             wl2 <= wl1 + 1.0,
             "iter 2 must restore shorter iter 1 best snapshot ({wl2} <= {wl1})"
+        );
+    }
+
+    #[test]
+    fn debug_overlay_layers_colors_opacities_and_gating() {
+        // Two crossing nets on a single-layer board with a keepout so we can exercise:
+        // 1) pathfinder-congestion (0.5 mm #f59e0b Rects, opacity in 0.12..=0.55)
+        // 2) conditional shape-conflicts (#ef4444 Rects, opacity 0.35)
+        // 3) opt-in shape-rails (#38bdf8 Lines w=0.05 mm opacity=0.30, Circles r=0.10 mm opacity=0.40)
+        // 4) emit_debug_overlay == false suppresses all layers even when emit_routing_graph_overlay == true.
+        let mut b = Board::builder("dbg_overlay", Rect::from_mm(0.0, 0.0, 14.0, 14.0))
+            .layers(1)
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(500),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        b.add_smd_circle_pad(
+            "A1",
+            Point::mm(2.0, 7.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "A2",
+            Point::mm(12.0, 7.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "B1",
+            Point::mm(7.0, 2.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "B2",
+            Point::mm(7.0, 12.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n2),
+        );
+        b.add_keepout(
+            "KO",
+            Rect::from_mm(10.0, 2.0, 11.5, 3.5),
+            pcb_core::LayerSet::Single(LayerId::TOP),
+        );
+        let board = b.build();
+
+        // (a) emit_debug_overlay == false suppresses everything, even with emit_routing_graph_overlay == true.
+        let out_off = ShapeRouter::with_config(ShapeConfig {
+            max_iterations: 1,
+            max_pops_per_connection: 2_000,
+            emit_debug_overlay: false,
+            emit_routing_graph_overlay: true,
+            ..Default::default()
+        })
+        .route(&board)
+        .unwrap();
+        assert!(
+            out_off.debug.is_empty(),
+            "emit_debug_overlay=false must suppress all debug layers, got: {:?}",
+            out_off
+                .debug
+                .layers
+                .iter()
+                .map(|l| &l.name)
+                .collect::<Vec<_>>()
+        );
+
+        // (b) Default emit_debug_overlay=true, emit_routing_graph_overlay=false with residual conflict (iter 1):
+        // emits pathfinder-congestion and shape-conflicts, but NOT shape-rails.
+        let out_conflict = ShapeRouter::with_config(ShapeConfig {
+            max_iterations: 1,
+            max_pops_per_connection: 2_000,
+            emit_debug_overlay: true,
+            emit_routing_graph_overlay: false,
+            ..Default::default()
+        })
+        .route(&board)
+        .unwrap();
+        let cong = out_conflict
+            .debug
+            .layers
+            .iter()
+            .find(|l| l.name == "pathfinder-congestion")
+            .expect("pathfinder-congestion layer must be emitted when history is non-empty");
+        assert!(!cong.primitives.is_empty());
+        for p in &cong.primitives {
+            match p {
+                DebugPrimitive::Rect {
+                    rect,
+                    fill,
+                    opacity,
+                } => {
+                    assert_eq!(fill, "#f59e0b");
+                    assert_eq!(rect.max.x.0 - rect.min.x.0, 500_000);
+                    assert_eq!(rect.max.y.0 - rect.min.y.0, 500_000);
+                    assert!(
+                        (0.12..=0.55).contains(opacity),
+                        "congestion opacity {opacity} out of 0.12..=0.55"
+                    );
+                }
+                other => panic!("unexpected primitive in pathfinder-congestion: {other:?}"),
+            }
+        }
+
+        let conf = out_conflict
+            .debug
+            .layers
+            .iter()
+            .find(|l| l.name == "shape-conflicts")
+            .expect("shape-conflicts layer must be emitted when residual conflicts > 0");
+        assert!(!conf.primitives.is_empty());
+        for p in &conf.primitives {
+            match p {
+                DebugPrimitive::Rect { fill, opacity, .. } => {
+                    assert_eq!(fill, "#ef4444");
+                    assert!(
+                        (*opacity - 0.35).abs() < 1e-6,
+                        "shape-conflicts opacity expected 0.35, got {opacity}"
+                    );
+                }
+                other => panic!("unexpected primitive in shape-conflicts: {other:?}"),
+            }
+        }
+        assert!(
+            !out_conflict
+                .debug
+                .layers
+                .iter()
+                .any(|l| l.name == "shape-rails"),
+            "shape-rails must NOT be emitted when emit_routing_graph_overlay=false"
+        );
+
+        // (c) Clean run with emit_routing_graph_overlay=true: emits shape-rails (Lines + Circles),
+        // and omits shape-conflicts when 0 conflicts remain.
+        let out_rails = ShapeRouter::with_config(ShapeConfig {
+            emit_debug_overlay: true,
+            emit_routing_graph_overlay: true,
+            ..Default::default()
+        })
+        .route(&board)
+        .unwrap();
+        assert!(
+            !out_rails
+                .debug
+                .layers
+                .iter()
+                .any(|l| l.name == "shape-conflicts"),
+            "shape-conflicts must be omitted when 0 residual conflicts remain"
+        );
+        let rails = out_rails
+            .debug
+            .layers
+            .iter()
+            .find(|l| l.name == "shape-rails")
+            .expect("shape-rails must be emitted when emit_routing_graph_overlay=true");
+        let mut line_count = 0usize;
+        let mut circle_count = 0usize;
+        for p in &rails.primitives {
+            match p {
+                DebugPrimitive::Line {
+                    color,
+                    width,
+                    opacity,
+                    ..
+                } => {
+                    assert_eq!(color, "#38bdf8");
+                    assert_eq!(*width, Nm::from_um(50));
+                    assert!((*opacity - 0.30).abs() < 1e-6);
+                    line_count += 1;
+                }
+                DebugPrimitive::Circle {
+                    color,
+                    radius,
+                    opacity,
+                    ..
+                } => {
+                    assert_eq!(color, "#38bdf8");
+                    assert_eq!(*radius, Nm::from_um(100));
+                    assert!((*opacity - 0.40).abs() < 1e-6);
+                    circle_count += 1;
+                }
+                other => panic!("unexpected primitive in shape-rails: {other:?}"),
+            }
+        }
+        assert!(line_count > 0, "expected escape rail Line primitives");
+        assert!(
+            circle_count > 0,
+            "expected walkaround waypoint Circle primitives"
         );
     }
 }

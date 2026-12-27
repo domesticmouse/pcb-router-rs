@@ -31,12 +31,6 @@ fn grid_router_evaluates_kicad_fixtures() {
         "combined_unit must pass DRC with 0 blind/buried vias: {:?}",
         combined.drc.violations
     );
-    let heap_bytes = combined
-        .stats
-        .estimated_heap_bytes
-        .expect("GridRouter must populate RouteStats::estimated_heap_bytes");
-    assert!(
-        heap_bytes <= 512 * 1024 * 1024,
-        "combined_unit estimated_heap_bytes ({heap_bytes} B) exceeded 512 MiB ceiling"
-    );
+    // Note: grid-pathfinder's 512 MiB peak-heap ceiling on combined_unit is enforced via
+    // fixtures/kicad/manifest.json (`engines.grid-pathfinder.max_heap_mib = 512`).
 }

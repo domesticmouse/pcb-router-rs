@@ -13,9 +13,10 @@ use pcb_svg::{SvgOptions, render_svg};
 use rayon::prelude::*;
 
 pub use fixtures::{
-    FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport, KicadFixture,
-    ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir, load_kicad_fixtures,
-    load_kicad_fixtures_filtered, run_kicad_fixture, run_kicad_suite, write_reference_svg,
+    EngineFixtureOverride, FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport,
+    KicadFixture, ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir,
+    load_kicad_fixtures, load_kicad_fixtures_filtered, run_kicad_fixture, run_kicad_suite,
+    write_reference_svg,
 };
 pub use scenarios::Scenario;
 
@@ -1608,5 +1609,198 @@ mod tests {
         assert_eq!(no_wide_out.drc.metrics.wide_net_target_compliance_pct, None);
         assert!(no_wide_out.budget_violations.is_empty());
         assert_eq!(no_wide_out.status(false), FixtureStatus::Pass);
+    }
+
+    #[test]
+    fn manifest_max_heap_mib_engine_overrides_and_zero_heap_rejection() {
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let dir = tmp_dir.path();
+
+        let pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "") (net 1 "SIG")
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "R" (at 4 5) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")))
+          (footprint "R" (at 16 5) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")))
+          (segment (start 4 5) (end 16 5) (width 0.25) (layer "F.Cu") (net 1))
+        )"#;
+        fs::write(dir.join("heap_board.kicad_pcb"), pcb).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+              "defaults": { "expect_pass": true, "max_heap_mib": 128 },
+              "fixtures": {
+                "heap_board": {
+                  "expect_pass": true,
+                  "max_elapsed_ms": 5000,
+                  "max_heap_mib": 256,
+                  "engines": {
+                    "shape-pathfinder": {
+                      "max_heap_mib": 64,
+                      "max_wirelength_ratio": 1.5,
+                      "max_via_delta": 0,
+                      "max_elapsed_ms": 2000
+                    },
+                    "relaxed-engine": {
+                      "expect_pass": false,
+                      "max_heap_mib": 512
+                    }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let fixtures = load_kicad_fixtures(dir).unwrap();
+        assert_eq!(fixtures.len(), 1);
+        let fx = &fixtures[0];
+        assert_eq!(fx.expectation.max_heap_mib, Some(256.0));
+        assert_eq!(
+            fx.expectation.for_engine("shape-pathfinder").max_heap_mib,
+            Some(64.0)
+        );
+        assert_eq!(
+            fx.expectation.for_engine("shape-pathfinder").max_elapsed_ms,
+            Some(2000.0)
+        );
+        assert_eq!(
+            fx.expectation.for_engine("other-engine").max_heap_mib,
+            Some(256.0)
+        );
+        assert!(!fx.expectation.for_engine("relaxed-engine").expect_pass);
+
+        struct HeapMockRouter {
+            name: &'static str,
+            heap: Option<u64>,
+        }
+        impl Router for HeapMockRouter {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn route(&self, board: &Board) -> Result<RouteOutput, pcb_core::RouteError> {
+                let net = board.nets[0].id;
+                let mut sol = RoutingSolution::new();
+                sol.tracks.push(pcb_core::Track {
+                    net,
+                    layer: LayerId::TOP,
+                    start: Point::mm(4.0, 5.0),
+                    end: Point::mm(16.0, 5.0),
+                    width: Nm::from_mm(0.25),
+                });
+                Ok(RouteOutput {
+                    solution: sol,
+                    stats: RouteStats {
+                        elapsed_ms: 1.0,
+                        iterations: 1,
+                        estimated_heap_bytes: self.heap,
+                        notes: Vec::new(),
+                    },
+                    debug: Default::default(),
+                })
+            }
+        }
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: None,
+        };
+
+        // 1. Within engine ceiling (32 MiB <= 64 MiB) -> Pass.
+        let ok = run_kicad_fixture(
+            &HeapMockRouter {
+                name: "shape-pathfinder",
+                heap: Some(32 * 1024 * 1024),
+            },
+            fx,
+            &cfg,
+        );
+        assert!(ok.passed());
+        assert!(ok.budget_violations.is_empty());
+        assert_eq!(ok.status(false), FixtureStatus::Pass);
+
+        // 2. Exceeds engine ceiling (80 MiB > 64 MiB for shape-pathfinder) -> Fail.
+        let over = run_kicad_fixture(
+            &HeapMockRouter {
+                name: "shape-pathfinder",
+                heap: Some(80 * 1024 * 1024),
+            },
+            fx,
+            &cfg,
+        );
+        assert_eq!(over.status(false), FixtureStatus::Fail);
+        assert!(
+            over.budget_violations
+                .iter()
+                .any(|v| v.contains("peak heap") && v.contains("64.0 MiB")),
+            "expected heap budget violation, got: {:?}",
+            over.budget_violations
+        );
+
+        // 3. Same 80 MiB passes for another engine using top-level 256 MiB fallback!
+        let fallback_ok = run_kicad_fixture(
+            &HeapMockRouter {
+                name: "other-engine",
+                heap: Some(80 * 1024 * 1024),
+            },
+            fx,
+            &cfg,
+        );
+        assert!(fallback_ok.budget_violations.is_empty());
+        assert_eq!(fallback_ok.status(false), FixtureStatus::Pass);
+
+        // 4. Hard failure when estimated_heap_bytes == Some(0) with max_heap_mib configured.
+        let zero_heap = run_kicad_fixture(
+            &HeapMockRouter {
+                name: "shape-pathfinder",
+                heap: Some(0),
+            },
+            fx,
+            &cfg,
+        );
+        assert_eq!(zero_heap.status(false), FixtureStatus::Fail);
+        assert!(
+            zero_heap
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("unreported or 0 B")),
+            "expected zero-heap violation, got: {:?}",
+            zero_heap.budget_violations
+        );
+
+        // 5. Hard failure when estimated_heap_bytes == None with max_heap_mib configured.
+        let none_heap = run_kicad_fixture(
+            &HeapMockRouter {
+                name: "shape-pathfinder",
+                heap: None,
+            },
+            fx,
+            &cfg,
+        );
+        assert_eq!(none_heap.status(false), FixtureStatus::Fail);
+        assert!(
+            none_heap
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("unreported or 0 B")),
+            "expected unreported-heap violation, got: {:?}",
+            none_heap.budget_violations
+        );
+
+        // 6. Per-engine expect_pass: false override classifies failure as ExpectedFail.
+        let relaxed = run_kicad_fixture(
+            &HeapMockRouter {
+                name: "relaxed-engine",
+                heap: Some(0),
+            },
+            fx,
+            &cfg,
+        );
+        assert!(!relaxed.expect_pass);
+        assert_eq!(relaxed.status(false), FixtureStatus::ExpectedFail);
     }
 }

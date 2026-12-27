@@ -14,6 +14,21 @@ use serde::Deserialize;
 
 use crate::{HarnessConfig, sanitize_path_segment};
 
+/// Per-engine budget overrides inside a `manifest.json` fixture entry (`engines.<router-name>`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineFixtureOverride {
+    /// Optional per-engine override of `expect_pass`.
+    pub expect_pass: Option<bool>,
+    /// Optional per-engine upper bound on `router_wirelength_mm / ref_wirelength_mm`.
+    pub max_wirelength_ratio: Option<f64>,
+    /// Optional per-engine upper bound on `router_vias - ref_vias`.
+    pub max_via_delta: Option<isize>,
+    /// Optional per-engine upper bound on solve time in milliseconds.
+    pub max_elapsed_ms: Option<f64>,
+    /// Optional per-engine upper bound on peak estimated heap memory in MiB.
+    pub max_heap_mib: Option<f64>,
+}
+
 /// Per-fixture expectations and load configuration (optionally read from `manifest.json`).
 #[derive(Clone, Debug, Default)]
 pub struct FixtureExpectation {
@@ -27,6 +42,8 @@ pub struct FixtureExpectation {
     pub max_via_delta: Option<isize>,
     /// Optional upper bound on solve time in milliseconds.
     pub max_elapsed_ms: Option<f64>,
+    /// Optional upper bound on peak estimated heap memory in MiB.
+    pub max_heap_mib: Option<f64>,
     /// Optional upper bound on advisory `Severity::Warning` count in `DrcReport`.
     pub max_drc_warnings: Option<usize>,
     /// Optional upper bound on total centerline length (in mm) of emitted tracks narrower
@@ -36,8 +53,36 @@ pub struct FixtureExpectation {
     /// length routed at or above its **Routing Target** (evaluated when
     /// `metrics.wide_net_target_compliance_pct` is `Some(pct)`).
     pub min_wide_net_compliance_pct: Option<f64>,
+    /// Optional per-engine budget overrides keyed by `Router::name()`.
+    pub engines: BTreeMap<String, EngineFixtureOverride>,
     /// Options passed to `pcb_io::load_kicad_pcb_file`.
     pub load_options: KicadLoadOptions,
+}
+
+impl FixtureExpectation {
+    /// Resolve effective budgets for `router_name`, overlaying `engines.<router_name>` on top of
+    /// the fixture's top-level defaults.
+    pub fn for_engine(&self, router_name: &str) -> Self {
+        let mut resolved = self.clone();
+        if let Some(ov) = self.engines.get(router_name) {
+            if let Some(ep) = ov.expect_pass {
+                resolved.expect_pass = ep;
+            }
+            if ov.max_wirelength_ratio.is_some() {
+                resolved.max_wirelength_ratio = ov.max_wirelength_ratio;
+            }
+            if ov.max_via_delta.is_some() {
+                resolved.max_via_delta = ov.max_via_delta;
+            }
+            if ov.max_elapsed_ms.is_some() {
+                resolved.max_elapsed_ms = ov.max_elapsed_ms;
+            }
+            if ov.max_heap_mib.is_some() {
+                resolved.max_heap_mib = ov.max_heap_mib;
+            }
+        }
+        resolved
+    }
 }
 
 /// A `.kicad_pcb` fixture loaded from disk together with its existing routed copper
@@ -465,6 +510,7 @@ pub fn load_kicad_fixtures_filtered(
             .cloned()
             .unwrap_or_else(|| FixtureExpectation {
                 expect_pass: manifest.default_expect_pass,
+                max_heap_mib: manifest.default_max_heap_mib,
                 max_drc_warnings: manifest.default_max_drc_warnings,
                 max_under_target_wirelength_mm: manifest.default_max_under_target_wirelength_mm,
                 min_wide_net_compliance_pct: manifest.default_min_wide_net_compliance_pct,
@@ -552,8 +598,9 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
     let comparison =
         ReferenceComparison::compute(&fixture.reference_drc, &drc, fixture.reference.zones.len());
 
+    let exp = fixture.expectation.for_engine(&router_name);
     let mut budget_violations = Vec::new();
-    if let Some(max_ratio) = fixture.expectation.max_wirelength_ratio
+    if let Some(max_ratio) = exp.max_wirelength_ratio
         && let Some(actual_ratio) = comparison.wirelength_ratio
         && actual_ratio > max_ratio
     {
@@ -561,7 +608,7 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             "wirelength ratio {actual_ratio:.3}x > max {max_ratio:.3}x"
         ));
     }
-    if let Some(max_vdelta) = fixture.expectation.max_via_delta
+    if let Some(max_vdelta) = exp.max_via_delta
         && comparison.via_delta > max_vdelta
     {
         budget_violations.push(format!(
@@ -569,7 +616,7 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             comparison.via_delta, max_vdelta
         ));
     }
-    if let Some(max_ms) = fixture.expectation.max_elapsed_ms
+    if let Some(max_ms) = exp.max_elapsed_ms
         && output.stats.elapsed_ms > max_ms
     {
         budget_violations.push(format!(
@@ -577,7 +624,24 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             output.stats.elapsed_ms, max_ms
         ));
     }
-    if let Some(max_warn) = fixture.expectation.max_drc_warnings
+    if let Some(max_mib) = exp.max_heap_mib {
+        match output.stats.estimated_heap_bytes {
+            None | Some(0) => {
+                budget_violations.push(format!(
+                    "estimated_heap_bytes is unreported or 0 B while max_heap_mib ({max_mib:.1} MiB) is configured"
+                ));
+            }
+            Some(bytes) => {
+                let actual_mib = bytes as f64 / (1024.0 * 1024.0);
+                if actual_mib > max_mib {
+                    budget_violations.push(format!(
+                        "peak heap {actual_mib:.2} MiB ({bytes} B) > max {max_mib:.1} MiB"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(max_warn) = exp.max_drc_warnings
         && drc.warning_count() > max_warn
     {
         budget_violations.push(format!(
@@ -585,7 +649,7 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             drc.warning_count()
         ));
     }
-    if let Some(max_under_mm) = fixture.expectation.max_under_target_wirelength_mm
+    if let Some(max_under_mm) = exp.max_under_target_wirelength_mm
         && drc.metrics.under_target_wirelength_mm > max_under_mm
     {
         budget_violations.push(format!(
@@ -593,7 +657,7 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             drc.metrics.under_target_wirelength_mm, max_under_mm
         ));
     }
-    if let Some(min_pct) = fixture.expectation.min_wide_net_compliance_pct
+    if let Some(min_pct) = exp.min_wide_net_compliance_pct
         && let Some(actual_pct) = drc.metrics.wide_net_target_compliance_pct
         && actual_pct < min_pct
     {
@@ -640,7 +704,7 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
         reference_drc_elapsed_ms: fixture.reference_drc_elapsed_ms,
         stats: output.stats,
         comparison,
-        expect_pass: fixture.expectation.expect_pass,
+        expect_pass: exp.expect_pass,
         budget_violations,
         svg_path,
         reference_svg_path,
@@ -704,6 +768,7 @@ pub fn assert_kicad_fixtures<R: Router + ?Sized>(router: &R) -> FixtureSuiteRepo
 #[derive(Default)]
 struct FixtureManifest {
     default_expect_pass: bool,
+    default_max_heap_mib: Option<f64>,
     default_max_drc_warnings: Option<usize>,
     default_max_under_target_wirelength_mm: Option<f64>,
     default_min_wide_net_compliance_pct: Option<f64>,
@@ -723,11 +788,27 @@ struct RawManifestDefaults {
     #[serde(default)]
     expect_pass: bool,
     #[serde(default)]
+    max_heap_mib: Option<f64>,
+    #[serde(default)]
     max_drc_warnings: Option<usize>,
     #[serde(default)]
     max_under_target_wirelength_mm: Option<f64>,
     #[serde(default)]
     min_wide_net_compliance_pct: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawEngineFixtureOverride {
+    #[serde(default)]
+    expect_pass: Option<bool>,
+    #[serde(default)]
+    max_wirelength_ratio: Option<f64>,
+    #[serde(default)]
+    max_via_delta: Option<f64>,
+    #[serde(default)]
+    max_elapsed_ms: Option<f64>,
+    #[serde(default)]
+    max_heap_mib: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -743,11 +824,15 @@ struct RawFixtureEntry {
     #[serde(default)]
     max_elapsed_ms: Option<f64>,
     #[serde(default)]
+    max_heap_mib: Option<f64>,
+    #[serde(default)]
     max_drc_warnings: Option<usize>,
     #[serde(default)]
     max_under_target_wirelength_mm: Option<f64>,
     #[serde(default)]
     min_wide_net_compliance_pct: Option<f64>,
+    #[serde(default)]
+    engines: BTreeMap<String, RawEngineFixtureOverride>,
     #[serde(default)]
     ignore_nets: Vec<String>,
     #[serde(default)]
@@ -821,17 +906,35 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
         .map_err(|e| format!("failed to parse {}: {e}", manifest_path.display()))?;
 
     let default_expect_pass = raw.defaults.expect_pass;
+    let default_max_heap_mib = raw.defaults.max_heap_mib;
     let default_max_drc_warnings = raw.defaults.max_drc_warnings;
     let default_max_under_target_wirelength_mm = raw.defaults.max_under_target_wirelength_mm;
     let default_min_wide_net_compliance_pct = raw.defaults.min_wide_net_compliance_pct;
     let mut entries = BTreeMap::new();
     for (key, val) in raw.fixtures {
+        let engines = val
+            .engines
+            .into_iter()
+            .map(|(engine_name, ov)| {
+                (
+                    engine_name,
+                    EngineFixtureOverride {
+                        expect_pass: ov.expect_pass,
+                        max_wirelength_ratio: ov.max_wirelength_ratio,
+                        max_via_delta: ov.max_via_delta.map(|v| v.round() as isize),
+                        max_elapsed_ms: ov.max_elapsed_ms,
+                        max_heap_mib: ov.max_heap_mib,
+                    },
+                )
+            })
+            .collect();
         let mut exp = FixtureExpectation {
             description: val.description,
             expect_pass: val.expect_pass.unwrap_or(default_expect_pass),
             max_wirelength_ratio: val.max_wirelength_ratio,
             max_via_delta: val.max_via_delta.map(|v| v.round() as isize),
             max_elapsed_ms: val.max_elapsed_ms,
+            max_heap_mib: val.max_heap_mib.or(default_max_heap_mib),
             max_drc_warnings: val.max_drc_warnings.or(default_max_drc_warnings),
             max_under_target_wirelength_mm: val
                 .max_under_target_wirelength_mm
@@ -839,6 +942,7 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
             min_wide_net_compliance_pct: val
                 .min_wide_net_compliance_pct
                 .or(default_min_wide_net_compliance_pct),
+            engines,
             load_options: KicadLoadOptions {
                 ignore_nets: val.ignore_nets,
                 ..KicadLoadOptions::default()
@@ -881,6 +985,7 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
 
     Ok(FixtureManifest {
         default_expect_pass,
+        default_max_heap_mib,
         default_max_drc_warnings,
         default_max_under_target_wirelength_mm,
         default_min_wide_net_compliance_pct,

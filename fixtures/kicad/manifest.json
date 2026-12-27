@@ -24,14 +24,27 @@
       "expect_pass": true,
       "max_wirelength_ratio": 1.05,
       "max_via_delta": -400,
-      "max_elapsed_ms": 600000
+      "max_elapsed_ms": 600000,
+      "engines": {
+        "grid-pathfinder": {
+          "max_heap_mib": 512
+        },
+        "shape-pathfinder": {
+          "max_heap_mib": 96
+        }
+      }
     },
     "drum_sequencer": {
       "description": "KiCad 10 Konstruct-8 Sequencer (2-layer, 170.4x108.0mm, 264 footprints, 188 nets, arcs, teardrop zones, keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 0.98,
       "max_via_delta": -120,
-      "max_elapsed_ms": 180000
+      "max_elapsed_ms": 180000,
+      "engines": {
+        "shape-pathfinder": {
+          "max_heap_mib": 64
+        }
+      }
     },
     "drum_sequencer_riser": {
       "description": "KiCad 10 Konstruct-8 Sequencer MX Riser (2-layer, 97.8x27.6mm, 10 footprints, 11 nets, arcs, NPTH, keepout)",
