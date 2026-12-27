@@ -161,6 +161,21 @@ pub fn compute_necked_fallback(
     out
 }
 
+#[inline]
+fn octilinear_step(origin: Point, dx: i64, dy: i64, len_nm: i64) -> Point {
+    let step = if dx != 0 && dy != 0 {
+        ((len_nm as f64) / SQRT_2).floor() as i64
+    } else {
+        len_nm
+    };
+    Point::nm(origin.x.0 + dx * step, origin.y.0 + dy * step)
+}
+
+#[inline]
+fn is_collinear_dir(dx1: i64, dy1: i64, dx2: i64, dy2: i64) -> bool {
+    dx1 * dy2 == dy1 * dx2
+}
+
 #[expect(clippy::too_many_arguments)]
 fn find_necked_escapes_on_layer(
     static_idx: &StaticIndex<'_>,
@@ -172,9 +187,11 @@ fn find_necked_escapes_on_layer(
     max_len_nm: i64,
     counters: &mut NarrowphaseCounters,
 ) -> Option<Vec<PadEscape>> {
-    const ONE_SEG_LENS_UM: [i64; 9] = [150, 250, 400, 600, 850, 1100, 1400, 1700, 2000];
-    const LEG1_UM: [i64; 4] = [200, 350, 550, 800];
-    const LEG2_UM: [i64; 4] = [250, 500, 800, 1100];
+    const ONE_SEG_LENS_NM: [i64; 9] = [
+        150_000, 250_000, 400_000, 600_000, 850_000, 1_100_000, 1_400_000, 1_700_000, 2_000_000,
+    ];
+    const LEG1_NM: [i64; 4] = [200_000, 350_000, 550_000, 800_000];
+    const LEG2_NM: [i64; 4] = [250_000, 500_000, 800_000, 1_100_000];
 
     // Step widest-first down the neckdown ladder.
     for &stub_w in narrow_widths {
@@ -196,20 +213,11 @@ fn find_necked_escapes_on_layer(
         //    legal handoff per direction at this widest legal width.
         let mut found_one_seg: Vec<PadEscape> = Vec::new();
         for &(dx, dy) in &DIRS8 {
-            for &len_um in &ONE_SEG_LENS_UM {
-                let len_nm = len_um * 1_000;
+            for &len_nm in &ONE_SEG_LENS_NM {
                 if len_nm > max_len_nm {
                     break;
                 }
-                let step = if dx != 0 && dy != 0 {
-                    ((len_nm as f64) / SQRT_2).floor() as i64
-                } else {
-                    len_nm
-                };
-                if step <= 0 {
-                    continue;
-                }
-                let p1 = Point::nm(origin.x.0 + dx * step, origin.y.0 + dy * step);
+                let p1 = octilinear_step(origin, dx, dy, len_nm);
                 let seg1 = Segment::new(origin, p1);
                 if check_segment_static_counted(static_idx, seg1, stub_w, layer_idx, net, counters)
                     .is_ok()
@@ -238,45 +246,27 @@ fn find_necked_escapes_on_layer(
 
         // 2. Fallback to 2-segment octilinear L-stubs (out of a tight pad row, then turn).
         let mut found_two_seg: Vec<PadEscape> = Vec::new();
-        for &l1_um in &LEG1_UM {
-            let l1_nm = l1_um * 1_000;
+        for &l1_nm in &LEG1_NM {
             if l1_nm >= max_len_nm {
                 continue;
             }
             for &(dx1, dy1) in &DIRS8 {
-                let s1 = if dx1 != 0 && dy1 != 0 {
-                    ((l1_nm as f64) / SQRT_2).floor() as i64
-                } else {
-                    l1_nm
-                };
-                if s1 <= 0 {
-                    continue;
-                }
-                let p1 = Point::nm(origin.x.0 + dx1 * s1, origin.y.0 + dy1 * s1);
+                let p1 = octilinear_step(origin, dx1, dy1, l1_nm);
                 let seg1 = Segment::new(origin, p1);
                 if check_segment_static_counted(static_idx, seg1, stub_w, layer_idx, net, counters)
                     .is_err()
                 {
                     continue;
                 }
-                for &l2_um in &LEG2_UM {
-                    let l2_nm = l2_um * 1_000;
+                for &l2_nm in &LEG2_NM {
                     if l1_nm + l2_nm > max_len_nm {
                         continue;
                     }
                     for &(dx2, dy2) in &DIRS8 {
-                        if (dx1 == dx2 && dy1 == dy2) || (dx1 == -dx2 && dy1 == -dy2) {
+                        if is_collinear_dir(dx1, dy1, dx2, dy2) {
                             continue;
                         }
-                        let s2 = if dx2 != 0 && dy2 != 0 {
-                            ((l2_nm as f64) / SQRT_2).floor() as i64
-                        } else {
-                            l2_nm
-                        };
-                        if s2 <= 0 {
-                            continue;
-                        }
-                        let p2 = Point::nm(p1.x.0 + dx2 * s2, p1.y.0 + dy2 * s2);
+                        let p2 = octilinear_step(p1, dx2, dy2, l2_nm);
                         let seg2 = Segment::new(p1, p2);
                         if check_segment_static_counted(
                             static_idx, seg2, stub_w, layer_idx, net, counters,
@@ -315,18 +305,17 @@ fn find_necked_escapes_on_layer(
 
 #[cfg(test)]
 mod tests {
-    use pcb_core::{Board, DesignRules, LayerId, Nm, Point, Rect, RouteSeed};
+    use pcb_core::{Board, DesignRules, LayerId, LayerSet, Nm, Point, Rect, RouteSeed};
 
     use super::*;
     use crate::inflation::is_octilinear;
     use crate::narrowphase::is_segment_statically_legal;
 
-    #[test]
-    fn neckdown_synthesizes_legal_stub_when_wide_trace_is_blocked_at_fine_pitch_pad() {
+    fn fine_pitch_board(min_trace_width: Option<Nm>, trace_width: Nm) -> (Board, NetId) {
         let mut b =
             Board::builder("neck_unit", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(DesignRules {
-                trace_width: Nm::from_um(200),
-                min_trace_width: Some(Nm::from_um(150)),
+                trace_width,
+                min_trace_width,
                 clearance: Nm::from_um(150),
                 min_clearance: Some(Nm::from_um(150)),
                 edge_clearance: Nm::from_um(500),
@@ -337,10 +326,8 @@ mod tests {
         let n_pwr = b.add_net_with_rules("PWR", Some(Nm::from_um(600)), None);
         let n_other = b.add_net("OTHER");
 
-        // Tight 0.65 mm pitch SMD row: 0.30 mm wide pads, 0.35 mm gap.
-        // At 0.60 mm active_w (half_w = 0.30 mm), distance to neighbor pad edge is
-        // 0.65 - 0.15 = 0.50 mm -> actual clearance = 0.50 - 0.30 = 0.20 mm >= 0.15 mm.
-        // Make pitch 0.55 mm -> edge dist = 0.40 mm -> 0.40 - 0.30 = 0.10 mm < 0.15 mm (blocked!).
+        // Tight 0.55 mm pitch SMD row: 0.30 mm wide pads -> edge dist 0.40 mm.
+        // At 0.60 mm active_w (half_w = 0.30 mm), clearance is 0.10 mm < 0.15 mm (blocked!).
         b.add_smd_rect_pad(
             "U1.1",
             Point::mm(5.0, 5.0),
@@ -365,7 +352,89 @@ mod tests {
             LayerId::TOP,
             Some(n_other),
         );
-        let board = b.build();
+        (b.build(), n_pwr)
+    }
+
+    #[test]
+    fn pad_escape_set_is_empty_checks_both_lists() {
+        let dummy = PadEscape {
+            layer_idx: 0,
+            handoff: Point::mm(1.0, 1.0),
+            stubs: Vec::new(),
+        };
+        assert!(PadEscapeSet::default().is_empty());
+        assert!(
+            !(PadEscapeSet {
+                full_width: vec![dummy.clone()],
+                necked: Vec::new(),
+            })
+            .is_empty()
+        );
+        assert!(
+            !(PadEscapeSet {
+                full_width: Vec::new(),
+                necked: vec![dummy.clone()],
+            })
+            .is_empty()
+        );
+        assert!(
+            !(PadEscapeSet {
+                full_width: vec![dummy.clone()],
+                necked: vec![dummy],
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn octilinear_step_and_collinear_dir_helpers() {
+        let origin = Point::nm(10_000, 20_000);
+        let len = 1_000_000;
+        let diag = ((len as f64) / SQRT_2).floor() as i64;
+        assert_eq!(
+            octilinear_step(origin, 1, 0, len),
+            Point::nm(1_010_000, 20_000)
+        );
+        assert_eq!(
+            octilinear_step(origin, -1, 0, len),
+            Point::nm(-990_000, 20_000)
+        );
+        assert_eq!(
+            octilinear_step(origin, 0, 1, len),
+            Point::nm(10_000, 1_020_000)
+        );
+        assert_eq!(
+            octilinear_step(origin, 0, -1, len),
+            Point::nm(10_000, -980_000)
+        );
+        assert_eq!(
+            octilinear_step(origin, 1, 1, len),
+            Point::nm(10_000 + diag, 20_000 + diag)
+        );
+        assert_eq!(
+            octilinear_step(origin, -1, 1, len),
+            Point::nm(10_000 - diag, 20_000 + diag)
+        );
+        assert_eq!(
+            octilinear_step(origin, -1, -1, len),
+            Point::nm(10_000 - diag, 20_000 - diag)
+        );
+        assert_eq!(
+            octilinear_step(origin, 1, -1, len),
+            Point::nm(10_000 + diag, 20_000 - diag)
+        );
+
+        for &(dx1, dy1) in &DIRS8 {
+            for &(dx2, dy2) in &DIRS8 {
+                let expected = (dx1 == dx2 && dy1 == dy2) || (dx1 == -dx2 && dy1 == -dy2);
+                assert_eq!(is_collinear_dir(dx1, dy1, dx2, dy2), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn neckdown_synthesizes_legal_stub_when_wide_trace_is_blocked_at_fine_pitch_pad() {
+        let (board, n_pwr) = fine_pitch_board(Some(Nm::from_um(150)), Nm::from_um(200));
         let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
         let mut counters = NarrowphaseCounters::default();
 
@@ -387,7 +456,7 @@ mod tests {
         );
         for esc in &escapes.necked {
             assert_eq!(esc.layer_idx, 0);
-            assert!(!esc.stubs.is_empty());
+            assert_eq!(esc.stubs.len(), 1);
             for &(seg, w) in &esc.stubs {
                 assert!(is_octilinear(seg.start, seg.end));
                 assert!(w < Nm::from_um(600));
@@ -399,6 +468,245 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 n_pwr,
+            ));
+        }
+    }
+
+    #[test]
+    fn compute_pad_escapes_early_returns_when_no_narrow_widths_or_zero_max_len() {
+        let (board, n_pwr) = fine_pitch_board(Some(Nm::from_um(150)), Nm::from_um(200));
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut baseline = NarrowphaseCounters::default();
+        let _ = check_segment_static_counted(
+            &static_idx,
+            Segment::new(board.pads[0].position, board.pads[0].position),
+            Nm::from_um(600),
+            0,
+            n_pwr,
+            &mut baseline,
+        );
+
+        // Zero max_neckdown_length must return before probing neckdown widths.
+        let mut zero_len_counters = NarrowphaseCounters::default();
+        let zero_len = compute_pad_escapes(
+            &static_idx,
+            &board.pads[0],
+            n_pwr,
+            &[0, 1],
+            Nm(0),
+            &mut zero_len_counters,
+        );
+        assert!(zero_len.is_empty());
+        assert_eq!(zero_len_counters, baseline);
+
+        // No widths strictly narrower than active_w must also return early.
+        let (no_narrow_board, no_narrow_net) = fine_pitch_board(None, Nm::from_um(600));
+        let no_narrow_idx = StaticIndex::build(&no_narrow_board, &RouteSeed::default()).unwrap();
+        let mut no_narrow_counters = NarrowphaseCounters::default();
+        let no_narrow = compute_pad_escapes(
+            &no_narrow_idx,
+            &no_narrow_board.pads[0],
+            no_narrow_net,
+            &[0, 1],
+            Nm::from_mm(2.0),
+            &mut no_narrow_counters,
+        );
+        assert!(no_narrow.is_empty());
+        assert_eq!(no_narrow_counters, baseline);
+    }
+
+    #[test]
+    fn compute_necked_fallback_and_one_seg_max_len_boundaries() {
+        let mut b = Board::builder("fallback_unit", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(
+            DesignRules {
+                trace_width: Nm::from_um(200),
+                min_trace_width: Some(Nm::from_um(150)),
+                clearance: Nm::from_um(150),
+                min_clearance: Some(Nm::from_um(150)),
+                edge_clearance: Nm::from_um(500),
+                ..Default::default()
+            },
+        );
+        let n_pwr = b.add_net_with_rules("PWR", Some(Nm::from_um(600)), None);
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(5.0, 5.0),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(n_pwr),
+        );
+        let board = b.build();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+
+        // Exact minimum 1-seg length (150 um) succeeds and only uses pad's layer (0) and narrow widths.
+        let mut counters = NarrowphaseCounters::default();
+        let exact_150 = compute_necked_fallback(
+            &static_idx,
+            &board.pads[0],
+            n_pwr,
+            &[0, 1],
+            Nm::from_um(150),
+            &mut counters,
+        );
+        assert!(!exact_150.is_empty());
+        for esc in &exact_150 {
+            assert_eq!(esc.layer_idx, 0);
+            assert_eq!(esc.stubs.len(), 1);
+            assert!(esc.stubs[0].1 < Nm::from_um(600));
+        }
+
+        // Slightly above 150 um also succeeds (catches > mutated to <).
+        let above_150 = compute_necked_fallback(
+            &static_idx,
+            &board.pads[0],
+            n_pwr,
+            &[0, 1],
+            Nm::from_um(200),
+            &mut counters,
+        );
+        assert!(!above_150.is_empty());
+
+        // Zero max_neckdown_length returns immediately without any static checks.
+        let mut zero_counters = NarrowphaseCounters::default();
+        let zero = compute_necked_fallback(
+            &static_idx,
+            &board.pads[0],
+            n_pwr,
+            &[0, 1],
+            Nm(0),
+            &mut zero_counters,
+        );
+        assert!(zero.is_empty());
+        assert_eq!(zero_counters, NarrowphaseCounters::default());
+
+        // Tighter than minimum 1-seg length (100 um) yields no escape.
+        let too_short = compute_necked_fallback(
+            &static_idx,
+            &board.pads[0],
+            n_pwr,
+            &[0, 1],
+            Nm::from_um(100),
+            &mut counters,
+        );
+        assert!(too_short.is_empty());
+    }
+
+    #[test]
+    fn two_seg_escape_synthesizes_l_stubs_when_all_one_seg_rays_blocked() {
+        let mut b = Board::builder("two_seg_unit", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(
+            DesignRules {
+                trace_width: Nm::from_um(150),
+                min_trace_width: Some(Nm::from_um(150)),
+                clearance: Nm::from_um(150),
+                min_clearance: Some(Nm::from_um(150)),
+                edge_clearance: Nm::from_um(500),
+                ..Default::default()
+            },
+        );
+        // active_w = 300 um (half = 150 um), narrow stub_w = 150 um (half = 75 um).
+        let n_sig = b.add_net_with_rules("SIG", Some(Nm::from_um(300)), None);
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(5.0, 5.0),
+            Nm::from_um(100),
+            LayerId::TOP,
+            Some(n_sig),
+        );
+        // L-corridor of TOP keepouts around (5.0, 5.0):
+        // - W wall at x <= 4.90 (100 um gap: legal at 150 um, blocked at 300 um)
+        // - N wall at y >= 5.10 (100 um gap)
+        // - Thin E post at x in [5.10, 5.12], y >= 4.90 (blocks E, NE, SE rays from pad)
+        // - S cap at x <= 5.10, y <= 4.70 (blocks S beyond y = 4.80 and SW)
+        // Only a 2-segment L-stub (S by 200 um to (5.0, 4.80), then E by >= 250 um) escapes.
+        b.add_keepout(
+            "W",
+            Rect::from_mm(4.0, 4.0, 4.90, 6.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        b.add_keepout(
+            "N",
+            Rect::from_mm(4.0, 5.10, 6.0, 6.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        b.add_keepout(
+            "E_POST",
+            Rect::from_mm(5.10, 4.90, 5.12, 6.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        b.add_keepout(
+            "S_CAP",
+            Rect::from_mm(4.0, 4.0, 5.10, 4.70),
+            LayerSet::Single(LayerId::TOP),
+        );
+        let board = b.build();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut counters = NarrowphaseCounters::default();
+
+        // Below 200 + 250 = 450 um: no 2-segment escape fits.
+        let too_short = compute_pad_escapes(
+            &static_idx,
+            &board.pads[0],
+            n_sig,
+            &[0],
+            Nm::from_um(449),
+            &mut counters,
+        );
+        assert!(too_short.full_width.is_empty());
+        assert!(too_short.necked.is_empty());
+
+        // Exact 450 um: finds < 4 two-segment escapes (exercises non-empty tail return).
+        let exact = compute_pad_escapes(
+            &static_idx,
+            &board.pads[0],
+            n_sig,
+            &[0],
+            Nm::from_um(450),
+            &mut counters,
+        );
+        assert!(exact.full_width.is_empty());
+        assert!(
+            !exact.necked.is_empty() && exact.necked.len() < 4,
+            "expected 1..4 two-segment escapes at 450 um, got {}",
+            exact.necked.len()
+        );
+        for esc in &exact.necked {
+            assert_eq!(esc.stubs.len(), 2);
+            let (s1, w1) = esc.stubs[0];
+            let (s2, w2) = esc.stubs[1];
+            assert_eq!(w1, Nm::from_um(150));
+            assert_eq!(w2, Nm::from_um(150));
+            assert!(is_segment_statically_legal(&static_idx, s1, w1, 0, n_sig));
+            assert!(is_segment_statically_legal(&static_idx, s2, w2, 0, n_sig));
+            assert!(is_segment_statically_legal(
+                &static_idx,
+                Segment::new(esc.handoff, esc.handoff),
+                Nm::from_um(300),
+                0,
+                n_sig,
+            ));
+        }
+
+        // Generous 2.0 mm budget: caps at 4 two-segment escapes.
+        let capped = compute_pad_escapes(
+            &static_idx,
+            &board.pads[0],
+            n_sig,
+            &[0],
+            Nm::from_mm(2.0),
+            &mut counters,
+        );
+        assert_eq!(capped.necked.len(), 4);
+        for esc in &capped.necked {
+            assert_eq!(esc.stubs.len(), 2);
+            for &(seg, w) in &esc.stubs {
+                assert!(is_segment_statically_legal(&static_idx, seg, w, 0, n_sig));
+            }
+            assert!(is_segment_statically_legal(
+                &static_idx,
+                Segment::new(esc.handoff, esc.handoff),
+                Nm::from_um(300),
+                0,
+                n_sig,
             ));
         }
     }

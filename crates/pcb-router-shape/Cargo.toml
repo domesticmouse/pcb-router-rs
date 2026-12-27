@@ -13,6 +13,7 @@ rustc-hash = { workspace = true }
 [dev-dependencies]
 pcb-drc = { path = "../pcb-drc" }
 pcb-harness = { path = "../pcb-harness" }
+pcb-io = { path = "../pcb-io" }
 
 [lints]
 workspace = true

@@ -549,6 +549,8 @@ version = "0.1.0"
 dependencies = [
  "pcb-core",
  "pcb-drc",
+ "pcb-harness",
+ "pcb-io",
  "rustc-hash",
 ]
 

@@ -18,6 +18,8 @@
 
 /// Hybrid C2 continuous strictly-octilinear A\* search and reusable [`AstarScratch`].
 pub mod astar;
+/// Decoupled PathFinder negotiated congestion, sparse history map, and exact conflict detection.
+pub mod congestion;
 /// Stateless `Send + Sync` [`ShapeRouter`] and [`ShapeConfig`].
 pub mod engine;
 /// Static-triggered, cross-layer width-first stub-only **Neckdown** pad escape solver.
@@ -35,6 +37,13 @@ pub use astar::{
     ASTAR_SCRATCH_SOFT_SHRINK_CAP, AstarCounters, AstarEndpoint, AstarFailReason, AstarParams,
     AstarPath, AstarScratch, DynamicCostHook, DynamicEval, HeapItem, SearchNode, StateKey,
     StrictDynamicEvaluator, run_hybrid_c2_astar,
+};
+pub use congestion::{
+    CROSSING_BASE_NM, ConflictReport, DynamicConflict, HISTORY_CELL_PITCH_NM, HISTORY_INC_BASE_NM,
+    HISTORY_INC_STEP_NM, PathFinderDynamicEvaluator, STAGNATION_NEIGHBOR_RADIUS_NM,
+    SparseHistoryMap, VIA_CONFLICT_BASE_NM, detect_dynamic_conflicts,
+    find_stagnation_neighbor_nets, history_cell_coord, history_cell_rect, history_increment_nm,
+    scale_present_cost, track_track_overlap_span_nm, track_via_overlap_span_nm,
 };
 pub use engine::{ShapeConfig, ShapeRouter, ShapeRouterConfig};
 pub use escape::{PadEscape, PadEscapeSet, compute_necked_fallback, compute_pad_escapes};
