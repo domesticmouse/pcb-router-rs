@@ -2757,9 +2757,9 @@ mod tests {
             full_width: Vec::new(),
             necked: vec![PadEscape {
                 layer_idx: 0,
-                handoff: Point::mm(6.0, 4.0),
+                handoff: Point::mm(6.0, 3.975),
                 stubs: vec![(
-                    Segment::new(Point::mm(4.0, 4.0), Point::mm(6.0, 4.0)),
+                    Segment::new(Point::mm(4.0, 3.975), Point::mm(6.0, 3.975)),
                     Nm::from_um(150),
                 )],
             }],

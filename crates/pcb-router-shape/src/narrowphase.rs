@@ -284,7 +284,7 @@ pub fn check_segment_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = board.effective_clearance(Some(net), pad.net).0 as f64;
+            let req = static_idx.effective_clearance_nm(Some(net), pad.net) as f64;
             let actual = segment_to_pad_distance_nm(seg, pad) - half_w;
             if actual < req {
                 blocked = Some(StaticBlocker::Pad(pi));
@@ -309,7 +309,7 @@ pub fn check_segment_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = board.effective_clearance(Some(net), Some(lt.track.net)).0 as f64;
+            let req = static_idx.effective_clearance_nm(Some(net), Some(lt.track.net)) as f64;
             let actual = segment_to_segment_distance_nm(seg, lt.track.segment())
                 - half_w
                 - lt.track.width.half_f64();
@@ -336,7 +336,7 @@ pub fn check_segment_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = board.effective_clearance(Some(net), Some(lv.via.net)).0 as f64;
+            let req = static_idx.effective_clearance_nm(Some(net), Some(lv.via.net)) as f64;
             let actual = point_to_segment_distance_nm(lv.via.position, seg)
                 - half_w
                 - lv.via.diameter.half_f64();
@@ -363,10 +363,9 @@ pub fn check_segment_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = board
-                .effective_clearance(Some(net), Some(lz.net))
-                .max(lz.clearance.unwrap_or(Nm::ZERO))
-                .0 as f64;
+            let req = static_idx
+                .effective_clearance_nm(Some(net), Some(lz.net))
+                .max(lz.clearance.map_or(0, |c| c.0)) as f64;
             let threshold = req + half_w;
             if let Some(cp) =
                 segment_to_indexed_filled_polygon_closest_within_nm(seg, &lz.poly, threshold)
@@ -525,7 +524,7 @@ pub fn check_via_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = board.effective_clearance(Some(net), pad.net).0 as f64;
+            let req = static_idx.effective_clearance_nm(Some(net), pad.net) as f64;
             let actual = point_to_pad_distance_nm(pos, pad) - via_radius;
             if actual < req {
                 blocked = Some(StaticBlocker::Pad(pi));
@@ -553,7 +552,7 @@ pub fn check_via_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = board.effective_clearance(Some(net), Some(lt.track.net)).0 as f64;
+            let req = static_idx.effective_clearance_nm(Some(net), Some(lt.track.net)) as f64;
             let actual = point_to_segment_distance_nm(pos, lt.track.segment())
                 - via_radius
                 - lt.track.width.half_f64();
@@ -587,7 +586,7 @@ pub fn check_via_static_counted(
                 return ControlFlow::Break(());
             }
             if lv.via.net != net {
-                let req = board.effective_clearance(Some(net), Some(lv.via.net)).0 as f64;
+                let req = static_idx.effective_clearance_nm(Some(net), Some(lv.via.net)) as f64;
                 let actual = center_dist - via_radius - lv.via.diameter.half_f64();
                 if actual < req {
                     blocked = Some(StaticBlocker::LockedVia(vi));
@@ -616,10 +615,9 @@ pub fn check_via_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = board
-                .effective_clearance(Some(net), Some(lz.net))
-                .max(lz.clearance.unwrap_or(Nm::ZERO))
-                .0 as f64;
+            let req = static_idx
+                .effective_clearance_nm(Some(net), Some(lz.net))
+                .max(lz.clearance.map_or(0, |c| c.0)) as f64;
             let threshold = req + via_radius;
             if let Some(cp) =
                 point_to_indexed_filled_polygon_closest_within_nm(pos, &lz.poly, threshold)

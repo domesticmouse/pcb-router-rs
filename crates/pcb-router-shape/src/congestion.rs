@@ -416,20 +416,17 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
             };
         }
 
-        let board = self.static_idx.board();
         let half_w = width.half_f64();
         let half_w_ceil = ceil_half_i64(width.0);
         let max_clr = self.static_idx.max_board_clearance_nm();
         let sbb = seg.bbox();
         let iter = self.iteration;
+        // `DynTrack.bbox` and `DynVia.bbox` are already copper-inflated, so expanding `sbb`
+        // by `half_w_ceil + max_clr + 2` is sound without double-counting dynamic radii.
+        let q = expand_rect_saturating(sbb, half_w_ceil.saturating_add(max_clr).saturating_add(2));
 
         // 1. Live present congestion against foreign dynamic tracks on `layer_idx`.
         if self.dyn_idx.live_track_count() != 0 {
-            let expand = half_w_ceil
-                .saturating_add(self.dyn_idx.max_track_half_w_nm())
-                .saturating_add(max_clr)
-                .saturating_add(1);
-            let q = expand_rect_saturating(sbb, expand);
             let mut cands = 0u64;
             let mut dcalls = 0u64;
             self.dyn_idx.query_tracks(layer_idx, q, |_, dt| {
@@ -438,7 +435,9 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
                     return;
                 }
                 dcalls += 1;
-                let clr = board.effective_clearance(Some(net), Some(dt.net)).0;
+                let clr = self
+                    .static_idx
+                    .effective_clearance_nm(Some(net), Some(dt.net));
                 let dt_hw_f = dt.width.half_f64();
                 let actual = segment_to_segment_distance_nm(seg, dt.seg) - half_w - dt_hw_f;
                 if actual < clr as f64 {
@@ -454,11 +453,6 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
 
         // 2. Live present congestion against foreign dynamic vias spanning `layer_idx`.
         if self.dyn_idx.live_via_count() != 0 {
-            let expand = half_w_ceil
-                .saturating_add(self.dyn_idx.max_via_radius_nm())
-                .saturating_add(max_clr)
-                .saturating_add(1);
-            let q = expand_rect_saturating(sbb, expand);
             let mut cands = 0u64;
             let mut dcalls = 0u64;
             self.dyn_idx.query_vias(q, |_, dv| {
@@ -467,7 +461,9 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
                     return;
                 }
                 dcalls += 1;
-                let clr = board.effective_clearance(Some(net), Some(dv.net)).0;
+                let clr = self
+                    .static_idx
+                    .effective_clearance_nm(Some(net), Some(dv.net));
                 let dv_r_f = dv.diameter.half_f64();
                 let actual = point_to_segment_distance_nm(dv.pos, seg) - half_w - dv_r_f;
                 if actual < clr as f64 {
@@ -515,21 +511,16 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
             };
         }
 
-        let board = self.static_idx.board();
         let via_r = diameter.half_f64();
-        let via_r_ceil = ceil_half_i64(diameter.0);
+        let via_r_ceil = ceil_half_i64(diameter.max(drill).0);
         let via_drill_r = drill.half_f64();
         let max_clr = self.static_idx.max_board_clearance_nm();
         let pbb = Rect::new(pos, pos);
         let via_pen = scale_present_cost(VIA_CONFLICT_BASE_NM, self.iteration);
+        let q = expand_rect_saturating(pbb, via_r_ceil.saturating_add(max_clr).saturating_add(2));
 
         // 1. Dynamic vias with overlapping spans: hard-block Drill Overlap; negotiate clearance.
         if self.dyn_idx.live_via_count() != 0 {
-            let expand = via_r_ceil
-                .saturating_add(self.dyn_idx.max_via_radius_nm())
-                .saturating_add(max_clr)
-                .saturating_add(1);
-            let q = expand_rect_saturating(pbb, expand);
             let mut drill_blocked = false;
             let mut cands = 0u64;
             let mut dcalls = 0u64;
@@ -545,7 +536,10 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
                     return;
                 }
                 if dv.net != net {
-                    let clr = board.effective_clearance(Some(net), Some(dv.net)).0 as f64;
+                    let clr = self
+                        .static_idx
+                        .effective_clearance_nm(Some(net), Some(dv.net))
+                        as f64;
                     if center_dist - via_r - dv.diameter.half_f64() < clr {
                         extra_cost = extra_cost.saturating_add(via_pen);
                     }
@@ -560,11 +554,6 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
 
         // 2. Foreign dynamic tracks on every spanned layer.
         if self.dyn_idx.live_track_count() != 0 {
-            let expand = via_r_ceil
-                .saturating_add(self.dyn_idx.max_track_half_w_nm())
-                .saturating_add(max_clr)
-                .saturating_add(1);
-            let q = expand_rect_saturating(pbb, expand);
             for li in lo..=hi {
                 let mut cands = 0u64;
                 let mut dcalls = 0u64;
@@ -574,7 +563,10 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
                         return;
                     }
                     dcalls += 1;
-                    let clr = board.effective_clearance(Some(net), Some(dt.net)).0 as f64;
+                    let clr = self
+                        .static_idx
+                        .effective_clearance_nm(Some(net), Some(dt.net))
+                        as f64;
                     let actual =
                         point_to_segment_distance_nm(pos, dt.seg) - via_r - dt.width.half_f64();
                     if actual < clr {

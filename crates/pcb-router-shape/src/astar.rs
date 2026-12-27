@@ -257,19 +257,14 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         if self.dyn_idx.live_track_count() == 0 && self.dyn_idx.live_via_count() == 0 {
             return DynamicEval::Allow { extra_cost_nm: 0 };
         }
-        let board = self.static_idx.board();
         let half_w = width.half_f64();
         let half_w_ceil = ceil_half_i64(width.0);
         let max_clr = self.static_idx.max_board_clearance_nm();
         let sbb = seg.bbox();
+        let q = expand_rect_saturating(sbb, half_w_ceil.saturating_add(max_clr).saturating_add(2));
 
         // 1. Dynamic tracks on layer_idx.
         if self.dyn_idx.live_track_count() != 0 {
-            let expand = half_w_ceil
-                .saturating_add(self.dyn_idx.max_track_half_w_nm())
-                .saturating_add(max_clr)
-                .saturating_add(1);
-            let q = expand_rect_saturating(sbb, expand);
             let mut blocked_env: Option<OctEnvelope> = None;
             let mut cands = 0u64;
             let mut dcalls = 0u64;
@@ -279,7 +274,9 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                     return;
                 }
                 dcalls += 1;
-                let clr = board.effective_clearance(Some(net), Some(dt.net)).0;
+                let clr = self
+                    .static_idx
+                    .effective_clearance_nm(Some(net), Some(dt.net));
                 let actual =
                     segment_to_segment_distance_nm(seg, dt.seg) - half_w - dt.width.half_f64();
                 if actual < clr as f64 {
@@ -300,11 +297,6 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
 
         // 2. Dynamic vias spanning layer_idx.
         if self.dyn_idx.live_via_count() != 0 {
-            let expand = half_w_ceil
-                .saturating_add(self.dyn_idx.max_via_radius_nm())
-                .saturating_add(max_clr)
-                .saturating_add(1);
-            let q = expand_rect_saturating(sbb, expand);
             let mut blocked_env: Option<OctEnvelope> = None;
             let mut cands = 0u64;
             let mut dcalls = 0u64;
@@ -314,7 +306,9 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                     return;
                 }
                 dcalls += 1;
-                let clr = board.effective_clearance(Some(net), Some(dv.net)).0;
+                let clr = self
+                    .static_idx
+                    .effective_clearance_nm(Some(net), Some(dv.net));
                 let actual =
                     point_to_segment_distance_nm(dv.pos, seg) - half_w - dv.diameter.half_f64();
                 if actual < clr as f64 {
@@ -348,21 +342,16 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         if self.dyn_idx.live_track_count() == 0 && self.dyn_idx.live_via_count() == 0 {
             return DynamicEval::Allow { extra_cost_nm: 0 };
         }
-        let board = self.static_idx.board();
         let (lo, hi) = (lo_layer.min(hi_layer), lo_layer.max(hi_layer));
         let via_r = diameter.half_f64();
-        let via_r_ceil = ceil_half_i64(diameter.0);
+        let via_r_ceil = ceil_half_i64(diameter.max(drill).0);
         let via_drill_r = drill.half_f64();
         let max_clr = self.static_idx.max_board_clearance_nm();
         let pbb = Rect::new(pos, pos);
+        let q = expand_rect_saturating(pbb, via_r_ceil.saturating_add(max_clr).saturating_add(2));
 
         // 1. Dynamic vias with overlapping Via Spans (drill overlap for ANY net + foreign clearance).
         if self.dyn_idx.live_via_count() != 0 {
-            let expand = via_r_ceil
-                .saturating_add(self.dyn_idx.max_via_radius_nm())
-                .saturating_add(max_clr)
-                .saturating_add(1);
-            let q = expand_rect_saturating(pbb, expand);
             let mut blocked = false;
             let mut cands = 0u64;
             let mut dcalls = 0u64;
@@ -378,7 +367,10 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                     return;
                 }
                 if dv.net != net {
-                    let clr = board.effective_clearance(Some(net), Some(dv.net)).0 as f64;
+                    let clr = self
+                        .static_idx
+                        .effective_clearance_nm(Some(net), Some(dv.net))
+                        as f64;
                     if center_dist - via_r - dv.diameter.half_f64() < clr {
                         blocked = true;
                     }
@@ -393,11 +385,6 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
 
         // 2. Dynamic foreign tracks on every spanned layer.
         if self.dyn_idx.live_track_count() != 0 {
-            let expand = via_r_ceil
-                .saturating_add(self.dyn_idx.max_track_half_w_nm())
-                .saturating_add(max_clr)
-                .saturating_add(1);
-            let q = expand_rect_saturating(pbb, expand);
             for li in lo..=hi {
                 let mut blocked = false;
                 let mut cands = 0u64;
@@ -408,7 +395,10 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                         return;
                     }
                     dcalls += 1;
-                    let clr = board.effective_clearance(Some(net), Some(dt.net)).0 as f64;
+                    let clr = self
+                        .static_idx
+                        .effective_clearance_nm(Some(net), Some(dt.net))
+                        as f64;
                     let actual =
                         point_to_segment_distance_nm(pos, dt.seg) - via_r - dt.width.half_f64();
                     if actual < clr {
