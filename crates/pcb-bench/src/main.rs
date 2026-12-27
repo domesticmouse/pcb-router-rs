@@ -452,6 +452,12 @@ impl From<&RouteMetrics> for MetricsWidthFidelity {
 }
 
 #[derive(Serialize)]
+struct MetricsPhaseTiming<'a> {
+    name: &'a str,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
 struct MetricsScenarioOutcome<'a> {
     scenario_id: &'a str,
     passed: bool,
@@ -475,6 +481,7 @@ struct MetricsScenarioOutcome<'a> {
     drc_elapsed_ms: f64,
     estimated_heap_bytes: Option<u64>,
     notes: &'a [String],
+    phases: Vec<MetricsPhaseTiming<'a>>,
     svg: Option<String>,
 }
 
@@ -550,6 +557,7 @@ struct MetricsKicadResult<'a> {
     max_heap_mib: Option<f64>,
     budget_violations: &'a [String],
     notes: &'a [String],
+    phases: Vec<MetricsPhaseTiming<'a>>,
     svg: Option<String>,
     error: Option<&'a str>,
 }
@@ -608,6 +616,15 @@ fn render_metrics_json(
                     drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
                     estimated_heap_bytes: o.stats.estimated_heap_bytes,
                     notes: &o.stats.notes,
+                    phases: o
+                        .stats
+                        .phases
+                        .iter()
+                        .map(|p| MetricsPhaseTiming {
+                            name: &p.name,
+                            elapsed_ms: round_decimals(p.elapsed_ms, 3),
+                        })
+                        .collect(),
                     svg: args
                         .write_svgs()
                         .then(|| format!("{}/{}.svg", run.slug, o.scenario_id)),
@@ -685,6 +702,15 @@ fn render_metrics_json(
                             .max_heap_mib,
                         budget_violations: &o.budget_violations,
                         notes: &o.stats.notes,
+                        phases: o
+                            .stats
+                            .phases
+                            .iter()
+                            .map(|p| MetricsPhaseTiming {
+                                name: &p.name,
+                                elapsed_ms: round_decimals(p.elapsed_ms, 3),
+                            })
+                            .collect(),
                         svg: args
                             .write_svgs()
                             .then(|| format!("kicad/{}/{}.svg", run.slug, fx.id)),
@@ -930,6 +956,7 @@ pub(crate) mod tests {
                     iterations: 1,
                     estimated_heap_bytes: None,
                     notes: vec!["stub".into()],
+                    phases: Vec::new(),
                 },
                 debug: Default::default(),
             })
@@ -1675,5 +1702,400 @@ pub(crate) mod tests {
         assert!(html.contains("under_target 0.75mm (1) · wide_ok 92.3%"));
         assert!(html.contains("under_target 1.25mm (2) · wide_ok 87.5%"));
         assert!(html.contains("under_target 2.50mm (3) · wide_ok 75.0%"));
+    }
+
+    #[test]
+    fn render_metrics_serializes_phases_for_scenarios_and_kicad_fixtures() {
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let fixture = fixtures.into_iter().next().unwrap();
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+        };
+        let sc = vec![scenarios::direct_two_pad()];
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
+        report.outcomes[0].stats.phases = vec![
+            pcb_core::PhaseTiming {
+                name: "shape.init".into(),
+                elapsed_ms: 1.23456,
+            },
+            pcb_core::PhaseTiming {
+                name: "shape.pathfinder".into(),
+                elapsed_ms: 9.8764,
+            },
+        ];
+
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
+        fx_report.outcomes[0].stats.phases = vec![
+            pcb_core::PhaseTiming {
+                name: "pour.stage0_fanout".into(),
+                elapsed_ms: 0.5,
+            },
+            pcb_core::PhaseTiming {
+                name: "pour.stage2_initial_fill".into(),
+                elapsed_ms: 12.3456,
+            },
+        ];
+
+        let runs = vec![EngineRun {
+            slug: "stub-router".into(),
+            tagline: "stub",
+            is_baseline: false,
+            report,
+            fixture_report: fx_report,
+        }];
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+
+        let json_str = render_metrics_json(
+            &args,
+            "2026-01-01T00:00:00Z",
+            &sc,
+            std::slice::from_ref(&fixture),
+            &runs,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        let sc_phases = parsed["engines"][0]["outcomes"][0]["phases"]
+            .as_array()
+            .expect("scenario phases array");
+        assert_eq!(sc_phases.len(), 2);
+        assert_eq!(sc_phases[0]["name"], "shape.init");
+        assert_eq!(sc_phases[0]["elapsed_ms"], 1.235);
+        assert_eq!(sc_phases[1]["name"], "shape.pathfinder");
+        assert_eq!(sc_phases[1]["elapsed_ms"], 9.876);
+
+        let fx_phases = parsed["kicad_fixtures"][0]["results"][0]["phases"]
+            .as_array()
+            .expect("kicad fixture phases array");
+        assert_eq!(fx_phases.len(), 2);
+        assert_eq!(fx_phases[0]["name"], "pour.stage0_fanout");
+        assert_eq!(fx_phases[0]["elapsed_ms"], 0.5);
+        assert_eq!(fx_phases[1]["name"], "pour.stage2_initial_fill");
+        assert_eq!(fx_phases[1]["elapsed_ms"], 12.346);
+    }
+
+    #[test]
+    fn compare_bench_baseline_script_enforces_all_regression_gates() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/compare_bench_baseline.py");
+        assert!(script.is_file(), "missing {}", script.display());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let make_metrics = |fixtures: serde_json::Value| -> serde_json::Value {
+            serde_json::json!({ "kicad_fixtures": fixtures })
+        };
+        let make_res = |engine: &str,
+                        passed: bool,
+                        routed: usize,
+                        wl: f64,
+                        vias: usize,
+                        drc_v: usize,
+                        drc_w: usize,
+                        elapsed: f64,
+                        pour_ms: f64,
+                        budget: Vec<&str>,
+                        err: Option<&str>| {
+            serde_json::json!({
+                "engine": engine,
+                "passed": passed,
+                "routed_nets": routed,
+                "wirelength_mm": wl,
+                "vias": vias,
+                "drc_violations": drc_v,
+                "drc_warnings": drc_w,
+                "elapsed_ms": elapsed,
+                "budget_violations": budget,
+                "error": err,
+                "phases": [
+                    { "name": "pour.stage0_fanout", "elapsed_ms": 1.0 },
+                    { "name": "pour.stage1_route", "elapsed_ms": elapsed - pour_ms },
+                    { "name": "pour.stage2_initial_fill", "elapsed_ms": pour_ms - 1.0 }
+                ]
+            })
+        };
+
+        let base_json = make_metrics(serde_json::json!([
+            {
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": [
+                    make_res("shape-pathfinder", true, 10, 100.0, 5, 0, 0, 50.0, 30.0, vec![], None),
+                    make_res("grid-pathfinder", true, 10, 110.0, 6, 0, 0, 200.0, 30.0, vec![], None),
+                ]
+            },
+            {
+                "id": "fx_hard",
+                "expect_pass": false,
+                "results": [
+                    make_res("shape-pathfinder", false, 8, 80.0, 4, 2, 1, 40.0, 20.0, vec![], None),
+                ]
+            }
+        ]));
+        let base_path = tmp.path().join("base.json");
+        fs::write(
+            &base_path,
+            serde_json::to_string_pretty(&base_json).unwrap(),
+        )
+        .unwrap();
+
+        let run_cmp = |cand_name: &str, cand_val: serde_json::Value, exact: bool| {
+            let cand_path = tmp.path().join(cand_name);
+            fs::write(&cand_path, serde_json::to_string_pretty(&cand_val).unwrap()).unwrap();
+            let mut cmd = Command::new("python3");
+            cmd.arg(&script).arg(&base_path).arg(&cand_path);
+            if exact {
+                cmd.arg("--exact");
+            }
+            cmd.output().expect("python3 compare_bench_baseline.py")
+        };
+
+        // 1. Pass + subset filtering (ignores extra baseline engine & fixture) + improved speed/vias/wl.
+        let out_pass = run_cmp(
+            "pass.json",
+            make_metrics(serde_json::json!([
+                {
+                    "id": "fx_pass",
+                    "expect_pass": true,
+                    "results": [
+                        make_res("shape-pathfinder", true, 10, 99.5, 4, 0, 0, 25.0, 10.0, vec![], None)
+                    ]
+                }
+            ])),
+            false,
+        );
+        assert!(
+            out_pass.status.success(),
+            "expected pass, stderr={}",
+            String::from_utf8_lossy(&out_pass.stderr)
+        );
+        let stdout_pass = String::from_utf8_lossy(&out_pass.stdout);
+        assert!(stdout_pass.contains("3.00x"), "stdout={stdout_pass}");
+
+        // 2. Wirelength regression (> +0.001 mm fails; +0.001 mm passes).
+        let out_wl_ok = run_cmp(
+            "wl_ok.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": [make_res("shape-pathfinder", true, 10, 100.001, 5, 0, 0, 50.0, 30.0, vec![], None)]
+            }])),
+            false,
+        );
+        assert!(out_wl_ok.status.success());
+
+        let out_wl_fail = run_cmp(
+            "wl_fail.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": [make_res("shape-pathfinder", true, 10, 100.002, 5, 0, 0, 50.0, 30.0, vec![], None)]
+            }])),
+            false,
+        );
+        assert!(!out_wl_fail.status.success());
+
+        // 3. Via regression fails.
+        let out_via_fail = run_cmp(
+            "via_fail.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": [make_res("shape-pathfinder", true, 10, 100.0, 6, 0, 0, 50.0, 30.0, vec![], None)]
+            }])),
+            false,
+        );
+        assert!(!out_via_fail.status.success());
+
+        // 4. DRC violation, DRC warning, and passed=false fail on expect_pass == true.
+        for (name, res) in [
+            (
+                "drc_v.json",
+                make_res(
+                    "shape-pathfinder",
+                    true,
+                    10,
+                    100.0,
+                    5,
+                    1,
+                    0,
+                    50.0,
+                    30.0,
+                    vec![],
+                    None,
+                ),
+            ),
+            (
+                "drc_w.json",
+                make_res(
+                    "shape-pathfinder",
+                    true,
+                    10,
+                    100.0,
+                    5,
+                    0,
+                    1,
+                    50.0,
+                    30.0,
+                    vec![],
+                    None,
+                ),
+            ),
+            (
+                "not_passed.json",
+                make_res(
+                    "shape-pathfinder",
+                    false,
+                    10,
+                    100.0,
+                    5,
+                    0,
+                    0,
+                    50.0,
+                    30.0,
+                    vec![],
+                    None,
+                ),
+            ),
+        ] {
+            let out = run_cmp(
+                name,
+                make_metrics(serde_json::json!([{
+                    "id": "fx_pass",
+                    "expect_pass": true,
+                    "results": [res]
+                }])),
+                false,
+            );
+            assert!(!out.status.success(), "{name} should have failed");
+        }
+
+        // 5. On expect_pass == false: DRC violations/passed=false pass, but error, reduced routed_nets,
+        //    and non-empty budget_violations MUST fail.
+        let out_hard_ok = run_cmp(
+            "hard_ok.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_hard",
+                "expect_pass": false,
+                "results": [make_res("shape-pathfinder", false, 8, 80.0, 4, 2, 1, 35.0, 15.0, vec![], None)]
+            }])),
+            false,
+        );
+        assert!(out_hard_ok.status.success());
+
+        for (name, res) in [
+            (
+                "hard_err.json",
+                make_res(
+                    "shape-pathfinder",
+                    false,
+                    8,
+                    80.0,
+                    4,
+                    2,
+                    1,
+                    35.0,
+                    15.0,
+                    vec![],
+                    Some("boom"),
+                ),
+            ),
+            (
+                "hard_routed.json",
+                make_res(
+                    "shape-pathfinder",
+                    false,
+                    7,
+                    80.0,
+                    4,
+                    2,
+                    1,
+                    35.0,
+                    15.0,
+                    vec![],
+                    None,
+                ),
+            ),
+            (
+                "hard_budget.json",
+                make_res(
+                    "shape-pathfinder",
+                    false,
+                    8,
+                    80.0,
+                    4,
+                    2,
+                    1,
+                    35.0,
+                    15.0,
+                    vec!["heap > 64 MiB"],
+                    None,
+                ),
+            ),
+        ] {
+            let out = run_cmp(
+                name,
+                make_metrics(serde_json::json!([{
+                    "id": "fx_hard",
+                    "expect_pass": false,
+                    "results": [res]
+                }])),
+                false,
+            );
+            assert!(!out.status.success(), "{name} should have failed");
+        }
+
+        // 6. Missing baseline pair fails.
+        let out_missing = run_cmp(
+            "missing.json",
+            make_metrics(serde_json::json!([{
+                "id": "unknown_fixture",
+                "expect_pass": true,
+                "results": [make_res("shape-pathfinder", true, 1, 10.0, 0, 0, 0, 5.0, 2.0, vec![], None)]
+            }])),
+            false,
+        );
+        assert!(!out_missing.status.success());
+
+        // 7. --exact mode: abs(diff) <= 1e-6 passes, > 1e-6 or via diff fails even if improved.
+        let out_exact_ok = run_cmp(
+            "exact_ok.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": [make_res("shape-pathfinder", true, 10, 100.0000005, 5, 0, 0, 40.0, 20.0, vec![], None)]
+            }])),
+            true,
+        );
+        assert!(out_exact_ok.status.success());
+
+        let out_exact_wl_fail = run_cmp(
+            "exact_wl_fail.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": [make_res("shape-pathfinder", true, 10, 99.999, 5, 0, 0, 40.0, 20.0, vec![], None)]
+            }])),
+            true,
+        );
+        assert!(!out_exact_wl_fail.status.success());
+
+        let out_exact_via_fail = run_cmp(
+            "exact_via_fail.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": [make_res("shape-pathfinder", true, 10, 100.0, 4, 0, 0, 40.0, 20.0, vec![], None)]
+            }])),
+            true,
+        );
+        assert!(!out_exact_via_fail.status.success());
     }
 }

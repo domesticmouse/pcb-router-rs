@@ -478,6 +478,12 @@ pub(crate) struct GridEngine<'a> {
     pub(crate) ripup_tracks: Vec<Track>,
     /// Ripupable existing vias from `RouteSeed` (non-empty only when `allow_ripup == true`).
     pub(crate) ripup_vias: Vec<Via>,
+    /// Cumulative non-stale A* heap pops across PathFinder iterations.
+    pub(crate) pops: u64,
+    /// Cumulative A* heap pushes across PathFinder iterations.
+    pub(crate) pushes: u64,
+    /// Cumulative net rip-ups (`routes[ni].take()`) across PathFinder iterations.
+    pub(crate) ripups: u64,
     /// Deterministic counter of initial A* heap seeds pushed across `astar_search_to_tree` calls.
     #[cfg(test)]
     pub(crate) total_astar_heap_seeds: u64,
@@ -702,6 +708,9 @@ impl<'a> GridEngine<'a> {
             plane_trunks,
             ripup_tracks,
             ripup_vias,
+            pops: 0,
+            pushes: 0,
+            ripups: 0,
             #[cfg(test)]
             total_astar_heap_seeds: 0,
         };

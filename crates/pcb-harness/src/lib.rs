@@ -1,10 +1,12 @@
 pub mod fixtures;
 pub mod scenarios;
 
+use std::cmp::Reverse;
 use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use pcb_core::{RouteOutput, RouteStats, Router, RoutingSolution};
@@ -64,6 +66,27 @@ impl Default for HarnessConfig {
     }
 }
 
+/// Execute `f` inside a scoped Rayon thread pool configured by `jobs`, or directly on the
+/// caller thread when `jobs == Some(1)` (never initializing Rayon's global thread pool).
+///
+/// - `Some(1)`: runs `f()` directly on the caller thread.
+/// - `Some(n)` (`n > 1`): builds a scoped `n`-thread Rayon pool and runs `pool.install(f)`.
+/// - `None`: builds a scoped Rayon pool sized to available parallelism (`num_threads(0)`).
+/// - If pool construction fails, falls back to running `f()` directly on the caller thread.
+pub fn with_thread_pool<R: Send>(jobs: Option<NonZeroUsize>, f: impl FnOnce() -> R + Send) -> R {
+    if jobs.map(NonZeroUsize::get) == Some(1) {
+        return f();
+    }
+    let num_threads = jobs.map_or(0, NonZeroUsize::get);
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .build()
+    {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
+    }
+}
+
 pub(crate) fn map_suite<T, U, F>(items: &[T], jobs: Option<NonZeroUsize>, f: F) -> Vec<U>
 where
     T: Sync,
@@ -73,14 +96,78 @@ where
     if jobs.map(NonZeroUsize::get) == Some(1) {
         return items.iter().map(f).collect();
     }
-    let num_threads = jobs.map_or(0, NonZeroUsize::get);
-    match rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build()
-    {
-        Ok(pool) => pool.install(|| items.par_iter().map(f).collect()),
-        Err(_) => items.iter().map(f).collect(),
+    with_thread_pool(jobs, || {
+        if rayon::current_thread_index().is_some() {
+            items.par_iter().map(&f).collect()
+        } else {
+            items.iter().map(&f).collect()
+        }
+    })
+}
+
+/// Dispatch `items` in descending `weight` order (Longest Processing Time first, tie-broken by
+/// original index) using a pull-based `AtomicUsize` cursor inside a scoped Rayon pool, and
+/// return outputs in canonical input index order.
+///
+/// Runs strictly sequentially on the caller thread when `jobs == Some(1)` or `items.len() <= 1`,
+/// never initializing Rayon's global thread pool.
+pub(crate) fn map_suite_lpt<T, U, W, F>(
+    items: &[T],
+    jobs: Option<NonZeroUsize>,
+    weight: W,
+    f: F,
+) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+    W: Fn(&T) -> usize,
+    F: Fn(&T) -> U + Sync + Send,
+{
+    if jobs.map(NonZeroUsize::get) == Some(1) || items.len() <= 1 {
+        return items.iter().map(f).collect();
     }
+
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| (Reverse(weight(&items[i])), i));
+
+    with_thread_pool(jobs, || {
+        if rayon::current_thread_index().is_none() {
+            return items.iter().map(&f).collect();
+        }
+        let num_workers = rayon::current_num_threads().min(items.len()).max(1);
+        let cursor = AtomicUsize::new(0);
+        let mut buckets: Vec<Vec<(usize, U)>> = (0..num_workers).map(|_| Vec::new()).collect();
+
+        rayon::scope(|s| {
+            let order_ref = &order;
+            let cursor_ref = &cursor;
+            let f_ref = &f;
+            for bucket in &mut buckets {
+                s.spawn(move |_| {
+                    loop {
+                        let slot = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if slot >= order_ref.len() {
+                            break;
+                        }
+                        let idx = order_ref[slot];
+                        let out = f_ref(&items[idx]);
+                        bucket.push((idx, out));
+                    }
+                });
+            }
+        });
+
+        let mut slots: Vec<Option<U>> = (0..items.len()).map(|_| None).collect();
+        for bucket in buckets {
+            for (idx, val) in bucket {
+                slots[idx] = Some(val);
+            }
+        }
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("every LPT item produces one output"))
+            .collect()
+    })
 }
 
 fn default_svg_output_dir() -> PathBuf {
@@ -468,6 +555,7 @@ mod tests {
                     iterations: 1,
                     estimated_heap_bytes: None,
                     notes: vec!["stub".into()],
+                    phases: Vec::new(),
                 },
                 debug: Default::default(),
             })
@@ -670,6 +758,7 @@ mod tests {
                         iterations: 2,
                         estimated_heap_bytes: Some(2 * 1024 * 1024),
                         notes: Vec::new(),
+                        phases: Vec::new(),
                     },
                     svg_path: None,
                     error: None,
@@ -685,6 +774,7 @@ mod tests {
                         iterations: 1,
                         estimated_heap_bytes: None,
                         notes: Vec::new(),
+                        phases: Vec::new(),
                     },
                     svg_path: None,
                     error: None,
@@ -1697,6 +1787,7 @@ mod tests {
                         iterations: 1,
                         estimated_heap_bytes: self.heap,
                         notes: Vec::new(),
+                        phases: Vec::new(),
                     },
                     debug: Default::default(),
                 })
@@ -1802,5 +1893,71 @@ mod tests {
         );
         assert!(!relaxed.expect_pass);
         assert_eq!(relaxed.status(false), FixtureStatus::ExpectedFail);
+    }
+
+    #[test]
+    fn with_thread_pool_and_map_suite_lpt_respect_serial_and_canonical_order() {
+        let caller = std::thread::current().id();
+
+        // 1. Some(1) runs strictly on the caller thread without entering a Rayon pool.
+        let (tid_1, in_pool_1) = with_thread_pool(NonZeroUsize::new(1), || {
+            (
+                std::thread::current().id(),
+                rayon::current_thread_index().is_some(),
+            )
+        });
+        assert_eq!(tid_1, caller);
+        assert!(!in_pool_1);
+
+        // 2. Some(4) runs inside a scoped 4-thread Rayon pool.
+        let (in_pool_4, threads_4) = with_thread_pool(NonZeroUsize::new(4), || {
+            (
+                rayon::current_thread_index().is_some(),
+                rayon::current_num_threads(),
+            )
+        });
+        assert!(in_pool_4);
+        assert_eq!(threads_4, 4);
+
+        // 3. map_suite_lpt with Some(1) runs sequentially on caller thread in canonical order.
+        let items: Vec<usize> = (0..12).collect();
+        let serial_out = map_suite_lpt(
+            &items,
+            NonZeroUsize::new(1),
+            |&x| x * 10,
+            |&x| {
+                assert_eq!(std::thread::current().id(), caller);
+                assert!(rayon::current_thread_index().is_none());
+                x * 2 + 1
+            },
+        );
+        let expected: Vec<usize> = items.iter().map(|&x| x * 2 + 1).collect();
+        assert_eq!(serial_out, expected);
+
+        // 4. map_suite_lpt with Some(4) preserves canonical output order despite reversed weights.
+        let parallel_out = map_suite_lpt(
+            &items,
+            NonZeroUsize::new(4),
+            |&x| x * 100, // reversed relative to index order -> heaviest items dispatched first
+            |&x| {
+                assert!(rayon::current_thread_index().is_some());
+                x * 2 + 1
+            },
+        );
+        assert_eq!(parallel_out, expected);
+
+        // 5. Single-item and empty slices stay on caller thread even when jobs == Some(4).
+        let empty: Vec<usize> = map_suite_lpt(&[], NonZeroUsize::new(4), |&x: &usize| x, |&x| x);
+        assert!(empty.is_empty());
+        let single = map_suite_lpt(
+            &[42usize],
+            NonZeroUsize::new(4),
+            |&x| x,
+            |&x| {
+                assert_eq!(std::thread::current().id(), caller);
+                x + 1
+            },
+        );
+        assert_eq!(single, vec![43]);
     }
 }

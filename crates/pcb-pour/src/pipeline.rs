@@ -2,11 +2,11 @@
 //! (ADR-0008, ADR-0012).
 
 use std::cmp::Reverse;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pcb_core::{
-    Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection, Point,
-    RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter, Via,
+    Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection,
+    PhaseTiming, Point, RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter, Via,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -130,6 +130,10 @@ fn pour_err_to_route_err(err: PourError) -> RouteError {
     RouteError::RoutingFailed(format!("pour failed: {err}"))
 }
 
+fn duration_to_ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
 /// Identify all poured nets sorted by `(Reverse(max_priority), Reverse(track_w), net_id)` and
 /// the subset of poured nets whose connectable pads all lie inside or project onto a same-net
 /// **Zone Outline** (ADR-0008, ADR-0014).
@@ -245,7 +249,9 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let (ordered_poured, deferred_nets) = classify_poured_nets(board);
 
         // Stage 0: Pre-route Plane Fanout and effective inner Power-layer PlaneTrunks (ADR-0009).
+        let stage0_start = Instant::now();
         let fanout = run_plane_fanout(board, &self.config).map_err(pour_err_to_route_err)?;
+        let stage0_ms = duration_to_ms(stage0_start.elapsed());
         let nets_with_plane_trunks: FxHashSet<NetId> =
             fanout.plane_trunks.iter().map(|t| t.net).collect();
         let locked_fanout_tracks: FxHashSet<(NetId, LayerId, Point, Point)> = fanout
@@ -274,20 +280,27 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             allow_power_layer_tracks: self.config.allow_power_layer_tracks,
             ..RouteSeed::default()
         };
+        let stage1_start = Instant::now();
         let inner_out = self.inner.route_seeded(board, &initial_seed)?;
+        let stage1_ms = duration_to_ms(stage1_start.elapsed());
 
         let mut total_iterations = inner_out.stats.iterations;
         let mut peak_heap_bytes = inner_out.stats.estimated_heap_bytes;
         let mut notes = inner_out.stats.notes;
+        let inner_phases = inner_out.stats.phases;
 
         let mut tracks = inner_out.solution.tracks;
         let mut vias = inner_out.solution.vias;
 
         // Stage 2: Initial copper pour fill.
+        let stage2_start = Instant::now();
         let mut pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+        let stage2_ms = duration_to_ms(stage2_start.elapsed());
+        let mut fill_calls: u32 = 1;
 
         // Stage 3: Process poured nets in descending priority order `(Reverse(max_priority), net_id)`
         // with two-phase stitching, Tier 1–3 recovery, and intermediate re-pours.
+        let stage3_start = Instant::now();
         let mut total_stitch_vias = 0usize;
         let mut total_rescued_islands = 0usize;
         let mut total_recovery_tracks = 0usize;
@@ -306,6 +319,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
 
             if stitch_out.placed_vias != 0 {
                 pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                fill_calls += 1;
             }
 
             // Tier 1 -> Tier 2 -> Tier 3 recovery if pad-bearing components remain disconnected.
@@ -322,6 +336,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                 );
                 if rec_stats.modified {
                     pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                    fill_calls += 1;
                 }
             }
 
@@ -363,20 +378,27 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             total_recovery_vias += rec_stats.tier1_vias;
             total_tier2_runs += rec_stats.tier2_runs;
             total_tier3_iters += rec_stats.tier3_iters;
+            fill_calls += rec_stats.fill_calls;
 
             higher_priority_nets.insert(net_id);
         }
+        let stage3_ms = duration_to_ms(stage3_start.elapsed());
 
         // Stage 3b: Optional EMI and return-path Stitching Via policies (ADR-0010).
         // Completely skipped when `config.emi` has all sub-policies disabled (default).
         let mut emi_out = EmiStitchOutcome::default();
-        if self.config.emi.is_enabled() {
+        let stage3b_ms = if self.config.emi.is_enabled() {
+            let stage3b_start = Instant::now();
             emi_out = run_emi_stitching(board, &pour, &tracks, &mut vias, &self.config.emi)
                 .map_err(pour_err_to_route_err)?;
             if emi_out.total_placed() != 0 {
                 pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                fill_calls += 1;
             }
-        }
+            Some(duration_to_ms(stage3b_start.elapsed()))
+        } else {
+            None
+        };
 
         let debug = build_merged_overlay(
             inner_out.debug,
@@ -388,7 +410,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let zone_count = pour.zones.len();
 
         notes.push(format!(
-            "pour-pipeline: fanout_vias={} fanout_stubs={} fanout_shared={} fanout_unfanned={} deferred={} stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} tier1_tracks={} tier1_vias={} tier2_runs={} tier3_iters={} zones={} dead_copper={}",
+            "pour-pipeline: fanout_vias={} fanout_stubs={} fanout_shared={} fanout_unfanned={} deferred={} stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} tier1_tracks={} tier1_vias={} tier2_runs={} tier3_iters={} zones={} dead_copper={} fill_calls={} fanout_fill_calls={}",
             fanout.vias.len(),
             fanout.tracks.len(),
             fanout.shared_count,
@@ -405,7 +427,39 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             total_tier3_iters,
             zone_count,
             dead_count,
+            fill_calls,
+            fanout.fill_calls,
         ));
+
+        let mut phases = Vec::new();
+        phases.push(PhaseTiming {
+            name: "pour.stage0_fanout".to_string(),
+            elapsed_ms: stage0_ms,
+        });
+        phases.push(PhaseTiming {
+            name: "pour.stage1_route".to_string(),
+            elapsed_ms: stage1_ms,
+        });
+        for p in inner_phases {
+            phases.push(PhaseTiming {
+                name: format!("inner.{}", p.name),
+                elapsed_ms: p.elapsed_ms,
+            });
+        }
+        phases.push(PhaseTiming {
+            name: "pour.stage2_initial_fill".to_string(),
+            elapsed_ms: stage2_ms,
+        });
+        phases.push(PhaseTiming {
+            name: "pour.stage3_stitch_and_recovery".to_string(),
+            elapsed_ms: stage3_ms,
+        });
+        if let Some(ms) = stage3b_ms {
+            phases.push(PhaseTiming {
+                name: "pour.stage3b_emi".to_string(),
+                elapsed_ms: ms,
+            });
+        }
 
         let mut solution = pcb_core::RoutingSolution::new();
         solution.tracks = tracks;
@@ -415,10 +469,11 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         Ok(RouteOutput {
             solution,
             stats: RouteStats {
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                elapsed_ms: duration_to_ms(started.elapsed()),
                 iterations: total_iterations,
                 estimated_heap_bytes: peak_heap_bytes,
                 notes,
+                phases,
             },
             debug,
         })
@@ -440,14 +495,21 @@ impl<R: Router> Router for PostPourRouter<R> {
         let started = Instant::now();
         board.validate()?;
 
+        let stage1_start = Instant::now();
         let inner_out = self.inner.route(board)?;
+        let stage1_ms = duration_to_ms(stage1_start.elapsed());
         let mut tracks = inner_out.solution.tracks;
         let mut vias = inner_out.solution.vias;
         let mut notes = inner_out.stats.notes;
+        let inner_phases = inner_out.stats.phases;
 
         let (ordered_poured, _) = classify_poured_nets(board);
+        let stage2_start = Instant::now();
         let mut pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+        let stage2_ms = duration_to_ms(stage2_start.elapsed());
+        let mut fill_calls: u32 = 1;
 
+        let stage3_start = Instant::now();
         let mut total_stitch_vias = 0usize;
         let mut total_rescued_islands = 0usize;
         let mut total_tier1_tracks = 0usize;
@@ -462,6 +524,7 @@ impl<R: Router> Router for PostPourRouter<R> {
 
             if stitch_out.placed_vias != 0 {
                 pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                fill_calls += 1;
             }
 
             let mut rec_stats = RecoveryStats::default();
@@ -479,18 +542,25 @@ impl<R: Router> Router for PostPourRouter<R> {
                 total_tier1_vias += rec_stats.tier1_vias;
                 if rec_stats.modified {
                     pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                    fill_calls += 1;
                 }
             }
         }
+        let stage3_ms = duration_to_ms(stage3_start.elapsed());
 
         let mut emi_out = EmiStitchOutcome::default();
-        if self.config.emi.is_enabled() {
+        let stage3b_ms = if self.config.emi.is_enabled() {
+            let stage3b_start = Instant::now();
             emi_out = run_emi_stitching(board, &pour, &tracks, &mut vias, &self.config.emi)
                 .map_err(pour_err_to_route_err)?;
             if emi_out.total_placed() != 0 {
                 pour = fill_zones(board, &tracks, &vias).map_err(pour_err_to_route_err)?;
+                fill_calls += 1;
             }
-        }
+            Some(duration_to_ms(stage3b_start.elapsed()))
+        } else {
+            None
+        };
 
         let debug =
             build_merged_overlay(inner_out.debug, &[], &pour, self.config.emit_debug_overlay);
@@ -498,7 +568,7 @@ impl<R: Router> Router for PostPourRouter<R> {
         let zone_count = pour.zones.len();
 
         notes.push(format!(
-            "post-pour: stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} tier1_tracks={} tier1_vias={} zones={} dead_copper={}",
+            "post-pour: stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} tier1_tracks={} tier1_vias={} zones={} dead_copper={} fill_calls={}",
             total_stitch_vias,
             total_rescued_islands,
             emi_out.return_path_vias,
@@ -508,7 +578,34 @@ impl<R: Router> Router for PostPourRouter<R> {
             total_tier1_vias,
             zone_count,
             dead_count,
+            fill_calls,
         ));
+
+        let mut phases = Vec::new();
+        phases.push(PhaseTiming {
+            name: "pour.stage1_route".to_string(),
+            elapsed_ms: stage1_ms,
+        });
+        for p in inner_phases {
+            phases.push(PhaseTiming {
+                name: format!("inner.{}", p.name),
+                elapsed_ms: p.elapsed_ms,
+            });
+        }
+        phases.push(PhaseTiming {
+            name: "pour.stage2_initial_fill".to_string(),
+            elapsed_ms: stage2_ms,
+        });
+        phases.push(PhaseTiming {
+            name: "pour.stage3_stitch_and_recovery".to_string(),
+            elapsed_ms: stage3_ms,
+        });
+        if let Some(ms) = stage3b_ms {
+            phases.push(PhaseTiming {
+                name: "pour.stage3b_emi".to_string(),
+                elapsed_ms: ms,
+            });
+        }
 
         let mut solution = pcb_core::RoutingSolution::new();
         solution.tracks = tracks;
@@ -518,10 +615,11 @@ impl<R: Router> Router for PostPourRouter<R> {
         Ok(RouteOutput {
             solution,
             stats: RouteStats {
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                elapsed_ms: duration_to_ms(started.elapsed()),
                 iterations: inner_out.stats.iterations,
                 estimated_heap_bytes: inner_out.stats.estimated_heap_bytes,
                 notes,
+                phases,
             },
             debug,
         })
@@ -579,6 +677,10 @@ mod tests {
                     iterations: 4,
                     estimated_heap_bytes: Some(2048),
                     notes: vec!["inner-note".to_string()],
+                    phases: vec![PhaseTiming {
+                        name: "mock.route".to_string(),
+                        elapsed_ms: 1.5,
+                    }],
                 },
                 debug,
             })
@@ -595,6 +697,10 @@ mod tests {
             out.stats.iterations = 3;
             out.stats.estimated_heap_bytes = Some(4096);
             out.stats.notes.push("inner-seeded-note".to_string());
+            out.stats.phases.push(PhaseTiming {
+                name: "mock.seeded".to_string(),
+                elapsed_ms: 0.75,
+            });
             let mut layer = DebugLayer::new("inner-seeded");
             layer.primitives.push(DebugPrimitive::Circle {
                 center: Point::mm(5.0, 5.0),
@@ -647,12 +753,29 @@ mod tests {
         assert_eq!(out.stats.iterations, 4);
         assert_eq!(out.stats.estimated_heap_bytes, Some(2048));
         assert_eq!(out.stats.notes, vec!["inner-note"]);
+        assert_eq!(
+            out.stats
+                .phases
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mock.route"]
+        );
         assert_eq!(out.debug.layers.len(), 1);
 
         let post = PostPourRouter::new(MockRouter::new("mock-post"));
         let out_post = post.route(&board).expect("post short-circuit succeeds");
         assert_eq!(post.inner().route_calls.load(Ordering::SeqCst), 1);
         assert_eq!(out_post.stats.notes, vec!["inner-note"]);
+        assert_eq!(
+            out_post
+                .stats
+                .phases
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mock.route"]
+        );
     }
 
     #[test]
@@ -691,8 +814,25 @@ mod tests {
                 .stats
                 .notes
                 .iter()
-                .any(|n| n.starts_with("pour-pipeline:"))
+                .any(|n| n.starts_with("pour-pipeline:")
+                    && n.contains("fill_calls=1 fanout_fill_calls=0"))
         );
+        assert_eq!(
+            out_on
+                .stats
+                .phases
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "pour.stage0_fanout",
+                "pour.stage1_route",
+                "inner.mock.seeded",
+                "pour.stage2_initial_fill",
+                "pour.stage3_stitch_and_recovery",
+            ]
+        );
+        assert!(out_on.stats.phases.iter().all(|p| p.elapsed_ms >= 0.0));
         assert!(!out_on.debug.is_empty());
         assert!(out_on.debug.layers.iter().any(|l| l.name == "inner-seeded"));
 
@@ -1177,6 +1317,25 @@ mod tests {
         assert!(!note.contains("stitch_vias=0 "), "note={note}");
         assert!(note.contains("rescued_islands=1 "), "note={note}");
         assert!(!note.contains("emi_grid=0 "), "note={note}");
+        assert!(
+            note.contains("fill_calls=3 fanout_fill_calls=1"),
+            "expected stage2 + stitch + emi fills and 1 fanout fill, note={note}"
+        );
+        assert_eq!(
+            out.stats
+                .phases
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "pour.stage0_fanout",
+                "pour.stage1_route",
+                "inner.mock.seeded",
+                "pour.stage2_initial_fill",
+                "pour.stage3_stitch_and_recovery",
+                "pour.stage3b_emi",
+            ]
+        );
         // Verify re-pour after EMI cut antipads in the IN1 VCC zone around every GND via.
         let vcc_zone = out
             .solution
@@ -1206,6 +1365,25 @@ mod tests {
         assert!(!post_note.contains("stitch_vias=0 "), "note={post_note}");
         assert!(post_note.contains("rescued_islands=1 "), "note={post_note}");
         assert!(!post_note.contains("emi_grid=0 "), "note={post_note}");
+        assert!(
+            post_note.contains("fill_calls=3"),
+            "expected stage2 + stitch + emi fills in post-pour, note={post_note}"
+        );
+        assert_eq!(
+            post_out
+                .stats
+                .phases
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "pour.stage1_route",
+                "inner.mock.route",
+                "pour.stage2_initial_fill",
+                "pour.stage3_stitch_and_recovery",
+                "pour.stage3b_emi",
+            ]
+        );
         let post_vcc = post_out
             .solution
             .zones
@@ -1265,6 +1443,10 @@ mod tests {
         assert!(!n1.contains("tier1_vias=0 "), "note={n1}");
         assert!(n1.contains("tier2_runs=0 "), "note={n1}");
         assert!(n1.contains("tier3_iters=0 "), "note={n1}");
+        assert!(
+            n1.contains("fill_calls=2 fanout_fill_calls=0"),
+            "expected stage2 + tier1 fills, note={n1}"
+        );
 
         let post1 = PostPourRouter::new(MockRouter::new("mock"));
         let pout1 = post1.route(&board1).expect("tier1 post");
@@ -1276,6 +1458,24 @@ mod tests {
             .unwrap();
         assert!(!pn1.contains("tier1_tracks=0 "), "note={pn1}");
         assert!(!pn1.contains("tier1_vias=0 "), "note={pn1}");
+        assert!(
+            pn1.contains("fill_calls=2"),
+            "expected stage2 + tier1 fills in post-pour, note={pn1}"
+        );
+        assert_eq!(
+            pout1
+                .stats
+                .phases
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "pour.stage1_route",
+                "inner.mock.route",
+                "pour.stage2_initial_fill",
+                "pour.stage3_stitch_and_recovery",
+            ]
+        );
 
         // Case B: Tier 2 and Tier 3 recovery:
         // Two GND SMD pads on TOP, BOTTOM zone only covers G1; a foreign SIG track blocks G2
@@ -1366,6 +1566,16 @@ mod tests {
             .unwrap();
         assert!(n2.contains("tier2_runs=1 "), "note={n2}");
         assert!(n2.contains("tier3_iters=1 "), "note={n2}");
+        assert!(
+            n2.contains("fill_calls=3 fanout_fill_calls=0"),
+            "expected stage2 + tier2 + tier3 fills, note={n2}"
+        );
+    }
+
+    #[test]
+    fn duration_to_ms_converts_duration_accurately() {
+        assert!((duration_to_ms(Duration::from_millis(25)) - 25.0).abs() < 1e-9);
+        assert!((duration_to_ms(Duration::from_micros(500)) - 0.5).abs() < 1e-9);
     }
 
     #[test]

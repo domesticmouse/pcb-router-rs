@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
+use std::time::Instant;
 
 use pcb_core::distance::{
     point_to_pad_distance_nm, point_to_segment_distance_nm, segment_to_keepout_distance_nm,
@@ -11,6 +12,7 @@ use pcb_core::{
     resolve_via_span_indices,
 };
 
+use crate::duration_to_ms;
 use crate::grid::{
     Cell, GridEngine, GridGeom, NeckedStubCheck, NetRoute, ResolvedPadEntry, StubSegment,
     net_bbox_perimeter,
@@ -184,6 +186,18 @@ fn history_increment(iter: u32) -> u32 {
     250 + iter * 100
 }
 
+pub(crate) struct GridRunOutcome {
+    pub(crate) solution: RoutingSolution,
+    pub(crate) iterations: u32,
+    pub(crate) debug: DebugOverlay,
+    pub(crate) pathfinder_ms: f64,
+    pub(crate) emit_ms: f64,
+    pub(crate) debug_overlay_ms: f64,
+    pub(crate) pops: u64,
+    pub(crate) pushes: u64,
+    pub(crate) ripups: u64,
+}
+
 impl<'a> GridEngine<'a> {
     #[expect(clippy::too_many_arguments)]
     fn collect_route_conflicts(
@@ -348,7 +362,8 @@ impl<'a> GridEngine<'a> {
         }))
     }
 
-    pub(crate) fn run(&mut self) -> Result<(RoutingSolution, u32, DebugOverlay), RouteError> {
+    pub(crate) fn run(&mut self) -> Result<GridRunOutcome, RouteError> {
+        let pf_start = Instant::now();
         // Order nets by ascending bounding-box span (shorter nets first, longer nets adapt),
         // skipping any net listed in `RouteSeed::skip_nets`.
         let mut net_order: Vec<NetId> = self
@@ -401,6 +416,7 @@ impl<'a> GridEngine<'a> {
                 any_rerouted = true;
 
                 if let Some(old) = routes[ni].take() {
+                    self.ripups += 1;
                     self.stamp_net(&old, -1);
                 }
 
@@ -467,9 +483,11 @@ impl<'a> GridEngine<'a> {
                     self.history_diag[sq as usize].saturating_add(hist_inc);
             }
         }
+        let pathfinder_ms = duration_to_ms(pf_start.elapsed());
 
         // Convert grid routes into simplified continuous geometry (`Track` + `Via`),
         // preserving all locked/fixed seeded copper verbatim.
+        let emit_start = Instant::now();
         let mut solution = RoutingSolution::new();
         for it in &self.fixed_copper.tracks {
             solution.tracks.push(it.track.clone());
@@ -485,14 +503,27 @@ impl<'a> GridEngine<'a> {
                 self.emit_net_geometry(&route, &mut solution);
             }
         }
+        let emit_ms = duration_to_ms(emit_start.elapsed());
 
-        let debug = if self.cfg.emit_debug_overlay {
-            self.build_debug_overlay()
+        let (debug, debug_overlay_ms) = if self.cfg.emit_debug_overlay {
+            let dbg_start = Instant::now();
+            let overlay = self.build_debug_overlay();
+            (overlay, duration_to_ms(dbg_start.elapsed()))
         } else {
-            DebugOverlay::new()
+            (DebugOverlay::new(), 0.0)
         };
 
-        Ok((solution, iterations, debug))
+        Ok(GridRunOutcome {
+            solution,
+            iterations,
+            debug,
+            pathfinder_ms,
+            emit_ms,
+            debug_overlay_ms,
+            pops: self.pops,
+            pushes: self.pushes,
+            ripups: self.ripups,
+        })
     }
 
     pub(crate) fn route_net(
@@ -1281,6 +1312,7 @@ impl<'a> GridEngine<'a> {
                 idx: src as u32,
                 dir: 8,
             });
+            self.pushes += 1;
             #[cfg(test)]
             {
                 self.total_astar_heap_seeds += 1;
@@ -1292,6 +1324,7 @@ impl<'a> GridEngine<'a> {
             if item.g != self.g_score[item_idx] {
                 continue;
             }
+            self.pops += 1;
             if self.tree_gen[item_idx] == tree_epoch {
                 // Reconstruct path from goal back to source.
                 let mut rev = Vec::new();
@@ -1437,6 +1470,7 @@ impl<'a> GridEngine<'a> {
                             idx: nidx as u32,
                             dir: dir_i as u8,
                         });
+                        self.pushes += 1;
                     }
                 }
             }
@@ -1533,6 +1567,7 @@ impl<'a> GridEngine<'a> {
                                 idx: nidx as u32,
                                 dir: 8,
                             });
+                            self.pushes += 1;
                         }
                     }
                 }
@@ -2299,8 +2334,11 @@ mod tests {
             ..Default::default()
         };
         let mut eng1 = GridEngine::new(&board1, &cfg).expect("eng1");
-        let (_, iters, _) = eng1.run().expect("run");
-        assert_eq!(iters, 1, "conflict-free board must break on iteration 1");
+        let out1 = eng1.run().expect("run");
+        assert_eq!(
+            out1.iterations, 1,
+            "conflict-free board must break on iteration 1"
+        );
 
         // 2. Test resolve_pad_entries_for_pad & is_stub_clear boundaries:
         //    - Tier-1b endcap entry (no Tier-1a), one blocked & one clear
@@ -3018,8 +3056,8 @@ mod tests {
             ..Default::default()
         };
         let mut eng_t = GridEngine::new_seeded(&board_t, &cfg, &seed_t).unwrap();
-        let (sol_t, _, _) = eng_t.run().unwrap();
-        assert_eq!(sol_t.tracks, detour);
+        let out_t = eng_t.run().unwrap();
+        assert_eq!(out_t.solution.tracks, detour);
 
         let mut bv = Board::builder("run_via_seed", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(2);
         let nv = bv.add_net("NV");
@@ -3052,8 +3090,8 @@ mod tests {
             ..Default::default()
         };
         let mut eng_v = GridEngine::new_seeded(&board_v, &cfg, &seed_v).unwrap();
-        let (sol_v, _, _) = eng_v.run().unwrap();
-        assert_eq!(sol_v.vias, vec![custom_via]);
+        let out_v = eng_v.run().unwrap();
+        assert_eq!(out_v.solution.vias, vec![custom_via]);
     }
 
     #[test]

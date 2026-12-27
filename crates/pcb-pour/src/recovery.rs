@@ -32,6 +32,7 @@ pub(crate) struct RecoveryStats {
     pub(crate) inner_iterations: u32,
     pub(crate) peak_heap_bytes: Option<u64>,
     pub(crate) modified: bool,
+    pub(crate) fill_calls: u32,
 }
 
 impl RecoveryStats {
@@ -390,6 +391,7 @@ pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
     stats.record_heap(out.stats.estimated_heap_bytes);
 
     let new_pour = fill_zones(board, &out.solution.tracks, &out.solution.vias)?;
+    stats.fill_calls += 1;
     let after_missing = missing_pad_connections(
         board,
         net_id,
@@ -589,6 +591,7 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
         let mut cand_tracks = out.solution.tracks;
         let mut cand_vias = out.solution.vias;
         let mut cand_pour = fill_zones(board, &cand_tracks, &cand_vias)?;
+        stats.fill_calls += 1;
 
         // Re-stitch and try Tier 1 dog-bone on the newly opened space.
         let stitch_out = stitch_net_pours(
@@ -601,6 +604,7 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
         )?;
         if stitch_out.placed_vias != 0 {
             cand_pour = fill_zones(board, &cand_tracks, &cand_vias)?;
+            stats.fill_calls += 1;
         }
         let mut tmp_stats = RecoveryStats::default();
         recover_tier1_dogbone(
@@ -614,6 +618,7 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
         );
         if tmp_stats.modified {
             cand_pour = fill_zones(board, &cand_tracks, &cand_vias)?;
+            stats.fill_calls += 1;
         }
 
         // Verify none of the ripped-up blocking nets became disconnected.
@@ -1707,6 +1712,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(st.tier3_iters, 2);
+            assert_eq!(st.fill_calls, 2);
             assert!(st.modified);
             assert_eq!(tr.len(), 2);
         }
@@ -1806,6 +1812,142 @@ mod tests {
                 s1_holes_after > s1_holes_before,
                 "re-pour after stitching must carve clearance hole in foreign L2 zone"
             );
+            assert_eq!(
+                st.fill_calls, 2,
+                "Tier 3 initial fill + post-stitch re-pour must record 2 fill_calls"
+            );
+        }
+
+        // 6. Test Tier 3 internal Tier 1 dog-bone modification triggers re-pour and increments fill_calls.
+        {
+            let mut board_t1 = two_layer_board(
+                vec![net(0, "GND"), net(1, "S1")],
+                vec![
+                    tht_pad(0, NetId(0), 4_000_000, 10_000_000, 1_200_000),
+                    smd_pad(1, NetId(0), LayerId(0), 14_000_000, 10_000_000, 1_000_000),
+                    smd_pad(2, NetId(1), LayerId(0), 14_000_000, 5_000_000, 600_000),
+                    smd_pad(3, NetId(1), LayerId(0), 14_000_000, 15_000_000, 600_000),
+                ],
+            );
+            board_t1.zones = vec![make_zone_outline(
+                NetId(0),
+                LayerId(1),
+                1_500_000,
+                1_500_000,
+                18_500_000,
+                18_500_000,
+            )];
+            // S1 track runs right across G2 so Tier 3 selects S1 as blocker; MockRouter moves S1
+            // out of the way (away from G2), enabling internal Tier 1 dog-bone to connect G2!
+            let blocking_s1 = Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::nm(14_000_000, 5_000_000),
+                end: Point::nm(14_000_000, 15_000_000),
+                width: Nm(200_000),
+            };
+            let moved_s1 = vec![
+                Track {
+                    net: NetId(1),
+                    layer: LayerId(0),
+                    start: Point::nm(14_000_000, 5_000_000),
+                    end: Point::nm(18_000_000, 5_000_000),
+                    width: Nm(200_000),
+                },
+                Track {
+                    net: NetId(1),
+                    layer: LayerId(0),
+                    start: Point::nm(18_000_000, 5_000_000),
+                    end: Point::nm(18_000_000, 15_000_000),
+                    width: Nm(200_000),
+                },
+                Track {
+                    net: NetId(1),
+                    layer: LayerId(0),
+                    start: Point::nm(18_000_000, 15_000_000),
+                    end: Point::nm(14_000_000, 15_000_000),
+                    width: Nm(200_000),
+                },
+            ];
+            let mut tr = vec![blocking_s1];
+            let mut vs = Vec::new();
+            let mut pr = fill_zones(&board_t1, &tr, &vs).unwrap();
+            let mut st = RecoveryStats::default();
+            let r = MockRouter::new(move |_, _, _| {
+                route_out(moved_s1.clone(), Vec::new(), RouteStats::default())
+            });
+            recover_tier3_bounded_ripup(
+                &r,
+                &board_t1,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &FxHashSet::default(),
+                &FxHashSet::default(),
+                &PourPipelineConfig::default(),
+                &mut st,
+            )
+            .unwrap();
+            assert!(st.modified);
+            assert!(
+                !vs.is_empty(),
+                "Tier 3 internal Tier 1 dog-bone must place a via"
+            );
+            assert_eq!(
+                st.fill_calls, 2,
+                "Tier 3 initial fill + internal Tier 1 re-pour must record 2 fill_calls"
+            );
+        }
+
+        // 7. Verify Tier 2 increments fill_calls on fill_zones.
+        {
+            let mut board_t2 = two_layer_board(
+                vec![net(0, "GND")],
+                vec![
+                    smd_pad(0, NetId(0), LayerId(0), 4_000_000, 10_000_000, 1_000_000),
+                    smd_pad(1, NetId(0), LayerId(0), 16_000_000, 10_000_000, 1_000_000),
+                ],
+            );
+            board_t2.zones = vec![make_zone_outline(
+                NetId(0),
+                LayerId(0),
+                1_500_000,
+                6_000_000,
+                8_000_000,
+                14_000_000,
+            )];
+            let mut tr = Vec::new();
+            let mut vs = Vec::new();
+            let mut pr = fill_zones(&board_t2, &tr, &vs).unwrap();
+            let mut st = RecoveryStats::default();
+            let r = MockRouter::new(|_, _, _| {
+                route_out(
+                    vec![Track {
+                        net: NetId(0),
+                        layer: LayerId(0),
+                        start: Point::nm(4_000_000, 10_000_000),
+                        end: Point::nm(16_000_000, 10_000_000),
+                        width: Nm(200_000),
+                    }],
+                    Vec::new(),
+                    RouteStats::default(),
+                )
+            });
+            recover_tier2_pour_aware(
+                &r,
+                &board_t2,
+                NetId(0),
+                &mut pr,
+                &mut tr,
+                &mut vs,
+                &PourPipelineConfig::default(),
+                &mut st,
+            )
+            .unwrap();
+            assert_eq!(st.tier2_runs, 1);
+            assert_eq!(st.fill_calls, 1);
+            assert!(st.modified);
         }
     }
 

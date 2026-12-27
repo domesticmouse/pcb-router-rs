@@ -300,6 +300,15 @@ impl DebugOverlay {
     }
 }
 
+/// Wall-clock duration of a single named routing phase.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhaseTiming {
+    /// Structured phase identifier (e.g., `"shape.pathfinder"` or `"pour.stage2_initial_fill"`).
+    pub name: String,
+    /// Wall-clock duration spent in this phase, in milliseconds.
+    pub elapsed_ms: f64,
+}
+
 /// Execution telemetry returned alongside a routing solution.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RouteStats {
@@ -311,6 +320,8 @@ pub struct RouteStats {
     pub estimated_heap_bytes: Option<u64>,
     /// Free-form diagnostic notes emitted by the router.
     pub notes: Vec<String>,
+    /// Structured per-phase wall-clock timing breakdown emitted by routers and pour wrappers.
+    pub phases: Vec<PhaseTiming>,
 }
 
 /// Complete output from invoking `Router::route`.
@@ -389,6 +400,7 @@ mod tests {
         assert_eq!(stats.iterations, 0);
         assert_eq!(stats.estimated_heap_bytes, None);
         assert!(stats.notes.is_empty());
+        assert!(stats.phases.is_empty());
     }
 
     #[test]
