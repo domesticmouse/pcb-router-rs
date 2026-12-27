@@ -9,6 +9,8 @@ pub mod distance;
 pub mod geom;
 /// Strongly typed board identifiers (`LayerId`, `NetId`, `PadId`).
 pub mod ids;
+/// Opt-in routing observation events and cooperative cancellation traits.
+pub mod observe;
 /// Common [`Router`] trait and error type implemented by routing engines.
 pub mod router;
 /// Shared [`RouteSeed`], [`FilledPolygon`], and pour-aware routing helpers.
@@ -26,6 +28,7 @@ pub use board::{
 };
 pub use geom::{Point, Polygon, Rect, Segment};
 pub use ids::{LayerId, NetId, PadId};
+pub use observe::{RouteEvent, RouteObserver, RoutePhase};
 pub use router::{PlaneTrunk, RouteError, RouteSeed, Router, SeededRouter};
 pub use seed::{
     CONTACT_EPS_NM, IndexedPlaneTrunk, IndexedTrack, IndexedVia, SeededComponent,

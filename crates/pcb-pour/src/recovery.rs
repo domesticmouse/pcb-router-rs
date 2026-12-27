@@ -9,19 +9,54 @@
 //!   the best partial solution rather than aborting.
 
 use std::f64::consts::PI;
+use std::ops::ControlFlow;
 
 use pcb_core::distance::{point_to_segment_distance_nm, segment_to_pad_distance_nm};
 use pcb_core::{
-    Board, LayerId, LayerRole, NetId, Pad, PlaneTrunk, Point, RouteSeed, SeededRouter, Track, Via,
+    Board, LayerId, LayerRole, NetId, Pad, PlaneTrunk, Point, RouteError, RouteEvent,
+    RouteObserver, RouteSeed, SeededRouter, Track, Via,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::PourResult;
 use crate::config::{PourPipelineConfig, resolve_escape_max_radius_nm};
 use crate::connectivity::{NetIslandRef, analyze_net_components};
 use crate::filler::{PourContext, PourState};
 use crate::legality::StaticLegalityIndex;
+use crate::pipeline::pour_err_to_route_err;
 use crate::stitch::{make_through_via, stitch_net_pours};
-use crate::{PourError, PourResult};
+
+/// Cancellation-only [`RouteObserver`] wrapper for speculative Tier 2/3 recovery sub-calls.
+///
+/// Always reports `wants_events() == false` so the inner router skips event construction and
+/// geometry cloning while still polling [`RouteObserver::is_cancelled`] at net/iteration bounds.
+struct CancelOnlyObserver<'a>(&'a dyn RouteObserver);
+
+impl RouteObserver for CancelOnlyObserver<'_> {
+    fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
+        if self.0.is_cancelled() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn wants_events(&self) -> bool {
+        false
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
+#[inline]
+fn check_cancelled(observer: Option<&dyn RouteObserver>) -> Result<(), RouteError> {
+    if observer.is_some_and(RouteObserver::is_cancelled) {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
 
 /// Telemetry accumulated during Tier 1–3 recovery for a poured net.
 #[derive(Clone, Debug, Default)]
@@ -354,7 +389,7 @@ pub(crate) fn recover_tier1_dogbone(
     missing_before
 }
 
-/// Tier 2: Pour-aware fallback trace via `inner.route_seeded` with `PlaneTrunk`s and
+/// Tier 2: Pour-aware fallback trace via `inner.route_seeded_observed` with `PlaneTrunk`s and
 /// `allow_ripup: false`.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
@@ -367,7 +402,9 @@ pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
     vias: &mut Vec<Via>,
     config: &PourPipelineConfig,
     stats: &mut RecoveryStats,
-) -> Result<(), PourError> {
+    observer: Option<&dyn RouteObserver>,
+) -> Result<(), RouteError> {
+    check_cancelled(observer)?;
     let before_missing = missing_pad_connections(board, net_id, tracks, vias, &state.result);
     if before_missing == 0 {
         return Ok(());
@@ -393,9 +430,18 @@ pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
     };
 
     stats.tier2_runs += 1;
-    let Ok(out) = inner.route_seeded(board, &seed) else {
-        return Ok(());
+    let mut cancel_obs = observer.map(CancelOnlyObserver);
+    let route_res = inner.route_seeded_observed(
+        board,
+        &seed,
+        cancel_obs.as_mut().map(|o| o as &mut dyn RouteObserver),
+    );
+    let out = match route_res {
+        Ok(out) => out,
+        Err(RouteError::Cancelled) => return Err(RouteError::Cancelled),
+        Err(_) => return Ok(()),
     };
+    check_cancelled(observer)?;
     stats.inner_iterations = stats.inner_iterations.saturating_add(out.stats.iterations);
     let pour_live_bytes = ctx.live_heap_bytes(state);
     stats.record_heap(
@@ -418,13 +464,15 @@ pub(crate) fn recover_tier2_pour_aware<R: SeededRouter>(
     }
     let dirty_layers = ctx.dirty_layers_for_nets(board, &changed_net_layers);
 
-    let (cand_state, did_fill) = ctx.refill_for_changes(
-        board,
-        state,
-        &dirty_layers,
-        &out.solution.tracks,
-        &out.solution.vias,
-    )?;
+    let (cand_state, did_fill) = ctx
+        .refill_for_changes(
+            board,
+            state,
+            &dirty_layers,
+            &out.solution.tracks,
+            &out.solution.vias,
+        )
+        .map_err(pour_err_to_route_err)?;
     if did_fill {
         stats.fill_calls += 1;
     }
@@ -528,8 +576,9 @@ fn select_blocking_foreign_nets_per_pad(
 /// Tier 3: Bounded targeted rip-up-and-reroute (`config.max_recovery_iterations`, default `3`).
 ///
 /// Rips up the closest blocking foreign signal nets around each stranded pad alongside `net_id`,
-/// re-routes them via `inner.route_seeded(..., allow_ripup: true)`, re-pours, re-stitches, and
-/// returns the best partial solution seen across iterations without ever aborting.
+/// re-routes them via `inner.route_seeded_observed(..., allow_ripup: true)`, re-pours, re-stitches,
+/// and returns the best partial solution seen across iterations without ever aborting (except on
+/// cooperative cancellation via `RouteError::Cancelled`).
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
     inner: &R,
@@ -543,7 +592,9 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
     higher_priority_nets: &FxHashSet<NetId>,
     config: &PourPipelineConfig,
     stats: &mut RecoveryStats,
-) -> Result<(), PourError> {
+    observer: Option<&dyn RouteObserver>,
+) -> Result<(), RouteError> {
+    check_cancelled(observer)?;
     if config.max_recovery_iterations == 0 {
         return Ok(());
     }
@@ -557,6 +608,7 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
     let mut best_wirelength: f64 = tracks.iter().map(Track::length_nm).sum();
 
     for iter in 0..config.max_recovery_iterations {
+        check_cancelled(observer)?;
         let per_pad_count = ((iter as usize) + 1) * 2;
         let selected_blockers = select_blocking_foreign_nets_per_pad(
             board,
@@ -630,9 +682,18 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
             allow_ripup: true,
         };
 
-        let Ok(out) = inner.route_seeded(board, &seed) else {
-            continue;
+        let mut cancel_obs = observer.map(CancelOnlyObserver);
+        let route_res = inner.route_seeded_observed(
+            board,
+            &seed,
+            cancel_obs.as_mut().map(|o| o as &mut dyn RouteObserver),
+        );
+        let out = match route_res {
+            Ok(out) => out,
+            Err(RouteError::Cancelled) => return Err(RouteError::Cancelled),
+            Err(_) => continue,
         };
+        check_cancelled(observer)?;
         stats.inner_iterations = stats.inner_iterations.saturating_add(out.stats.iterations);
         let pour_live_bytes = ctx.live_heap_bytes(state);
         stats.record_heap(
@@ -660,11 +721,13 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
         }
         let dirty_layers = ctx.dirty_layers_for_nets(board, &changed_net_layers);
 
-        let (mut cand_state, did_fill) =
-            ctx.refill_for_changes(board, state, &dirty_layers, &cand_tracks, &cand_vias)?;
+        let (mut cand_state, did_fill) = ctx
+            .refill_for_changes(board, state, &dirty_layers, &cand_tracks, &cand_vias)
+            .map_err(pour_err_to_route_err)?;
         if did_fill {
             stats.fill_calls += 1;
         }
+        check_cancelled(observer)?;
 
         // Re-stitch and try Tier 1 dog-bone on the newly opened space.
         let vias_before_stitch = cand_vias.len();
@@ -676,22 +739,20 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
             &cand_tracks,
             &mut cand_vias,
             config,
-        )?;
+        )
+        .map_err(pour_err_to_route_err)?;
         if stitch_out.placed_vias != 0 {
             let stitch_dirty =
                 ctx.dirty_layers_for_copper(board, &[], &cand_vias[vias_before_stitch..]);
-            let (next_state, did_fill) = ctx.refill_for_changes(
-                board,
-                &cand_state,
-                &stitch_dirty,
-                &cand_tracks,
-                &cand_vias,
-            )?;
+            let (next_state, did_fill) = ctx
+                .refill_for_changes(board, &cand_state, &stitch_dirty, &cand_tracks, &cand_vias)
+                .map_err(pour_err_to_route_err)?;
             cand_state = next_state;
             if did_fill {
                 stats.fill_calls += 1;
             }
         }
+        check_cancelled(observer)?;
         let tracks_before_t1 = cand_tracks.len();
         let vias_before_t1 = cand_vias.len();
         let mut tmp_stats = RecoveryStats::default();
@@ -711,8 +772,9 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
                 &cand_tracks[tracks_before_t1..],
                 &cand_vias[vias_before_t1..],
             );
-            let (next_state, did_fill) =
-                ctx.refill_for_changes(board, &cand_state, &t1_dirty, &cand_tracks, &cand_vias)?;
+            let (next_state, did_fill) = ctx
+                .refill_for_changes(board, &cand_state, &t1_dirty, &cand_tracks, &cand_vias)
+                .map_err(pour_err_to_route_err)?;
             cand_state = next_state;
             if did_fill {
                 stats.fill_calls += 1;
@@ -785,18 +847,19 @@ mod tests {
         vias: &mut Vec<Via>,
         config: &PourPipelineConfig,
         stats: &mut RecoveryStats,
-    ) -> Result<(), PourError> {
-        let ctx = PourContext::new(board)?;
+    ) -> Result<(), RouteError> {
+        let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
         let mut state = if board.zones.is_empty() {
             PourState {
                 candidates_by_layer: vec![Vec::new(); board.layers.len()],
                 result: pour.clone(),
             }
         } else {
-            ctx.fill_initial(board, tracks, vias)?
+            ctx.fill_initial(board, tracks, vias)
+                .map_err(pour_err_to_route_err)?
         };
         super::recover_tier2_pour_aware(
-            inner, board, net_id, &ctx, &mut state, tracks, vias, config, stats,
+            inner, board, net_id, &ctx, &mut state, tracks, vias, config, stats, None,
         )?;
         *pour = state.result;
         Ok(())
@@ -814,15 +877,16 @@ mod tests {
         higher_priority_nets: &FxHashSet<NetId>,
         config: &PourPipelineConfig,
         stats: &mut RecoveryStats,
-    ) -> Result<(), PourError> {
-        let ctx = PourContext::new(board)?;
+    ) -> Result<(), RouteError> {
+        let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
         let mut state = if board.zones.is_empty() {
             PourState {
                 candidates_by_layer: vec![Vec::new(); board.layers.len()],
                 result: pour.clone(),
             }
         } else {
-            ctx.fill_initial(board, tracks, vias)?
+            ctx.fill_initial(board, tracks, vias)
+                .map_err(pour_err_to_route_err)?
         };
         super::recover_tier3_bounded_ripup(
             inner,
@@ -836,6 +900,7 @@ mod tests {
             higher_priority_nets,
             config,
             stats,
+            None,
         )?;
         *pour = state.result;
         Ok(())
@@ -2301,6 +2366,7 @@ mod tests {
             &mut vias,
             &PourPipelineConfig::default(),
             &mut stats,
+            None,
         )
         .unwrap();
         assert_eq!(stats.tier2_runs, 1);
@@ -2370,6 +2436,7 @@ mod tests {
             &FxHashSet::default(),
             &cfg,
             &mut t3_stats,
+            None,
         )
         .unwrap();
         assert_eq!(t3_stats.tier3_iters, 2);
@@ -2408,6 +2475,7 @@ mod tests {
             &FxHashSet::default(),
             &cfg_one,
             &mut t3_stats_b,
+            None,
         )
         .unwrap();
         assert!(t3_stats_b.modified);
@@ -2485,6 +2553,7 @@ mod tests {
                 &mut vias,
                 &PourPipelineConfig::default(),
                 &mut stats,
+                None,
             )
             .unwrap();
             assert_eq!(stats.fill_calls, 0);
@@ -2520,6 +2589,7 @@ mod tests {
                 &aux_locked,
                 &cfg1,
                 &mut stats,
+                None,
             )
             .unwrap();
             assert_eq!(stats.fill_calls, 0);
@@ -2548,6 +2618,7 @@ mod tests {
                 &aux_locked,
                 &cfg1,
                 &mut stats,
+                None,
             )
             .unwrap();
             assert_eq!(stats.fill_calls, 0);
@@ -2581,6 +2652,7 @@ mod tests {
                 &FxHashSet::default(),
                 &cfg1,
                 &mut stats,
+                None,
             )
             .unwrap();
             assert_eq!(stats.fill_calls, 1);
@@ -2620,6 +2692,7 @@ mod tests {
                 &FxHashSet::default(),
                 &cfg1,
                 &mut stats,
+                None,
             )
             .unwrap();
             assert_eq!(stats.fill_calls, 1);
@@ -2692,6 +2765,7 @@ mod tests {
                 &FxHashSet::default(),
                 &cfg1,
                 &mut stats6,
+                None,
             )
             .unwrap();
             assert!(stats6.modified);
@@ -2705,5 +2779,176 @@ mod tests {
                 crate::fill_zones(&b6, &tracks6, &vias6).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn recovery_tier2_and_tier3_honor_cancel_only_observer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlagObserver {
+            cancelled: AtomicBool,
+            events_seen: AtomicUsize,
+        }
+        impl RouteObserver for FlagObserver {
+            fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
+                self.events_seen.fetch_add(1, Ordering::SeqCst);
+                ControlFlow::Continue(())
+            }
+            fn is_cancelled(&self) -> bool {
+                self.cancelled.load(Ordering::SeqCst)
+            }
+        }
+
+        // Router that asserts CancelOnlyObserver::wants_events() == false and flips cancel mid-call.
+        struct CancellingInner<'a>(&'a AtomicBool);
+        impl Router for CancellingInner<'_> {
+            fn name(&self) -> &str {
+                "cancelling-inner"
+            }
+            fn route(&self, _board: &Board) -> Result<RouteOutput, RouteError> {
+                unreachable!()
+            }
+        }
+        impl SeededRouter for CancellingInner<'_> {
+            fn route_seeded(
+                &self,
+                _board: &Board,
+                _seed: &RouteSeed,
+            ) -> Result<RouteOutput, RouteError> {
+                unreachable!()
+            }
+            fn route_seeded_observed(
+                &self,
+                _board: &Board,
+                _seed: &RouteSeed,
+                observer: Option<&mut (dyn RouteObserver + '_)>,
+            ) -> Result<RouteOutput, RouteError> {
+                let obs = observer.expect("CancelOnlyObserver must be passed");
+                assert!(
+                    !obs.wants_events(),
+                    "recovery sub-call must suppress events"
+                );
+                assert!(!obs.is_cancelled());
+                self.0.store(true, Ordering::SeqCst);
+                assert!(obs.is_cancelled());
+                Err(RouteError::Cancelled)
+            }
+        }
+
+        let mut board = two_layer_board(
+            vec![net(0, "GND"), net(1, "SIG")],
+            vec![
+                smd_pad(0, NetId(0), LayerId(0), 2_000_000, 10_000_000, 400_000),
+                smd_pad(1, NetId(0), LayerId(0), 10_000_000, 10_000_000, 400_000),
+                smd_pad(2, NetId(1), LayerId(0), 10_000_000, 12_000_000, 400_000),
+                smd_pad(3, NetId(1), LayerId(0), 12_000_000, 12_000_000, 400_000),
+            ],
+        );
+        board.zones = vec![make_zone_outline(
+            NetId(0),
+            LayerId(1),
+            1_000_000,
+            1_000_000,
+            19_000_000,
+            19_000_000,
+        )];
+        let ctx = PourContext::new(&board).unwrap();
+        let blocker = Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: Point::nm(10_000_000, 12_000_000),
+            end: Point::nm(12_000_000, 12_000_000),
+            width: Nm(200_000),
+        };
+        let mut tracks = vec![blocker];
+        let mut vias = Vec::new();
+        let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+        let mut stats = RecoveryStats::default();
+
+        // Pre-cancelled observer aborts before calling inner router.
+        let pre = FlagObserver {
+            cancelled: AtomicBool::new(true),
+            events_seen: AtomicUsize::new(0),
+        };
+        let inner_pre = CancellingInner(&pre.cancelled);
+        assert_eq!(
+            super::recover_tier2_pour_aware(
+                &inner_pre,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &PourPipelineConfig::default(),
+                &mut stats,
+                Some(&pre),
+            ),
+            Err(RouteError::Cancelled)
+        );
+        assert_eq!(
+            super::recover_tier3_bounded_ripup(
+                &inner_pre,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &FxHashSet::default(),
+                &FxHashSet::default(),
+                &PourPipelineConfig::default(),
+                &mut stats,
+                Some(&pre),
+            ),
+            Err(RouteError::Cancelled)
+        );
+
+        // Mid-call cancellation propagates through CancelOnlyObserver in both Tier 2 and Tier 3.
+        let obs2 = FlagObserver {
+            cancelled: AtomicBool::new(false),
+            events_seen: AtomicUsize::new(0),
+        };
+        let inner2 = CancellingInner(&obs2.cancelled);
+        assert_eq!(
+            super::recover_tier2_pour_aware(
+                &inner2,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &PourPipelineConfig::default(),
+                &mut stats,
+                Some(&obs2),
+            ),
+            Err(RouteError::Cancelled)
+        );
+        assert_eq!(obs2.events_seen.load(Ordering::SeqCst), 0);
+
+        let obs3 = FlagObserver {
+            cancelled: AtomicBool::new(false),
+            events_seen: AtomicUsize::new(0),
+        };
+        let inner3 = CancellingInner(&obs3.cancelled);
+        assert_eq!(
+            super::recover_tier3_bounded_ripup(
+                &inner3,
+                &board,
+                NetId(0),
+                &ctx,
+                &mut state,
+                &mut tracks,
+                &mut vias,
+                &FxHashSet::default(),
+                &FxHashSet::default(),
+                &PourPipelineConfig::default(),
+                &mut stats,
+                Some(&obs3),
+            ),
+            Err(RouteError::Cancelled)
+        );
+        assert_eq!(obs3.events_seen.load(Ordering::SeqCst), 0);
     }
 }

@@ -407,6 +407,114 @@ pub fn default_fixtures_dir() -> PathBuf {
     workspace_root.join("fixtures").join("kicad")
 }
 
+/// Lightweight metadata summary for a KiCad fixture discovered from `manifest.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixtureSummary {
+    /// Sanitized fixture identifier (e.g. `"sample_breakout"`).
+    pub id: String,
+    /// Human-readable description from `manifest.json` (or filename fallback).
+    pub description: String,
+}
+
+/// Discover and list all `*.kicad_pcb` fixtures in `dir`, strictly requiring `<dir>/manifest.json`
+/// to exist and returning entries sorted alphabetically by `id`.
+pub fn list_manifest_fixtures(dir: &Path) -> Result<Vec<FixtureSummary>, String> {
+    let manifest_path = dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(format!(
+            "fixtures manifest not found at {}",
+            manifest_path.display()
+        ));
+    }
+    let manifest = load_manifest(dir)?;
+    let discovered = discover_pcb_files(dir)?;
+
+    let mut summaries: Vec<FixtureSummary> = discovered
+        .into_iter()
+        .map(|(_, file_name, stem, id)| {
+            let description = manifest
+                .entries
+                .get(&stem)
+                .or_else(|| manifest.entries.get(&file_name))
+                .or_else(|| manifest.entries.get(&id))
+                .and_then(|e| e.description.clone())
+                .unwrap_or_else(|| format!("KiCad board ({file_name})"));
+            FixtureSummary { id, description }
+        })
+        .collect();
+    summaries.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(summaries)
+}
+
+/// Load a single KiCad fixture board and its existing reference copper from `dir` by `id`,
+/// applying per-fixture `KicadLoadOptions` from `<dir>/manifest.json` and sibling `.kicad_pro`
+/// rules without running `pcb_drc::check_drc`.
+pub fn load_fixture_board(dir: &Path, id: &str) -> Result<(Board, RoutingSolution), String> {
+    if !dir.exists() {
+        return Err(format!(
+            "fixtures directory {} does not exist",
+            dir.display()
+        ));
+    }
+    let manifest = load_manifest(dir)?;
+    let discovered = discover_pcb_files(dir)?;
+    let Some((path, file_name, stem, sanitized_id)) = discovered
+        .into_iter()
+        .find(|(_, _, stem, sid)| sid == id || stem == id)
+    else {
+        return Err(format!("unknown fixture ID '{id}' in {}", dir.display()));
+    };
+
+    let expectation = manifest
+        .entries
+        .get(&stem)
+        .or_else(|| manifest.entries.get(&file_name))
+        .or_else(|| manifest.entries.get(&sanitized_id))
+        .cloned()
+        .unwrap_or_default();
+
+    let loaded = load_kicad_pcb_file(&path, &expectation.load_options)
+        .map_err(|e| format!("failed to load {}: {e}", path.display()))?;
+    Ok((loaded.board, loaded.reference))
+}
+
+fn discover_pcb_files(dir: &Path) -> Result<Vec<(PathBuf, String, String, String)>, String> {
+    let mut pcb_paths: Vec<PathBuf> = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read fixtures directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("kicad_pcb"))
+        {
+            pcb_paths.push(path);
+        }
+    }
+    pcb_paths.sort();
+
+    Ok(pcb_paths
+        .into_iter()
+        .map(|path| {
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("board.kicad_pcb")
+                .to_string();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("board")
+                .to_string();
+            let id = sanitize_path_segment(&stem);
+            (path, file_name, stem, id)
+        })
+        .collect())
+}
+
 /// Discover and load all `*.kicad_pcb` files in `dir` (sorted by filename), applying any
 /// optional per-fixture settings from `<dir>/manifest.json`.
 pub fn load_kicad_fixtures(dir: &Path) -> Result<Vec<KicadFixture>, String> {
@@ -434,41 +542,7 @@ pub fn load_kicad_fixtures_filtered(
     }
 
     let manifest = load_manifest(dir)?;
-
-    let mut pcb_paths: Vec<PathBuf> = Vec::new();
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read fixtures directory {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
-        let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("kicad_pcb"))
-        {
-            pcb_paths.push(path);
-        }
-    }
-    pcb_paths.sort();
-
-    let discovered: Vec<(PathBuf, String, String, String)> = pcb_paths
-        .into_iter()
-        .map(|path| {
-            let file_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("board.kicad_pcb")
-                .to_string();
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("board")
-                .to_string();
-            let id = sanitize_path_segment(&stem);
-            (path, file_name, stem, id)
-        })
-        .collect();
+    let discovered = discover_pcb_files(dir)?;
 
     let selected: Vec<(PathBuf, String, String, String)> = if filter_ids.is_empty() {
         discovered
@@ -996,4 +1070,36 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
         default_min_wide_net_compliance_pct,
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_manifest_fixtures_requires_manifest_and_sorts_by_id() {
+        let empty = tempfile::TempDir::new().unwrap();
+        let err = list_manifest_fixtures(empty.path())
+            .expect_err("missing manifest.json must return Err");
+        assert!(err.contains("manifest.json"), "unexpected error: {err}");
+
+        let dir = default_fixtures_dir();
+        let list = list_manifest_fixtures(&dir).expect("workspace manifest loads");
+        assert!(!list.is_empty());
+        assert!(list.windows(2).all(|w| w[0].id <= w[1].id));
+        assert!(list.iter().any(|f| f.id == "sample_breakout"));
+    }
+
+    #[test]
+    fn load_fixture_board_loads_board_and_reference_without_drc() {
+        let dir = default_fixtures_dir();
+        let (board, reference) =
+            load_fixture_board(&dir, "sample_breakout").expect("sample_breakout loads");
+        assert!(!board.pads.is_empty());
+        assert!(!reference.tracks.is_empty() || !reference.zones.is_empty());
+
+        let err = load_fixture_board(&dir, "definitely_nonexistent_fixture")
+            .expect_err("unknown fixture ID must return Err");
+        assert!(err.contains("definitely_nonexistent_fixture"));
+    }
 }

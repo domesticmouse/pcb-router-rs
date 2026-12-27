@@ -7,9 +7,9 @@ use pcb_core::distance::{
     segment_to_pad_distance_nm,
 };
 use pcb_core::{
-    CONTACT_EPS_NM, DebugOverlay, NetId, Nm, Pad, Point, Rect, RouteError, RoutingSolution,
-    SeededComponent, Segment, Track, Via, build_net_components, resolve_layer_index,
-    resolve_via_span_indices,
+    CONTACT_EPS_NM, DebugOverlay, NetId, Nm, Pad, Point, Rect, RouteError, RouteEvent,
+    RouteObserver, RoutePhase, RoutingSolution, SeededComponent, Segment, Track, Via,
+    build_net_components, resolve_layer_index, resolve_via_span_indices,
 };
 
 use crate::duration_to_ms;
@@ -198,6 +198,32 @@ pub(crate) struct GridRunOutcome {
     pub(crate) ripups: u64,
 }
 
+#[inline]
+fn check_cancelled(observer: &Option<&mut (dyn RouteObserver + '_)>) -> Result<(), RouteError> {
+    if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
+
+#[inline]
+fn wants_events(observer: &Option<&mut (dyn RouteObserver + '_)>) -> bool {
+    observer.as_deref().is_some_and(RouteObserver::wants_events)
+}
+
+#[inline]
+fn emit_event(
+    observer: &mut Option<&mut (dyn RouteObserver + '_)>,
+    event: RouteEvent,
+) -> Result<(), RouteError> {
+    if let Some(obs) = observer.as_deref_mut()
+        && obs.on_event(event).is_break()
+    {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
+
 impl<'a> GridEngine<'a> {
     #[expect(clippy::too_many_arguments)]
     fn collect_route_conflicts(
@@ -362,8 +388,21 @@ impl<'a> GridEngine<'a> {
         }))
     }
 
-    pub(crate) fn run(&mut self) -> Result<GridRunOutcome, RouteError> {
+    pub(crate) fn run(
+        &mut self,
+        mut observer: Option<&mut (dyn RouteObserver + '_)>,
+    ) -> Result<GridRunOutcome, RouteError> {
         let pf_start = Instant::now();
+        check_cancelled(&observer)?;
+        if wants_events(&observer) {
+            emit_event(
+                &mut observer,
+                RouteEvent::PhaseStarted {
+                    phase: RoutePhase::SignalRouting,
+                },
+            )?;
+        }
+
         // Order nets by ascending bounding-box span (shorter nets first, longer nets adapt),
         // skipping any net listed in `RouteSeed::skip_nets`.
         let mut net_order: Vec<NetId> = self
@@ -382,7 +421,20 @@ impl<'a> GridEngine<'a> {
         let mut routes: Vec<Option<NetRoute>> = vec![None; net_order.len()];
         if !self.ripup_tracks.is_empty() || !self.ripup_vias.is_empty() {
             for (ni, &net_id) in net_order.iter().enumerate() {
+                check_cancelled(&observer)?;
                 if let Some(seeded_route) = self.build_initial_ripup_route(net_id)? {
+                    if wants_events(&observer)
+                        && let Some((ref tracks, ref vias)) = seeded_route.seeded_geometry
+                    {
+                        emit_event(
+                            &mut observer,
+                            RouteEvent::NetRouted {
+                                net: net_id,
+                                tracks: tracks.clone(),
+                                vias: vias.clone(),
+                            },
+                        )?;
+                    }
                     self.stamp_net(&seeded_route, 1);
                     routes[ni] = Some(seeded_route);
                 }
@@ -391,12 +443,45 @@ impl<'a> GridEngine<'a> {
         let mut iterations = 0u32;
 
         for iter in 1..=self.cfg.max_iterations {
+            check_cancelled(&observer)?;
             iterations = iter;
+            if wants_events(&observer) {
+                let mut conflicting_nets = 0usize;
+                let mut unrouted_nets = 0usize;
+                for (ni, &net_id) in net_order.iter().enumerate() {
+                    match &routes[ni] {
+                        None => unrouted_nets += 1,
+                        Some(existing) => {
+                            let rule_idx = self.rule_index_for_net(net_id);
+                            let exceeds_base = self.exceeds_base_rule(rule_idx);
+                            if exceeds_base {
+                                self.apply_annular_net_deltas(&routes, ni, rule_idx);
+                            }
+                            if self.has_conflict(existing, &routes, ni) {
+                                conflicting_nets += 1;
+                            }
+                            if exceeds_base {
+                                self.rollback_annular_net_deltas();
+                            }
+                        }
+                    }
+                }
+                emit_event(
+                    &mut observer,
+                    RouteEvent::IterationStarted {
+                        iteration: iter,
+                        conflicting_nets,
+                        unrouted_nets,
+                    },
+                )?;
+            }
+
             // Escalate present-congestion penalty each PathFinder iteration.
             let present_penalty: u32 = 400 + (iter - 1) * 350;
             let mut any_rerouted = false;
 
             for (ni, &net_id) in net_order.iter().enumerate() {
+                check_cancelled(&observer)?;
                 let rule_idx = self.rule_index_for_net(net_id);
                 let exceeds_base = self.exceeds_base_rule(rule_idx);
                 if exceeds_base {
@@ -418,6 +503,15 @@ impl<'a> GridEngine<'a> {
                 if let Some(old) = routes[ni].take() {
                     self.ripups += 1;
                     self.stamp_net(&old, -1);
+                    if wants_events(&observer)
+                        && let Err(err) =
+                            emit_event(&mut observer, RouteEvent::NetRippedUp { net: net_id })
+                    {
+                        if exceeds_base {
+                            self.rollback_annular_net_deltas();
+                        }
+                        return Err(err);
+                    }
                 }
 
                 let routed_res = self.route_net(net_id, present_penalty);
@@ -426,6 +520,18 @@ impl<'a> GridEngine<'a> {
                 }
                 let routed = routed_res?;
                 self.stamp_net(&routed, 1);
+                if wants_events(&observer) {
+                    let mut tmp = RoutingSolution::new();
+                    self.emit_net_geometry(&routed, &mut tmp);
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::NetRouted {
+                            net: net_id,
+                            tracks: tmp.tracks,
+                            vias: tmp.vias,
+                        },
+                    )?;
+                }
                 routes[ni] = Some(routed);
             }
 
@@ -2334,7 +2440,7 @@ mod tests {
             ..Default::default()
         };
         let mut eng1 = GridEngine::new(&board1, &cfg).expect("eng1");
-        let out1 = eng1.run().expect("run");
+        let out1 = eng1.run(None).expect("run");
         assert_eq!(
             out1.iterations, 1,
             "conflict-free board must break on iteration 1"
@@ -3056,7 +3162,7 @@ mod tests {
             ..Default::default()
         };
         let mut eng_t = GridEngine::new_seeded(&board_t, &cfg, &seed_t).unwrap();
-        let out_t = eng_t.run().unwrap();
+        let out_t = eng_t.run(None).unwrap();
         assert_eq!(out_t.solution.tracks, detour);
 
         let mut bv = Board::builder("run_via_seed", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(2);
@@ -3090,7 +3196,7 @@ mod tests {
             ..Default::default()
         };
         let mut eng_v = GridEngine::new_seeded(&board_v, &cfg, &seed_v).unwrap();
-        let out_v = eng_v.run().unwrap();
+        let out_v = eng_v.run(None).unwrap();
         assert_eq!(out_v.solution.vias, vec![custom_via]);
     }
 

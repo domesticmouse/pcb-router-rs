@@ -1,5 +1,5 @@
-# Mutation testing configuration for the 6 core logic crates:
-# pcb-core, pcb-drc, pcb-io, pcb-pour, pcb-router-grid, and pcb-router-shape.
+# Mutation testing configuration for the 7 core logic crates:
+# pcb-core, pcb-trace, pcb-drc, pcb-io, pcb-pour, pcb-router-grid, and pcb-router-shape.
 test_tool = "cargo"
 test_workspace = false
 profile = "mutants"

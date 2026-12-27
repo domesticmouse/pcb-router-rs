@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, IndexedPlaneTrunk, LayerRole, NetId, Nm, Pad,
-    PhaseTiming, Point, Rect, RouteError, RouteOutput, RouteSeed, RouteStats, Router,
-    RoutingSolution, SeededComponent, SeededRouter, Segment, Track, Via, build_net_components,
-    resolve_layer_index, resolve_via_span_indices,
+    PhaseTiming, Point, Rect, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase,
+    RouteSeed, RouteStats, Router, RoutingSolution, SeededComponent, SeededRouter, Segment, Track,
+    Via, build_net_components, resolve_layer_index, resolve_via_span_indices,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::astar::{
     AstarCounters, AstarEndpoint, AstarParams, AstarPath, AstarScratch, DynamicCostHook,
@@ -154,17 +154,127 @@ impl Router for ShapeRouter {
     }
 }
 
+#[inline]
+fn check_cancelled(observer: &Option<&mut (dyn RouteObserver + '_)>) -> Result<(), RouteError> {
+    if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
+
+#[inline]
+fn wants_events(observer: &Option<&mut (dyn RouteObserver + '_)>) -> bool {
+    observer.as_deref().is_some_and(RouteObserver::wants_events)
+}
+
+#[inline]
+fn emit_event(
+    observer: &mut Option<&mut (dyn RouteObserver + '_)>,
+    event: RouteEvent,
+) -> Result<(), RouteError> {
+    if let Some(obs) = observer.as_deref_mut()
+        && obs.on_event(event).is_break()
+    {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
+
+type TrackMultiKey = (u32, u8, i64, i64, i64, i64, i64);
+type ViaMultiKey = (u32, i64, i64, i64, i64, u8, u8);
+
+fn track_multi_key(t: &Track) -> TrackMultiKey {
+    (
+        t.net.0,
+        t.layer.0,
+        t.start.x.0,
+        t.start.y.0,
+        t.end.x.0,
+        t.end.y.0,
+        t.width.0,
+    )
+}
+
+fn via_multi_key(v: &Via) -> ViaMultiKey {
+    (
+        v.net.0,
+        v.position.x.0,
+        v.position.y.0,
+        v.diameter.0,
+        v.drill.0,
+        v.start_layer.0,
+        v.end_layer.0,
+    )
+}
+
+fn subtract_locked_copper(
+    tracks: &[Track],
+    all_vias: &[Via],
+    locked_tracks: &[pcb_core::IndexedTrack],
+    locked_vias: &[pcb_core::IndexedVia],
+) -> (FxHashMap<NetId, Vec<Track>>, FxHashMap<NetId, Vec<Via>>) {
+    let mut locked_track_counts: FxHashMap<TrackMultiKey, usize> = FxHashMap::default();
+    for it in locked_tracks {
+        *locked_track_counts
+            .entry(track_multi_key(&it.track))
+            .or_insert(0) += 1;
+    }
+    let mut locked_via_counts: FxHashMap<ViaMultiKey, usize> = FxHashMap::default();
+    for iv in locked_vias {
+        *locked_via_counts.entry(via_multi_key(&iv.via)).or_insert(0) += 1;
+    }
+
+    let mut final_tracks_by_net: FxHashMap<NetId, Vec<Track>> = FxHashMap::default();
+    for tr in tracks {
+        let key = track_multi_key(tr);
+        if let Some(cnt) = locked_track_counts.get_mut(&key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        final_tracks_by_net
+            .entry(tr.net)
+            .or_default()
+            .push(tr.clone());
+    }
+
+    let mut final_vias_by_net: FxHashMap<NetId, Vec<Via>> = FxHashMap::default();
+    for v in all_vias {
+        let key = via_multi_key(v);
+        if let Some(cnt) = locked_via_counts.get_mut(&key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        final_vias_by_net.entry(v.net).or_default().push(v.clone());
+    }
+
+    (final_tracks_by_net, final_vias_by_net)
+}
+
 impl SeededRouter for ShapeRouter {
     fn route_seeded(&self, board: &Board, seed: &RouteSeed) -> Result<RouteOutput, RouteError> {
+        self.route_seeded_observed(board, seed, None)
+    }
+
+    fn route_seeded_observed(
+        &self,
+        board: &Board,
+        seed: &RouteSeed,
+        observer: Option<&mut (dyn RouteObserver + '_)>,
+    ) -> Result<RouteOutput, RouteError> {
         let start = Instant::now();
         board.validate()?;
         seed.validate_layers(board)?;
+        check_cancelled(&observer)?;
 
         let init_start = Instant::now();
         let mut engine = ShapeEngine::new(board, &self.config, seed)?;
         let init_ms = duration_to_ms(init_start.elapsed());
 
-        let outcome = engine.run_pathfinder(seed)?;
+        let outcome = engine.run_pathfinder(seed, observer)?;
         let peak_heap = engine.peak_heap_bytes();
         let c = engine.counters;
 
@@ -599,8 +709,21 @@ impl<'a> ShapeEngine<'a> {
         }
     }
 
-    fn run_pathfinder(&mut self, seed: &RouteSeed) -> Result<PathFinderOutcome, RouteError> {
+    fn run_pathfinder(
+        &mut self,
+        seed: &RouteSeed,
+        mut observer: Option<&mut (dyn RouteObserver + '_)>,
+    ) -> Result<PathFinderOutcome, RouteError> {
         let pf_start = Instant::now();
+        check_cancelled(&observer)?;
+        if wants_events(&observer) {
+            emit_event(
+                &mut observer,
+                RouteEvent::PhaseStarted {
+                    phase: RoutePhase::SignalRouting,
+                },
+            )?;
+        }
         if self.routable_layers.is_empty() {
             return Ok(PathFinderOutcome {
                 solution: self.locked_solution(),
@@ -706,10 +829,21 @@ impl<'a> ShapeEngine<'a> {
                     );
                     if full_comps.len() <= 1 {
                         self.warm_start_net(&mut state, net_tracks, net_vias)?;
+                        if wants_events(&observer) {
+                            emit_event(
+                                &mut observer,
+                                RouteEvent::NetRouted {
+                                    net,
+                                    tracks: state.tracks.clone(),
+                                    vias: state.vias.clone(),
+                                },
+                            )?;
+                        }
                     }
                 }
             }
 
+            check_cancelled(&observer)?;
             net_states.push(state);
         }
 
@@ -734,6 +868,7 @@ impl<'a> ShapeEngine<'a> {
         let mut iterations_run: u32 = 0;
 
         for iter in 1..=max_iters {
+            check_cancelled(&observer)?;
             iterations_run = iter;
             let stagnating = stagnation_count >= STAGNATION_THRESHOLD;
             let pop_cap = adaptive_pop_cap(iter, stagnating, self.config.max_pops_per_connection);
@@ -774,7 +909,30 @@ impl<'a> ShapeEngine<'a> {
                 ordered
             };
 
+            if wants_events(&observer) {
+                let (conflicting_nets, unrouted_nets) = if iter == 1 {
+                    (0, nets_to_route.len())
+                } else {
+                    (
+                        last_conflicts.conflicting_nets.len(),
+                        net_states
+                            .iter()
+                            .filter(|ns| ns.unrouted_connections > 0)
+                            .count(),
+                    )
+                };
+                emit_event(
+                    &mut observer,
+                    RouteEvent::IterationStarted {
+                        iteration: iter,
+                        conflicting_nets,
+                        unrouted_nets,
+                    },
+                )?;
+            }
+
             for &ni in &nets_to_route {
+                check_cancelled(&observer)?;
                 if iter > 1 {
                     let backup_tracks = std::mem::take(&mut net_states[ni].tracks);
                     let backup_vias = std::mem::take(&mut net_states[ni].vias);
@@ -784,6 +942,14 @@ impl<'a> ShapeEngine<'a> {
 
                     self.rip_up_net(&mut net_states[ni]);
                     self.total_ripups += 1;
+                    if wants_events(&observer) {
+                        emit_event(
+                            &mut observer,
+                            RouteEvent::NetRippedUp {
+                                net: net_states[ni].net,
+                            },
+                        )?;
+                    }
 
                     self.route_net_pathfinder(&mut net_states[ni], iter, pop_cap, h_weight);
 
@@ -802,8 +968,28 @@ impl<'a> ShapeEngine<'a> {
                             backup_unrouted,
                         );
                     }
+                    if wants_events(&observer) {
+                        emit_event(
+                            &mut observer,
+                            RouteEvent::NetRouted {
+                                net: net_states[ni].net,
+                                tracks: net_states[ni].tracks.clone(),
+                                vias: net_states[ni].vias.clone(),
+                            },
+                        )?;
+                    }
                 } else {
                     self.route_net_pathfinder(&mut net_states[ni], iter, pop_cap, h_weight);
+                    if wants_events(&observer) {
+                        emit_event(
+                            &mut observer,
+                            RouteEvent::NetRouted {
+                                net: net_states[ni].net,
+                                tracks: net_states[ni].tracks.clone(),
+                                vias: net_states[ni].vias.clone(),
+                            },
+                        )?;
+                    }
                 }
             }
 
@@ -898,6 +1084,9 @@ impl<'a> ShapeEngine<'a> {
 
         // Synchronize live `net_states` and `dyn_idx` with `best_snap` before post-opt.
         for (ns, snap) in net_states.iter_mut().zip(best_snap.nets) {
+            check_cancelled(&observer)?;
+            let changed =
+                wants_events(&observer) && (&ns.tracks, &ns.vias) != (&snap.tracks, &snap.vias);
             self.rip_up_net(ns);
             self.restore_net(
                 ns,
@@ -906,13 +1095,23 @@ impl<'a> ShapeEngine<'a> {
                 snap.seeded_geometry,
                 snap.unrouted_connections,
             );
+            if changed {
+                emit_event(
+                    &mut observer,
+                    RouteEvent::NetRouted {
+                        net: ns.net,
+                        tracks: ns.tracks.clone(),
+                        vias: ns.vias.clone(),
+                    },
+                )?;
+            }
         }
         let pathfinder_ms = duration_to_ms(pf_start.elapsed());
 
         // Run single-pass post-routing optimization once after PathFinder finishes, in
         // deterministic ascending `NetId` order (ADR-0015 / #178, #187).
         let post_opt_start = Instant::now();
-        self.run_post_optimization(&mut net_states, &best_snap.conflicts);
+        self.run_post_optimization(&mut net_states, &best_snap.conflicts, &mut observer)?;
         let post_route_bytes = total_route_heap_bytes(&net_states, None);
         self.sample_heap(post_route_bytes);
 
@@ -943,6 +1142,30 @@ impl<'a> ShapeEngine<'a> {
             &verbatim_tracks,
             &mut all_vias,
         );
+
+        if wants_events(&observer) {
+            let (mut final_tracks_by_net, mut final_vias_by_net) = subtract_locked_copper(
+                &tracks,
+                &all_vias,
+                self.static_idx.locked_tracks(),
+                self.static_idx.locked_vias(),
+            );
+
+            for ns in &net_states {
+                let canon_tracks = final_tracks_by_net.remove(&ns.net).unwrap_or_default();
+                let canon_vias = final_vias_by_net.remove(&ns.net).unwrap_or_default();
+                if canon_tracks != ns.tracks || canon_vias != ns.vias {
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::NetRouted {
+                            net: ns.net,
+                            tracks: canon_tracks,
+                            vias: canon_vias,
+                        },
+                    )?;
+                }
+            }
+        }
         let post_opt_ms = duration_to_ms(post_opt_start.elapsed());
 
         Ok(PathFinderOutcome {
@@ -963,7 +1186,18 @@ impl<'a> ShapeEngine<'a> {
         &mut self,
         net_states: &mut [NetRouteState],
         final_conflicts: &ConflictReport,
-    ) {
+        observer: &mut Option<&mut (dyn RouteObserver + '_)>,
+    ) -> Result<(), RouteError> {
+        check_cancelled(observer)?;
+        if wants_events(observer) {
+            emit_event(
+                observer,
+                RouteEvent::PhaseStarted {
+                    phase: RoutePhase::PostOpt,
+                },
+            )?;
+        }
+
         let mut order: Vec<usize> = (0..net_states.len()).collect();
         order.sort_unstable_by_key(|&ni| net_states[ni].net);
 
@@ -981,6 +1215,7 @@ impl<'a> ShapeEngine<'a> {
         };
 
         for ni in order {
+            check_cancelled(observer)?;
             let ns = &mut net_states[ni];
             // Strictly skip untouched verbatim `seeded_geometry` and nets with residual conflicts.
             if ns.seeded_geometry.is_some() || final_conflicts.conflicting_nets.contains(&ns.net) {
@@ -994,6 +1229,12 @@ impl<'a> ShapeEngine<'a> {
                 .filter(|(pt, _)| pt.trunk.net == ns.net)
                 .map(|(_, accel)| (accel.layer_idx, accel.polys.as_slice()))
                 .collect();
+
+            let before = if wants_events(observer) {
+                Some((ns.tracks.clone(), ns.vias.clone()))
+            } else {
+                None
+            };
 
             let mut ctx = PostOptContext {
                 static_idx: &self.static_idx,
@@ -1015,7 +1256,25 @@ impl<'a> ShapeEngine<'a> {
                 trunks: &net_trunks,
             };
             let _ = optimize_net(&mut ctx, &mut bundle);
+
+            if let Some((before_tracks, before_vias)) = before
+                && (ns.tracks != before_tracks || ns.vias != before_vias)
+            {
+                if ns.tracks.is_empty() && ns.vias.is_empty() {
+                    emit_event(observer, RouteEvent::NetRippedUp { net: ns.net })?;
+                } else {
+                    emit_event(
+                        observer,
+                        RouteEvent::NetRouted {
+                            net: ns.net,
+                            tracks: ns.tracks.clone(),
+                            vias: ns.vias.clone(),
+                        },
+                    )?;
+                }
+            }
         }
+        Ok(())
     }
 
     fn warm_start_net(
@@ -2470,7 +2729,7 @@ mod tests {
         let cfg = ShapeConfig::default();
         let seed = RouteSeed::default();
         let mut engine = ShapeEngine::new(&board, &cfg, &seed).unwrap();
-        let outcome = engine.run_pathfinder(&seed).unwrap();
+        let outcome = engine.run_pathfinder(&seed, None).unwrap();
         assert!(!outcome.solution.tracks.is_empty());
 
         // Populate history so every summand is > 1 and + -> - / * are distinguishable.
@@ -3227,7 +3486,7 @@ mod tests {
         };
         let seed2 = RouteSeed::default();
         let mut eng2 = ShapeEngine::new(&board2, &cfg2, &seed2).unwrap();
-        let outcome2 = eng2.run_pathfinder(&seed2).unwrap();
+        let outcome2 = eng2.run_pathfinder(&seed2, None).unwrap();
         assert_eq!(outcome2.iterations, 6);
         assert!(outcome2.final_conflicts.count() >= 1);
         // Iter 2, 3, 4 rip up 2 nets each (6); stagnation triggers at end of iter 4, so iter 5 & 6
@@ -4771,11 +5030,19 @@ mod slice6_engine_tests {
         // First with n_clean in conflict -> must be skipped (still 2 tracks).
         let mut conflicts = ConflictReport::default();
         conflicts.conflicting_nets.insert(n_clean);
-        engine.run_post_optimization(std::slice::from_mut(&mut ns), &conflicts);
+        engine
+            .run_post_optimization(std::slice::from_mut(&mut ns), &conflicts, &mut None)
+            .unwrap();
         assert_eq!(ns.tracks.len(), 2);
 
         // Now with no conflict -> must merge to 1 track (kills replace run_post_optimization with ()).
-        engine.run_post_optimization(std::slice::from_mut(&mut ns), &ConflictReport::default());
+        engine
+            .run_post_optimization(
+                std::slice::from_mut(&mut ns),
+                &ConflictReport::default(),
+                &mut None,
+            )
+            .unwrap();
         assert_eq!(ns.tracks.len(), 1);
         assert_eq!(ns.tracks[0].start, Point::mm(3.0, 19.0));
         assert_eq!(ns.tracks[0].end, Point::mm(25.0, 19.0));
@@ -5202,5 +5469,72 @@ mod slice6_engine_tests {
         );
         let out_touch = ShapeRouter::new().route(&b_touch.build()).unwrap();
         assert_eq!(out_touch.stats.phases[2].elapsed_ms, 0.0);
+    }
+
+    #[test]
+    fn subtract_locked_copper_handles_duplicate_tracks_and_vias() {
+        let t1 = Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: Point::mm(0.0, 0.0),
+            end: Point::mm(2.0, 0.0),
+            width: Nm::from_um(200),
+        };
+        let t2 = Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: Point::mm(2.0, 0.0),
+            end: Point::mm(4.0, 0.0),
+            width: Nm::from_um(200),
+        };
+        let v1 = Via {
+            net: NetId(1),
+            position: Point::mm(2.0, 0.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+        let v2 = Via {
+            net: NetId(2),
+            position: Point::mm(5.0, 0.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+
+        let locked_tracks = vec![
+            pcb_core::IndexedTrack {
+                track: t1.clone(),
+                layer_idx: 0,
+            },
+            pcb_core::IndexedTrack {
+                track: t1.clone(),
+                layer_idx: 0,
+            },
+        ];
+        let locked_vias = vec![
+            pcb_core::IndexedVia {
+                via: v1.clone(),
+                lo: 0,
+                hi: 1,
+            },
+            pcb_core::IndexedVia {
+                via: v1.clone(),
+                lo: 0,
+                hi: 1,
+            },
+        ];
+
+        let (tracks_by_net, vias_by_net) = subtract_locked_copper(
+            &[t2.clone(), t1.clone(), t1.clone(), t1.clone()],
+            &[v2.clone(), v1.clone(), v1.clone(), v1.clone()],
+            &locked_tracks,
+            &locked_vias,
+        );
+        assert_eq!(tracks_by_net.get(&NetId(1)), Some(&vec![t2, t1]));
+        assert_eq!(vias_by_net.get(&NetId(1)), Some(&vec![v1]));
+        assert_eq!(vias_by_net.get(&NetId(2)), Some(&vec![v2]));
     }
 }

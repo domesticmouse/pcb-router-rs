@@ -11,6 +11,7 @@ pcb-core = { path = "../pcb-core" }
 
 [dev-dependencies]
 pcb-harness = { path = "../pcb-harness" }
+pcb-trace = { path = "../pcb-trace" }
 
 [lints]
 workspace = true

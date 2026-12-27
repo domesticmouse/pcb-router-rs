@@ -16,9 +16,9 @@ use rayon::prelude::*;
 
 pub use fixtures::{
     EngineFixtureOverride, FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport,
-    KicadFixture, ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir,
-    load_kicad_fixtures, load_kicad_fixtures_filtered, run_kicad_fixture, run_kicad_suite,
-    write_reference_svg,
+    FixtureSummary, KicadFixture, ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir,
+    list_manifest_fixtures, load_fixture_board, load_kicad_fixtures, load_kicad_fixtures_filtered,
+    run_kicad_fixture, run_kicad_suite, write_reference_svg,
 };
 pub use scenarios::Scenario;
 
