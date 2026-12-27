@@ -1,4 +1,5 @@
 /target
+/crates/pcb-ui/target
 **/*.rs.bk
 .DS_Store
 *.pyc
