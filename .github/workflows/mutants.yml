@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: "Optional single crate to mutate (leave empty for all 6 scoped crates)"
+        description: "Optional single crate to mutate (leave empty for all 7 scoped crates)"
         required: false
         type: string
         default: ""

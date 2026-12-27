@@ -15,6 +15,7 @@ pcb-drc = { path = "../pcb-drc" }
 pcb-harness = { path = "../pcb-harness" }
 pcb-io = { path = "../pcb-io" }
 pcb-pour = { path = "../pcb-pour" }
+pcb-trace = { path = "../pcb-trace" }
 
 [lints]
 workspace = true

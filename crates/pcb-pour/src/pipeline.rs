@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection,
-    PhaseTiming, Point, RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter, Via,
+    PhaseTiming, Point, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase, RouteSeed,
+    RouteStats, Router, SeededRouter, Track, Via,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -126,8 +127,147 @@ impl<R> PostPourRouter<R> {
     }
 }
 
-fn pour_err_to_route_err(err: PourError) -> RouteError {
+pub(crate) fn pour_err_to_route_err(err: PourError) -> RouteError {
     RouteError::RoutingFailed(format!("pour failed: {err}"))
+}
+
+#[inline]
+fn check_cancelled(observer: &Option<&mut (dyn RouteObserver + '_)>) -> Result<(), RouteError> {
+    if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
+
+#[inline]
+fn wants_events(observer: &Option<&mut (dyn RouteObserver + '_)>) -> bool {
+    observer.as_deref().is_some_and(RouteObserver::wants_events)
+}
+
+#[inline]
+fn emit_event(
+    observer: &mut Option<&mut (dyn RouteObserver + '_)>,
+    event: RouteEvent,
+) -> Result<(), RouteError> {
+    if let Some(obs) = observer.as_deref_mut()
+        && obs.on_event(event).is_break()
+    {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
+
+type TrackMultiKey = (u32, u8, i64, i64, i64, i64, i64);
+type ViaMultiKey = (u32, i64, i64, i64, i64, u8, u8);
+
+fn track_multi_key(t: &Track) -> TrackMultiKey {
+    (
+        t.net.0,
+        t.layer.0,
+        t.start.x.0,
+        t.start.y.0,
+        t.end.x.0,
+        t.end.y.0,
+        t.width.0,
+    )
+}
+
+fn via_multi_key(v: &Via) -> ViaMultiKey {
+    (
+        v.net.0,
+        v.position.x.0,
+        v.position.y.0,
+        v.diameter.0,
+        v.drill.0,
+        v.start_layer.0,
+        v.end_layer.0,
+    )
+}
+
+/// Multiset of immutable copper already emitted via [`RouteEvent::LockedCopperAdded`] so
+/// Tier 2/3 per-net diffs never double-count locked copper.
+#[derive(Default)]
+struct EmittedLockedCopper {
+    tracks: FxHashMap<TrackMultiKey, usize>,
+    vias: FxHashMap<ViaMultiKey, usize>,
+}
+
+impl EmittedLockedCopper {
+    fn record(&mut self, tracks: &[Track], vias: &[Via]) {
+        for tr in tracks {
+            *self.tracks.entry(track_multi_key(tr)).or_insert(0) += 1;
+        }
+        for v in vias {
+            *self.vias.entry(via_multi_key(v)).or_insert(0) += 1;
+        }
+    }
+
+    fn non_locked_by_net(
+        &self,
+        tracks: &[Track],
+        vias: &[Via],
+    ) -> FxHashMap<NetId, (Vec<Track>, Vec<Via>)> {
+        let mut rem_tracks = self.tracks.clone();
+        let mut rem_vias = self.vias.clone();
+        let mut by_net: FxHashMap<NetId, (Vec<Track>, Vec<Via>)> = FxHashMap::default();
+        for tr in tracks {
+            let key = track_multi_key(tr);
+            if let Some(cnt) = rem_tracks.get_mut(&key)
+                && *cnt > 0
+            {
+                *cnt -= 1;
+                continue;
+            }
+            by_net.entry(tr.net).or_default().0.push(tr.clone());
+        }
+        for v in vias {
+            let key = via_multi_key(v);
+            if let Some(cnt) = rem_vias.get_mut(&key)
+                && *cnt > 0
+            {
+                *cnt -= 1;
+                continue;
+            }
+            by_net.entry(v.net).or_default().1.push(v.clone());
+        }
+        by_net
+    }
+}
+
+fn emit_non_locked_net_diffs(
+    observer: &mut Option<&mut (dyn RouteObserver + '_)>,
+    before: &FxHashMap<NetId, (Vec<Track>, Vec<Via>)>,
+    after: &FxHashMap<NetId, (Vec<Track>, Vec<Via>)>,
+) -> Result<(), RouteError> {
+    let mut nets: Vec<NetId> = before
+        .keys()
+        .chain(after.keys())
+        .copied()
+        .collect::<FxHashSet<_>>()
+        .into_iter()
+        .collect();
+    nets.sort_unstable();
+
+    let empty = (Vec::new(), Vec::new());
+    for net in nets {
+        let prev = before.get(&net).unwrap_or(&empty);
+        let cur = after.get(&net).unwrap_or(&empty);
+        if prev != cur {
+            if cur.0.is_empty() && cur.1.is_empty() {
+                emit_event(observer, RouteEvent::NetRippedUp { net })?;
+            } else {
+                emit_event(
+                    observer,
+                    RouteEvent::NetRouted {
+                        net,
+                        tracks: cur.0.clone(),
+                        vias: cur.1.clone(),
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn duration_to_ms(d: Duration) -> f64 {
@@ -231,27 +371,57 @@ fn build_merged_overlay(
     merged
 }
 
-impl<R: SeededRouter> Router for PourPipeline<R> {
-    fn name(&self) -> &str {
-        self.name_override
-            .as_deref()
-            .unwrap_or_else(|| self.inner.name())
-    }
-
-    fn route(&self, board: &Board) -> Result<RouteOutput, RouteError> {
+impl<R: SeededRouter> PourPipeline<R> {
+    /// Route `board` through the full poured-board pipeline, delivering incremental progress
+    /// events and honoring cooperative cancellation via `observer` when present.
+    ///
+    /// When `board.zones.is_empty()`, short-circuits directly to
+    /// `self.inner.route_seeded_observed(board, &RouteSeed::default(), observer)`.
+    pub fn route_observed(
+        &self,
+        board: &Board,
+        mut observer: Option<&mut (dyn RouteObserver + '_)>,
+    ) -> Result<RouteOutput, RouteError> {
         if board.zones.is_empty() {
-            return self.inner.route(board);
+            return if observer.is_some() {
+                self.inner
+                    .route_seeded_observed(board, &RouteSeed::default(), observer)
+            } else {
+                self.inner.route(board)
+            };
         }
 
         let started = Instant::now();
         board.validate()?;
+        check_cancelled(&observer)?;
 
+        let mut emitted_locked = EmittedLockedCopper::default();
         let (ordered_poured, deferred_nets) = classify_poured_nets(board);
 
         // Stage 0: Pre-route Plane Fanout and effective inner Power-layer PlaneTrunks (ADR-0009).
+        if wants_events(&observer) {
+            emit_event(
+                &mut observer,
+                RouteEvent::PhaseStarted {
+                    phase: RoutePhase::PlaneFanout,
+                },
+            )?;
+        }
         let stage0_start = Instant::now();
         let fanout = run_plane_fanout(board, &self.config).map_err(pour_err_to_route_err)?;
         let stage0_ms = duration_to_ms(stage0_start.elapsed());
+        if wants_events(&observer) && (!fanout.tracks.is_empty() || !fanout.vias.is_empty()) {
+            emitted_locked.record(&fanout.tracks, &fanout.vias);
+            emit_event(
+                &mut observer,
+                RouteEvent::LockedCopperAdded {
+                    tracks: fanout.tracks.clone(),
+                    vias: fanout.vias.clone(),
+                },
+            )?;
+        }
+        check_cancelled(&observer)?;
+
         let nets_with_plane_trunks: FxHashSet<NetId> =
             fanout.plane_trunks.iter().map(|t| t.net).collect();
         let locked_fanout_tracks: FxHashSet<(NetId, LayerId, Point, Point)> = fanout
@@ -281,8 +451,11 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             ..RouteSeed::default()
         };
         let stage1_start = Instant::now();
-        let inner_out = self.inner.route_seeded(board, &initial_seed)?;
+        let inner_out =
+            self.inner
+                .route_seeded_observed(board, &initial_seed, observer.as_deref_mut())?;
         let stage1_ms = duration_to_ms(stage1_start.elapsed());
+        check_cancelled(&observer)?;
 
         let mut total_iterations = inner_out.stats.iterations;
         let mut peak_heap_bytes = inner_out.stats.estimated_heap_bytes;
@@ -293,6 +466,14 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let mut vias = inner_out.solution.vias;
 
         // Stage 2: Initial copper pour fill via reusable `PourContext` + value-typed `PourState`.
+        if wants_events(&observer) {
+            emit_event(
+                &mut observer,
+                RouteEvent::PhaseStarted {
+                    phase: RoutePhase::PourFill,
+                },
+            )?;
+        }
         let stage2_start = Instant::now();
         let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
         let mut state = ctx
@@ -300,6 +481,15 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             .map_err(pour_err_to_route_err)?;
         let stage2_ms = duration_to_ms(stage2_start.elapsed());
         let mut fill_calls: u32 = 1;
+        if wants_events(&observer) {
+            emit_event(
+                &mut observer,
+                RouteEvent::PoursUpdated {
+                    zones: state.result.zones.clone(),
+                },
+            )?;
+        }
+        check_cancelled(&observer)?;
         let pour_live_bytes = ctx.live_heap_bytes(&state);
         peak_heap_bytes =
             Some(peak_heap_bytes.map_or(pour_live_bytes, |cur| cur.max(pour_live_bytes)));
@@ -316,6 +506,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         let mut higher_priority_nets: FxHashSet<NetId> = FxHashSet::default();
 
         for &net_id in &ordered_poured {
+            check_cancelled(&observer)?;
             // Phase A + Phase B stitching.
             let vias_before_stitch = vias.len();
             let stitch_out = stitch_net_pours(
@@ -332,6 +523,24 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             total_rescued_islands += stitch_out.rescued_islands;
 
             if stitch_out.placed_vias != 0 {
+                if wants_events(&observer) {
+                    let added_vias = vias[vias_before_stitch..].to_vec();
+                    emitted_locked.record(&[], &added_vias);
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PhaseStarted {
+                            phase: RoutePhase::PourStitch,
+                        },
+                    )?;
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::LockedCopperAdded {
+                            tracks: Vec::new(),
+                            vias: added_vias,
+                        },
+                    )?;
+                }
+                check_cancelled(&observer)?;
                 let dirty = ctx.dirty_layers_for_copper(board, &[], &vias[vias_before_stitch..]);
                 let (next_state, did_fill) = ctx
                     .refill_for_changes(board, &state, &dirty, &tracks, &vias)
@@ -340,8 +549,17 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                 if did_fill {
                     fill_calls += 1;
                 }
+                if wants_events(&observer) {
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PoursUpdated {
+                            zones: state.result.zones.clone(),
+                        },
+                    )?;
+                }
             }
 
+            check_cancelled(&observer)?;
             // Tier 1 -> Tier 2 -> Tier 3 recovery if pad-bearing components remain disconnected.
             let mut rec_stats = RecoveryStats::default();
             let tracks_before_t1 = tracks.len();
@@ -357,6 +575,25 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                 &mut rec_stats,
             );
             if rec_stats.modified {
+                if wants_events(&observer) {
+                    let added_tracks = tracks[tracks_before_t1..].to_vec();
+                    let added_vias = vias[vias_before_t1..].to_vec();
+                    emitted_locked.record(&added_tracks, &added_vias);
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PhaseStarted {
+                            phase: RoutePhase::StrandedRecovery,
+                        },
+                    )?;
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::LockedCopperAdded {
+                            tracks: added_tracks,
+                            vias: added_vias,
+                        },
+                    )?;
+                }
+                check_cancelled(&observer)?;
                 let dirty = ctx.dirty_layers_for_copper(
                     board,
                     &tracks[tracks_before_t1..],
@@ -369,11 +606,25 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                 if did_fill {
                     fill_calls += 1;
                 }
+                if wants_events(&observer) {
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PoursUpdated {
+                            zones: state.result.zones.clone(),
+                        },
+                    )?;
+                }
                 missing = missing_pad_connections(board, net_id, &tracks, &vias, &state.result);
             }
 
             if missing != 0 {
+                check_cancelled(&observer)?;
                 rec_stats.modified = false;
+                let before_t2 = if wants_events(&observer) {
+                    Some(emitted_locked.non_locked_by_net(&tracks, &vias))
+                } else {
+                    None
+                };
                 recover_tier2_pour_aware(
                     &self.inner,
                     board,
@@ -384,14 +635,37 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                     &mut vias,
                     &self.config,
                     &mut rec_stats,
-                )
-                .map_err(pour_err_to_route_err)?;
+                    observer.as_deref(),
+                )?;
                 if rec_stats.modified {
+                    if let Some(before) = before_t2 {
+                        emit_event(
+                            &mut observer,
+                            RouteEvent::PhaseStarted {
+                                phase: RoutePhase::StrandedRecovery,
+                            },
+                        )?;
+                        let after = emitted_locked.non_locked_by_net(&tracks, &vias);
+                        emit_non_locked_net_diffs(&mut observer, &before, &after)?;
+                        emit_event(
+                            &mut observer,
+                            RouteEvent::PoursUpdated {
+                                zones: state.result.zones.clone(),
+                            },
+                        )?;
+                    }
                     missing = missing_pad_connections(board, net_id, &tracks, &vias, &state.result);
                 }
             }
 
             if missing != 0 {
+                check_cancelled(&observer)?;
+                rec_stats.modified = false;
+                let before_t3 = if wants_events(&observer) {
+                    Some(emitted_locked.non_locked_by_net(&tracks, &vias))
+                } else {
+                    None
+                };
                 recover_tier3_bounded_ripup(
                     &self.inner,
                     board,
@@ -404,8 +678,26 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                     &higher_priority_nets,
                     &self.config,
                     &mut rec_stats,
-                )
-                .map_err(pour_err_to_route_err)?;
+                    observer.as_deref(),
+                )?;
+                if rec_stats.modified
+                    && let Some(before) = before_t3
+                {
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PhaseStarted {
+                            phase: RoutePhase::StrandedRecovery,
+                        },
+                    )?;
+                    let after = emitted_locked.non_locked_by_net(&tracks, &vias);
+                    emit_non_locked_net_diffs(&mut observer, &before, &after)?;
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PoursUpdated {
+                            zones: state.result.zones.clone(),
+                        },
+                    )?;
+                }
             }
 
             total_iterations = total_iterations.saturating_add(rec_stats.inner_iterations);
@@ -429,6 +721,7 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
         // Completely skipped when `config.emi` has all sub-policies disabled (default).
         let mut emi_out = EmiStitchOutcome::default();
         let stage3b_ms = if self.config.emi.is_enabled() {
+            check_cancelled(&observer)?;
             let stage3b_start = Instant::now();
             let vias_before_emi = vias.len();
             emi_out = run_emi_stitching(
@@ -441,6 +734,24 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             )
             .map_err(pour_err_to_route_err)?;
             if emi_out.total_placed() != 0 {
+                if wants_events(&observer) {
+                    let added_vias = vias[vias_before_emi..].to_vec();
+                    emitted_locked.record(&[], &added_vias);
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PhaseStarted {
+                            phase: RoutePhase::PourStitch,
+                        },
+                    )?;
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::LockedCopperAdded {
+                            tracks: Vec::new(),
+                            vias: added_vias,
+                        },
+                    )?;
+                }
+                check_cancelled(&observer)?;
                 let dirty = ctx.dirty_layers_for_copper(board, &[], &vias[vias_before_emi..]);
                 let (next_state, did_fill) = ctx
                     .refill_for_changes(board, &state, &dirty, &tracks, &vias)
@@ -448,6 +759,14 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
                 state = next_state;
                 if did_fill {
                     fill_calls += 1;
+                }
+                if wants_events(&observer) {
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PoursUpdated {
+                            zones: state.result.zones.clone(),
+                        },
+                    )?;
                 }
             }
             Some(duration_to_ms(stage3b_start.elapsed()))
@@ -538,6 +857,18 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
             },
             debug,
         })
+    }
+}
+
+impl<R: SeededRouter> Router for PourPipeline<R> {
+    fn name(&self) -> &str {
+        self.name_override
+            .as_deref()
+            .unwrap_or_else(|| self.inner.name())
+    }
+
+    fn route(&self, board: &Board) -> Result<RouteOutput, RouteError> {
+        self.route_observed(board, None)
     }
 }
 
@@ -1750,5 +2081,207 @@ mod tests {
             vec![high_narrow, eq_wide, eq_narrow, low_wide],
             "higher priority must win first; equal priority must order wider trace_width first"
         );
+    }
+
+    #[test]
+    fn emitted_locked_copper_and_non_locked_net_diffs_handle_multisets_and_ripped_nets() {
+        use std::ops::ControlFlow;
+
+        let t_a = Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: Point::mm(0.0, 0.0),
+            end: Point::mm(2.0, 0.0),
+            width: Nm::from_um(200),
+        };
+        let t_b = Track {
+            net: NetId(1),
+            layer: LayerId(0),
+            start: Point::mm(2.0, 0.0),
+            end: Point::mm(4.0, 0.0),
+            width: Nm::from_um(200),
+        };
+        let v_a = Via {
+            net: NetId(1),
+            position: Point::mm(2.0, 0.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+        let v_b = Via {
+            net: NetId(2),
+            position: Point::mm(5.0, 0.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        };
+
+        let mut locked = EmittedLockedCopper::default();
+        // Record 2 copies of t_a and 2 copies of v_a.
+        locked.record(&[t_a.clone(), t_a.clone()], &[v_a.clone(), v_a.clone()]);
+
+        // Put non-locked `t_b` / `v_b` first so collapsing keys to `Default::default()` would
+        // erroneously subtract `t_b` / `v_b` instead of `t_a` / `v_a`.
+        let after = locked.non_locked_by_net(
+            &[t_b.clone(), t_a.clone(), t_a.clone(), t_a.clone()],
+            &[v_b.clone(), v_a.clone(), v_a.clone(), v_a.clone()],
+        );
+        assert_eq!(
+            after.get(&NetId(1)),
+            Some(&(vec![t_b, t_a.clone()], vec![v_a]))
+        );
+        assert_eq!(after.get(&NetId(2)), Some(&(Vec::new(), vec![v_b.clone()])));
+
+        // Emit diffs: NetId(1) changed (tracks+vias), NetId(2) changed (via-only -> non-empty),
+        // NetId(3) ripped up (was non-empty, now empty).
+        let mut before: FxHashMap<NetId, (Vec<Track>, Vec<Via>)> = FxHashMap::default();
+        before.insert(NetId(3), (vec![t_a], Vec::new()));
+
+        struct Collector(Vec<RouteEvent>);
+        impl RouteObserver for Collector {
+            fn on_event(&mut self, event: RouteEvent) -> ControlFlow<()> {
+                self.0.push(event);
+                ControlFlow::Continue(())
+            }
+        }
+        let mut col = Collector(Vec::new());
+        let mut obs: Option<&mut (dyn RouteObserver + '_)> = Some(&mut col);
+        emit_non_locked_net_diffs(&mut obs, &before, &after).unwrap();
+
+        assert_eq!(col.0.len(), 3);
+        assert!(
+            matches!(&col.0[0], RouteEvent::NetRouted { net: NetId(1), tracks, vias } if tracks.len() == 2 && vias.len() == 1)
+        );
+        assert!(
+            matches!(&col.0[1], RouteEvent::NetRouted { net: NetId(2), tracks, vias } if tracks.is_empty() && vias == &vec![v_b])
+        );
+        assert_eq!(col.0[2], RouteEvent::NetRippedUp { net: NetId(3) });
+    }
+
+    #[test]
+    fn route_observed_emits_locked_copper_only_when_fanout_has_copper() {
+        use pcb_core::LayerRole;
+        use std::ops::ControlFlow;
+
+        struct Collector(Vec<RouteEvent>);
+        impl RouteObserver for Collector {
+            fn on_event(&mut self, event: RouteEvent) -> ControlFlow<()> {
+                self.0.push(event);
+                ControlFlow::Continue(())
+            }
+        }
+
+        // Case 1: 2-layer board with no inner Power plane -> fanout has 0 tracks and 0 vias
+        // -> no LockedCopperAdded emitted during PlaneFanout.
+        let mut b_no_fanout =
+            Board::builder("no_fanout", Rect::from_mm(0.0, 0.0, 14.0, 14.0)).layers(2);
+        let gnd = b_no_fanout.add_net("GND");
+        b_no_fanout.add_tht_pad(
+            "P1",
+            Point::mm(4.0, 7.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+        b_no_fanout.add_tht_pad(
+            "P2",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+        b_no_fanout.add_zone(
+            gnd,
+            LayerId::BOTTOM,
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 13.0, 13.0)),
+            Nm::from_um(250),
+        );
+        let board1 = b_no_fanout.build();
+        let pipe = PourPipeline::new(MockRouter::new("mock"));
+        let mut col1 = Collector(Vec::new());
+        pipe.route_observed(&board1, Some(&mut col1)).unwrap();
+        // First event is PhaseStarted(PlaneFanout), second should NOT be LockedCopperAdded.
+        assert_eq!(
+            col1.0[0],
+            RouteEvent::PhaseStarted {
+                phase: RoutePhase::PlaneFanout
+            }
+        );
+        assert!(!matches!(col1.0[1], RouteEvent::LockedCopperAdded { .. }));
+
+        // Case 2: 4-layer board with inner Power plane and via-in-pad SMD pad -> fanout emits
+        // a via with 0 tracks (`fanout.tracks.is_empty() && !fanout.vias.is_empty()`).
+        let mut b_vip = Board::builder("vip_fanout", Rect::from_mm(0.0, 0.0, 14.0, 14.0)).layers(4);
+        let gnd2 = b_vip.add_net("GND");
+        b_vip.add_smd_circle_pad(
+            "S1",
+            Point::mm(4.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd2),
+        );
+        b_vip.add_tht_pad(
+            "T1",
+            Point::mm(10.0, 7.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd2),
+        );
+        b_vip.add_zone(
+            gnd2,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 13.0, 13.0)),
+            Nm::from_um(250),
+        );
+        let mut board2 = b_vip.build();
+        board2.layers[1].role = LayerRole::Power;
+        board2.rules.allow_via_in_pad = true;
+        let mut col2 = Collector(Vec::new());
+        pipe.route_observed(&board2, Some(&mut col2)).unwrap();
+        assert!(
+            matches!(
+                &col2.0[1],
+                RouteEvent::LockedCopperAdded { tracks, vias } if tracks.is_empty() && !vias.is_empty()
+            ),
+            "expected via-only fanout LockedCopperAdded, got {:?}",
+            col2.0.get(1)
+        );
+
+        // Case 3: MockRouter (which does not check cancellation itself) + pre-cancelled observer
+        // verifies PourPipeline's own `check_cancelled` aborts before Stage 0/1.
+        struct PreCancelled;
+        impl RouteObserver for PreCancelled {
+            fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
+                panic!("on_event must not be called when wants_events() is false");
+            }
+            fn wants_events(&self) -> bool {
+                false
+            }
+            fn is_cancelled(&self) -> bool {
+                true
+            }
+        }
+        let mut pre = PreCancelled;
+        assert_eq!(
+            pipe.route_observed(&board1, Some(&mut pre)),
+            Err(RouteError::Cancelled)
+        );
+
+        // Case 4: Silent observer (`wants_events() == false`, `is_cancelled() == false`) completes
+        // without receiving any events.
+        struct SilentObserver;
+        impl RouteObserver for SilentObserver {
+            fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
+                panic!("on_event must not be called when wants_events() is false");
+            }
+            fn wants_events(&self) -> bool {
+                false
+            }
+        }
+        let mut silent = SilentObserver;
+        pipe.route_observed(&board2, Some(&mut silent))
+            .expect("silent observer route succeeds");
     }
 }

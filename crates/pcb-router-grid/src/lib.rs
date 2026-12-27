@@ -12,7 +12,8 @@ mod seed;
 use std::time::{Duration, Instant};
 
 use pcb_core::{
-    Board, Nm, PhaseTiming, RouteError, RouteOutput, RouteSeed, RouteStats, Router, SeededRouter,
+    Board, Nm, PhaseTiming, RouteError, RouteObserver, RouteOutput, RouteSeed, RouteStats, Router,
+    SeededRouter,
 };
 
 use crate::grid::GridEngine;
@@ -103,14 +104,26 @@ impl Router for GridRouter {
 
 impl SeededRouter for GridRouter {
     fn route_seeded(&self, board: &Board, seed: &RouteSeed) -> Result<RouteOutput, RouteError> {
+        self.route_seeded_observed(board, seed, None)
+    }
+
+    fn route_seeded_observed(
+        &self,
+        board: &Board,
+        seed: &RouteSeed,
+        observer: Option<&mut (dyn RouteObserver + '_)>,
+    ) -> Result<RouteOutput, RouteError> {
         let start = Instant::now();
         board.validate()?;
+        if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
+            return Err(RouteError::Cancelled);
+        }
 
         let init_start = Instant::now();
         let mut engine = GridEngine::new_seeded(board, &self.config, seed)?;
         let init_ms = duration_to_ms(init_start.elapsed());
 
-        let outcome = engine.run()?;
+        let outcome = engine.run(observer)?;
         let estimated_heap_bytes = Some(engine.heap_bytes() as u64);
         let elapsed_ms = duration_to_ms(start.elapsed());
         let ns_per_pop = compute_ns_per_pop(outcome.pathfinder_ms, outcome.pops);

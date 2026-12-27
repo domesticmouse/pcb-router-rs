@@ -1,0 +1,13 @@
+[package]
+name = "pcb-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "In-memory indexed routing timeline and event recorder for pcb-router-rs."
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+
+[lints]
+workspace = true

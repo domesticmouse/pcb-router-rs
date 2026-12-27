@@ -531,6 +531,7 @@ dependencies = [
  "pcb-harness",
  "pcb-io",
  "pcb-router-grid",
+ "pcb-trace",
  "proptest",
  "rayon",
  "rustc-hash",
@@ -545,6 +546,7 @@ version = "0.1.0"
 dependencies = [
  "pcb-core",
  "pcb-harness",
+ "pcb-trace",
 ]
 
 [[package]]
@@ -556,6 +558,7 @@ dependencies = [
  "pcb-harness",
  "pcb-io",
  "pcb-pour",
+ "pcb-trace",
  "rustc-hash",
 ]
 
@@ -565,6 +568,13 @@ version = "0.1.0"
 dependencies = [
  "pcb-core",
  "pcb-drc",
+]
+
+[[package]]
+name = "pcb-trace"
+version = "0.1.0"
+dependencies = [
+ "pcb-core",
 ]
 
 [[package]]

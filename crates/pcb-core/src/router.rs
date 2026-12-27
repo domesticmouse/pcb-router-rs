@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::board::{Board, BoardValidationError};
 use crate::ids::{LayerId, NetId};
+use crate::observe::RouteObserver;
 use crate::solution::{FilledPolygon, RouteOutput, Track, Via};
 
 /// Error returned when a router cannot execute or fails fatally.
@@ -13,6 +14,8 @@ pub enum RouteError {
     RoutingFailed(String),
     /// Input board uses a feature not supported by this router.
     Unsupported(String),
+    /// Routing was cooperatively cancelled by a [`RouteObserver`].
+    Cancelled,
 }
 
 impl fmt::Display for RouteError {
@@ -21,6 +24,7 @@ impl fmt::Display for RouteError {
             Self::InvalidBoard(msg) => write!(f, "invalid board: {msg}"),
             Self::RoutingFailed(msg) => write!(f, "routing failed: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported board feature: {msg}"),
+            Self::Cancelled => write!(f, "routing cancelled"),
         }
     }
 }
@@ -126,6 +130,20 @@ pub trait SeededRouter: Router {
     /// Route `board` subject to the locked/existing copper, skipped nets, and plane
     /// trunks supplied in `seed`.
     fn route_seeded(&self, board: &Board, seed: &RouteSeed) -> Result<RouteOutput, RouteError>;
+
+    /// Route `board` subject to `seed`, delivering incremental progress events and honoring
+    /// cooperative cancellation via `observer` when present.
+    ///
+    /// Default implementation ignores `observer` and delegates to [`Self::route_seeded`].
+    fn route_seeded_observed(
+        &self,
+        board: &Board,
+        seed: &RouteSeed,
+        observer: Option<&mut (dyn RouteObserver + '_)>,
+    ) -> Result<RouteOutput, RouteError> {
+        let _ = observer;
+        self.route_seeded(board, seed)
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +203,29 @@ mod tests {
         let out = router.route(&board).expect("default seeded route succeeds");
         assert!(out.solution.tracks.is_empty());
         assert!(out.solution.vias.is_empty());
+
+        struct NoopObserver;
+        impl RouteObserver for NoopObserver {
+            fn on_event(&mut self, _event: crate::RouteEvent) -> std::ops::ControlFlow<()> {
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        let mut obs = NoopObserver;
+        let obs_seed = RouteSeed {
+            locked_tracks: vec![Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: crate::Point::mm(1.0, 1.0),
+                end: crate::Point::mm(2.0, 1.0),
+                width: crate::Nm::from_um(200),
+            }],
+            ..RouteSeed::default()
+        };
+        let obs_out = router
+            .route_seeded_observed(&board, &obs_seed, Some(&mut obs))
+            .expect("default route_seeded_observed delegates to route_seeded");
+        assert_eq!(obs_out.solution.tracks, obs_seed.locked_tracks);
+        assert_eq!(RouteError::Cancelled.to_string(), "routing cancelled");
     }
 
     #[test]
