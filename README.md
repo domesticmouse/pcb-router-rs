@@ -1,37 +1,52 @@
 # pcb-router-rs
 
+## System Overview
+
 A multi-crate Rust PCB routing workbench designed to explore and compare routing algorithms behind a common domain model, verified by an independent continuous-geometry DRC harness with automatic SVG visualization, and structured for a future Python (PyO3) library interface.
 
-## Workspace Architecture
+## Subdirectories & System Boundaries
 
-| Crate | Purpose |
-| :--- | :--- |
-| `crates/pcb-core` | Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, and the pluggable `Router` trait (`Send + Sync`, FFI-friendly owned types). |
-| `crates/pcb-drc` | Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), ratsnest generation, and routing metrics. |
-| `crates/pcb-io` | KiCad 6–10 `.kicad_pcb` and `.kicad_pro` importer (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours). |
-| `crates/pcb-svg` | Standalone dark-theme SVG renderer for boards, non-rectangular outlines/cutouts, filled copper pours, per-layer copper, pads, vias, ratsnest, engine debug overlays, and interactive DRC violation callouts. |
-| `crates/pcb-harness` | Reusable TDD scenario ladder (9 canonical scenarios), `.kicad_pcb` fixture loader & reference-comparison runner (`fixtures/kicad/`), DRC assertion helpers, and SVG + HTML gallery emitter. |
-| `crates/pcb-router-grid` | First routing engine: multi-layer octilinear (0°/45°/90°) A\* with PathFinder negotiated congestion, Euclidean clearance halos, MST multi-pin routing, and collinear track merging. |
-| `crates/pcb-bench` | Static evidence site generator CLI producing a side-by-side comparison dashboard (`index.html`), `metrics.json`, canonical scenario galleries, and KiCad fixture comparisons against existing routed copper for GitHub Pages. |
+- `crates`: [./crates/README.md](./crates/README.md) - All 10 workspace crates implementing the domain model, DRC verifier, KiCad I/O, SVG renderer, copper-pour pipeline, grid and shape-based routers, test harness, benchmark site generator, and Criterion microbenchmarks:
+  - `crates/pcb-core`: [./crates/pcb-core/README.md](./crates/pcb-core/README.md) - Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), BVH spatial indices, distance/margin kernels, `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, seeding helpers, and pluggable `Router` / `SeededRouter` traits (`Send + Sync`).
+  - `crates/pcb-drc`: [./crates/pcb-drc/README.md](./crates/pcb-drc/README.md) - Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), dead-copper & stitching-via classification, ratsnest generation, and routing metrics.
+  - `crates/pcb-io`: [./crates/pcb-io/README.md](./crates/pcb-io/README.md) - KiCad 6–10 `.kicad_pcb` and `.kicad_pro` importer with a zero-copy iterative S-expression parser (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours).
+  - `crates/pcb-svg`: [./crates/pcb-svg/README.md](./crates/pcb-svg/README.md) - Standalone dark-theme SVG renderer for boards, non-rectangular outlines/cutouts, filled copper pours, per-layer copper, pads, vias, ratsnest, engine debug overlays, and interactive DRC violation callouts.
+  - `crates/pcb-pour`: [./crates/pcb-pour/README.md](./crates/pcb-pour/README.md) - Exact-integer copper pour filler (`i_overlay`), dead-copper pruner, inner-plane SMD fanout, cross-layer pour stitching, 3-tier stranded-pad recovery, optional EMI stitching, and `PourPipeline` / `PostPourRouter` wrappers.
+  - `crates/pcb-router-grid`: [./crates/pcb-router-grid/README.md](./crates/pcb-router-grid/README.md) - Multi-layer octilinear (0°/45°/90°) grid A* routing engine (`GridRouter`) with PathFinder negotiated congestion, Euclidean clearance halos, neckdown, pour-aware penalties, MST multi-pin routing, and collinear track merging.
+  - `crates/pcb-router-shape`: [./crates/pcb-router-shape/README.md](./crates/pcb-router-shape/README.md) - Gridless continuous strictly-octilinear routing engine (`ShapeRouter`) with Hybrid C2 A*, PathFinder negotiated congestion, uninflated R-tree/coarse-bin spatial indices, zero-slack narrowphase legality, escape rails, and post-routing optimization.
+  - `crates/pcb-harness`: [./crates/pcb-harness/README.md](./crates/pcb-harness/README.md) - Reusable TDD scenario ladder (9 core + 6 pour scenarios), `.kicad_pcb` fixture loader & reference-comparison runner (`fixtures/kicad/`), DRC assertion helpers, and SVG + HTML gallery emitter.
+  - `crates/pcb-bench`: [./crates/pcb-bench/README.md](./crates/pcb-bench/README.md) - Static evidence site generator CLI producing a side-by-side comparison dashboard (`index.html`), `metrics.json`, `.nojekyll`, canonical scenario galleries, and KiCad fixture comparisons against existing routed copper for GitHub Pages.
+  - `crates/pcb-microbench`: [./crates/pcb-microbench/README.md](./crates/pcb-microbench/README.md) - Isolated Tier 3 Criterion microbenchmarks for DRC, grid routing, shape routing/kernels, copper pours, and spatial queries.
 
 ### Planned Crates
 
-- `crates/pcb-router-shape` — Shape-based / gridless router (visibility / push-and-shove).
 - `crates/pcb-router-topo` — Topological / rubber-band router over Constrained Delaunay Triangulation.
 - Specctra `.dsn`/`.ses` interchange in `crates/pcb-io`.
 - `crates/pcb-py` — Python bindings via PyO3 + maturin.
 
-### Dependency Policy
+## Global Invariants
 
-External crates are welcome where they remove maintenance burden, prevent format/parsing edge-case bugs, or avoid reimplementing complex algorithms:
+- **Workspace safety (`Cargo.toml`):** `unsafe_code = "forbid"` is enforced across all workspace crates (`edition = "2024"`, `resolver = "3"`).
+- **Canonical geometry & validation (`crates/pcb-core`):** All coordinates use exact integer nanometers (`i64`, mathematical `+Y` up) with exact `i128` predicates; boards must pass `Board::validate()` (1..=255 unique strictly increasing `LayerId`s, valid outlines/cutouts, positive design rules, unique net/pad IDs) before routing, pouring, or DRC.
+- **Deterministic, independent verification (`crates/pcb-drc`, `crates/pcb-pour`, `crates/pcb-router-*`):** Routers (`GridRouter`, `ShapeRouter`) and pour pipelines (`PourPipeline`, `PostPourRouter`) implement `Send + Sync` `pcb_core::Router` with deterministic ordering; `pcb-drc` evaluates continuous-geometry clearances (`1.0 nm` epsilon), keepout tolerances (`10.0 nm` for poured zones), electrical contact (`10.0 nm`), and connectivity independently of router internals.
+- **Dependency Policy:** External crates are welcome where they remove maintenance burden, prevent format/parsing edge-case bugs, or avoid reimplementing complex algorithms:
+  - **`pcb-core`:** Keep minimal (zero runtime dependencies by default; exact `i64`/`i128` nanometer geometry custom) so FFI and downstream embedding stay light.
+  - **I/O, harness, & CLI (`pcb-io`, `pcb-harness`, `pcb-bench`):** Prefer standard ecosystem crates (`serde`/`serde_json`, `clap`, `thiserror`, `winnow`, `rayon`, `askama`) over hand-rolled parsers, serializers, and CLI loops.
+  - **Router & pour engines (`pcb-router-*`, `pcb-pour`):** Adopt focused crates where they save substantial complexity or improve hot-path performance (e.g., `rustc-hash`, `i_overlay`).
+  - **`[dev-dependencies]`:** Open for testing and benchmarking ergonomics (e.g., `proptest`, `criterion`).
+  - **Workspace hygiene:** Pin shared versions in `[workspace.dependencies]` in root `Cargo.toml` and keep `unsafe_code = "forbid"` on workspace crates.
 
-- **`pcb-core`:** Keep minimal (e.g., `thiserror`, optional `serde` behind a feature flag) so FFI and downstream embedding stay light; keep exact `i64`/`i128` nanometer geometry custom.
-- **I/O, harness, & CLI (`pcb-io`, `pcb-harness`, `pcb-bench`):** Prefer standard ecosystem crates (`serde`/`serde_json`, `clap`, `thiserror`, `winnow`, `rayon`) over hand-rolled parsers, serializers, and CLI loops.
-- **Router engines (`pcb-router-*`):** Adopt focused crates where they save substantial complexity or improve hot-path performance (e.g., `rustc-hash`, `bitflags`, `spade`, `rstar`, `i_overlay`).
-- **`[dev-dependencies]`:** Open for testing and benchmarking ergonomics (e.g., `proptest`, `divan`/`criterion`).
-- **Workspace hygiene:** Pin shared versions in `[workspace.dependencies]` in root `Cargo.toml`, keep `unsafe_code = "forbid"` on workspace crates, and pass `--locked` in CI.
+## Global Side Effects
 
-## Running Tests & Generating the Evidence Site
+- **Pure library crates (`pcb-core`, `pcb-drc`, `pcb-svg`):** Pure in-memory computation with no filesystem, network, environment, or global-state side effects.
+- **Routing & pour engines (`pcb-router-grid`, `pcb-router-shape`, `pcb-pour`):** In-memory routing/pouring plus monotonic clock reads (`Instant::now`) for `RouteStats::elapsed_ms`; CLI disk/stdout/stderr I/O in `pcb-router-shape` is confined to `examples/shape_profile.rs`.
+- **I/O, harness, CLI, and microbenchmarks (`pcb-io`, `pcb-harness`, `pcb-bench`, `pcb-microbench`):** Read `.kicad_pcb`, `.kicad_pro`, `manifest.json`, and optional `--pour-config` files from disk; read `PCB_SVG_DIR`, `PCB_HARNESS_JOBS`, `PCB_FIXTURES_DIR`, `PCB_FIXTURE_STRICT`, and `GITHUB_*` environment variables; `pcb-bench` spawns `git rev-parse` for metadata; `pcb-harness` and `pcb-bench` write SVGs, HTML galleries/dashboards, `metrics.json`, and `.nojekyll` to output directories; `pcb-microbench` writes Criterion artifacts to `target/criterion`.
+
+## System Verification
+
+- Run: `cargo test`
+
+### Running Tests & Generating the Evidence Site
 
 ```bash
 cargo test --workspace -- --nocapture
@@ -48,7 +63,7 @@ On every push to `main`, [`.github/workflows/pages.yml`](.github/workflows/pages
 
 ### Mutation Testing
 
-[`.cargo/mutants.toml`](.cargo/mutants.toml) configures [`cargo-mutants`](https://mutants.rs/) for the four core logic crates (`pcb-core`, `pcb-drc`, `pcb-io`, and `pcb-router-grid`), skipping the two disk-heavy 10-fixture KiCad tests while keeping all unit tests and canonical scenarios active.
+[`.cargo/mutants.toml`](.cargo/mutants.toml) configures [`cargo-mutants`](https://mutants.rs/) for the six core logic crates (`pcb-core`, `pcb-drc`, `pcb-io`, `pcb-pour`, `pcb-router-grid`, and `pcb-router-shape`), skipping the disk-heavy 10-fixture KiCad tests and redundant suite wrappers (6 skipped tests in `additional_cargo_test_args`) while keeping all unit tests, doc-tests, and canonical/poured scenarios active.
 
 ```bash
 cargo install --locked cargo-mutants
