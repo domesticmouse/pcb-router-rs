@@ -28,6 +28,9 @@ pub mod escape;
 pub mod inflation;
 /// Exact zero-slack `pcb_core::distance` static narrowphase legality checks.
 pub mod narrowphase;
+/// Post-PathFinder optimization and geometry cleanup pipeline (local cleanup, via
+/// minimization, trace spreading, and canonical emission).
+pub mod post_opt;
 /// Continuous ADR-0011 pour-aware routing penalties (pour crossing + antipad web).
 pub mod pour_penalties;
 /// Sparse per-layer obstacle-derived escape rails for Hybrid C2 A\*.
@@ -59,6 +62,11 @@ pub use narrowphase::{
     NarrowphaseCounters, StaticBlocker, check_segment_static, check_segment_static_counted,
     check_via_static, check_via_static_counted, has_same_net_tht_pad, is_segment_statically_legal,
     is_via_statically_legal,
+};
+pub use post_opt::{
+    NetRouteBundle, PostOptConfig, PostOptContext, PostOptStats, TRACE_SPREAD_MAX_CAP_NM,
+    TRACE_SPREAD_MIN_MOVE_NM, VIA_PROMOTION_ASTAR_MAX_POPS, are_collinear_same_direction,
+    canonicalize_solution_with_verbatim, normalize_track_endpoints, optimize_net,
 };
 pub use pour_penalties::{
     DEFAULT_ANTIPAD_WEB_COST_NM, DEFAULT_POUR_CROSS_COST_FACTOR, PourPenalties,

@@ -24,6 +24,10 @@ use crate::congestion::{
 use crate::escape::{PadEscape, PadEscapeSet, compute_necked_fallback, compute_pad_escapes};
 use crate::inflation::octilinear_distance_nm;
 use crate::narrowphase::check_via_static_counted;
+use crate::post_opt::{
+    NetRouteBundle, PostOptConfig, PostOptContext, canonicalize_solution_with_verbatim,
+    optimize_net,
+};
 use crate::pour_penalties::{
     DEFAULT_ANTIPAD_WEB_COST_NM, DEFAULT_POUR_CROSS_COST_FACTOR, PourPenalties,
 };
@@ -76,6 +80,12 @@ pub struct ShapeConfig {
     /// (default `0.375 mm`, capped at `2x = 0.75 mm`; `<= 0` disables with zero allocation;
     /// ADR-0011 / #171).
     pub antipad_web_cost: Nm,
+    /// Enable post-routing via minimization (dangling/duplicate removal + local via-pair
+    /// promotion, default `true`; ADR-0015 / #178).
+    pub enable_via_minimization: bool,
+    /// Enable post-routing trace spreading / corridor centering (default `true`;
+    /// ADR-0015 / #178).
+    pub enable_trace_spreading: bool,
     /// Emit debug overlay primitives in `RouteOutput::debug`.
     pub emit_debug_overlay: bool,
 }
@@ -97,6 +107,8 @@ impl Default for ShapeConfig {
             power_layer_track_surcharge: 2.0,
             pour_cross_cost_factor: DEFAULT_POUR_CROSS_COST_FACTOR,
             antipad_web_cost: Nm(DEFAULT_ANTIPAD_WEB_COST_NM),
+            enable_via_minimization: true,
+            enable_trace_spreading: true,
             emit_debug_overlay: true,
         }
     }
@@ -211,12 +223,28 @@ impl NetRouteState {
     }
 }
 
+struct NetSnapshot {
+    tracks: Vec<Track>,
+    vias: Vec<Via>,
+    seeded_geometry: Option<(Vec<Track>, Vec<Via>)>,
+    unrouted_connections: usize,
+}
+
+impl NetSnapshot {
+    fn heap_bytes(&self) -> usize {
+        let seeded_bytes = self
+            .seeded_geometry
+            .as_ref()
+            .map_or(0, |(t, v)| route_storage_bytes(t.capacity(), v.capacity()));
+        route_storage_bytes(self.tracks.capacity(), self.vias.capacity()) + seeded_bytes
+    }
+}
+
 struct BestSnapshot {
     conflict_count: usize,
     unrouted_connections: usize,
     total_wirelength_nm: u128,
-    tracks: Vec<Track>,
-    vias: Vec<Via>,
+    nets: Vec<NetSnapshot>,
     conflicts: ConflictReport,
 }
 
@@ -230,7 +258,8 @@ impl BestSnapshot {
     }
 
     fn heap_bytes(&self) -> usize {
-        route_storage_bytes(self.tracks.capacity(), self.vias.capacity())
+        self.nets.capacity() * size_of::<NetSnapshot>()
+            + self.nets.iter().map(NetSnapshot::heap_bytes).sum::<usize>()
     }
 }
 
@@ -657,23 +686,20 @@ impl<'a> ShapeEngine<'a> {
             let conflict_count = conflicts.count();
             let cand_key = (conflict_count, total_unrouted, total_wirelength_nm);
             if is_better_snapshot(cand_key, best.as_ref().map(BestSnapshot::key)) {
-                let mut snap_tracks = Vec::new();
-                let mut snap_vias = Vec::new();
-                for ns in &net_states {
-                    if let Some((st, sv)) = &ns.seeded_geometry {
-                        snap_tracks.extend_from_slice(st);
-                        snap_vias.extend_from_slice(sv);
-                    } else {
-                        snap_tracks.extend_from_slice(&ns.tracks);
-                        snap_vias.extend_from_slice(&ns.vias);
-                    }
-                }
+                let nets: Vec<NetSnapshot> = net_states
+                    .iter()
+                    .map(|ns| NetSnapshot {
+                        tracks: ns.tracks.clone(),
+                        vias: ns.vias.clone(),
+                        seeded_geometry: ns.seeded_geometry.clone(),
+                        unrouted_connections: ns.unrouted_connections,
+                    })
+                    .collect();
                 best = Some(BestSnapshot {
                     conflict_count,
                     unrouted_connections: total_unrouted,
                     total_wirelength_nm,
-                    tracks: snap_tracks,
-                    vias: snap_vias,
+                    nets,
                     conflicts: conflicts.clone(),
                 });
             }
@@ -715,7 +741,7 @@ impl<'a> ShapeEngine<'a> {
             last_conflicts = conflicts;
         }
 
-        let Some(mut best_snap) = best else {
+        let Some(best_snap) = best else {
             return Ok(PathFinderOutcome {
                 solution: self.locked_solution(),
                 iterations: iterations_run,
@@ -724,25 +750,121 @@ impl<'a> ShapeEngine<'a> {
             });
         };
 
-        // Always preserve locked / non-ripup / skipped seed copper verbatim alongside routed nets.
-        for it in self.static_idx.locked_tracks() {
-            best_snap.tracks.push(it.track.clone());
-        }
-        for iv in self.static_idx.locked_vias() {
-            best_snap.vias.push(iv.via.clone());
+        // Synchronize live `net_states` and `dyn_idx` with `best_snap` before post-opt.
+        for (ns, snap) in net_states.iter_mut().zip(best_snap.nets) {
+            self.rip_up_net(ns);
+            self.restore_net(
+                ns,
+                snap.tracks,
+                snap.vias,
+                snap.seeded_geometry,
+                snap.unrouted_connections,
+            );
         }
 
-        canonicalize_solution(&mut best_snap.tracks, &mut best_snap.vias);
+        // Run single-pass post-routing optimization once after PathFinder finishes, in
+        // deterministic ascending `NetId` order (ADR-0015 / #178, #187).
+        self.run_post_optimization(&mut net_states, &best_snap.conflicts);
+        let post_route_bytes = total_route_heap_bytes(&net_states, None);
+        self.sample_heap(post_route_bytes);
+
+        // Assemble canonical `RoutingSolution`: normalize newly routed tracks, preserve
+        // `locked_*` and untouched verbatim `seeded_geometry` unmodified, `zones: Vec::new()`.
+        let mut newly_routed_tracks = Vec::new();
+        let mut verbatim_tracks = Vec::new();
+        let mut all_vias = Vec::new();
+
+        for ns in &net_states {
+            if let Some((st, sv)) = &ns.seeded_geometry {
+                verbatim_tracks.extend_from_slice(st);
+                all_vias.extend_from_slice(sv);
+            } else {
+                newly_routed_tracks.extend_from_slice(&ns.tracks);
+                all_vias.extend_from_slice(&ns.vias);
+            }
+        }
+        for it in self.static_idx.locked_tracks() {
+            verbatim_tracks.push(it.track.clone());
+        }
+        for iv in self.static_idx.locked_vias() {
+            all_vias.push(iv.via.clone());
+        }
+
+        let tracks = canonicalize_solution_with_verbatim(
+            &mut newly_routed_tracks,
+            &verbatim_tracks,
+            &mut all_vias,
+        );
+
         Ok(PathFinderOutcome {
             solution: RoutingSolution {
-                tracks: best_snap.tracks,
-                vias: best_snap.vias,
+                tracks,
+                vias: all_vias,
                 zones: Vec::new(),
             },
             iterations: iterations_run,
             final_conflicts: best_snap.conflicts,
             final_unrouted: best_snap.unrouted_connections,
         })
+    }
+
+    fn run_post_optimization(
+        &mut self,
+        net_states: &mut [NetRouteState],
+        final_conflicts: &ConflictReport,
+    ) {
+        let mut order: Vec<usize> = (0..net_states.len()).collect();
+        order.sort_unstable_by_key(|&ni| net_states[ni].net);
+
+        let opt_cfg = PostOptConfig {
+            enable_via_minimization: self.config.enable_via_minimization,
+            enable_trace_spreading: self.config.enable_trace_spreading,
+            via_cost_nm: self.config.via_cost.0.max(0) as u64,
+            bend_cost_nm: self.config.bend_cost.0.max(0) as u64,
+            layer_bias_factor: self.config.layer_bias_factor.max(0.0),
+            power_layer_surcharge_factor: self.config.power_layer_track_surcharge.max(0.0),
+            steiner_pitch_nm: self.config.steiner_pitch.0.max(100_000),
+            local_steiner_pitch_nm: self.config.local_steiner_pitch.0.max(50_000),
+            routable_layers: &self.routable_layers,
+            power_layer_mask: &self.power_layer_mask,
+        };
+
+        for ni in order {
+            let ns = &mut net_states[ni];
+            // Strictly skip untouched verbatim `seeded_geometry` and nets with residual conflicts.
+            if ns.seeded_geometry.is_some() || final_conflicts.conflicting_nets.contains(&ns.net) {
+                continue;
+            }
+
+            let net_trunks: Vec<(u8, &[IndexedFilledPolygon<'_>])> = self
+                .plane_trunks
+                .iter()
+                .zip(self.trunk_accels.iter())
+                .filter(|(pt, _)| pt.trunk.net == ns.net)
+                .map(|(_, accel)| (accel.layer_idx, accel.polys.as_slice()))
+                .collect();
+
+            let mut ctx = PostOptContext {
+                static_idx: &self.static_idx,
+                pour_penalties: &self.pour_penalties,
+                rails: &self.rails,
+                dyn_idx: &mut self.dyn_idx,
+                scratch: &mut self.scratch,
+                cfg: &opt_cfg,
+                counters: &mut self.counters,
+                dyn_candidates: &mut self.dyn_candidates,
+                dyn_dist_calls: &mut self.dyn_dist_calls,
+            };
+            let mut bundle = NetRouteBundle {
+                net: ns.net,
+                tracks: &mut ns.tracks,
+                track_ids: &mut ns.track_ids,
+                vias: &mut ns.vias,
+                via_ids: &mut ns.via_ids,
+                trunks: &net_trunks,
+            };
+            let _ = optimize_net(&mut ctx, &mut bundle);
+        }
     }
 
     fn warm_start_net(
@@ -2748,8 +2870,7 @@ mod tests {
             conflict_count: 3,
             unrouted_connections: 2,
             total_wirelength_nm: 500_000,
-            tracks: Vec::new(),
-            vias: Vec::new(),
+            nets: Vec::new(),
             conflicts: ConflictReport::default(),
         };
         assert_eq!(snap.key(), (3, 2, 500_000));
@@ -3096,10 +3217,15 @@ mod tests {
             conflict_count: 0,
             unrouted_connections: 0,
             total_wirelength_nm: 0,
-            tracks: Vec::with_capacity(2),
-            vias: Vec::with_capacity(1),
+            nets: vec![NetSnapshot {
+                tracks: Vec::with_capacity(2),
+                vias: Vec::with_capacity(1),
+                seeded_geometry: Some((Vec::with_capacity(1), Vec::with_capacity(1))),
+                unrouted_connections: 0,
+            }],
             conflicts: ConflictReport::default(),
         };
+        assert!(snap.heap_bytes() > 0);
         let expected_bytes = st.heap_bytes() + st_empty.heap_bytes() + snap.heap_bytes();
         assert_eq!(
             total_route_heap_bytes(&[st, st_empty], Some(&snap)),
@@ -4299,6 +4425,307 @@ mod tests {
                 .tracks
                 .iter()
                 .any(|t| t.width == Nm::from_um(600))
+        );
+    }
+}
+
+#[cfg(test)]
+mod slice6_engine_tests {
+    use pcb_core::{Board, DesignRules, LayerId, Nm, Point, Rect, RouteSeed, SeededRouter, Track};
+
+    use super::*;
+
+    #[test]
+    fn engine_post_opt_runs_skips_seeded_and_conflicting_and_restores_non_best_snapshot() {
+        // 1. Seeded board with:
+        //    - N1: warm-started collinear 2-segment track (untouched seeded_geometry -> must NOT
+        //      be merged by post_opt!)
+        //    - N2 & N3: crossing on 1-layer board with max_iterations = 1 -> residual conflict
+        //      (must be skipped by post_opt!).
+        //    - N4: clean newly routed net with an obstacle detour -> post_opt runs on N4!
+        let mut b = Board::builder("s6_eng", Rect::from_mm(0.0, 0.0, 30.0, 25.0))
+            .layers(1)
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(500),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n_warm = b.add_net("WARM");
+        let n_c1 = b.add_net("C1");
+        let n_c2 = b.add_net("C2");
+        let n_clean = b.add_net("CLEAN");
+
+        b.add_smd_circle_pad(
+            "W1",
+            Point::mm(3.0, 3.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_warm),
+        );
+        b.add_smd_circle_pad(
+            "W2",
+            Point::mm(11.0, 3.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_warm),
+        );
+
+        b.add_smd_circle_pad(
+            "C1A",
+            Point::mm(5.0, 10.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_c1),
+        );
+        b.add_smd_circle_pad(
+            "C1B",
+            Point::mm(13.0, 10.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_c1),
+        );
+        b.add_smd_circle_pad(
+            "C2A",
+            Point::mm(9.0, 7.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_c2),
+        );
+        b.add_smd_circle_pad(
+            "C2B",
+            Point::mm(9.0, 13.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_c2),
+        );
+
+        b.add_smd_circle_pad(
+            "F1",
+            Point::mm(3.0, 19.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_clean),
+        );
+        b.add_smd_circle_pad(
+            "F2",
+            Point::mm(25.0, 19.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_clean),
+        );
+        // Obstacle forcing a detour on CLEAN so post_opt can run on it.
+        b.add_smd_circle_pad(
+            "OBS",
+            Point::mm(14.0, 19.0),
+            Nm::from_mm(1.2),
+            LayerId::TOP,
+            None,
+        );
+        let board = b.build();
+
+        // Warm-started collinear 2-segment track on WARM with reversed endpoints (start > end).
+        let w_seg1 = Track {
+            net: n_warm,
+            layer: LayerId::TOP,
+            start: Point::mm(7.0, 3.0),
+            end: Point::mm(3.0, 3.0),
+            width: Nm::from_um(200),
+        };
+        let w_seg2 = Track {
+            net: n_warm,
+            layer: LayerId::TOP,
+            start: Point::mm(11.0, 3.0),
+            end: Point::mm(7.0, 3.0),
+            width: Nm::from_um(200),
+        };
+        let seed = RouteSeed {
+            existing_tracks: vec![w_seg1.clone(), w_seg2.clone()],
+            allow_ripup: true,
+            ..Default::default()
+        };
+
+        let router = ShapeRouter::with_config(ShapeConfig {
+            max_iterations: 1,
+            ..Default::default()
+        });
+        let out = router.route_seeded(&board, &seed).unwrap();
+        // Both verbatim warm segments must survive unmerged and unflipped!
+        assert!(out.solution.tracks.contains(&w_seg1));
+        assert!(out.solution.tracks.contains(&w_seg2));
+        // CLEAN net tracks must be canonically normalized (start <= end).
+        let clean_tracks: Vec<&Track> = out
+            .solution
+            .tracks
+            .iter()
+            .filter(|t| t.net == n_clean)
+            .collect();
+        assert!(!clean_tracks.is_empty());
+        for t in clean_tracks {
+            assert!((t.start.x.0, t.start.y.0) <= (t.end.x.0, t.end.y.0));
+        }
+
+        // 2. Verify `run_post_optimization` actually mutates routes when enabled:
+        //    Construct an engine directly and inject a collinear 2-segment track on a clean net,
+        //    then call `run_post_optimization` and assert it merges to 1 track.
+        let empty_seed = RouteSeed::default();
+        let mut engine = ShapeEngine::new(&board, &router.config, &empty_seed).unwrap();
+        let tid1 = engine.dyn_idx.insert_track(
+            Segment::new(Point::mm(3.0, 19.0), Point::mm(8.0, 19.0)),
+            Nm::from_um(200),
+            0,
+            n_clean,
+        );
+        let tid2 = engine.dyn_idx.insert_track(
+            Segment::new(Point::mm(8.0, 19.0), Point::mm(25.0, 19.0)),
+            Nm::from_um(200),
+            0,
+            n_clean,
+        );
+        let mut ns = NetRouteState {
+            net: n_clean,
+            pad_indices: Vec::new(),
+            pad_escapes: Vec::new(),
+            components: Vec::new(),
+            component_order: Vec::new(),
+            seeded_geometry: None,
+            tracks: vec![
+                Track {
+                    net: n_clean,
+                    layer: LayerId::TOP,
+                    start: Point::mm(3.0, 19.0),
+                    end: Point::mm(8.0, 19.0),
+                    width: Nm::from_um(200),
+                },
+                Track {
+                    net: n_clean,
+                    layer: LayerId::TOP,
+                    start: Point::mm(8.0, 19.0),
+                    end: Point::mm(25.0, 19.0),
+                    width: Nm::from_um(200),
+                },
+            ],
+            vias: Vec::new(),
+            track_ids: vec![tid1, tid2],
+            via_ids: Vec::new(),
+            unrouted_connections: 0,
+            had_route: true,
+        };
+        // First with n_clean in conflict -> must be skipped (still 2 tracks).
+        let mut conflicts = ConflictReport::default();
+        conflicts.conflicting_nets.insert(n_clean);
+        engine.run_post_optimization(std::slice::from_mut(&mut ns), &conflicts);
+        assert_eq!(ns.tracks.len(), 2);
+
+        // Now with no conflict -> must merge to 1 track (kills replace run_post_optimization with ()).
+        engine.run_post_optimization(std::slice::from_mut(&mut ns), &ConflictReport::default());
+        assert_eq!(ns.tracks.len(), 1);
+        assert_eq!(ns.tracks[0].start, Point::mm(3.0, 19.0));
+        assert_eq!(ns.tracks[0].end, Point::mm(25.0, 19.0));
+
+        // 3. Force a 2-iteration PathFinder run on a boxed-in 1-layer crossing where iter 1
+        //    is straight (1 conflict, shorter wirelength) and iter 2 detours longer (still 1
+        //    conflict, worse wirelength), verifying `best_snap` from iter 1 is restored
+        //    (`!current_matches_best`).
+        let mut bx = Board::builder("boxed_cross", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(1)
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(500),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let x1 = bx.add_net("X1");
+        let x2 = bx.add_net("X2");
+        bx.add_smd_circle_pad(
+            "X1A",
+            Point::mm(1.2, 5.0),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(x1),
+        );
+        bx.add_smd_circle_pad(
+            "X1B",
+            Point::mm(8.8, 5.0),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(x1),
+        );
+        bx.add_smd_circle_pad(
+            "X2A",
+            Point::mm(5.0, 1.2),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(x2),
+        );
+        bx.add_smd_circle_pad(
+            "X2B",
+            Point::mm(5.0, 8.8),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(x2),
+        );
+        // Unconnected corner blocker pads pinning both nets so they cannot detour around each other.
+        bx.add_smd_circle_pad(
+            "B1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(2.2),
+            LayerId::TOP,
+            None,
+        );
+        bx.add_smd_circle_pad(
+            "B2",
+            Point::mm(8.0, 2.0),
+            Nm::from_mm(2.2),
+            LayerId::TOP,
+            None,
+        );
+        bx.add_smd_circle_pad(
+            "B3",
+            Point::mm(2.0, 8.0),
+            Nm::from_mm(2.2),
+            LayerId::TOP,
+            None,
+        );
+        bx.add_smd_circle_pad(
+            "B4",
+            Point::mm(8.0, 8.0),
+            Nm::from_mm(2.2),
+            LayerId::TOP,
+            None,
+        );
+        let boxed = bx.build();
+        let out_iter1 = ShapeRouter::with_config(ShapeConfig {
+            max_iterations: 1,
+            ..Default::default()
+        })
+        .route(&boxed)
+        .unwrap();
+        let out_iter2 = ShapeRouter::with_config(ShapeConfig {
+            max_iterations: 2,
+            ..Default::default()
+        })
+        .route(&boxed)
+        .unwrap();
+        let wl1: f64 = out_iter1
+            .solution
+            .tracks
+            .iter()
+            .map(|t| t.length_nm())
+            .sum();
+        let wl2: f64 = out_iter2
+            .solution
+            .tracks
+            .iter()
+            .map(|t| t.length_nm())
+            .sum();
+        assert!(
+            wl2 <= wl1 + 1.0,
+            "iter 2 must restore shorter iter 1 best snapshot ({wl2} <= {wl1})"
         );
     }
 }
