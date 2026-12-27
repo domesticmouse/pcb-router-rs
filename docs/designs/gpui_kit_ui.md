@@ -1,7 +1,7 @@
 # Interactive GPUI-Kit PCB Viewer and Routing Timeline
 
 *   **Author:** Brett Morgan
-*   **Status:** Proposed
+*   **Status:** Complete
 *   **Date:** 2026-12-28
 
 --------------------------------------------------------------------------------
@@ -345,7 +345,7 @@ Implementation is partitioned into two buildable, testable phases aligned with t
 #### 9. `.gitignore` (Modify) and `crates/pcb-ui/Cargo.toml`, `crates/pcb-ui/Cargo.lock` (Create)
 
 *   **Type / Scope:** Git Ignore & Standalone Excluded GUI Crate Manifest/Lockfile
-*   **Proposed Changes:** Add `/crates/pcb-ui/target` to root `.gitignore`. Create standalone `crates/pcb-ui/Cargo.toml` (`pcb-ui`, Rust 2024, `unsafe_code = "forbid"`, Clippy lints matching workspace) depending on `gpui-kit = "1"`, `earcutr = "0.4"`, and local path crates `pcb-core`, `pcb-harness`, `pcb-pour`, `pcb-router-grid`, `pcb-router-shape`, `pcb-svg`, and `pcb-trace` (no direct `pcb-io`, `serde`, or `serde_json`). Set `[profile.dev]` (`debug = "limited"`, `split-debuginfo = "unpacked"`, per `.agents/skills/gpui-kit/SKILL.md`) and `[profile.dev.package."*"] opt-level = 3` (matching root `Cargo.toml`). Generate and commit `crates/pcb-ui/Cargo.lock`.
+*   **Proposed Changes:** Add `/crates/pcb-ui/target` to root `.gitignore`. Create standalone `crates/pcb-ui/Cargo.toml` (`pcb-ui`, Rust 2024, `unsafe_code = "forbid"`, Clippy lints matching workspace) depending on `gpui-kit = "1"`, `earcutr = "0.4"`, and local path crates `pcb-core`, `pcb-harness`, `pcb-pour`, `pcb-router-grid`, `pcb-router-shape`, `pcb-svg`, and `pcb-trace` (no direct `pcb-io`, `serde`, or `serde_json`), plus `tempfile = "3"` under `[dev-dependencies]`. Set `[profile.dev]` (`debug = "limited"`, `split-debuginfo = "unpacked"`, per `.agents/skills/gpui-kit/SKILL.md`) and `[profile.dev.package."*"] opt-level = 3` (matching root `Cargo.toml`). Generate and commit `crates/pcb-ui/Cargo.lock`.
 
 #### 10. `crates/pcb-ui/src/platform.rs` (Create)
 

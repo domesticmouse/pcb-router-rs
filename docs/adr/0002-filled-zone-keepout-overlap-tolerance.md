@@ -10,6 +10,6 @@
 
 ## Consequences
 
-- Tracks and vias continue to enforce `1 nm` (`CLEARANCE_EPS_NM`) keepout entry checks, while filled copper zones use the `10 nm` strict-interior overlap rule (`polygon_overlaps_keepout_nm`).
+- Tracks and vias continue to enforce `1 nm` (`CLEARANCE_EPS_NM`) keepout entry checks, while filled copper zones use the `10 nm` (`ZONE_KEEPOUT_EPS_NM`) strict-interior overlap rule (`indexed_filled_polygon_overlaps_keepout_nm` in [`crates/pcb-drc/src/zones.rs`](../../crates/pcb-drc/src/zones.rs), backed by `polygon_overlaps_keepout_nm` in [`crates/pcb-core/src/distance/polygon.rs`](../../crates/pcb-core/src/distance/polygon.rs)).
 - Any keepout thinner than `20 nm` has an empty `10 nm`-eroded interior and cannot trigger a filled-zone keepout violation; all physical PCB keepouts are orders of magnitude larger.
 - Callers implementing custom zone-to-keepout checks in future routers must likewise allow flush `0 nm` keepout boundaries and avoid measuring inward distance to a **Keyhole Seam** polygon's raw edge list.

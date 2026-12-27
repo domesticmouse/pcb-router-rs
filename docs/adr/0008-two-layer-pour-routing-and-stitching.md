@@ -9,7 +9,7 @@ On 2-layer boards with declared **Zone Outlines** (dual-sided `GND` pours or sin
 - **Defer only when 100% of connectable pads lie inside or project onto a same-net Zone Outline (chosen):** Handles both dual-sided `GND` pours and single-sided `B.Cu`-only pours uniformly (excluding `PadConnection::None` pads, which are picked up in recovery), while routing partially-poured nets normally.
 - **Stitch pad-bearing components only and delete all padless Dead Copper:** Wastes large, easily-grounded copper regions on 2-layer boards under KiCad's default `IslandRemoval::Always`, hurting return paths and copper balance.
 - **Unify pad-bearing components with 1 via per merge + rescue/multi-stitch large Dead Copper islands `>= 10 mm²` at `5 mm` min spacing (chosen):** Minimizes via count for electrical connectivity while grounding large islands with `2+` spaced **Stitching Vias** (or 1 via if only one legal site fits) and leaving smaller/non-overlapping islands to `zone.island_removal`.
-- **Abort with `RouteError::RoutingFailed` if recovery fails:** Prevents `pcb-drc` and `pcb-bench` from diagnosing or scoring near-complete boards; returning the best partial `RouteSolution` after the bounded R&R cap (default `3` outer iterations) keeps diagnostics uniform.
+- **Abort with `RouteError::RoutingFailed` if recovery fails:** Prevents `pcb-drc` and `pcb-bench` from diagnosing or scoring near-complete boards; returning the best partial `RoutingSolution` after the bounded R&R cap (default `3` outer iterations) keeps diagnostics uniform.
 
 ## Consequences
 

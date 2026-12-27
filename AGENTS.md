@@ -10,4 +10,4 @@ Default five canonical roles (`needs-triage`, `needs-info`, `ready-for-agent`, `
 
 ### Domain docs
 
-Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`. When authoring or updating ADRs and design docs (`docs/adr/`, `docs/designs/`), link directly to the implementing source files with relative Markdown links so drift checks stay fast and cheap.
