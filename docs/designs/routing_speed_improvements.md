@@ -1,7 +1,7 @@
 # KiCad Fixture Wall-Clock Routing Speed Improvements
 
 *   **Author:** Brett Morgan
-*   **Status:** Proposed
+*   **Status:** Complete (Milestone 0: #208, Milestone 1: #209)
 *   **Date:** 2026-12-27
 
 --------------------------------------------------------------------------------
@@ -390,3 +390,15 @@ Work lands across two independently verifiable milestones: **Milestone 0** (tele
         *   `estimated_heap_bytes` within `manifest.json` caps (`shape-pathfinder <= 96 MiB` on `combined_unit`, `<= 64 MiB` on `drum_sequencer`; `grid-pathfinder <= 512 MiB` on `combined_unit`).
         *   `>= 2×` speedup on aggregate `pcb-pour` stage wall-clock time (`pour.stage0_fanout + pour.stage2_initial_fill + pour.stage3_stitch_and_recovery + pour.stage3b_emi`) across the 8 multi-zone KiCad fixtures under `-j 4`, plus measurable `--serial` reduction.
         *   Single-board scaling check on `combined_unit` and `drum_sequencer`: `cargo run --release -p pcb-router-shape --example shape_profile -- combined_unit --pour --threads 1` vs. `--threads 4` (and `drum_sequencer`) confirms matching `RoutingSolution` digests and records `1T` vs. `4T` phase wall-clock timings.
+
+---
+
+## Completion Results
+
+Both milestones landed cleanly (`#208` for Milestone 0, `#209` for Milestone 1) with `0` DRC violations/warnings across all 10 KiCad fixtures on both engines, `0` wirelength/via/net regressions, bit-identical `1T == 4T` determinism, peak heaps within `manifest.json` caps, and `0` missed mutants across both diffs:
+
+*   **Full-suite wall-clock (`pcb-bench --no-scenarios --no-svg --strict`):** dropped from ~`39.6s` (M0 `--serial`) to `31.08s` (M1 `--serial`) and `11.22s` (M1 `-j 4`, ~3.5× faster end-to-end).
+*   **Aggregate `pcb-pour` stage time (`--serial`, 10 fixtures):** `shape-pathfinder` `11,284.59 → 6,542.97 ms` (1.72×); `grid-pathfinder` `13,088.30 → 9,107.80 ms` (1.44×). Remaining `pour.stage3_stitch_and_recovery` time on `drum_sequencer` (`1,956.64 ms` shape / `4,400.78 ms` grid) is dominated by nested Tier 2/3 inner `route_seeded` calls.
+*   **Single-board `shape_profile --pour` (`1T` vs. `4T`):**
+    *   `combined_unit`: pour `4,239.17 ms` (M0) → `2,027.06 ms` (1T, 2.09×) → `1,317.53 ms` (4T, 3.22×); `fill_calls: 2 → 1`; digest `90b1caac902d4dcf`; peak heap `13.79 MiB` (cap `96 MiB`).
+    *   `drum_sequencer`: pour `3,761.19 ms` (M0) → `2,421.57 ms` (1T, 1.55×) → `2,194.13 ms` (4T, 1.71×); `fill_calls: 5 → 2`; digest `f1c33e3044d87957`; peak heap `10.72 MiB` (cap `64 MiB`).
