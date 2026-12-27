@@ -16,6 +16,9 @@ exclude_globs = [
     "crates/pcb-harness/**",
     # Isolated Tier 3 microbenchmark crate (criterion + cc/alloca).
     "crates/pcb-microbench/**",
+    # Hidden microbenchmark kernel facade and profiling examples (not production routing logic).
+    "crates/pcb-router-shape/src/bench_support.rs",
+    "crates/pcb-router-shape/examples/**",
 ]
 
 exclude_re = [
@@ -24,6 +27,8 @@ exclude_re = [
     # SVG debug overlay builders for visual diagnostics; not routing or DRC correctness.
     "in GridEngine<'a>::build_debug_overlay$",
     "in ShapeEngine<'a>::build_debug_overlay$",
+    # Hidden microbenchmark support facade.
+    "::bench_support::",
 ]
 
 # Skip the disk-heavy 10-fixture KiCad tests and redundant suite wrappers
