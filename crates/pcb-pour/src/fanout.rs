@@ -22,25 +22,18 @@
 use std::cmp::Reverse;
 use std::f64::consts::PI;
 
-use pcb_core::distance::{
-    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
-    point_to_segment_distance_nm, segment_to_board_margin_nm, segment_to_keepout_distance_nm,
-    segment_to_pad_distance_nm, segment_to_segment_distance_nm,
-};
-use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
+use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
-    Board, FilledPolygon, Keepout, LayerId, LayerRole, NetId, Nm, Pad, PadConnection, PlaneTrunk,
-    Point, Rect, Track, Via, ZoneOutline,
+    Board, FilledPolygon, LayerId, LayerRole, NetId, Nm, Pad, PadConnection, PlaneTrunk, Point,
+    Rect, Track, Via, ZoneOutline,
 };
 use rustc_hash::FxHashMap;
 
 use crate::PourError;
 use crate::config::{PourPipelineConfig, resolve_escape_max_radius_nm};
-use crate::filler::fill_candidate_zones;
+use crate::filler::fill_candidate_zones_for_layers;
+use crate::legality::StaticLegalityIndex;
 use crate::stitch::make_through_via;
-
-/// Extra safety margin (in nm) matching `stitch::LEGAL_SAFETY_EPS_NM`.
-const LEGAL_SAFETY_EPS_NM: f64 = 16.0;
 
 /// Radial ring step (0.1 mm) for concentric escape-via search.
 const RING_STEP_NM: i64 = 100_000;
@@ -126,177 +119,6 @@ fn effective_pad_connection(pad: &Pad, zone_default: PadConnection) -> PadConnec
     }
 }
 
-/// Exact DRC-matching legality check for placing a full-stackup **Through-Via** at `pos`,
-/// accelerated by pre-queried local `nearby_pads` and `nearby_keepouts`.
-fn is_via_legal_local(
-    board: &Board,
-    net_id: NetId,
-    pos: Point,
-    nearby_pads: &[&Pad],
-    nearby_keepouts: &[&Keepout],
-    tracks: &[Track],
-    vias: &[Via],
-) -> bool {
-    let via_r = board.rules.via_diameter.half_f64();
-    let drill_r = board.rules.via_drill.half_f64();
-    let copper_r = via_r.max(drill_r);
-
-    // 1. Board edge & interior cutouts margin.
-    let edge_req = board.rules.edge_clearance.0 as f64 + copper_r + LEGAL_SAFETY_EPS_NM;
-    if point_to_board_margin_nm(pos, board) < edge_req {
-        return false;
-    }
-
-    // 2. Via keepouts on any spanned layer (Through-Via spans all layers).
-    for &ko in nearby_keepouts {
-        if !ko.restrictions.vias {
-            continue;
-        }
-        if point_to_keepout_distance_nm(pos, ko) < copper_r + LEGAL_SAFETY_EPS_NM {
-            return false;
-        }
-    }
-
-    // 3. Nearby pads.
-    for &pad in nearby_pads {
-        if pad.net == Some(net_id) {
-            if let Some(drill) = pad.drill {
-                let min_drill_dist = drill_r + drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-                if pos.distance_nm(pad.position) < min_drill_dist {
-                    return false;
-                }
-            } else if !board.rules.allow_via_in_pad
-                && point_to_pad_distance_nm(pos, pad) < copper_r + LEGAL_SAFETY_EPS_NM
-            {
-                return false;
-            }
-        } else {
-            let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
-            if point_to_pad_distance_nm(pos, pad) < copper_r + clr + LEGAL_SAFETY_EPS_NM {
-                return false;
-            }
-            if let Some(drill) = pad.drill {
-                let min_d = drill.half_f64() + copper_r + clr + LEGAL_SAFETY_EPS_NM;
-                if pos.distance_nm(pad.position) < min_d {
-                    return false;
-                }
-            }
-        }
-    }
-
-    // 4. Foreign fanout tracks on any layer.
-    for track in tracks {
-        if track.net == net_id {
-            continue;
-        }
-        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
-        let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        if point_to_segment_distance_nm(pos, track.segment()) < req {
-            return false;
-        }
-    }
-
-    // 5. Existing fanout vias (foreign clearance + same-net drill overlap).
-    for via in vias {
-        let dist = pos.distance_nm(via.position);
-        if via.net == net_id {
-            let min_drill = drill_r + via.drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-            if dist < min_drill {
-                return false;
-            }
-        } else {
-            let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
-            let other_r = via.diameter.max(via.drill).half_f64();
-            let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
-            if dist < req {
-                return false;
-            }
-        }
-    }
-
-    true
-}
-
-/// Exact DRC-matching legality check for placing a straight escape stub `candidate`,
-/// accelerated by pre-queried local `nearby_pads` and `nearby_keepouts`.
-fn is_track_legal_local(
-    board: &Board,
-    candidate: &Track,
-    nearby_pads: &[&Pad],
-    nearby_keepouts: &[&Keepout],
-    tracks: &[Track],
-    vias: &[Via],
-) -> bool {
-    let net_id = candidate.net;
-    let layer = candidate.layer;
-    let seg = candidate.segment();
-    let half_w = candidate.width.half_f64();
-
-    // 1. Board edge & interior cutouts margin.
-    let edge_req = board.rules.edge_clearance.0 as f64 + half_w + LEGAL_SAFETY_EPS_NM;
-    if segment_to_board_margin_nm(seg, board) < edge_req {
-        return false;
-    }
-
-    // 2. Track keepouts on `layer`.
-    for &ko in nearby_keepouts {
-        if !ko.restrictions.tracks || !ko.layers.contains(layer) {
-            continue;
-        }
-        if segment_to_keepout_distance_nm(seg, ko) < half_w + LEGAL_SAFETY_EPS_NM {
-            return false;
-        }
-    }
-
-    // 3. Foreign / unconnected / NPTH pads on `layer` (and all-layer drill barrels).
-    for &pad in nearby_pads {
-        if pad.net == Some(net_id) {
-            continue;
-        }
-        let flashed = pad.layers.contains(layer);
-        if !flashed && pad.drill.is_none() {
-            continue;
-        }
-        let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
-        if flashed && segment_to_pad_distance_nm(seg, pad) < half_w + clr + LEGAL_SAFETY_EPS_NM {
-            return false;
-        }
-        if let Some(drill) = pad.drill {
-            let req = half_w + drill.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-            if point_to_segment_distance_nm(pad.position, seg) < req {
-                return false;
-            }
-        }
-    }
-
-    // 4. Foreign tracks on `layer`.
-    for track in tracks {
-        if track.layer != layer || track.net == net_id {
-            continue;
-        }
-        let clr = board.effective_clearance(Some(net_id), Some(track.net)).0 as f64;
-        let req = half_w + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        if segment_to_segment_distance_nm(seg, track.segment()) < req {
-            return false;
-        }
-    }
-
-    // 5. Foreign vias spanning `layer`.
-    for via in vias {
-        if !via.spans_layer(layer) || via.net == net_id {
-            continue;
-        }
-        let clr = board.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
-        let other_r = via.diameter.max(via.drill).half_f64();
-        let req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
-        if point_to_segment_distance_nm(via.position, seg) < req {
-            return false;
-        }
-    }
-
-    true
-}
-
 /// Run deterministic pre-route **Plane Fanout** and construct effective inner `Power`-layer
 /// `PlaneTrunk`s (ADR-0009).
 pub(crate) fn run_plane_fanout(
@@ -313,9 +135,9 @@ pub(crate) fn run_plane_fanout(
         return Ok(PlaneFanoutOutput::default());
     }
 
-    // 1. Compute effective zones across all layers with (Reverse(priority), zone_index)
-    //    precedence, without dead-copper pruning.
-    let pre_candidates = fill_candidate_zones(board, &[], &[])?;
+    // 1. Compute effective zones on inner layers only with (Reverse(priority), zone_index)
+    //    precedence, without dead-copper pruning (skipping unused outer-layer pours).
+    let pre_candidates = fill_candidate_zones_for_layers(board, &[], &[], |l| is_inner(l.id))?;
     if pre_candidates.is_empty() {
         return Ok(PlaneFanoutOutput {
             fill_calls: 1,
@@ -475,62 +297,13 @@ pub(crate) fn run_plane_fanout(
         )
     });
 
-    // Build AabbTrees for pads and keepouts for fast local legality queries.
-    let pad_entries: Vec<AabbEntry> = board
-        .pads
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let mut bb = p.bbox();
-            if let Some(drill) = p.drill {
-                let dbb = Rect::from_center_size(p.position, drill, drill);
-                bb = Rect {
-                    min: Point::new(bb.min.x.min(dbb.min.x), bb.min.y.min(dbb.min.y)),
-                    max: Point::new(bb.max.x.max(dbb.max.x), bb.max.y.max(dbb.max.y)),
-                };
-            }
-            AabbEntry {
-                bbox: bb,
-                index: i as u32,
-            }
-        })
-        .collect();
-    let pad_tree = AabbTree::build(pad_entries);
-
-    let ko_entries: Vec<AabbEntry> = board
-        .keepouts
-        .iter()
-        .enumerate()
-        .map(|(i, ko)| AabbEntry {
-            bbox: ko
-                .polygon
-                .as_ref()
-                .and_then(|p| p.bbox())
-                .unwrap_or(ko.rect),
-            index: i as u32,
-        })
-        .collect();
-    let ko_tree = AabbTree::build(ko_entries);
-
-    let max_board_clr = board
-        .nets
-        .iter()
-        .filter_map(|n| n.clearance)
-        .fold(
-            board
-                .rules
-                .clearance
-                .max(board.rules.effective_min_clearance()),
-            |a, b| a.max(b),
-        )
-        .0;
+    // Build stage-local immutable static legality index (dropped before Stage 1 begins).
+    let legality = StaticLegalityIndex::new(board);
 
     let mut out = PlaneFanoutOutput {
         fill_calls: 1,
         ..PlaneFanoutOutput::default()
     };
-    let mut nearby_pads: Vec<&Pad> = Vec::new();
-    let mut nearby_keepouts: Vec<&Keepout> = Vec::new();
 
     for task in &tasks {
         let pad = &board.pads[task.pad_idx];
@@ -550,22 +323,6 @@ pub(crate) fn run_plane_fanout(
         let pad_layer_trackable =
             layer_allows_tracks(board, pad_layer, config.allow_power_layer_tracks);
 
-        // Gather local pads and keepouts within interaction distance of the search disk.
-        let query_margin = Nm(max_radius
-            .saturating_add(via_d.max(track_w.0))
-            .saturating_add(max_board_clr)
-            .saturating_add(100_000));
-        let search_bbox = Rect::new(pad.position, pad.position).expand(query_margin);
-
-        nearby_pads.clear();
-        pad_tree.query(search_bbox, |id| {
-            nearby_pads.push(&board.pads[id as usize]);
-        });
-        nearby_keepouts.clear();
-        ko_tree.query(search_bbox, |id| {
-            nearby_keepouts.push(&board.keepouts[id as usize]);
-        });
-
         let hits_target = |pt: Point| -> bool {
             task.target_layers.iter().any(|&l| {
                 indexed_inner_polys
@@ -577,15 +334,7 @@ pub(crate) fn run_plane_fanout(
         // Priority 1: Via-in-pad when `allow_via_in_pad == true`.
         if board.rules.allow_via_in_pad
             && hits_target(pad.position)
-            && is_via_legal_local(
-                board,
-                net_id,
-                pad.position,
-                &nearby_pads,
-                &nearby_keepouts,
-                &out.tracks,
-                &out.vias,
-            )
+            && legality.is_via_legal(board, net_id, pad.position, &out.tracks, &out.vias, 0)
             && let Some(via) = make_through_via(board, net_id, pad.position)
         {
             out.vias.push(via);
@@ -620,18 +369,24 @@ pub(crate) fn run_plane_fanout(
             }
 
             // Nearby same-net THT pads piercing our target inner layer(s).
-            for &other in &nearby_pads {
+            let query_margin = Nm(max_radius
+                .saturating_add(via_d.max(track_w.0))
+                .saturating_add(legality.max_board_clr())
+                .saturating_add(100_000));
+            let search_bbox = Rect::new(pad.position, pad.position).expand(query_margin);
+            legality.pad_tree().query(search_bbox, |id| {
+                let other = &board.pads[id as usize];
                 if other.net != Some(net_id)
                     || other.drill.is_none()
                     || other.zone_connect == Some(PadConnection::None)
                 {
-                    continue;
+                    return;
                 }
                 let d = pad.position.distance_nm(other.position);
                 if d <= max_r_f64 && hits_target(other.position) {
                     share_targets.push((d, other.position));
                 }
-            }
+            });
 
             share_targets.sort_by(|a, b| {
                 a.0.total_cmp(&b.0)
@@ -649,36 +404,29 @@ pub(crate) fn run_plane_fanout(
                         if !hits_target(pt) {
                             continue;
                         }
-                        if !is_via_legal_local(
-                            board,
-                            net_id,
-                            pt,
-                            &nearby_pads,
-                            &nearby_keepouts,
-                            &out.tracks,
-                            &out.vias,
-                        ) {
+                        if !legality.is_via_legal(board, net_id, pt, &out.tracks, &out.vias, 0) {
                             continue;
                         }
-                        let stub = Track {
-                            net: net_id,
-                            layer: pad_layer,
-                            start: pad.position,
-                            end: pt,
-                            width: w,
-                        };
-                        if !is_track_legal_local(
+                        if !legality.is_track_legal(
                             board,
-                            &stub,
-                            &nearby_pads,
-                            &nearby_keepouts,
+                            net_id,
+                            pad_layer,
+                            pad.position,
+                            pt,
+                            w,
                             &out.tracks,
                             &out.vias,
                         ) {
                             continue;
                         }
                         if let Some(via) = make_through_via(board, net_id, pt) {
-                            out.tracks.push(stub);
+                            out.tracks.push(Track {
+                                net: net_id,
+                                layer: pad_layer,
+                                start: pad.position,
+                                end: pt,
+                                width: w,
+                            });
                             out.vias.push(via);
                             out.dedicated_count += 1;
                             placed = true;
@@ -689,22 +437,23 @@ pub(crate) fn run_plane_fanout(
 
                 // Priority 3: Fallback to sharing a nearby same-net fanout via or THT pad at `w`.
                 for &(_, target_pt) in &share_targets {
-                    let stub = Track {
-                        net: net_id,
-                        layer: pad_layer,
-                        start: pad.position,
-                        end: target_pt,
-                        width: w,
-                    };
-                    if is_track_legal_local(
+                    if legality.is_track_legal(
                         board,
-                        &stub,
-                        &nearby_pads,
-                        &nearby_keepouts,
+                        net_id,
+                        pad_layer,
+                        pad.position,
+                        target_pt,
+                        w,
                         &out.tracks,
                         &out.vias,
                     ) {
-                        out.tracks.push(stub);
+                        out.tracks.push(Track {
+                            net: net_id,
+                            layer: pad_layer,
+                            start: pad.position,
+                            end: target_pt,
+                            width: w,
+                        });
                         out.shared_count += 1;
                         placed = true;
                         break 'width;
@@ -719,24 +468,28 @@ pub(crate) fn run_plane_fanout(
     }
 
     // 3. Build `PlaneTrunk`s from effective inner `LayerRole::Power`-layer pours
-    //    (recomputed with fanout vias/tracks so foreign fanout Anti-Pads are already carved out).
+    //    (recomputed with fanout vias/tracks so foreign fanout Anti-Pads are already carved out,
+    //    skipping non-Power layers).
     if !inner_power_layers.is_empty() {
         let trunk_candidates = if out.tracks.is_empty() && out.vias.is_empty() {
             pre_candidates
+                .into_iter()
+                .filter(|c| layer_role(board, c.layer) == LayerRole::Power)
+                .collect()
         } else {
             out.fill_calls += 1;
-            fill_candidate_zones(board, &out.tracks, &out.vias)?
+            fill_candidate_zones_for_layers(board, &out.tracks, &out.vias, |l| {
+                is_inner(l.id) && l.role == LayerRole::Power
+            })?
         };
         for cand in trunk_candidates {
-            if is_inner(cand.layer) && layer_role(board, cand.layer) == LayerRole::Power {
-                for poly in cand.polygons {
-                    if poly.is_valid() {
-                        out.plane_trunks.push(PlaneTrunk {
-                            net: cand.net,
-                            layer: cand.layer,
-                            polygons: vec![poly],
-                        });
-                    }
+            for poly in cand.polygons {
+                if poly.is_valid() {
+                    out.plane_trunks.push(PlaneTrunk {
+                        net: cand.net,
+                        layer: cand.layer,
+                        polygons: vec![poly],
+                    });
                 }
             }
         }
@@ -748,11 +501,49 @@ pub(crate) fn run_plane_fanout(
 #[cfg(test)]
 mod tests {
     use pcb_core::{
-        Board, Layer, LayerId, LayerRole, LayerSet, Nm, PadConnection, Point, Polygon, Rect,
-        ZoneOutline,
+        Board, Keepout, Layer, LayerId, LayerRole, LayerSet, Nm, PadConnection, Point, Polygon,
+        Rect, ZoneOutline,
     };
 
     use super::*;
+
+    fn is_via_legal_local(
+        board: &Board,
+        net_id: NetId,
+        pos: Point,
+        nearby_pads: &[&Pad],
+        nearby_keepouts: &[&Keepout],
+        tracks: &[Track],
+        vias: &[Via],
+    ) -> bool {
+        let mut b = board.clone();
+        b.pads = nearby_pads.iter().map(|p| (*p).clone()).collect();
+        b.keepouts = nearby_keepouts.iter().map(|k| (*k).clone()).collect();
+        StaticLegalityIndex::new(&b).is_via_legal(&b, net_id, pos, tracks, vias, 0)
+    }
+
+    fn is_track_legal_local(
+        board: &Board,
+        candidate: &Track,
+        nearby_pads: &[&Pad],
+        nearby_keepouts: &[&Keepout],
+        tracks: &[Track],
+        vias: &[Via],
+    ) -> bool {
+        let mut b = board.clone();
+        b.pads = nearby_pads.iter().map(|p| (*p).clone()).collect();
+        b.keepouts = nearby_keepouts.iter().map(|k| (*k).clone()).collect();
+        StaticLegalityIndex::new(&b).is_track_legal(
+            &b,
+            candidate.net,
+            candidate.layer,
+            candidate.start,
+            candidate.end,
+            candidate.width,
+            tracks,
+            vias,
+        )
+    }
 
     fn four_layer_stackup(in1_role: LayerRole, in2_role: LayerRole) -> Vec<Layer> {
         vec![
@@ -2338,5 +2129,38 @@ mod tests {
         b_empty.add_zone_outline(tiny);
         let res_empty = run_plane_fanout(&b_empty.build(), &PourPipelineConfig::default()).unwrap();
         assert_eq!(res_empty.fill_calls, 1);
+    }
+
+    #[test]
+    fn plane_trunks_exclude_outer_power_and_inner_signal_after_fanout() {
+        let mut b = Board::builder("trunk_layer_filter", Rect::from_mm(0.0, 0.0, 16.0, 12.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(3), "B.Cu", LayerRole::Power),
+            ]);
+        let gnd = b.add_net("GND");
+        b.add_smd_circle_pad(
+            "U1.1",
+            Point::mm(8.0, 6.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        let rect = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 15.0, 11.0));
+        b.add_zone(gnd, LayerId(1), rect.clone(), Nm::from_um(250));
+        b.add_zone(gnd, LayerId(2), rect.clone(), Nm::from_um(250));
+        b.add_zone(gnd, LayerId(3), rect, Nm::from_um(250));
+
+        let res = run_plane_fanout(&b.build(), &PourPipelineConfig::default()).unwrap();
+        assert_eq!(res.fill_calls, 2);
+        assert!(!res.vias.is_empty());
+        assert!(!res.plane_trunks.is_empty());
+        assert!(
+            res.plane_trunks.iter().all(|t| t.layer == LayerId(1)),
+            "only inner Power layers (In1.Cu) may emit PlaneTrunks, got {:?}",
+            res.plane_trunks.iter().map(|t| t.layer).collect::<Vec<_>>()
+        );
     }
 }

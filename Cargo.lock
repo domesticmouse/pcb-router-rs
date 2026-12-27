@@ -532,6 +532,7 @@ dependencies = [
  "pcb-io",
  "pcb-router-grid",
  "proptest",
+ "rayon",
  "rustc-hash",
  "serde",
  "serde_json",

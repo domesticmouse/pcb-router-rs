@@ -15,6 +15,7 @@ mod emi;
 mod fanout;
 mod filler;
 pub mod geom;
+mod legality;
 mod pipeline;
 mod recovery;
 mod stitch;
@@ -94,6 +95,22 @@ pub fn fill_solution_zones(
     fill_zones(board, &solution.tracks, &solution.vias)
 }
 
+/// Returns `true` when executing inside a multi-threaded caller-provided Rayon thread pool.
+///
+/// Always returns `false` under `--serial` (`jobs == Some(1)`) or standalone calls, so `pcb-pour`
+/// never initializes Rayon's global thread pool.
+#[inline]
+pub(crate) fn use_caller_rayon_pool() -> bool {
+    rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
+}
+
+/// Returns `true` when `work_items > 1` and executing inside a multi-threaded caller-provided
+/// Rayon thread pool.
+#[inline]
+pub(crate) fn should_parallelize(work_items: usize) -> bool {
+    work_items > 1 && use_caller_rayon_pool()
+}
+
 #[cfg(test)]
 mod tests {
     use pcb_core::{
@@ -164,5 +181,47 @@ mod tests {
         let res = fill_solution_zones(&board, &sol).unwrap();
         assert_eq!(res.zones.len(), 1);
         assert!(res.dead_copper.is_empty());
+    }
+
+    #[test]
+    fn use_caller_rayon_pool_respects_caller_pool_and_serial_mode() {
+        use std::num::NonZeroUsize;
+
+        // Standalone execution outside any Rayon pool must return false without touching
+        // Rayon's global thread pool.
+        assert!(!use_caller_rayon_pool());
+        assert!(!should_parallelize(0));
+        assert!(!should_parallelize(1));
+        assert!(!should_parallelize(2));
+        assert!(!should_parallelize(4));
+
+        // `Some(1)` runs on the caller thread -> false.
+        assert!(!pcb_harness::with_thread_pool(
+            NonZeroUsize::new(1),
+            use_caller_rayon_pool
+        ));
+        assert!(!pcb_harness::with_thread_pool(NonZeroUsize::new(1), || {
+            should_parallelize(4)
+        }));
+
+        // Explicit 1-thread Rayon pool -> current_num_threads() == 1 -> false.
+        let one_thread_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("build 1-thread pool");
+        assert!(!one_thread_pool.install(use_caller_rayon_pool));
+        assert!(!one_thread_pool.install(|| should_parallelize(4)));
+
+        // Multi-threaded caller pool -> true iff work_items > 1.
+        assert!(pcb_harness::with_thread_pool(
+            NonZeroUsize::new(2),
+            use_caller_rayon_pool
+        ));
+        pcb_harness::with_thread_pool(NonZeroUsize::new(2), || {
+            assert!(!should_parallelize(0));
+            assert!(!should_parallelize(1));
+            assert!(should_parallelize(2));
+            assert!(should_parallelize(3));
+        });
     }
 }
