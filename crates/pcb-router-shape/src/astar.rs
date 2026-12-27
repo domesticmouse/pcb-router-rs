@@ -557,8 +557,21 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         best
     };
 
-    let h_fn =
-        |p: Point| -> u64 { weighted_heuristic(min_dist_to_targets(p), params.heuristic_weight) };
+    let h_fn = |p: Point, layer_idx: u8| -> u64 {
+        let on_tht = tht_layers.contains_key(&(p.x.0, p.y.0));
+        let mut best = u64::MAX;
+        for t in targets {
+            let base =
+                weighted_heuristic(octilinear_distance_nm(p, t.pos), params.heuristic_weight);
+            let layer_pen = if t.layer_idx == layer_idx || on_tht {
+                0
+            } else {
+                params.via_cost_nm
+            };
+            best = best.min(base.saturating_add(layer_pen));
+        }
+        best
+    };
 
     // Seed all source endpoints.
     let mut source_tags: FxHashMap<StateKey, usize> = FxHashMap::default();
@@ -579,7 +592,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         });
         scratch.push_open(
             HeapItem {
-                f: h_fn(src.pos),
+                f: h_fn(src.pos, src.layer_idx),
                 g: 0,
                 node_idx: idx,
             },
@@ -613,8 +626,13 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
 
         // 1. Direct goal-directed 1- or 2-segment octilinear doglegs to targets,
         //    with complete 2-segment verification and pre-query `best_g` pruning.
+        //    Skip long-range (>12 mm) doglegs after pop 1 so huge diagonal AABBs do not
+        //    scan the entire CoarseBinGrid on every pop; Steiner steps close the gap first.
         for t in targets {
             let tp = t.pos;
+            if skip_direct_dogleg(local_pops, cur.pos, tp) {
+                continue;
+            }
             if is_octilinear(cur.pos, tp) {
                 if tp != cur.pos {
                     scratch
@@ -809,15 +827,21 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         emit_steiner_candidates(cur.pos, cur.layer_idx, local_step, &mut scratch.candidates);
 
         // 3. Sparse obstacle-derived corridor escape rails (keepouts, cutouts, board margins).
-        let layer_rails = rails.layer(cur.layer_idx);
-        emit_corridor_rail_hops(
-            layer_rails,
-            cur.pos,
-            local_step.saturating_mul(2),
-            |p, d| {
-                scratch.candidates.push((p, cur.layer_idx, d));
-            },
-        );
+        //    Only hop to corridor rails from lattice-aligned or root nodes to avoid a Cartesian
+        //    product between off-grid walkaround corners and corridor rails.
+        if local_pops == 1
+            || (cur.pos.x.0.rem_euclid(local_step) == 0 && cur.pos.y.0.rem_euclid(local_step) == 0)
+        {
+            let layer_rails = rails.layer(cur.layer_idx);
+            emit_corridor_rail_hops(
+                layer_rails,
+                cur.pos,
+                local_step.saturating_mul(2),
+                |p, d| {
+                    scratch.candidates.push((p, cur.layer_idx, d));
+                },
+            );
+        }
 
         // Evaluate all planar candidates with pre-query `best_g` pruning.
         let num_cands = scratch.candidates.len();
@@ -864,7 +888,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             });
                             scratch.push_open(
                                 HeapItem {
-                                    f: ng.saturating_add(h_fn(cand_p)),
+                                    f: ng.saturating_add(h_fn(cand_p, cand_layer)),
                                     g: ng,
                                     node_idx: nidx,
                                 },
@@ -952,7 +976,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             });
                             scratch.push_open(
                                 HeapItem {
-                                    f: ng.saturating_add(h_fn(wp)),
+                                    f: ng.saturating_add(h_fn(wp, wl)),
                                     g: ng,
                                     node_idx: nidx,
                                 },
@@ -1048,7 +1072,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             });
                             scratch.push_open(
                                 HeapItem {
-                                    f: ng2.saturating_add(h_fn(wp)),
+                                    f: ng2.saturating_add(h_fn(wp, wl)),
                                     g: ng2,
                                     node_idx: wp_idx,
                                 },
@@ -1086,7 +1110,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                         });
                         scratch.push_open(
                             HeapItem {
-                                f: cur.g.saturating_add(h_fn(cur.pos)),
+                                f: cur.g.saturating_add(h_fn(cur.pos, other_l)),
                                 g: cur.g,
                                 node_idx: nidx,
                             },
@@ -1134,7 +1158,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                         });
                                         scratch.push_open(
                                             HeapItem {
-                                                f: ng.saturating_add(h_fn(cur.pos)),
+                                                f: ng.saturating_add(h_fn(cur.pos, other_l)),
                                                 g: ng,
                                                 node_idx: nidx,
                                             },
@@ -1145,10 +1169,15 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             }
                         }
                         Err(StaticBlocker::ViaInPad(pi)) => {
-                            // If via-in-pad blocked a needed layer drop, offer the 8 strictly
-                            // octilinear ray exits onto the SMD pad's via-clearance envelope
-                            // (e.g. diagonal BGA dog-bone interstitial via sites).
+                            // If via-in-pad blocked a needed layer drop right at the pad center,
+                            // offer the 8 strictly octilinear ray exits onto the SMD pad's
+                            // via-clearance envelope (e.g. diagonal BGA dog-bone interstitial via
+                            // sites). Guard on `cur.pos == pad.position` so boundary points never
+                            // re-trigger infinite ray bounces around the same pad envelope.
                             let pad = &board.pads[pi];
+                            if !allow_via_in_pad_escape(cur.pos, pad.position) {
+                                continue;
+                            }
                             let via_r_ceil = ceil_half_i64(via_diam.0);
                             let env = OctEnvelope::from_pad(pad, Nm(via_r_ceil));
                             let mut via_escape_points = via_in_pad_escape_points(cur.pos, &env);
@@ -1200,7 +1229,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                         });
                                         scratch.push_open(
                                             HeapItem {
-                                                f: ng.saturating_add(h_fn(vp)),
+                                                f: ng.saturating_add(h_fn(vp, cur.layer_idx)),
                                                 g: ng,
                                                 node_idx: nidx,
                                             },
@@ -1259,6 +1288,17 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
 }
 
 #[inline]
+fn skip_direct_dogleg(local_pops: u64, cur: Point, target: Point) -> bool {
+    const DIRECT_DOGLEG_MAX_DIST_NM: f64 = 12_000_000.0;
+    local_pops > 1 && octilinear_distance_nm(cur, target) > DIRECT_DOGLEG_MAX_DIST_NM
+}
+
+#[inline]
+fn allow_via_in_pad_escape(cur_pos: Point, pad_pos: Point) -> bool {
+    cur_pos == pad_pos
+}
+
+#[inline]
 fn steiner_step_for_dist(dist_to_dst: f64, params: &AstarParams) -> i64 {
     if dist_to_dst < LOCAL_STEP_THRESHOLD_NM {
         params.local_steiner_pitch_nm
@@ -1276,8 +1316,16 @@ fn emit_steiner_candidates(
     let next_pos_grid = |v: i64, s: i64| -> i64 { (v.div_euclid(s) + 1) * s };
     let prev_pos_grid = |v: i64, s: i64| -> i64 { (v - 1).div_euclid(s) * s };
 
+    let on_x = cur_pos.x.0.rem_euclid(local_step) == 0;
+    let on_y = cur_pos.y.0.rem_euclid(local_step) == 0;
     for (di, &(dx, dy)) in DIRS8.iter().enumerate() {
         let next_p = if dx != 0 && dy == 0 {
+            // If X is already lattice-aligned while Y is off-lattice, only emit Y-snapping
+            // steps so off-lattice walkaround coordinates merge onto the lattice in 1 hop
+            // instead of spawning parallel off-lattice shadow grids across the board.
+            if on_x && !on_y {
+                continue;
+            }
             let tx = if dx == 1 {
                 next_pos_grid(cur_pos.x.0, local_step)
             } else {
@@ -1285,6 +1333,9 @@ fn emit_steiner_candidates(
             };
             Point::nm(tx, cur_pos.y.0)
         } else if dx == 0 && dy != 0 {
+            if !on_x && on_y {
+                continue;
+            }
             let ty = if dy == 1 {
                 next_pos_grid(cur_pos.y.0, local_step)
             } else {
@@ -1296,8 +1347,6 @@ fn emit_steiner_candidates(
             // (when cur_pos is already on the lattice, or when step_x == step_y) so
             // off-lattice walkaround/pad nodes merge cleanly onto the lattice instead of
             // spawning shifted off-lattice sub-grids.
-            let on_x = cur_pos.x.0.rem_euclid(local_step) == 0;
-            let on_y = cur_pos.y.0.rem_euclid(local_step) == 0;
             if on_x && on_y {
                 Point::nm(cur_pos.x.0 + dx * local_step, cur_pos.y.0 + dy * local_step)
             } else {
@@ -1807,13 +1856,17 @@ mod tests {
             assert!(out.contains(&(dst, 0, dir_of(p_off2, dst))));
         }
 
-        // 4. Half-on-lattice (both on_x && !on_y and !on_x && on_y): only 4 cardinal steps.
+        // 4. Half-on-lattice (both on_x && !on_y and !on_x && on_y): only 2 snapping cardinal steps.
         out.clear();
         emit_steiner_candidates(Point::nm(1_000_000, 1_200_000), 0, step, &mut out);
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 2);
+        assert!(out.contains(&(Point::nm(1_000_000, 1_500_000), 0, 2)));
+        assert!(out.contains(&(Point::nm(1_000_000, 1_000_000), 0, 6)));
         out.clear();
         emit_steiner_candidates(Point::nm(1_200_000, 1_000_000), 0, step, &mut out);
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 2);
+        assert!(out.contains(&(Point::nm(1_500_000, 1_000_000), 0, 0)));
+        assert!(out.contains(&(Point::nm(1_000_000, 1_000_000), 0, 4)));
     }
 
     #[test]
@@ -2917,7 +2970,7 @@ mod tests {
             "stale heap entry was counted as a pop"
         );
         // Tight exact pop count: mutating `<` to `>` pops stale (4, 2) and increments `c.pops`.
-        assert_eq!(c.pops, 30);
+        assert_eq!(c.pops, 29);
 
         // 2. Redundant via check avoidance: block all layer-0 segments so A* MUST drop a via
         //    at (5, 5) to layer 1 and then pop (5, 5, layer 1). Popping (5, 5, layer 1) must
@@ -2987,5 +3040,334 @@ mod tests {
         .unwrap();
         assert_eq!(path_v.vias.len(), 1);
         assert_eq!(via_hook.via_calls_at_src, 1);
+    }
+
+    #[test]
+    fn layer_aware_heuristic_long_range_dogleg_guard_and_via_in_pad_center_guard() {
+        use pcb_core::{DesignRules, LayerId, Rect, RouteSeed};
+
+        // 1. Layer-aware heuristic: 2-layer board with sources on L0 & L1 at (2, 5) and target on
+        //    L1 at (6, 5). L1 must be popped first (0 vias, 2 pops total).
+        let mut b =
+            Board::builder("h_layer", Rect::from_mm(0.0, 0.0, 30.0, 15.0)).rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(500),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                allow_via_in_pad: false,
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        let n_blk = b.add_net("BLK");
+        // Put a THT pad at (2, 10) for free-transition heuristic check.
+        b.add_tht_pad(
+            "T1",
+            Point::mm(2.0, 10.0),
+            Nm::from_um(1000),
+            Nm::from_um(500),
+            Some(n1),
+        );
+        // Put an SMD pad on L0 at (15, 10) for ViaInPad center-guard check.
+        b.add_smd_rect_pad(
+            "S1",
+            Point::mm(15.0, 10.0),
+            Nm::from_mm(2.0),
+            Nm::from_mm(2.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        // Put a blocking pad at (10, 5) on L0 for long-range dogleg pop>1 check.
+        b.add_smd_rect_pad(
+            "B1",
+            Point::mm(10.0, 5.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n_blk),
+        );
+        let board = b.build();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let rails = EscapeRails::build(&board);
+        let mut scratch = AstarScratch::new();
+        let mut dyn_idx = CoarseBinGrid::with_default_bin_size(board.outline, 2);
+        let params = AstarParams {
+            steiner_pitch_nm: 2_000_000,
+            local_steiner_pitch_nm: 500_000,
+            via_cost_nm: 2_250_000,
+            bend_cost_nm: 50_000,
+            layer_bias_factor: 0.15,
+            heuristic_weight: 1.15,
+            max_pops: 5_000,
+        };
+
+        // 1a. Same-layer target on L1 with sources on L0 & L1: pops L1 first -> 0 vias, 2 pops.
+        let mut c1 = AstarCounters::default();
+        let mut hook1 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p1 = run_hybrid_c2_astar(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook1,
+            n1,
+            Nm(200_000),
+            &[0, 1],
+            &[false, false],
+            &[
+                AstarEndpoint {
+                    pos: Point::mm(2.0, 5.0),
+                    layer_idx: 0,
+                    tag: 0,
+                },
+                AstarEndpoint {
+                    pos: Point::mm(2.0, 5.0),
+                    layer_idx: 1,
+                    tag: 1,
+                },
+            ],
+            &[AstarEndpoint {
+                pos: Point::mm(6.0, 5.0),
+                layer_idx: 1,
+                tag: 0,
+            }],
+            &params,
+            &mut c1,
+        )
+        .unwrap();
+        assert!(p1.vias.is_empty());
+        assert_eq!(c1.pops, 2);
+
+        // 1b. THT pad at (2, 10) on L0 -> target on L1 at (6, 10): on_tht gives 0 layer penalty
+        //     at root, so it transitions immediately at (2, 10) -> 3 pops, 0 vias.
+        let mut c1b = AstarCounters::default();
+        let mut hook1b = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p1b = run_hybrid_c2_astar(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook1b,
+            n1,
+            Nm(200_000),
+            &[0, 1],
+            &[false, false],
+            &[
+                AstarEndpoint {
+                    pos: Point::mm(2.0, 10.0),
+                    layer_idx: 0,
+                    tag: 0,
+                },
+                AstarEndpoint {
+                    pos: Point::mm(2.0, 8.0),
+                    layer_idx: 0,
+                    tag: 1,
+                },
+            ],
+            &[AstarEndpoint {
+                pos: Point::mm(6.0, 10.0),
+                layer_idx: 1,
+                tag: 0,
+            }],
+            &params,
+            &mut c1b,
+        )
+        .unwrap();
+        assert!(p1b.vias.is_empty());
+        assert_eq!(p1b.source_tag, 0);
+        assert_eq!(c1b.pops, 3);
+
+        // 2. Long-range (>12 mm) direct dogleg works on pop 1 (2 pops for 20 mm open shot),
+        //    and at exact 12.0 mm on pop > 1 is allowed (not skipped by `>`).
+        let mut c2 = AstarCounters::default();
+        let mut hook2 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p2 = run_hybrid_c2_astar(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook2,
+            n1,
+            Nm(200_000),
+            &[1],
+            &[false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(2.0, 5.0),
+                layer_idx: 1,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(22.0, 5.0),
+                layer_idx: 1,
+                tag: 0,
+            }],
+            &params,
+            &mut c2,
+        )
+        .unwrap();
+        assert_eq!(p2.chain.len(), 2);
+        assert_eq!(c2.pops, 2);
+
+        // Pop 1 blocked at (4, 5) -> (20, 5) (dist 16mm > 12mm); pop 2 at (6, 5) is at 14mm > 12mm
+        // so `local_pops > 1` skips long-range dogleg on pop 2 (kills `> -> <` and `> -> ==`).
+        let mut c2b = AstarCounters::default();
+        let mut hook2b = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p2b = run_hybrid_c2_astar(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook2b,
+            n1,
+            Nm(200_000),
+            &[0],
+            &[false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(4.0, 5.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(20.0, 5.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &params,
+            &mut c2b,
+        )
+        .unwrap();
+        assert!(!p2b.chain.is_empty());
+        assert_eq!(c2b.pops, 3);
+
+        // Exact 12.0 mm boundary on pop 2: source (4, 3) -> target (18, 5) (dist = 14.828mm > 12mm).
+        // Put a single-layer board with a blocker on (4, 3)->(18, 5) doglegs so pop 2 reaches
+        // (6, 5) at exact 12.0 mm from (18, 5): `>` allows direct dogleg (3 pops), `>=` skips it!
+        let mut b_eq12 =
+            Board::builder("eq12", Rect::from_mm(0.0, 0.0, 25.0, 12.0)).rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(500),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let neq = b_eq12.add_net("NEQ");
+        let nblk2 = b_eq12.add_net("BLK2");
+        // Block both doglegs from (4, 3) to (18, 5): dogleg 1 mid=(16, 3), dogleg 2 mid=(6, 5)
+        // Put blocker at (10, 3) (blocks (4,3)->(16,3)) and (5, 4) (blocks (4,3)->(6,5)), leaving
+        // (4,3)->(4,5)->(6,5) open so (6,5) is at exact 12.0 mm from (18,5)!
+        b_eq12.add_smd_rect_pad(
+            "X1",
+            Point::mm(10.0, 3.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(nblk2),
+        );
+        b_eq12.add_smd_rect_pad(
+            "X2",
+            Point::mm(5.0, 4.0),
+            Nm::from_um(400),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(nblk2),
+        );
+        let board_eq12 = b_eq12.build();
+        let sidx_eq12 = StaticIndex::build(&board_eq12, &RouteSeed::default()).unwrap();
+        let rails_eq12 = EscapeRails::build(&board_eq12);
+        let mut didx_eq12 = CoarseBinGrid::with_default_bin_size(board_eq12.outline, 2);
+        let mut ceq = AstarCounters::default();
+        let mut hook_eq = StrictDynamicEvaluator::new(&sidx_eq12, &mut didx_eq12);
+        let peq = run_hybrid_c2_astar(
+            &sidx_eq12,
+            &rails_eq12,
+            &mut scratch,
+            &mut hook_eq,
+            neq,
+            Nm(200_000),
+            &[0],
+            &[false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(4.0, 3.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(18.0, 5.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &params,
+            &mut ceq,
+        )
+        .unwrap();
+        assert_eq!(peq.chain.last().copied(), Some((Point::mm(18.0, 5.0), 0)));
+        assert_eq!(ceq.pops, 3);
+
+        // 3. ViaInPad center guard: starting at SMD pad S1 center (15.0, 10.0) on L0 with target
+        //    directly below at (15.0, 10.0) on L1 uses `via_in_pad_escape_points` in 4 pops;
+        //    mutating `!=` to `==` skips `via_in_pad_escape_points` at center and changes pops.
+        let mut c3_center = AstarCounters::default();
+        let mut hook3c = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let vip_params = AstarParams {
+            steiner_pitch_nm: 10_000_000,
+            local_steiner_pitch_nm: 10_000_000,
+            ..params
+        };
+        let p3c = run_hybrid_c2_astar(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook3c,
+            n1,
+            Nm(200_000),
+            &[0, 1],
+            &[false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(15.0, 10.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(15.0, 10.0),
+                layer_idx: 1,
+                tag: 0,
+            }],
+            &vip_params,
+            &mut c3_center,
+        )
+        .unwrap();
+        assert_eq!(p3c.vias.len(), 1);
+        // Via-in-pad escape from center puts the via at pad_half(1.0) + via_r(0.3) + 1nm outward snap.
+        assert_eq!(
+            p3c.vias[0].distance_nm(Point::mm(15.0, 10.0)).round() as i64,
+            1_300_001
+        );
+
+        // Direct unit checks on dogleg skip & via-in-pad center-escape predicates.
+        assert!(!skip_direct_dogleg(
+            0,
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0)
+        ));
+        assert!(!skip_direct_dogleg(
+            1,
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0)
+        ));
+        assert!(!skip_direct_dogleg(
+            2,
+            Point::mm(0.0, 0.0),
+            Point::mm(12.0, 0.0)
+        ));
+        assert!(skip_direct_dogleg(
+            2,
+            Point::nm(0, 0),
+            Point::nm(12_000_001, 0)
+        ));
+        assert!(allow_via_in_pad_escape(
+            Point::mm(5.0, 5.0),
+            Point::mm(5.0, 5.0)
+        ));
+        assert!(!allow_via_in_pad_escape(
+            Point::mm(5.1, 5.0),
+            Point::mm(5.0, 5.0)
+        ));
     }
 }
