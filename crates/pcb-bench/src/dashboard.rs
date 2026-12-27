@@ -81,6 +81,7 @@ struct ScenarioOutcomeView<'a> {
     heap: Option<String>,
     pour_note: Option<String>,
     width_note: Option<String>,
+    notes: Vec<&'a str>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
 }
@@ -164,10 +165,13 @@ struct KicadOutcomeView<'a> {
     drc_ms_1: String,
     drc_ms_2: String,
     heap: Option<String>,
+    heap_class: &'static str,
     pour_note: Option<String>,
     width_note: Option<String>,
+    notes: Vec<&'a str>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
+    budget_violations: &'a [String],
 }
 
 struct DrcDetailsView<'a> {
@@ -273,6 +277,49 @@ impl WidthFidelitySummary {
     }
 }
 
+fn collect_notes(notes: &[String]) -> Vec<&str> {
+    notes
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .collect()
+}
+
+fn format_mib_limit(max_mib: f64) -> String {
+    if (max_mib - max_mib.round()).abs() < 1e-6 {
+        format!("{max_mib:.0} MiB")
+    } else {
+        format!("{max_mib:.1} MiB")
+    }
+}
+
+fn format_kicad_heap(
+    bytes: Option<u64>,
+    max_heap_mib: Option<f64>,
+) -> (Option<String>, &'static str) {
+    const MIB: f64 = 1024.0 * 1024.0;
+    match (bytes, max_heap_mib) {
+        (Some(b), Some(max)) => {
+            let ok = b > 0 && (b as f64) / MIB <= max;
+            let class = if ok { "delta-good" } else { "delta-bad" };
+            (
+                Some(format!(
+                    "{} / {}",
+                    format_heap_bytes(b),
+                    format_mib_limit(max)
+                )),
+                class,
+            )
+        }
+        (Some(b), None) => (Some(format_heap_bytes(b)), ""),
+        (None, Some(max)) => (
+            Some(format!("unreported / {}", format_mib_limit(max))),
+            "delta-bad",
+        ),
+        (None, None) => (None, ""),
+    }
+}
+
 pub(crate) fn render_dashboard_html(
     args: &CliArgs,
     generated_at: &str,
@@ -287,13 +334,7 @@ pub(crate) fn render_dashboard_html(
         .iter()
         .map(|run| {
             let totals = run.totals();
-            let peak_heap = run
-                .report
-                .outcomes
-                .iter()
-                .filter_map(|o| o.stats.estimated_heap_bytes)
-                .max()
-                .map(format_heap_bytes);
+            let peak_heap = run.peak_heap_bytes().map(format_heap_bytes);
 
             EngineSummaryView {
                 name: &run.report.router_name,
@@ -350,6 +391,7 @@ pub(crate) fn render_dashboard_html(
                         .format_optional_note(),
                         width_note: WidthFidelitySummary::from(&o.drc.metrics)
                             .format_optional_note(),
+                        notes: collect_notes(&o.stats.notes),
                         svg_rel: args
                             .write_svgs()
                             .then(|| format!("{}/{}.svg", run.slug, sc.id)),
@@ -439,6 +481,12 @@ pub(crate) fn render_dashboard_html(
                             "",
                         ),
                     };
+                    let max_heap_mib = fx
+                        .expectation
+                        .for_engine(&run.report.router_name)
+                        .max_heap_mib;
+                    let (heap, heap_class) =
+                        format_kicad_heap(o.stats.estimated_heap_bytes, max_heap_mib);
                     KicadOutcomeView {
                         engine_slug: &run.slug,
                         engine_name: &run.report.router_name,
@@ -458,7 +506,8 @@ pub(crate) fn render_dashboard_html(
                         ms_2: format!("{:.2}", o.stats.elapsed_ms),
                         drc_ms_1: format!("{:.1}", o.drc_elapsed_ms),
                         drc_ms_2: format!("{:.2}", o.drc_elapsed_ms),
-                        heap: o.stats.estimated_heap_bytes.map(format_heap_bytes),
+                        heap,
+                        heap_class,
                         pour_note: PourBreakdown {
                             signal_wirelength_mm: o.drc.metrics.signal_wirelength_mm,
                             poured_net_wirelength_mm: o.drc.metrics.poured_net_wirelength_mm,
@@ -471,10 +520,12 @@ pub(crate) fn render_dashboard_html(
                         .format_optional_note(),
                         width_note: WidthFidelitySummary::from(&o.drc.metrics)
                             .format_optional_note(),
+                        notes: collect_notes(&o.stats.notes),
                         svg_rel: args
                             .write_svgs()
                             .then(|| format!("kicad/{}/{}.svg", run.slug, fx.id)),
                         drc_details,
+                        budget_violations: &o.budget_violations,
                     }
                 })
                 .collect();
@@ -565,6 +616,9 @@ mod tests {
         fx_report.router_name = report.router_name.clone();
         fx_report.outcomes[0].error =
             Some(r#"boom <img src=x onerror="alert('1')"> & more"#.into());
+        fx_report.outcomes[0].stats.notes =
+            vec![r#"telemetry <script>bad()</script> & pops=42"#.into()];
+        fx_report.outcomes[0].budget_violations = vec![r#"heap <b>exceeded</b> & limit"#.into()];
 
         let runs = vec![EngineRun {
             slug: r#"slug"&'<>id"#.into(),
@@ -618,6 +672,14 @@ mod tests {
                 "Tagline &#60;b&#62;bold&#60;/b&#62; &#38; &#34;quotes&#34; &#39;single&#39;"
             ),
             "expected escaped tagline in HTML"
+        );
+        assert!(
+            html.contains("telemetry &#60;script&#62;bad()&#60;/script&#62; &#38; pops=42"),
+            "expected escaped RouteStats::notes payload in HTML"
+        );
+        assert!(
+            html.contains("heap &#60;b&#62;exceeded&#60;/b&#62; &#38; limit"),
+            "expected escaped budget_violations payload in HTML"
         );
     }
 
@@ -729,5 +791,30 @@ mod tests {
         assert!(html.contains(r#"<dialog id="lightbox""#));
         assert!(html.contains("document.querySelectorAll('.filter-btn')"));
         assert!(html.contains(r#"<a href="metrics.json">metrics.json</a>"#));
+    }
+
+    #[test]
+    fn format_kicad_heap_classifies_within_over_and_unreported_budgets() {
+        assert_eq!(
+            format_kicad_heap(Some(10 * 1024 * 1024), Some(64.0)),
+            (Some("10.0 MiB / 64 MiB".to_string()), "delta-good")
+        );
+        assert_eq!(
+            format_kicad_heap(Some(80 * 1024 * 1024), Some(64.0)),
+            (Some("80.0 MiB / 64 MiB".to_string()), "delta-bad")
+        );
+        assert_eq!(
+            format_kicad_heap(Some(0), Some(64.0)),
+            (Some("0 B / 64 MiB".to_string()), "delta-bad")
+        );
+        assert_eq!(
+            format_kicad_heap(None, Some(64.0)),
+            (Some("unreported / 64 MiB".to_string()), "delta-bad")
+        );
+        assert_eq!(
+            format_kicad_heap(Some(512 * 1024), None),
+            (Some("512.0 KiB".to_string()), "")
+        );
+        assert_eq!(format_kicad_heap(None, None), (None, ""));
     }
 }
