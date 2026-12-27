@@ -293,16 +293,177 @@ pub fn union_shapes_and_contours(
     overlay.overlay(OverlayRule::Union, FillRule::NonZero)
 }
 
+/// Axis-aligned integer bounding box for exact conservative broadphase culling of `i_overlay`
+/// contours and shapes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IntBbox {
+    pub(crate) min_x: i64,
+    pub(crate) min_y: i64,
+    pub(crate) max_x: i64,
+    pub(crate) max_y: i64,
+}
+
+impl IntBbox {
+    /// Compute the tight AABB of a contour, returning `None` if empty.
+    #[inline]
+    pub(crate) fn from_contour(contour: &IntContour<i64>) -> Option<Self> {
+        let first = *contour.first()?;
+        let mut min_x = first.x;
+        let mut min_y = first.y;
+        let mut max_x = first.x;
+        let mut max_y = first.y;
+        for &p in &contour[1..] {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        Some(Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        })
+    }
+
+    /// Compute the AABB of a valid `IntShape` (using its outer contour `shape[0]`).
+    #[inline]
+    pub(crate) fn from_shape(shape: &IntShape<i64>) -> Option<Self> {
+        shape.first().and_then(Self::from_contour)
+    }
+
+    /// Compute the union AABB of all outer contours in `shapes`.
+    pub(crate) fn from_shapes(shapes: &IntShapes<i64>) -> Option<Self> {
+        let mut acc: Option<Self> = None;
+        for shape in shapes {
+            if let Some(bb) = Self::from_shape(shape) {
+                acc = Some(match acc {
+                    Some(cur) => cur.union(bb),
+                    None => bb,
+                });
+            }
+        }
+        acc
+    }
+
+    /// Union of two bounding boxes.
+    #[inline]
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    /// Inclusive AABB overlap test (returns `true` even on boundary contact).
+    #[inline]
+    pub(crate) fn intersects(self, other: Self) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+    }
+
+    /// Expand each side outward by `margin >= 0` with saturation.
+    #[inline]
+    pub(crate) fn expand(self, margin: i64) -> Self {
+        let m = margin.max(0);
+        Self {
+            min_x: self.min_x.saturating_sub(m),
+            min_y: self.min_y.saturating_sub(m),
+            max_x: self.max_x.saturating_add(m),
+            max_y: self.max_y.saturating_add(m),
+        }
+    }
+
+    /// Convert to a CCW 4-vertex contour, returning `None` if degenerate.
+    #[inline]
+    pub(crate) fn to_ccw_contour(self) -> Option<IntContour<i64>> {
+        if self.min_x >= self.max_x || self.min_y >= self.max_y {
+            return None;
+        }
+        Some(vec![
+            IntPoint::new(self.min_x, self.min_y),
+            IntPoint::new(self.max_x, self.min_y),
+            IntPoint::new(self.max_x, self.max_y),
+            IntPoint::new(self.min_x, self.max_y),
+        ])
+    }
+}
+
 /// Boolean intersection of two `IntShapes<i64>` sets.
+///
+/// Uses exact inclusive AABB culling to skip shapes and interior holes that cannot overlap the
+/// opposing operand's bounding box, preserving bit-identical intersection geometry.
 pub fn intersect_shapes(a: &IntShapes<i64>, b: &IntShapes<i64>) -> IntShapes<i64> {
-    if a.is_empty() {
+    if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
-    if b.is_empty() {
+    let (Some(bb_a), Some(bb_b)) = (IntBbox::from_shapes(a), IntBbox::from_shapes(b)) else {
+        return Vec::new();
+    };
+    if !bb_a.intersects(bb_b) {
         return Vec::new();
     }
-    let mut overlay =
-        Overlay::from_subj_and_clip_custom(a, b, overlay_options(), Default::default());
+
+    let mut subj_contours: Vec<&IntContour<i64>> = Vec::new();
+    let mut cap = 0usize;
+    for shape in a {
+        let Some(outer) = shape.first() else {
+            continue;
+        };
+        let Some(outer_bb) = IntBbox::from_contour(outer) else {
+            continue;
+        };
+        if !outer_bb.intersects(bb_b) {
+            continue;
+        }
+        subj_contours.push(outer);
+        cap = cap.saturating_add(outer.len());
+        for hole in &shape[1..] {
+            if IntBbox::from_contour(hole).is_some_and(|hbb| hbb.intersects(bb_b)) {
+                subj_contours.push(hole);
+                cap = cap.saturating_add(hole.len());
+            }
+        }
+    }
+    if subj_contours.is_empty() {
+        return Vec::new();
+    }
+
+    let mut clip_contours: Vec<&IntContour<i64>> = Vec::new();
+    for shape in b {
+        let Some(outer) = shape.first() else {
+            continue;
+        };
+        let Some(outer_bb) = IntBbox::from_contour(outer) else {
+            continue;
+        };
+        if !outer_bb.intersects(bb_a) {
+            continue;
+        }
+        clip_contours.push(outer);
+        cap = cap.saturating_add(outer.len());
+        for hole in &shape[1..] {
+            if IntBbox::from_contour(hole).is_some_and(|hbb| hbb.intersects(bb_a)) {
+                clip_contours.push(hole);
+                cap = cap.saturating_add(hole.len());
+            }
+        }
+    }
+    if clip_contours.is_empty() {
+        return Vec::new();
+    }
+
+    let mut overlay = Overlay::new_custom(cap, overlay_options(), Default::default());
+    for c in subj_contours {
+        overlay.add_contour(c, ShapeType::Subject);
+    }
+    for c in clip_contours {
+        overlay.add_contour(c, ShapeType::Clip);
+    }
     overlay.overlay(OverlayRule::Intersect, FillRule::NonZero)
 }
 
@@ -320,6 +481,9 @@ pub fn difference_shapes(subj: &IntShapes<i64>, clip: &IntShapes<i64>) -> IntSha
 }
 
 /// Boolean difference `subj \ union(clip_contours)` in a single sweep.
+///
+/// Shapes in `subj` whose outer bounding box is disjoint from all `clip_contours` pass through
+/// untouched without entering the sweep.
 pub fn difference_with_contours(
     subj: &IntShapes<i64>,
     clip_contours: &[IntContour<i64>],
@@ -330,18 +494,69 @@ pub fn difference_with_contours(
     if clip_contours.is_empty() {
         return subj.clone();
     }
-    let cap: usize = subj
-        .iter()
-        .flatten()
-        .map(Vec::len)
-        .sum::<usize>()
-        .saturating_add(clip_contours.iter().map(Vec::len).sum::<usize>());
-    let mut overlay = Overlay::new_custom(cap, overlay_options(), Default::default());
-    overlay.add_source(subj, ShapeType::Subject);
+
+    let mut clip_bb: Option<IntBbox> = None;
     for c in clip_contours {
+        if let Some(bb) = IntBbox::from_contour(c) {
+            clip_bb = Some(match clip_bb {
+                Some(cur) => cur.union(bb),
+                None => bb,
+            });
+        }
+    }
+    let Some(clip_bb) = clip_bb else {
+        return subj.clone();
+    };
+
+    let mut untouched: IntShapes<i64> = Vec::new();
+    let mut active_subj: Vec<&IntShape<i64>> = Vec::new();
+    let mut active_subj_bb: Option<IntBbox> = None;
+    let mut cap = 0usize;
+
+    for shape in subj {
+        let Some(sbb) = IntBbox::from_shape(shape) else {
+            continue;
+        };
+        if !sbb.intersects(clip_bb) {
+            untouched.push(shape.clone());
+        } else {
+            active_subj.push(shape);
+            active_subj_bb = Some(match active_subj_bb {
+                Some(cur) => cur.union(sbb),
+                None => sbb,
+            });
+            for c in shape {
+                cap = cap.saturating_add(c.len());
+            }
+        }
+    }
+    let Some(active_subj_bb) = active_subj_bb else {
+        return untouched;
+    };
+
+    let mut active_clips: Vec<&IntContour<i64>> = Vec::new();
+    for c in clip_contours {
+        if IntBbox::from_contour(c).is_some_and(|bb| bb.intersects(active_subj_bb)) {
+            active_clips.push(c);
+            cap = cap.saturating_add(c.len());
+        }
+    }
+    if active_clips.is_empty() {
+        return subj.clone();
+    }
+
+    let mut overlay = Overlay::new_custom(cap, overlay_options(), Default::default());
+    for shape in active_subj {
+        for c in shape {
+            overlay.add_contour(c, ShapeType::Subject);
+        }
+    }
+    for c in active_clips {
         overlay.add_contour(c, ShapeType::Clip);
     }
-    overlay.overlay(OverlayRule::Difference, FillRule::NonZero)
+    let mut out = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
+    out.extend(untouched);
+    out
 }
 
 /// Outward-conservative circumscribed regular `CIRCLE_SIDES`-gon centered at `center`
@@ -1436,5 +1651,183 @@ mod tests {
             max_margin_interior_point(&vec![small, same_center_diamond]).unwrap();
         assert_eq!(pt_same, Point::nm(500_000, 500_000));
         assert!((m_same - 500_000.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn int_bbox_and_aabb_culled_booleans_preserve_exact_geometry() {
+        let b1 = IntBbox {
+            min_x: 0,
+            min_y: 0,
+            max_x: 100,
+            max_y: 200,
+        };
+        let b2 = IntBbox {
+            min_x: 100,
+            min_y: 200,
+            max_x: 300,
+            max_y: 400,
+        };
+        // Inclusive touching boundary intersects; 1 nm gap on any axis does not.
+        assert!(b1.intersects(b2));
+        assert!(!b1.intersects(IntBbox {
+            min_x: 101,
+            min_y: 0,
+            max_x: 200,
+            max_y: 200,
+        }));
+        assert!(!b1.intersects(IntBbox {
+            min_x: -50,
+            min_y: 0,
+            max_x: -1,
+            max_y: 200,
+        }));
+        assert!(!b1.intersects(IntBbox {
+            min_x: 0,
+            min_y: 201,
+            max_x: 100,
+            max_y: 300,
+        }));
+        assert!(!b1.intersects(IntBbox {
+            min_x: 0,
+            min_y: -50,
+            max_x: 100,
+            max_y: -1,
+        }));
+
+        let expanded = b1.expand(10);
+        assert_eq!(
+            expanded,
+            IntBbox {
+                min_x: -10,
+                min_y: -10,
+                max_x: 110,
+                max_y: 210,
+            }
+        );
+        assert_eq!(b1.expand(-5), b1);
+        assert_eq!(expanded.to_ccw_contour().unwrap().len(), 4);
+        assert!(
+            IntBbox {
+                min_x: 5,
+                min_y: 0,
+                max_x: 5,
+                max_y: 10,
+            }
+            .to_ccw_contour()
+            .is_none()
+        );
+        assert!(
+            IntBbox {
+                min_x: 0,
+                min_y: 5,
+                max_x: 10,
+                max_y: 5,
+            }
+            .to_ccw_contour()
+            .is_none()
+        );
+        assert!(IntBbox::from_contour(&Vec::new()).is_none());
+
+        // `intersect_shapes` with overlapping and non-overlapping holes and disjoint shapes.
+        let big_outer = vec![
+            IntPoint::new(0, 0),
+            IntPoint::new(10_000, 0),
+            IntPoint::new(10_000, 10_000),
+            IntPoint::new(0, 10_000),
+        ];
+        let hole_near = vec![
+            IntPoint::new(1_000, 1_000),
+            IntPoint::new(1_000, 2_000),
+            IntPoint::new(2_000, 2_000),
+            IntPoint::new(2_000, 1_000),
+        ];
+        let hole_far = vec![
+            IntPoint::new(8_000, 8_000),
+            IntPoint::new(8_000, 9_000),
+            IntPoint::new(9_000, 9_000),
+            IntPoint::new(9_000, 8_000),
+        ];
+        let far_shape = vec![vec![
+            IntPoint::new(20_000, 0),
+            IntPoint::new(22_000, 0),
+            IntPoint::new(22_000, 2_000),
+            IntPoint::new(20_000, 2_000),
+        ]];
+        let subj = vec![vec![big_outer, hole_near, hole_far], far_shape];
+        let clip_near = vec![vec![vec![
+            IntPoint::new(500, 500),
+            IntPoint::new(3_000, 500),
+            IntPoint::new(3_000, 3_000),
+            IntPoint::new(500, 3_000),
+        ]]];
+        let inter = intersect_shapes(&subj, &clip_near);
+        assert_eq!(inter.len(), 1);
+        // Overlapping `hole_near` must be preserved while `hole_far` and `far_shape` are culled.
+        assert_eq!(inter[0].len(), 2);
+        let inter_area: u128 = int_shapes_to_filled_polygons(&inter)
+            .iter()
+            .map(|p| p.area_nm2())
+            .sum();
+        assert_eq!(inter_area, 2_500 * 2_500 - 1_000 * 1_000);
+
+        // Symmetric operand order produces identical area.
+        let inter_rev = intersect_shapes(&clip_near, &subj);
+        let inter_rev_area: u128 = int_shapes_to_filled_polygons(&inter_rev)
+            .iter()
+            .map(|p| p.area_nm2())
+            .sum();
+        assert_eq!(inter_rev_area, inter_area);
+
+        // Completely disjoint intersection returns empty immediately.
+        let clip_disjoint = vec![vec![vec![
+            IntPoint::new(50_000, 50_000),
+            IntPoint::new(51_000, 50_000),
+            IntPoint::new(51_000, 51_000),
+            IntPoint::new(50_000, 51_000),
+        ]]];
+        assert!(intersect_shapes(&subj, &clip_disjoint).is_empty());
+
+        // `difference_with_contours` preserves untouched shapes and skips disjoint clips.
+        let s_left = vec![
+            IntPoint::new(0, 0),
+            IntPoint::new(1_000, 0),
+            IntPoint::new(1_000, 1_000),
+            IntPoint::new(0, 1_000),
+        ];
+        let s_right = vec![
+            IntPoint::new(5_000, 0),
+            IntPoint::new(6_000, 0),
+            IntPoint::new(6_000, 1_000),
+            IntPoint::new(5_000, 1_000),
+        ];
+        let cut_left = vec![
+            IntPoint::new(0, 0),
+            IntPoint::new(500, 0),
+            IntPoint::new(500, 1_000),
+            IntPoint::new(0, 1_000),
+        ];
+        let cut_far = vec![
+            IntPoint::new(9_000, 0),
+            IntPoint::new(9_500, 0),
+            IntPoint::new(9_500, 1_000),
+            IntPoint::new(9_000, 1_000),
+        ];
+        let diff = difference_with_contours(
+            &vec![vec![s_left.clone()], vec![s_right.clone()]],
+            &[cut_left, cut_far.clone()],
+        );
+        let diff_area: u128 = int_shapes_to_filled_polygons(&diff)
+            .iter()
+            .map(|p| p.area_nm2())
+            .sum();
+        assert_eq!(diff_area, 500 * 1_000 + 1_000 * 1_000);
+
+        // Clip wholly disjoint from all subject shapes returns subject unchanged.
+        let diff_none = difference_with_contours(&vec![vec![s_left]], &[cut_far]);
+        let diff_none_area: u128 = int_shapes_to_filled_polygons(&diff_none)
+            .iter()
+            .map(|p| p.area_nm2())
+            .sum();
+        assert_eq!(diff_none_area, 1_000 * 1_000);
     }
 }

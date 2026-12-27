@@ -12,7 +12,7 @@ use pcb_core::{
     Board, FilledZone, IndexedTrack, IndexedVia, NetId, Nm, Point, Rect, RouteError, RouteSeed,
     Segment, resolve_layer_index, resolve_via_span_indices,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Default spatial bin pitch for [`CoarseBinGrid`] (`3 mm` = `3_000_000 nm`, ADR-0015 / #179).
 pub const DEFAULT_BIN_SIZE_NM: i64 = 3_000_000;
@@ -438,8 +438,9 @@ impl DynamicSpatialIndex for CoarseBinGrid {
             "via span ({lo}..={hi}) out of range ({})",
             self.layer_count
         );
-        let radius = (diameter.0.max(0) + 1) / 2;
-        let bbox = Rect::from_center_size(pos, diameter, diameter);
+        let outer_d = diameter.max(drill);
+        let radius = (outer_d.0.max(0) + 1) / 2;
+        let bbox = Rect::from_center_size(pos, outer_d, outer_d);
         self.max_via_radius = self.max_via_radius.max(radius);
 
         let entry = DynVia {
@@ -516,9 +517,19 @@ impl DynamicSpatialIndex for CoarseBinGrid {
         if (layer_idx as usize) >= self.layer_count {
             return;
         }
-        let stamp = self.next_stamp();
         let (x0, x1, y0, y1) = self.bin_range(rect);
         let layer_off = (layer_idx as usize) * self.nx * self.ny;
+        // Single-bin fast path: each track appears at most once per bin, so skip stamp array traffic.
+        if x0 == x1 && y0 == y1 {
+            for &slot in &self.track_bins[layer_off + y0 * self.nx + x0] {
+                let track = &self.tracks[slot as usize];
+                if track.alive && track.bbox.intersects(rect) {
+                    visit(DynTrackId(slot), track);
+                }
+            }
+            return;
+        }
+        let stamp = self.next_stamp();
         for by in y0..=y1 {
             let row_off = layer_off + by * self.nx;
             for bx in x0..=x1 {
@@ -538,8 +549,18 @@ impl DynamicSpatialIndex for CoarseBinGrid {
     }
 
     fn query_vias(&mut self, rect: Rect, mut visit: impl FnMut(DynViaId, &DynVia)) {
-        let stamp = self.next_stamp();
         let (x0, x1, y0, y1) = self.bin_range(rect);
+        // Single-bin fast path: each via appears at most once per bin, so skip stamp array traffic.
+        if x0 == x1 && y0 == y1 {
+            for &slot in &self.via_bins[y0 * self.nx + x0] {
+                let via = &self.vias[slot as usize];
+                if via.alive && via.bbox.intersects(rect) {
+                    visit(DynViaId(slot), via);
+                }
+            }
+            return;
+        }
+        let stamp = self.next_stamp();
         for by in y0..=y1 {
             let row_off = by * self.nx;
             for bx in x0..=x1 {
@@ -640,6 +661,10 @@ pub struct StaticIndex<'a> {
     cutout_polys: Vec<IndexedPolygon<'a>>,
     cutout_tree: AabbTree,
     max_board_clearance_nm: i64,
+    default_clearance_nm: i64,
+    uniform_clearance_nm: Option<i64>,
+    net_clearances: Vec<i64>,
+    net_clearances_overflow: FxHashMap<NetId, i64>,
     max_pad_drill_nm: i64,
     max_locked_via_drill_nm: i64,
 }
@@ -804,17 +829,48 @@ impl<'a> StaticIndex<'a> {
         }
         let cutout_tree = AabbTree::build(cutout_entries);
 
-        // 6. Maximum board-wide pairwise clearance for sound broadphase query expansion.
-        let mut max_clr = board
-            .rules
-            .clearance
-            .0
-            .max(board.rules.effective_min_clearance().0);
+        // 6. Maximum board-wide pairwise clearance and O(1) per-net clearance lookup table.
+        let floor_clr = board.rules.effective_min_clearance().0;
+        let default_clearance_nm = board.rules.clearance.0.max(floor_clr);
+        let mut max_clr = default_clearance_nm;
+        let mut all_uniform = true;
+        let mut max_dense_id = 0usize;
         for net in &board.nets {
-            if let Some(c) = net.clearance {
-                max_clr = max_clr.max(c.0);
+            let eff = net
+                .clearance
+                .map_or(board.rules.clearance.0, |c| c.0)
+                .max(floor_clr);
+            max_clr = max_clr.max(eff);
+            if eff != default_clearance_nm {
+                all_uniform = false;
+            }
+            if (net.id.0 as usize) < 65_536 {
+                max_dense_id = max_dense_id.max(net.id.0 as usize);
             }
         }
+        let (uniform_clearance_nm, net_clearances, net_clearances_overflow) = if all_uniform {
+            (Some(default_clearance_nm), Vec::new(), FxHashMap::default())
+        } else {
+            let mut dense = vec![default_clearance_nm; max_dense_id + 1];
+            let mut seen_dense = vec![false; max_dense_id + 1];
+            let mut overflow = FxHashMap::default();
+            for net in &board.nets {
+                let eff = net
+                    .clearance
+                    .map_or(board.rules.clearance.0, |c| c.0)
+                    .max(floor_clr);
+                let id_u = net.id.0 as usize;
+                if id_u < dense.len() {
+                    if !seen_dense[id_u] {
+                        seen_dense[id_u] = true;
+                        dense[id_u] = eff;
+                    }
+                } else {
+                    overflow.entry(net.id).or_insert(eff);
+                }
+            }
+            (None, dense, overflow)
+        };
         for lz in &indexed_zones {
             if let Some(c) = lz.clearance {
                 max_clr = max_clr.max(c.0);
@@ -837,6 +893,10 @@ impl<'a> StaticIndex<'a> {
             cutout_polys,
             cutout_tree,
             max_board_clearance_nm: max_clr,
+            default_clearance_nm,
+            uniform_clearance_nm,
+            net_clearances,
+            net_clearances_overflow,
             max_pad_drill_nm,
             max_locked_via_drill_nm,
         })
@@ -932,6 +992,29 @@ impl<'a> StaticIndex<'a> {
         self.max_board_clearance_nm
     }
 
+    /// O(1) pairwise effective clearance matching [`Board::effective_clearance`], in nanometers.
+    #[inline]
+    pub fn effective_clearance_nm(&self, a: Option<NetId>, b: Option<NetId>) -> i64 {
+        if let Some(u) = self.uniform_clearance_nm {
+            return u;
+        }
+        let lookup = |id: Option<NetId>| -> i64 {
+            let Some(nid) = id else {
+                return self.default_clearance_nm;
+            };
+            let idx = nid.0 as usize;
+            if idx < self.net_clearances.len() {
+                self.net_clearances[idx]
+            } else {
+                self.net_clearances_overflow
+                    .get(&nid)
+                    .copied()
+                    .unwrap_or(self.default_clearance_nm)
+            }
+        };
+        lookup(a).max(lookup(b))
+    }
+
     /// Maximum drill diameter across all drilled pads in nanometers.
     #[inline]
     pub const fn max_pad_drill_nm(&self) -> i64 {
@@ -999,6 +1082,8 @@ impl<'a> StaticIndex<'a> {
             .map(IndexedPolygon::heap_bytes)
             .sum::<usize>();
         bytes += self.cutout_tree.heap_bytes();
+        bytes += self.net_clearances.capacity() * size_of::<i64>();
+        bytes += self.net_clearances_overflow.capacity() * (size_of::<NetId>() + size_of::<i64>());
         bytes
     }
 }
@@ -1466,5 +1551,68 @@ mod tests {
         assert_eq!(idx_b.locked_tracks()[0].track.net, n1);
         assert_eq!(idx_b.locked_vias().len(), 1);
         assert_eq!(idx_b.locked_vias()[0].via.net, n1);
+    }
+
+    #[test]
+    fn static_index_effective_clearance_matches_board_across_uniform_dense_and_overflow_nets() {
+        // 1. Uniform clearance fast path (no per-net overrides).
+        let mut b_uniform = Board::builder("clr_uniform", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let u1 = b_uniform.add_net("U1");
+        let u2 = b_uniform.add_net("U2");
+        let mut board_u = b_uniform.build();
+        board_u.rules.clearance = Nm::from_um(200);
+        board_u.rules.min_clearance = Some(Nm::from_um(250));
+        let idx_u = StaticIndex::build(&board_u, &RouteSeed::default()).expect("uniform index");
+        assert_eq!(idx_u.effective_clearance_nm(Some(u1), Some(u2)), 250_000);
+        assert_eq!(idx_u.effective_clearance_nm(Some(u1), None), 250_000);
+
+        // 2. Per-net overrides including smaller-than-default, larger-than-default, and overflow NetId.
+        let mut b_var = Board::builder("clr_var", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let n_default = b_var.add_net("DEF");
+        let n_wide = b_var.add_net("HV");
+        let n_narrow = b_var.add_net("FINE");
+        let mut board_v = b_var.build();
+        board_v.rules.clearance = Nm::from_um(200);
+        board_v.rules.min_clearance = Some(Nm::from_um(150));
+        board_v
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_wide)
+            .unwrap()
+            .clearance = Some(Nm::from_um(400));
+        board_v
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_narrow)
+            .unwrap()
+            .clearance = Some(Nm::from_um(100)); // clamped by min_clearance=150um
+        let n_high = NetId(70_000);
+        board_v.nets.push(pcb_core::Net {
+            id: n_high,
+            name: "HIGH_ID".to_string(),
+            trace_width: None,
+            min_trace_width: None,
+            clearance: Some(Nm::from_um(350)),
+        });
+
+        let idx_v = StaticIndex::build(&board_v, &RouteSeed::default()).expect("variable index");
+        let probes = [
+            None,
+            Some(n_default),
+            Some(n_wide),
+            Some(n_narrow),
+            Some(n_high),
+            Some(NetId(99_999)),
+        ];
+        for a in probes {
+            for b in probes {
+                assert_eq!(
+                    idx_v.effective_clearance_nm(a, b),
+                    board_v.effective_clearance(a, b).0,
+                    "mismatch for ({a:?}, {b:?})"
+                );
+            }
+        }
+        assert_eq!(idx_v.max_board_clearance_nm(), 400_000);
     }
 }

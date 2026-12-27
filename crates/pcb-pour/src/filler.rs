@@ -10,8 +10,8 @@ use rustc_hash::FxHashMap;
 
 use crate::connectivity::{CandidateZone, extract_and_prune_dead_copper};
 use crate::geom::{
-    board_substrate_inset, circumscribed_circle, circumscribed_pad_halo, circumscribed_track_halo,
-    circumscribed_via_halo, difference_shapes, difference_with_contours,
+    IntBbox, board_substrate_inset, circumscribed_circle, circumscribed_pad_halo,
+    circumscribed_track_halo, circumscribed_via_halo, difference_shapes, difference_with_contours,
     int_shapes_to_filled_polygons, intersect_shapes, morphological_opening,
     offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
     thermal_spokes_for_pad, union_contours, union_shapes_and_contours, validate_board_coordinates,
@@ -438,28 +438,103 @@ fn fill_layer_zones(
         let final_shapes = if thermal_pads.is_empty() {
             main_pour
         } else {
-            let mut valid_spoke_contours: Vec<IntContour<i64>> = Vec::new();
-            for pad in &thermal_pads {
-                let pad_core: IntShapes<i64> = vec![vec![circumscribed_pad_halo(pad, 0)]];
+            // Pre-clip `legal_region` and `main_pour` once against the union of all thermal
+            // pads' spoke bounding boxes (`pad_window`). Because every spoke lies strictly
+            // inside `pad_window`, `spoke ∩ legal_region == spoke ∩ (legal_region ∩ pad_window)`
+            // and `piece ∩ main_pour == piece ∩ (main_pour ∩ pad_window)`, reducing O(P * V)
+            // full-board sweeps to 2 board sweeps + O(P) local sweeps.
+            let mut pad_spokes: Vec<(&Pad, [IntContour<i64>; 4])> =
+                Vec::with_capacity(thermal_pads.len());
+            let mut pad_box_contours: Vec<IntContour<i64>> = Vec::with_capacity(thermal_pads.len());
+            for &pad in &thermal_pads {
                 let raw_spokes = thermal_spokes_for_pad(
                     pad,
                     group.thermal_gap,
                     group.thermal_bridge_width,
                     group.min_thickness,
                 );
-                for spoke in raw_spokes {
-                    let spoke_shapes: IntShapes<i64> = vec![vec![spoke]];
-                    let clipped = intersect_shapes(&spoke_shapes, &legal_region);
-                    for piece in clipped {
-                        let single: IntShapes<i64> = vec![piece];
-                        let touches_pour = !intersect_shapes(&single, &main_pour).is_empty();
-                        let touches_pad = !intersect_shapes(&single, &pad_core).is_empty();
-                        if touches_pour
-                            && touches_pad
-                            && let Some(outer) =
-                                single.into_iter().next().and_then(|s| s.into_iter().next())
-                        {
-                            valid_spoke_contours.push(outer);
+                let mut pad_bb: Option<IntBbox> = None;
+                for spoke in &raw_spokes {
+                    if let Some(sbb) = IntBbox::from_contour(spoke) {
+                        pad_bb = Some(match pad_bb {
+                            Some(cur) => cur.union(sbb),
+                            None => sbb,
+                        });
+                    }
+                }
+                if let Some(bb) = pad_bb
+                    && let Some(rect_c) = bb.expand(1_000).to_ccw_contour()
+                {
+                    pad_box_contours.push(rect_c);
+                    pad_spokes.push((pad, raw_spokes));
+                }
+            }
+
+            let mut valid_spoke_contours: Vec<IntContour<i64>> = Vec::new();
+            if !pad_box_contours.is_empty() {
+                let pad_window = union_contours(&pad_box_contours);
+                let local_legal = intersect_shapes(&legal_region, &pad_window);
+                let local_pour = intersect_shapes(&main_pour, &pad_window);
+
+                if !local_legal.is_empty() && !local_pour.is_empty() {
+                    let local_legal_indexed: Vec<(IntBbox, usize)> = local_legal
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| IntBbox::from_shape(s).map(|bb| (bb, i)))
+                        .collect();
+                    let local_pour_indexed: Vec<(IntBbox, usize)> = local_pour
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| IntBbox::from_shape(s).map(|bb| (bb, i)))
+                        .collect();
+
+                    let mut nearby_legal: IntShapes<i64> = Vec::new();
+                    let mut nearby_pour: IntShapes<i64> = Vec::new();
+
+                    for (pad, raw_spokes) in pad_spokes {
+                        let mut pad_core: Option<IntShapes<i64>> = None;
+                        for spoke in raw_spokes {
+                            let Some(spoke_bb) = IntBbox::from_contour(&spoke) else {
+                                continue;
+                            };
+                            nearby_legal.clear();
+                            for &(bb, idx) in &local_legal_indexed {
+                                if bb.intersects(spoke_bb) {
+                                    nearby_legal.push(local_legal[idx].clone());
+                                }
+                            }
+                            if nearby_legal.is_empty() {
+                                continue;
+                            }
+                            let spoke_shapes: IntShapes<i64> = vec![vec![spoke]];
+                            let clipped = intersect_shapes(&spoke_shapes, &nearby_legal);
+                            for piece in clipped {
+                                let Some(piece_bb) = IntBbox::from_shape(&piece) else {
+                                    continue;
+                                };
+                                let single: IntShapes<i64> = vec![piece];
+                                let core = pad_core.get_or_insert_with(|| {
+                                    vec![vec![circumscribed_pad_halo(pad, 0)]]
+                                });
+                                if intersect_shapes(&single, core).is_empty() {
+                                    continue;
+                                }
+                                nearby_pour.clear();
+                                for &(bb, idx) in &local_pour_indexed {
+                                    if bb.intersects(piece_bb) {
+                                        nearby_pour.push(local_pour[idx].clone());
+                                    }
+                                }
+                                if nearby_pour.is_empty() {
+                                    continue;
+                                }
+                                if !intersect_shapes(&single, &nearby_pour).is_empty()
+                                    && let Some(outer) =
+                                        single.into_iter().next().and_then(|s| s.into_iter().next())
+                                {
+                                    valid_spoke_contours.push(outer);
+                                }
+                            }
                         }
                     }
                 }

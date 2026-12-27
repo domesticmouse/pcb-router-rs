@@ -3085,10 +3085,10 @@ mod mutation_tests {
         let pp = PourPenalties::new(&board, &static_idx, 0.40, Nm::ZERO);
         let rails = EscapeRails::build(&board);
         let mut grid = CoarseBinGrid::with_default_bin_size(board.outline, board.layers.len());
-        // Insert a foreign dynamic track close enough to enter broadphase (dist 0.45mm >= 0.2mm)
-        // without blocking (4,4)->(8,8)->(14,8), so dyn_candidates & dyn_dist_calls increment.
+        // Insert a foreign dynamic track inside the diagonal shortcut's AABB `[4..8, 4..8]`
+        // while staying cleanly clear of `(4,4)->(8,8)->(14,8)` so dyn_candidates & dyn_dist_calls increment.
         let _foreign_tid = grid.insert_track(
-            Segment::new(Point::mm(8.0, 8.45), Point::mm(13.0, 8.45)),
+            Segment::new(Point::mm(5.0, 7.2), Point::mm(6.0, 7.2)),
             Nm::from_um(200),
             0,
             n2,
