@@ -17,6 +17,7 @@ use std::collections::BinaryHeap;
 use std::mem::size_of;
 
 use pcb_core::distance::{point_to_segment_distance_nm, segment_to_segment_distance_nm};
+use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{LayerSet, NetId, Nm, Point, Rect, Segment};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -451,10 +452,46 @@ pub struct AstarParams {
     /// Fractional surcharge (`0.15` = +15%) for moving orthogonal to a layer's preferred
     /// direction on multi-layer boards.
     pub layer_bias_factor: f64,
+    /// Fractional soft length surcharge (`2.0` = `+2.0x` => `3x` total) for tracks routed on
+    /// `LayerRole::Power` layers when enabled (ADR-0015 / #171).
+    pub power_layer_surcharge_factor: f64,
     /// Heuristic inflation weight (`1.15` for weighted A\*, `1.0` for exact A\*).
     pub heuristic_weight: f64,
     /// Maximum A\* node pops before terminating with [`AstarFailReason::PopCap`].
     pub max_pops: u64,
+}
+
+/// Target **Plane Trunk** polygon set for continuous direct same-layer or cross-layer
+/// drop-via termination in Hybrid C2 A\* (ADR-0015 / #171).
+pub struct TrunkTarget<'a> {
+    /// Stackup layer index of this **Plane Trunk**.
+    pub layer_idx: u8,
+    /// Whether same-layer tracks are permitted to enter this trunk directly (`true` for
+    /// `Signal`/`Mixed` layers, or `Power` when `allow_power_layer_tracks == true`).
+    pub allow_same_layer_entry: bool,
+    /// Combined bounding box of all polygons in `polys` (for admissible A\* heuristic).
+    pub bbox: Rect,
+    /// Spatially indexed hole-aware filled polygons comprising this trunk.
+    pub polys: &'a [IndexedFilledPolygon<'a>],
+}
+
+impl TrunkTarget<'_> {
+    /// Returns `true` if `p` lies inside any polygon of this trunk (excluding interior holes).
+    #[inline]
+    pub fn contains_point(&self, p: Point) -> bool {
+        if !self.bbox.contains_point(p) {
+            return false;
+        }
+        self.polys.iter().any(|fp| fp.contains_point(p))
+    }
+}
+
+/// Minimum octilinear distance from `p` to axis-aligned rectangle `r` (`0.0` if inside).
+#[inline]
+pub fn octilinear_dist_to_rect_nm(p: Point, r: Rect) -> f64 {
+    let cx = p.x.0.clamp(r.min.x.0, r.max.x.0);
+    let cy = p.y.0.clamp(r.min.y.0, r.max.y.0);
+    octilinear_distance_nm(p, Point::nm(cx, cy))
 }
 
 /// Always-on search telemetry counters accumulated during A\*.
@@ -513,7 +550,43 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
     params: &AstarParams,
     counters: &mut AstarCounters,
 ) -> Result<AstarPath, AstarFailReason> {
-    if sources.is_empty() || targets.is_empty() {
+    run_hybrid_c2_astar_with_trunks(
+        static_idx,
+        rails,
+        scratch,
+        dynamic_hook,
+        net,
+        active_w,
+        routable_layers,
+        power_layer_mask,
+        sources,
+        targets,
+        &[],
+        params,
+        counters,
+    )
+}
+
+/// Run Hybrid C2 continuous strictly-octilinear multi-source/multi-target A\* with optional
+/// continuous [`TrunkTarget`] polygons for direct same-layer or cross-layer drop-via entry
+/// (ADR-0015 / #171).
+#[expect(clippy::too_many_arguments)]
+pub fn run_hybrid_c2_astar_with_trunks<H: DynamicCostHook>(
+    static_idx: &StaticIndex<'_>,
+    rails: &EscapeRails,
+    scratch: &mut AstarScratch,
+    dynamic_hook: &mut H,
+    net: NetId,
+    active_w: Nm,
+    routable_layers: &[u8],
+    power_layer_mask: &[bool],
+    sources: &[AstarEndpoint],
+    targets: &[AstarEndpoint],
+    trunk_targets: &[TrunkTarget<'_>],
+    params: &AstarParams,
+    counters: &mut AstarCounters,
+) -> Result<AstarPath, AstarFailReason> {
+    if sources.is_empty() || (targets.is_empty() && trunk_targets.is_empty()) {
         return Err(AstarFailReason::NoEndpoints);
     }
 
@@ -549,10 +622,16 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         layer_prefer_horiz[li as usize] = rank % 2 == 0;
     }
 
+    let has_explicit_targets = !targets.is_empty();
     let min_dist_to_targets = |p: Point| -> f64 {
         let mut best = f64::INFINITY;
         for t in targets {
             best = best.min(octilinear_distance_nm(p, t.pos));
+        }
+        for tr in trunk_targets {
+            if let Some(d) = trunk_bbox_dist_if_applicable(p, tr.bbox, has_explicit_targets) {
+                best = best.min(d);
+            }
         }
         best
     };
@@ -569,6 +648,19 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                 params.via_cost_nm
             };
             best = best.min(base.saturating_add(layer_pen));
+        }
+        for tr in trunk_targets {
+            if let Some(d) = trunk_bbox_dist_if_applicable(p, tr.bbox, has_explicit_targets) {
+                let base = weighted_heuristic(d, params.heuristic_weight);
+                let layer_pen = trunk_heuristic_layer_penalty(
+                    tr.layer_idx,
+                    layer_idx,
+                    tr.allow_same_layer_entry,
+                    on_tht,
+                    params.via_cost_nm,
+                );
+                best = best.min(base.saturating_add(layer_pen));
+            }
         }
         best
     };
@@ -601,7 +693,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
     }
 
     let mut local_pops = 0u64;
-    let mut goal: Option<(u32, usize)> = None;
+    let mut goal: Option<(u32, Option<usize>)> = None;
 
     while let Some(item) = scratch.open.pop() {
         let cur = scratch.nodes[item.node_idx as usize];
@@ -613,7 +705,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         local_pops += 1;
 
         if let Some(&target_idx) = scratch.target_set.get(&cur_key) {
-            goal = Some((item.node_idx, target_idx));
+            goal = Some((item.node_idx, Some(target_idx)));
+            break;
+        }
+        if trunk_targets
+            .iter()
+            .any(|tr| tr.layer_idx == cur.layer_idx && tr.contains_point(cur.pos))
+        {
+            goal = Some((item.node_idx, None));
             break;
         }
         if local_pops >= params.max_pops {
@@ -642,7 +741,8 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
             } else {
                 for mid_opt in octilinear_doglegs(cur.pos, tp) {
                     let Some(mid) = mid_opt else { continue };
-                    if t.layer_idx == cur.layer_idx {
+                    let target_on_non_routable = !routable_layers.contains(&t.layer_idx);
+                    if t.layer_idx == cur.layer_idx || target_on_non_routable {
                         let d1 = dir_of(cur.pos, mid);
                         let d2 = dir_of(mid, tp);
                         let cost1 = segment_base_cost(
@@ -755,7 +855,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                             });
                                             scratch.push_open(
                                                 HeapItem {
-                                                    f: ng2,
+                                                    f: ng2.saturating_add(h_fn(tp, cur.layer_idx)),
                                                     g: ng2,
                                                     node_idx: tp_idx,
                                                 },
@@ -789,8 +889,10 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             }
                         }
                     } else {
-                        // Cross-layer alignment: only emit `mid` if `mid -> tp` is statically
-                        // legal on `t.layer_idx` so a via at `mid` can complete the route.
+                        // Cross-layer alignment: only emit `mid` from root/via/lattice nodes
+                        // (preventing exponential off-lattice `mid -> mid'` chaining when there
+                        // are many multi-target endpoints) and only when a via at `mid` and
+                        // `mid -> tp` on `t.layer_idx` are both statically legal.
                         let d1 = dir_of(cur.pos, mid);
                         let cost1 = segment_base_cost(
                             cur.pos,
@@ -804,7 +906,27 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             params,
                         );
                         let mkey = (mid.x.0, mid.y.0, cur.layer_idx);
-                        if can_improve(&scratch.best_g, mkey, cur.g.saturating_add(cost1))
+                        let allow_mid = allow_cross_layer_dogleg_mid(
+                            targets.len(),
+                            local_pops,
+                            cur.dir,
+                            cur.pos,
+                            params.local_steiner_pitch_nm,
+                            tht_layers.contains_key(&(mid.x.0, mid.y.0))
+                                || check_via_static_counted(
+                                    static_idx,
+                                    mid,
+                                    via_diam,
+                                    via_drill,
+                                    0,
+                                    last_layer,
+                                    net,
+                                    &mut counters.narrowphase,
+                                )
+                                .is_ok(),
+                        );
+                        if allow_mid
+                            && can_improve(&scratch.best_g, mkey, cur.g.saturating_add(cost1))
                             && check_segment_static_counted(
                                 static_idx,
                                 Segment::new(mid, tp),
@@ -1085,8 +1207,12 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
             }
         }
 
-        // 5. Layer transitions (free same-net THT pad transition or legal Through-Via).
-        if multi_layer {
+        // 5. Layer transitions (free same-net THT pad transition or legal Through-Via),
+        //    including cross-layer drop-via transitions into any matching `TrunkTarget`.
+        let has_cross_layer_trunk = trunk_targets.iter().any(|tr| {
+            is_cross_layer_non_routable_trunk(tr, cur.layer_idx, cur.pos, routable_layers)
+        });
+        if multi_layer || has_cross_layer_trunk {
             let cur_layer_id = board.layers[cur.layer_idx as usize].id;
             if let Some(pad_layers) = tht_layers.get(&(cur.pos.x.0, cur.pos.y.0))
                 && pad_layers.contains(cur_layer_id)
@@ -1118,14 +1244,54 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                         );
                     }
                 }
+                if has_cross_layer_trunk {
+                    for tr in trunk_targets {
+                        if !is_cross_layer_non_routable_trunk(
+                            tr,
+                            cur.layer_idx,
+                            cur.pos,
+                            routable_layers,
+                        ) {
+                            continue;
+                        }
+                        let nkey = (cur.pos.x.0, cur.pos.y.0, tr.layer_idx);
+                        if can_improve(&scratch.best_g, nkey, cur.g) {
+                            scratch.best_g.insert(nkey, cur.g);
+                            let nidx = scratch.nodes.len() as u32;
+                            scratch.nodes.push(SearchNode {
+                                pos: cur.pos,
+                                layer_idx: tr.layer_idx,
+                                parent: item.node_idx,
+                                g: cur.g,
+                                dir: 8,
+                            });
+                            scratch.push_open(
+                                HeapItem {
+                                    f: cur.g,
+                                    g: cur.g,
+                                    node_idx: nidx,
+                                },
+                                counters,
+                            );
+                        }
+                    }
+                }
             } else {
                 // Check if any layer transition could improve best_g before running via narrowphase.
                 let min_ng = cur.g.saturating_add(params.via_cost_nm);
-                let any_beneficial = routable_layers.iter().any(|&other_l| {
+                let any_routable_beneficial = routable_layers.iter().any(|&other_l| {
                     other_l != cur.layer_idx
                         && can_improve(&scratch.best_g, (cur.pos.x.0, cur.pos.y.0, other_l), min_ng)
                 });
-                if any_beneficial {
+                let any_trunk_beneficial = trunk_targets.iter().any(|tr| {
+                    is_cross_layer_non_routable_trunk(tr, cur.layer_idx, cur.pos, routable_layers)
+                        && can_improve(
+                            &scratch.best_g,
+                            (cur.pos.x.0, cur.pos.y.0, tr.layer_idx),
+                            min_ng,
+                        )
+                });
+                if any_routable_beneficial || any_trunk_beneficial {
                     match check_via_static_counted(
                         static_idx,
                         cur.pos,
@@ -1164,6 +1330,38 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                             },
                                             counters,
                                         );
+                                    }
+                                }
+                                if any_trunk_beneficial {
+                                    for tr in trunk_targets {
+                                        if !is_cross_layer_non_routable_trunk(
+                                            tr,
+                                            cur.layer_idx,
+                                            cur.pos,
+                                            routable_layers,
+                                        ) {
+                                            continue;
+                                        }
+                                        let nkey = (cur.pos.x.0, cur.pos.y.0, tr.layer_idx);
+                                        if can_improve(&scratch.best_g, nkey, ng) {
+                                            scratch.best_g.insert(nkey, ng);
+                                            let nidx = scratch.nodes.len() as u32;
+                                            scratch.nodes.push(SearchNode {
+                                                pos: cur.pos,
+                                                layer_idx: tr.layer_idx,
+                                                parent: item.node_idx,
+                                                g: ng,
+                                                dir: 8,
+                                            });
+                                            scratch.push_open(
+                                                HeapItem {
+                                                    f: ng,
+                                                    g: ng,
+                                                    node_idx: nidx,
+                                                },
+                                                counters,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1267,7 +1465,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         .first()
         .and_then(|&(p, l)| source_tags.get(&(p.x.0, p.y.0, l)).copied())
         .unwrap_or(0);
-    let target_tag = targets[target_idx].tag;
+    let target_tag = target_idx.map_or(usize::MAX, |ti| targets[ti].tag);
 
     let mut vias = Vec::new();
     for pair in chain.windows(2) {
@@ -1296,6 +1494,60 @@ fn skip_direct_dogleg(local_pops: u64, cur: Point, target: Point) -> bool {
 #[inline]
 fn allow_via_in_pad_escape(cur_pos: Point, pad_pos: Point) -> bool {
     cur_pos == pad_pos
+}
+
+#[inline]
+fn trunk_bbox_dist_if_applicable(p: Point, bbox: Rect, has_explicit_targets: bool) -> Option<f64> {
+    let d = octilinear_dist_to_rect_nm(p, bbox);
+    if !has_explicit_targets || d > 0.0 {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn trunk_heuristic_layer_penalty(
+    trunk_layer: u8,
+    cur_layer: u8,
+    allow_same_layer_entry: bool,
+    on_tht: bool,
+    via_cost_nm: u64,
+) -> u64 {
+    if (trunk_layer == cur_layer && allow_same_layer_entry) || on_tht {
+        0
+    } else {
+        via_cost_nm
+    }
+}
+
+#[inline]
+fn is_cross_layer_non_routable_trunk(
+    tr: &TrunkTarget<'_>,
+    cur_layer: u8,
+    cur_pos: Point,
+    routable_layers: &[u8],
+) -> bool {
+    tr.layer_idx != cur_layer
+        && !routable_layers.contains(&tr.layer_idx)
+        && tr.contains_point(cur_pos)
+}
+
+#[inline]
+fn allow_cross_layer_dogleg_mid(
+    targets_len: usize,
+    local_pops: u64,
+    cur_dir: u8,
+    cur_pos: Point,
+    local_pitch: i64,
+    mid_can_transition: bool,
+) -> bool {
+    targets_len <= 4
+        || ((local_pops == 1
+            || cur_dir == 8
+            || (cur_pos.x.0.rem_euclid(local_pitch) == 0
+                && cur_pos.y.0.rem_euclid(local_pitch) == 0))
+            && mid_can_transition)
 }
 
 #[inline]
@@ -1413,8 +1665,9 @@ fn segment_base_cost(
     }
     let mut cost = dist.round() as u64;
     if is_power_layer {
-        // ADR-0015: +2.0x soft length surcharge (3x total) when power-layer tracks are enabled.
-        cost = cost.saturating_mul(3);
+        // ADR-0015 / #171: configurable +2.0x default soft length surcharge (3x total).
+        let mult = 1.0 + params.power_layer_surcharge_factor.max(0.0);
+        cost = ((cost as f64) * mult).round() as u64;
     }
     if prev_dir < 8 && prev_dir != next_dir {
         cost = cost.saturating_add(params.bend_cost_nm);
@@ -1433,6 +1686,11 @@ fn dir_of(a: Point, b: Point) -> u8 {
     }
     8
 }
+
+/// Maximum walkaround corners queued per A\* pop from `LockedTrack` / `LockedVia` blockers
+/// (prevents O(locked_tracks) walkaround blowup in dense Tier 2/3 seeded recovery without
+/// restricting pad/keepout/cutout walkaround).
+const MAX_LOCKED_WALKAROUND_POINTS_PER_POP: usize = 32;
 
 fn push_envelope_walkaround(
     env: &OctEnvelope,
@@ -1513,6 +1771,9 @@ fn push_static_blocker_walkaround(
             }
         }
         StaticBlocker::LockedTrack(ti) => {
+            if out.len() >= MAX_LOCKED_WALKAROUND_POINTS_PER_POP {
+                return;
+            }
             let lt = &static_idx.locked_tracks()[ti];
             let clr = board.effective_clearance(Some(net), Some(lt.track.net)).0;
             let lt_hw = ceil_half_i64(lt.track.width.0);
@@ -1524,6 +1785,9 @@ fn push_static_blocker_walkaround(
             push_envelope_walkaround(&env, layer_idx, seen, out);
         }
         StaticBlocker::LockedVia(vi) => {
+            if out.len() >= MAX_LOCKED_WALKAROUND_POINTS_PER_POP {
+                return;
+            }
             let lv = &static_idx.locked_vias()[vi];
             let clr = board.effective_clearance(Some(net), Some(lv.via.net)).0;
             let lv_r = ceil_half_i64(lv.via.diameter.0);
@@ -1554,6 +1818,7 @@ mod tests {
             via_cost_nm: 2_250_000,
             bend_cost_nm: 50_000,
             layer_bias_factor: 0.15,
+            power_layer_surcharge_factor: 2.0,
             heuristic_weight: 1.15,
             max_pops: 20_000,
         }
@@ -3097,6 +3362,7 @@ mod tests {
             via_cost_nm: 2_250_000,
             bend_cost_nm: 50_000,
             layer_bias_factor: 0.15,
+            power_layer_surcharge_factor: 2.0,
             heuristic_weight: 1.15,
             max_pops: 5_000,
         };
@@ -3369,5 +3635,543 @@ mod tests {
             Point::mm(5.1, 5.0),
             Point::mm(5.0, 5.0)
         ));
+    }
+
+    #[test]
+    fn trunk_target_helpers_and_astar_plane_trunk_same_layer_and_cross_layer_entry() {
+        use pcb_core::{FilledPolygon, Layer, LayerRole};
+
+        // 1. Direct tests for TrunkTarget::contains_point, octilinear_dist_to_rect_nm,
+        //    and allow_cross_layer_dogleg_mid.
+        let fp = FilledPolygon {
+            outer: Polygon::from_rect(Rect::from_mm(10.0, 10.0, 20.0, 20.0)),
+            holes: vec![Polygon::from_rect(Rect::from_mm(13.0, 13.0, 17.0, 17.0))],
+        };
+        let ip = IndexedFilledPolygon::new(&fp);
+        let tt = TrunkTarget {
+            layer_idx: 1,
+            allow_same_layer_entry: false,
+            bbox: Rect::from_mm(10.0, 10.0, 20.0, 20.0),
+            polys: std::slice::from_ref(&ip),
+        };
+        assert!(tt.contains_point(Point::mm(11.0, 11.0)));
+        assert!(!tt.contains_point(Point::mm(15.0, 15.0))); // inside hole
+        assert!(!tt.contains_point(Point::mm(5.0, 5.0))); // outside bbox
+
+        let r = Rect::from_mm(10.0, 10.0, 20.0, 20.0);
+        assert_eq!(octilinear_dist_to_rect_nm(Point::mm(15.0, 15.0), r), 0.0);
+        assert!((octilinear_dist_to_rect_nm(Point::mm(5.0, 15.0), r) - 5_000_000.0).abs() < 1.0);
+        assert!(
+            (octilinear_dist_to_rect_nm(Point::mm(5.0, 5.0), r)
+                - 5_000_000.0 * std::f64::consts::SQRT_2)
+                .abs()
+                < 10.0
+        );
+
+        assert_eq!(
+            trunk_bbox_dist_if_applicable(Point::mm(15.0, 15.0), r, false),
+            Some(0.0)
+        );
+        assert_eq!(
+            trunk_bbox_dist_if_applicable(Point::mm(15.0, 15.0), r, true),
+            None
+        );
+        assert!(
+            trunk_bbox_dist_if_applicable(Point::mm(5.0, 15.0), r, true).is_some_and(|d| d > 0.0)
+        );
+        assert_eq!(
+            trunk_heuristic_layer_penalty(1, 1, true, false, 2_250_000),
+            0
+        );
+        assert_eq!(
+            trunk_heuristic_layer_penalty(1, 1, false, false, 2_250_000),
+            2_250_000
+        );
+        assert_eq!(
+            trunk_heuristic_layer_penalty(1, 0, true, false, 2_250_000),
+            2_250_000
+        );
+        assert_eq!(
+            trunk_heuristic_layer_penalty(1, 0, false, true, 2_250_000),
+            0
+        );
+
+        assert!(is_cross_layer_non_routable_trunk(
+            &tt,
+            0,
+            Point::mm(11.0, 11.0),
+            &[0, 2]
+        ));
+        assert!(!is_cross_layer_non_routable_trunk(
+            &tt,
+            1,
+            Point::mm(11.0, 11.0),
+            &[0, 2]
+        ));
+        assert!(!is_cross_layer_non_routable_trunk(
+            &tt,
+            0,
+            Point::mm(11.0, 11.0),
+            &[0, 1, 2]
+        ));
+        assert!(!is_cross_layer_non_routable_trunk(
+            &tt,
+            0,
+            Point::mm(15.0, 15.0),
+            &[0, 2]
+        ));
+
+        assert!(allow_cross_layer_dogleg_mid(
+            4,
+            2,
+            0,
+            Point::nm(1, 1),
+            500_000,
+            false
+        ));
+        assert!(allow_cross_layer_dogleg_mid(
+            5,
+            1,
+            0,
+            Point::nm(1, 1),
+            500_000,
+            true
+        ));
+        assert!(!allow_cross_layer_dogleg_mid(
+            5,
+            1,
+            0,
+            Point::nm(1, 1),
+            500_000,
+            false
+        ));
+        assert!(allow_cross_layer_dogleg_mid(
+            5,
+            2,
+            8,
+            Point::nm(1, 1),
+            500_000,
+            true
+        ));
+        assert!(allow_cross_layer_dogleg_mid(
+            5,
+            2,
+            0,
+            Point::nm(500_000, 1_000_000),
+            500_000,
+            true
+        ));
+        assert!(!allow_cross_layer_dogleg_mid(
+            5,
+            2,
+            0,
+            Point::nm(500_001, 1_000_000),
+            500_000,
+            true
+        ));
+        assert!(!allow_cross_layer_dogleg_mid(
+            5,
+            2,
+            0,
+            Point::nm(500_000, 1_000_001),
+            500_000,
+            true
+        ));
+
+        // 2. 3-layer board: F.Cu (0, Signal), In1.Cu (1, Power), B.Cu (2, Signal).
+        let mut b = Board::builder("astar_trunks", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+            ])
+            .rules(DesignRules {
+                clearance: Nm(150_000),
+                trace_width: Nm(200_000),
+                via_diameter: Nm(600_000),
+                via_drill: Nm(300_000),
+                edge_clearance: Nm(250_000),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        b.add_tht_pad(
+            "T1",
+            Point::mm(12.0, 12.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(n1),
+        );
+        let board = b.build();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let rails = EscapeRails::build(&board);
+        let mut dyn_idx = CoarseBinGrid::new(board.outline, 3, DEFAULT_BIN_SIZE_NM);
+        let mut scratch = AstarScratch::new();
+        let params = default_params();
+
+        // 2a. Cross-layer drop-via into Power PlaneTrunk with empty explicit targets.
+        let mut c_drop = AstarCounters::default();
+        let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p_drop = run_hybrid_c2_astar_with_trunks(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook,
+            n1,
+            Nm(200_000),
+            &[0],
+            &[false, true, false],
+            &[AstarEndpoint {
+                pos: Point::mm(4.0, 11.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[],
+            std::slice::from_ref(&tt),
+            &params,
+            &mut c_drop,
+        )
+        .unwrap();
+        assert_eq!(p_drop.target_tag, usize::MAX);
+        assert_eq!(p_drop.vias.len(), 1);
+        assert!(tt.contains_point(p_drop.vias[0]));
+        assert_eq!(p_drop.chain.last().unwrap().1, 1);
+        // Must not waste via narrowphase checks on nodes outside the trunk (kills `&&` -> `||`
+        // in `any_trunk_beneficial`).
+        assert!(
+            c_drop.narrowphase.aabb_queries < 40,
+            "unexpected extra via queries outside trunk: {}",
+            c_drop.narrowphase.aabb_queries
+        );
+
+        // 2a-ii. Source inside the hole of `tt` (dist to bbox == 0) with an explicit target
+        //        just outside the hole: `has_explicit_targets = !targets.is_empty()` must keep
+        //        h_fn guided toward the explicit target (kills `delete !` on `has_explicit_targets`).
+        let mut c_hole = AstarCounters::default();
+        let mut hook_h = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p_hole = run_hybrid_c2_astar_with_trunks(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook_h,
+            n1,
+            Nm(200_000),
+            &[0],
+            &[false, true, false],
+            &[AstarEndpoint {
+                pos: Point::mm(15.0, 15.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(18.0, 15.0),
+                layer_idx: 1,
+                tag: 0,
+            }],
+            std::slice::from_ref(&tt),
+            &params,
+            &mut c_hole,
+        )
+        .unwrap();
+        assert_eq!(p_hole.vias.len(), 1);
+        assert!(
+            c_hole.pops <= 4,
+            "expected guided search out of hole in <= 4 pops, got {}",
+            c_hole.pops
+        );
+
+        // 2a-iii. 5-target cross-layer dogleg where `mid` is a legal non-THT via site
+        //         (kills `||` -> `&&` between `tht_layers.contains_key` and `check_via_static`).
+        let five_targets = [
+            AstarEndpoint {
+                pos: Point::mm(9.0, 14.0),
+                layer_idx: 2,
+                tag: 0,
+            },
+            AstarEndpoint {
+                pos: Point::mm(25.0, 18.0),
+                layer_idx: 2,
+                tag: 1,
+            },
+            AstarEndpoint {
+                pos: Point::mm(26.0, 18.0),
+                layer_idx: 2,
+                tag: 2,
+            },
+            AstarEndpoint {
+                pos: Point::mm(27.0, 18.0),
+                layer_idx: 2,
+                tag: 3,
+            },
+            AstarEndpoint {
+                pos: Point::mm(28.0, 18.0),
+                layer_idx: 2,
+                tag: 4,
+            },
+        ];
+        let mut c_five = AstarCounters::default();
+        let mut hook_5 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p_five = run_hybrid_c2_astar_with_trunks(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook_5,
+            n1,
+            Nm(200_000),
+            &[0, 2],
+            &[false, true, false],
+            &[AstarEndpoint {
+                pos: Point::mm(4.0, 11.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &five_targets,
+            &[],
+            &params,
+            &mut c_five,
+        )
+        .unwrap();
+        assert_eq!(p_five.vias.len(), 1);
+        assert!(
+            c_five.pops <= 4,
+            "expected direct cross-layer dogleg mid in <= 4 pops, got {}",
+            c_five.pops
+        );
+
+        // 2b. Cross-layer non-octilinear dogleg to explicit target on non-routable Power layer 1.
+        let mut c_dog = AstarCounters::default();
+        let mut hook2 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p_dog = run_hybrid_c2_astar_with_trunks(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook2,
+            n1,
+            Nm(200_000),
+            &[0],
+            &[false, true, false],
+            &[AstarEndpoint {
+                pos: Point::mm(4.0, 10.5),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(11.0, 12.0),
+                layer_idx: 1,
+                tag: 7,
+            }],
+            std::slice::from_ref(&tt),
+            &params,
+            &mut c_dog,
+        )
+        .unwrap();
+        assert_eq!(p_dog.vias.len(), 1);
+        assert!(tt.contains_point(p_dog.vias[0]));
+
+        // 2c. Free THT transition from L0 directly into Power PlaneTrunk on L1 (0 vias, 0 cost).
+        let mut c_tht = AstarCounters::default();
+        let mut hook3 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p_tht = run_hybrid_c2_astar_with_trunks(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook3,
+            n1,
+            Nm(200_000),
+            &[0],
+            &[false, true, false],
+            &[AstarEndpoint {
+                pos: Point::mm(12.0, 12.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[],
+            std::slice::from_ref(&tt),
+            &params,
+            &mut c_tht,
+        )
+        .unwrap();
+        assert!(p_tht.vias.is_empty());
+        assert_eq!(p_tht.total_cost_nm, 0);
+        assert_eq!(p_tht.chain.last().unwrap().1, 1);
+
+        // 2d. Same-layer direct entry into Signal PlaneTrunk on L0 (0 vias).
+        let tt_sig = TrunkTarget {
+            layer_idx: 0,
+            allow_same_layer_entry: true,
+            bbox: Rect::from_mm(10.0, 10.0, 20.0, 20.0),
+            polys: std::slice::from_ref(&ip),
+        };
+        let mut c_same = AstarCounters::default();
+        let mut hook4 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p_same = run_hybrid_c2_astar_with_trunks(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook4,
+            n1,
+            Nm(200_000),
+            &[0, 2],
+            &[false, true, false],
+            &[AstarEndpoint {
+                pos: Point::mm(4.0, 11.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[],
+            &[tt_sig],
+            &params,
+            &mut c_same,
+        )
+        .unwrap();
+        assert!(p_same.vias.is_empty());
+        assert_eq!(p_same.chain.last().unwrap().1, 0);
+        assert!(ip.contains_point(p_same.chain.last().unwrap().0));
+
+        // 2e. Multi-layer (`&[0, 2]`) with both L0 and L2 seeded at (4,4) (so `any_routable_beneficial`
+        //     is false) and Power PlaneTrunk `tt` outside (4,4) must NOT run via narrowphase
+        //     (kills `is_cross_layer_non_routable_trunk && can_improve` -> `||`).
+        let both_src = [
+            AstarEndpoint {
+                pos: Point::mm(4.0, 4.0),
+                layer_idx: 0,
+                tag: 0,
+            },
+            AstarEndpoint {
+                pos: Point::mm(4.0, 4.0),
+                layer_idx: 2,
+                tag: 1,
+            },
+        ];
+        let mut c_no_via = AstarCounters::default();
+        let mut hook5 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let p_no_via = run_hybrid_c2_astar_with_trunks(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook5,
+            n1,
+            Nm(200_000),
+            &[0, 2],
+            &[false, true, false],
+            &both_src,
+            &[AstarEndpoint {
+                pos: Point::mm(6.0, 4.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            std::slice::from_ref(&tt),
+            &params,
+            &mut c_no_via,
+        )
+        .unwrap();
+        assert!(p_no_via.vias.is_empty());
+        let mut c_base = AstarCounters::default();
+        let mut hook5b = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let _ = run_hybrid_c2_astar_with_trunks(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook5b,
+            n1,
+            Nm(200_000),
+            &[0, 2],
+            &[false, true, false],
+            &both_src,
+            &[AstarEndpoint {
+                pos: Point::mm(6.0, 4.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[],
+            &params,
+            &mut c_base,
+        )
+        .unwrap();
+        assert_eq!(
+            c_no_via.narrowphase.aabb_queries,
+            c_base.narrowphase.aabb_queries
+        );
+
+        // 2f. Multi-target (> 4) cross-layer dogleg mid-point where mid is non-THT but via-legal
+        //     (kills `tht_layers.contains_key || check_via_static_counted.is_ok()` -> `&&`).
+        let mut bk = Board::builder("dogleg_mid_via", Rect::from_mm(0.0, 0.0, 24.0, 24.0)).rules(
+            DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(500),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            },
+        );
+        let nk = bk.add_net("K");
+        let nb = bk.add_net("BLK");
+        // B.Cu pad blocks vias at (2.123, 2.0) while leaving F.Cu clear for dogleg to mid.
+        bk.add_smd_rect_pad(
+            "BLK_VIA",
+            Point::mm(2.123, 2.0),
+            Nm::from_um(800),
+            Nm::from_um(800),
+            LayerId(1),
+            Some(nb),
+        );
+        let board_k = bk.build();
+        let si_k = StaticIndex::build(&board_k, &RouteSeed::default()).unwrap();
+        let rails_k = EscapeRails::build(&board_k);
+        let mut dyn_k = CoarseBinGrid::new(board_k.outline, 2, 1_000_000);
+        let mut hook_k = StrictDynamicEvaluator::new(&si_k, &mut dyn_k);
+        let mut c_k = AstarCounters::default();
+        let params_k = AstarParams {
+            max_pops: 5,
+            ..params
+        };
+        let targets_5 = [
+            AstarEndpoint {
+                pos: Point::mm(6.123, 5.123),
+                layer_idx: 1,
+                tag: 0,
+            },
+            AstarEndpoint {
+                pos: Point::mm(20.0, 20.0),
+                layer_idx: 1,
+                tag: 1,
+            },
+            AstarEndpoint {
+                pos: Point::mm(20.0, 21.0),
+                layer_idx: 1,
+                tag: 2,
+            },
+            AstarEndpoint {
+                pos: Point::mm(21.0, 20.0),
+                layer_idx: 1,
+                tag: 3,
+            },
+            AstarEndpoint {
+                pos: Point::mm(21.0, 21.0),
+                layer_idx: 1,
+                tag: 4,
+            },
+        ];
+        let p_k = run_hybrid_c2_astar_with_trunks(
+            &si_k,
+            &rails_k,
+            &mut scratch,
+            &mut hook_k,
+            nk,
+            Nm(200_000),
+            &[0, 1],
+            &[false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(2.123, 2.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &targets_5,
+            &[],
+            &params_k,
+            &mut c_k,
+        )
+        .unwrap();
+        assert_eq!(p_k.vias.len(), 1);
     }
 }

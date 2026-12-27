@@ -9,6 +9,7 @@ use pcb_core::{DebugLayer, DebugPrimitive, NetId, Nm, Point, Rect, Segment};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::astar::{DynamicCostHook, DynamicEval};
+use crate::pour_penalties::PourPenalties;
 use crate::spatial::{CoarseBinGrid, DynTrackId, DynViaId, DynamicSpatialIndex, StaticIndex};
 
 /// Sparse spatial history cell pitch (`0.5 mm` = `500_000 nm`, ADR-0015 / #176).
@@ -360,6 +361,7 @@ pub struct PathFinderDynamicEvaluator<'a> {
     static_idx: &'a StaticIndex<'a>,
     dyn_idx: &'a mut CoarseBinGrid,
     history: &'a SparseHistoryMap,
+    pour_penalties: Option<&'a PourPenalties<'a>>,
     iteration: u32,
     /// Number of dynamic broadphase candidates inspected.
     pub dyn_candidates: u64,
@@ -375,10 +377,23 @@ impl<'a> PathFinderDynamicEvaluator<'a> {
         history: &'a SparseHistoryMap,
         iteration: u32,
     ) -> Self {
+        Self::with_pour_penalties(static_idx, dyn_idx, history, None, iteration)
+    }
+
+    /// Create a new PathFinder dynamic cost evaluator with optional continuous ADR-0011
+    /// [`PourPenalties`] for 1-based `iteration`.
+    pub fn with_pour_penalties(
+        static_idx: &'a StaticIndex<'a>,
+        dyn_idx: &'a mut CoarseBinGrid,
+        history: &'a SparseHistoryMap,
+        pour_penalties: Option<&'a PourPenalties<'a>>,
+        iteration: u32,
+    ) -> Self {
         Self {
             static_idx,
             dyn_idx,
             history,
+            pour_penalties,
             iteration: iteration.max(1),
             dyn_candidates: 0,
             dist_calls: 0,
@@ -391,6 +406,9 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
         let mut extra_cost = self
             .history
             .segment_history_cost(self.dyn_idx, layer_idx, seg);
+        if let Some(pp) = self.pour_penalties {
+            extra_cost = extra_cost.saturating_add(pp.pour_cross_penalty_nm(seg, layer_idx, net));
+        }
 
         if self.dyn_idx.live_track_count() == 0 && self.dyn_idx.live_via_count() == 0 {
             return DynamicEval::Allow {
@@ -479,6 +497,17 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
     ) -> DynamicEval {
         let (lo, hi) = (lo_layer.min(hi_layer), lo_layer.max(hi_layer));
         let mut extra_cost = self.history.via_history_cost(self.dyn_idx, pos, lo, hi);
+        if let Some(pp) = self.pour_penalties {
+            extra_cost = extra_cost.saturating_add(pp.antipad_web_penalty_nm(
+                self.static_idx,
+                self.dyn_idx,
+                pos,
+                diameter,
+                lo,
+                hi,
+                net,
+            ));
+        }
 
         if self.dyn_idx.live_track_count() == 0 && self.dyn_idx.live_via_count() == 0 {
             return DynamicEval::Allow {
