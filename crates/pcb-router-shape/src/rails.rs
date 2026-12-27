@@ -293,7 +293,7 @@ pub fn emit_pad_rail_hops(
 
 #[cfg(test)]
 mod tests {
-    use pcb_core::{Board, LayerId, LayerSet, Nm, Point, Rect};
+    use pcb_core::{Board, DesignRules, KeepoutRestrictions, LayerId, LayerSet, Nm, Point, Rect};
 
     use super::*;
 
@@ -322,6 +322,64 @@ mod tests {
     }
 
     #[test]
+    fn escape_rails_build_margins_filtering_and_clamping() {
+        let mut b =
+            Board::builder("rails_exact", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(DesignRules {
+                // Odd trace width distinguishes (w + 1) / 2 from (w - 1) / 2 and (w * 1) / 2.
+                trace_width: Nm(200_001),
+                edge_clearance: Nm(500_000),
+                ..Default::default()
+            });
+        // Track keepout on TOP only: must appear on TOP and be skipped on BOTTOM.
+        b.add_keepout(
+            "KO_TOP",
+            Rect::from_mm(8.0, 3.0, 12.0, 7.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        // Via-only keepout on all layers: must be skipped on both layers.
+        b.add_keepout_with_restrictions(
+            "KO_VIA_ONLY",
+            Rect::from_mm(4.0, 2.0, 5.0, 8.0),
+            LayerSet::All,
+            KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        // Track keepout extending outside the board margins: its inflated rails must be clamped.
+        b.add_keepout(
+            "KO_OUTSIDE",
+            Rect::from_mm(0.0, 0.0, 20.0, 10.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        let board = b.build();
+
+        let half_w = 100_001;
+        let edge_margin = 500_000 + half_w + 2;
+        let ko_margin = half_w + 2;
+        let min_x = edge_margin;
+        let max_x = 20_000_000 - edge_margin;
+        let min_y = edge_margin;
+        let max_y = 10_000_000 - edge_margin;
+
+        let rails = EscapeRails::build(&board);
+        let top = rails.layer(0);
+        assert_eq!(
+            top.corridor_x,
+            vec![min_x, 8_000_000 - ko_margin, 12_000_000 + ko_margin, max_x]
+        );
+        assert_eq!(
+            top.corridor_y,
+            vec![min_y, 3_000_000 - ko_margin, 7_000_000 + ko_margin, max_y]
+        );
+
+        let bot = rails.layer(1);
+        assert_eq!(bot.corridor_x, vec![min_x, max_x]);
+        assert_eq!(bot.corridor_y, vec![min_y, max_y]);
+    }
+
+    #[test]
     fn next_and_prev_rail_lookups_are_strict() {
         let vals = [100, 200, 300];
         assert_eq!(LayerRails::next_after(&vals, 50), Some(100));
@@ -330,5 +388,75 @@ mod tests {
         assert_eq!(LayerRails::prev_before(&vals, 350), Some(300));
         assert_eq!(LayerRails::prev_before(&vals, 300), Some(200));
         assert_eq!(LayerRails::prev_before(&vals, 100), None);
+    }
+
+    #[test]
+    fn layer_rails_directional_wrappers_match_corridor_and_pad_vectors() {
+        let rails = LayerRails {
+            corridor_x: vec![100, 300],
+            corridor_y: vec![200, 400],
+            pad_x: vec![150, 350],
+            pad_y: vec![250, 450],
+        };
+
+        assert_eq!(rails.next_corridor_x(100), Some(300));
+        assert_eq!(rails.next_corridor_x(300), None);
+        assert_eq!(rails.prev_corridor_x(300), Some(100));
+        assert_eq!(rails.prev_corridor_x(100), None);
+
+        assert_eq!(rails.next_corridor_y(200), Some(400));
+        assert_eq!(rails.next_corridor_y(400), None);
+        assert_eq!(rails.prev_corridor_y(400), Some(200));
+        assert_eq!(rails.prev_corridor_y(200), None);
+
+        assert_eq!(rails.next_pad_x(150), Some(350));
+        assert_eq!(rails.next_pad_x(350), None);
+        assert_eq!(rails.prev_pad_x(350), Some(150));
+        assert_eq!(rails.prev_pad_x(150), None);
+
+        assert_eq!(rails.next_pad_y(250), Some(450));
+        assert_eq!(rails.next_pad_y(450), None);
+        assert_eq!(rails.prev_pad_y(450), Some(250));
+        assert_eq!(rails.prev_pad_y(250), None);
+    }
+
+    #[test]
+    fn sort_and_coalesce_sorts_and_merges_close_rails() {
+        let mut coords = vec![300_000, 100_000, 149_999, 150_000, 100_000, 200_000];
+        sort_and_coalesce(&mut coords, CORRIDOR_RAIL_MERGE_NM);
+        assert_eq!(coords, vec![100_000, 150_000, 200_000, 300_000]);
+    }
+
+    #[test]
+    fn emit_corridor_and_pad_rail_hops_respect_max_hop_and_directions() {
+        let rails = LayerRails {
+            corridor_x: vec![1_000, 2_000, 3_500],
+            corridor_y: vec![1_000, 2_000, 3_500],
+            pad_x: vec![1_000, 2_000, 3_500],
+            pad_y: vec![1_000, 2_000, 3_500],
+        };
+        let pos = Point::nm(2_000, 2_000);
+        let expected_all = vec![
+            (Point::nm(3_500, 2_000), 0),
+            (Point::nm(1_000, 2_000), 4),
+            (Point::nm(2_000, 3_500), 2),
+            (Point::nm(2_000, 1_000), 6),
+        ];
+
+        let mut corridor_all = Vec::new();
+        emit_corridor_rail_hops(&rails, pos, 1_500, |p, d| corridor_all.push((p, d)));
+        assert_eq!(corridor_all, expected_all);
+
+        let mut corridor_none = Vec::new();
+        emit_corridor_rail_hops(&rails, pos, 500, |p, d| corridor_none.push((p, d)));
+        assert!(corridor_none.is_empty());
+
+        let mut pad_all = Vec::new();
+        emit_pad_rail_hops(&rails, pos, 1_500, |p, d| pad_all.push((p, d)));
+        assert_eq!(pad_all, expected_all);
+
+        let mut pad_none = Vec::new();
+        emit_pad_rail_hops(&rails, pos, 500, |p, d| pad_none.push((p, d)));
+        assert!(pad_none.is_empty());
     }
 }

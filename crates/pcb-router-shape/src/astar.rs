@@ -118,29 +118,15 @@ impl AstarScratch {
         self.seen_walkaround.clear();
         self.target_set.clear();
 
-        if self.open.capacity() > ASTAR_SCRATCH_SOFT_SHRINK_CAP {
-            self.open.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-        }
-        if self.nodes.capacity() > ASTAR_SCRATCH_SOFT_SHRINK_CAP {
-            self.nodes.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-        }
-        if self.best_g.capacity() > ASTAR_SCRATCH_SOFT_SHRINK_CAP {
-            self.best_g.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-        }
-        if self.candidates.capacity() > ASTAR_SCRATCH_SOFT_SHRINK_CAP {
-            self.candidates.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-        }
-        if self.walkaround_points.capacity() > ASTAR_SCRATCH_SOFT_SHRINK_CAP {
-            self.walkaround_points
-                .shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-        }
-        if self.seen_walkaround.capacity() > ASTAR_SCRATCH_SOFT_SHRINK_CAP {
-            self.seen_walkaround
-                .shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-        }
-        if self.target_set.capacity() > ASTAR_SCRATCH_SOFT_SHRINK_CAP {
-            self.target_set.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-        }
+        self.open.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
+        self.nodes.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
+        self.best_g.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
+        self.candidates.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
+        self.walkaround_points
+            .shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
+        self.seen_walkaround
+            .shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
+        self.target_set.shrink_to(ASTAR_SCRATCH_SOFT_SHRINK_CAP);
     }
 
     /// Exact allocated heap memory owned by these scratch buffers in bytes, including
@@ -171,6 +157,12 @@ impl AstarScratch {
     #[inline]
     pub fn best_g_capacity(&self) -> usize {
         self.best_g.capacity()
+    }
+
+    #[inline]
+    fn push_open(&mut self, item: HeapItem, counters: &mut AstarCounters) {
+        self.open.push(item);
+        counters.pushes += 1;
     }
 }
 
@@ -237,6 +229,21 @@ impl<'a, D: DynamicSpatialIndex> StrictDynamicEvaluator<'a, D> {
 }
 
 #[inline]
+fn ceil_half_i64(v: i64) -> i64 {
+    (v.max(0) as u64).div_ceil(2) as i64
+}
+
+#[inline]
+fn can_improve(best_g: &FxHashMap<StateKey, u64>, key: StateKey, cand_g: u64) -> bool {
+    cand_g < best_g.get(&key).copied().unwrap_or(u64::MAX)
+}
+
+#[inline]
+fn weighted_heuristic(dist_nm: f64, weight: f64) -> u64 {
+    (dist_nm * weight).round() as u64
+}
+
+#[inline]
 fn expand_rect_saturating(r: Rect, pad: i64) -> Rect {
     Rect {
         min: Point::nm(r.min.x.0.saturating_sub(pad), r.min.y.0.saturating_sub(pad)),
@@ -251,12 +258,12 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         }
         let board = self.static_idx.board();
         let half_w = width.half_f64();
-        let half_w_ceil = (width.0.max(0) + 1) / 2;
+        let half_w_ceil = ceil_half_i64(width.0);
         let max_clr = self.static_idx.max_board_clearance_nm();
         let sbb = seg.bbox();
 
         // 1. Dynamic tracks on layer_idx.
-        if self.dyn_idx.live_track_count() > 0 {
+        if self.dyn_idx.live_track_count() != 0 {
             let expand = half_w_ceil
                 .saturating_add(self.dyn_idx.max_track_half_w_nm())
                 .saturating_add(max_clr)
@@ -275,7 +282,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                 let actual =
                     segment_to_segment_distance_nm(seg, dt.seg) - half_w - dt.width.half_f64();
                 if actual < clr as f64 {
-                    let dt_hw = (dt.width.0.max(0) + 1) / 2;
+                    let dt_hw = ceil_half_i64(dt.width.0);
                     blocked_env = Some(OctEnvelope::from_segment(
                         dt.seg,
                         Nm(dt_hw),
@@ -291,7 +298,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         }
 
         // 2. Dynamic vias spanning layer_idx.
-        if self.dyn_idx.live_via_count() > 0 {
+        if self.dyn_idx.live_via_count() != 0 {
             let expand = half_w_ceil
                 .saturating_add(self.dyn_idx.max_via_radius_nm())
                 .saturating_add(max_clr)
@@ -310,7 +317,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                 let actual =
                     point_to_segment_distance_nm(dv.pos, seg) - half_w - dv.diameter.half_f64();
                 if actual < clr as f64 {
-                    let dv_r = (dv.diameter.0.max(0) + 1) / 2;
+                    let dv_r = ceil_half_i64(dv.diameter.0);
                     blocked_env = Some(OctEnvelope::from_circle(
                         dv.pos,
                         Nm(dv_r),
@@ -343,13 +350,13 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         let board = self.static_idx.board();
         let (lo, hi) = (lo_layer.min(hi_layer), lo_layer.max(hi_layer));
         let via_r = diameter.half_f64();
-        let via_r_ceil = (diameter.0.max(0) + 1) / 2;
+        let via_r_ceil = ceil_half_i64(diameter.0);
         let via_drill_r = drill.half_f64();
         let max_clr = self.static_idx.max_board_clearance_nm();
         let pbb = Rect::new(pos, pos);
 
         // 1. Dynamic vias with overlapping Via Spans (drill overlap for ANY net + foreign clearance).
-        if self.dyn_idx.live_via_count() > 0 {
+        if self.dyn_idx.live_via_count() != 0 {
             let expand = via_r_ceil
                 .saturating_add(self.dyn_idx.max_via_radius_nm())
                 .saturating_add(max_clr)
@@ -384,7 +391,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         }
 
         // 2. Dynamic foreign tracks on every spanned layer.
-        if self.dyn_idx.live_track_count() > 0 {
+        if self.dyn_idx.live_track_count() != 0 {
             let expand = via_r_ceil
                 .saturating_add(self.dyn_idx.max_track_half_w_nm())
                 .saturating_add(max_clr)
@@ -545,18 +552,13 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
     let min_dist_to_targets = |p: Point| -> f64 {
         let mut best = f64::INFINITY;
         for t in targets {
-            let d = octilinear_distance_nm(p, t.pos);
-            if d < best {
-                best = d;
-            }
+            best = best.min(octilinear_distance_nm(p, t.pos));
         }
         best
     };
 
-    let h_fn = |p: Point| -> u64 {
-        let d = min_dist_to_targets(p);
-        (d * params.heuristic_weight).round() as u64
-    };
+    let h_fn =
+        |p: Point| -> u64 { weighted_heuristic(min_dist_to_targets(p), params.heuristic_weight) };
 
     // Seed all source endpoints.
     let mut source_tags: FxHashMap<StateKey, usize> = FxHashMap::default();
@@ -575,12 +577,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
             g: 0,
             dir: 8,
         });
-        scratch.open.push(HeapItem {
-            f: h_fn(src.pos),
-            g: 0,
-            node_idx: idx,
-        });
-        counters.pushes += 1;
+        scratch.push_open(
+            HeapItem {
+                f: h_fn(src.pos),
+                g: 0,
+                node_idx: idx,
+            },
+            counters,
+        );
     }
 
     let mut local_pops = 0u64;
@@ -647,7 +651,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                         );
                         let g_lb = cur.g.saturating_add(cost1).saturating_add(cost2);
                         let tkey = (tp.x.0, tp.y.0, cur.layer_idx);
-                        if g_lb >= scratch.best_g.get(&tkey).copied().unwrap_or(u64::MAX) {
+                        if !can_improve(&scratch.best_g, tkey, g_lb) {
                             continue;
                         }
 
@@ -678,9 +682,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                     }
                                 };
                                 let ng1 = cur.g.saturating_add(cost1).saturating_add(extra1);
-                                if ng1.saturating_add(cost2)
-                                    >= scratch.best_g.get(&tkey).copied().unwrap_or(u64::MAX)
-                                {
+                                if !can_improve(&scratch.best_g, tkey, ng1.saturating_add(cost2)) {
                                     continue;
                                 }
 
@@ -715,9 +717,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                             }
                                         };
                                         let ng2 = ng1.saturating_add(cost2).saturating_add(extra2);
-                                        if ng2
-                                            < scratch.best_g.get(&tkey).copied().unwrap_or(u64::MAX)
-                                        {
+                                        if can_improve(&scratch.best_g, tkey, ng2) {
                                             scratch.best_g.insert(tkey, ng2);
                                             let mid_idx = scratch.nodes.len() as u32;
                                             scratch.nodes.push(SearchNode {
@@ -735,12 +735,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                                 g: ng2,
                                                 dir: d2,
                                             });
-                                            scratch.open.push(HeapItem {
-                                                f: ng2,
-                                                g: ng2,
-                                                node_idx: tp_idx,
-                                            });
-                                            counters.pushes += 1;
+                                            scratch.push_open(
+                                                HeapItem {
+                                                    f: ng2,
+                                                    g: ng2,
+                                                    node_idx: tp_idx,
+                                                },
+                                                counters,
+                                            );
                                         }
                                     }
                                     Err(blk) => {
@@ -784,8 +786,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             params,
                         );
                         let mkey = (mid.x.0, mid.y.0, cur.layer_idx);
-                        if cur.g.saturating_add(cost1)
-                            < scratch.best_g.get(&mkey).copied().unwrap_or(u64::MAX)
+                        if can_improve(&scratch.best_g, mkey, cur.g.saturating_add(cost1))
                             && check_segment_static_counted(
                                 static_idx,
                                 Segment::new(mid, tp),
@@ -804,61 +805,8 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         }
 
         // 2. Lattice-aligned coarse/local open-space Steiner steps in 8 directions.
-        let dist_to_dst = min_dist_to_targets(cur.pos);
-        let local_step = if dist_to_dst < LOCAL_STEP_THRESHOLD_NM {
-            params.local_steiner_pitch_nm
-        } else {
-            params.steiner_pitch_nm
-        };
-        let next_pos_grid = |v: i64, s: i64| -> i64 { (v.div_euclid(s) + 1) * s };
-        let prev_pos_grid = |v: i64, s: i64| -> i64 { (v - 1).div_euclid(s) * s };
-
-        for (di, &(dx, dy)) in DIRS8.iter().enumerate() {
-            let next_p = if dx != 0 && dy == 0 {
-                let tx = if dx > 0 {
-                    next_pos_grid(cur.pos.x.0, local_step)
-                } else {
-                    prev_pos_grid(cur.pos.x.0, local_step)
-                };
-                Point::nm(tx, cur.pos.y.0)
-            } else if dx == 0 && dy != 0 {
-                let ty = if dy > 0 {
-                    next_pos_grid(cur.pos.y.0, local_step)
-                } else {
-                    prev_pos_grid(cur.pos.y.0, local_step)
-                };
-                Point::nm(cur.pos.x.0, ty)
-            } else {
-                // Only emit 45° diagonal Steiner steps to exact lattice intersections
-                // (when cur.pos is already on the lattice, or when step_x == step_y) so
-                // off-lattice walkaround/pad nodes merge cleanly onto the lattice instead of
-                // spawning shifted off-lattice sub-grids.
-                let on_x = cur.pos.x.0.rem_euclid(local_step) == 0;
-                let on_y = cur.pos.y.0.rem_euclid(local_step) == 0;
-                if on_x && on_y {
-                    Point::nm(cur.pos.x.0 + dx * local_step, cur.pos.y.0 + dy * local_step)
-                } else {
-                    let step_x = if dx > 0 {
-                        next_pos_grid(cur.pos.x.0, local_step) - cur.pos.x.0
-                    } else {
-                        cur.pos.x.0 - prev_pos_grid(cur.pos.x.0, local_step)
-                    };
-                    let step_y = if dy > 0 {
-                        next_pos_grid(cur.pos.y.0, local_step) - cur.pos.y.0
-                    } else {
-                        cur.pos.y.0 - prev_pos_grid(cur.pos.y.0, local_step)
-                    };
-                    if step_x == step_y {
-                        Point::nm(cur.pos.x.0 + dx * step_x, cur.pos.y.0 + dy * step_y)
-                    } else {
-                        continue;
-                    }
-                }
-            };
-            if next_p != cur.pos {
-                scratch.candidates.push((next_p, cur.layer_idx, di as u8));
-            }
-        }
+        let local_step = steiner_step_for_dist(min_dist_to_targets(cur.pos), params);
+        emit_steiner_candidates(cur.pos, cur.layer_idx, local_step, &mut scratch.candidates);
 
         // 3. Sparse obstacle-derived corridor escape rails (keepouts, cutouts, board margins).
         let layer_rails = rails.layer(cur.layer_idx);
@@ -875,9 +823,6 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         let num_cands = scratch.candidates.len();
         for ci in 0..num_cands {
             let (cand_p, cand_layer, cand_dir) = scratch.candidates[ci];
-            if cand_p == cur.pos || !is_octilinear(cur.pos, cand_p) {
-                continue;
-            }
             let base_cost = segment_base_cost(
                 cur.pos,
                 cand_p,
@@ -891,7 +836,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
             );
             let g_lb = cur.g.saturating_add(base_cost);
             let nkey = (cand_p.x.0, cand_p.y.0, cand_layer);
-            if g_lb >= scratch.best_g.get(&nkey).copied().unwrap_or(u64::MAX) {
+            if !can_improve(&scratch.best_g, nkey, g_lb) {
                 continue;
             }
 
@@ -907,7 +852,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                 Ok(()) => match dynamic_hook.eval_segment(seg, active_w, cand_layer, net) {
                     DynamicEval::Allow { extra_cost_nm } => {
                         let ng = g_lb.saturating_add(extra_cost_nm);
-                        if ng < scratch.best_g.get(&nkey).copied().unwrap_or(u64::MAX) {
+                        if can_improve(&scratch.best_g, nkey, ng) {
                             scratch.best_g.insert(nkey, ng);
                             let nidx = scratch.nodes.len() as u32;
                             scratch.nodes.push(SearchNode {
@@ -917,12 +862,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                 g: ng,
                                 dir: cand_dir,
                             });
-                            scratch.open.push(HeapItem {
-                                f: ng.saturating_add(h_fn(cand_p)),
-                                g: ng,
-                                node_idx: nidx,
-                            });
-                            counters.pushes += 1;
+                            scratch.push_open(
+                                HeapItem {
+                                    f: ng.saturating_add(h_fn(cand_p)),
+                                    g: ng,
+                                    node_idx: nidx,
+                                },
+                                counters,
+                            );
                         }
                     }
                     DynamicEval::Block(env_opt) => {
@@ -976,7 +923,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                         params,
                     );
                     let g_lb = cur.g.saturating_add(base_cost);
-                    if g_lb >= scratch.best_g.get(&wkey).copied().unwrap_or(u64::MAX) {
+                    if !can_improve(&scratch.best_g, wkey, g_lb) {
                         continue;
                     }
                     let seg = Segment::new(cur.pos, wp);
@@ -993,7 +940,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             dynamic_hook.eval_segment(seg, active_w, wl, net)
                     {
                         let ng = g_lb.saturating_add(extra_cost_nm);
-                        if ng < scratch.best_g.get(&wkey).copied().unwrap_or(u64::MAX) {
+                        if can_improve(&scratch.best_g, wkey, ng) {
                             scratch.best_g.insert(wkey, ng);
                             let nidx = scratch.nodes.len() as u32;
                             scratch.nodes.push(SearchNode {
@@ -1003,12 +950,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                 g: ng,
                                 dir: d,
                             });
-                            scratch.open.push(HeapItem {
-                                f: ng.saturating_add(h_fn(wp)),
-                                g: ng,
-                                node_idx: nidx,
-                            });
-                            counters.pushes += 1;
+                            scratch.push_open(
+                                HeapItem {
+                                    f: ng.saturating_add(h_fn(wp)),
+                                    g: ng,
+                                    node_idx: nidx,
+                                },
+                                counters,
+                            );
                         }
                     }
                 } else {
@@ -1039,7 +988,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             params,
                         );
                         let g_lb = cur.g.saturating_add(cost1).saturating_add(cost2);
-                        if g_lb >= scratch.best_g.get(&wkey).copied().unwrap_or(u64::MAX) {
+                        if !can_improve(&scratch.best_g, wkey, g_lb) {
                             continue;
                         }
                         let s1 = Segment::new(cur.pos, mid);
@@ -1079,7 +1028,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                         };
                         let ng1 = cur.g.saturating_add(cost1).saturating_add(extra1);
                         let ng2 = ng1.saturating_add(cost2).saturating_add(extra2);
-                        if ng2 < scratch.best_g.get(&wkey).copied().unwrap_or(u64::MAX) {
+                        if can_improve(&scratch.best_g, wkey, ng2) {
                             scratch.best_g.insert(wkey, ng2);
                             let mid_idx = scratch.nodes.len() as u32;
                             scratch.nodes.push(SearchNode {
@@ -1097,12 +1046,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                 g: ng2,
                                 dir: d2,
                             });
-                            scratch.open.push(HeapItem {
-                                f: ng2.saturating_add(h_fn(wp)),
-                                g: ng2,
-                                node_idx: wp_idx,
-                            });
-                            counters.pushes += 1;
+                            scratch.push_open(
+                                HeapItem {
+                                    f: ng2.saturating_add(h_fn(wp)),
+                                    g: ng2,
+                                    node_idx: wp_idx,
+                                },
+                                counters,
+                            );
                             break;
                         }
                     }
@@ -1123,7 +1074,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                         continue;
                     }
                     let nkey = (cur.pos.x.0, cur.pos.y.0, other_l);
-                    if cur.g < scratch.best_g.get(&nkey).copied().unwrap_or(u64::MAX) {
+                    if can_improve(&scratch.best_g, nkey, cur.g) {
                         scratch.best_g.insert(nkey, cur.g);
                         let nidx = scratch.nodes.len() as u32;
                         scratch.nodes.push(SearchNode {
@@ -1133,12 +1084,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             g: cur.g,
                             dir: 8,
                         });
-                        scratch.open.push(HeapItem {
-                            f: cur.g.saturating_add(h_fn(cur.pos)),
-                            g: cur.g,
-                            node_idx: nidx,
-                        });
-                        counters.pushes += 1;
+                        scratch.push_open(
+                            HeapItem {
+                                f: cur.g.saturating_add(h_fn(cur.pos)),
+                                g: cur.g,
+                                node_idx: nidx,
+                            },
+                            counters,
+                        );
                     }
                 }
             } else {
@@ -1146,12 +1099,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                 let min_ng = cur.g.saturating_add(params.via_cost_nm);
                 let any_beneficial = routable_layers.iter().any(|&other_l| {
                     other_l != cur.layer_idx
-                        && min_ng
-                            < scratch
-                                .best_g
-                                .get(&(cur.pos.x.0, cur.pos.y.0, other_l))
-                                .copied()
-                                .unwrap_or(u64::MAX)
+                        && can_improve(&scratch.best_g, (cur.pos.x.0, cur.pos.y.0, other_l), min_ng)
                 });
                 if any_beneficial {
                     match check_via_static_counted(
@@ -1174,7 +1122,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                         continue;
                                     }
                                     let nkey = (cur.pos.x.0, cur.pos.y.0, other_l);
-                                    if ng < scratch.best_g.get(&nkey).copied().unwrap_or(u64::MAX) {
+                                    if can_improve(&scratch.best_g, nkey, ng) {
                                         scratch.best_g.insert(nkey, ng);
                                         let nidx = scratch.nodes.len() as u32;
                                         scratch.nodes.push(SearchNode {
@@ -1184,12 +1132,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                             g: ng,
                                             dir: 8,
                                         });
-                                        scratch.open.push(HeapItem {
-                                            f: ng.saturating_add(h_fn(cur.pos)),
-                                            g: ng,
-                                            node_idx: nidx,
-                                        });
-                                        counters.pushes += 1;
+                                        scratch.push_open(
+                                            HeapItem {
+                                                f: ng.saturating_add(h_fn(cur.pos)),
+                                                g: ng,
+                                                node_idx: nidx,
+                                            },
+                                            counters,
+                                        );
                                     }
                                 }
                             }
@@ -1199,27 +1149,12 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                             // octilinear ray exits onto the SMD pad's via-clearance envelope
                             // (e.g. diagonal BGA dog-bone interstitial via sites).
                             let pad = &board.pads[pi];
-                            let via_r_ceil = (via_diam.0.max(0) + 1) / 2;
+                            let via_r_ceil = ceil_half_i64(via_diam.0);
                             let env = OctEnvelope::from_pad(pad, Nm(via_r_ceil));
-                            let cx = cur.pos.x.0;
-                            let cy = cur.pos.y.0;
-                            let d_ne = ((env.u_max - (cx + cy)).max(0) + 1) / 2;
-                            let d_sw = (((cx + cy) - env.u_min).max(0) + 1) / 2;
-                            let d_se = ((env.v_max - (cx - cy)).max(0) + 1) / 2;
-                            let d_nw = (((cx - cy) - env.v_min).max(0) + 1) / 2;
-                            let mut via_escape_points = [
-                                Point::nm(env.x_max, cy),
-                                Point::nm(env.x_min, cy),
-                                Point::nm(cx, env.y_max),
-                                Point::nm(cx, env.y_min),
-                                Point::nm(cx + d_ne, cy + d_ne),
-                                Point::nm(cx - d_sw, cy - d_sw),
-                                Point::nm(cx + d_se, cy - d_se),
-                                Point::nm(cx - d_nw, cy + d_nw),
-                            ];
+                            let mut via_escape_points = via_in_pad_escape_points(cur.pos, &env);
                             via_escape_points.sort_unstable_by_key(|p| (p.x.0, p.y.0));
                             for vp in via_escape_points {
-                                if vp == cur.pos || !is_octilinear(cur.pos, vp) {
+                                if vp == cur.pos {
                                     continue;
                                 }
                                 let d = dir_of(cur.pos, vp);
@@ -1236,7 +1171,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                 );
                                 let g_lb = cur.g.saturating_add(base_cost);
                                 let vkey = (vp.x.0, vp.y.0, cur.layer_idx);
-                                if g_lb >= scratch.best_g.get(&vkey).copied().unwrap_or(u64::MAX) {
+                                if !can_improve(&scratch.best_g, vkey, g_lb) {
                                     continue;
                                 }
                                 let seg = Segment::new(cur.pos, vp);
@@ -1253,7 +1188,7 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                         dynamic_hook.eval_segment(seg, active_w, cur.layer_idx, net)
                                 {
                                     let ng = g_lb.saturating_add(extra_cost_nm);
-                                    if ng < scratch.best_g.get(&vkey).copied().unwrap_or(u64::MAX) {
+                                    if can_improve(&scratch.best_g, vkey, ng) {
                                         scratch.best_g.insert(vkey, ng);
                                         let nidx = scratch.nodes.len() as u32;
                                         scratch.nodes.push(SearchNode {
@@ -1263,12 +1198,14 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
                                             g: ng,
                                             dir: d,
                                         });
-                                        scratch.open.push(HeapItem {
-                                            f: ng.saturating_add(h_fn(vp)),
-                                            g: ng,
-                                            node_idx: nidx,
-                                        });
-                                        counters.pushes += 1;
+                                        scratch.push_open(
+                                            HeapItem {
+                                                f: ng.saturating_add(h_fn(vp)),
+                                                g: ng,
+                                                node_idx: nidx,
+                                            },
+                                            counters,
+                                        );
                                     }
                                 }
                             }
@@ -1307,14 +1244,8 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
     for pair in chain.windows(2) {
         let (p0, l0) = pair[0];
         let (_, l1) = pair[1];
-        if l0 != l1 {
-            let is_free_tht = tht_layers.get(&(p0.x.0, p0.y.0)).is_some_and(|ls| {
-                ls.contains(board.layers[l0 as usize].id)
-                    && ls.contains(board.layers[l1 as usize].id)
-            });
-            if !is_free_tht {
-                vias.push(p0);
-            }
+        if l0 != l1 && !tht_layers.contains_key(&(p0.x.0, p0.y.0)) {
+            vias.push(p0);
         }
     }
 
@@ -1325,6 +1256,89 @@ pub fn run_hybrid_c2_astar<H: DynamicCostHook>(
         vias,
         total_cost_nm,
     })
+}
+
+#[inline]
+fn steiner_step_for_dist(dist_to_dst: f64, params: &AstarParams) -> i64 {
+    if dist_to_dst < LOCAL_STEP_THRESHOLD_NM {
+        params.local_steiner_pitch_nm
+    } else {
+        params.steiner_pitch_nm
+    }
+}
+
+fn emit_steiner_candidates(
+    cur_pos: Point,
+    layer_idx: u8,
+    local_step: i64,
+    out: &mut Vec<(Point, u8, u8)>,
+) {
+    let next_pos_grid = |v: i64, s: i64| -> i64 { (v.div_euclid(s) + 1) * s };
+    let prev_pos_grid = |v: i64, s: i64| -> i64 { (v - 1).div_euclid(s) * s };
+
+    for (di, &(dx, dy)) in DIRS8.iter().enumerate() {
+        let next_p = if dx != 0 && dy == 0 {
+            let tx = if dx == 1 {
+                next_pos_grid(cur_pos.x.0, local_step)
+            } else {
+                prev_pos_grid(cur_pos.x.0, local_step)
+            };
+            Point::nm(tx, cur_pos.y.0)
+        } else if dx == 0 && dy != 0 {
+            let ty = if dy == 1 {
+                next_pos_grid(cur_pos.y.0, local_step)
+            } else {
+                prev_pos_grid(cur_pos.y.0, local_step)
+            };
+            Point::nm(cur_pos.x.0, ty)
+        } else {
+            // Only emit 45° diagonal Steiner steps to exact lattice intersections
+            // (when cur_pos is already on the lattice, or when step_x == step_y) so
+            // off-lattice walkaround/pad nodes merge cleanly onto the lattice instead of
+            // spawning shifted off-lattice sub-grids.
+            let on_x = cur_pos.x.0.rem_euclid(local_step) == 0;
+            let on_y = cur_pos.y.0.rem_euclid(local_step) == 0;
+            if on_x && on_y {
+                Point::nm(cur_pos.x.0 + dx * local_step, cur_pos.y.0 + dy * local_step)
+            } else {
+                let step_x = if dx == 1 {
+                    next_pos_grid(cur_pos.x.0, local_step) - cur_pos.x.0
+                } else {
+                    cur_pos.x.0 - prev_pos_grid(cur_pos.x.0, local_step)
+                };
+                let step_y = if dy == 1 {
+                    next_pos_grid(cur_pos.y.0, local_step) - cur_pos.y.0
+                } else {
+                    cur_pos.y.0 - prev_pos_grid(cur_pos.y.0, local_step)
+                };
+                if step_x == step_y {
+                    Point::nm(cur_pos.x.0 + dx * step_x, cur_pos.y.0 + dy * step_y)
+                } else {
+                    continue;
+                }
+            }
+        };
+        out.push((next_p, layer_idx, di as u8));
+    }
+}
+
+fn via_in_pad_escape_points(cur_pos: Point, env: &OctEnvelope) -> [Point; 8] {
+    let cx = cur_pos.x.0;
+    let cy = cur_pos.y.0;
+    let d_ne = ceil_half_i64(env.u_max - (cx + cy));
+    let d_sw = ceil_half_i64((cx + cy) - env.u_min);
+    let d_se = ceil_half_i64(env.v_max - (cx - cy));
+    let d_nw = ceil_half_i64((cx - cy) - env.v_min);
+    [
+        Point::nm(env.x_max, cy),
+        Point::nm(env.x_min, cy),
+        Point::nm(cx, env.y_max),
+        Point::nm(cx, env.y_min),
+        Point::nm(cx + d_ne, cy + d_ne),
+        Point::nm(cx - d_sw, cy - d_sw),
+        Point::nm(cx + d_se, cy - d_se),
+        Point::nm(cx - d_nw, cy + d_nw),
+    ]
 }
 
 #[inline]
@@ -1341,11 +1355,11 @@ fn segment_base_cost(
     params: &AstarParams,
 ) -> u64 {
     let mut dist = octilinear_distance_nm(a, b);
-    if multi_layer && params.layer_bias_factor > 0.0 {
-        let is_horiz = a.y.0 == b.y.0 && a.x.0 != b.x.0;
-        let is_vert = a.x.0 == b.x.0 && a.y.0 != b.y.0;
+    if multi_layer {
+        let is_horiz = a.y.0 == b.y.0;
+        let is_vert = a.x.0 == b.x.0;
         if (prefer_horiz && is_vert) || (!prefer_horiz && is_horiz) {
-            dist *= 1.0 + params.layer_bias_factor;
+            dist *= 1.0 + params.layer_bias_factor.max(0.0);
         }
     }
     let mut cost = dist.round() as u64;
@@ -1394,7 +1408,7 @@ fn push_static_blocker_walkaround(
     out: &mut Vec<(Point, u8)>,
 ) {
     let board = static_idx.board();
-    let half_w_ceil = (width.0.max(0) + 1) / 2;
+    let half_w_ceil = ceil_half_i64(width.0);
     let edge_clr = board.rules.edge_clearance.0;
 
     match blocker {
@@ -1452,7 +1466,7 @@ fn push_static_blocker_walkaround(
         StaticBlocker::LockedTrack(ti) => {
             let lt = &static_idx.locked_tracks()[ti];
             let clr = board.effective_clearance(Some(net), Some(lt.track.net)).0;
-            let lt_hw = (lt.track.width.0.max(0) + 1) / 2;
+            let lt_hw = ceil_half_i64(lt.track.width.0);
             let env = OctEnvelope::from_segment(
                 lt.track.segment(),
                 Nm(lt_hw),
@@ -1463,7 +1477,7 @@ fn push_static_blocker_walkaround(
         StaticBlocker::LockedVia(vi) => {
             let lv = &static_idx.locked_vias()[vi];
             let clr = board.effective_clearance(Some(net), Some(lv.via.net)).0;
-            let lv_r = (lv.via.diameter.0.max(0) + 1) / 2;
+            let lv_r = ceil_half_i64(lv.via.diameter.0);
             let env = OctEnvelope::from_circle(
                 lv.via.position,
                 Nm(lv_r),
@@ -1481,6 +1495,51 @@ fn push_static_blocker_walkaround(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spatial::{CoarseBinGrid, DEFAULT_BIN_SIZE_NM};
+    use pcb_core::{Board, DesignRules, LayerId, PadShape, Polygon, RouteSeed, Track, Via};
+
+    fn default_params() -> AstarParams {
+        AstarParams {
+            steiner_pitch_nm: 2_000_000,
+            local_steiner_pitch_nm: 500_000,
+            via_cost_nm: 2_250_000,
+            bend_cost_nm: 50_000,
+            layer_bias_factor: 0.15,
+            heuristic_weight: 1.15,
+            max_pops: 20_000,
+        }
+    }
+
+    fn two_layer_board() -> (Board, NetId, NetId) {
+        let mut b =
+            Board::builder("astar_unit", Rect::from_mm(0.0, 0.0, 40.0, 40.0)).rules(DesignRules {
+                clearance: Nm(150_000),
+                trace_width: Nm(200_000),
+                via_diameter: Nm(600_000),
+                via_drill: Nm(300_000),
+                edge_clearance: Nm(250_000),
+                ..DesignRules::default()
+            });
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        (b.build(), n1, n2)
+    }
+
+    fn three_layer_board() -> (Board, NetId, NetId) {
+        let mut b = Board::builder("astar_3l", Rect::from_mm(0.0, 0.0, 40.0, 40.0))
+            .layers(3)
+            .rules(DesignRules {
+                clearance: Nm(150_000),
+                trace_width: Nm(200_000),
+                via_diameter: Nm(600_000),
+                via_drill: Nm(300_000),
+                edge_clearance: Nm(250_000),
+                ..DesignRules::default()
+            });
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        (b.build(), n1, n2)
+    }
 
     #[test]
     fn heap_item_deterministic_tie_breaking_min_f_max_g_min_node_idx() {
@@ -1585,5 +1644,1348 @@ mod tests {
             scratch.heap_bytes() > 0,
             "soft shrink retains reusable capacity"
         );
+    }
+
+    #[test]
+    fn helpers_ceil_half_can_improve_weighted_heuristic_and_dir_of() {
+        assert_eq!(ceil_half_i64(-5), 0);
+        assert_eq!(ceil_half_i64(0), 0);
+        assert_eq!(ceil_half_i64(1), 1);
+        assert_eq!(ceil_half_i64(2), 1);
+        assert_eq!(ceil_half_i64(3), 2);
+        assert_eq!(ceil_half_i64(101), 51);
+
+        let mut best_g: FxHashMap<StateKey, u64> = FxHashMap::default();
+        let k = (10, 20, 0);
+        assert!(can_improve(&best_g, k, 500));
+        best_g.insert(k, 500);
+        assert!(can_improve(&best_g, k, 499));
+        assert!(!can_improve(&best_g, k, 500));
+        assert!(!can_improve(&best_g, k, 501));
+
+        assert_eq!(weighted_heuristic(1_000.0, 2.5), 2_500);
+        assert_eq!(weighted_heuristic(1_000.0, 0.0), 0);
+
+        let origin = Point::nm(100, 200);
+        for (i, &(dx, dy)) in DIRS8.iter().enumerate() {
+            let dst = Point::nm(origin.x.0 + dx * 50, origin.y.0 + dy * 50);
+            assert_eq!(dir_of(origin, dst), i as u8);
+        }
+        assert_eq!(dir_of(origin, origin), 8);
+    }
+
+    #[test]
+    fn segment_base_cost_bias_power_and_bend_boundaries() {
+        let mut params = default_params();
+        params.layer_bias_factor = 0.25;
+        params.bend_cost_nm = 75_000;
+
+        let a = Point::nm(1_000_000, 1_000_000);
+        let h_dst = Point::nm(2_000_000, 1_000_000);
+        let v_dst = Point::nm(1_000_000, 2_000_000);
+        let d_dst = Point::nm(2_000_000, 2_000_000);
+
+        // Single-layer: no layer bias regardless of prefer_horiz.
+        assert_eq!(
+            segment_base_cost(a, v_dst, 0, 8, 2, false, true, false, &params),
+            1_000_000
+        );
+        assert_eq!(
+            segment_base_cost(a, h_dst, 0, 8, 0, false, false, false, &params),
+            1_000_000
+        );
+
+        // Multi-layer with prefer_horiz=true: vertical gets +25%, horizontal & diagonal get 0%.
+        assert_eq!(
+            segment_base_cost(a, h_dst, 0, 8, 0, true, true, false, &params),
+            1_000_000
+        );
+        assert_eq!(
+            segment_base_cost(a, v_dst, 0, 8, 2, true, true, false, &params),
+            1_250_000
+        );
+        let diag_len = octilinear_distance_nm(a, d_dst).round() as u64;
+        assert_eq!(
+            segment_base_cost(a, d_dst, 0, 8, 4, true, true, false, &params),
+            diag_len
+        );
+
+        // Multi-layer with prefer_horiz=false: horizontal gets +25%, vertical & diagonal get 0%.
+        assert_eq!(
+            segment_base_cost(a, h_dst, 1, 8, 0, true, false, false, &params),
+            1_250_000
+        );
+        assert_eq!(
+            segment_base_cost(a, v_dst, 1, 8, 2, true, false, false, &params),
+            1_000_000
+        );
+        assert_eq!(
+            segment_base_cost(a, d_dst, 1, 8, 4, true, false, false, &params),
+            diag_len
+        );
+
+        // Power layer applies 3x multiplier.
+        assert_eq!(
+            segment_base_cost(a, h_dst, 0, 8, 0, true, true, true, &params),
+            3_000_000
+        );
+
+        // Bend cost: prev_dir == 8 (root/via) -> no bend; same dir -> no bend; diff dir -> +bend.
+        assert_eq!(
+            segment_base_cost(a, h_dst, 0, 8, 0, false, true, false, &params),
+            1_000_000
+        );
+        assert_eq!(
+            segment_base_cost(a, h_dst, 0, 0, 0, false, true, false, &params),
+            1_000_000
+        );
+        assert_eq!(
+            segment_base_cost(a, h_dst, 0, 2, 0, false, true, false, &params),
+            1_075_000
+        );
+    }
+
+    #[test]
+    fn steiner_step_and_candidate_emission_exact_lattice_behavior() {
+        let params = default_params();
+        assert_eq!(
+            steiner_step_for_dist(LOCAL_STEP_THRESHOLD_NM - 1.0, &params),
+            params.local_steiner_pitch_nm
+        );
+        assert_eq!(
+            steiner_step_for_dist(LOCAL_STEP_THRESHOLD_NM, &params),
+            params.steiner_pitch_nm
+        );
+        assert_eq!(
+            steiner_step_for_dist(LOCAL_STEP_THRESHOLD_NM + 1.0, &params),
+            params.steiner_pitch_nm
+        );
+
+        let step = 500_000;
+
+        // 1. On-lattice point emits all 8 lattice neighbors with exact direction indices.
+        let mut out = Vec::new();
+        emit_steiner_candidates(Point::nm(1_000_000, 1_500_000), 1, step, &mut out);
+        assert_eq!(out.len(), 8);
+        for (di, &(dx, dy)) in DIRS8.iter().enumerate() {
+            let expected = (
+                Point::nm(1_000_000 + dx * step, 1_500_000 + dy * step),
+                1u8,
+                di as u8,
+            );
+            assert!(
+                out.contains(&expected),
+                "missing on-lattice neighbor {expected:?} in {out:?}"
+            );
+        }
+
+        // 2. Off-lattice point with step_x == step_y along NE/SW: (1.1mm, 1.1mm) on 0.5mm grid.
+        out.clear();
+        let p_off1 = Point::nm(1_100_000, 1_100_000);
+        emit_steiner_candidates(p_off1, 0, step, &mut out);
+        assert_eq!(out.len(), 6);
+        for dst in [
+            Point::nm(1_500_000, 1_100_000), // E
+            Point::nm(1_000_000, 1_100_000), // W
+            Point::nm(1_100_000, 1_500_000), // N
+            Point::nm(1_100_000, 1_000_000), // S
+            Point::nm(1_500_000, 1_500_000), // NE
+            Point::nm(1_000_000, 1_000_000), // SW
+        ] {
+            assert!(out.contains(&(dst, 0, dir_of(p_off1, dst))));
+        }
+
+        // 3. Off-lattice point with step_x == step_y along SE/NW: (1.1mm, 1.4mm) on 0.5mm grid.
+        out.clear();
+        let p_off2 = Point::nm(1_100_000, 1_400_000);
+        emit_steiner_candidates(p_off2, 0, step, &mut out);
+        assert_eq!(out.len(), 6);
+        for dst in [
+            Point::nm(1_500_000, 1_000_000), // SE
+            Point::nm(1_000_000, 1_500_000), // NW
+        ] {
+            assert!(out.contains(&(dst, 0, dir_of(p_off2, dst))));
+        }
+
+        // 4. Half-on-lattice (both on_x && !on_y and !on_x && on_y): only 4 cardinal steps.
+        out.clear();
+        emit_steiner_candidates(Point::nm(1_000_000, 1_200_000), 0, step, &mut out);
+        assert_eq!(out.len(), 4);
+        out.clear();
+        emit_steiner_candidates(Point::nm(1_200_000, 1_000_000), 0, step, &mut out);
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn via_in_pad_escape_points_exact_eight_rays() {
+        let cur = Point::nm(1_000_000, 2_500_000);
+        let env = OctEnvelope {
+            x_min: 600_000,
+            x_max: 1_700_000,
+            y_min: 1_900_000,
+            y_max: 3_300_000,
+            u_min: 2_800_000, // cx+cy = 3_500_000 -> d_sw = ceil(700_000/2) = 350_000
+            u_max: 4_400_001, // d_ne = ceil(900_001/2) = 450_001
+            v_min: -2_200_001, // cx-cy = -1_500_000 -> d_nw = ceil(700_001/2) = 350_001
+            v_max: -700_000,  // d_se = ceil(800_000/2) = 400_000
+        };
+        let pts = via_in_pad_escape_points(cur, &env);
+        assert_eq!(
+            pts,
+            [
+                Point::nm(1_700_000, 2_500_000),
+                Point::nm(600_000, 2_500_000),
+                Point::nm(1_000_000, 3_300_000),
+                Point::nm(1_000_000, 1_900_000),
+                Point::nm(1_450_001, 2_950_001),
+                Point::nm(650_000, 2_150_000),
+                Point::nm(1_400_000, 2_100_000),
+                Point::nm(649_999, 2_850_001),
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_dynamic_evaluator_tracks_vias_boundaries_and_counters() {
+        let (board, n1, n2) = two_layer_board();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut dyn_idx =
+            CoarseBinGrid::new(board.outline, board.layers.len(), DEFAULT_BIN_SIZE_NM);
+
+        // 1. Empty index -> Allow, 0 candidates.
+        {
+            let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let res = eval.eval_segment(
+                Segment::new(Point::mm(2.0, 2.0), Point::mm(8.0, 2.0)),
+                Nm(200_000),
+                0,
+                n1,
+            );
+            assert_eq!(res, DynamicEval::Allow { extra_cost_nm: 0 });
+            let res_v = eval.eval_via(Point::mm(5.0, 5.0), Nm(600_000), Nm(300_000), 0, 1, n1);
+            assert_eq!(res_v, DynamicEval::Allow { extra_cost_nm: 0 });
+            assert_eq!(eval.dyn_candidates, 0);
+            assert_eq!(eval.dist_calls, 0);
+        }
+
+        // 2. Dynamic tracks only (0 vias): same-net allowed, foreign boundary exact, 2-blocker short-circuit.
+        let same_t = dyn_idx.insert_track(
+            Segment::new(Point::mm(2.0, 2.0), Point::mm(8.0, 2.0)),
+            Nm(200_000),
+            0,
+            n1,
+        );
+        {
+            let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let res = eval.eval_segment(
+                Segment::new(Point::mm(2.0, 2.0), Point::mm(8.0, 2.0)),
+                Nm(200_000),
+                0,
+                n1,
+            );
+            assert_eq!(res, DynamicEval::Allow { extra_cost_nm: 0 });
+            assert_eq!(eval.dyn_candidates, 1);
+            assert_eq!(eval.dist_calls, 0);
+        }
+        assert!(dyn_idx.remove_track(same_t));
+
+        // Foreign track at y = 2.0mm, width = 300_000 (hw = 150_000).
+        // Query width = 200_000 (hw = 100_000), clr = 150_000 -> required center dist = 400_000.
+        let t1 = dyn_idx.insert_track(
+            Segment::new(
+                Point::nm(2_000_000, 2_000_000),
+                Point::nm(8_000_000, 2_000_000),
+            ),
+            Nm(300_000),
+            0,
+            n2,
+        );
+        {
+            let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            // Exact clearance boundary (400_000 nm): Allowed!
+            assert_eq!(
+                eval.eval_segment(
+                    Segment::new(
+                        Point::nm(2_000_000, 2_400_000),
+                        Point::nm(8_000_000, 2_400_000)
+                    ),
+                    Nm(200_000),
+                    0,
+                    n1,
+                ),
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            );
+            assert_eq!(eval.dyn_candidates, 1);
+            assert_eq!(eval.dist_calls, 1);
+
+            // 1 nm inside clearance (399_999 nm): Blocked with exact envelope!
+            let res = eval.eval_segment(
+                Segment::new(
+                    Point::nm(2_000_000, 2_399_999),
+                    Point::nm(8_000_000, 2_399_999),
+                ),
+                Nm(200_000),
+                0,
+                n1,
+            );
+            assert!(matches!(res, DynamicEval::Block(Some(_))));
+            assert_eq!(eval.dyn_candidates, 2);
+            assert_eq!(eval.dist_calls, 2);
+
+            // Via vs foreign track boundary: via_r = 300_000, track_hw = 150_000, clr = 150_000 -> req = 600_000.
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(5_000_000, 2_600_000),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    1,
+                    n1
+                ),
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            );
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(5_000_000, 2_599_999),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    1,
+                    n1
+                ),
+                DynamicEval::Block(None)
+            );
+            assert_eq!(eval.dyn_candidates, 4);
+            assert_eq!(eval.dist_calls, 4);
+        }
+
+        // Two overlapping foreign tracks: second track skipped once blocked_env is set.
+        let t2 = dyn_idx.insert_track(
+            Segment::new(
+                Point::nm(2_000_000, 2_050_000),
+                Point::nm(8_000_000, 2_050_000),
+            ),
+            Nm(300_000),
+            0,
+            n2,
+        );
+        {
+            let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            assert!(matches!(
+                eval.eval_segment(
+                    Segment::new(
+                        Point::nm(2_000_000, 2_100_000),
+                        Point::nm(8_000_000, 2_100_000)
+                    ),
+                    Nm(200_000),
+                    0,
+                    n1,
+                ),
+                DynamicEval::Block(Some(_))
+            ));
+            assert_eq!(eval.dyn_candidates, 2);
+            assert_eq!(eval.dist_calls, 1);
+
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(5_000_000, 2_100_000),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    1,
+                    n1
+                ),
+                DynamicEval::Block(None)
+            );
+            assert_eq!(eval.dyn_candidates, 4);
+            assert_eq!(eval.dist_calls, 2);
+        }
+        assert!(dyn_idx.remove_track(t1));
+        assert!(dyn_idx.remove_track(t2));
+
+        // 3. Dynamic vias only (0 tracks): same-net, non-spanning, drill-overlap, foreign clearance, 2-blocker.
+        let same_v = dyn_idx.insert_via(
+            Point::nm(10_000_000, 10_000_000),
+            Nm(600_000),
+            Nm(300_000),
+            0,
+            1,
+            n1,
+        );
+        {
+            let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            // Same-net via ignored by eval_segment.
+            assert_eq!(
+                eval.eval_segment(
+                    Segment::new(
+                        Point::nm(9_000_000, 10_000_000),
+                        Point::nm(11_000_000, 10_000_000)
+                    ),
+                    Nm(200_000),
+                    0,
+                    n1,
+                ),
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            );
+            assert_eq!(eval.dyn_candidates, 1);
+            assert_eq!(eval.dist_calls, 0);
+
+            // Same-net via drill-overlap boundary: drill_r + drill_r = 150_000 + 150_000 = 300_000.
+            // At 300_000 (copper overlaps, drills touch): ALLOWED for same-net!
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(10_300_000, 10_000_000),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    1,
+                    n1
+                ),
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            );
+            // At 299_999 (drills overlap): BLOCKED even for same-net!
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(10_299_999, 10_000_000),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    1,
+                    n1
+                ),
+                DynamicEval::Block(None)
+            );
+            assert_eq!(eval.dyn_candidates, 3);
+            assert_eq!(eval.dist_calls, 2);
+        }
+        assert!(dyn_idx.remove_via(same_v));
+
+        // Foreign blind via on layer 1..=1 only: non-spanning for layer 0 segment & layer 0..=0 via!
+        let blind_v = dyn_idx.insert_via(
+            Point::nm(10_000_000, 10_000_000),
+            Nm(600_000),
+            Nm(300_000),
+            1,
+            1,
+            n2,
+        );
+        {
+            let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            assert_eq!(
+                eval.eval_segment(
+                    Segment::new(
+                        Point::nm(9_000_000, 10_000_000),
+                        Point::nm(11_000_000, 10_000_000)
+                    ),
+                    Nm(200_000),
+                    0,
+                    n1,
+                ),
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            );
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(10_000_000, 10_000_000),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    0,
+                    n1
+                ),
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            );
+            assert_eq!(eval.dyn_candidates, 2);
+            assert_eq!(eval.dist_calls, 0);
+
+            // On layer 1: segment vs foreign via exact boundary:
+            // seg hw = 100_000, via_r = 300_000, clr = 150_000 -> req = 550_000.
+            assert_eq!(
+                eval.eval_segment(
+                    Segment::new(
+                        Point::nm(9_000_000, 10_550_000),
+                        Point::nm(11_000_000, 10_550_000)
+                    ),
+                    Nm(200_000),
+                    1,
+                    n1,
+                ),
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            );
+            assert!(matches!(
+                eval.eval_segment(
+                    Segment::new(
+                        Point::nm(9_000_000, 10_549_999),
+                        Point::nm(11_000_000, 10_549_999)
+                    ),
+                    Nm(200_000),
+                    1,
+                    n1,
+                ),
+                DynamicEval::Block(Some(_))
+            ));
+
+            // Foreign via vs via clearance boundary: via_r + dv_r + clr = 300_000 + 300_000 + 150_000 = 750_000.
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(10_750_000, 10_000_000),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    1,
+                    n1
+                ),
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            );
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(10_749_999, 10_000_000),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    1,
+                    n1
+                ),
+                DynamicEval::Block(None)
+            );
+            assert_eq!(eval.dyn_candidates, 6);
+            assert_eq!(eval.dist_calls, 4);
+        }
+
+        // Second overlapping foreign via on layer 1..=1: verify blocked short-circuit.
+        let blind_v2 = dyn_idx.insert_via(
+            Point::nm(10_050_000, 10_000_000),
+            Nm(600_000),
+            Nm(300_000),
+            1,
+            1,
+            n2,
+        );
+        {
+            let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            assert!(matches!(
+                eval.eval_segment(
+                    Segment::new(
+                        Point::nm(9_000_000, 10_000_000),
+                        Point::nm(11_000_000, 10_000_000)
+                    ),
+                    Nm(200_000),
+                    1,
+                    n1,
+                ),
+                DynamicEval::Block(Some(_))
+            ));
+            assert_eq!(eval.dyn_candidates, 2);
+            assert_eq!(eval.dist_calls, 1);
+
+            assert_eq!(
+                eval.eval_via(
+                    Point::nm(10_000_000, 10_000_000),
+                    Nm(600_000),
+                    Nm(300_000),
+                    0,
+                    1,
+                    n1
+                ),
+                DynamicEval::Block(None)
+            );
+            assert_eq!(eval.dyn_candidates, 4);
+            assert_eq!(eval.dist_calls, 2);
+        }
+        assert!(dyn_idx.remove_via(blind_v));
+        assert!(dyn_idx.remove_via(blind_v2));
+    }
+
+    #[test]
+    fn walkaround_push_helpers_cover_all_blocker_types_and_deduplicate() {
+        let mut b = Board::builder("walkaround_unit", Rect::from_mm(0.0, 0.0, 30.0, 30.0))
+            .outline_polygon(Polygon::new(vec![
+                Point::mm(0.0, 0.0),
+                Point::mm(30.0, 0.0),
+                Point::mm(30.0, 30.0),
+                Point::mm(0.0, 30.0),
+            ]));
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n2),
+        );
+        b.add_keepout(
+            "KO_RECT",
+            Rect::from_mm(8.0, 8.0, 10.0, 10.0),
+            LayerSet::All,
+        );
+        b.add_polygon_keepout(
+            "KO_CONVEX",
+            Polygon::new(vec![
+                Point::mm(12.0, 8.0),
+                Point::mm(14.0, 8.0),
+                Point::mm(13.0, 10.0),
+            ]),
+            LayerSet::All,
+        );
+        b.add_polygon_keepout(
+            "KO_CONCAVE",
+            Polygon::new(vec![
+                Point::mm(16.0, 8.0),
+                Point::mm(20.0, 8.0),
+                Point::mm(20.0, 12.0),
+                Point::mm(18.0, 12.0),
+                Point::mm(18.0, 10.0),
+                Point::mm(16.0, 10.0),
+            ]),
+            LayerSet::All,
+        );
+        b.add_cutout(Polygon::new(vec![
+            Point::mm(8.0, 14.0),
+            Point::mm(10.0, 14.0),
+            Point::mm(10.0, 16.0),
+            Point::mm(8.0, 16.0),
+        ]));
+        b.add_cutout(Polygon::new(vec![
+            Point::mm(12.0, 14.0),
+            Point::mm(16.0, 14.0),
+            Point::mm(16.0, 18.0),
+            Point::mm(14.0, 18.0),
+            Point::mm(14.0, 16.0),
+            Point::mm(12.0, 16.0),
+        ]));
+        let board = b.build();
+        let seed = RouteSeed {
+            locked_tracks: vec![Track {
+                start: Point::mm(5.0, 20.0),
+                end: Point::mm(10.0, 20.0),
+                width: Nm(201_001),
+                layer: LayerId::TOP,
+                net: n2,
+            }],
+            locked_vias: vec![Via {
+                position: Point::mm(15.0, 20.0),
+                diameter: Nm(601_001),
+                drill: Nm(300_000),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+                net: n2,
+            }],
+            ..RouteSeed::default()
+        };
+        let static_idx = StaticIndex::build(&board, &seed).unwrap();
+
+        let env = OctEnvelope::from_rect(Rect::from_mm(1.0, 1.0, 2.0, 2.0), Nm(100_000));
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        push_envelope_walkaround(&env, 0, &mut seen, &mut out);
+        let first_len = out.len();
+        assert!(first_len > 0);
+        // Pushing the same envelope again must deduplicate.
+        push_envelope_walkaround(&env, 0, &mut seen, &mut out);
+        assert_eq!(out.len(), first_len);
+
+        for blocker in [
+            StaticBlocker::Pad(0),
+            StaticBlocker::Keepout(0),
+            StaticBlocker::Keepout(1),
+            StaticBlocker::Keepout(2),
+            StaticBlocker::Cutout(0),
+            StaticBlocker::Cutout(1),
+            StaticBlocker::BoardEdge,
+            StaticBlocker::LockedTrack(0),
+            StaticBlocker::LockedVia(0),
+        ] {
+            let mut s = FxHashSet::default();
+            let mut pts = Vec::new();
+            push_static_blocker_walkaround(
+                &static_idx,
+                blocker,
+                Nm(201_001),
+                n1,
+                0,
+                &mut s,
+                &mut pts,
+            );
+            assert!(
+                !pts.is_empty(),
+                "expected walkaround points for {blocker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn astar_no_endpoints_pop_cap_single_layer_and_three_layer_bias() {
+        let (board, n1, _) = three_layer_board();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let rails = EscapeRails::build(&board);
+        let mut scratch = AstarScratch::new();
+        let mut dyn_idx =
+            CoarseBinGrid::new(board.outline, board.layers.len(), DEFAULT_BIN_SIZE_NM);
+        let mut params = default_params();
+        params.layer_bias_factor = 0.25;
+        let power_mask = [false, false, false];
+        let mut counters = AstarCounters::default();
+
+        let src = AstarEndpoint {
+            pos: Point::nm(2_000_000, 2_000_000),
+            layer_idx: 0,
+            tag: 7,
+        };
+        let dst = AstarEndpoint {
+            pos: Point::nm(2_000_000, 7_000_000),
+            layer_idx: 0,
+            tag: 11,
+        };
+
+        // 1. Empty sources or empty targets -> NoEndpoints.
+        {
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            assert_eq!(
+                run_hybrid_c2_astar(
+                    &static_idx,
+                    &rails,
+                    &mut scratch,
+                    &mut hook,
+                    n1,
+                    Nm(200_000),
+                    &[0, 1, 2],
+                    &power_mask,
+                    &[],
+                    &[dst],
+                    &params,
+                    &mut counters,
+                ),
+                Err(AstarFailReason::NoEndpoints)
+            );
+            assert_eq!(
+                run_hybrid_c2_astar(
+                    &static_idx,
+                    &rails,
+                    &mut scratch,
+                    &mut hook,
+                    n1,
+                    Nm(200_000),
+                    &[0, 1, 2],
+                    &power_mask,
+                    &[src],
+                    &[],
+                    &params,
+                    &mut counters,
+                ),
+                Err(AstarFailReason::NoEndpoints)
+            );
+        }
+
+        // 2. Single routable layer: vertical segment has NO layer bias (cost == 5_000_000) and
+        //    direct octilinear target completes in 2 pops with non-lattice endpoint!
+        {
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let mut c = AstarCounters::default();
+            let mut p2 = params;
+            p2.max_pops = 2;
+            let dst_non_lattice = AstarEndpoint {
+                pos: Point::nm(2_000_000, 7_123_000),
+                layer_idx: 0,
+                tag: 11,
+            };
+            let path = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0],
+                &power_mask,
+                &[src],
+                &[dst_non_lattice],
+                &p2,
+                &mut c,
+            )
+            .unwrap();
+            assert_eq!(path.total_cost_nm, 5_123_000);
+            assert_eq!(c.pops, 2);
+            assert!(c.pushes >= 2);
+        }
+
+        // 3. Three routable layers [0, 1, 2]:
+        //    rank 0 (layer 0) prefers horiz -> vertical costs 1.25x
+        //    rank 1 (layer 1) prefers vert  -> horizontal costs 1.25x
+        //    rank 2 (layer 2) prefers horiz -> vertical costs 1.25x
+        for (layer_idx, start, end, expected_cost) in [
+            (
+                0u8,
+                Point::nm(2_000_000, 2_000_000),
+                Point::nm(2_000_000, 4_000_000),
+                2_500_000u64,
+            ),
+            (
+                1u8,
+                Point::nm(2_000_000, 2_000_000),
+                Point::nm(4_000_000, 2_000_000),
+                2_500_000u64,
+            ),
+            (
+                2u8,
+                Point::nm(2_000_000, 2_000_000),
+                Point::nm(2_000_000, 4_000_000),
+                2_500_000u64,
+            ),
+        ] {
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let mut c = AstarCounters::default();
+            let s = AstarEndpoint {
+                pos: start,
+                layer_idx,
+                tag: 0,
+            };
+            let t = AstarEndpoint {
+                pos: end,
+                layer_idx,
+                tag: 1,
+            };
+            let path = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0, 1, 2],
+                &power_mask,
+                &[s],
+                &[t],
+                &params,
+                &mut c,
+            )
+            .unwrap();
+            assert_eq!(
+                path.total_cost_nm, expected_cost,
+                "layer {layer_idx} bias mismatch"
+            );
+        }
+
+        // 4. Same-layer 2-segment dogleg completes in exactly 2 pops (kills t.layer_idx == cur.layer_idx).
+        {
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let mut c = AstarCounters::default();
+            let mut p2 = params;
+            p2.max_pops = 2;
+            let s = AstarEndpoint {
+                pos: Point::nm(2_000_000, 2_000_000),
+                layer_idx: 0,
+                tag: 0,
+            };
+            let t = AstarEndpoint {
+                pos: Point::nm(3_500_000, 2_300_000),
+                layer_idx: 0,
+                tag: 1,
+            };
+            let path = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0],
+                &power_mask,
+                &[s],
+                &[t],
+                &p2,
+                &mut c,
+            )
+            .unwrap();
+            assert_eq!(path.chain.len(), 3);
+            assert_eq!(c.pops, 2);
+            assert!(c.pushes >= 2);
+        }
+
+        // 5. PopCap returns Err(PopCap) when max_pops == 1 and target != source.
+        {
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let mut c = AstarCounters::default();
+            let mut p1 = params;
+            p1.max_pops = 1;
+            let res = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0],
+                &power_mask,
+                &[src],
+                &[dst],
+                &p1,
+                &mut c,
+            );
+            assert_eq!(res, Err(AstarFailReason::PopCap));
+            assert_eq!(c.pops, 1);
+        }
+    }
+
+    #[test]
+    fn astar_walkaround_cross_layer_dogleg_tht_and_via_in_pad_paths() {
+        // 1. Static foreign pad blocking direct path forces BOTH dogleg and octilinear walkaround
+        //    (pads do not emit corridor rails, and steiner_pitch=50mm disables lattice detours).
+        {
+            let mut b = Board::builder("walkaround_astar", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+                .rules(DesignRules {
+                    clearance: Nm(150_000),
+                    trace_width: Nm(200_000),
+                    via_diameter: Nm(600_000),
+                    via_drill: Nm(300_000),
+                    edge_clearance: Nm(250_000),
+                    ..DesignRules::default()
+                });
+            let n1 = b.add_net("N1");
+            let n2 = b.add_net("N2");
+            b.add_smd_rect_pad(
+                "BLK_PAD",
+                Point::mm(10.0, 10.0),
+                Nm::from_mm(4.0),
+                Nm::from_mm(4.0),
+                LayerId::TOP,
+                Some(n2),
+            );
+            let board = b.build();
+            let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            let rails = EscapeRails::build(&board);
+            let mut scratch = AstarScratch::new();
+            let mut dyn_idx =
+                CoarseBinGrid::new(board.outline, board.layers.len(), DEFAULT_BIN_SIZE_NM);
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let mut params = default_params();
+            params.steiner_pitch_nm = 50_000_000;
+            params.local_steiner_pitch_nm = 50_000_000;
+
+            // 1a. Dogleg walkaround: (4, 10) -> (16, 10) around pad at (10, 10).
+            //     Hugging pad costs < 16mm; detouring to board edge costs > 25mm.
+            let mut c = AstarCounters::default();
+            let path = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0],
+                &[false, false],
+                &[AstarEndpoint {
+                    pos: Point::mm(4.0, 10.0),
+                    layer_idx: 0,
+                    tag: 0,
+                }],
+                &[AstarEndpoint {
+                    pos: Point::mm(16.0, 10.0),
+                    layer_idx: 0,
+                    tag: 1,
+                }],
+                &params,
+                &mut c,
+            )
+            .unwrap();
+            assert!(
+                path.total_cost_nm < 16_000_000,
+                "expected pad-hugging dogleg walkaround, got cost {}",
+                path.total_cost_nm
+            );
+
+            // 1b. Octilinear walkaround: source aligned with a corner's exact `x`,
+            //     so with max_pops = 1 the vertical segment to that corner MUST be pushed
+            //     by the octilinear walkaround branch!
+            let pad_env =
+                OctEnvelope::from_pad(&board.pads[0], Nm(ceil_half_i64(200_000) + 150_000));
+            let oct_corner = pad_env
+                .unique_corners()
+                .into_iter()
+                .find(|p| p.x.0 == pad_env.x_min && p.y.0 < 10_000_000)
+                .expect("expected bottom-left corner on pad_env.x_min");
+            let mut c2 = AstarCounters::default();
+            let mut p_two = params;
+            p_two.max_pops = 2;
+            let _ = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0],
+                &[false, false],
+                &[AstarEndpoint {
+                    pos: Point::nm(oct_corner.x.0, 7_000_000),
+                    layer_idx: 0,
+                    tag: 0,
+                }],
+                &[AstarEndpoint {
+                    pos: Point::nm(pad_env.x_max, 13_000_000),
+                    layer_idx: 0,
+                    tag: 1,
+                }],
+                &p_two,
+                &mut c2,
+            );
+            assert!(
+                scratch
+                    .best_g
+                    .contains_key(&(oct_corner.x.0, oct_corner.y.0, 0)),
+                "expected octilinear walkaround to push {oct_corner:?}"
+            );
+        }
+
+        // 2. Cross-layer dogleg where one mid->tp segment is blocked on target layer:
+        //    blocked mid must NOT be pushed onto `open`.
+        {
+            let mut b = Board::builder("cross_layer_dogleg", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+            let n1 = b.add_net("N1");
+            let n2 = b.add_net("N2");
+            // Block ALL dogleg mid->tp legs on layer 1 (BOTTOM) by placing a foreign pad on (6, 4) -> (10, 6)
+            // and (8, 6) -> (10, 6) -> wait: block just one mid (8, 4) -> (10, 6) by placing pad at (9, 5).
+            b.add_smd_circle_pad(
+                "BLK",
+                Point::mm(9.0, 5.0),
+                Nm::from_mm(1.0),
+                LayerId::BOTTOM,
+                Some(n2),
+            );
+            let board = b.build();
+            let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            let rails = EscapeRails::build(&board);
+            let mut scratch = AstarScratch::new();
+            let mut dyn_idx =
+                CoarseBinGrid::new(board.outline, board.layers.len(), DEFAULT_BIN_SIZE_NM);
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let mut params = default_params();
+            params.steiner_pitch_nm = 50_000_000;
+            params.local_steiner_pitch_nm = 50_000_000;
+            // With max_pops = 1, only the source (4, 4, L0) is expanded.
+            // Dogleg mids from (4, 4) to (10, 6) are:
+            //   mid0 = (8, 4): (8, 4)->(10, 6) passes through (9, 5) -> BLOCKED on L1!
+            //   mid1 = (6, 6): (6, 6)->(10, 6) is CLEAR on L1!
+            // Unmutated (`&&`): only mid1 is pushed (plus via + 4 board-edge rails).
+            // Mutated (`||`): BOTH mid0 and mid1 are pushed (+1 extra push)!
+            let mut c = AstarCounters::default();
+            params.max_pops = 2;
+            let _ = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0, 1],
+                &[false, false],
+                &[AstarEndpoint {
+                    pos: Point::mm(4.0, 4.0),
+                    layer_idx: 0,
+                    tag: 0,
+                }],
+                &[AstarEndpoint {
+                    pos: Point::mm(10.0, 6.0),
+                    layer_idx: 1,
+                    tag: 1,
+                }],
+                &params,
+                &mut c,
+            );
+            assert!(
+                !scratch.best_g.contains_key(&(8_000_000, 4_000_000, 0)),
+                "blocked cross-layer dogleg mid (8, 4) should not be emitted"
+            );
+            assert!(
+                scratch.best_g.contains_key(&(6_000_000, 6_000_000, 0)),
+                "clear cross-layer dogleg mid (6, 6) should be emitted"
+            );
+        }
+
+        // 3. THT pad spanning only [TOP, INNER1] on 3-layer board must NOT allow free transition to BOTTOM.
+        {
+            let mut b =
+                Board::builder("tht_partial_span", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(3);
+            let n1 = b.add_net("N1");
+            b.add_pad(
+                "THT1",
+                Point::mm(5.0, 5.0),
+                PadShape::Circle {
+                    diameter: Nm::from_mm(1.2),
+                },
+                0,
+                LayerSet::Some(vec![LayerId::TOP, LayerId(1)]),
+                Some(n1),
+                Some(Nm::from_mm(0.6)),
+            );
+            let board = b.build();
+            let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            let rails = EscapeRails::build(&board);
+            let mut scratch = AstarScratch::new();
+            let mut dyn_idx =
+                CoarseBinGrid::new(board.outline, board.layers.len(), DEFAULT_BIN_SIZE_NM);
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let params = default_params();
+
+            // Free transition TOP -> INNER1 at THT pad: 0 vias, 0 cost!
+            let mut c = AstarCounters::default();
+            let path_free = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0, 1, 2],
+                &[false, false, false],
+                &[AstarEndpoint {
+                    pos: Point::mm(5.0, 5.0),
+                    layer_idx: 0,
+                    tag: 0,
+                }],
+                &[AstarEndpoint {
+                    pos: Point::mm(5.0, 5.0),
+                    layer_idx: 1,
+                    tag: 1,
+                }],
+                &params,
+                &mut c,
+            )
+            .unwrap();
+            assert!(path_free.vias.is_empty());
+            assert_eq!(path_free.total_cost_nm, 0);
+            assert!(c.pushes >= 2);
+
+            // Transition TOP -> BOTTOM from same THT pad MUST synthesize a via off-pad (cost >= via_cost_nm)!
+            let mut c2 = AstarCounters::default();
+            let path_via = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0, 1, 2],
+                &[false, false, false],
+                &[AstarEndpoint {
+                    pos: Point::mm(5.0, 5.0),
+                    layer_idx: 0,
+                    tag: 0,
+                }],
+                &[AstarEndpoint {
+                    pos: Point::mm(8.0, 5.0),
+                    layer_idx: 2,
+                    tag: 1,
+                }],
+                &params,
+                &mut c2,
+            )
+            .unwrap();
+            assert!(!path_via.vias.is_empty());
+            assert!(path_via.total_cost_nm >= params.via_cost_nm);
+        }
+
+        // 4. ViaInPad escape: SMD pad with allow_via_in_pad=false must step off pad before dropping via.
+        {
+            let mut b = Board::builder("via_in_pad_escape", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+                .rules(DesignRules {
+                    allow_via_in_pad: false,
+                    clearance: Nm(150_000),
+                    trace_width: Nm(200_000),
+                    via_diameter: Nm(600_000),
+                    via_drill: Nm(300_000),
+                    ..DesignRules::default()
+                });
+            let n1 = b.add_net("N1");
+            b.add_smd_circle_pad(
+                "SMD1",
+                Point::mm(5.0, 5.0),
+                Nm::from_mm(1.0),
+                LayerId::TOP,
+                Some(n1),
+            );
+            let board = b.build();
+            let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            let rails = EscapeRails::build(&board);
+            let mut scratch = AstarScratch::new();
+            let mut dyn_idx =
+                CoarseBinGrid::new(board.outline, board.layers.len(), DEFAULT_BIN_SIZE_NM);
+            let mut hook = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+            let mut params = default_params();
+            params.steiner_pitch_nm = 10_000_000;
+            params.local_steiner_pitch_nm = 10_000_000;
+            let mut c = AstarCounters::default();
+            let path = run_hybrid_c2_astar(
+                &static_idx,
+                &rails,
+                &mut scratch,
+                &mut hook,
+                n1,
+                Nm(200_000),
+                &[0, 1],
+                &[false, false],
+                &[AstarEndpoint {
+                    pos: Point::mm(5.0, 5.0),
+                    layer_idx: 0,
+                    tag: 0,
+                }],
+                &[AstarEndpoint {
+                    pos: Point::mm(5.0, 5.0),
+                    layer_idx: 1,
+                    tag: 1,
+                }],
+                &params,
+                &mut c,
+            )
+            .unwrap();
+            assert_eq!(path.vias.len(), 1);
+            assert_ne!(path.vias[0], Point::mm(5.0, 5.0));
+            assert!(c.pushes >= 4);
+        }
+    }
+
+    #[test]
+    fn astar_skips_stale_heap_entries_and_avoids_redundant_via_checks() {
+        // 1. Stale heap entry: push (4, 2) with g=7mm (f=11mm), then improve (4, 2) via (4, 4)
+        //    to g~4.88mm (f~8.88mm), and penalize reaching (8, 2) so the stale (4, 2) entry
+        //    is popped BEFORE (8, 2). With `<`, the stale entry is skipped without incrementing
+        //    `counters.pops`.
+        struct StaleEntryHook;
+        impl DynamicCostHook for StaleEntryHook {
+            fn eval_segment(&mut self, seg: Segment, _w: Nm, _l: u8, _net: NetId) -> DynamicEval {
+                if seg.start == Point::mm(2.0, 2.0) && seg.end == Point::mm(4.0, 2.0) {
+                    DynamicEval::Allow {
+                        extra_cost_nm: 5_000_000,
+                    }
+                } else if seg.end == Point::mm(8.0, 2.0) {
+                    DynamicEval::Allow {
+                        extra_cost_nm: 10_000_000,
+                    }
+                } else {
+                    DynamicEval::Allow { extra_cost_nm: 0 }
+                }
+            }
+            fn eval_via(
+                &mut self,
+                _p: Point,
+                _d: Nm,
+                _dr: Nm,
+                _lo: u8,
+                _hi: u8,
+                _n: NetId,
+            ) -> DynamicEval {
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            }
+        }
+
+        let (board, n1, _) = two_layer_board();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let rails = EscapeRails::build(&board);
+        let mut scratch = AstarScratch::new();
+        let mut hook = StaleEntryHook;
+        let mut params = default_params();
+        params.heuristic_weight = 1.0;
+        params.steiner_pitch_nm = 2_000_000;
+        params.local_steiner_pitch_nm = 2_000_000;
+        let mut c = AstarCounters::default();
+        let path = run_hybrid_c2_astar(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook,
+            n1,
+            Nm(200_000),
+            &[0],
+            &[false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(2.0, 2.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(8.0, 2.0),
+                layer_idx: 0,
+                tag: 1,
+            }],
+            &params,
+            &mut c,
+        )
+        .unwrap();
+        assert_eq!(path.chain.last().copied(), Some((Point::mm(8.0, 2.0), 0)));
+        // Every popped state must be unique (stale heap entries skipped), so pops <= best_g.len().
+        assert!(
+            (c.pops as usize) <= scratch.best_g.len(),
+            "stale heap entry was counted as a pop"
+        );
+        // Tight exact pop count: mutating `<` to `>` pops stale (4, 2) and increments `c.pops`.
+        assert_eq!(c.pops, 30);
+
+        // 2. Redundant via check avoidance: block all layer-0 segments so A* MUST drop a via
+        //    at (5, 5) to layer 1 and then pop (5, 5, layer 1). Popping (5, 5, layer 1) must
+        //    NOT re-invoke `eval_via` at (5, 5) because layer 0 already has lower best_g.
+        struct ViaCountHook {
+            via_calls_at_src: usize,
+        }
+        impl DynamicCostHook for ViaCountHook {
+            fn eval_segment(
+                &mut self,
+                _seg: Segment,
+                _w: Nm,
+                layer_idx: u8,
+                _net: NetId,
+            ) -> DynamicEval {
+                if layer_idx == 0 {
+                    DynamicEval::Block(None)
+                } else {
+                    DynamicEval::Allow { extra_cost_nm: 0 }
+                }
+            }
+            fn eval_via(
+                &mut self,
+                pos: Point,
+                _d: Nm,
+                _dr: Nm,
+                _lo: u8,
+                _hi: u8,
+                _n: NetId,
+            ) -> DynamicEval {
+                if pos == Point::mm(5.0, 5.0) {
+                    self.via_calls_at_src += 1;
+                }
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            }
+        }
+
+        let mut via_hook = ViaCountHook {
+            via_calls_at_src: 0,
+        };
+        let mut p_via = default_params();
+        p_via.steiner_pitch_nm = 50_000_000;
+        p_via.local_steiner_pitch_nm = 50_000_000;
+        let mut c2 = AstarCounters::default();
+        let path_v = run_hybrid_c2_astar(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut via_hook,
+            n1,
+            Nm(200_000),
+            &[0, 1],
+            &[false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(5.0, 5.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(7.0, 5.0),
+                layer_idx: 1,
+                tag: 1,
+            }],
+            &p_via,
+            &mut c2,
+        )
+        .unwrap();
+        assert_eq!(path_v.vias.len(), 1);
+        assert_eq!(via_hook.via_calls_at_src, 1);
     }
 }
