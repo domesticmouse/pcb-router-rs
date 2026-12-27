@@ -476,64 +476,61 @@ fn fill_layer_zones(
                 let local_legal = intersect_shapes(&legal_region, &pad_window);
                 let local_pour = intersect_shapes(&main_pour, &pad_window);
 
-                if !local_legal.is_empty() && !local_pour.is_empty() {
-                    let local_legal_indexed: Vec<(IntBbox, usize)> = local_legal
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, s)| IntBbox::from_shape(s).map(|bb| (bb, i)))
-                        .collect();
-                    let local_pour_indexed: Vec<(IntBbox, usize)> = local_pour
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, s)| IntBbox::from_shape(s).map(|bb| (bb, i)))
-                        .collect();
+                let local_legal_indexed: Vec<(IntBbox, usize)> = local_legal
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| IntBbox::from_shape(s).map(|bb| (bb, i)))
+                    .collect();
+                let local_pour_indexed: Vec<(IntBbox, usize)> = local_pour
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| IntBbox::from_shape(s).map(|bb| (bb, i)))
+                    .collect();
 
-                    let mut nearby_legal: IntShapes<i64> = Vec::new();
-                    let mut nearby_pour: IntShapes<i64> = Vec::new();
+                let mut nearby_legal: IntShapes<i64> = Vec::new();
+                let mut nearby_pour: IntShapes<i64> = Vec::new();
 
-                    for (pad, raw_spokes) in pad_spokes {
-                        let mut pad_core: Option<IntShapes<i64>> = None;
-                        for spoke in raw_spokes {
-                            let Some(spoke_bb) = IntBbox::from_contour(&spoke) else {
+                for (pad, raw_spokes) in pad_spokes {
+                    let mut pad_core: Option<IntShapes<i64>> = None;
+                    for spoke in raw_spokes {
+                        let Some(spoke_bb) = IntBbox::from_contour(&spoke) else {
+                            continue;
+                        };
+                        nearby_legal.clear();
+                        for &(bb, idx) in &local_legal_indexed {
+                            if bb.intersects(spoke_bb) {
+                                nearby_legal.push(local_legal[idx].clone());
+                            }
+                        }
+                        if nearby_legal.is_empty() {
+                            continue;
+                        }
+                        let spoke_shapes: IntShapes<i64> = vec![vec![spoke]];
+                        let clipped = intersect_shapes(&spoke_shapes, &nearby_legal);
+                        for piece in clipped {
+                            let Some(piece_bb) = IntBbox::from_shape(&piece) else {
                                 continue;
                             };
-                            nearby_legal.clear();
-                            for &(bb, idx) in &local_legal_indexed {
-                                if bb.intersects(spoke_bb) {
-                                    nearby_legal.push(local_legal[idx].clone());
-                                }
-                            }
-                            if nearby_legal.is_empty() {
+                            let single: IntShapes<i64> = vec![piece];
+                            let core = pad_core
+                                .get_or_insert_with(|| vec![vec![circumscribed_pad_halo(pad, 0)]]);
+                            if intersect_shapes(&single, core).is_empty() {
                                 continue;
                             }
-                            let spoke_shapes: IntShapes<i64> = vec![vec![spoke]];
-                            let clipped = intersect_shapes(&spoke_shapes, &nearby_legal);
-                            for piece in clipped {
-                                let Some(piece_bb) = IntBbox::from_shape(&piece) else {
-                                    continue;
-                                };
-                                let single: IntShapes<i64> = vec![piece];
-                                let core = pad_core.get_or_insert_with(|| {
-                                    vec![vec![circumscribed_pad_halo(pad, 0)]]
-                                });
-                                if intersect_shapes(&single, core).is_empty() {
-                                    continue;
+                            nearby_pour.clear();
+                            for &(bb, idx) in &local_pour_indexed {
+                                if bb.intersects(piece_bb) {
+                                    nearby_pour.push(local_pour[idx].clone());
                                 }
-                                nearby_pour.clear();
-                                for &(bb, idx) in &local_pour_indexed {
-                                    if bb.intersects(piece_bb) {
-                                        nearby_pour.push(local_pour[idx].clone());
-                                    }
-                                }
-                                if nearby_pour.is_empty() {
-                                    continue;
-                                }
-                                if !intersect_shapes(&single, &nearby_pour).is_empty()
-                                    && let Some(outer) =
-                                        single.into_iter().next().and_then(|s| s.into_iter().next())
-                                {
-                                    valid_spoke_contours.push(outer);
-                                }
+                            }
+                            if nearby_pour.is_empty() {
+                                continue;
+                            }
+                            if !intersect_shapes(&single, &nearby_pour).is_empty()
+                                && let Some(outer) =
+                                    single.into_iter().next().and_then(|s| s.into_iter().next())
+                            {
+                                valid_spoke_contours.push(outer);
                             }
                         }
                     }

@@ -860,10 +860,10 @@ impl<'a> StaticIndex<'a> {
                     .map_or(board.rules.clearance.0, |c| c.0)
                     .max(floor_clr);
                 let id_u = net.id.0 as usize;
-                if id_u < dense.len() {
+                if let Some(slot) = dense.get_mut(id_u) {
                     if !seen_dense[id_u] {
                         seen_dense[id_u] = true;
-                        dense[id_u] = eff;
+                        *slot = eff;
                     }
                 } else {
                     overflow.entry(net.id).or_insert(eff);
@@ -1002,15 +1002,11 @@ impl<'a> StaticIndex<'a> {
             let Some(nid) = id else {
                 return self.default_clearance_nm;
             };
-            let idx = nid.0 as usize;
-            if idx < self.net_clearances.len() {
-                self.net_clearances[idx]
-            } else {
-                self.net_clearances_overflow
-                    .get(&nid)
-                    .copied()
-                    .unwrap_or(self.default_clearance_nm)
-            }
+            self.net_clearances
+                .get(nid.0 as usize)
+                .copied()
+                .or_else(|| self.net_clearances_overflow.get(&nid).copied())
+                .unwrap_or(self.default_clearance_nm)
         };
         lookup(a).max(lookup(b))
     }
@@ -1563,10 +1559,14 @@ mod tests {
         board_u.rules.clearance = Nm::from_um(200);
         board_u.rules.min_clearance = Some(Nm::from_um(250));
         let idx_u = StaticIndex::build(&board_u, &RouteSeed::default()).expect("uniform index");
+        assert_eq!(idx_u.uniform_clearance_nm, Some(250_000));
+        assert!(idx_u.net_clearances.is_empty());
+        assert!(idx_u.net_clearances_overflow.is_empty());
         assert_eq!(idx_u.effective_clearance_nm(Some(u1), Some(u2)), 250_000);
         assert_eq!(idx_u.effective_clearance_nm(Some(u1), None), 250_000);
 
-        // 2. Per-net overrides including smaller-than-default, larger-than-default, and overflow NetId.
+        // 2. Per-net overrides including smaller-than-default, larger-than-default, and exact
+        //    dense/overflow boundary (`65_536`).
         let mut b_var = Board::builder("clr_var", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
         let n_default = b_var.add_net("DEF");
         let n_wide = b_var.add_net("HV");
@@ -1586,22 +1586,31 @@ mod tests {
             .find(|n| n.id == n_narrow)
             .unwrap()
             .clearance = Some(Nm::from_um(100)); // clamped by min_clearance=150um
-        let n_high = NetId(70_000);
+        let n_boundary = NetId(65_536);
         board_v.nets.push(pcb_core::Net {
-            id: n_high,
-            name: "HIGH_ID".to_string(),
+            id: n_boundary,
+            name: "BOUNDARY_ID".to_string(),
             trace_width: None,
             min_trace_width: None,
             clearance: Some(Nm::from_um(350)),
         });
 
         let idx_v = StaticIndex::build(&board_v, &RouteSeed::default()).expect("variable index");
+        assert_eq!(idx_v.uniform_clearance_nm, None);
+        assert_eq!(idx_v.net_clearances.len(), (n_narrow.0 as usize) + 1);
+        assert_eq!(idx_v.net_clearances[n_wide.0 as usize], 400_000);
+        assert!(!idx_v.net_clearances_overflow.contains_key(&n_wide));
+        assert_eq!(
+            idx_v.net_clearances_overflow.get(&n_boundary),
+            Some(&350_000)
+        );
         let probes = [
             None,
             Some(n_default),
             Some(n_wide),
             Some(n_narrow),
-            Some(n_high),
+            Some(NetId(idx_v.net_clearances.len() as u32)),
+            Some(n_boundary),
             Some(NetId(99_999)),
         ];
         for a in probes {

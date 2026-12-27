@@ -398,9 +398,6 @@ impl IntBbox {
 /// Uses exact inclusive AABB culling to skip shapes and interior holes that cannot overlap the
 /// opposing operand's bounding box, preserving bit-identical intersection geometry.
 pub fn intersect_shapes(a: &IntShapes<i64>, b: &IntShapes<i64>) -> IntShapes<i64> {
-    if a.is_empty() || b.is_empty() {
-        return Vec::new();
-    }
     let (Some(bb_a), Some(bb_b)) = (IntBbox::from_shapes(a), IntBbox::from_shapes(b)) else {
         return Vec::new();
     };
