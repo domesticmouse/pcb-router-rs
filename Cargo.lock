@@ -551,6 +551,7 @@ dependencies = [
  "pcb-drc",
  "pcb-harness",
  "pcb-io",
+ "pcb-pour",
  "rustc-hash",
 ]
 

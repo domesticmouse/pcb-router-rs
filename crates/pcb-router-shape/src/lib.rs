@@ -28,6 +28,8 @@ pub mod escape;
 pub mod inflation;
 /// Exact zero-slack `pcb_core::distance` static narrowphase legality checks.
 pub mod narrowphase;
+/// Continuous ADR-0011 pour-aware routing penalties (pour crossing + antipad web).
+pub mod pour_penalties;
 /// Sparse per-layer obstacle-derived escape rails for Hybrid C2 A\*.
 pub mod rails;
 /// Static (`AabbTree`) and dynamic (`DynamicSpatialIndex` / `CoarseBinGrid`) spatial indices.
@@ -36,7 +38,8 @@ pub mod spatial;
 pub use astar::{
     ASTAR_SCRATCH_SOFT_SHRINK_CAP, AstarCounters, AstarEndpoint, AstarFailReason, AstarParams,
     AstarPath, AstarScratch, DynamicCostHook, DynamicEval, HeapItem, SearchNode, StateKey,
-    StrictDynamicEvaluator, run_hybrid_c2_astar,
+    StrictDynamicEvaluator, TrunkTarget, octilinear_dist_to_rect_nm, run_hybrid_c2_astar,
+    run_hybrid_c2_astar_with_trunks,
 };
 pub use congestion::{
     CROSSING_BASE_NM, ConflictReport, DynamicConflict, HISTORY_CELL_PITCH_NM, HISTORY_INC_BASE_NM,
@@ -56,6 +59,10 @@ pub use narrowphase::{
     NarrowphaseCounters, StaticBlocker, check_segment_static, check_segment_static_counted,
     check_via_static, check_via_static_counted, has_same_net_tht_pad, is_segment_statically_legal,
     is_via_statically_legal,
+};
+pub use pour_penalties::{
+    DEFAULT_ANTIPAD_WEB_COST_NM, DEFAULT_POUR_CROSS_COST_FACTOR, PourPenalties,
+    clip_segment_to_polygon,
 };
 pub use rails::{EscapeRails, LayerRails};
 pub use spatial::{
