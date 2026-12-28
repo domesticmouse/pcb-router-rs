@@ -1,0 +1,49 @@
+[package]
+name = "pcb-ui-egui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/domesticmouse/pcb-router-rs"
+description = "Interactive stock eframe/egui comparison desktop PCB viewer and live routing timeline for pcb-router-rs"
+publish = false
+
+[dependencies]
+earcutr = "0.4"
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu_no_default_features"] }
+egui = { version = "0.38.1", default-features = false }
+pcb-core = { path = "../pcb-core" }
+pcb-harness = { path = "../pcb-harness" }
+pcb-pour = { path = "../pcb-pour" }
+pcb-router-grid = { path = "../pcb-router-grid" }
+pcb-router-shape = { path = "../pcb-router-shape" }
+pcb-svg = { path = "../pcb-svg" }
+pcb-trace = { path = "../pcb-trace" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+clone_on_ref_ptr = "warn"
+lossy_float_literal = "warn"
+inefficient_to_string = "warn"
+manual_assert = "warn"
+explicit_iter_loop = "warn"
+semicolon_if_nothing_returned = "warn"
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 3

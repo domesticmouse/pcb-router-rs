@@ -6,7 +6,7 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 
 ## Subdirectories & System Boundaries
 
-- `crates`: [./crates/README.md](./crates/README.md) - All 11 workspace crates (plus the excluded `pcb-ui` macOS desktop viewer) implementing the domain model, routing timeline, DRC verifier, KiCad I/O, SVG renderer, copper-pour pipeline, grid and shape-based routers, test harness, benchmark site generator, and Criterion microbenchmarks:
+- `crates`: [./crates/README.md](./crates/README.md) - All 11 workspace crates (plus the excluded `pcb-ui` and `pcb-ui-egui` macOS desktop viewers) implementing the domain model, routing timeline, DRC verifier, KiCad I/O, SVG renderer, copper-pour pipeline, grid and shape-based routers, test harness, benchmark site generator, and Criterion microbenchmarks:
   - `crates/pcb-core`: [./crates/pcb-core/README.md](./crates/pcb-core/README.md) - Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), BVH spatial indices, distance/margin kernels, `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, opt-in `RouteObserver`/`RouteEvent`/`RoutePhase` observation seam, seeding helpers, and pluggable `Router` / `SeededRouter` traits (`Send + Sync`).
   - `crates/pcb-trace`: [./crates/pcb-trace/README.md](./crates/pcb-trace/README.md) - `std`-only in-memory indexed routing timeline (`TimelineStore`), owned `FrameSnapshot` random-access seeking, per-zone pour deduplication, and `RecordingObserver`.
   - `crates/pcb-drc`: [./crates/pcb-drc/README.md](./crates/pcb-drc/README.md) - Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), dead-copper & stitching-via classification, ratsnest generation, and routing metrics.
@@ -19,6 +19,7 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
   - `crates/pcb-bench`: [./crates/pcb-bench/README.md](./crates/pcb-bench/README.md) - Static evidence site generator CLI producing a side-by-side comparison dashboard (`index.html`), `metrics.json`, `.nojekyll`, canonical scenario galleries, and KiCad fixture comparisons against existing routed copper for GitHub Pages.
   - `crates/pcb-microbench`: [./crates/pcb-microbench/README.md](./crates/pcb-microbench/README.md) - Isolated Tier 3 Criterion microbenchmarks for DRC, grid routing, shape routing/kernels, copper pours, and spatial queries.
   - `crates/pcb-ui` (excluded from workspace): [./crates/pcb-ui/README.md](./crates/pcb-ui/README.md) - Interactive GPUI-Kit desktop PCB viewer and live scrubbable routing timeline (`macos-latest` CI via [`.github/workflows/ui.yml`](.github/workflows/ui.yml)).
+  - `crates/pcb-ui-egui` (excluded from workspace): [./crates/pcb-ui-egui/README.md](./crates/pcb-ui-egui/README.md) - Stock `eframe`/`egui` comparison desktop PCB viewer and live scrubbable routing timeline on macOS `wgpu` Metal (`macos-latest` CI via [`.github/workflows/ui-egui.yml`](.github/workflows/ui-egui.yml)).
 
 ### Planned Crates
 
@@ -48,28 +49,36 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 
 - Run: `cargo test`
 
-### Running Tests, Desktop Viewer & Generating the Evidence Site
+### Running Tests, Desktop Viewers & Generating the Evidence Site
 
 ```bash
 cargo test --workspace -- --nocapture
 cargo run --release -p pcb-bench -- --out target/pcb-pages
 cargo run --release --manifest-path crates/pcb-ui/Cargo.toml
+cargo run --release --manifest-path crates/pcb-ui-egui/Cargo.toml
 ```
 
 Every harness test run emits standalone SVGs under `target/pcb-svg/<router-name>/index.html` (override with `PCB_SVG_DIR`). Running `pcb-bench` builds the full comparison dashboard at `target/pcb-pages/index.html` along with `metrics.json`.
 
-### Interactive Desktop Viewer (`pcb-ui`)
+### Interactive Desktop Viewers (`pcb-ui` & `pcb-ui-egui`)
 
-`crates/pcb-ui` provides a native macOS GPU-accelerated PCB viewer and live scrubbable routing timeline built with `gpui-kit`. Launch it in release mode from the repository root:
+Two excluded sibling crates provide native macOS GPU-accelerated PCB viewers and live scrubbable routing timelines with matching controls so they can be evaluated side by side:
+
+- **`crates/pcb-ui`** — built with `gpui-kit` (`"PCB Router Viewer"`).
+- **`crates/pcb-ui-egui`** — built with stock `eframe`/`egui` on the `wgpu` Metal backend (`"PCB Router Viewer (egui)"`).
+
+Launch either (or both) in release mode from the repository root:
 
 ```bash
 cargo run --release --manifest-path crates/pcb-ui/Cargo.toml
+cargo run --release --manifest-path crates/pcb-ui-egui/Cargo.toml
 ```
 
 To load fixtures from a custom directory containing a `manifest.json`, set `PCB_FIXTURES_DIR`:
 
 ```bash
 PCB_FIXTURES_DIR=/path/to/fixtures cargo run --release --manifest-path crates/pcb-ui/Cargo.toml
+PCB_FIXTURES_DIR=/path/to/fixtures cargo run --release --manifest-path crates/pcb-ui-egui/Cargo.toml
 ```
 
 - **Fixtures & Engine Modes (Top Toolbar):** Starts on `sample_breakout` (or the first fixture alphabetically) in read-only **KiCad Reference** mode. Use the fixture dropdown to switch boards, or switch to **GridRouter** / **ShapeRouter** (both wrapped in `PourPipeline`) to start a live background routing run. Click **Run** / **Stop** to restart or cooperatively cancel an in-flight run, and **Fit (F)** to frame the full board.
