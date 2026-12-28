@@ -47,6 +47,10 @@ impl Session {
     /// board scene (skipping reference pour triangulation).
     ///
     /// If parsing fails, any previously loaded board remains untouched.
+    ///
+    /// # Errors
+    /// Returns an error string if the `.kicad_pcb` or `.kicad_pro` input fails to parse or
+    /// fails board validation.
     pub fn load_board(
         &mut self,
         pcb_text: &str,
@@ -70,6 +74,9 @@ impl Session {
 
     /// Initialize [`TimelineStore::from_static_solution`] from the loaded board's reference
     /// copper and encode frame 0 (triangulating reference **Filled Copper Zones** on demand).
+    ///
+    /// # Errors
+    /// Returns an error string if no board has been loaded via [`Session::load_board`].
     pub fn load_reference(&mut self, run_id: u32) -> Result<DynamicFrameData, String> {
         let (Some(board), Some(reference)) = (self.board.as_ref(), self.reference.as_ref()) else {
             return Err("no board loaded".to_string());
@@ -135,9 +142,18 @@ mod tests {
         assert_eq!(scene_with_pro.outline_nm, scene_no_pro.outline_nm);
         assert_eq!(scene_with_pro.layers, scene_no_pro.layers);
         let rules_with_pro = session.board().unwrap().rules;
-        // Verify .kicad_pro was actually applied (or at minimum parsed cleanly with valid rules).
         assert!(rules_with_pro.clearance.0 > 0);
         assert!(rules_no_pro.clearance.0 > 0);
+        // Verify a custom .kicad_pro design rule is actually parsed and applied.
+        let custom_pro =
+            r#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.77}}}}"#;
+        session.load_board(&pcb_text, Some(custom_pro)).unwrap();
+        assert_eq!(
+            session.board().unwrap().rules.edge_clearance,
+            pcb_core::Nm::from_um(770)
+        );
+        // Reload with real kick_drum.kicad_pro before load_reference.
+        session.load_board(&pcb_text, Some(&pro_text)).unwrap();
 
         // 3. load_reference produces frame 0 with tracks, vias, and triangulated pours.
         let ref_frame = session.load_reference(7).unwrap();

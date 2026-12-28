@@ -5,11 +5,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use pcb_core::{Board, LayerId, LayerRole, LayerSet, Pad, PadShape, Point, Rect, Track, Via};
+use pcb_core::{
+    Board, FilledZone, LayerId, LayerRole, LayerSet, Pad, PadShape, Point, Rect, Track, Via,
+};
 use pcb_trace::FrameSnapshot;
 
 use crate::triangulate::{
-    nm_len_to_mm, nm_to_rel_mm, triangulate_filled_polygon, triangulate_polygon, triangulate_rect,
+    nm_half_to_mm, nm_len_to_mm, nm_to_rel_mm, triangulate_filled_polygon, triangulate_polygon,
+    triangulate_rect,
 };
 
 /// Number of `f32` values per universal `32 B` SDF instance.
@@ -180,7 +183,10 @@ pub fn push_circle(out: &mut Vec<f32>, cx: f32, cy: f32, radius_mm: f32) {
 /// Pack a `ROUNDRECT` (`tag = 2`) SDF instance:
 /// `[cx, cy, half_w, half_h, corner_radius_mm, cos_theta, 2, sin_theta]`.
 #[inline]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches the 8-float WebGL2 ROUNDRECT SDF instance layout directly"
+)]
 pub fn push_roundrect(
     out: &mut Vec<f32>,
     cx: f32,
@@ -210,18 +216,17 @@ pub fn push_pad_shape(out: &mut Vec<f32>, pad: &Pad, origin_nm: (i64, i64)) {
 
     match pad.shape {
         PadShape::Circle { diameter } => {
-            let radius_mm = (diameter.0 as f64 * 0.5e-6) as f32;
-            push_circle(out, cx, cy, radius_mm);
+            push_circle(out, cx, cy, nm_half_to_mm(diameter.0));
         }
         PadShape::Rect { width, height } => {
-            let half_w = (width.0 as f64 * 0.5e-6) as f32;
-            let half_h = (height.0 as f64 * 0.5e-6) as f32;
+            let half_w = nm_half_to_mm(width.0);
+            let half_h = nm_half_to_mm(height.0);
             let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
             push_roundrect(out, cx, cy, half_w, half_h, 0.0, cos_t, sin_t);
         }
         PadShape::Oval { width, height } => {
-            let half_w = (width.0 as f64 * 0.5e-6) as f32;
-            let half_h = (height.0 as f64 * 0.5e-6) as f32;
+            let half_w = nm_half_to_mm(width.0);
+            let half_h = nm_half_to_mm(height.0);
             let corner_r = half_w.min(half_h);
             let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
             push_roundrect(out, cx, cy, half_w, half_h, corner_r, cos_t, sin_t);
@@ -231,8 +236,8 @@ pub fn push_pad_shape(out: &mut Vec<f32>, pad: &Pad, origin_nm: (i64, i64)) {
             height,
             corner_radius,
         } => {
-            let half_w = (width.0 as f64 * 0.5e-6) as f32;
-            let half_h = (height.0 as f64 * 0.5e-6) as f32;
+            let half_w = nm_half_to_mm(width.0);
+            let half_h = nm_half_to_mm(height.0);
             let corner_r = nm_len_to_mm(corner_radius.0).clamp(0.0, half_w.min(half_h));
             let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
             push_roundrect(out, cx, cy, half_w, half_h, corner_r, cos_t, sin_t);
@@ -494,8 +499,7 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
     for (pad, drill_nm) in drill_list {
         let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
         let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
-        let radius_mm = (drill_nm as f64 * 0.5e-6) as f32;
-        push_circle(&mut sdf_instances, cx, cy, radius_mm);
+        push_circle(&mut sdf_instances, cx, cy, nm_half_to_mm(drill_nm));
     }
     let pad_drills = InstanceRange {
         offset: drill_start,
@@ -560,7 +564,7 @@ pub fn encode_dynamic_frame(
                     nm_to_rel_mm(track.start.y.0, origin_nm.1),
                     nm_to_rel_mm(track.end.x.0, origin_nm.0),
                     nm_to_rel_mm(track.end.y.0, origin_nm.1),
-                    (track.width.0 as f64 * 0.5e-6) as f32,
+                    nm_half_to_mm(track.width.0),
                 );
             }
             let count = instance_count(&tracks_buffer) - start;
@@ -582,7 +586,7 @@ pub fn encode_dynamic_frame(
             &mut vias_buffer,
             nm_to_rel_mm(via.position.x.0, origin_nm.0),
             nm_to_rel_mm(via.position.y.0, origin_nm.1),
-            (via.diameter.0 as f64 * 0.5e-6) as f32,
+            nm_half_to_mm(via.diameter.0),
         );
     }
     let via_outer_range = InstanceRange {
@@ -597,7 +601,7 @@ pub fn encode_dynamic_frame(
                 &mut vias_buffer,
                 nm_to_rel_mm(via.position.x.0, origin_nm.0),
                 nm_to_rel_mm(via.position.y.0, origin_nm.1),
-                (via.drill.0 as f64 * 0.5e-6) as f32,
+                nm_half_to_mm(via.drill.0),
             );
         }
     }
@@ -612,9 +616,9 @@ pub fn encode_dynamic_frame(
     } else if snapshot.pours.is_empty() {
         PourPayload::Cleared
     } else {
-        let mut zones_by_layer: BTreeMap<LayerId, Vec<usize>> = BTreeMap::new();
-        for (idx, zone) in snapshot.pours.iter().enumerate() {
-            zones_by_layer.entry(zone.layer).or_default().push(idx);
+        let mut zones_by_layer: BTreeMap<LayerId, Vec<&FilledZone>> = BTreeMap::new();
+        for zone in &snapshot.pours {
+            zones_by_layer.entry(zone.layer).or_default().push(zone);
         }
 
         let mut vertices = Vec::new();
@@ -622,10 +626,10 @@ pub fn encode_dynamic_frame(
         let mut ranges = Vec::with_capacity(zones_by_layer.len());
 
         for layer_id in ordered_layer_ids(board, &zones_by_layer) {
-            if let Some(zone_indices) = zones_by_layer.get(&layer_id) {
+            if let Some(zones) = zones_by_layer.get(&layer_id) {
                 let start = index_pos(&indices);
-                for &z_idx in zone_indices {
-                    for fp in &snapshot.pours[z_idx].polygons {
+                for zone in zones {
+                    for fp in &zone.polygons {
                         triangulate_filled_polygon(fp, origin_nm, &mut vertices, &mut indices);
                     }
                 }
@@ -795,9 +799,9 @@ impl DynamicFrameData {
         );
         push_layer_instance_ranges_json(&mut out, &self.track_ranges);
 
-        out.push_str(",\"viaOuterRange\":");
+        out.push_str(",\"outerRange\":");
         push_instance_range_json(&mut out, self.via_outer_range);
-        out.push_str(",\"viaDrillRange\":");
+        out.push_str(",\"drillRange\":");
         push_instance_range_json(&mut out, self.via_drill_range);
 
         match &self.pours {

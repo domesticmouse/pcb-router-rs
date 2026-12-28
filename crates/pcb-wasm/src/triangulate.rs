@@ -16,87 +16,42 @@ pub fn nm_len_to_mm(len_nm: i64) -> f32 {
     (len_nm as f64 * 1e-6) as f32
 }
 
-/// Triangulate a simple closed polygon ring (no holes) into `out_vertices` `(x, y)` in
-/// board-center-relative `f32` mm and `out_indices` (`u32` triangle indices).
-///
-/// Degenerate polygons (`< 3` vertices, collinear rings, or `earcutr` failure) are skipped
-/// cleanly without panicking or leaving orphaned vertices in `out_vertices`.
-pub fn triangulate_polygon(
-    ring: &[Point],
-    origin_nm: (i64, i64),
-    out_vertices: &mut Vec<f32>,
-    out_indices: &mut Vec<u32>,
-) {
-    if ring.len() < 3 {
-        return;
-    }
-
-    let mut flat_coords = Vec::with_capacity(ring.len() * 2);
-    for &p in ring {
-        flat_coords.push((p.x.0 - origin_nm.0) as f64 * 1e-6);
-        flat_coords.push((p.y.0 - origin_nm.1) as f64 * 1e-6);
-    }
-
-    let Ok(indices) = earcutr::earcut(&flat_coords, &[], 2) else {
-        return;
-    };
-    if indices.len() < 3 || !indices.len().is_multiple_of(3) {
-        return;
-    }
-
-    let base_vertex = out_vertices.len() / 2;
-    let Ok(base_u32) = u32::try_from(base_vertex) else {
-        return;
-    };
-
-    out_vertices.reserve(ring.len() * 2);
-    for &p in ring {
-        out_vertices.push(nm_to_rel_mm(p.x.0, origin_nm.0));
-        out_vertices.push(nm_to_rel_mm(p.y.0, origin_nm.1));
-    }
-
-    out_indices.reserve(indices.len());
-    for idx in indices {
-        if let Ok(local_u32) = u32::try_from(idx) {
-            out_indices.push(base_u32 + local_u32);
-        }
-    }
+/// Convert a nanometer diameter or full extent to its half-length (radius / half-extent)
+/// in `f32` millimeters.
+#[inline]
+pub fn nm_half_to_mm(len_nm: i64) -> f32 {
+    (len_nm as f64 * 0.5e-6) as f32
 }
 
-/// Triangulate a [`FilledPolygon`] (outer boundary ring plus zero or more interior hole rings,
-/// including KiCad **Keyhole Seam** polygons) into `out_vertices` and `out_indices`.
-///
-/// Degenerate outer rings (`< 3` vertices) are skipped; degenerate holes (`< 3` vertices) are
-/// ignored while still triangulating the outer ring and any valid holes.
-pub fn triangulate_filled_polygon(
-    poly: &FilledPolygon,
+fn triangulate_rings(
+    outer: &[Point],
+    holes: &[pcb_core::Polygon],
     origin_nm: (i64, i64),
     out_vertices: &mut Vec<f32>,
     out_indices: &mut Vec<u32>,
 ) {
-    if poly.outer.vertices.len() < 3 {
+    if outer.len() < 3 {
         return;
     }
 
-    let total_verts = poly.outer.vertices.len()
-        + poly
-            .holes
+    let total_verts = outer.len()
+        + holes
             .iter()
             .filter(|h| h.vertices.len() >= 3)
             .map(|h| h.vertices.len())
             .sum::<usize>();
 
     let mut flat_coords = Vec::with_capacity(total_verts * 2);
-    let mut hole_indices = Vec::with_capacity(poly.holes.len());
+    let mut hole_indices = Vec::with_capacity(holes.len());
     let mut vert_count = 0usize;
 
-    for &p in &poly.outer.vertices {
+    for &p in outer {
         flat_coords.push((p.x.0 - origin_nm.0) as f64 * 1e-6);
         flat_coords.push((p.y.0 - origin_nm.1) as f64 * 1e-6);
         vert_count += 1;
     }
 
-    for hole in &poly.holes {
+    for hole in holes {
         if hole.vertices.len() < 3 {
             continue;
         }
@@ -120,20 +75,8 @@ pub fn triangulate_filled_polygon(
         return;
     };
 
-    out_vertices.reserve(vert_count * 2);
-    for &p in &poly.outer.vertices {
-        out_vertices.push(nm_to_rel_mm(p.x.0, origin_nm.0));
-        out_vertices.push(nm_to_rel_mm(p.y.0, origin_nm.1));
-    }
-    for hole in &poly.holes {
-        if hole.vertices.len() < 3 {
-            continue;
-        }
-        for &p in &hole.vertices {
-            out_vertices.push(nm_to_rel_mm(p.x.0, origin_nm.0));
-            out_vertices.push(nm_to_rel_mm(p.y.0, origin_nm.1));
-        }
-    }
+    out_vertices.reserve(flat_coords.len());
+    out_vertices.extend(flat_coords.iter().map(|&c| c as f32));
 
     out_indices.reserve(indices.len());
     for idx in indices {
@@ -141,6 +84,40 @@ pub fn triangulate_filled_polygon(
             out_indices.push(base_u32 + local_u32);
         }
     }
+}
+
+/// Triangulate a simple closed polygon ring (no holes) into `out_vertices` `(x, y)` in
+/// board-center-relative `f32` mm and `out_indices` (`u32` triangle indices).
+///
+/// Degenerate polygons (`< 3` vertices, collinear rings, or `earcutr` failure) are skipped
+/// cleanly without panicking or leaving orphaned vertices in `out_vertices`.
+pub fn triangulate_polygon(
+    ring: &[Point],
+    origin_nm: (i64, i64),
+    out_vertices: &mut Vec<f32>,
+    out_indices: &mut Vec<u32>,
+) {
+    triangulate_rings(ring, &[], origin_nm, out_vertices, out_indices);
+}
+
+/// Triangulate a [`FilledPolygon`] (outer boundary ring plus zero or more interior hole rings,
+/// including KiCad **Keyhole Seam** polygons) into `out_vertices` and `out_indices`.
+///
+/// Degenerate outer rings (`< 3` vertices) are skipped; degenerate holes (`< 3` vertices) are
+/// ignored while still triangulating the outer ring and any valid holes.
+pub fn triangulate_filled_polygon(
+    poly: &FilledPolygon,
+    origin_nm: (i64, i64),
+    out_vertices: &mut Vec<f32>,
+    out_indices: &mut Vec<u32>,
+) {
+    triangulate_rings(
+        &poly.outer.vertices,
+        &poly.holes,
+        origin_nm,
+        out_vertices,
+        out_indices,
+    );
 }
 
 /// Emit two CCW triangles for an axis-aligned [`Rect`] into `out_vertices` and `out_indices`.
