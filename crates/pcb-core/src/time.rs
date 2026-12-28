@@ -77,11 +77,7 @@ impl ElapsedTimer {
                 return Duration::ZERO;
             };
             let delta_ms = clock() - start_ms;
-            if delta_ms.is_finite() && delta_ms > 0.0 {
-                Duration::from_secs_f64(delta_ms / 1000.0)
-            } else {
-                Duration::ZERO
-            }
+            Duration::try_from_secs_f64(delta_ms / 1000.0).unwrap_or(Duration::ZERO)
         }
     }
 

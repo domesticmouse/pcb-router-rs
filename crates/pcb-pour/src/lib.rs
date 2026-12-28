@@ -113,6 +113,55 @@ pub(crate) fn should_parallelize(work_items: usize) -> bool {
     work_items > 1 && use_caller_rayon_pool()
 }
 
+/// Maps `items` in parallel when executing inside a caller-provided multi-threaded Rayon pool
+/// with `feature = "parallel"`, or serially otherwise.
+pub(crate) fn par_map<T, U, F>(items: &[T], f: F) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+    F: Fn(&T) -> U + Sync,
+{
+    #[cfg(feature = "parallel")]
+    if should_parallelize(items.len()) {
+        use rayon::prelude::*;
+        return items.par_iter().map(&f).collect();
+    }
+    items.iter().map(f).collect()
+}
+
+/// Filter-maps `items` in parallel when executing inside a caller-provided multi-threaded Rayon
+/// pool with `feature = "parallel"`, or serially otherwise.
+pub(crate) fn par_filter_map<T, U, F>(items: &[T], f: F) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+    F: Fn(&T) -> Option<U> + Sync,
+{
+    #[cfg(feature = "parallel")]
+    if should_parallelize(items.len()) {
+        use rayon::prelude::*;
+        return items.par_iter().filter_map(&f).collect();
+    }
+    items.iter().filter_map(f).collect()
+}
+
+/// Fallibly maps `items` in parallel when executing inside a caller-provided multi-threaded Rayon
+/// pool with `feature = "parallel"`, or serially otherwise.
+pub(crate) fn par_try_map<T, U, E, F>(items: &[T], f: F) -> Result<Vec<U>, E>
+where
+    T: Sync,
+    U: Send,
+    E: Send,
+    F: Fn(&T) -> Result<U, E> + Sync,
+{
+    #[cfg(feature = "parallel")]
+    if should_parallelize(items.len()) {
+        use rayon::prelude::*;
+        return items.par_iter().map(&f).collect();
+    }
+    items.iter().map(f).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use pcb_core::{

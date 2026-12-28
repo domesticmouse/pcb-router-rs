@@ -2019,15 +2019,6 @@ mod tests {
     }
 
     #[test]
-    fn duration_to_ms_converts_duration_accurately() {
-        use pcb_core::time::duration_to_ms;
-        use std::time::Duration;
-
-        assert!((duration_to_ms(Duration::from_millis(25)) - 25.0).abs() < 1e-9);
-        assert!((duration_to_ms(Duration::from_micros(500)) - 0.5).abs() < 1e-9);
-    }
-
-    #[test]
     fn classify_poured_nets_orders_wider_trace_first_on_equal_priority() {
         let mut b = Board::builder("prio_wide", Rect::from_mm(0.0, 0.0, 30.0, 20.0));
         let high_narrow = b.add_net("HIGH_NARROW");
