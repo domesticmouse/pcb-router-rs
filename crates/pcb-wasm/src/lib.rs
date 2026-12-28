@@ -5,16 +5,21 @@
 //! Zero hand-written `unsafe` is permitted anywhere in this crate; all internal modules enforce
 //! `#![forbid(unsafe_code)]`.
 
+pub mod encode;
 pub mod runtime;
+pub mod session;
+pub mod triangulate;
 
-#[cfg(not(target_arch = "wasm32"))]
-use js_sys as _;
+use js_sys::{Float32Array, Uint32Array};
+use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
+
 #[cfg(target_arch = "wasm32")]
 use js_sys::{Array, Function, Reflect};
-#[cfg(not(target_arch = "wasm32"))]
-use wasm_bindgen as _;
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::{JsCast as _, JsValue, prelude::wasm_bindgen};
+use wasm_bindgen::JsCast as _;
+
+use crate::encode::{DynamicFrameData, PourPayload, StaticBoardData};
+use crate::session::Session;
 
 /// Read `globalThis.performance.now()` in milliseconds on `wasm32`, returning `0.0` if unavailable.
 #[cfg(target_arch = "wasm32")]
@@ -70,6 +75,130 @@ pub fn init_runtime() {
             let message = runtime::format_panic_hook_info(info);
             report_panic_to_js(&message);
         }));
+    }
+}
+
+/// Thin `#[wasm_bindgen]` handle for an encoded static board scene.
+///
+/// The Web Worker reads `meta_json()` once via `JSON.parse()`, copies typed arrays out of WASM
+/// linear memory via the buffer getters, calls `.free()`, and transfers every `.buffer` over
+/// `postMessage`.
+#[wasm_bindgen]
+pub struct EncodedStaticBoard {
+    inner: StaticBoardData,
+}
+
+#[wasm_bindgen]
+impl EncodedStaticBoard {
+    /// Return the static board metadata and buffer range descriptors as JSON.
+    pub fn meta_json(&self) -> String {
+        self.inner.meta_json()
+    }
+
+    /// Copy the shared `POLY` `(x, y)` `f32` mm vertex buffer out of WASM linear memory.
+    pub fn poly_vertices(&self) -> Float32Array {
+        Float32Array::from(self.inner.poly_vertices.as_slice())
+    }
+
+    /// Copy the shared `POLY` `u32` triangle index buffer out of WASM linear memory.
+    pub fn poly_indices(&self) -> Uint32Array {
+        Uint32Array::from(self.inner.poly_indices.as_slice())
+    }
+
+    /// Copy the shared `8 × f32` SDF instance buffer out of WASM linear memory.
+    pub fn sdf_instances(&self) -> Float32Array {
+        Float32Array::from(self.inner.sdf_instances.as_slice())
+    }
+}
+
+/// Thin `#[wasm_bindgen]` handle for an encoded dynamic copper frame.
+///
+/// The Web Worker reads `meta_json()` once via `JSON.parse()`, copies typed arrays out of WASM
+/// linear memory via the buffer getters, calls `.free()`, and transfers every `.buffer` over
+/// `postMessage`.
+#[wasm_bindgen]
+pub struct EncodedFrame {
+    inner: DynamicFrameData,
+}
+
+#[wasm_bindgen]
+impl EncodedFrame {
+    /// Return the dynamic frame metadata and buffer range descriptors as JSON.
+    pub fn meta_json(&self) -> String {
+        self.inner.meta_json()
+    }
+
+    /// Copy the `8 × f32` `CAPSULE` track SDF instance buffer out of WASM linear memory.
+    pub fn tracks_buffer(&self) -> Float32Array {
+        Float32Array::from(self.inner.tracks_buffer.as_slice())
+    }
+
+    /// Copy the `8 × f32` `CIRCLE` via (outer + drill) SDF instance buffer out of WASM memory.
+    pub fn vias_buffer(&self) -> Float32Array {
+        Float32Array::from(self.inner.vias_buffer.as_slice())
+    }
+
+    /// Copy the triangulated copper pour `(x, y)` `f32` mm vertex buffer when `poursChanged` is
+    /// `true` and `pourRanges` is non-null; returns `undefined` (`None`) otherwise.
+    pub fn pour_vertices(&self) -> Option<Float32Array> {
+        match &self.inner.pours {
+            PourPayload::Updated { vertices, .. } => Some(Float32Array::from(vertices.as_slice())),
+            PourPayload::Unchanged | PourPayload::Cleared => None,
+        }
+    }
+
+    /// Copy the triangulated copper pour `u32` triangle index buffer when `poursChanged` is
+    /// `true` and `pourRanges` is non-null; returns `undefined` (`None`) otherwise.
+    pub fn pour_indices(&self) -> Option<Uint32Array> {
+        match &self.inner.pours {
+            PourPayload::Updated { indices, .. } => Some(Uint32Array::from(indices.as_slice())),
+            PourPayload::Unchanged | PourPayload::Cleared => None,
+        }
+    }
+}
+
+/// Stateful Web Worker session handle exposed to JavaScript via `wasm-bindgen`.
+#[wasm_bindgen]
+pub struct WasmSession {
+    inner: Session,
+}
+
+impl Default for WasmSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl WasmSession {
+    /// Construct a new empty `WasmSession`.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            inner: Session::new(),
+        }
+    }
+
+    /// Parse a KiCad `.kicad_pcb` (and optional `.kicad_pro`) document and return only the
+    /// encoded static board scene (skipping reference pour triangulation).
+    pub fn load_board(
+        &mut self,
+        pcb_text: &str,
+        pro_text: Option<String>,
+    ) -> Result<EncodedStaticBoard, JsValue> {
+        self.inner
+            .load_board(pcb_text, pro_text.as_deref())
+            .map(|inner| EncodedStaticBoard { inner })
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Initialize the reference timeline from the loaded board's reference copper and return
+    /// encoded frame 0 (triangulating reference pours on demand).
+    pub fn load_reference(&mut self, run_id: u32) -> Result<EncodedFrame, JsValue> {
+        self.inner
+            .load_reference(run_id)
+            .map(|inner| EncodedFrame { inner })
+            .map_err(|e| JsValue::from_str(&e))
     }
 }
 

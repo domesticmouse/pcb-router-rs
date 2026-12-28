@@ -4,12 +4,9 @@
 
 use std::panic::PanicHookInfo;
 
-use earcutr as _;
-use pcb_io as _;
 use pcb_pour as _;
 use pcb_router_grid as _;
 use pcb_router_shape as _;
-use pcb_trace as _;
 
 /// Property name set on `globalThis` by the `wasm32` panic hook before trapping.
 ///
