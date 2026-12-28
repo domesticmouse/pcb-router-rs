@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PROTOTYPE: Canvas 2D vs. WebGL2 PCB Renderer (combined_unit)</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- PROTOTYPE (Wayfinder #222): Throwaway renderer comparison — 3 variants switchable via ?variant= -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="proto-badge">PROTOTYPE #222</span>
+      <strong>combined_unit</strong>
+      <span id="board-summary" class="muted">Loading geometry…</span>
+    </div>
+    <div class="preset-bar" id="preset-bar"></div>
+    <div class="actions">
+      <button id="btn-bench" class="btn-primary" type="button">Run Benchmark Suite</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <section class="panel">
+        <h3>Live Telemetry</h3>
+        <div class="metrics" id="live-metrics">
+          <div class="metric"><span>Renderer</span><strong id="m-renderer">—</strong></div>
+          <div class="metric"><span>Last frame</span><strong id="m-last">—</strong></div>
+          <div class="metric"><span>Avg (30f)</span><strong id="m-avg">—</strong></div>
+          <div class="metric"><span>p95 (30f)</span><strong id="m-p95">—</strong></div>
+          <div class="metric"><span>Zoom</span><strong id="m-zoom">—</strong></div>
+          <div class="metric"><span>Display</span><strong id="m-dpr">—</strong></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Startup / Build Costs</h3>
+        <div class="metrics" id="init-metrics"></div>
+      </section>
+
+      <section class="panel">
+        <h3>Timeline Scrub (30–60 Hz)</h3>
+        <div class="scrub-row">
+          <input id="timeline-slider" type="range" min="0" max="1000" value="1000" />
+          <span id="timeline-label" class="mono">100%</span>
+        </div>
+        <button id="btn-scrub" class="btn-secondary full" type="button">Start 60 Hz Scrub Stress</button>
+      </section>
+
+      <section class="panel">
+        <h3>Copper Layers</h3>
+        <div id="layer-toggles" class="toggle-list"></div>
+      </section>
+
+      <section class="panel">
+        <h3>6-Stage Z-Order Overlays</h3>
+        <div class="toggle-list">
+          <label><input type="checkbox" data-vis="outline" checked /> 1. Board Outline &amp; Cutouts</label>
+          <label><input type="checkbox" data-vis="pours" checked /> 2. Filled Copper Zones</label>
+          <label><input type="checkbox" data-vis="keepouts" checked /> 3. Keepouts</label>
+          <label><input type="checkbox" data-vis="pads" checked /> 5. Pads (SMD + THT)</label>
+          <label><input type="checkbox" data-vis="vias" checked /> 6. Through-Vias</label>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Renderer Controls</h3>
+        <div class="toggle-list">
+          <label title="Renders each copper layer at alpha=1 into an offscreen target, then composites at layer alpha to eliminate same-layer overlap seams.">
+            <input type="checkbox" id="opt-compositing" checked /> Per-layer alpha compositing
+          </label>
+          <label title="Canvas 2D only: caches rasterized pours in an offscreen bitmap between frames when camera/layers don't change (e.g. timeline scrubbing).">
+            <input type="checkbox" id="opt-pour-cache" /> Canvas 2D pour bitmap cache
+          </label>
+          <label title="WebGL2 only: calls gl.bufferSubData on every frame to simulate live router streaming uploads.">
+            <input type="checkbox" id="opt-subdata" /> WebGL2 bufferSubData on scrub
+          </label>
+        </div>
+      </section>
+    </aside>
+
+    <main class="stage" id="stage"></main>
+  </div>
+
+  <!-- Benchmark results modal -->
+  <dialog id="bench-dialog" class="bench-dialog">
+    <div class="dialog-header">
+      <h2>Empirical Benchmark Results — combined_unit</h2>
+      <div class="dialog-actions">
+        <button id="btn-copy-md" class="btn-secondary" type="button">Copy Markdown</button>
+        <button id="btn-close-dialog" class="btn-secondary" type="button">Close</button>
+      </div>
+    </div>
+    <div id="bench-output" class="bench-output">Running…</div>
+  </dialog>
+
+  <!-- Floating bottom-center Prototype Switcher (?variant=) -->
+  <nav class="proto-switcher" aria-label="Prototype renderer variant">
+    <button id="sw-prev" type="button" title="Previous variant (←)">←</button>
+    <span id="sw-label" class="sw-label">Canvas 2D</span>
+    <button id="sw-next" type="button" title="Next variant (→)">→</button>
+  </nav>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
