@@ -31,6 +31,15 @@ pub fn duration_to_ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+/// Compute a non-negative [`Duration`] from two millisecond timestamps, clamping negative,
+/// non-finite, or overflowing deltas to [`Duration::ZERO`].
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn elapsed_from_ms(start_ms: f64, now_ms: f64) -> Duration {
+    let delta_ms = now_ms - start_ms;
+    Duration::try_from_secs_f64(delta_ms / 1000.0).unwrap_or(Duration::ZERO)
+}
+
 /// Monotonic elapsed-time measurement for routing and pour telemetry.
 #[derive(Copy, Clone, Debug)]
 pub struct ElapsedTimer {
@@ -76,8 +85,7 @@ impl ElapsedTimer {
             let Some(clock) = WASM_CLOCK_MS.get() else {
                 return Duration::ZERO;
             };
-            let delta_ms = clock() - start_ms;
-            Duration::try_from_secs_f64(delta_ms / 1000.0).unwrap_or(Duration::ZERO)
+            elapsed_from_ms(start_ms, clock())
         }
     }
 
@@ -102,20 +110,26 @@ mod tests {
     }
 
     #[test]
+    fn elapsed_from_ms_computes_non_negative_duration_and_clamps_invalid_deltas() {
+        assert_eq!(elapsed_from_ms(10.0, 10.0), Duration::ZERO);
+        assert_eq!(elapsed_from_ms(10.0, 35.5), Duration::from_micros(25_500));
+        assert_eq!(elapsed_from_ms(20.0, 10.0), Duration::ZERO);
+        assert_eq!(elapsed_from_ms(0.0, f64::NAN), Duration::ZERO);
+        assert_eq!(elapsed_from_ms(0.0, f64::INFINITY), Duration::ZERO);
+        assert_eq!(elapsed_from_ms(0.0, f64::MAX), Duration::ZERO);
+    }
+
+    #[test]
     fn elapsed_timer_is_monotonic_and_non_negative() {
         let timer = ElapsedTimer::start();
         let first = timer.elapsed();
-        // Do a small amount of deterministic work so elapsed time cannot go backwards.
-        let mut acc = 0u64;
-        for i in 0..10_000u64 {
-            acc = acc.wrapping_add(std::hint::black_box(i));
-        }
-        let _ = std::hint::black_box(acc);
+        std::thread::sleep(Duration::from_millis(2));
         let second = timer.elapsed();
         let ms = timer.elapsed_ms();
 
-        assert!(second >= first);
-        assert!(ms >= duration_to_ms(first));
-        assert!(ms.is_finite() && ms >= 0.0);
+        assert!(second > first);
+        assert!(second > Duration::ZERO);
+        assert!(ms >= duration_to_ms(second));
+        assert!(ms.is_finite() && ms > 1.0);
     }
 }
