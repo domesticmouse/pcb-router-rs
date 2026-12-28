@@ -10,11 +10,12 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Div, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    Styled, Subscription, Task, Window, div, px, rgb,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px, rgb,
 };
 use pcb_core::{Board, LayerId, RoutePhase, RoutingSolution};
 use pcb_harness::FixtureSummary;
@@ -29,6 +30,10 @@ use crate::state::{
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const ELAPSED_UPDATE_STEP_MS: u64 = 250; // 4 Hz elapsed display cadence during silent passes
 const DEFAULT_FIXTURE_ID: &str = "sample_breakout";
+const TIMELINE_SLIDER_MIN_WIDTH: f32 = 120.0;
+const TIMELINE_LIVE_BTN_WIDTH: f32 = 72.0;
+const TIMELINE_COUNTER_WIDTH: f32 = 104.0;
+const TIMELINE_EVENT_LABEL_WIDTH: f32 = 320.0;
 
 /// Root GPUI view composing the toolbar, layer sidebar, isolated `BoardCanvas`, and timeline bar.
 pub struct PcbViewerApp {
@@ -758,10 +763,13 @@ impl PcbViewerApp {
             format!("{} / {}", frame + 1, total)
         };
         let event_label = self.active_event_label();
+        let tooltip_text = event_label.clone();
+        let mono_font = cx.theme().mono_font_family.clone();
 
         let step_back_btn = Button::new("btn-step-back")
             .small()
             .outline()
+            .flex_shrink_0()
             .disabled(total == 0 || frame == 0)
             .label("<")
             .on_click(cx.listener(|this, _, window, cx| {
@@ -772,6 +780,7 @@ impl PcbViewerApp {
         let step_fwd_btn = Button::new("btn-step-fwd")
             .small()
             .outline()
+            .flex_shrink_0()
             .disabled(total == 0 || frame + 1 >= total)
             .label(">")
             .on_click(cx.listener(|this, _, window, cx| {
@@ -782,6 +791,8 @@ impl PcbViewerApp {
         let live_btn = Button::new("btn-live")
             .small()
             .outline()
+            .w(px(TIMELINE_LIVE_BTN_WIDTH))
+            .flex_shrink_0()
             .selected(is_live)
             .label(if is_live { "Live ●" } else { "Live" })
             .on_click(cx.listener(|this, _, window, cx| {
@@ -804,17 +815,30 @@ impl PcbViewerApp {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(120.0))
+                    .min_w(px(TIMELINE_SLIDER_MIN_WIDTH))
                     .child(Slider::new(&self.timeline_slider)),
             )
             .child(live_btn)
-            .child(div().text_xs().text_color(muted).child(frame_counter))
             .child(
                 div()
-                    .max_w(px(360.0))
+                    .w(px(TIMELINE_COUNTER_WIDTH))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_xs()
+                    .font_family(mono_font)
+                    .text_right()
+                    .text_color(muted)
+                    .child(frame_counter),
+            )
+            .child(
+                div()
+                    .id("timeline-event-label")
+                    .w(px(TIMELINE_EVENT_LABEL_WIDTH))
+                    .flex_shrink_0()
                     .truncate()
                     .text_xs()
                     .text_color(fg)
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                     .child(event_label),
             )
     }
