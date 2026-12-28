@@ -52,20 +52,70 @@ jobs:
           name: routing-evidence-site
           path: _site
           retention-days: 30
+          if-no-files-found: error
+
+  build-web:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/pcb-wasm
+
+      - name: Build WASM and web bundle
+        uses: ./.github/actions/build-web
+
+      - name: Upload web-dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 7
+          if-no-files-found: error
+
+  assemble-pages:
+    if: github.event_name != 'pull_request'
+    needs: [build, build-web]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download routing-evidence-site artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: routing-evidence-site
+          path: _site
+
+      - name: Download web-dist artifact into _site/viewer
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: _site/viewer
+
+      - name: Verify assembled Pages site
+        run: |
+          test -f _site/index.html
+          test -f _site/viewer/index.html
+          test -f _site/viewer/fixtures/index.json
 
       - name: Setup GitHub Pages
-        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
 
       - name: Upload GitHub Pages artifact
-        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: assemble-pages
     runs-on: ubuntu-latest
     environment:
       name: github-pages

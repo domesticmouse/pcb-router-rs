@@ -17,11 +17,8 @@
     type OverlayKey,
   } from './state/visibility.ts';
   import { WorkbenchState } from './state/workbench.svelte.ts';
-  import {
-    WorkerController,
-    fetchFixtureIndex,
-    selectDefaultFixture,
-  } from './worker/controller.ts';
+  import { resolveInitialQuery, syncViewerUrl } from './url/query.ts';
+  import { WorkerController, fetchFixtureIndex } from './worker/controller.ts';
   import type { EngineMode } from './worker/protocol.ts';
 
   const workbench = new WorkbenchState();
@@ -47,6 +44,7 @@
     if (!entry) return;
     workbench.selectedFixtureId = entry.id;
     workbench.clearError();
+    syncViewerUrl(entry.id, workbench.mode);
     void workerRef?.loadFixture(entry, workbench.mode, document.baseURI);
   }
 
@@ -57,6 +55,9 @@
     const committedId = workerRef?.getCommittedFixtureId();
     if (committedId) {
       workbench.selectedFixtureId = committedId;
+    }
+    if (workbench.fixtures.some((f) => f.id === workbench.selectedFixtureId)) {
+      syncViewerUrl(workbench.selectedFixtureId, nextMode);
     }
     if (nextMode === 'reference') {
       workerRef?.switchToReference();
@@ -192,6 +193,7 @@
           const committedId = workerController.getCommittedFixtureId();
           if (committedId) {
             workbench.selectedFixtureId = committedId;
+            syncViewerUrl(committedId, workbench.mode);
           }
           workbench.setError(message);
         },
@@ -205,16 +207,22 @@
         const entries = await fetchFixtureIndex(document.baseURI, abort.signal);
         if (abort.signal.aborted) return;
         workbench.fixtures = entries;
-        const initial = selectDefaultFixture(entries);
-        if (!initial) {
+        const resolved = resolveInitialQuery(window.location.search, entries);
+        if (!resolved.fixture) {
           workbench.status = 'Error';
           workbench.setError('No KiCad fixtures found in fixtures/index.json.');
           return;
         }
-        workbench.selectedFixtureId = initial.id;
-        await workerController.loadFixture(initial, workbench.mode, document.baseURI);
+        workbench.mode = resolved.mode;
+        workbench.selectedFixtureId = resolved.fixture.id;
+        if (resolved.notice !== null) {
+          workbench.setError(resolved.notice);
+        }
+        syncViewerUrl(resolved.fixture.id, resolved.mode);
+        await workerController.loadFixture(resolved.fixture, resolved.mode, document.baseURI);
       } catch (err) {
         if (abort.signal.aborted) return;
+        workbench.fixtures = [];
         workbench.status = 'Error';
         workbench.setError(err instanceof Error ? err.message : String(err));
       }

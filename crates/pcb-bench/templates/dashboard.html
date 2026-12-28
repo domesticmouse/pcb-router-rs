@@ -174,10 +174,21 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
     padding: 9px 12px;
     background: var(--surface-2);
     font-family: var(--mono);
     font-size: 12px;
+  }
+  .card-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .viewer-link {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
   }
   .card-stats {
     padding: 6px 12px;
@@ -272,6 +283,7 @@
         <span>commit: {% if is_local_commit %}<code>{{ short_sha }}</code>{% else %}<a href="https://github.com/{{ repo }}/commit/{{ commit }}"><code>{{ short_sha }}</code></a>{% endif %}</span>
         <span>built: <code>{{ generated_at }}</code></span>
         <a href="metrics.json">metrics.json</a>
+        <a href="./viewer/">Interactive Viewer</a>
       </div>
     </div>
     <div class="legend" aria-label="Layer color legend">
@@ -414,7 +426,7 @@
         <tbody>
 {%- for fx in kicad_fixtures %}
           <tr>
-            <td><a href="#kicad-{{ fx.id }}"><code>{{ fx.id }}</code></a></td>
+            <td><a href="#kicad-{{ fx.id }}"><code>{{ fx.id }}</code></a> · <a class="viewer-link" href="./viewer/?fixture={{ fx.id }}">Viewer</a></td>
             <td class="num">{{ fx.width_mm_1 }}&times;{{ fx.height_mm_1 }} mm</td>
             <td class="num">{{ fx.layers }}L / {{ fx.nets }}N</td>
             <td><span class="badge {{ fx.reference.badge_class() }}">{{ fx.reference.status_label() }}</span> <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">{{ fx.reference.len_1 }}mm · {{ fx.reference.vias }}v{% if fx.reference.zones > 0 %} · {{ fx.reference.zones }}z{% endif %} · {{ fx.reference.drc }} drc · drc {{ fx.reference.drc_ms_1 }}ms</span></td>
@@ -442,7 +454,10 @@
         <article class="card" data-engine="kicad-reference">
           <div class="card-head">
             <span>kicad-reference<span class="badge badge-ref">existing</span></span>
-            <span class="badge {{ fx.reference.badge_class() }}">{{ fx.reference.status_label() }}</span>
+            <span class="card-head-actions">
+              <a class="viewer-link" href="./viewer/?fixture={{ fx.id }}&amp;mode=reference">Open in Viewer</a>
+              <span class="badge {{ fx.reference.badge_class() }}">{{ fx.reference.status_label() }}</span>
+            </span>
           </div>
           <div class="card-stats">nets {{ fx.reference.routed_nets }}/{{ fx.reference.total_nets }} · len {{ fx.reference.len_2 }}mm · tracks {{ fx.reference.tracks }} · vias {{ fx.reference.vias }} · zones {{ fx.reference.zones }} · drc {{ fx.reference.drc }} · drc {{ fx.reference.drc_ms_2 }}ms{{ fx.reference.pour_note }}{% if let Some(width) = fx.reference.width_note %}{{ width }}{% endif %}</div>
 {%- if let Some(svg) = fx.reference.svg_rel %}
@@ -458,7 +473,10 @@
         <article class="card" data-engine="{{ o.engine_slug }}">
           <div class="card-head">
             <span>{{ o.engine_name }}</span>
-            <span class="badge {{ o.badge_class }}">{{ o.status_label }}</span>
+            <span class="card-head-actions">
+              <a class="viewer-link" href="./viewer/?fixture={{ fx.id }}&amp;mode={{ o.viewer_mode }}">Open in Viewer</a>
+              <span class="badge {{ o.badge_class }}">{{ o.status_label }}</span>
+            </span>
           </div>
           <div class="card-stats">nets {{ o.routed_nets }}/{{ o.total_nets }} · len {{ o.len_2 }}mm ({{ o.pct }}) · vias {{ o.vias }} ({{ o.via_delta }}) · drc {{ o.drc }} · iters {{ o.iterations }} · {{ o.ms_2 }}ms · drc {{ o.drc_ms_2 }}ms{% if let Some(heap) = o.heap %} · heap {% if o.heap_class.is_empty() %}{{ heap }}{% else %}<span class="{{ o.heap_class }}">{{ heap }}</span>{% endif %}{% endif %}{% if let Some(pour) = o.pour_note %}{{ pour }}{% endif %}{% if let Some(width) = o.width_note %}{{ width }}{% endif %}</div>
 {%- if !o.notes.is_empty() %}

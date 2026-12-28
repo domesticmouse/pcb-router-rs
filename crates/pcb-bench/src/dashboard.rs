@@ -148,6 +148,7 @@ impl KicadReferenceView<'_> {
 struct KicadOutcomeView<'a> {
     engine_slug: &'a str,
     engine_name: &'a str,
+    viewer_mode: &'a str,
     badge_class: &'static str,
     status_label: &'static str,
     routed_nets: usize,
@@ -274,6 +275,15 @@ impl WidthFidelitySummary {
                 self.under_target_wirelength_mm, self.under_target_track_count
             ),
         })
+    }
+}
+
+fn viewer_mode_for_engine(slug: &str) -> &str {
+    match slug {
+        "kicad-reference" => "reference",
+        "grid-pathfinder" => "grid",
+        "shape-pathfinder" => "shape",
+        other => other,
     }
 }
 
@@ -490,6 +500,7 @@ pub(crate) fn render_dashboard_html(
                     KicadOutcomeView {
                         engine_slug: &run.slug,
                         engine_name: &run.report.router_name,
+                        viewer_mode: viewer_mode_for_engine(&run.slug),
                         badge_class,
                         status_label: st.label(),
                         routed_nets: o.drc.metrics.routed_nets,
@@ -816,5 +827,105 @@ mod tests {
             (Some("512.0 KiB".to_string()), "")
         );
         assert_eq!(format_kicad_heap(None, None), (None, ""));
+    }
+
+    #[test]
+    fn dashboard_emits_viewer_links_in_header_kicad_rows_and_engine_cards_but_not_synthetic_scenarios()
+     {
+        let sc = scenarios::all_scenarios()
+            .into_iter()
+            .take(1)
+            .collect::<Vec<_>>();
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let fixture = fixtures.into_iter().next().unwrap();
+        let cfg = serial_no_output_cfg();
+
+        let make_run = |slug: &str| {
+            let mut report = run_suite(&StubRouter, &sc, &cfg);
+            report.router_name = slug.to_string();
+            let mut fixture_report =
+                run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
+            fixture_report.router_name = slug.to_string();
+            EngineRun {
+                slug: slug.to_string(),
+                tagline: "test engine",
+                is_baseline: false,
+                report,
+                fixture_report,
+            }
+        };
+
+        let runs = vec![make_run("grid-pathfinder"), make_run("shape-pathfinder")];
+        let args = parse_args_from(["--commit", "abc1234", "--ref", "main", "--repo", "o/r"]);
+
+        let html = render_dashboard_html(
+            &args,
+            "2026-01-01T00:00:00Z",
+            &sc,
+            std::slice::from_ref(&fixture),
+            &runs,
+        );
+
+        // 1. Top header link to Interactive Viewer.
+        assert!(
+            html.contains(r#"<a href="./viewer/">Interactive Viewer</a>"#),
+            "expected top header Interactive Viewer link"
+        );
+
+        // 2. KiCad Fixtures table row link to ./viewer/?fixture=<id>.
+        assert!(
+            html.contains(r#"href="./viewer/?fixture=sample_breakout""#),
+            "expected KiCad Fixtures row viewer link"
+        );
+
+        // 3. Per-engine KiCad fixture cards: Open in Viewer with mode=<mode>.
+        assert!(
+            html.contains(
+                r#"href="./viewer/?fixture=sample_breakout&amp;mode=reference">Open in Viewer</a>"#
+            ),
+            "expected kicad-reference card Open in Viewer link"
+        );
+        assert!(
+            html.contains(
+                r#"href="./viewer/?fixture=sample_breakout&amp;mode=grid">Open in Viewer</a>"#
+            ),
+            "expected grid-pathfinder card Open in Viewer link"
+        );
+        assert!(
+            html.contains(
+                r#"href="./viewer/?fixture=sample_breakout&amp;mode=shape">Open in Viewer</a>"#
+            ),
+            "expected shape-pathfinder card Open in Viewer link"
+        );
+
+        // All ./viewer/ links must be same-tab (no target="_blank").
+        for segment in html.split(r#"href="./viewer/"#).skip(1) {
+            let tag_end = segment.find('>').unwrap_or(segment.len());
+            assert!(
+                !segment[..tag_end].contains("target="),
+                "viewer link must open in the same tab: {}",
+                &segment[..tag_end]
+            );
+        }
+
+        // Synthetic scenario sections must emit zero ./viewer/ links.
+        let kicad_start = html
+            .find(r#"id="kicad-heading""#)
+            .expect("kicad section should exist");
+        let matrix_start = html
+            .find(r#"id="matrix-heading""#)
+            .expect("synthetic scenario matrix should exist");
+        let synthetic_region = &html[matrix_start..kicad_start];
+        assert!(
+            !synthetic_region.contains("./viewer/"),
+            "synthetic scenario sections must not emit ./viewer/ links"
+        );
+
+        // When only synthetic scenarios are rendered, only the header link is present.
+        let synthetic_only_html =
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
+        assert_eq!(synthetic_only_html.matches("./viewer/").count(), 1);
     }
 }
