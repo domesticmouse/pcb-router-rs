@@ -161,6 +161,8 @@ export class WorkerController {
   private latestEventMeta: EventMeta | null = null;
   private latestPours: DynamicFrameScene['pours'] = undefined;
   private pinnedMissedPourUpdate = false;
+  private frameRequestInFlight = false;
+  private pendingScrubFrameIndex: number | null = null;
   private pendingIntent: PendingIntent | null = null;
   private fetchAbort: AbortController | null = null;
 
@@ -207,6 +209,9 @@ export class WorkerController {
   }
 
   setScrubMode(mode: ScrubMode): void {
+    if (this.status !== 'Running' && this.status !== 'Finished') {
+      return;
+    }
     const prev = this.scrubMode;
     this.scrubMode = mode;
 
@@ -221,15 +226,10 @@ export class WorkerController {
             this.totalEvents,
             this.eventMeta,
           );
-          this.worker.postMessage({
-            type: 'getFrame',
-            runId: this.activeRunId,
-            frameIndex: lastIndex,
-            knownPourRevision: this.renderedPourRevision,
-          });
+          this.dispatchGetFrame(lastIndex);
           return;
         }
-      } else if (this.latestFrame) {
+      } else if (this.status === 'Running' && this.latestFrame) {
         const frameToEmit: DynamicFrameScene =
           this.pinnedMissedPourUpdate && this.latestFrame.pours === undefined
             ? { ...this.latestFrame, pours: this.latestPours }
@@ -261,7 +261,8 @@ export class WorkerController {
   /**
    * Request a specific post-run timeline frame via `getFrame`, switching `ScrubMode` to `Pinned`
    * and passing `renderedPourRevision` so adjacent frames sharing a pour revision skip
-   * re-triangulation in WASM.
+   * re-triangulation in WASM. At most one `getFrame` is in flight at a time so `knownPourRevision`
+   * never desynchronizes across rapid slider scrubs.
    */
   requestFrame(frameIndex: number): void {
     if (
@@ -282,10 +283,21 @@ export class WorkerController {
       this.totalEvents,
       this.eventMeta,
     );
+    this.dispatchGetFrame(clamped);
+  }
+
+  private dispatchGetFrame(frameIndex: number): void {
+    if (!this.worker || !this.workerReady) return;
+    if (this.frameRequestInFlight) {
+      this.pendingScrubFrameIndex = frameIndex;
+      return;
+    }
+    this.frameRequestInFlight = true;
+    this.pendingScrubFrameIndex = null;
     this.worker.postMessage({
       type: 'getFrame',
       runId: this.activeRunId,
-      frameIndex: clamped,
+      frameIndex,
       knownPourRevision: this.renderedPourRevision,
     });
   }
@@ -303,6 +315,8 @@ export class WorkerController {
     this.latestEventMeta = null;
     this.latestPours = undefined;
     this.pinnedMissedPourUpdate = false;
+    this.frameRequestInFlight = false;
+    this.pendingScrubFrameIndex = null;
   }
 
   /**
@@ -841,6 +855,7 @@ export class WorkerController {
         if (msg.runId !== this.activeRunId) {
           return;
         }
+        this.frameRequestInFlight = false;
         this.emitFrame(msg.frame);
         if (this.activeMode === 'reference') {
           this.setTelemetry('Idle', null, 0, 1, msg.eventMeta);
@@ -852,6 +867,11 @@ export class WorkerController {
             this.totalEvents,
             msg.eventMeta,
           );
+          if (this.pendingScrubFrameIndex !== null && this.status === 'Finished') {
+            const nextIndex = this.pendingScrubFrameIndex;
+            this.pendingScrubFrameIndex = null;
+            this.dispatchGetFrame(nextIndex);
+          }
         }
         break;
       }
