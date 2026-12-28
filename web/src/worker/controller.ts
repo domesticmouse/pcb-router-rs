@@ -1,7 +1,24 @@
 import type { DynamicFrameScene, StaticBoardScene } from '../renderer/types.ts';
-import type { FixtureIndexEntry, WorkerRequest, WorkerResponse } from './protocol.ts';
+import type {
+  EngineMode,
+  EventMeta,
+  FixtureIndexEntry,
+  RoutedMode,
+  RunStatus,
+  ScrubMode,
+  WorkerRequest,
+  WorkerResponse,
+} from './protocol.ts';
 
-export type ControllerStatus = 'idle' | 'loading' | 'ready' | 'error';
+export const ELAPSED_TICK_MS = 250; // 4 Hz main-thread elapsed timer in Running
+
+export interface RunTelemetry {
+  readonly status: RunStatus;
+  readonly activePhase: string | null;
+  readonly elapsedMs: number;
+  readonly totalEvents: number;
+  readonly eventMeta: EventMeta | null;
+}
 
 export interface WorkerLike {
   onmessage: ((event: MessageEvent<WorkerResponse>) => void) | null;
@@ -12,22 +29,51 @@ export interface WorkerLike {
 }
 
 export interface WorkerControllerCallbacks {
-  onBoardLoaded: (scene: StaticBoardScene) => void;
+  onBoardLoaded: (scene: StaticBoardScene, options: { readonly refitCamera: boolean }) => void;
   onFrame: (frame: DynamicFrameScene) => void;
-  onStatus: (status: ControllerStatus) => void;
+  onTelemetry: (telemetry: RunTelemetry) => void;
   onError: (message: string) => void;
 }
 
 export interface WorkerControllerOptions {
   wasmUrl: string;
   createWorker?: () => WorkerLike;
+  fetchFn?: typeof fetch;
+  now?: () => number;
+  setIntervalFn?: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
+  clearIntervalFn?: (id: ReturnType<typeof setInterval>) => void;
   callbacks: WorkerControllerCallbacks;
 }
 
-interface PendingLoadIntent {
+interface CommittedFixture {
   readonly fixtureId: string;
   readonly pcbText: string;
   readonly proText: string | null;
+}
+
+type PendingIntent =
+  | {
+      readonly kind: 'loadFixture';
+      readonly fixtureId: string;
+      readonly pcbText: string;
+      readonly proText: string | null;
+      readonly mode: EngineMode;
+      readonly refitCamera: boolean;
+    }
+  | {
+      readonly kind: 'run';
+      readonly mode: RoutedMode;
+    }
+  | {
+      readonly kind: 'reference';
+    };
+
+interface InFlightLoad {
+  readonly requestId: number;
+  readonly fixture: CommittedFixture;
+  readonly refitCamera: boolean;
+  readonly afterLoad:
+    { readonly kind: 'reference' } | { readonly kind: 'run'; readonly mode: RoutedMode };
 }
 
 const DEFAULT_FIXTURE_ID = 'kick_drum';
@@ -38,9 +84,10 @@ const DEFAULT_FIXTURE_ID = 'kick_drum';
 export async function fetchFixtureIndex(
   baseUri: string = document.baseURI,
   signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<FixtureIndexEntry[]> {
   const url = new URL('fixtures/index.json', baseUri);
-  const res = await fetch(url, { signal });
+  const res = await fetchFn(url, { signal });
   if (!res.ok) {
     throw new Error(`Failed to fetch fixtures/index.json (${res.status} ${res.statusText})`);
   }
@@ -71,25 +118,51 @@ export function selectDefaultFixture(
  *
  * Enforces:
  * - Single-worker invariant (synchronously terminates any prior worker before spawning a new one)
- * - Monotonic `workerGen`, `requestId`, and `runId` fencing against stale `postMessage` frames
+ * - Closure-captured monotonic `workerGen`, `requestId`, and `runId` fencing
  * - `AbortController` cancellation of in-flight fixture fetches
  * - 1-slot `pendingIntent` coalescing while a fresh worker boots (`init` -> `ready`)
+ * - Hard-cancel `stop()` via `worker.terminate()` + eager unloaded-worker respawn
+ * - Lazy re-hydration of retained fixture strings on next `Run` or `KiCad Reference` switch
+ * - Unconditional worker recycle on fixture switch, `Stop`, fatal crash/OOM, and before any
+ *   subsequent routed `Run` (never terminating on normal run completion so `TimelineStore` stays live)
+ * - 4 Hz main-thread elapsed timer while `Running` (no automatic wall-clock timeout)
  */
 export class WorkerController {
   private readonly wasmUrl: string;
   private readonly createWorker: () => WorkerLike;
+  private readonly fetchFn: typeof fetch;
+  private readonly now: () => number;
+  private readonly setIntervalFn: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
+  private readonly clearIntervalFn: (id: ReturnType<typeof setInterval>) => void;
   private readonly callbacks: WorkerControllerCallbacks;
 
   private worker: WorkerLike | null = null;
   private workerGen = 0;
   private workerReady = false;
   private workerLoadedFixtureId: string | null = null;
+  private hasExecutedRoutedRun = false;
+
   private nextRequestId = 0;
   private activeRequestId = 0;
+  private inFlightLoad: InFlightLoad | null = null;
+
   private nextRunId = 0;
   private activeRunId = 0;
-  private pendingIntent: PendingLoadIntent | null = null;
+
+  private committedFixture: CommittedFixture | null = null;
+  private activeMode: EngineMode = 'reference';
+  private scrubMode: ScrubMode = 'FollowLive';
+  private pendingIntent: PendingIntent | null = null;
   private fetchAbort: AbortController | null = null;
+
+  private status: RunStatus = 'Idle';
+  private activePhase: string | null = null;
+  private elapsedMs = 0;
+  private totalEvents = 0;
+  private eventMeta: EventMeta | null = null;
+
+  private runStartedAtMs = 0;
+  private elapsedTimerId: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
   constructor(options: WorkerControllerOptions) {
@@ -97,14 +170,32 @@ export class WorkerController {
     this.createWorker =
       options.createWorker ??
       (() => new Worker(new URL('./router.worker.ts', import.meta.url), { type: 'module' }));
+    this.fetchFn = options.fetchFn ?? globalThis.fetch;
+    this.now = options.now ?? (() => performance.now());
+    this.setIntervalFn = options.setIntervalFn ?? ((fn, ms) => globalThis.setInterval(fn, ms));
+    this.clearIntervalFn = options.clearIntervalFn ?? ((id) => globalThis.clearInterval(id));
     this.callbacks = options.callbacks;
   }
 
+  getStatus(): RunStatus {
+    return this.status;
+  }
+
+  getScrubMode(): ScrubMode {
+    return this.scrubMode;
+  }
+
+  setScrubMode(mode: ScrubMode): void {
+    this.scrubMode = mode;
+  }
+
   /**
-   * Fetch `<entry.id>.kicad_pcb` (and optional `.kicad_pro`) and load it in `KiCad Reference` mode.
+   * Fetch `<entry.id>.kicad_pcb` (and optional `.kicad_pro`) and load it in `mode`, refitting
+   * `Camera` and resetting `LayerVisibility`.
    */
-  async loadFixtureForReference(
+  async loadFixture(
     entry: FixtureIndexEntry,
+    mode: EngineMode,
     baseUri: string = document.baseURI,
   ): Promise<void> {
     if (this.disposed) return;
@@ -112,11 +203,25 @@ export class WorkerController {
     this.fetchAbort?.abort();
     const abort = new AbortController();
     this.fetchAbort = abort;
-    this.callbacks.onStatus('loading');
+
+    this.stopElapsedTimer();
+    this.activeMode = mode;
+    this.scrubMode = 'FollowLive';
+    this.activeRequestId = ++this.nextRequestId;
+    this.inFlightLoad = null;
+    this.activeRunId = ++this.nextRunId;
+    this.pendingIntent = null;
+
+    // Terminate any running or previously loaded worker immediately on fixture switch.
+    if (this.worker && (this.workerLoadedFixtureId !== null || this.hasExecutedRoutedRun)) {
+      this.terminateWorker();
+    }
+
+    this.setTelemetry('Loading', null, 0, 0, null);
 
     try {
       const fetchFixtureText = async (filename: string): Promise<string> => {
-        const res = await fetch(new URL(`fixtures/${filename}`, baseUri), {
+        const res = await this.fetchFn(new URL(`fixtures/${filename}`, baseUri), {
           signal: abort.signal,
         });
         if (!res.ok) {
@@ -134,29 +239,60 @@ export class WorkerController {
       if (abort.signal.aborted || this.disposed) {
         return;
       }
-      this.loadBoardForReference(entry.id, pcbText, proText);
+      this.loadBoardStrings(entry.id, pcbText, proText, mode);
     } catch (err) {
       if (abort.signal.aborted || this.disposed) {
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      this.callbacks.onStatus('error');
+      this.setTelemetry(
+        'Error',
+        this.activePhase,
+        this.elapsedMs,
+        this.totalEvents,
+        this.eventMeta,
+      );
       this.callbacks.onError(message);
     }
   }
 
   /**
-   * Load raw `.kicad_pcb` (and optional `.kicad_pro`) text into the worker and request
-   * `KiCad Reference` frame 0.
+   * Load raw `.kicad_pcb` (and optional `.kicad_pro`) text into a fresh worker and enter `mode`.
    */
-  loadBoardForReference(fixtureId: string, pcbText: string, proText: string | null): void {
+  loadBoardStrings(
+    fixtureId: string,
+    pcbText: string,
+    proText: string | null,
+    mode: EngineMode,
+  ): void {
     if (this.disposed) return;
 
-    this.callbacks.onStatus('loading');
-    const intent: PendingLoadIntent = { fixtureId, pcbText, proText };
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+    this.stopElapsedTimer();
 
-    // Always recycle the worker when switching fixtures or when no worker exists yet.
-    if (!this.worker || this.workerLoadedFixtureId !== null || this.activeRequestId > 0) {
+    this.activeMode = mode;
+    this.scrubMode = 'FollowLive';
+    this.activeRunId = ++this.nextRunId;
+    this.setTelemetry('Loading', null, 0, 0, null);
+
+    const intent: PendingIntent = {
+      kind: 'loadFixture',
+      fixtureId,
+      pcbText,
+      proText,
+      mode,
+      refitCamera: true,
+    };
+
+    // Unconditionally recycle any worker that has loaded a fixture or executed a routed run.
+    // If a fresh unloaded worker is already booting, coalesce into its 1-slot pendingIntent.
+    if (
+      !this.worker ||
+      this.workerLoadedFixtureId !== null ||
+      this.hasExecutedRoutedRun ||
+      this.inFlightLoad !== null
+    ) {
       this.pendingIntent = intent;
       this.spawnFreshWorker();
       return;
@@ -167,15 +303,163 @@ export class WorkerController {
       return;
     }
 
-    this.dispatchLoadBoard(intent);
+    this.executeIntent(intent);
+  }
+
+  /**
+   * Start a routed run (`GridRouter` or `ShapeRouter`) on the currently committed fixture.
+   *
+   * - Unconditionally recycles the worker if a previous routed run has executed on it.
+   * - Lazily re-hydrates retained fixture strings (preserving `Camera`) if the worker is unloaded.
+   * - Keeps initial first-run warm when transitioning from `KiCad Reference`.
+   */
+  startRun(mode: RoutedMode): void {
+    if (this.disposed || !this.committedFixture) return;
+
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+    this.stopElapsedTimer();
+
+    this.activeMode = mode;
+    this.scrubMode = 'FollowLive';
+    this.activeRunId = ++this.nextRunId;
+
+    const intent: PendingIntent = { kind: 'run', mode };
+
+    // Always recycle if a previous routed run has executed on this worker or no worker exists.
+    if (!this.worker || this.hasExecutedRoutedRun) {
+      this.setTelemetry('Loading', null, 0, 0, null);
+      this.pendingIntent = intent;
+      this.spawnFreshWorker();
+      return;
+    }
+
+    if (!this.workerReady) {
+      this.setTelemetry('Loading', null, 0, 0, null);
+      this.pendingIntent = intent;
+      return;
+    }
+
+    this.executeIntent(intent);
+  }
+
+  /**
+   * Switch to `KiCad Reference` mode on the currently committed fixture, cancelling any active
+   * run while preserving `Camera` and `LayerVisibility`.
+   */
+  switchToReference(): void {
+    if (this.disposed) return;
+
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+    this.stopElapsedTimer();
+
+    this.activeMode = 'reference';
+    this.scrubMode = 'FollowLive';
+    this.activeRunId = ++this.nextRunId;
+
+    if (!this.committedFixture) {
+      this.setTelemetry('Idle', null, 0, 0, null);
+      return;
+    }
+
+    const intent: PendingIntent = { kind: 'reference' };
+
+    // If a routed run is actively executing, hard-cancel by terminating and respawning.
+    if (!this.worker || this.status === 'Running') {
+      this.setTelemetry('Loading', null, 0, 0, null);
+      this.pendingIntent = intent;
+      this.spawnFreshWorker();
+      return;
+    }
+
+    if (!this.workerReady) {
+      this.setTelemetry('Loading', null, 0, 0, null);
+      this.pendingIntent = intent;
+      return;
+    }
+
+    this.executeIntent(intent);
+  }
+
+  /**
+   * Hard-cancel an in-flight routed run via `worker.terminate()`, freezing the canvas on the last
+   * rendered frame, transitioning immediately to `Cancelled`, and eagerly respawning an unloaded
+   * worker that will lazily re-hydrate the retained fixture on the next `Run` or `KiCad Reference`.
+   */
+  stop(): void {
+    if (this.disposed || this.status !== 'Running') return;
+
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+    this.stopElapsedTimer();
+
+    this.activeRequestId = ++this.nextRequestId;
+    this.inFlightLoad = null;
+    this.activeRunId = ++this.nextRunId;
+    this.pendingIntent = null;
+
+    this.setTelemetry(
+      'Cancelled',
+      this.activePhase,
+      this.elapsedMs,
+      this.totalEvents,
+      this.eventMeta,
+    );
+
+    // Synchronously terminate the running worker and eagerly respawn an unloaded worker.
+    this.spawnFreshWorker();
   }
 
   dispose(): void {
     this.disposed = true;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
+    this.stopElapsedTimer();
     this.pendingIntent = null;
+    this.inFlightLoad = null;
     this.terminateWorker();
+  }
+
+  private setTelemetry(
+    status: RunStatus,
+    activePhase: string | null,
+    elapsedMs: number,
+    totalEvents: number,
+    eventMeta: EventMeta | null,
+  ): void {
+    this.status = status;
+    this.activePhase = activePhase;
+    this.elapsedMs = elapsedMs;
+    this.totalEvents = totalEvents;
+    this.eventMeta = eventMeta;
+    this.callbacks.onTelemetry({
+      status,
+      activePhase,
+      elapsedMs,
+      totalEvents,
+      eventMeta,
+    });
+  }
+
+  private startElapsedTimer(): void {
+    this.stopElapsedTimer();
+    this.runStartedAtMs = this.now();
+    this.elapsedTimerId = this.setIntervalFn(() => {
+      if (this.disposed || this.status !== 'Running') {
+        this.stopElapsedTimer();
+        return;
+      }
+      const nextElapsed = Math.max(0, this.now() - this.runStartedAtMs);
+      this.setTelemetry('Running', this.activePhase, nextElapsed, this.totalEvents, this.eventMeta);
+    }, ELAPSED_TICK_MS);
+  }
+
+  private stopElapsedTimer(): void {
+    if (this.elapsedTimerId !== null) {
+      this.clearIntervalFn(this.elapsedTimerId);
+      this.elapsedTimerId = null;
+    }
   }
 
   private terminateWorker(): void {
@@ -188,6 +472,8 @@ export class WorkerController {
     }
     this.workerReady = false;
     this.workerLoadedFixtureId = null;
+    this.hasExecutedRoutedRun = false;
+    this.inFlightLoad = null;
   }
 
   private spawnFreshWorker(): void {
@@ -208,37 +494,113 @@ export class WorkerController {
         return;
       }
       const message = event.message || 'Web Worker crashed unexpectedly';
-      this.terminateWorker();
-      this.callbacks.onStatus('error');
-      this.callbacks.onError(message);
+      this.handleFatalWorkerCrash(message, true);
     };
 
     worker.onmessageerror = () => {
       if (this.disposed || gen !== this.workerGen) {
         return;
       }
-      this.terminateWorker();
-      this.callbacks.onStatus('error');
-      this.callbacks.onError('Failed to deserialize message from Web Worker');
+      this.handleFatalWorkerCrash('Failed to deserialize message from Web Worker', true);
     };
 
     worker.postMessage({ type: 'init', wasmUrl: this.wasmUrl });
   }
 
-  private dispatchLoadBoard(intent: PendingLoadIntent): void {
+  private handleFatalWorkerCrash(message: string, respawn: boolean): void {
+    this.stopElapsedTimer();
+    this.pendingIntent = null;
+    this.inFlightLoad = null;
+    this.activeRequestId = ++this.nextRequestId;
+    this.activeRunId = ++this.nextRunId;
+
+    this.setTelemetry('Error', this.activePhase, this.elapsedMs, this.totalEvents, this.eventMeta);
+    this.callbacks.onError(message);
+
+    if (respawn) {
+      this.spawnFreshWorker();
+    } else {
+      this.terminateWorker();
+    }
+  }
+
+  private executeIntent(intent: PendingIntent): void {
     if (!this.worker || !this.workerReady) {
       this.pendingIntent = intent;
       return;
     }
+
+    switch (intent.kind) {
+      case 'loadFixture': {
+        this.dispatchLoadBoard(
+          {
+            fixtureId: intent.fixtureId,
+            pcbText: intent.pcbText,
+            proText: intent.proText,
+          },
+          intent.refitCamera,
+          intent.mode === 'reference' ? { kind: 'reference' } : { kind: 'run', mode: intent.mode },
+        );
+        break;
+      }
+      case 'run': {
+        if (!this.committedFixture) return;
+        if (this.workerLoadedFixtureId !== this.committedFixture.fixtureId) {
+          this.setTelemetry('Loading', null, 0, 0, null);
+          this.dispatchLoadBoard(this.committedFixture, false, { kind: 'run', mode: intent.mode });
+        } else {
+          this.dispatchStartRun(intent.mode);
+        }
+        break;
+      }
+      case 'reference': {
+        if (!this.committedFixture) {
+          this.setTelemetry('Idle', null, 0, 0, null);
+          return;
+        }
+        if (this.workerLoadedFixtureId !== this.committedFixture.fixtureId) {
+          this.setTelemetry('Loading', null, 0, 0, null);
+          this.dispatchLoadBoard(this.committedFixture, false, { kind: 'reference' });
+        } else {
+          this.dispatchLoadReference();
+        }
+        break;
+      }
+    }
+  }
+
+  private dispatchLoadBoard(
+    fixture: CommittedFixture,
+    refitCamera: boolean,
+    afterLoad: { readonly kind: 'reference' } | { readonly kind: 'run'; readonly mode: RoutedMode },
+  ): void {
+    if (!this.worker || !this.workerReady) return;
     const requestId = ++this.nextRequestId;
     this.activeRequestId = requestId;
-    this.workerLoadedFixtureId = intent.fixtureId;
+    this.inFlightLoad = { requestId, fixture, refitCamera, afterLoad };
     this.worker.postMessage({
       type: 'loadBoard',
       requestId,
-      pcbText: intent.pcbText,
-      proText: intent.proText,
+      pcbText: fixture.pcbText,
+      proText: fixture.proText,
     });
+  }
+
+  private dispatchLoadReference(): void {
+    if (!this.worker || !this.workerReady) return;
+    const runId = ++this.nextRunId;
+    this.activeRunId = runId;
+    this.worker.postMessage({ type: 'loadReference', runId });
+  }
+
+  private dispatchStartRun(mode: RoutedMode): void {
+    if (!this.worker || !this.workerReady) return;
+    const runId = ++this.nextRunId;
+    this.activeRunId = runId;
+    this.hasExecutedRoutedRun = true;
+    this.setTelemetry('Running', null, 0, 0, null);
+    this.startElapsedTimer();
+    this.worker.postMessage({ type: 'startRun', runId, mode });
   }
 
   private handleResponse(msg: WorkerResponse): void {
@@ -248,28 +610,84 @@ export class WorkerController {
         const intent = this.pendingIntent;
         this.pendingIntent = null;
         if (intent) {
-          this.dispatchLoadBoard(intent);
+          this.executeIntent(intent);
         }
         break;
       }
+
       case 'boardLoaded': {
-        if (msg.requestId !== this.activeRequestId) {
+        if (msg.requestId !== this.activeRequestId || !this.inFlightLoad) {
           return;
         }
-        this.callbacks.onBoardLoaded(msg.scene);
-        const runId = ++this.nextRunId;
-        this.activeRunId = runId;
-        this.worker?.postMessage({ type: 'loadReference', runId });
+        const load = this.inFlightLoad;
+        this.inFlightLoad = null;
+        this.committedFixture = load.fixture;
+        this.workerLoadedFixtureId = load.fixture.fixtureId;
+
+        this.callbacks.onBoardLoaded(msg.scene, { refitCamera: load.refitCamera });
+
+        if (load.afterLoad.kind === 'reference') {
+          this.dispatchLoadReference();
+        } else {
+          this.dispatchStartRun(load.afterLoad.mode);
+        }
         break;
       }
+
+      case 'progress': {
+        if (msg.runId !== this.activeRunId || this.status !== 'Running') {
+          return;
+        }
+        this.setTelemetry(
+          'Running',
+          msg.activePhase,
+          this.elapsedMs,
+          msg.totalEvents,
+          msg.eventMeta,
+        );
+        if (this.scrubMode === 'FollowLive') {
+          this.callbacks.onFrame(msg.frame);
+        }
+        break;
+      }
+
+      case 'runComplete': {
+        if (msg.runId !== this.activeRunId) {
+          return;
+        }
+        this.stopElapsedTimer();
+        this.setTelemetry(
+          'Finished',
+          msg.eventMeta.phase,
+          msg.elapsedMs,
+          msg.totalEvents,
+          msg.eventMeta,
+        );
+        if (this.scrubMode === 'FollowLive') {
+          this.callbacks.onFrame(msg.frame);
+        }
+        break;
+      }
+
       case 'frameData': {
         if (msg.runId !== this.activeRunId) {
           return;
         }
         this.callbacks.onFrame(msg.frame);
-        this.callbacks.onStatus('ready');
+        if (this.activeMode === 'reference') {
+          this.setTelemetry('Idle', null, 0, 1, msg.eventMeta);
+        } else {
+          this.setTelemetry(
+            this.status,
+            msg.eventMeta.phase,
+            this.elapsedMs,
+            this.totalEvents,
+            msg.eventMeta,
+          );
+        }
         break;
       }
+
       case 'error': {
         if (msg.requestId !== undefined && msg.requestId !== this.activeRequestId) {
           return;
@@ -277,17 +695,26 @@ export class WorkerController {
         if (msg.runId !== undefined && msg.runId !== this.activeRunId) {
           return;
         }
-        if (msg.fatal) {
-          this.terminateWorker();
+        if (msg.requestId !== undefined && this.inFlightLoad?.requestId === msg.requestId) {
+          this.inFlightLoad = null;
         }
-        this.callbacks.onStatus('error');
+        if (msg.fatal) {
+          // Do not respawn on `init` failure to avoid an infinite broken-WASM respawn loop.
+          this.handleFatalWorkerCrash(msg.message, msg.kind !== 'init');
+          return;
+        }
+        // Non-fatal error (`fatal: false`): keep worker alive.
+        this.stopElapsedTimer();
+        this.setTelemetry(
+          'Error',
+          this.activePhase,
+          this.elapsedMs,
+          this.totalEvents,
+          this.eventMeta,
+        );
         this.callbacks.onError(msg.message);
         break;
       }
-      case 'progress':
-      case 'runComplete':
-        // Slice 2 live routing messages
-        break;
     }
   }
 }

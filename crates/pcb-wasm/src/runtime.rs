@@ -4,10 +4,6 @@
 
 use std::panic::PanicHookInfo;
 
-use pcb_pour as _;
-use pcb_router_grid as _;
-use pcb_router_shape as _;
-
 /// Property name set on `globalThis` by the `wasm32` panic hook before trapping.
 ///
 /// The Web Worker reads this property after catching a `WebAssembly.RuntimeError` to

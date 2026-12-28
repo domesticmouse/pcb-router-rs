@@ -8,7 +8,14 @@
   --text: #e2e8f0;
   --muted: #94a3b8;
   --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --danger: #ef4444;
+  --danger-hover: #dc2626;
+  --status-idle: #94a3b8;
   --status-loading: #fbbf24;
+  --status-running: #38bdf8;
+  --status-finished: #4ade80;
+  --status-cancelled: #94a3b8;
   --status-ready: #4ade80;
   --status-error: #f87171;
   --error-bg: rgba(248, 113, 113, 0.14);

@@ -10,16 +10,16 @@ pub mod runtime;
 pub mod session;
 pub mod triangulate;
 
-use js_sys::{Float32Array, Uint32Array};
+use js_sys::{Float32Array, Function, Uint32Array};
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
 #[cfg(target_arch = "wasm32")]
-use js_sys::{Array, Function, Reflect};
+use js_sys::{Array, Reflect};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast as _;
 
 use crate::encode::{DynamicFrameData, PourPayload, StaticBoardData};
-use crate::session::Session;
+use crate::session::{RunResultData, Session};
 
 /// Read `globalThis.performance.now()` in milliseconds on `wasm32`, returning `0.0` if unavailable.
 #[cfg(target_arch = "wasm32")]
@@ -119,6 +119,7 @@ impl EncodedStaticBoard {
 #[wasm_bindgen]
 pub struct EncodedFrame {
     inner: DynamicFrameData,
+    event_meta_json: String,
 }
 
 #[wasm_bindgen]
@@ -126,6 +127,11 @@ impl EncodedFrame {
     /// Return the dynamic frame metadata and buffer range descriptors as JSON.
     pub fn meta_json(&self) -> String {
         self.inner.meta_json()
+    }
+
+    /// Return the `EventMeta` object for this frame as JSON.
+    pub fn event_meta_json(&self) -> String {
+        self.event_meta_json.clone()
     }
 
     /// Copy the `8 × f32` `CAPSULE` track SDF instance buffer out of WASM linear memory.
@@ -151,6 +157,51 @@ impl EncodedFrame {
     /// `true` and `pourRanges` is non-null; returns `undefined` (`None`) otherwise.
     pub fn pour_indices(&self) -> Option<Uint32Array> {
         match &self.inner.pours {
+            PourPayload::Updated { indices, .. } => Some(Uint32Array::from(indices.as_slice())),
+            PourPayload::Unchanged | PourPayload::Cleared => None,
+        }
+    }
+}
+
+/// Thin `#[wasm_bindgen]` handle for a completed routing run's final frame and summary metadata.
+#[wasm_bindgen]
+pub struct EncodedRunResult {
+    inner: RunResultData,
+}
+
+#[wasm_bindgen]
+impl EncodedRunResult {
+    /// Return `{ totalEvents, elapsedMs, eventMeta }` as JSON.
+    pub fn run_meta_json(&self) -> String {
+        self.inner.meta_json.clone()
+    }
+
+    /// Return the final dynamic frame metadata and buffer range descriptors as JSON.
+    pub fn meta_json(&self) -> String {
+        self.inner.frame.meta_json()
+    }
+
+    /// Copy the `8 × f32` `CAPSULE` track SDF instance buffer out of WASM linear memory.
+    pub fn tracks_buffer(&self) -> Float32Array {
+        Float32Array::from(self.inner.frame.tracks_buffer.as_slice())
+    }
+
+    /// Copy the `8 × f32` `CIRCLE` via (outer + drill) SDF instance buffer out of WASM memory.
+    pub fn vias_buffer(&self) -> Float32Array {
+        Float32Array::from(self.inner.frame.vias_buffer.as_slice())
+    }
+
+    /// Copy the triangulated copper pour `(x, y)` `f32` mm vertex buffer if changed.
+    pub fn pour_vertices(&self) -> Option<Float32Array> {
+        match &self.inner.frame.pours {
+            PourPayload::Updated { vertices, .. } => Some(Float32Array::from(vertices.as_slice())),
+            PourPayload::Unchanged | PourPayload::Cleared => None,
+        }
+    }
+
+    /// Copy the triangulated copper pour `u32` triangle index buffer if changed.
+    pub fn pour_indices(&self) -> Option<Uint32Array> {
+        match &self.inner.frame.pours {
             PourPayload::Updated { indices, .. } => Some(Uint32Array::from(indices.as_slice())),
             PourPayload::Unchanged | PourPayload::Cleared => None,
         }
@@ -197,7 +248,55 @@ impl WasmSession {
     pub fn load_reference(&mut self, run_id: u32) -> Result<EncodedFrame, JsValue> {
         self.inner
             .load_reference(run_id)
-            .map(|inner| EncodedFrame { inner })
+            .map(|res| EncodedFrame {
+                inner: res.frame,
+                event_meta_json: res.event_meta_json,
+            })
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Run `PourPipeline::route_observed` (`"grid"` or `"shape"`), invoking
+    /// `on_progress(progressMetaJson, encodedFrame)` at most once every `33 ms` (and immediately
+    /// on `PhaseStarted` / `PoursUpdated`), and returning the final `pour_revision`-diffed frame
+    /// and summary metadata.
+    pub fn start_run(
+        &mut self,
+        run_id: u32,
+        mode: &str,
+        on_progress: &Function,
+    ) -> Result<EncodedRunResult, JsValue> {
+        self.inner
+            .start_run(run_id, mode, |update| {
+                let meta_js = JsValue::from_str(&update.meta_json);
+                let frame_js = JsValue::from(EncodedFrame {
+                    inner: update.frame,
+                    event_meta_json: String::new(),
+                });
+                let _ = on_progress.call2(&JsValue::NULL, &meta_js, &frame_js);
+            })
+            .map(|inner| EncodedRunResult { inner })
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Encode a specific frame from the active timeline, skipping pour triangulation when
+    /// `known_pour_revision` matches the snapshot's `pour_revision`.
+    pub fn get_frame(
+        &self,
+        run_id: u32,
+        frame_index: u32,
+        known_pour_revision: u32,
+    ) -> Result<EncodedFrame, JsValue> {
+        let known = if known_pour_revision == u32::MAX {
+            None
+        } else {
+            Some(known_pour_revision as usize)
+        };
+        self.inner
+            .get_frame(run_id, frame_index, known)
+            .map(|res| EncodedFrame {
+                inner: res.frame,
+                event_meta_json: res.event_meta_json,
+            })
             .map_err(|e| JsValue::from_str(&e))
     }
 }

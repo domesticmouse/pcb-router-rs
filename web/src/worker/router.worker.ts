@@ -1,8 +1,10 @@
 /// <reference lib="webworker" />
 
-import init, { WasmSession } from '../wasm-pkg/pcb_wasm.js';
+import init, { type EncodedFrame, WasmSession } from '../wasm-pkg/pcb_wasm.js';
 import { decodeDynamicFrameScene, decodeStaticBoardScene } from '../renderer/decode.ts';
-import type { WorkerErrorKind, WorkerRequest, WorkerResponse } from './protocol.ts';
+import type { DynamicFrameScene } from '../renderer/types.ts';
+import { classifyWorkerError } from './classify.ts';
+import type { EventMeta, WorkerRequest, WorkerResponse } from './protocol.ts';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -12,6 +14,27 @@ let session: WasmSession | null = null;
 let initialized = false;
 let initializing = false;
 const pendingQueue: WorkerRequest[] = [];
+
+interface FrameBufferHandle {
+  meta_json(): string;
+  tracks_buffer(): Float32Array;
+  vias_buffer(): Float32Array;
+  pour_vertices(): Float32Array | undefined;
+  pour_indices(): Uint32Array | undefined;
+}
+
+interface RawProgressMeta {
+  totalEvents: number;
+  activePhase: string;
+  elapsedMs: number;
+  eventMeta: EventMeta;
+}
+
+interface RawRunCompleteMeta {
+  totalEvents: number;
+  elapsedMs: number;
+  eventMeta: EventMeta;
+}
 
 function post(response: WorkerResponse, transfer: Transferable[] = []): void {
   self.postMessage(response, transfer);
@@ -24,41 +47,28 @@ function readAndClearLastPanicMessage(): string {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
-function classifyError(
-  err: unknown,
-  defaultKind: WorkerErrorKind,
-): { fatal: boolean; kind: WorkerErrorKind; message: string } {
-  const panicMsg = readAndClearLastPanicMessage();
+function extractFrame(handle: FrameBufferHandle): {
+  frame: DynamicFrameScene;
+  transfer: Transferable[];
+} {
+  const metaJson = handle.meta_json();
+  const tracksBuffer = handle.tracks_buffer();
+  const viasBuffer = handle.vias_buffer();
+  const pourVertices = handle.pour_vertices();
+  const pourIndices = handle.pour_indices();
 
-  if (err instanceof WebAssembly.RuntimeError) {
-    if (panicMsg.length > 0) {
-      return {
-        fatal: true,
-        kind: 'panic',
-        message: `WASM panic: ${panicMsg}`,
-      };
-    }
-    return {
-      fatal: true,
-      kind: 'oom',
-      message: 'WASM runtime abort (probable out-of-memory allocation failure).',
-    };
-  }
+  const frame = decodeDynamicFrameScene(
+    metaJson,
+    tracksBuffer,
+    viasBuffer,
+    pourVertices,
+    pourIndices,
+  );
+  const transfer: Transferable[] = [tracksBuffer.buffer, viasBuffer.buffer];
+  if (pourVertices) transfer.push(pourVertices.buffer);
+  if (pourIndices) transfer.push(pourIndices.buffer);
 
-  if (err instanceof RangeError) {
-    return {
-      fatal: true,
-      kind: 'oom',
-      message: `Memory allocation failed: ${err.message}`,
-    };
-  }
-
-  const message = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
-  return {
-    fatal: defaultKind === 'init',
-    kind: defaultKind,
-    message,
-  };
+  return { frame, transfer };
 }
 
 function handleMessage(msg: WorkerRequest): void {
@@ -82,7 +92,7 @@ function handleMessage(msg: WorkerRequest): void {
         }
       } catch (err) {
         initializing = false;
-        const classified = classifyError(err, 'init');
+        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'init');
         post({
           type: 'error',
           fatal: true,
@@ -124,7 +134,7 @@ function handleMessage(msg: WorkerRequest): void {
           sdfInstances.buffer,
         ]);
       } catch (err) {
-        const classified = classifyError(err, 'parse');
+        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'parse');
         post({
           type: 'error',
           requestId: msg.requestId,
@@ -140,35 +150,22 @@ function handleMessage(msg: WorkerRequest): void {
       readAndClearLastPanicMessage();
       try {
         const handle = session.load_reference(msg.runId);
-        let metaJson: string;
-        let tracksBuffer: Float32Array;
-        let viasBuffer: Float32Array;
-        let pourVertices: Float32Array | undefined;
-        let pourIndices: Uint32Array | undefined;
+        let eventMetaJson: string;
+        let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
         try {
-          metaJson = handle.meta_json();
-          tracksBuffer = handle.tracks_buffer();
-          viasBuffer = handle.vias_buffer();
-          pourVertices = handle.pour_vertices();
-          pourIndices = handle.pour_indices();
+          eventMetaJson = handle.event_meta_json();
+          extracted = extractFrame(handle);
         } finally {
           handle.free();
         }
 
-        const frame = decodeDynamicFrameScene(
-          metaJson,
-          tracksBuffer,
-          viasBuffer,
-          pourVertices,
-          pourIndices,
+        const eventMeta = JSON.parse(eventMetaJson) as EventMeta;
+        post(
+          { type: 'frameData', runId: msg.runId, eventMeta, frame: extracted.frame },
+          extracted.transfer,
         );
-        const transfer: Transferable[] = [tracksBuffer.buffer, viasBuffer.buffer];
-        if (pourVertices) transfer.push(pourVertices.buffer);
-        if (pourIndices) transfer.push(pourIndices.buffer);
-
-        post({ type: 'frameData', runId: msg.runId, frame }, transfer);
       } catch (err) {
-        const classified = classifyError(err, 'internal');
+        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'internal');
         post({
           type: 'error',
           runId: msg.runId,
@@ -180,15 +177,97 @@ function handleMessage(msg: WorkerRequest): void {
       break;
     }
 
-    case 'startRun':
+    case 'startRun': {
+      readAndClearLastPanicMessage();
+      try {
+        const resultHandle = session.start_run(
+          msg.runId,
+          msg.mode,
+          (progressMetaJson: string, frameHandle: EncodedFrame) => {
+            let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
+            try {
+              extracted = extractFrame(frameHandle);
+            } finally {
+              frameHandle.free();
+            }
+            const meta = JSON.parse(progressMetaJson) as RawProgressMeta;
+            post(
+              {
+                type: 'progress',
+                runId: msg.runId,
+                totalEvents: meta.totalEvents,
+                activePhase: meta.activePhase,
+                elapsedMs: meta.elapsedMs,
+                eventMeta: meta.eventMeta,
+                frame: extracted.frame,
+              },
+              extracted.transfer,
+            );
+          },
+        );
+
+        let runMetaJson: string;
+        let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
+        try {
+          runMetaJson = resultHandle.run_meta_json();
+          extracted = extractFrame(resultHandle);
+        } finally {
+          resultHandle.free();
+        }
+
+        const meta = JSON.parse(runMetaJson) as RawRunCompleteMeta;
+        post(
+          {
+            type: 'runComplete',
+            runId: msg.runId,
+            totalEvents: meta.totalEvents,
+            elapsedMs: meta.elapsedMs,
+            eventMeta: meta.eventMeta,
+            frame: extracted.frame,
+          },
+          extracted.transfer,
+        );
+      } catch (err) {
+        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'route');
+        post({
+          type: 'error',
+          runId: msg.runId,
+          fatal: classified.fatal,
+          kind: classified.kind,
+          message: classified.message,
+        });
+      }
+      break;
+    }
+
     case 'getFrame': {
-      post({
-        type: 'error',
-        runId: msg.runId,
-        fatal: false,
-        kind: 'internal',
-        message: `Worker request "${msg.type}" is not implemented in Slice 1.`,
-      });
+      readAndClearLastPanicMessage();
+      try {
+        const handle = session.get_frame(msg.runId, msg.frameIndex, msg.knownPourRevision);
+        let eventMetaJson: string;
+        let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
+        try {
+          eventMetaJson = handle.event_meta_json();
+          extracted = extractFrame(handle);
+        } finally {
+          handle.free();
+        }
+
+        const eventMeta = JSON.parse(eventMetaJson) as EventMeta;
+        post(
+          { type: 'frameData', runId: msg.runId, eventMeta, frame: extracted.frame },
+          extracted.transfer,
+        );
+      } catch (err) {
+        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'internal');
+        post({
+          type: 'error',
+          runId: msg.runId,
+          fatal: classified.fatal,
+          kind: classified.kind,
+          message: classified.message,
+        });
+      }
       break;
     }
   }

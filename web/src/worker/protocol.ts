@@ -5,10 +5,15 @@ export interface FixtureIndexEntry {
   readonly hasPro: boolean;
 }
 
+export type EngineMode = 'reference' | 'grid' | 'shape';
+export type RoutedMode = 'grid' | 'shape';
+export type RunStatus = 'Idle' | 'Loading' | 'Running' | 'Finished' | 'Cancelled' | 'Error';
+export type ScrubMode = 'FollowLive' | 'Pinned';
+
 export interface EventMeta {
   readonly index: number;
   readonly phase: string;
-  readonly iteration: number;
+  readonly iteration: number | null;
   readonly kind: string;
   readonly label: string;
 }
@@ -24,7 +29,7 @@ export type WorkerRequest =
       readonly proText: string | null;
     }
   | { readonly type: 'loadReference'; readonly runId: number }
-  | { readonly type: 'startRun'; readonly runId: number; readonly mode: 'grid' | 'shape' }
+  | { readonly type: 'startRun'; readonly runId: number; readonly mode: RoutedMode }
   | {
       readonly type: 'getFrame';
       readonly runId: number;
@@ -55,7 +60,7 @@ export type WorkerResponse =
   | {
       readonly type: 'frameData';
       readonly runId: number;
-      readonly eventMeta?: EventMeta;
+      readonly eventMeta: EventMeta;
       readonly frame: DynamicFrameScene;
     }
   | {

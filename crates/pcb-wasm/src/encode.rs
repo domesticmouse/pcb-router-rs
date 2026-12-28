@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use pcb_core::{
     Board, FilledZone, LayerId, LayerRole, LayerSet, Pad, PadShape, Point, Rect, Track, Via,
 };
-use pcb_trace::FrameSnapshot;
+use pcb_trace::{EventKind, EventMeta, FrameSnapshot, format_phase};
 
 use crate::triangulate::{
     nm_half_to_mm, nm_len_to_mm, nm_to_rel_mm, triangulate_filled_polygon, triangulate_polygon,
@@ -684,6 +684,91 @@ pub fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// Return the JSON discriminant string for an [`EventKind`].
+pub const fn event_kind_str(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::PhaseStarted => "PhaseStarted",
+        EventKind::IterationStarted => "IterationStarted",
+        EventKind::NetRouted => "NetRouted",
+        EventKind::NetRippedUp => "NetRippedUp",
+        EventKind::LockedCopperAdded => "LockedCopperAdded",
+        EventKind::PoursUpdated => "PoursUpdated",
+    }
+}
+
+/// Append a JSON object for [`EventMeta`] (`{ index, phase, iteration, kind, label }`) to `out`.
+pub fn push_event_meta_json(out: &mut String, meta: EventMeta, board: Option<&Board>) {
+    let phase = format_phase(meta.phase);
+    let label = meta.format_label(board);
+
+    let _ = write!(out, "{{\"index\":{},\"phase\":", meta.index);
+    push_json_str(out, phase);
+    match meta.iteration {
+        Some(it) => {
+            let _ = write!(out, ",\"iteration\":{it}");
+        }
+        None => {
+            out.push_str(",\"iteration\":null");
+        }
+    }
+    out.push_str(",\"kind\":");
+    push_json_str(out, event_kind_str(meta.kind));
+    out.push_str(",\"label\":");
+    push_json_str(out, &label);
+    out.push('}');
+}
+
+/// Serialize [`EventMeta`] as a JSON object without `serde`.
+pub fn encode_event_meta_json(meta: EventMeta, board: Option<&Board>) -> String {
+    let mut out = String::with_capacity(128);
+    push_event_meta_json(&mut out, meta, board);
+    out
+}
+
+fn sanitize_elapsed_ms(elapsed_ms: f64) -> f64 {
+    if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+        elapsed_ms
+    } else {
+        0.0
+    }
+}
+
+/// Serialize progress callback metadata (`{ totalEvents, activePhase, elapsedMs, eventMeta }`).
+pub fn encode_progress_meta_json(
+    total_events: usize,
+    active_phase: &str,
+    elapsed_ms: f64,
+    meta: EventMeta,
+    board: Option<&Board>,
+) -> String {
+    let elapsed = sanitize_elapsed_ms(elapsed_ms);
+    let mut out = String::with_capacity(192);
+    let _ = write!(out, "{{\"totalEvents\":{total_events},\"activePhase\":");
+    push_json_str(&mut out, active_phase);
+    let _ = write!(out, ",\"elapsedMs\":{elapsed:.3},\"eventMeta\":");
+    push_event_meta_json(&mut out, meta, board);
+    out.push('}');
+    out
+}
+
+/// Serialize `runComplete` metadata (`{ totalEvents, elapsedMs, eventMeta }`).
+pub fn encode_run_complete_meta_json(
+    total_events: usize,
+    elapsed_ms: f64,
+    meta: EventMeta,
+    board: Option<&Board>,
+) -> String {
+    let elapsed = sanitize_elapsed_ms(elapsed_ms);
+    let mut out = String::with_capacity(192);
+    let _ = write!(
+        out,
+        "{{\"totalEvents\":{total_events},\"elapsedMs\":{elapsed:.3},\"eventMeta\":"
+    );
+    push_event_meta_json(&mut out, meta, board);
+    out.push('}');
+    out
+}
+
 fn push_index_range_json(out: &mut String, r: IndexRange) {
     let _ = write!(
         out,
@@ -1143,5 +1228,35 @@ mod tests {
                 .meta_json()
                 .contains("\"poursChanged\":true,\"pourRanges\":null")
         );
+    }
+
+    #[test]
+    fn event_meta_and_run_metadata_json_serialize_cleanly() {
+        let mut builder = Board::builder("meta_test", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        builder.add_net("SIG\"1\\A");
+        let board = builder.build();
+        let net_id = board.nets[0].id;
+
+        let meta = EventMeta {
+            index: 4,
+            phase: pcb_core::RoutePhase::SignalRouting,
+            iteration: Some(2),
+            net: Some(net_id),
+            kind: EventKind::NetRouted,
+        };
+        let event_json = encode_event_meta_json(meta, Some(&board));
+        assert_eq!(
+            event_json,
+            "{\"index\":4,\"phase\":\"Signal Routing\",\"iteration\":2,\"kind\":\"NetRouted\",\"label\":\"Signal Routing · Iter 2 · Routed SIG\\\"1\\\\A\"}"
+        );
+
+        let progress_json =
+            encode_progress_meta_json(5, "Signal Routing", 42.5, meta, Some(&board));
+        assert!(progress_json.starts_with(
+            "{\"totalEvents\":5,\"activePhase\":\"Signal Routing\",\"elapsedMs\":42.500,\"eventMeta\":"
+        ));
+
+        let complete_json = encode_run_complete_meta_json(5, f64::NAN, meta, Some(&board));
+        assert!(complete_json.starts_with("{\"totalEvents\":5,\"elapsedMs\":0.000,\"eventMeta\":"));
     }
 }
