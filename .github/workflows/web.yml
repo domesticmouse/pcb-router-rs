@@ -88,3 +88,51 @@ jobs:
 
       - name: Check pcb-wasm licenses with cargo-deny
         run: cargo deny --manifest-path crates/pcb-wasm/Cargo.toml check licenses
+
+      - name: Build WASM and web bundle
+        uses: ./.github/actions/build-web
+
+      - name: Run svelte-check and TypeScript typecheck
+        run: pnpm --dir web run check
+
+      - name: Run ESLint
+        run: pnpm --dir web run lint
+
+      - name: Check Prettier formatting
+        run: pnpm --dir web run format:check
+
+      - name: Check JS dependencies and SPDX licenses
+        run: pnpm --dir web run licenses
+
+      - name: Run Vitest unit tests
+        run: pnpm --dir web run test
+
+      - name: Verify built fixture bundle
+        run: |
+          test -f web/dist/index.html
+          test -f web/dist/fixtures/index.json
+          test -f web/dist/fixtures/kick_drum.kicad_pcb
+          test ! -e web/dist/fixtures/README.md
+          test ! -e web/dist/fixtures/manifest.json
+
+      - name: Report bundle sizes
+        run: |
+          {
+            echo "### Web & WASM Bundle Sizes"
+            echo ""
+            echo "| Asset | Raw | Gzip |"
+            echo "| --- | ---: | ---: |"
+            for f in web/dist/assets/*.wasm web/dist/assets/*.js web/dist/assets/*.css; do
+              [ -f "$f" ] || continue
+              raw=$(wc -c < "$f")
+              gz=$(gzip -c "$f" | wc -c)
+              echo "| \`$(basename "$f")\` | ${raw} B | ${gz} B |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload web-dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error

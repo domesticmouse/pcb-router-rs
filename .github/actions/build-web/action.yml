@@ -1,0 +1,58 @@
+name: Build Web Frontend and WASM
+description: Builds crates/pcb-wasm (release + wasm-opt) and bundles web/ with Vite.
+
+inputs:
+  node-version:
+    description: Node.js major version
+    required: false
+    default: "22"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup pnpm
+      uses: pnpm/action-setup@v4
+      with:
+        version: "12"
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: pnpm
+        cache-dependency-path: web/pnpm-lock.yaml
+
+    - name: Derive lockfile-pinned wasm-bindgen version
+      id: wbg
+      shell: bash
+      run: |
+        WBG_VERSION="$(awk '
+          $0 == "name = \"wasm-bindgen\"" { found = 1; next }
+          found && /^version = / {
+            gsub(/^version = "|"/, "", $0)
+            print $0
+            exit
+          }
+        ' crates/pcb-wasm/Cargo.lock)"
+        if [[ -z "$WBG_VERSION" ]]; then
+          echo "Failed to parse wasm-bindgen version from crates/pcb-wasm/Cargo.lock" >&2
+          exit 1
+        fi
+        echo "version=${WBG_VERSION}" >> "$GITHUB_OUTPUT"
+
+    - name: Install wasm-bindgen-cli and wasm-opt
+      uses: taiki-e/install-action@v2
+      with:
+        tool: wasm-bindgen-cli@${{ steps.wbg.outputs.version }},wasm-opt
+
+    - name: Install web dependencies
+      shell: bash
+      run: pnpm --dir web install --frozen-lockfile
+
+    - name: Build release WASM package
+      shell: bash
+      run: pnpm --dir web run wasm:release
+
+    - name: Build web bundle
+      shell: bash
+      run: pnpm --dir web run build:web
