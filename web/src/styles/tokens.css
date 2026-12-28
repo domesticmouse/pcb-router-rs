@@ -1,0 +1,46 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b1120;
+  --canvas-bg: #0f172a;
+  --surface: #111827;
+  --surface-2: #1e293b;
+  --border: #273549;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --danger: #ef4444;
+  --danger-hover: #dc2626;
+  --status-idle: #94a3b8;
+  --status-loading: #fbbf24;
+  --status-running: #38bdf8;
+  --status-finished: #4ade80;
+  --status-cancelled: #94a3b8;
+  --status-ready: #4ade80;
+  --status-error: #f87171;
+  --error-bg: rgba(248, 113, 113, 0.14);
+  --error-border: rgba(248, 113, 113, 0.4);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.4;
+}

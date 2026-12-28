@@ -9,18 +9,13 @@ mod obstacles;
 mod pour_penalties;
 mod seed;
 
-use std::time::{Duration, Instant};
-
+use pcb_core::time::ElapsedTimer;
 use pcb_core::{
     Board, Nm, PhaseTiming, RouteError, RouteObserver, RouteOutput, RouteSeed, RouteStats, Router,
     SeededRouter,
 };
 
 use crate::grid::GridEngine;
-
-pub(crate) fn duration_to_ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1000.0
-}
 
 fn compute_ns_per_pop(pathfinder_ms: f64, pops: u64) -> f64 {
     if pops == 0 {
@@ -113,19 +108,19 @@ impl SeededRouter for GridRouter {
         seed: &RouteSeed,
         observer: Option<&mut (dyn RouteObserver + '_)>,
     ) -> Result<RouteOutput, RouteError> {
-        let start = Instant::now();
+        let start = ElapsedTimer::start();
         board.validate()?;
         if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
             return Err(RouteError::Cancelled);
         }
 
-        let init_start = Instant::now();
+        let init_start = ElapsedTimer::start();
         let mut engine = GridEngine::new_seeded(board, &self.config, seed)?;
-        let init_ms = duration_to_ms(init_start.elapsed());
+        let init_ms = init_start.elapsed_ms();
 
         let outcome = engine.run(observer)?;
         let estimated_heap_bytes = Some(engine.heap_bytes() as u64);
-        let elapsed_ms = duration_to_ms(start.elapsed());
+        let elapsed_ms = start.elapsed_ms();
         let ns_per_pop = compute_ns_per_pop(outcome.pathfinder_ms, outcome.pops);
 
         Ok(RouteOutput {
@@ -176,6 +171,9 @@ mod tests {
 
     #[test]
     fn duration_to_ms_and_ns_per_pop_compute_exact_values() {
+        use pcb_core::time::duration_to_ms;
+        use std::time::Duration;
+
         assert!((duration_to_ms(Duration::from_millis(25)) - 25.0).abs() < 1e-9);
         assert!((duration_to_ms(Duration::from_micros(500)) - 0.5).abs() < 1e-9);
         assert_eq!(compute_ns_per_pop(12.5, 0), 0.0);

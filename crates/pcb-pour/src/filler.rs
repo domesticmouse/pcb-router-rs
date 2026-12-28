@@ -9,7 +9,6 @@ use pcb_core::{
     Board, FilledPolygon, FilledZone, IslandRemoval, Layer, LayerId, NetId, Nm, Pad, PadConnection,
     Point, Polygon, Track, Via, ZoneOutline,
 };
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::connectivity::{CandidateZone, extract_and_prune_dead_copper};
@@ -22,7 +21,7 @@ use crate::geom::{
     validate_board_coordinates,
 };
 use crate::legality::{NetClearanceLookup, StaticLegalityIndex};
-use crate::{DeadCopperIsland, PourError, PourResult, should_parallelize};
+use crate::{DeadCopperIsland, PourError, PourResult, par_try_map};
 
 /// Fill all declared **Zone Outlines** (`board.zones`) against the board's substrate,
 /// pads, **Keepouts**, and existing routed `tracks` and `vias`.
@@ -155,25 +154,12 @@ pub(crate) fn fill_candidate_zones_for_layers(
         return Ok(Vec::new());
     }
 
-    let per_layer: Vec<Vec<CandidateZone>> = if should_parallelize(layer_tasks.len()) {
-        layer_tasks
-            .par_iter()
-            .map(|(layer_id, layer_zones)| {
-                let mut layer_out = Vec::new();
-                fill_layer_zones(&ctx, *layer_id, layer_zones, &mut layer_out)?;
-                Ok(layer_out)
-            })
-            .collect::<Result<Vec<_>, PourError>>()?
-    } else {
-        layer_tasks
-            .iter()
-            .map(|(layer_id, layer_zones)| {
-                let mut layer_out = Vec::new();
-                fill_layer_zones(&ctx, *layer_id, layer_zones, &mut layer_out)?;
-                Ok(layer_out)
-            })
-            .collect::<Result<Vec<_>, PourError>>()?
-    };
+    let per_layer: Vec<Vec<CandidateZone>> =
+        par_try_map(&layer_tasks, |(layer_id, layer_zones)| {
+            let mut layer_out = Vec::new();
+            fill_layer_zones(&ctx, *layer_id, layer_zones, &mut layer_out)?;
+            Ok(layer_out)
+        })?;
 
     let mut candidates = Vec::new();
     for layer_cands in per_layer {
@@ -480,25 +466,12 @@ impl PourContext {
             }
         }
 
-        let computed: Vec<(usize, Vec<CandidateZone>)> = if should_parallelize(dirty_tasks.len()) {
-            dirty_tasks
-                .par_iter()
-                .map(|(li, layer_id, layer_zones)| {
-                    let mut out = Vec::new();
-                    fill_layer_zones(&ctx, *layer_id, layer_zones, &mut out)?;
-                    Ok((*li, out))
-                })
-                .collect::<Result<Vec<_>, PourError>>()?
-        } else {
-            dirty_tasks
-                .iter()
-                .map(|(li, layer_id, layer_zones)| {
-                    let mut out = Vec::new();
-                    fill_layer_zones(&ctx, *layer_id, layer_zones, &mut out)?;
-                    Ok((*li, out))
-                })
-                .collect::<Result<Vec<_>, PourError>>()?
-        };
+        let computed: Vec<(usize, Vec<CandidateZone>)> =
+            par_try_map(&dirty_tasks, |(li, layer_id, layer_zones)| {
+                let mut out = Vec::new();
+                fill_layer_zones(&ctx, *layer_id, layer_zones, &mut out)?;
+                Ok((*li, out))
+            })?;
 
         let mut next: Vec<Vec<CandidateZone>> = match prev_by_layer {
             Some(prev) => (0..board.layers.len())

@@ -1,0 +1,169 @@
+name: Web & WASM CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "web/**"
+      - "crates/pcb-wasm/**"
+      - "fixtures/kicad/**"
+      - "crates/pcb-core/**"
+      - "crates/pcb-io/**"
+      - "crates/pcb-pour/**"
+      - "crates/pcb-router-grid/**"
+      - "crates/pcb-router-shape/**"
+      - "crates/pcb-trace/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/actions/build-web/**"
+      - ".github/workflows/web.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "web/**"
+      - "crates/pcb-wasm/**"
+      - "fixtures/kicad/**"
+      - "crates/pcb-core/**"
+      - "crates/pcb-io/**"
+      - "crates/pcb-pour/**"
+      - "crates/pcb-router-grid/**"
+      - "crates/pcb-router-shape/**"
+      - "crates/pcb-trace/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/actions/build-web/**"
+      - ".github/workflows/web.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "web-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/pcb-wasm
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check core crates for wasm32-unknown-unknown
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check --target wasm32-unknown-unknown -p pcb-core -p pcb-io -p pcb-router-grid -p pcb-router-shape -p pcb-trace
+          cargo check --target wasm32-unknown-unknown -p pcb-pour --no-default-features
+
+      - name: Check pcb-wasm formatting
+        run: cargo fmt --manifest-path crates/pcb-wasm/Cargo.toml -- --check
+
+      - name: Run pcb-wasm clippy (native)
+        run: cargo clippy --manifest-path crates/pcb-wasm/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run pcb-wasm clippy (wasm32)
+        run: cargo clippy --manifest-path crates/pcb-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Run pcb-wasm unit tests (native)
+        run: cargo test --manifest-path crates/pcb-wasm/Cargo.toml -- --nocapture
+
+      - name: Check pcb-wasm licenses with cargo-deny
+        run: cargo deny --manifest-path crates/pcb-wasm/Cargo.toml check licenses
+
+      - name: Build WASM and web bundle
+        uses: ./.github/actions/build-web
+
+      - name: Run svelte-check and TypeScript typecheck
+        run: pnpm --dir web run check
+
+      - name: Run ESLint
+        run: pnpm --dir web run lint
+
+      - name: Check Prettier formatting
+        run: pnpm --dir web run format:check
+
+      - name: Check JS dependencies and SPDX licenses
+        run: pnpm --dir web run licenses
+
+      - name: Run Vitest unit tests
+        run: pnpm --dir web run test
+
+      - name: Verify built fixture bundle
+        run: |
+          test -f web/dist/index.html
+          test -f web/dist/fixtures/index.json
+          test -f web/dist/fixtures/kick_drum.kicad_pcb
+          test ! -e web/dist/fixtures/README.md
+          test ! -e web/dist/fixtures/manifest.json
+
+      - name: Read Playwright version from pnpm-lock.yaml
+        id: playwright-version
+        run: |
+          version=$(node -e "const fs = require('node:fs'); const lock = fs.readFileSync('web/pnpm-lock.yaml', 'utf8'); const m = lock.match(/'@playwright\/test@([^']+)'/); if (!m) { console.error('Unable to locate @playwright/test version in web/pnpm-lock.yaml'); process.exit(1); } console.log(m[1]);")
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium system dependencies
+        run: pnpm --dir web exec playwright install-deps chromium
+
+      - name: Install Playwright Chromium browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: pnpm --dir web exec playwright install chromium
+
+      - name: Run Playwright WebGL2 E2E smoke suite
+        run: pnpm --dir web run test:e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-e2e-artifacts
+          path: web/test-results
+          if-no-files-found: ignore
+
+      - name: Report bundle sizes
+        run: |
+          {
+            echo "### Web & WASM Bundle Sizes"
+            echo ""
+            echo "| Asset | Raw | Gzip |"
+            echo "| --- | ---: | ---: |"
+            for f in web/dist/assets/*.wasm web/dist/assets/*.js web/dist/assets/*.css; do
+              [ -f "$f" ] || continue
+              raw=$(wc -c < "$f")
+              gz=$(gzip -c "$f" | wc -c)
+              echo "| \`$(basename "$f")\` | ${raw} B | ${gz} B |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload web-dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error

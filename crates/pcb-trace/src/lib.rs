@@ -40,6 +40,18 @@ pub enum EventKind {
     PoursUpdated,
 }
 
+/// Human-readable display name for a [`RoutePhase`].
+pub const fn format_phase(phase: RoutePhase) -> &'static str {
+    match phase {
+        RoutePhase::PlaneFanout => "Plane Fanout",
+        RoutePhase::SignalRouting => "Signal Routing",
+        RoutePhase::PostOpt => "Post-Opt",
+        RoutePhase::PourFill => "Pour Fill",
+        RoutePhase::PourStitch => "Pour Stitch",
+        RoutePhase::StrandedRecovery => "Stranded Recovery",
+    }
+}
+
 /// Lightweight, allocation-free per-event metadata stored alongside timeline revisions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EventMeta {
@@ -53,6 +65,39 @@ pub struct EventMeta {
     pub net: Option<NetId>,
     /// Event discriminant.
     pub kind: EventKind,
+}
+
+impl EventMeta {
+    /// Format this event's metadata into a concise human-readable timeline label on demand.
+    pub fn format_label(&self, board: Option<&Board>) -> String {
+        let phase = format_phase(self.phase);
+        let iter_part = self
+            .iteration
+            .map(|it| format!(" · Iter {it}"))
+            .unwrap_or_default();
+
+        let net_name = |net_id: NetId| -> String {
+            board
+                .and_then(|b| b.net(net_id))
+                .map(|n| n.name.clone())
+                .unwrap_or_else(|| format!("Net {}", net_id.0))
+        };
+
+        match self.kind {
+            EventKind::PhaseStarted => format!("Phase: {phase}"),
+            EventKind::IterationStarted => format!("{phase}{iter_part}"),
+            EventKind::NetRouted => match self.net {
+                Some(id) => format!("{phase}{iter_part} · Routed {}", net_name(id)),
+                None => format!("{phase}{iter_part} · Net routed"),
+            },
+            EventKind::NetRippedUp => match self.net {
+                Some(id) => format!("{phase}{iter_part} · Ripped up {}", net_name(id)),
+                None => format!("{phase}{iter_part} · Net ripped up"),
+            },
+            EventKind::LockedCopperAdded => format!("{phase}{iter_part} · Locked copper added"),
+            EventKind::PoursUpdated => format!("{phase}{iter_part} · Pours updated"),
+        }
+    }
 }
 
 /// Owned `'static` snapshot of all board copper and filled pours at a specific timeline index.
@@ -718,5 +763,117 @@ mod tests {
         assert_eq!(store.event_meta(2).unwrap().iteration, None);
         assert_eq!(store.event_meta(3).unwrap().phase, RoutePhase::PostOpt);
         assert_eq!(store.event_meta(3).unwrap().iteration, None);
+    }
+
+    #[test]
+    fn format_phase_covers_all_variants() {
+        assert_eq!(format_phase(RoutePhase::PlaneFanout), "Plane Fanout");
+        assert_eq!(format_phase(RoutePhase::SignalRouting), "Signal Routing");
+        assert_eq!(format_phase(RoutePhase::PostOpt), "Post-Opt");
+        assert_eq!(format_phase(RoutePhase::PourFill), "Pour Fill");
+        assert_eq!(format_phase(RoutePhase::PourStitch), "Pour Stitch");
+        assert_eq!(
+            format_phase(RoutePhase::StrandedRecovery),
+            "Stranded Recovery"
+        );
+    }
+
+    #[test]
+    fn format_label_covers_all_event_kinds_and_net_fallbacks() {
+        let board = sample_board_with_non_contiguous_nets();
+
+        let m_phase = EventMeta {
+            index: 0,
+            phase: RoutePhase::PlaneFanout,
+            iteration: None,
+            net: None,
+            kind: EventKind::PhaseStarted,
+        };
+        assert_eq!(m_phase.format_label(Some(&board)), "Phase: Plane Fanout");
+
+        let m_iter = EventMeta {
+            index: 1,
+            phase: RoutePhase::SignalRouting,
+            iteration: Some(2),
+            net: None,
+            kind: EventKind::IterationStarted,
+        };
+        assert_eq!(m_iter.format_label(Some(&board)), "Signal Routing · Iter 2");
+
+        let m_routed_known = EventMeta {
+            index: 2,
+            phase: RoutePhase::SignalRouting,
+            iteration: Some(2),
+            net: Some(NetId(1)),
+            kind: EventKind::NetRouted,
+        };
+        assert_eq!(
+            m_routed_known.format_label(Some(&board)),
+            "Signal Routing · Iter 2 · Routed GND"
+        );
+        assert_eq!(
+            m_routed_known.format_label(None),
+            "Signal Routing · Iter 2 · Routed Net 1"
+        );
+
+        let m_routed_none = EventMeta {
+            index: 3,
+            phase: RoutePhase::SignalRouting,
+            iteration: None,
+            net: None,
+            kind: EventKind::NetRouted,
+        };
+        assert_eq!(
+            m_routed_none.format_label(Some(&board)),
+            "Signal Routing · Net routed"
+        );
+
+        let m_ripped_unknown = EventMeta {
+            index: 4,
+            phase: RoutePhase::SignalRouting,
+            iteration: Some(2),
+            net: Some(NetId(999)),
+            kind: EventKind::NetRippedUp,
+        };
+        assert_eq!(
+            m_ripped_unknown.format_label(Some(&board)),
+            "Signal Routing · Iter 2 · Ripped up Net 999"
+        );
+
+        let m_ripped_none = EventMeta {
+            index: 5,
+            phase: RoutePhase::StrandedRecovery,
+            iteration: None,
+            net: None,
+            kind: EventKind::NetRippedUp,
+        };
+        assert_eq!(
+            m_ripped_none.format_label(Some(&board)),
+            "Stranded Recovery · Net ripped up"
+        );
+
+        let m_locked = EventMeta {
+            index: 6,
+            phase: RoutePhase::PourStitch,
+            iteration: None,
+            net: None,
+            kind: EventKind::LockedCopperAdded,
+        };
+        assert_eq!(
+            m_locked.format_label(Some(&board)),
+            "Pour Stitch · Locked copper added"
+        );
+
+        let m_pours = EventMeta {
+            index: 7,
+            phase: RoutePhase::PourFill,
+            iteration: Some(1),
+            net: None,
+            kind: EventKind::PoursUpdated,
+        };
+        assert_eq!(
+            m_pours.format_label(None),
+            "Pour Fill · Iter 1 · Pours updated"
+        );
     }
 }

@@ -1,18 +1,17 @@
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
-use std::time::Instant;
 
 use pcb_core::distance::{
     point_to_pad_distance_nm, point_to_segment_distance_nm, segment_to_keepout_distance_nm,
     segment_to_pad_distance_nm,
 };
+use pcb_core::time::ElapsedTimer;
 use pcb_core::{
     CONTACT_EPS_NM, DebugOverlay, NetId, Nm, Pad, Point, Rect, RouteError, RouteEvent,
     RouteObserver, RoutePhase, RoutingSolution, SeededComponent, Segment, Track, Via,
     build_net_components, resolve_layer_index, resolve_via_span_indices,
 };
 
-use crate::duration_to_ms;
 use crate::grid::{
     Cell, GridEngine, GridGeom, NeckedStubCheck, NetRoute, ResolvedPadEntry, StubSegment,
     net_bbox_perimeter,
@@ -392,7 +391,7 @@ impl<'a> GridEngine<'a> {
         &mut self,
         mut observer: Option<&mut (dyn RouteObserver + '_)>,
     ) -> Result<GridRunOutcome, RouteError> {
-        let pf_start = Instant::now();
+        let pf_start = ElapsedTimer::start();
         check_cancelled(&observer)?;
         if wants_events(&observer) {
             emit_event(
@@ -589,11 +588,11 @@ impl<'a> GridEngine<'a> {
                     self.history_diag[sq as usize].saturating_add(hist_inc);
             }
         }
-        let pathfinder_ms = duration_to_ms(pf_start.elapsed());
+        let pathfinder_ms = pf_start.elapsed_ms();
 
         // Convert grid routes into simplified continuous geometry (`Track` + `Via`),
         // preserving all locked/fixed seeded copper verbatim.
-        let emit_start = Instant::now();
+        let emit_start = ElapsedTimer::start();
         let mut solution = RoutingSolution::new();
         for it in &self.fixed_copper.tracks {
             solution.tracks.push(it.track.clone());
@@ -609,12 +608,12 @@ impl<'a> GridEngine<'a> {
                 self.emit_net_geometry(&route, &mut solution);
             }
         }
-        let emit_ms = duration_to_ms(emit_start.elapsed());
+        let emit_ms = emit_start.elapsed_ms();
 
         let (debug, debug_overlay_ms) = if self.cfg.emit_debug_overlay {
-            let dbg_start = Instant::now();
+            let dbg_start = ElapsedTimer::start();
             let overlay = self.build_debug_overlay();
-            (overlay, duration_to_ms(dbg_start.elapsed()))
+            (overlay, dbg_start.elapsed_ms())
         } else {
             (DebugOverlay::new(), 0.0)
         };

@@ -1,0 +1,45 @@
+[package]
+name = "pcb-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/domesticmouse/pcb-router-rs"
+description = "WebAssembly worker bridge for pcb-router-rs"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+earcutr = "0.4"
+js-sys = "0.3"
+pcb-core = { path = "../pcb-core" }
+pcb-io = { path = "../pcb-io" }
+pcb-pour = { path = "../pcb-pour", default-features = false }
+pcb-router-grid = { path = "../pcb-router-grid" }
+pcb-router-shape = { path = "../pcb-router-shape" }
+pcb-trace = { path = "../pcb-trace" }
+wasm-bindgen = "0.2.130"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+clone_on_ref_ptr = "warn"
+lossy_float_literal = "warn"
+inefficient_to_string = "warn"
+manual_assert = "warn"
+explicit_iter_loop = "warn"
+semicolon_if_nothing_returned = "warn"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"

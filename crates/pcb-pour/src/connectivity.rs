@@ -16,9 +16,8 @@ use pcb_core::{
     Board, FilledPolygon, FilledZone, FilledZoneKind, IslandRemoval, LayerId, NetId, Nm, Pad,
     Point, Rect, Track, Via,
 };
-use rayon::prelude::*;
 
-use crate::{DeadCopperIsland, PourResult, should_parallelize};
+use crate::{DeadCopperIsland, PourResult, par_filter_map, par_map};
 
 /// Contact tolerance (10 nm) matching `pcb-drc::connectivity::CONTACT_EPS_NM`.
 const CONTACT_EPS_NM: f64 = 10.0;
@@ -454,17 +453,8 @@ pub(crate) fn extract_and_prune_dead_copper(
         })
     }
 
-    let flat_polys: Vec<FlatPoly<'_>> = if should_parallelize(poly_tasks.len()) {
-        poly_tasks
-            .par_iter()
-            .filter_map(|task| build_flat_poly(task, eps))
-            .collect()
-    } else {
-        poly_tasks
-            .iter()
-            .filter_map(|task| build_flat_poly(task, eps))
-            .collect()
-    };
+    let flat_polys: Vec<FlatPoly<'_>> =
+        par_filter_map(&poly_tasks, |task| build_flat_poly(task, eps));
 
     // Track per-candidate-polygon disposition: `keep[cand_idx][poly_idx]`.
     let mut keep: Vec<Vec<bool>> = candidates
@@ -559,12 +549,7 @@ pub(crate) fn extract_and_prune_dead_copper(
         net_dead
     };
 
-    let per_net_dead: Vec<Vec<(usize, usize, DeadCopperIsland)>> =
-        if should_parallelize(zone_nets.len()) {
-            zone_nets.par_iter().map(analyze_net).collect()
-        } else {
-            zone_nets.iter().map(analyze_net).collect()
-        };
+    let per_net_dead: Vec<Vec<(usize, usize, DeadCopperIsland)>> = par_map(&zone_nets, analyze_net);
 
     let mut dead_copper: Vec<DeadCopperIsland> = Vec::new();
     for net_dead in per_net_dead {

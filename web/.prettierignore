@@ -1,0 +1,6 @@
+dist/
+node_modules/
+src/wasm-pkg/
+test-results/
+playwright-report/
+pnpm-lock.yaml

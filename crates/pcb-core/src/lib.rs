@@ -4,6 +4,8 @@
 
 /// Board representation, stackup layers, pads, keepouts, design rules, and validation.
 pub mod board;
+/// Canonical KiCad-inspired copper stackup layer color palette.
+pub mod color;
 pub mod distance;
 /// 2D integer geometry primitives (`Point`, `Rect`, `Segment`, `Polygon`).
 pub mod geom;
@@ -18,6 +20,8 @@ pub mod seed;
 /// Routed copper output types (`Track`, `Via`, `FilledZone`, `RoutingSolution`) and debug overlays.
 pub mod solution;
 pub mod spatial;
+/// Zero-dependency monotonic telemetry timer for native and `wasm32` targets.
+pub mod time;
 /// Canonical fixed-point nanometer length unit ([`Nm`]).
 pub mod units;
 
@@ -25,6 +29,10 @@ pub use board::{
     Board, BoardBuilder, BoardValidationError, DesignRules, IslandRemoval, Keepout,
     KeepoutRestrictions, Layer, LayerRole, LayerSet, Net, Pad, PadConnection, PadShape,
     ZoneOutline,
+};
+pub use color::{
+    LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, LAYER_COLOR_UNKNOWN, layer_color,
+    stackup_layer_color,
 };
 pub use geom::{Point, Polygon, Rect, Segment};
 pub use ids::{LayerId, NetId, PadId};

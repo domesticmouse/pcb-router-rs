@@ -2,8 +2,8 @@
 //! (ADR-0008, ADR-0012).
 
 use std::cmp::Reverse;
-use std::time::{Duration, Instant};
 
+use pcb_core::time::ElapsedTimer;
 use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection,
     PhaseTiming, Point, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase, RouteSeed,
@@ -270,10 +270,6 @@ fn emit_non_locked_net_diffs(
     Ok(())
 }
 
-fn duration_to_ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1000.0
-}
-
 /// Identify all poured nets sorted by `(Reverse(max_priority), Reverse(track_w), net_id)` and
 /// the subset of poured nets whose connectable pads all lie inside or project onto a same-net
 /// **Zone Outline** (ADR-0008, ADR-0014).
@@ -391,7 +387,7 @@ impl<R: SeededRouter> PourPipeline<R> {
             };
         }
 
-        let started = Instant::now();
+        let started = ElapsedTimer::start();
         board.validate()?;
         check_cancelled(&observer)?;
 
@@ -407,9 +403,9 @@ impl<R: SeededRouter> PourPipeline<R> {
                 },
             )?;
         }
-        let stage0_start = Instant::now();
+        let stage0_start = ElapsedTimer::start();
         let fanout = run_plane_fanout(board, &self.config).map_err(pour_err_to_route_err)?;
-        let stage0_ms = duration_to_ms(stage0_start.elapsed());
+        let stage0_ms = stage0_start.elapsed_ms();
         if wants_events(&observer) && (!fanout.tracks.is_empty() || !fanout.vias.is_empty()) {
             emitted_locked.record(&fanout.tracks, &fanout.vias);
             emit_event(
@@ -450,11 +446,11 @@ impl<R: SeededRouter> PourPipeline<R> {
             allow_power_layer_tracks: self.config.allow_power_layer_tracks,
             ..RouteSeed::default()
         };
-        let stage1_start = Instant::now();
+        let stage1_start = ElapsedTimer::start();
         let inner_out =
             self.inner
                 .route_seeded_observed(board, &initial_seed, observer.as_deref_mut())?;
-        let stage1_ms = duration_to_ms(stage1_start.elapsed());
+        let stage1_ms = stage1_start.elapsed_ms();
         check_cancelled(&observer)?;
 
         let mut total_iterations = inner_out.stats.iterations;
@@ -474,12 +470,12 @@ impl<R: SeededRouter> PourPipeline<R> {
                 },
             )?;
         }
-        let stage2_start = Instant::now();
+        let stage2_start = ElapsedTimer::start();
         let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
         let mut state = ctx
             .fill_initial(board, &tracks, &vias)
             .map_err(pour_err_to_route_err)?;
-        let stage2_ms = duration_to_ms(stage2_start.elapsed());
+        let stage2_ms = stage2_start.elapsed_ms();
         let mut fill_calls: u32 = 1;
         if wants_events(&observer) {
             emit_event(
@@ -496,7 +492,7 @@ impl<R: SeededRouter> PourPipeline<R> {
 
         // Stage 3: Process poured nets in descending priority order `(Reverse(max_priority), net_id)`
         // with two-phase stitching, Tier 1–3 recovery, and centralized dirty-layer refills.
-        let stage3_start = Instant::now();
+        let stage3_start = ElapsedTimer::start();
         let mut total_stitch_vias = 0usize;
         let mut total_rescued_islands = 0usize;
         let mut total_recovery_tracks = 0usize;
@@ -715,14 +711,14 @@ impl<R: SeededRouter> PourPipeline<R> {
 
             higher_priority_nets.insert(net_id);
         }
-        let stage3_ms = duration_to_ms(stage3_start.elapsed());
+        let stage3_ms = stage3_start.elapsed_ms();
 
         // Stage 3b: Optional EMI and return-path Stitching Via policies (ADR-0010).
         // Completely skipped when `config.emi` has all sub-policies disabled (default).
         let mut emi_out = EmiStitchOutcome::default();
         let stage3b_ms = if self.config.emi.is_enabled() {
             check_cancelled(&observer)?;
-            let stage3b_start = Instant::now();
+            let stage3b_start = ElapsedTimer::start();
             let vias_before_emi = vias.len();
             emi_out = run_emi_stitching(
                 board,
@@ -769,7 +765,7 @@ impl<R: SeededRouter> PourPipeline<R> {
                     )?;
                 }
             }
-            Some(duration_to_ms(stage3b_start.elapsed()))
+            Some(stage3b_start.elapsed_ms())
         } else {
             None
         };
@@ -849,7 +845,7 @@ impl<R: SeededRouter> PourPipeline<R> {
         Ok(RouteOutput {
             solution,
             stats: RouteStats {
-                elapsed_ms: duration_to_ms(started.elapsed()),
+                elapsed_ms: started.elapsed_ms(),
                 iterations: total_iterations,
                 estimated_heap_bytes: peak_heap_bytes,
                 notes,
@@ -884,31 +880,31 @@ impl<R: Router> Router for PostPourRouter<R> {
             return self.inner.route(board);
         }
 
-        let started = Instant::now();
+        let started = ElapsedTimer::start();
         board.validate()?;
 
-        let stage1_start = Instant::now();
+        let stage1_start = ElapsedTimer::start();
         let inner_out = self.inner.route(board)?;
-        let stage1_ms = duration_to_ms(stage1_start.elapsed());
+        let stage1_ms = stage1_start.elapsed_ms();
         let mut tracks = inner_out.solution.tracks;
         let mut vias = inner_out.solution.vias;
         let mut notes = inner_out.stats.notes;
         let inner_phases = inner_out.stats.phases;
 
         let (ordered_poured, _) = classify_poured_nets(board);
-        let stage2_start = Instant::now();
+        let stage2_start = ElapsedTimer::start();
         let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
         let mut state = ctx
             .fill_initial(board, &tracks, &vias)
             .map_err(pour_err_to_route_err)?;
-        let stage2_ms = duration_to_ms(stage2_start.elapsed());
+        let stage2_ms = stage2_start.elapsed_ms();
         let mut fill_calls: u32 = 1;
         let mut peak_heap_bytes = inner_out.stats.estimated_heap_bytes;
         let pour_live_bytes = ctx.live_heap_bytes(&state);
         peak_heap_bytes =
             Some(peak_heap_bytes.map_or(pour_live_bytes, |cur| cur.max(pour_live_bytes)));
 
-        let stage3_start = Instant::now();
+        let stage3_start = ElapsedTimer::start();
         let mut total_stitch_vias = 0usize;
         let mut total_rescued_islands = 0usize;
         let mut total_tier1_tracks = 0usize;
@@ -973,11 +969,11 @@ impl<R: Router> Router for PostPourRouter<R> {
             peak_heap_bytes =
                 Some(peak_heap_bytes.map_or(cur_pour_bytes, |cur| cur.max(cur_pour_bytes)));
         }
-        let stage3_ms = duration_to_ms(stage3_start.elapsed());
+        let stage3_ms = stage3_start.elapsed_ms();
 
         let mut emi_out = EmiStitchOutcome::default();
         let stage3b_ms = if self.config.emi.is_enabled() {
-            let stage3b_start = Instant::now();
+            let stage3b_start = ElapsedTimer::start();
             let vias_before_emi = vias.len();
             emi_out = run_emi_stitching(
                 board,
@@ -998,7 +994,7 @@ impl<R: Router> Router for PostPourRouter<R> {
                     fill_calls += 1;
                 }
             }
-            Some(duration_to_ms(stage3b_start.elapsed()))
+            Some(stage3b_start.elapsed_ms())
         } else {
             None
         };
@@ -1061,7 +1057,7 @@ impl<R: Router> Router for PostPourRouter<R> {
         Ok(RouteOutput {
             solution,
             stats: RouteStats {
-                elapsed_ms: duration_to_ms(started.elapsed()),
+                elapsed_ms: started.elapsed_ms(),
                 iterations: inner_out.stats.iterations,
                 estimated_heap_bytes: peak_heap_bytes,
                 notes,
@@ -2020,12 +2016,6 @@ mod tests {
             n2.contains("fill_calls=2 fanout_fill_calls=0"),
             "expected stage2 + tier3 fills (same-net tier2 uses re_extract_only), note={n2}"
         );
-    }
-
-    #[test]
-    fn duration_to_ms_converts_duration_accurately() {
-        assert!((duration_to_ms(Duration::from_millis(25)) - 25.0).abs() < 1e-9);
-        assert!((duration_to_ms(Duration::from_micros(500)) - 0.5).abs() < 1e-9);
     }
 
     #[test]

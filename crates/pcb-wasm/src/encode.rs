@@ -1,0 +1,1262 @@
+//! `serde`-free binary geometry encoding and JSON metadata serialization for WebGL2.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use pcb_core::{
+    Board, FilledZone, LayerId, LayerRole, LayerSet, Pad, PadShape, Point, Rect, Track, Via,
+};
+use pcb_trace::{EventKind, EventMeta, FrameSnapshot, format_phase};
+
+use crate::triangulate::{
+    nm_half_to_mm, nm_len_to_mm, nm_to_rel_mm, triangulate_filled_polygon, triangulate_polygon,
+    triangulate_rect,
+};
+
+/// Number of `f32` values per universal `32 B` SDF instance.
+pub const SDF_INSTANCE_STRIDE: usize = 8;
+
+/// SDF shape discriminant for `CAPSULE` (`[x0, y0, x1, y1, halfW, 0, 0, 0]`).
+pub const SDF_TAG_CAPSULE: f32 = 0.0;
+/// SDF shape discriminant for `CIRCLE` (`[cx, cy, radius, 0, 0, 0, 1, 0]`).
+pub const SDF_TAG_CIRCLE: f32 = 1.0;
+/// SDF shape discriminant for `ROUNDRECT` (`[cx, cy, halfW, halfH, cornerR, cosT, 2, sinT]`).
+pub const SDF_TAG_ROUNDRECT: f32 = 2.0;
+
+/// Contiguous slice of triangle indices within a shared indexed `POLY` buffer.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexRange {
+    /// Start offset in `u32` index elements.
+    pub index_offset: u32,
+    /// Number of `u32` index elements (multiple of 3).
+    pub index_count: u32,
+}
+
+/// Contiguous slice of triangle indices associated with a single copper layer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LayerIndexRange {
+    /// Copper layer identifier.
+    pub layer_id: u8,
+    /// Start offset in `u32` index elements.
+    pub index_offset: u32,
+    /// Number of `u32` index elements (multiple of 3).
+    pub index_count: u32,
+}
+
+/// Contiguous slice of `32 B` (`8 × f32`) SDF instances within a shared instanced buffer.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstanceRange {
+    /// Start offset in SDF instances (multiply by [`SDF_INSTANCE_STRIDE`] for `f32` offset).
+    pub offset: u32,
+    /// Number of SDF instances.
+    pub count: u32,
+}
+
+/// Contiguous slice of SDF instances belonging to a single copper layer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LayerInstanceRange {
+    /// Copper layer identifier.
+    pub layer_id: u8,
+    /// Start offset in SDF instances.
+    pub offset: u32,
+    /// Number of SDF instances.
+    pub count: u32,
+}
+
+/// Contiguous slice of SDF instances belonging to a `LayerSet::Some` multi-layer pad bucket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiLayerInstanceRange {
+    /// Sorted, deduplicated copper layer identifiers.
+    pub layer_ids: Vec<u8>,
+    /// Start offset in SDF instances.
+    pub offset: u32,
+    /// Number of SDF instances.
+    pub count: u32,
+}
+
+/// Copper stackup layer metadata for the frontend sidebar and renderer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerMeta {
+    /// Stackup layer identifier (`LayerId.0`).
+    pub id: u8,
+    /// Human-readable layer name (e.g. `"F.Cu"`).
+    pub name: String,
+    /// Lowercase layer role string (`"signal"`, `"power"`, `"mixed"`, `"jumper"`).
+    pub role: &'static str,
+    /// Hex color swatch from `pcb_core::layer_color` (e.g. `"#ef4444"`).
+    pub color: &'static str,
+}
+
+/// Pure-Rust encoded static board scene ready for WebGL2 upload and `postMessage` transfer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StaticBoardData {
+    /// Board name from `Board::name`.
+    pub board_name: String,
+    /// Board-center origin in nanometers `(cx_nm, cy_nm)`.
+    pub origin_nm: (i64, i64),
+    /// Board axis-aligned outline bounds in nanometers.
+    pub outline_nm: Rect,
+    /// Copper stackup layers in top-to-bottom order.
+    pub layers: Vec<LayerMeta>,
+    /// Shared flat `(x, y)` `f32` mm vertices for `substrate`, `cutouts`, and `keepout_fills`.
+    pub poly_vertices: Vec<f32>,
+    /// Shared `u32` triangle indices for `substrate`, `cutouts`, and `keepout_fills`.
+    pub poly_indices: Vec<u32>,
+    /// Triangle index range for the **Board Substrate**.
+    pub substrate: IndexRange,
+    /// Triangle index range for all interior cutouts.
+    pub cutouts: IndexRange,
+    /// Triangle index range for all **Keepout** fill regions.
+    pub keepout_fills: IndexRange,
+    /// Shared `8 × f32` SDF instances for strokes, pads, and pad drills.
+    pub sdf_instances: Vec<f32>,
+    /// Instance range for **Board Outline** perimeter strokes.
+    pub outline_strokes: InstanceRange,
+    /// Instance range for interior cutout perimeter strokes.
+    pub cutout_strokes: InstanceRange,
+    /// Instance range for **Keepout** perimeter strokes.
+    pub keepout_strokes: InstanceRange,
+    /// Per-layer instance ranges for **Surface-Mount Pads (SMD)** (`LayerSet::Single`).
+    pub smd_pads_by_layer: Vec<LayerInstanceRange>,
+    /// Instance range for **Through-Hole Pads (THT)** / **Non-Plated Through-Holes (NPTH)**
+    /// (`LayerSet::All`).
+    pub tht_pads: InstanceRange,
+    /// Per-layer-set instance ranges for `LayerSet::Some` multi-layer pads.
+    pub multi_layer_pads: Vec<MultiLayerInstanceRange>,
+    /// Instance range for all pad drill holes (`Pad::drill.is_some()`).
+    pub pad_drills: InstanceRange,
+}
+
+/// Tri-state pour mesh payload in a [`DynamicFrameData`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PourPayload {
+    /// Pours did not change relative to `known_pour_revision`; keep cached GPU pour buffers.
+    Unchanged,
+    /// Pours are now empty (cleared); drop any cached GPU pour buffers.
+    Cleared,
+    /// Newly triangulated **Filled Copper Zones** grouped by copper layer.
+    Updated {
+        /// Flat `(x, y)` `f32` mm vertices.
+        vertices: Vec<f32>,
+        /// `u32` triangle indices.
+        indices: Vec<u32>,
+        /// Per-layer triangle index ranges.
+        ranges: Vec<LayerIndexRange>,
+    },
+}
+
+/// Pure-Rust encoded dynamic copper frame ready for WebGL2 upload and `postMessage` transfer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicFrameData {
+    /// Zero-based timeline frame index.
+    pub frame_index: u32,
+    /// Monotonic pour revision from [`FrameSnapshot::pour_revision`].
+    pub pour_revision: u32,
+    /// `8 × f32` `CAPSULE` SDF instances for all tracks, grouped by copper layer.
+    pub tracks_buffer: Vec<f32>,
+    /// Per-layer instance ranges into `tracks_buffer`.
+    pub track_ranges: Vec<LayerInstanceRange>,
+    /// `8 × f32` `CIRCLE` SDF instances for all via outer rings followed by via drills.
+    pub vias_buffer: Vec<f32>,
+    /// Instance range for via outer rings in `vias_buffer`.
+    pub via_outer_range: InstanceRange,
+    /// Instance range for via drills in `vias_buffer`.
+    pub via_drill_range: InstanceRange,
+    /// Tri-state **Filled Copper Zone** triangulation payload.
+    pub pours: PourPayload,
+}
+
+/// Pack a `CAPSULE` (`tag = 0`) SDF instance: `[x0, y0, x1, y1, half_width_mm, 0, 0, 0]`.
+#[inline]
+pub fn push_capsule(out: &mut Vec<f32>, x0: f32, y0: f32, x1: f32, y1: f32, half_width_mm: f32) {
+    out.extend_from_slice(&[x0, y0, x1, y1, half_width_mm, 0.0, SDF_TAG_CAPSULE, 0.0]);
+}
+
+/// Pack a `CIRCLE` (`tag = 1`) SDF instance: `[cx, cy, radius_mm, 0, 0, 0, 1, 0]`.
+#[inline]
+pub fn push_circle(out: &mut Vec<f32>, cx: f32, cy: f32, radius_mm: f32) {
+    out.extend_from_slice(&[cx, cy, radius_mm, 0.0, 0.0, 0.0, SDF_TAG_CIRCLE, 0.0]);
+}
+
+/// Pack a `ROUNDRECT` (`tag = 2`) SDF instance:
+/// `[cx, cy, half_w, half_h, corner_radius_mm, cos_theta, 2, sin_theta]`.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches the 8-float WebGL2 ROUNDRECT SDF instance layout directly"
+)]
+pub fn push_roundrect(
+    out: &mut Vec<f32>,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    corner_radius_mm: f32,
+    cos_theta: f32,
+    sin_theta: f32,
+) {
+    out.extend_from_slice(&[
+        cx,
+        cy,
+        half_w,
+        half_h,
+        corner_radius_mm,
+        cos_theta,
+        SDF_TAG_ROUNDRECT,
+        sin_theta,
+    ]);
+}
+
+/// Pack a [`Pad`]'s outer copper shape into `out` using the universal `8 × f32` SDF layout.
+pub fn push_pad_shape(out: &mut Vec<f32>, pad: &Pad, origin_nm: (i64, i64)) {
+    let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
+    let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
+
+    match pad.shape {
+        PadShape::Circle { diameter } => {
+            push_circle(out, cx, cy, nm_half_to_mm(diameter.0));
+        }
+        PadShape::Rect { width, height } => {
+            let half_w = nm_half_to_mm(width.0);
+            let half_h = nm_half_to_mm(height.0);
+            let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
+            push_roundrect(out, cx, cy, half_w, half_h, 0.0, cos_t, sin_t);
+        }
+        PadShape::Oval { width, height } => {
+            let half_w = nm_half_to_mm(width.0);
+            let half_h = nm_half_to_mm(height.0);
+            let corner_r = half_w.min(half_h);
+            let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
+            push_roundrect(out, cx, cy, half_w, half_h, corner_r, cos_t, sin_t);
+        }
+        PadShape::RoundRect {
+            width,
+            height,
+            corner_radius,
+        } => {
+            let half_w = nm_half_to_mm(width.0);
+            let half_h = nm_half_to_mm(height.0);
+            let corner_r = nm_len_to_mm(corner_radius.0).clamp(0.0, half_w.min(half_h));
+            let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
+            push_roundrect(out, cx, cy, half_w, half_h, corner_r, cos_t, sin_t);
+        }
+    }
+}
+
+#[inline]
+fn pad_sin_cos(rotation_mdeg: i32) -> (f32, f32) {
+    if rotation_mdeg % 360_000 == 0 {
+        return (0.0, 1.0);
+    }
+    let rad = (rotation_mdeg as f64 / 1000.0).to_radians();
+    (rad.sin() as f32, rad.cos() as f32)
+}
+
+fn push_ring_strokes(out: &mut Vec<f32>, ring: &[Point], origin_nm: (i64, i64)) {
+    if ring.len() < 3 {
+        return;
+    }
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        push_capsule(
+            out,
+            nm_to_rel_mm(a.x.0, origin_nm.0),
+            nm_to_rel_mm(a.y.0, origin_nm.1),
+            nm_to_rel_mm(b.x.0, origin_nm.0),
+            nm_to_rel_mm(b.y.0, origin_nm.1),
+            0.0,
+        );
+    }
+}
+
+fn rect_corners(r: Rect) -> [Point; 4] {
+    [
+        Point::new(r.min.x, r.min.y),
+        Point::new(r.max.x, r.min.y),
+        Point::new(r.max.x, r.max.y),
+        Point::new(r.min.x, r.max.y),
+    ]
+}
+
+fn layer_role_str(role: LayerRole) -> &'static str {
+    match role {
+        LayerRole::Signal => "signal",
+        LayerRole::Power => "power",
+        LayerRole::Mixed => "mixed",
+        LayerRole::Jumper => "jumper",
+    }
+}
+
+#[inline]
+fn instance_count(buf: &[f32]) -> u32 {
+    u32::try_from(buf.len() / SDF_INSTANCE_STRIDE).unwrap_or(u32::MAX)
+}
+
+#[inline]
+fn index_pos(buf: &[u32]) -> u32 {
+    u32::try_from(buf.len()).unwrap_or(u32::MAX)
+}
+
+/// Collect stackup layer IDs in order, followed by any extra layer IDs present in `present`.
+fn ordered_layer_ids<V>(board: &Board, present: &BTreeMap<LayerId, V>) -> Vec<LayerId> {
+    let mut order = Vec::with_capacity(present.len());
+    for layer in &board.layers {
+        if present.contains_key(&layer.id) {
+            order.push(layer.id);
+        }
+    }
+    for &id in present.keys() {
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    order
+}
+
+/// Encode static board geometry (substrate, cutouts, keepouts, pads, drills, and stackup
+/// metadata) in board-center-relative `f32` millimeters.
+///
+/// Reference copper pours are intentionally NOT triangulated here so lazy board re-hydration
+/// before a routed run never wastes work.
+pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardData {
+    let layers: Vec<LayerMeta> = board
+        .layers
+        .iter()
+        .map(|l| LayerMeta {
+            id: l.id.0,
+            name: l.name.clone(),
+            role: layer_role_str(l.role),
+            color: pcb_core::layer_color(board, l.id),
+        })
+        .collect();
+
+    let mut poly_vertices = Vec::new();
+    let mut poly_indices = Vec::new();
+    let mut sdf_instances = Vec::new();
+
+    // 1. Board Substrate & Board Outline strokes
+    let substrate_start = index_pos(&poly_indices);
+    let outline_stroke_start = instance_count(&sdf_instances);
+    if let Some(poly) = board
+        .outline_polygon
+        .as_ref()
+        .filter(|p| p.vertices.len() >= 3)
+    {
+        triangulate_polygon(
+            &poly.vertices,
+            origin_nm,
+            &mut poly_vertices,
+            &mut poly_indices,
+        );
+        push_ring_strokes(&mut sdf_instances, &poly.vertices, origin_nm);
+    } else {
+        triangulate_rect(
+            board.outline,
+            origin_nm,
+            &mut poly_vertices,
+            &mut poly_indices,
+        );
+        if board.outline.width().0 > 0 && board.outline.height().0 > 0 {
+            let corners = rect_corners(board.outline);
+            push_ring_strokes(&mut sdf_instances, &corners, origin_nm);
+        }
+    }
+    let substrate = IndexRange {
+        index_offset: substrate_start,
+        index_count: index_pos(&poly_indices) - substrate_start,
+    };
+    let outline_strokes = InstanceRange {
+        offset: outline_stroke_start,
+        count: instance_count(&sdf_instances) - outline_stroke_start,
+    };
+
+    // 2. Interior cutouts (fill + strokes)
+    let cutout_fill_start = index_pos(&poly_indices);
+    let cutout_stroke_start = instance_count(&sdf_instances);
+    for cutout in &board.cutouts {
+        if cutout.vertices.len() < 3 {
+            continue;
+        }
+        triangulate_polygon(
+            &cutout.vertices,
+            origin_nm,
+            &mut poly_vertices,
+            &mut poly_indices,
+        );
+        push_ring_strokes(&mut sdf_instances, &cutout.vertices, origin_nm);
+    }
+    let cutouts = IndexRange {
+        index_offset: cutout_fill_start,
+        index_count: index_pos(&poly_indices) - cutout_fill_start,
+    };
+    let cutout_strokes = InstanceRange {
+        offset: cutout_stroke_start,
+        count: instance_count(&sdf_instances) - cutout_stroke_start,
+    };
+
+    // 3. Keepouts (fill + strokes, non-layer-bucketed)
+    let keepout_fill_start = index_pos(&poly_indices);
+    let keepout_stroke_start = instance_count(&sdf_instances);
+    for ko in &board.keepouts {
+        if let Some(poly) = ko.polygon.as_ref().filter(|p| p.vertices.len() >= 3) {
+            triangulate_polygon(
+                &poly.vertices,
+                origin_nm,
+                &mut poly_vertices,
+                &mut poly_indices,
+            );
+            push_ring_strokes(&mut sdf_instances, &poly.vertices, origin_nm);
+        } else {
+            triangulate_rect(ko.rect, origin_nm, &mut poly_vertices, &mut poly_indices);
+            if ko.rect.width().0 > 0 && ko.rect.height().0 > 0 {
+                let corners = rect_corners(ko.rect);
+                push_ring_strokes(&mut sdf_instances, &corners, origin_nm);
+            }
+        }
+    }
+    let keepout_fills = IndexRange {
+        index_offset: keepout_fill_start,
+        index_count: index_pos(&poly_indices) - keepout_fill_start,
+    };
+    let keepout_strokes = InstanceRange {
+        offset: keepout_stroke_start,
+        count: instance_count(&sdf_instances) - keepout_stroke_start,
+    };
+
+    // 4. Pads: bucket into SMD (by layer), THT/NPTH (All), multi-layer (Some), and drills.
+    let mut smd_buckets: BTreeMap<LayerId, Vec<&Pad>> = BTreeMap::new();
+    let mut tht_list: Vec<&Pad> = Vec::new();
+    let mut multi_buckets: BTreeMap<Vec<u8>, Vec<&Pad>> = BTreeMap::new();
+    let mut drill_list: Vec<(&Pad, i64)> = Vec::new();
+
+    for pad in &board.pads {
+        match &pad.layers {
+            LayerSet::Single(layer) => smd_buckets.entry(*layer).or_default().push(pad),
+            LayerSet::All => tht_list.push(pad),
+            LayerSet::Some(ids) => {
+                let mut key: Vec<u8> = ids.iter().map(|id| id.0).collect();
+                key.sort_unstable();
+                key.dedup();
+                if !key.is_empty() {
+                    multi_buckets.entry(key).or_default().push(pad);
+                }
+            }
+        }
+        if let Some(drill) = pad.drill
+            && drill.0 > 0
+        {
+            drill_list.push((pad, drill.0));
+        }
+    }
+
+    let mut smd_pads_by_layer = Vec::with_capacity(smd_buckets.len());
+    for layer_id in ordered_layer_ids(board, &smd_buckets) {
+        if let Some(pads) = smd_buckets.get(&layer_id) {
+            let start = instance_count(&sdf_instances);
+            for pad in pads {
+                push_pad_shape(&mut sdf_instances, pad, origin_nm);
+            }
+            let count = instance_count(&sdf_instances) - start;
+            if count > 0 {
+                smd_pads_by_layer.push(LayerInstanceRange {
+                    layer_id: layer_id.0,
+                    offset: start,
+                    count,
+                });
+            }
+        }
+    }
+
+    let tht_start = instance_count(&sdf_instances);
+    for pad in &tht_list {
+        push_pad_shape(&mut sdf_instances, pad, origin_nm);
+    }
+    let tht_pads = InstanceRange {
+        offset: tht_start,
+        count: instance_count(&sdf_instances) - tht_start,
+    };
+
+    let mut multi_layer_pads = Vec::with_capacity(multi_buckets.len());
+    for (layer_ids, pads) in multi_buckets {
+        let start = instance_count(&sdf_instances);
+        for pad in pads {
+            push_pad_shape(&mut sdf_instances, pad, origin_nm);
+        }
+        let count = instance_count(&sdf_instances) - start;
+        if count > 0 {
+            multi_layer_pads.push(MultiLayerInstanceRange {
+                layer_ids,
+                offset: start,
+                count,
+            });
+        }
+    }
+
+    let drill_start = instance_count(&sdf_instances);
+    for (pad, drill_nm) in drill_list {
+        let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
+        let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
+        push_circle(&mut sdf_instances, cx, cy, nm_half_to_mm(drill_nm));
+    }
+    let pad_drills = InstanceRange {
+        offset: drill_start,
+        count: instance_count(&sdf_instances) - drill_start,
+    };
+
+    StaticBoardData {
+        board_name: board.name.clone(),
+        origin_nm,
+        outline_nm: board.outline,
+        layers,
+        poly_vertices,
+        poly_indices,
+        substrate,
+        cutouts,
+        keepout_fills,
+        sdf_instances,
+        outline_strokes,
+        cutout_strokes,
+        keepout_strokes,
+        smd_pads_by_layer,
+        tht_pads,
+        multi_layer_pads,
+        pad_drills,
+    }
+}
+
+/// Encode a dynamic [`FrameSnapshot`] (tracks, **Through-Vias**, and on-demand triangulated
+/// **Filled Copper Zones**) in board-center-relative `f32` millimeters.
+///
+/// When `known_pour_revision == Some(snapshot.pour_revision)`, pour triangulation is skipped
+/// completely and [`PourPayload::Unchanged`] is returned.
+pub fn encode_dynamic_frame(
+    board: &Board,
+    snapshot: &FrameSnapshot,
+    frame_index: u32,
+    origin_nm: (i64, i64),
+    known_pour_revision: Option<usize>,
+) -> DynamicFrameData {
+    // 1. Tracks grouped by layer
+    let mut tracks_by_layer: BTreeMap<LayerId, Vec<&Track>> = BTreeMap::new();
+    let mut all_vias: Vec<&Via> = Vec::new();
+
+    for chunk in snapshot.locked.iter().chain(snapshot.nets.iter()) {
+        for track in &chunk.tracks {
+            tracks_by_layer.entry(track.layer).or_default().push(track);
+        }
+        all_vias.extend(chunk.vias.iter());
+    }
+
+    let total_tracks: usize = tracks_by_layer.values().map(Vec::len).sum();
+    let mut tracks_buffer = Vec::with_capacity(total_tracks * SDF_INSTANCE_STRIDE);
+    let mut track_ranges = Vec::with_capacity(tracks_by_layer.len());
+
+    for layer_id in ordered_layer_ids(board, &tracks_by_layer) {
+        if let Some(tracks) = tracks_by_layer.get(&layer_id) {
+            let start = instance_count(&tracks_buffer);
+            for track in tracks {
+                push_capsule(
+                    &mut tracks_buffer,
+                    nm_to_rel_mm(track.start.x.0, origin_nm.0),
+                    nm_to_rel_mm(track.start.y.0, origin_nm.1),
+                    nm_to_rel_mm(track.end.x.0, origin_nm.0),
+                    nm_to_rel_mm(track.end.y.0, origin_nm.1),
+                    nm_half_to_mm(track.width.0),
+                );
+            }
+            let count = instance_count(&tracks_buffer) - start;
+            if count > 0 {
+                track_ranges.push(LayerInstanceRange {
+                    layer_id: layer_id.0,
+                    offset: start,
+                    count,
+                });
+            }
+        }
+    }
+
+    // 2. Vias (all outer rings contiguously, followed by all drills contiguously)
+    let mut vias_buffer = Vec::with_capacity(all_vias.len() * 2 * SDF_INSTANCE_STRIDE);
+    let via_outer_start = instance_count(&vias_buffer);
+    for via in &all_vias {
+        push_circle(
+            &mut vias_buffer,
+            nm_to_rel_mm(via.position.x.0, origin_nm.0),
+            nm_to_rel_mm(via.position.y.0, origin_nm.1),
+            nm_half_to_mm(via.diameter.0),
+        );
+    }
+    let via_outer_range = InstanceRange {
+        offset: via_outer_start,
+        count: instance_count(&vias_buffer) - via_outer_start,
+    };
+
+    let via_drill_start = instance_count(&vias_buffer);
+    for via in &all_vias {
+        if via.drill.0 > 0 {
+            push_circle(
+                &mut vias_buffer,
+                nm_to_rel_mm(via.position.x.0, origin_nm.0),
+                nm_to_rel_mm(via.position.y.0, origin_nm.1),
+                nm_half_to_mm(via.drill.0),
+            );
+        }
+    }
+    let via_drill_range = InstanceRange {
+        offset: via_drill_start,
+        count: instance_count(&vias_buffer) - via_drill_start,
+    };
+
+    // 3. Pours (tri-state: Unchanged / Cleared / Updated)
+    let pours = if known_pour_revision == Some(snapshot.pour_revision) {
+        PourPayload::Unchanged
+    } else if snapshot.pours.is_empty() {
+        PourPayload::Cleared
+    } else {
+        let mut zones_by_layer: BTreeMap<LayerId, Vec<&FilledZone>> = BTreeMap::new();
+        for zone in &snapshot.pours {
+            zones_by_layer.entry(zone.layer).or_default().push(zone);
+        }
+
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut ranges = Vec::with_capacity(zones_by_layer.len());
+
+        for layer_id in ordered_layer_ids(board, &zones_by_layer) {
+            if let Some(zones) = zones_by_layer.get(&layer_id) {
+                let start = index_pos(&indices);
+                for zone in zones {
+                    for fp in &zone.polygons {
+                        triangulate_filled_polygon(fp, origin_nm, &mut vertices, &mut indices);
+                    }
+                }
+                let count = index_pos(&indices) - start;
+                if count > 0 {
+                    ranges.push(LayerIndexRange {
+                        layer_id: layer_id.0,
+                        index_offset: start,
+                        index_count: count,
+                    });
+                }
+            }
+        }
+
+        PourPayload::Updated {
+            vertices,
+            indices,
+            ranges,
+        }
+    };
+
+    DynamicFrameData {
+        frame_index,
+        pour_revision: u32::try_from(snapshot.pour_revision).unwrap_or(u32::MAX),
+        tracks_buffer,
+        track_ranges,
+        vias_buffer,
+        via_outer_range,
+        via_drill_range,
+        pours,
+    }
+}
+
+/// Append a JSON-escaped double-quoted string literal to `out`.
+pub fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Return the JSON discriminant string for an [`EventKind`].
+pub const fn event_kind_str(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::PhaseStarted => "PhaseStarted",
+        EventKind::IterationStarted => "IterationStarted",
+        EventKind::NetRouted => "NetRouted",
+        EventKind::NetRippedUp => "NetRippedUp",
+        EventKind::LockedCopperAdded => "LockedCopperAdded",
+        EventKind::PoursUpdated => "PoursUpdated",
+    }
+}
+
+/// Append a JSON object for [`EventMeta`] (`{ index, phase, iteration, kind, label }`) to `out`.
+pub fn push_event_meta_json(out: &mut String, meta: EventMeta, board: Option<&Board>) {
+    let phase = format_phase(meta.phase);
+    let label = meta.format_label(board);
+
+    let _ = write!(out, "{{\"index\":{},\"phase\":", meta.index);
+    push_json_str(out, phase);
+    match meta.iteration {
+        Some(it) => {
+            let _ = write!(out, ",\"iteration\":{it}");
+        }
+        None => {
+            out.push_str(",\"iteration\":null");
+        }
+    }
+    out.push_str(",\"kind\":");
+    push_json_str(out, event_kind_str(meta.kind));
+    out.push_str(",\"label\":");
+    push_json_str(out, &label);
+    out.push('}');
+}
+
+/// Serialize [`EventMeta`] as a JSON object without `serde`.
+pub fn encode_event_meta_json(meta: EventMeta, board: Option<&Board>) -> String {
+    let mut out = String::with_capacity(128);
+    push_event_meta_json(&mut out, meta, board);
+    out
+}
+
+fn sanitize_elapsed_ms(elapsed_ms: f64) -> f64 {
+    if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+        elapsed_ms
+    } else {
+        0.0
+    }
+}
+
+/// Serialize progress callback metadata (`{ totalEvents, activePhase, elapsedMs, eventMeta }`).
+pub fn encode_progress_meta_json(
+    total_events: usize,
+    active_phase: &str,
+    elapsed_ms: f64,
+    meta: EventMeta,
+    board: Option<&Board>,
+) -> String {
+    let elapsed = sanitize_elapsed_ms(elapsed_ms);
+    let mut out = String::with_capacity(192);
+    let _ = write!(out, "{{\"totalEvents\":{total_events},\"activePhase\":");
+    push_json_str(&mut out, active_phase);
+    let _ = write!(out, ",\"elapsedMs\":{elapsed:.3},\"eventMeta\":");
+    push_event_meta_json(&mut out, meta, board);
+    out.push('}');
+    out
+}
+
+/// Serialize `runComplete` metadata (`{ totalEvents, elapsedMs, eventMeta }`).
+pub fn encode_run_complete_meta_json(
+    total_events: usize,
+    elapsed_ms: f64,
+    meta: EventMeta,
+    board: Option<&Board>,
+) -> String {
+    let elapsed = sanitize_elapsed_ms(elapsed_ms);
+    let mut out = String::with_capacity(192);
+    let _ = write!(
+        out,
+        "{{\"totalEvents\":{total_events},\"elapsedMs\":{elapsed:.3},\"eventMeta\":"
+    );
+    push_event_meta_json(&mut out, meta, board);
+    out.push('}');
+    out
+}
+
+fn push_index_range_json(out: &mut String, r: IndexRange) {
+    let _ = write!(
+        out,
+        "{{\"indexOffset\":{},\"indexCount\":{}}}",
+        r.index_offset, r.index_count
+    );
+}
+
+fn push_instance_range_json(out: &mut String, r: InstanceRange) {
+    let _ = write!(out, "{{\"offset\":{},\"count\":{}}}", r.offset, r.count);
+}
+
+fn push_layer_instance_ranges_json(out: &mut String, ranges: &[LayerInstanceRange]) {
+    out.push('[');
+    for (i, r) in ranges.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"layerId\":{},\"offset\":{},\"count\":{}}}",
+            r.layer_id, r.offset, r.count
+        );
+    }
+    out.push(']');
+}
+
+impl StaticBoardData {
+    /// Serialize static board metadata and buffer range descriptors as JSON without `serde`.
+    pub fn meta_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("{\"boardName\":");
+        push_json_str(&mut out, &self.board_name);
+
+        let _ = write!(
+            out,
+            ",\"originNm\":[{},{}],\"outlineNm\":{{\"minX\":{},\"minY\":{},\"maxX\":{},\"maxY\":{}}},\"layers\":[",
+            self.origin_nm.0,
+            self.origin_nm.1,
+            self.outline_nm.min.x.0,
+            self.outline_nm.min.y.0,
+            self.outline_nm.max.x.0,
+            self.outline_nm.max.y.0,
+        );
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"id\":{},\"name\":", layer.id);
+            push_json_str(&mut out, &layer.name);
+            out.push_str(",\"role\":");
+            push_json_str(&mut out, layer.role);
+            out.push_str(",\"color\":");
+            push_json_str(&mut out, layer.color);
+            out.push('}');
+        }
+
+        out.push_str("],\"substrate\":");
+        push_index_range_json(&mut out, self.substrate);
+        out.push_str(",\"cutouts\":");
+        push_index_range_json(&mut out, self.cutouts);
+        out.push_str(",\"keepoutFills\":");
+        push_index_range_json(&mut out, self.keepout_fills);
+
+        out.push_str(",\"outlineStrokes\":");
+        push_instance_range_json(&mut out, self.outline_strokes);
+        out.push_str(",\"cutoutStrokes\":");
+        push_instance_range_json(&mut out, self.cutout_strokes);
+        out.push_str(",\"keepoutStrokes\":");
+        push_instance_range_json(&mut out, self.keepout_strokes);
+
+        out.push_str(",\"smdPadsByLayer\":");
+        push_layer_instance_ranges_json(&mut out, &self.smd_pads_by_layer);
+
+        out.push_str(",\"thtPads\":");
+        push_instance_range_json(&mut out, self.tht_pads);
+
+        out.push_str(",\"multiLayerPads\":[");
+        for (i, bucket) in self.multi_layer_pads.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"layerIds\":[");
+            for (j, &id) in bucket.layer_ids.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{id}");
+            }
+            let _ = write!(
+                out,
+                "],\"offset\":{},\"count\":{}}}",
+                bucket.offset, bucket.count
+            );
+        }
+
+        out.push_str("],\"padDrills\":");
+        push_instance_range_json(&mut out, self.pad_drills);
+        out.push('}');
+        out
+    }
+}
+
+impl DynamicFrameData {
+    /// Serialize dynamic frame metadata and buffer range descriptors as JSON without `serde`.
+    pub fn meta_json(&self) -> String {
+        let mut out = String::with_capacity(256);
+        let _ = write!(
+            out,
+            "{{\"frameIndex\":{},\"pourRevision\":{},\"trackRanges\":",
+            self.frame_index, self.pour_revision
+        );
+        push_layer_instance_ranges_json(&mut out, &self.track_ranges);
+
+        out.push_str(",\"outerRange\":");
+        push_instance_range_json(&mut out, self.via_outer_range);
+        out.push_str(",\"drillRange\":");
+        push_instance_range_json(&mut out, self.via_drill_range);
+
+        match &self.pours {
+            PourPayload::Unchanged => {
+                out.push_str(",\"poursChanged\":false,\"pourRanges\":null");
+            }
+            PourPayload::Cleared => {
+                out.push_str(",\"poursChanged\":true,\"pourRanges\":null");
+            }
+            PourPayload::Updated { ranges, .. } => {
+                out.push_str(",\"poursChanged\":true,\"pourRanges\":[");
+                for (i, r) in ranges.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(
+                        out,
+                        "{{\"layerId\":{},\"indexOffset\":{},\"indexCount\":{}}}",
+                        r.layer_id, r.index_offset, r.index_count
+                    );
+                }
+                out.push(']');
+            }
+        }
+
+        out.push('}');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pcb_core::{FilledPolygon, FilledZone, FilledZoneKind, Keepout, NetId, Nm, PadId, Polygon};
+    use pcb_trace::NetCopper;
+
+    use super::*;
+
+    fn assert_f32_near(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn json_string_escaping_handles_quotes_backslashes_and_control_chars() {
+        let mut out = String::new();
+        push_json_str(
+            &mut out,
+            "quote\"slash\\bs\u{08}ff\u{0C}nl\ncr\rtab\tnul\u{00}us\u{1F}ok",
+        );
+        assert_eq!(
+            out,
+            "\"quote\\\"slash\\\\bs\\bff\\fnl\\ncr\\rtab\\tnul\\u0000us\\u001fok\""
+        );
+    }
+
+    #[test]
+    fn encode_empty_board_produces_substrate_outline_and_empty_feature_ranges() {
+        let board = Board::builder("empty\"board\\1", Rect::from_mm(0.0, 0.0, 20.0, 10.0))
+            .layers(2)
+            .build();
+        let center = board.outline.center();
+        let origin = (center.x.0, center.y.0);
+
+        let encoded = encode_static_board(&board, origin);
+        assert_eq!(encoded.origin_nm, (10_000_000, 5_000_000));
+        assert_eq!(encoded.layers.len(), 2);
+        assert_eq!(encoded.layers[0].color, "#ef4444");
+        assert_eq!(encoded.layers[1].color, "#3b82f6");
+        assert_eq!(
+            encoded.substrate,
+            IndexRange {
+                index_offset: 0,
+                index_count: 6
+            }
+        );
+        assert_eq!(encoded.cutouts.index_count, 0);
+        assert_eq!(encoded.keepout_fills.index_count, 0);
+        assert_eq!(
+            encoded.outline_strokes,
+            InstanceRange {
+                offset: 0,
+                count: 4
+            }
+        );
+        assert_eq!(encoded.cutout_strokes.count, 0);
+        assert_eq!(encoded.keepout_strokes.count, 0);
+        assert!(encoded.smd_pads_by_layer.is_empty());
+        assert_eq!(encoded.tht_pads.count, 0);
+        assert!(encoded.multi_layer_pads.is_empty());
+        assert_eq!(encoded.pad_drills.count, 0);
+
+        let json = encoded.meta_json();
+        assert!(json.contains("\"boardName\":\"empty\\\"board\\\\1\""));
+        assert!(json.contains("\"originNm\":[10000000,5000000]"));
+        assert!(json.contains("\"color\":\"#ef4444\""));
+        assert!(json.contains("\"color\":\"#3b82f6\""));
+    }
+
+    #[test]
+    fn sdf_packing_places_shape_discriminants_at_index_6() {
+        let mut board = Board::builder("sdf_test", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .layers(4)
+            .build();
+        let origin = (10_000_000, 10_000_000);
+
+        // SMD Circle on F.Cu
+        board.pads.push(Pad {
+            id: PadId(0),
+            name: "P1".into(),
+            position: Point::mm(12.0, 13.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(2.0),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Single(LayerId(0)),
+            net: None,
+            drill: None,
+            zone_connect: None,
+        });
+        // SMD Rect rotated 90 deg on F.Cu
+        board.pads.push(Pad {
+            id: PadId(1),
+            name: "P2".into(),
+            position: Point::mm(14.0, 10.0),
+            shape: PadShape::Rect {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(2.0),
+            },
+            rotation_mdeg: 90_000,
+            layers: LayerSet::Single(LayerId(0)),
+            net: None,
+            drill: None,
+            zone_connect: None,
+        });
+        // THT Oval with drill
+        board.pads.push(Pad {
+            id: PadId(2),
+            name: "P3".into(),
+            position: Point::mm(10.0, 10.0),
+            shape: PadShape::Oval {
+                width: Nm::from_mm(3.0),
+                height: Nm::from_mm(1.5),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::All,
+            net: None,
+            drill: Some(Nm::from_mm(0.8)),
+            zone_connect: None,
+        });
+        // Multi-layer RoundRect on layers [2, 0] (unsorted input -> sorted [0, 2])
+        board.pads.push(Pad {
+            id: PadId(3),
+            name: "P4".into(),
+            position: Point::mm(8.0, 9.0),
+            shape: PadShape::RoundRect {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(1.0),
+                corner_radius: Nm::from_mm(0.25),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Some(vec![LayerId(2), LayerId(0), LayerId(2)]),
+            net: None,
+            drill: None,
+            zone_connect: None,
+        });
+        // Rectangular keepout
+        board.keepouts.push(Keepout {
+            name: "KO1".into(),
+            rect: Rect::from_mm(1.0, 1.0, 5.0, 5.0),
+            polygon: None,
+            layers: LayerSet::All,
+            restrictions: pcb_core::KeepoutRestrictions::ALL,
+        });
+
+        let encoded = encode_static_board(&board, origin);
+
+        // Outline stroke 0 is a CAPSULE with tag 0 at index 6.
+        let outline0 = &encoded.sdf_instances[0..8];
+        assert_f32_near(outline0[6], SDF_TAG_CAPSULE);
+        assert_f32_near(outline0[4], 0.0);
+
+        // Keepout fill & strokes present.
+        assert_eq!(encoded.keepout_fills.index_count, 6);
+        assert_eq!(encoded.keepout_strokes.count, 4);
+
+        // SMD pads on layer 0: 2 pads (Circle then rotated Rect).
+        assert_eq!(encoded.smd_pads_by_layer.len(), 1);
+        assert_eq!(encoded.smd_pads_by_layer[0].layer_id, 0);
+        assert_eq!(encoded.smd_pads_by_layer[0].count, 2);
+        let smd_base = encoded.smd_pads_by_layer[0].offset as usize * 8;
+        // Circle at (+2, +3) with r = 1.0, tag = 1
+        assert_f32_near(encoded.sdf_instances[smd_base], 2.0);
+        assert_f32_near(encoded.sdf_instances[smd_base + 1], 3.0);
+        assert_f32_near(encoded.sdf_instances[smd_base + 2], 1.0);
+        assert_f32_near(encoded.sdf_instances[smd_base + 6], SDF_TAG_CIRCLE);
+
+        // Rotated 90 deg Rect at (+4, 0), halfW=2, halfH=1, cornerR=0, cos=0, tag=2, sin=1
+        let rect_base = smd_base + 8;
+        assert_f32_near(encoded.sdf_instances[rect_base], 4.0);
+        assert_f32_near(encoded.sdf_instances[rect_base + 1], 0.0);
+        assert_f32_near(encoded.sdf_instances[rect_base + 2], 2.0);
+        assert_f32_near(encoded.sdf_instances[rect_base + 3], 1.0);
+        assert_f32_near(encoded.sdf_instances[rect_base + 4], 0.0);
+        assert_f32_near(encoded.sdf_instances[rect_base + 5], 0.0);
+        assert_f32_near(encoded.sdf_instances[rect_base + 6], SDF_TAG_ROUNDRECT);
+        assert_f32_near(encoded.sdf_instances[rect_base + 7], 1.0);
+
+        // THT Oval at (0, 0), halfW=1.5, halfH=0.75, cornerR=0.75, cos=1, tag=2, sin=0
+        assert_eq!(encoded.tht_pads.count, 1);
+        let tht_base = encoded.tht_pads.offset as usize * 8;
+        assert_f32_near(encoded.sdf_instances[tht_base + 2], 1.5);
+        assert_f32_near(encoded.sdf_instances[tht_base + 3], 0.75);
+        assert_f32_near(encoded.sdf_instances[tht_base + 4], 0.75);
+        assert_f32_near(encoded.sdf_instances[tht_base + 5], 1.0);
+        assert_f32_near(encoded.sdf_instances[tht_base + 6], SDF_TAG_ROUNDRECT);
+        assert_f32_near(encoded.sdf_instances[tht_base + 7], 0.0);
+
+        // Multi-layer RoundRect bucketed under sorted deduplicated [0, 2]
+        assert_eq!(encoded.multi_layer_pads.len(), 1);
+        assert_eq!(encoded.multi_layer_pads[0].layer_ids, vec![0, 2]);
+        assert_eq!(encoded.multi_layer_pads[0].count, 1);
+        let ml_base = encoded.multi_layer_pads[0].offset as usize * 8;
+        assert_f32_near(encoded.sdf_instances[ml_base], -2.0);
+        assert_f32_near(encoded.sdf_instances[ml_base + 1], -1.0);
+        assert_f32_near(encoded.sdf_instances[ml_base + 4], 0.25);
+        assert_f32_near(encoded.sdf_instances[ml_base + 6], SDF_TAG_ROUNDRECT);
+
+        // Pad drill: 1 CIRCLE with r = 0.4
+        assert_eq!(encoded.pad_drills.count, 1);
+        let drill_base = encoded.pad_drills.offset as usize * 8;
+        assert_f32_near(encoded.sdf_instances[drill_base + 2], 0.4);
+        assert_f32_near(encoded.sdf_instances[drill_base + 6], SDF_TAG_CIRCLE);
+    }
+
+    #[test]
+    fn encode_dynamic_frame_packs_tracks_vias_and_tri_state_pours() {
+        let board = Board::builder("dyn", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .layers(2)
+            .build();
+        let origin = (10_000_000, 10_000_000);
+
+        let copper = Arc::new(NetCopper {
+            tracks: vec![
+                Track {
+                    net: NetId(1),
+                    layer: LayerId(1),
+                    start: Point::mm(10.0, 10.0),
+                    end: Point::mm(15.0, 10.0),
+                    width: Nm::from_um(400),
+                },
+                Track {
+                    net: NetId(1),
+                    layer: LayerId(0),
+                    start: Point::mm(10.0, 10.0),
+                    end: Point::mm(10.0, 14.0),
+                    width: Nm::from_um(200),
+                },
+            ],
+            vias: vec![Via {
+                net: NetId(1),
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            }],
+        });
+        let zone = Arc::new(FilledZone {
+            net: NetId(1),
+            layer: LayerId(1),
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::new(vec![
+                Point::mm(0.0, 0.0),
+                Point::mm(10.0, 0.0),
+                Point::mm(10.0, 10.0),
+                Point::mm(0.0, 10.0),
+            ]))],
+        });
+
+        let snap = FrameSnapshot {
+            nets: vec![copper],
+            locked: Vec::new(),
+            pours: vec![zone],
+            pour_revision: 1,
+        };
+
+        // Updated pours (known_pour_revision = None)
+        let frame = encode_dynamic_frame(&board, &snap, 0, origin, None);
+        assert_eq!(frame.track_ranges.len(), 2);
+        assert_eq!(frame.track_ranges[0].layer_id, 0);
+        assert_eq!(frame.track_ranges[1].layer_id, 1);
+        assert_f32_near(frame.tracks_buffer[4], 0.1); // 200 um / 2 = 0.1 mm
+        assert_f32_near(frame.tracks_buffer[6], SDF_TAG_CAPSULE);
+        assert_eq!(
+            frame.via_outer_range,
+            InstanceRange {
+                offset: 0,
+                count: 1
+            }
+        );
+        assert_eq!(
+            frame.via_drill_range,
+            InstanceRange {
+                offset: 1,
+                count: 1
+            }
+        );
+        assert_f32_near(frame.vias_buffer[2], 0.3);
+        assert_f32_near(frame.vias_buffer[6], SDF_TAG_CIRCLE);
+        assert_f32_near(frame.vias_buffer[8 + 2], 0.15);
+        assert_f32_near(frame.vias_buffer[8 + 6], SDF_TAG_CIRCLE);
+        assert!(matches!(frame.pours, PourPayload::Updated { .. }));
+        assert!(
+            frame
+                .meta_json()
+                .contains("\"poursChanged\":true,\"pourRanges\":[{\"layerId\":1")
+        );
+
+        // Unchanged pours (known_pour_revision = Some(1))
+        let unchanged = encode_dynamic_frame(&board, &snap, 1, origin, Some(1));
+        assert_eq!(unchanged.pours, PourPayload::Unchanged);
+        assert!(
+            unchanged
+                .meta_json()
+                .contains("\"poursChanged\":false,\"pourRanges\":null")
+        );
+
+        // Cleared pours (empty pours with known_pour_revision = Some(1))
+        let empty_snap = FrameSnapshot::default();
+        let cleared = encode_dynamic_frame(&board, &empty_snap, 2, origin, Some(1));
+        assert_eq!(cleared.pours, PourPayload::Cleared);
+        assert!(
+            cleared
+                .meta_json()
+                .contains("\"poursChanged\":true,\"pourRanges\":null")
+        );
+    }
+
+    #[test]
+    fn event_meta_and_run_metadata_json_serialize_cleanly() {
+        let mut builder = Board::builder("meta_test", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        builder.add_net("SIG\"1\\A");
+        let board = builder.build();
+        let net_id = board.nets[0].id;
+
+        let meta = EventMeta {
+            index: 4,
+            phase: pcb_core::RoutePhase::SignalRouting,
+            iteration: Some(2),
+            net: Some(net_id),
+            kind: EventKind::NetRouted,
+        };
+        let event_json = encode_event_meta_json(meta, Some(&board));
+        assert_eq!(
+            event_json,
+            "{\"index\":4,\"phase\":\"Signal Routing\",\"iteration\":2,\"kind\":\"NetRouted\",\"label\":\"Signal Routing · Iter 2 · Routed SIG\\\"1\\\\A\"}"
+        );
+
+        let progress_json =
+            encode_progress_meta_json(5, "Signal Routing", 42.5, meta, Some(&board));
+        assert!(progress_json.starts_with(
+            "{\"totalEvents\":5,\"activePhase\":\"Signal Routing\",\"elapsedMs\":42.500,\"eventMeta\":"
+        ));
+
+        let complete_json = encode_run_complete_meta_json(5, f64::NAN, meta, Some(&board));
+        assert!(complete_json.starts_with("{\"totalEvents\":5,\"elapsedMs\":0.000,\"eventMeta\":"));
+    }
+}

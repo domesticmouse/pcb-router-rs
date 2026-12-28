@@ -29,6 +29,8 @@ exclude_re = [
     "in ShapeEngine<'a>::build_debug_overlay$",
     # Hidden microbenchmark support facade.
     "::bench_support::",
+    # wasm32-only OnceLock clock registration (not compiled on native cargo-mutants targets).
+    "replace register_wasm_clock\\b",
 ]
 
 # Skip the disk-heavy 10-fixture KiCad tests and redundant suite wrappers
