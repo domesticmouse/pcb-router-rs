@@ -1,7 +1,7 @@
 # Stock `eframe`/`egui` Comparison Desktop PCB Viewer (`pcb-ui-egui`)
 
 *   **Author:** Brett Morgan
-*   **Status:** Proposed
+*   **Status:** Implemented
 *   **Date:** 2026-12-28
 
 --------------------------------------------------------------------------------
@@ -25,7 +25,7 @@ Evaluating whether `gpui-kit` or immediate-mode `eframe`/`egui` is the better lo
 ## Goals
 
 *   **Full functional parity with `crates/pcb-ui`:** Support all 10 repository KiCad fixtures via `PCB_FIXTURES_DIR` (falling back to `pcb_harness::default_fixtures_dir()`, workspace `fixtures/kicad`, and defaulting to `sample_breakout` in read-only `KiCad Reference` mode), `PourPipeline<GridRouter>` and `PourPipeline<ShapeRouter>` live routing on a persistent 1-slot background worker with cooperative cancellation, per-layer copper toggles plus the 5 structural overlay toggles (`Outline`, `Pads`, `Vias`, `Keepouts`, `Pours`) in `pcb-svg` dark colors, `f64`-nanometer cursor-anchored pan/zoom and fit-to-board, stationary fixed-width timeline scrubbing with hover tooltips, global shortcuts (`F`, `Left`/`Right`, `1`–`9`), and non-fatal inline error banners.
-*   **Stock `eframe`/`egui` layout and visuals:** Use stock `crates.io` `eframe`/`egui` built-in panels (`TopBottomPanel`, `SidePanel`, `CentralPanel`) and `egui::Visuals::dark()` with no third-party docking or styling crates, giving the window a distinct macOS title (`"PCB Router Viewer (egui)"`, `1280×820`) for side-by-side comparison.
+*   **Stock `eframe`/`egui` layout and visuals:** Use stock `crates.io` `eframe`/`egui` built-in panels (`egui::Panel::top`, `egui::Panel::bottom`, `egui::Panel::left`, `CentralPanel`) and `egui::Visuals::dark()` with no third-party docking or styling crates, giving the window a distinct macOS title (`"PCB Router Viewer (egui)"`, `1280×820`) for side-by-side comparison.
 *   **Strict policy, safety, and zero-waiver license compliance:** Enforce `unsafe_code = "forbid"` plus the full workspace Clippy lint set, omit `epaint_default_fonts` (`OFL-1.1`) in favor of verified `Apache-2.0` proportional and monospace `.ttf` fonts, omit `eframe`'s `persistence` (`MPL-2.0`) and `clipboard` features, and verify the entire resolved transitive dependency graph against [`docs/adr/0013-workspace-dependency-policy.md`](../adr/0013-workspace-dependency-policy.md) using `cargo-deny` in a Phase 0 gate before writing UI code.
 *   **macOS runtime responsiveness and power hygiene:** Keep board rendering anti-aliased and within `<= 16 ms/frame` on `combined_unit` using Tier 1 world-space caching (`StaticBoardCache` + `PourMeshCache` + `WorldAabb` culling, matching `crates/pcb-ui`), achieve verifiable `0 Hz` self-scheduled idle repaints (`repaint_delay == Duration::MAX`) via worker push wakeups plus a `4 Hz` active-only elapsed timer, and exit with status `0` within `<= 200 ms` on `Cmd+Q` and window close.
 *   **Headless GitHub CI validation without workspace regressions:** Keep `crates/pcb-ui-egui` under `[workspace] exclude` in root [`Cargo.toml`](../../Cargo.toml) with its own committed `Cargo.lock` and validate formatting, `clippy --all-targets -- -D warnings`, unit tests (including headless `egui::Context` smoke/quiescence tests and a `wgpu::Backends::METAL` assertion), and `cargo-deny` license checks in a standalone, path-scoped macOS workflow (`.github/workflows/ui-egui.yml`).
@@ -58,7 +58,7 @@ None. All blocking font-license, rendering, wakeup, and shutdown decisions are r
 
 *   **Given:** A fixture is loaded and the user switches `EngineMode` to `GridRouter` or `ShapeRouter` (or clicks Run).
 *   **When:** Routing executes on the persistent background worker, emitting plane fanout, PathFinder net events, `post_opt` (post-routing trace optimization) updates, and copper pour refills; the user watches live updates across digit rollovers (`9 / 9` -> `1000 / 1000`), toggles `Live` off/on, drags the scrub slider or presses `<` / `>` / `Left` / `Right` while pinned, and hovers over a truncated event label.
-*   **Then:** Live progress wakes the UI via worker push notifications (and updates elapsed time at `4 Hz` during silent `i_overlay` polygon-boolean pour passes), the scrub slider's left and right pixel endpoints never shift across label changes, digit rollovers, or `Live` <-> `Live ●` swaps, hovering a truncated label displays the full text in a tooltip without stealing shortcut focus, pinned scrubbing reuses the memoized `FrameSnapshot` without re-locking `TimelineStore`, and dragging back to the live edge (or clicking `Live`) resumes live follow-head mode.
+*   **Then:** Live progress wakes the UI via worker push notifications (and updates elapsed time at `4 Hz` during silent `i_overlay` polygon-boolean pour passes), the scrub slider's left and right pixel endpoints never shift across label changes, digit rollovers, or `Live` <-> `Live •` swaps, hovering a truncated label displays the full text in a tooltip without stealing shortcut focus, pinned scrubbing reuses the memoized `FrameSnapshot` without re-locking `TimelineStore`, and dragging back to the live edge (or clicking `Live`) resumes live follow-head mode.
 
 ### CUJ 3: Engine Switching, Error Recovery, and Bounded macOS Shutdown
 
@@ -98,7 +98,7 @@ Excluded Sibling GUI Crate (macos-latest CI in ui-egui.yml; own Cargo.lock)
 |   +- src/platform.rs zero-egui worker + push wake + <=200ms shutdown    |
 |   +- src/scene.rs   zero-egui f64 Camera, WorldAabb, Tier 1 caches      |
 |   +- src/canvas.rs  z-ordered egui::Shape + pour Mesh render & gestures |
-|   +- src/app.rs     Frame-free render_ui(ctx), embedded fonts, panels   |
+|   +- src/app.rs     Frame-free render_ui(ui), embedded fonts, panels    |
 |   +- src/main.rs    eframe::run_native bootstrap + Metal/quit wiring    |
 +-------------------------------------------------------------------------+
 ```
@@ -112,7 +112,7 @@ Because excluded crates cannot inherit `[workspace.lints]` or root `[profile.*]`
 
 *   **Minimal `eframe` / `egui` features:** Depend on stock `crates.io` `eframe` and `egui` with default features disabled and only `wgpu` enabled. Explicitly omit `default_fonts` (drops `epaint_default_fonts` under `OFL-1.1` / `Ubuntu-font-1.0`), `persistence` (drops `directories` -> `option-ext` under `MPL-2.0`), `clipboard` (unused; no text input or copy/paste UI), `glow`, `x11`, and `wayland`.
 *   **Explicit macOS `wgpu` Metal activation:** Disabling `eframe` default features strips `wgpu`'s backend feature flags, which compiles and passes headless tests while panicking at runtime on macOS. Add a macOS target-gated `wgpu` dependency matched to `eframe`'s `wgpu` minor version with only the `metal` feature enabled, verify zero duplicate `wgpu` trees via `cargo tree -d`, pin `WgpuConfiguration` to `wgpu::Backends::METAL` in `main.rs`, and assert Metal backend enablement in `cargo test`.
-*   **Embedded `Apache-2.0` fonts:** Vendor two verified `Apache-2.0` single-face `.ttf` files under `crates/pcb-ui-egui/assets/fonts/` (`Roboto-Regular.ttf` from `googlefonts/roboto-2` tag `v2.138` for proportional UI text and symbols `●` / `·`, plus `DroidSansMono.ttf` from `google/fonts` `apache/droidsansmono/` for monospace timeline digits) and register them via a small helper in `src/app.rs` used by both runtime startup and headless `egui::Context` tests.
+*   **Embedded `Apache-2.0` fonts:** Vendor two verified `Apache-2.0` single-face `.ttf` files under `crates/pcb-ui-egui/assets/fonts/` (`Roboto-Regular.ttf` from `googlefonts/roboto-2` tag `v2.138` for proportional UI text and symbols `•` / `·`, plus `DroidSansMono.ttf` from `google/fonts` `apache/droidsansmono/` for monospace timeline digits) and register them via a small helper in `src/app.rs` used by both runtime startup and headless `egui::Context` tests.
 *   **Phase 0 `cargo-deny` license gate:** Before writing UI modules, commit a self-contained `crates/pcb-ui-egui/deny.toml` encoding [`docs/adr/0013-workspace-dependency-policy.md`](../adr/0013-workspace-dependency-policy.md)'s exact 10-license SPDX allowlist (rejecting `OFL-1.1`, `MPL-2.0`, `BSL-1.0`, and unlicensed crates), resolve `crates/pcb-ui-egui/Cargo.lock`, and run `cargo deny check licenses`. Using `cargo-deny` avoids maintaining a bespoke SPDX parser outside `crates/pcb-ui-egui/` and deletes atomically with the crate if `gpui-kit` wins. If `wgpu`'s Metal-only transitive graph hits an unavoidable ADR-0013 blocker, evaluate `glow` as a Phase 0 contingency or stop the experiment before writing application code.
 
 ### 3. Tier 1 PCB Rendering Architecture (`src/scene.rs` + `src/canvas.rs`)
@@ -165,12 +165,12 @@ Board + Memoized FrameSnapshot (Arc<FrameSnapshot> cached per (run_id, frame_ind
 
 ```text
 +---------------------------------------------------------------------------------------------------+
-| TopBottomPanel::top — Toolbar                                                                     |
-|  [Fixture ComboBox 200px] [KiCad Ref | GridRouter | ShapeRouter] [Run/Stop] [Fit (F)]  ● Status   |
+| egui::Panel::top — Toolbar                                                                        |
+|  [Fixture ComboBox 200px] [KiCad Ref | GridRouter | ShapeRouter] [Run/Stop] [Fit (F)]  • Status   |
 +---------------------------------------------------------------------------------------------------+
 | (Optional inline dismissible error banner when error_banner.is_some())                            |
 +----------------------+----------------------------------------------------------------------------+
-| SidePanel::left      | CentralPanel (borderless #0f172a fill)                                     |
+| egui::Panel::left    | CentralPanel (borderless #0f172a fill)                                     |
 | (220px, non-closing) |                                                                            |
 |  COPPER LAYERS       |   Board Viewport (Canvas)                                                  |
 |   [■] F.Cu [1]       |   • Left-drag pan, two-finger scroll pan                                   |
@@ -183,19 +183,19 @@ Board + Memoized FrameSnapshot (Arc<FrameSnapshot> cached per (run_id, frame_ind
 |   [x] Keepouts       |                                                                            |
 |   [x] Pours          |                                                                            |
 +----------------------+----------------------------------------------------------------------------+
-| TopBottomPanel::bottom (44px) — Stationary Fixed-Width Timeline Bar                               |
-|  [< 28px] [> 28px] [==== Slider (min 120px) ====] [Live ● 72px] [104px mono] [320px trunc+tip]    |
+| egui::Panel::bottom (44px) — Stationary Fixed-Width Timeline Bar                                  |
+|  [< 28px] [> 28px] [==== Slider (min 120px) ====] [Live • 72px] [104px mono] [320px trunc+tip]    |
 +---------------------------------------------------------------------------------------------------+
 ```
 
 *   **Fixed-width toolbar and stationary timeline bar:**
     *   Lock the fixture selector to `200 px` so switching between `sample_breakout` and `drum_sequencer_riser` never shifts the mode strip.
-    *   In routed modes (`GridRouter`, `ShapeRouter`), replicate [`docs/designs/fixed_width_timeline_bar.md`](fixed_width_timeline_bar.md)'s slot budgets (`<` and `>` step buttons at `28 px` each, slider minimum `120 px` with inline numeric readout disabled, `Live`/`Live ●` button `72 px`, right-aligned monospace counter `104 px`, clipped truncated `event_label` `320 px` with full-text hover tooltip). In `KiCadReference` mode, display the same read-only hint copy as `crates/pcb-ui`.
+    *   In routed modes (`GridRouter`, `ShapeRouter`), replicate [`docs/designs/fixed_width_timeline_bar.md`](fixed_width_timeline_bar.md)'s slot budgets (`<` and `>` step buttons at `28 px` each, slider minimum `120 px` with inline numeric readout disabled, `Live`/`Live •` button `72 px`, right-aligned monospace counter `104 px`, clipped truncated `event_label` `320 px` with full-text hover tooltip). In `KiCadReference` mode, display the same read-only hint copy as `crates/pcb-ui`.
 *   **macOS gesture parity and shortcut arbitration:**
     *   Disable `egui`'s default keyboard UI zoom so `Cmd+`/`Cmd-`/`Cmd+0` never distort chrome.
     *   Gate pan/zoom strictly on the canvas region: primary-button drag pans; hovered trackpad pinch, `Cmd`/`Ctrl`/`Alt`+scroll, and discrete wheel lines zoom anchored at the cursor (with `zoom_delta` taking precedence over line scroll so modifier+wheel never double-zooms); unmodified two-finger point scroll pans.
-    *   Dispatch global shortcuts (`F`, `Left`/`Right`, `1`–`9`) centrally whenever `!ctx.wants_keyboard_input()`, no `ComboBox` popup is open, and `!modifiers.command && !modifiers.ctrl` (matching [`crates/pcb-ui/src/app.rs`](../../crates/pcb-ui/src/app.rs)). Release slider focus on click/drag completion so `Left`/`Right` never double-step.
-*   **Headless testing seam (`render_ui`):** Keep UI layout, state transitions, shortcut handling, and canvas painting inside a `Frame`-free `render_ui(&mut self, ctx: &egui::Context)` method so headless `egui::Context` tests can verify panic-free rendering and `0 Hz` idle quiescence without a display server or test-only production telemetry fields.
+    *   Dispatch global shortcuts (`F`, `Left`/`Right`, `1`–`9`) centrally whenever `!ctx.egui_wants_keyboard_input()`, no `ComboBox` popup is open, and `!modifiers.command && !modifiers.ctrl` (matching [`crates/pcb-ui/src/app.rs`](../../crates/pcb-ui/src/app.rs)). Release slider focus on click/drag completion so `Left`/`Right` never double-step.
+*   **Headless testing seam (`render_ui`):** Keep UI layout, state transitions, shortcut handling, and canvas painting inside a `Frame`-free `render_ui(&mut self, ui: &mut egui::Ui)` method so headless `egui::Context` tests can verify panic-free rendering and `0 Hz` idle quiescence without a display server or test-only production telemetry fields.
 
 ### 6. Headless CI Validation and Post-Evaluation Cutover
 
@@ -318,7 +318,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
 *   **Rationale:** Keep `crates/pcb-ui-egui` isolated from root `Cargo.lock` and `ubuntu-latest` CI ([`.github/workflows/pages.yml`](../../.github/workflows/pages.yml)).
 *   **Proposed Changes:** Update `exclude = ["crates/pcb-ui"]` to `exclude = ["crates/pcb-ui", "crates/pcb-ui-egui"]`. No other edits to root `Cargo.toml`.
 
-#### 2. `crates/pcb-ui-egui/deny.toml` (Create)
+#### 2. [`crates/pcb-ui-egui/deny.toml`](../../crates/pcb-ui-egui/deny.toml) (Create)
 
 *   **Type / Scope:** Self-contained `cargo-deny` license configuration (Phase 0 gate + CI step).
 *   **Rationale:** Enforce [`docs/adr/0013-workspace-dependency-policy.md`](../adr/0013-workspace-dependency-policy.md)'s 10-license SPDX allowlist across the transitive dependency graph using standard `cargo-deny` (handling compound `OR`/`AND`/`WITH`/parentheses and legacy `/` expressions) with zero files outside `crates/pcb-ui-egui/`.
@@ -326,7 +326,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
     *   Configure `[licenses]` with `version = 2`, `allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unlicense", "CC0-1.0", "Apache-2.0 WITH LLVM-exception"]`, and `unused-allowed-license = "allow"`.
     *   Reject all unlisted licenses (`OFL-1.1`, `Ubuntu-font-1.0`, `MPL-2.0`, `BSL-1.0`) and unlicensed (`license = null`) third-party crates by default.
 
-#### 3. `crates/pcb-ui-egui/Cargo.toml`, `crates/pcb-ui-egui/Cargo.lock`, and Phase 0 stub `crates/pcb-ui-egui/src/main.rs` (Create)
+#### 3. [`crates/pcb-ui-egui/Cargo.toml`](../../crates/pcb-ui-egui/Cargo.toml), `crates/pcb-ui-egui/Cargo.lock`, and Phase 0 stub [`crates/pcb-ui-egui/src/main.rs`](../../crates/pcb-ui-egui/src/main.rs) (Create)
 
 *   **Type / Scope:** Standalone excluded crate manifest, committed lockfile, and initial buildable stub entry point (Phase 0 gate).
 *   **Rationale:** Pin exact `crates.io` `eframe`/`egui`/`wgpu` versions with minimal ADR-0013-clean features, explicit macOS `wgpu` Metal activation, and full lint/dev-profile parity with [`crates/pcb-ui/Cargo.toml`](../../crates/pcb-ui/Cargo.toml). A minimal stub `src/main.rs` (`fn main() {}`) makes Phase 0 `cargo metadata`/`cargo tree`/`cargo deny` and Phase 1 `cargo test` buildable before Item 10 replaces it.
@@ -343,17 +343,17 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
 *   **Type / Scope:** Embedded `Apache-2.0` UI font assets and license file.
 *   **Rationale:** Supply deterministic proportional and monospace fonts without pulling `epaint_default_fonts` (`OFL-1.1` / `Ubuntu-font-1.0`).
 *   **Proposed Changes:**
-    *   Vendor `Roboto-Regular.ttf` from `googlefonts/roboto-2` release tag `v2.138` (`Apache-2.0`, covering Latin-1 `·` U+00B7 and geometric shapes `●` U+25CF).
+    *   Vendor `Roboto-Regular.ttf` from `googlefonts/roboto-2` release tag `v2.138` (`Apache-2.0`, covering Latin-1 `·` U+00B7 and bullet `•` U+2022).
     *   Vendor `DroidSansMono.ttf` from `google/fonts` `apache/droidsansmono/` (`Apache-2.0`, covering ASCII monospace timeline counter digits `0`–`9` and `/`).
     *   Commit the verbatim `Apache-2.0` `LICENSE` notice alongside the two `.ttf` files (no third fallback font file).
 
-#### 5. `crates/pcb-ui-egui/src/state.rs` (Create)
+#### 5. [`crates/pcb-ui-egui/src/state.rs`](../../crates/pcb-ui-egui/src/state.rs) (Create)
 
 *   **Type / Scope:** Headless application state model (`std` + workspace crates only; zero `egui` deps) and unit tests.
 *   **Rationale:** Maintain exact behavioral parity for `EngineMode`, `ScrubMode`, `LayerVisibility` (copper layers plus the 5 structural overlays: `outline`, `pads`, `vias`, `keepouts`, `pours`), `RunStatus`, `format_phase`, and `format_event_label` without modifying [`crates/pcb-ui/src/state.rs`](../../crates/pcb-ui/src/state.rs).
 *   **Proposed Changes:** Copy [`crates/pcb-ui/src/state.rs`](../../crates/pcb-ui/src/state.rs) and its full unit test suite verbatim.
 
-#### 6. `crates/pcb-ui-egui/src/platform.rs` (Create)
+#### 6. [`crates/pcb-ui-egui/src/platform.rs`](../../crates/pcb-ui-egui/src/platform.rs) (Create)
 
 *   **Type / Scope:** Headless fixture loader and persistent background routing worker (`std` + workspace crates only; zero `egui` deps) and unit tests.
 *   **Rationale:** Preserve 1-slot mailbox coalescing, `PourPipeline` wrapping, worker pour deduplication (deduplicating unchanged `FilledZone` `Arc`s against `last_pours` on the worker thread before calling `TimelineStore::push_deduped_pours`), `catch_unwind` panic capture, and `PCB_FIXTURES_DIR` support (defaulting to `pcb_harness::default_fixtures_dir()`, workspace `fixtures/kicad`) while adding push wakeups and idempotent `<= 200 ms` shutdown.
@@ -365,7 +365,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
     *   Include an error message naming `PCB_FIXTURES_DIR` when fixture discovery fails.
     *   Add unit tests verifying: (a) `on_update` fires on events and terminal status transitions, and (b) a second `shutdown(200ms)` after an initial timeout returns immediately (`< 10 ms`) with the current `worker_exited` boolean.
 
-#### 7. `crates/pcb-ui-egui/src/scene.rs` (Create)
+#### 7. [`crates/pcb-ui-egui/src/scene.rs`](../../crates/pcb-ui-egui/src/scene.rs) (Create)
 
 *   **Type / Scope:** Headless world-space geometry, `f64` camera math, and Tier 1 caches (`std` + `pcb-core`/`pcb-svg`/`earcutr`; zero `egui` deps) and unit tests.
 *   **Rationale:** Isolate `f64` nanometer precision and `earcutr` triangulation from `egui` types so all camera, culling, and triangulation invariants can be tested without a UI context.
@@ -375,7 +375,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
     *   Pre-triangulate concave `board.outline_polygon`, `board.cutouts`, and `CachedKeepoutGeom::Polygon` via `earcutr` inside `StaticBoardCache` so `canvas.rs` can render concave fills as `egui::Shape::Mesh` without using `convex_polygon`.
     *   **Phase 1 checkpoint:** Add `mod platform; mod scene; mod state;` to stub `src/main.rs` and confirm `cargo test --manifest-path crates/pcb-ui-egui/Cargo.toml` passes.
 
-#### 8. `crates/pcb-ui-egui/src/canvas.rs` (Create)
+#### 8. [`crates/pcb-ui-egui/src/canvas.rs`](../../crates/pcb-ui-egui/src/canvas.rs) (Create)
 
 *   **Type / Scope:** Tier 1 screen-space `egui` canvas renderer, macOS gesture handler, and unit tests.
 *   **Rationale:** Deliver anti-aliased PCB rendering within `16 ms/frame` on `combined_unit` with exact z-order and macOS pan/zoom gesture parity to [`crates/pcb-ui/src/canvas.rs`](../../crates/pcb-ui/src/canvas.rs).
@@ -388,26 +388,26 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
         *   Handle canvas-scoped macOS input: primary drag pan (`response.drag_delta()`); when hovered, apply `input.zoom_delta()` (trackpad pinch & `Cmd`/`Ctrl`+scroll anchored at pointer) first—only falling back to `MouseWheelUnit::Line` (`1.1_f64.powf(delta_y as f64)`) or `Alt`+scroll zoom when `zoom_delta == 1.0` so modifier+wheel never double-zooms—and unmodified `MouseWheelUnit::Point` two-finger scroll pan via `Camera::pan_by_px`.
         *   Cull by `WorldAabb`, project in `f64` to screen `egui::Pos2`, and submit all layers in exact z-order into a single `Painter`: `#0d2219` substrate fill (`egui::Shape::Mesh(Arc<egui::epaint::Mesh>)` from Tier 1 `earcutr` triangles) + `#facc15` outline (`1.5 px`) & cutouts (`1.3 px`) -> bottom-to-top translucent `0x40` copper pours (`egui::Shape::Mesh(Arc<egui::epaint::Mesh>)` from `PourMeshCache`) -> keepouts (`0x38` fill via `egui::Shape::Mesh` for concave polygons + `#fb923c` `1.0 px` stroke) -> bottom-to-top feathered copper tracks (`0xe6`, `>= 1.0 px` width) -> pads (`0xeb`, SMD in layer color, THT `#d4a017`, drills `#0f172a`, preserving rotated/oval/roundrect shapes) -> vias (`#e2e8f0` ring, `#0f172a` drill).
 
-#### 9. `crates/pcb-ui-egui/src/app.rs` (Create)
+#### 9. [`crates/pcb-ui-egui/src/app.rs`](../../crates/pcb-ui-egui/src/app.rs) (Create)
 
 *   **Type / Scope:** Stock `egui` application shell, embedded font registration helper, `Frame`-free `render_ui` seam, `eframe::App` implementation, and headless `egui::Context` tests.
-*   **Rationale:** Implement full UI parity using stock `TopBottomPanel`, `SidePanel`, and `CentralPanel` with a lightweight headless smoke/quiescence test seam and no test-only production telemetry fields.
+*   **Rationale:** Implement full UI parity using stock `egui::Panel::top`, `egui::Panel::bottom`, `egui::Panel::left`, and `CentralPanel` with a lightweight headless smoke/quiescence test seam and no test-only production telemetry fields.
 *   **Proposed Changes:**
     *   Implement `pub(crate) fn install_fonts(ctx: &egui::Context)` inline in `src/app.rs` using `egui::FontDefinitions::empty()` + `include_bytes!("../assets/fonts/Roboto-Regular.ttf")` (`FontFamily::Proportional`, plus secondary fallback in `FontFamily::Monospace`) and `include_bytes!("../assets/fonts/DroidSansMono.ttf")` (`FontFamily::Monospace`).
     *   Define `EguiPcbViewerApp` owning `RunController` (sole owner), fixture list, `selected_fixture_id`, `board`, `reference` (`RoutingSolution` from fixture load), `static_cache: Option<StaticBoardCache>`, `static_store: Option<(u64, Arc<RwLock<TimelineStore>>)>` (holding the 1-frame `KiCadReference` snapshot and static `run_id`), `memoized_frame: Option<(u64, usize, Arc<FrameSnapshot>)>`, `EngineMode`, `LayerVisibility`, `ScrubMode`, `active_run`, `error_banner`, and `BoardCanvasState`.
-    *   Implement `pub fn render_ui(&mut self, ctx: &egui::Context)`:
+    *   Implement `pub fn render_ui(&mut self, ui: &mut egui::Ui)`:
         *   Poll active-run state transitions (attaching terminal errors to `error_banner`), refresh `memoized_frame` only when `(run_id, frame_index)` changes, and schedule `ctx.request_repaint_after(Duration::from_millis(250))` strictly while `status.is_active()` (zero requests when idle).
-        *   Dispatch global shortcuts (`F`, `Left`/`Right`, `1`–`9`) when `!ctx.wants_keyboard_input()`, no `ComboBox` popup is open, and `!modifiers.command && !modifiers.ctrl`; call `slider_response.surrender_focus()` on `clicked() || drag_stopped()` so `Left`/`Right` never double-step.
-        *   Render `TopBottomPanel::top` toolbar (fixed `200 px` fixture `ComboBox`, `EngineMode` selectable strip, Run/Stop, `Fit (F)`, status dot + summary) and conditional dismissible inline error banner.
-        *   Render `SidePanel::left` (`220 px`, non-closable) with copper layer checkboxes + `pcb_svg::layer_color` swatches + `[1]`–`[9]` hints and the 5 exact structural overlay checkboxes (`Outline`, `Pads`, `Vias`, `Keepouts`, `Pours`).
-        *   Render `TopBottomPanel::bottom` (`44 px`) matching [`docs/designs/fixed_width_timeline_bar.md`](fixed_width_timeline_bar.md): `<` (`28 px`), `>` (`28 px`), `Slider::new(...).show_value(false)` with `slider_width = (available_width - FIXED_SLOTS_WIDTH).max(120.0)` (where `FIXED_SLOTS_WIDTH = 28.0 + 28.0 + 72.0 + 104.0 + 320.0 + 5.0 * ui.spacing().item_spacing.x`), fixed `72 px` `Live`/`Live ●` toggle, fixed `104 px` right-aligned `RichText::monospace` counter, and fixed `320 px` clipped truncated `event_label` with `.on_hover_text(full_label)`.
+        *   Dispatch global shortcuts (`F`, `Left`/`Right`, `1`–`9`) when `!ctx.egui_wants_keyboard_input()`, no `ComboBox` popup is open, and `!modifiers.command && !modifiers.ctrl`; call `slider_response.surrender_focus()` on `clicked() || drag_stopped()` so `Left`/`Right` never double-step.
+        *   Render `egui::Panel::top` toolbar (fixed `200 px` fixture `ComboBox`, `EngineMode` selectable strip, Run/Stop, `Fit (F)`, status dot + summary) and conditional dismissible inline error banner.
+        *   Render `egui::Panel::left` (`220 px`, non-closable) with copper layer checkboxes + `pcb_svg::layer_color` swatches + `[1]`–`[9]` hints and the 5 exact structural overlay checkboxes (`Outline`, `Pads`, `Vias`, `Keepouts`, `Pours`).
+        *   Render `egui::Panel::bottom` (`44 px`) matching [`docs/designs/fixed_width_timeline_bar.md`](fixed_width_timeline_bar.md): `<` (`28 px`), `>` (`28 px`), `Slider::new(...).show_value(false)` with `slider_width = (available_width - FIXED_SLOTS_WIDTH).max(120.0)` (where `FIXED_SLOTS_WIDTH = 28.0 + 28.0 + 72.0 + 104.0 + 320.0 + 5.0 * ui.spacing().item_spacing.x`), fixed `72 px` `Live`/`Live •` toggle, fixed `104 px` right-aligned `RichText::monospace` counter, and fixed `320 px` clipped truncated `event_label` with `.on_hover_text(full_label)`.
         *   Render `CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(0x0f, 0x17, 0x2a)))` delegating to `canvas.show_canvas(...)`.
-    *   Implement `eframe::App`: `update` checks `ctx.input(|i| i.viewport().close_requested())` -> `controller.cancel_active()` and calls `self.render_ui(ctx)`; `on_exit` invokes `controller.shutdown(SHUTDOWN_WAIT_LIMIT)` (guaranteed `Cmd+Q` + window-close path).
+    *   Implement `eframe::App`: `ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame)` checks `ctx.input(|i| i.viewport().close_requested())` -> `controller.cancel_active()` and calls `self.render_ui(ui)`; `on_exit` invokes `controller.shutdown(SHUTDOWN_WAIT_LIMIT)` (guaranteed `Cmd+Q` + window-close path).
     *   Add headless `egui::Context` unit tests (initializing via `install_fonts`):
         *   Assert panic-free frame rendering on `sample_breakout`.
         *   Assert `full_output.viewport_output[&ViewportId::ROOT].repaint_delay == Duration::MAX` in `KiCadReference`, `Finished`, `Cancelled`, and `Error` states (`0 Hz` self-scheduled idle repaints), and `repaint_delay <= Duration::from_millis(250)` while `Running`.
 
-#### 10. `crates/pcb-ui-egui/src/main.rs` (Modify — replace Phase 0 stub)
+#### 10. [`crates/pcb-ui-egui/src/main.rs`](../../crates/pcb-ui-egui/src/main.rs) (Modify — replace Phase 0 stub)
 
 *   **Type / Scope:** macOS desktop entry point and `wgpu` Metal backend test.
 *   **Rationale:** Configure `eframe::run_native` with Metal backend pinning, embedded fonts, dark visuals, disabled global UI zoom, disabled window persistence, and single-owner `RunController` inside `app_creator`.
@@ -417,20 +417,20 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
     *   In `app_creator`: call `app::install_fonts(&cc.egui_ctx)`, apply `cc.egui_ctx.set_visuals(egui::Visuals::dark())`, set `cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false)`, clone `cc.egui_ctx` into `RunController::with_on_update(Arc::new(move || ctx.request_repaint()))`, and construct `EguiPcbViewerApp::new(controller)`.
     *   Add `#[cfg(target_os = "macos")] #[test]` asserting `wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::METAL)`.
 
-#### 11. `crates/pcb-ui-egui/README.md` (Create)
+#### 11. [`crates/pcb-ui-egui/README.md`](../../crates/pcb-ui-egui/README.md) (Create)
 
 *   **Type / Scope:** Crate documentation.
 *   **Rationale:** Document side-by-side macOS launch commands (`pcb-ui` vs. `pcb-ui-egui`), `PCB_FIXTURES_DIR`, and `--manifest-path` local verification commands (matching [`crates/pcb-ui/README.md`](../../crates/pcb-ui/README.md)).
 *   **Proposed Changes:** Add concise Overview, Running (side-by-side commands), Architecture, Verification, and Post-Evaluation Cleanup instructions.
 
-#### 12. `.github/workflows/ui-egui.yml` (Create)
+#### 12. [`.github/workflows/ui-egui.yml`](../../.github/workflows/ui-egui.yml) (Create)
 
 *   **Type / Scope:** Standalone macOS GitHub Actions workflow.
 *   **Rationale:** Validate licensing, formatting, lints, and headless tests on `macos-latest` without touching [`.github/workflows/ui.yml`](../../.github/workflows/ui.yml) or doubling CI cost on unrelated core-crate PRs.
 *   **Proposed Changes:**
     *   Trigger on `push`/`pull_request` to `main` with `paths:` scoped to `crates/pcb-ui-egui/**`, `.github/workflows/ui-egui.yml`, plus `workflow_dispatch`.
     *   Set `permissions: contents: read`, concurrency group `ui-egui-${{ github.ref }}` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`, and `Swatinem/rust-cache@v2` with `workspaces: crates/pcb-ui-egui`.
-    *   Run on `macos-latest` with `dtolnay/rust-toolchain@stable` (`clippy`, `rustfmt`) and `EmbarkStudios/cargo-deny-action@v2` (`with: manifest-path: crates/pcb-ui-egui/Cargo.toml`, `command: check`, `command-arguments: licenses`, `arguments: ""`):
+    *   Run on `macos-latest` with `dtolnay/rust-toolchain@stable` (`clippy`, `rustfmt`) and `taiki-e/install-action@v2` (`tool: cargo-deny`):
         1.  `cargo deny --manifest-path crates/pcb-ui-egui/Cargo.toml check licenses`
         2.  `cargo fmt --manifest-path crates/pcb-ui-egui/Cargo.toml -- --check`
         3.  `cargo clippy --manifest-path crates/pcb-ui-egui/Cargo.toml --all-targets -- -D warnings`

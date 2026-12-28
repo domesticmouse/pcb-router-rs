@@ -10,5 +10,5 @@
 
 ## Consequences
 
-- `Board::validate()` explicitly verifies that `Board.outline` encloses `outline_polygon.bbox()`, ensuring `Board::contains_point()` and `Board::validate()` never silently disagree on bounding-box prefilters even when `pcb-io` expands `outline` for an overhanging pad.
+- `Board::validate()` ([`crates/pcb-core/src/board.rs`](../../crates/pcb-core/src/board.rs)) explicitly verifies that `Board.outline` encloses `outline_polygon.bbox()`, ensuring `Board::contains_point()` and `Board::validate()` never silently disagree on bounding-box prefilters even when `pcb-io` ([`crates/pcb-io/src/kicad.rs`](../../crates/pcb-io/src/kicad.rs), `LoadedKicadBoard.warnings`) expands `outline` for an overhanging pad, while `pcb-drc` ([`crates/pcb-drc/src/checks.rs`](../../crates/pcb-drc/src/checks.rs), [`crates/pcb-drc/src/zones.rs`](../../crates/pcb-drc/src/zones.rs)) enforces `BoardEdge` clearance against `outline_polygon` and `cutouts`.
 - Callers that want strict substrate containment for synthetic boards should check `board.contains_point(pad.position)` directly rather than expecting `Board::validate()` to reject out-of-substrate pads.
