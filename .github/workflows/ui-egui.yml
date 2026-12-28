@@ -1,0 +1,55 @@
+name: macOS Desktop UI CI (egui)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/pcb-ui-egui/**"
+      - ".github/workflows/ui-egui.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "crates/pcb-ui-egui/**"
+      - ".github/workflows/ui-egui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ui-egui-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pcb-ui-egui:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/pcb-ui-egui
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check licenses with cargo-deny
+        run: cargo deny --manifest-path crates/pcb-ui-egui/Cargo.toml check licenses
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path crates/pcb-ui-egui/Cargo.toml -- --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path crates/pcb-ui-egui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --manifest-path crates/pcb-ui-egui/Cargo.toml -- --nocapture
