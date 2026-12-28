@@ -37,13 +37,13 @@ jobs:
         with:
           workspaces: crates/pcb-ui-egui
 
-      - name: Check licenses with cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
         with:
-          manifest-path: crates/pcb-ui-egui/Cargo.toml
-          command: check
-          command-arguments: licenses
-          arguments: ""
+          tool: cargo-deny
+
+      - name: Check licenses with cargo-deny
+        run: cargo deny --manifest-path crates/pcb-ui-egui/Cargo.toml check licenses
 
       - name: Check formatting
         run: cargo fmt --manifest-path crates/pcb-ui-egui/Cargo.toml -- --check
