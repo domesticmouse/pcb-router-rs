@@ -3,9 +3,10 @@
 //! and rip-up-and-reroute (ADR-0015 / #176, #179, #185).
 
 use std::mem::size_of;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pcb_core::spatial::IndexedFilledPolygon;
+use pcb_core::time::{ElapsedTimer, duration_to_ms};
 use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, IndexedPlaneTrunk, LayerRole, NetId, Nm, Pad,
     PhaseTiming, Point, Rect, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase,
@@ -265,23 +266,23 @@ impl SeededRouter for ShapeRouter {
         seed: &RouteSeed,
         observer: Option<&mut (dyn RouteObserver + '_)>,
     ) -> Result<RouteOutput, RouteError> {
-        let start = Instant::now();
+        let start = ElapsedTimer::start();
         board.validate()?;
         seed.validate_layers(board)?;
         check_cancelled(&observer)?;
 
-        let init_start = Instant::now();
+        let init_start = ElapsedTimer::start();
         let mut engine = ShapeEngine::new(board, &self.config, seed)?;
-        let init_ms = duration_to_ms(init_start.elapsed());
+        let init_ms = init_start.elapsed_ms();
 
         let outcome = engine.run_pathfinder(seed, observer)?;
         let peak_heap = engine.peak_heap_bytes();
         let c = engine.counters;
 
         let (debug, debug_overlay_ms) = if self.config.emit_debug_overlay {
-            let dbg_start = Instant::now();
+            let dbg_start = ElapsedTimer::start();
             let overlay = engine.build_debug_overlay(&outcome.final_conflicts);
-            (overlay, duration_to_ms(dbg_start.elapsed()))
+            (overlay, dbg_start.elapsed_ms())
         } else {
             (DebugOverlay::default(), 0.0)
         };
@@ -714,7 +715,7 @@ impl<'a> ShapeEngine<'a> {
         seed: &RouteSeed,
         mut observer: Option<&mut (dyn RouteObserver + '_)>,
     ) -> Result<PathFinderOutcome, RouteError> {
-        let pf_start = Instant::now();
+        let pf_start = ElapsedTimer::start();
         check_cancelled(&observer)?;
         if wants_events(&observer) {
             emit_event(
@@ -730,7 +731,7 @@ impl<'a> ShapeEngine<'a> {
                 iterations: 0,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
-                pathfinder_ms: duration_to_ms(pf_start.elapsed()),
+                pathfinder_ms: pf_start.elapsed_ms(),
                 post_opt_ms: 0.0,
             });
         }
@@ -745,7 +746,7 @@ impl<'a> ShapeEngine<'a> {
                 iterations: 0,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
-                pathfinder_ms: duration_to_ms(pf_start.elapsed()),
+                pathfinder_ms: pf_start.elapsed_ms(),
                 post_opt_ms: 0.0,
             });
         }
@@ -853,7 +854,7 @@ impl<'a> ShapeEngine<'a> {
                 iterations: 0,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
-                pathfinder_ms: duration_to_ms(pf_start.elapsed()),
+                pathfinder_ms: pf_start.elapsed_ms(),
                 post_opt_ms: 0.0,
             });
         }
@@ -1077,7 +1078,7 @@ impl<'a> ShapeEngine<'a> {
                 iterations: iterations_run,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
-                pathfinder_ms: duration_to_ms(pf_start.elapsed()),
+                pathfinder_ms: pf_start.elapsed_ms(),
                 post_opt_ms: 0.0,
             });
         };
@@ -1106,11 +1107,11 @@ impl<'a> ShapeEngine<'a> {
                 )?;
             }
         }
-        let pathfinder_ms = duration_to_ms(pf_start.elapsed());
+        let pathfinder_ms = pf_start.elapsed_ms();
 
         // Run single-pass post-routing optimization once after PathFinder finishes, in
         // deterministic ascending `NetId` order (ADR-0015 / #178, #187).
-        let post_opt_start = Instant::now();
+        let post_opt_start = ElapsedTimer::start();
         self.run_post_optimization(&mut net_states, &best_snap.conflicts, &mut observer)?;
         let post_route_bytes = total_route_heap_bytes(&net_states, None);
         self.sample_heap(post_route_bytes);
@@ -1166,7 +1167,7 @@ impl<'a> ShapeEngine<'a> {
                 }
             }
         }
-        let post_opt_ms = duration_to_ms(post_opt_start.elapsed());
+        let post_opt_ms = post_opt_start.elapsed_ms();
 
         Ok(PathFinderOutcome {
             solution: RoutingSolution {
@@ -2199,10 +2200,6 @@ fn all_escapes(set: &PadEscapeSet) -> Vec<PadEscape> {
         .chain(set.necked.iter())
         .cloned()
         .collect()
-}
-
-fn duration_to_ms(elapsed: Duration) -> f64 {
-    elapsed.as_secs_f64() * 1000.0
 }
 
 fn route_timing_metrics(elapsed: Duration, pops: u64) -> (f64, f64) {

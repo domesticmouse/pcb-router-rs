@@ -1,0 +1,90 @@
+name: Web & WASM CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "web/**"
+      - "crates/pcb-wasm/**"
+      - "fixtures/kicad/**"
+      - "crates/pcb-core/**"
+      - "crates/pcb-io/**"
+      - "crates/pcb-pour/**"
+      - "crates/pcb-router-grid/**"
+      - "crates/pcb-router-shape/**"
+      - "crates/pcb-trace/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/actions/build-web/**"
+      - ".github/workflows/web.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "web/**"
+      - "crates/pcb-wasm/**"
+      - "fixtures/kicad/**"
+      - "crates/pcb-core/**"
+      - "crates/pcb-io/**"
+      - "crates/pcb-pour/**"
+      - "crates/pcb-router-grid/**"
+      - "crates/pcb-router-shape/**"
+      - "crates/pcb-trace/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/actions/build-web/**"
+      - ".github/workflows/web.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "web-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/pcb-wasm
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check core crates for wasm32-unknown-unknown
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check --target wasm32-unknown-unknown -p pcb-core -p pcb-io -p pcb-router-grid -p pcb-router-shape -p pcb-trace
+          cargo check --target wasm32-unknown-unknown -p pcb-pour --no-default-features
+
+      - name: Check pcb-wasm formatting
+        run: cargo fmt --manifest-path crates/pcb-wasm/Cargo.toml -- --check
+
+      - name: Run pcb-wasm clippy (native)
+        run: cargo clippy --manifest-path crates/pcb-wasm/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run pcb-wasm clippy (wasm32)
+        run: cargo clippy --manifest-path crates/pcb-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Run pcb-wasm unit tests (native)
+        run: cargo test --manifest-path crates/pcb-wasm/Cargo.toml -- --nocapture
+
+      - name: Check pcb-wasm licenses with cargo-deny
+        run: cargo deny --manifest-path crates/pcb-wasm/Cargo.toml check licenses

@@ -99,6 +99,7 @@ pub fn fill_solution_zones(
 ///
 /// Always returns `false` under `--serial` (`jobs == Some(1)`) or standalone calls, so `pcb-pour`
 /// never initializes Rayon's global thread pool.
+#[cfg(feature = "parallel")]
 #[inline]
 pub(crate) fn use_caller_rayon_pool() -> bool {
     rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
@@ -106,6 +107,7 @@ pub(crate) fn use_caller_rayon_pool() -> bool {
 
 /// Returns `true` when `work_items > 1` and executing inside a multi-threaded caller-provided
 /// Rayon thread pool.
+#[cfg(feature = "parallel")]
 #[inline]
 pub(crate) fn should_parallelize(work_items: usize) -> bool {
     work_items > 1 && use_caller_rayon_pool()
@@ -183,6 +185,7 @@ mod tests {
         assert!(res.dead_copper.is_empty());
     }
 
+    #[cfg(feature = "parallel")]
     #[test]
     fn use_caller_rayon_pool_respects_caller_pool_and_serial_mode() {
         use std::num::NonZeroUsize;
@@ -223,5 +226,72 @@ mod tests {
             assert!(should_parallelize(2));
             assert!(should_parallelize(3));
         });
+    }
+
+    #[test]
+    fn multi_layer_fill_and_dead_copper_pruning_produce_deterministic_results() {
+        let mut b =
+            Board::builder("multi_layer_pour", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "U1.1",
+            Point::mm(4.0, 6.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "U2.1",
+            Point::mm(4.0, 6.0),
+            Nm::from_mm(1.0),
+            LayerId::BOTTOM,
+            Some(gnd),
+        );
+        // Divider track on top splits the top GND zone into a live left half and dead right half.
+        let mut board = b.build();
+        let rect = Polygon::new(vec![
+            Point::mm(1.0, 1.0),
+            Point::mm(19.0, 1.0),
+            Point::mm(19.0, 11.0),
+            Point::mm(1.0, 11.0),
+        ]);
+        for layer in [LayerId::TOP, LayerId::BOTTOM] {
+            board.zones.push(ZoneOutline {
+                net: gnd,
+                layer,
+                outline: rect.clone(),
+                priority: 0,
+                clearance: Nm::from_mm(0.3),
+                pad_connection: PadConnection::Solid,
+                min_thickness: Nm::from_mm(0.1),
+                thermal_gap: Nm::from_mm(0.2),
+                thermal_bridge_width: Nm::from_mm(0.3),
+                island_removal: IslandRemoval::Always,
+            });
+        }
+        let tracks = vec![pcb_core::Track {
+            start: Point::mm(10.0, 0.5),
+            end: Point::mm(10.0, 11.5),
+            width: Nm::from_mm(1.0),
+            layer: LayerId::TOP,
+            net: sig,
+        }];
+
+        let serial = fill_zones(&board, &tracks, &[]).unwrap();
+        assert_eq!(serial.zones.len(), 2);
+        assert_eq!(serial.dead_copper.len(), 1);
+        assert!(serial.dead_copper[0].pruned);
+        assert_eq!(serial.dead_copper[0].layer, LayerId::TOP);
+
+        #[cfg(feature = "parallel")]
+        {
+            use std::num::NonZeroUsize;
+
+            let parallel = pcb_harness::with_thread_pool(NonZeroUsize::new(2), || {
+                fill_zones(&board, &tracks, &[]).unwrap()
+            });
+            assert_eq!(serial, parallel);
+        }
     }
 }

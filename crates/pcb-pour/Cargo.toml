@@ -6,10 +6,14 @@ license.workspace = true
 repository.workspace = true
 description = "Exact-integer copper pour filler for pcb-router-rs"
 
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
 [dependencies]
 pcb-core = { path = "../pcb-core" }
 i_overlay = { workspace = true }
-rayon = { workspace = true }
+rayon = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

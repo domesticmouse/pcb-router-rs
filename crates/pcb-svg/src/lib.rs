@@ -5,8 +5,7 @@
 use std::fmt::Write as _;
 
 use pcb_core::{
-    Board, DebugOverlay, DebugPrimitive, LayerId, LayerSet, PadShape, Point, Polygon,
-    RoutingSolution,
+    Board, DebugOverlay, DebugPrimitive, LayerSet, PadShape, Point, Polygon, RoutingSolution,
 };
 use pcb_drc::{DrcReport, Severity, classify_stitching_vias};
 
@@ -60,42 +59,10 @@ impl Default for SvgOptions {
     }
 }
 
-/// Default color for the top copper layer (`F.Cu`, stackup index `0`).
-pub const LAYER_COLOR_TOP: &str = "#ef4444";
-/// Default color for the bottom copper layer (`B.Cu`, last stackup index on `>= 2` layers).
-pub const LAYER_COLOR_BOTTOM: &str = "#3b82f6";
-/// Repeating KiCad-inspired palette for inner copper layers (`In1.Cu`, `In2.Cu`, ...).
-pub const LAYER_COLOR_INNER: [&str; 4] = ["#eab308", "#a855f7", "#14b8a6", "#ec4899"];
-/// Fallback color for layers not present in the board stackup.
-pub const LAYER_COLOR_UNKNOWN: &str = "#94a3b8";
-
-/// Return the KiCad-inspired color for a copper layer at stackup `index` out of `count` layers.
-///
-/// - Top layer (`index == 0`): [`LAYER_COLOR_TOP`] (red)
-/// - Bottom layer (`count >= 2 && index == count - 1`): [`LAYER_COLOR_BOTTOM`] (blue)
-/// - Inner layers (`1..count - 1`): cycles through [`LAYER_COLOR_INNER`] (amber, purple, teal, pink)
-/// - Out-of-range (`count == 0 || index >= count`): [`LAYER_COLOR_UNKNOWN`]
-pub fn stackup_layer_color(index: usize, count: usize) -> &'static str {
-    if count == 0 || index >= count {
-        LAYER_COLOR_UNKNOWN
-    } else if index == 0 {
-        LAYER_COLOR_TOP
-    } else if count >= 2 && index == count - 1 {
-        LAYER_COLOR_BOTTOM
-    } else {
-        LAYER_COLOR_INNER[(index - 1) % LAYER_COLOR_INNER.len()]
-    }
-}
-
-/// Return the stackup-aware KiCad-inspired color for `layer` on `board`.
-///
-/// Falls back to [`LAYER_COLOR_UNKNOWN`] when `layer` is not part of `board.layers`.
-pub fn layer_color(board: &Board, layer: LayerId) -> &'static str {
-    match board.layers.iter().position(|l| l.id == layer) {
-        Some(idx) => stackup_layer_color(idx, board.layers.len()),
-        None => LAYER_COLOR_UNKNOWN,
-    }
-}
+pub use pcb_core::{
+    LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, LAYER_COLOR_UNKNOWN, layer_color,
+    stackup_layer_color,
+};
 
 fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -861,6 +828,18 @@ mod tests {
         assert_eq!(layer_color(&four, LayerId(1)), "#eab308");
         assert_eq!(layer_color(&four, LayerId(2)), "#a855f7");
         assert_eq!(layer_color(&four, LayerId(3)), "#3b82f6");
+
+        // Re-exported helpers match pcb_core directly.
+        for idx in 0..=4 {
+            assert_eq!(
+                layer_color(&four, LayerId(idx)),
+                pcb_core::layer_color(&four, LayerId(idx))
+            );
+            assert_eq!(
+                stackup_layer_color(idx as usize, 4),
+                pcb_core::stackup_layer_color(idx as usize, 4)
+            );
+        }
 
         // 7-layer board: inner layers cycle amber, purple, teal, pink, amber; bottom blue.
         assert_eq!(stackup_layer_color(1, 7), "#eab308");
