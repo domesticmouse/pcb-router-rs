@@ -152,6 +152,9 @@ export class WorkerController {
   private committedFixture: CommittedFixture | null = null;
   private activeMode: EngineMode = 'reference';
   private scrubMode: ScrubMode = 'FollowLive';
+  private latestFrame: DynamicFrameScene | null = null;
+  private latestPours: DynamicFrameScene['pours'] = undefined;
+  private pinnedMissedPourUpdate = false;
   private pendingIntent: PendingIntent | null = null;
   private fetchAbort: AbortController | null = null;
 
@@ -181,12 +184,31 @@ export class WorkerController {
     return this.status;
   }
 
+  getCommittedFixtureId(): string | null {
+    return this.committedFixture?.fixtureId ?? null;
+  }
+
   getScrubMode(): ScrubMode {
     return this.scrubMode;
   }
 
   setScrubMode(mode: ScrubMode): void {
+    const prev = this.scrubMode;
     this.scrubMode = mode;
+    if (prev === 'Pinned' && mode === 'FollowLive' && this.latestFrame) {
+      const frameToEmit: DynamicFrameScene =
+        this.pinnedMissedPourUpdate && this.latestFrame.pours === undefined
+          ? { ...this.latestFrame, pours: this.latestPours }
+          : this.latestFrame;
+      this.pinnedMissedPourUpdate = false;
+      this.callbacks.onFrame(frameToEmit);
+    }
+  }
+
+  private resetLatestFrameCache(): void {
+    this.latestFrame = null;
+    this.latestPours = undefined;
+    this.pinnedMissedPourUpdate = false;
   }
 
   /**
@@ -207,13 +229,18 @@ export class WorkerController {
     this.stopElapsedTimer();
     this.activeMode = mode;
     this.scrubMode = 'FollowLive';
+    this.resetLatestFrameCache();
     this.activeRequestId = ++this.nextRequestId;
+    const hadInFlightLoad = this.inFlightLoad !== null;
     this.inFlightLoad = null;
     this.activeRunId = ++this.nextRunId;
     this.pendingIntent = null;
 
-    // Terminate any running or previously loaded worker immediately on fixture switch.
-    if (this.worker && (this.workerLoadedFixtureId !== null || this.hasExecutedRoutedRun)) {
+    // Terminate any running, parsing, or previously loaded worker immediately on fixture switch.
+    if (
+      this.worker &&
+      (this.workerLoadedFixtureId !== null || this.hasExecutedRoutedRun || hadInFlightLoad)
+    ) {
       this.terminateWorker();
     }
 
@@ -273,6 +300,7 @@ export class WorkerController {
 
     this.activeMode = mode;
     this.scrubMode = 'FollowLive';
+    this.resetLatestFrameCache();
     this.activeRunId = ++this.nextRunId;
     this.setTelemetry('Loading', null, 0, 0, null);
 
@@ -322,6 +350,7 @@ export class WorkerController {
 
     this.activeMode = mode;
     this.scrubMode = 'FollowLive';
+    this.resetLatestFrameCache();
     this.activeRunId = ++this.nextRunId;
 
     const intent: PendingIntent = { kind: 'run', mode };
@@ -356,6 +385,7 @@ export class WorkerController {
 
     this.activeMode = 'reference';
     this.scrubMode = 'FollowLive';
+    this.resetLatestFrameCache();
     this.activeRunId = ++this.nextRunId;
 
     if (!this.committedFixture) {
@@ -638,6 +668,13 @@ export class WorkerController {
         if (msg.runId !== this.activeRunId || this.status !== 'Running') {
           return;
         }
+        this.latestFrame = msg.frame;
+        if (msg.frame.pours !== undefined) {
+          this.latestPours = msg.frame.pours;
+          if (this.scrubMode === 'Pinned') {
+            this.pinnedMissedPourUpdate = true;
+          }
+        }
         this.setTelemetry(
           'Running',
           msg.activePhase,
@@ -646,7 +683,12 @@ export class WorkerController {
           msg.eventMeta,
         );
         if (this.scrubMode === 'FollowLive') {
-          this.callbacks.onFrame(msg.frame);
+          const frameToEmit: DynamicFrameScene =
+            this.pinnedMissedPourUpdate && msg.frame.pours === undefined
+              ? { ...msg.frame, pours: this.latestPours }
+              : msg.frame;
+          this.pinnedMissedPourUpdate = false;
+          this.callbacks.onFrame(frameToEmit);
         }
         break;
       }
@@ -654,6 +696,13 @@ export class WorkerController {
       case 'runComplete': {
         if (msg.runId !== this.activeRunId) {
           return;
+        }
+        this.latestFrame = msg.frame;
+        if (msg.frame.pours !== undefined) {
+          this.latestPours = msg.frame.pours;
+          if (this.scrubMode === 'Pinned') {
+            this.pinnedMissedPourUpdate = true;
+          }
         }
         this.stopElapsedTimer();
         this.setTelemetry(
@@ -664,7 +713,12 @@ export class WorkerController {
           msg.eventMeta,
         );
         if (this.scrubMode === 'FollowLive') {
-          this.callbacks.onFrame(msg.frame);
+          const frameToEmit: DynamicFrameScene =
+            this.pinnedMissedPourUpdate && msg.frame.pours === undefined
+              ? { ...msg.frame, pours: this.latestPours }
+              : msg.frame;
+          this.pinnedMissedPourUpdate = false;
+          this.callbacks.onFrame(frameToEmit);
         }
         break;
       }

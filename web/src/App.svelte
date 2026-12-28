@@ -28,7 +28,6 @@
     if (!entry) return;
     workbench.selectedFixtureId = entry.id;
     workbench.clearError();
-    workbench.boardLoaded = false;
     void workerRef?.loadFixture(entry, workbench.mode, document.baseURI);
   }
 
@@ -36,6 +35,10 @@
     if (nextMode === workbench.mode) return;
     workbench.mode = nextMode;
     workbench.clearError();
+    const committedId = workerRef?.getCommittedFixtureId();
+    if (committedId) {
+      workbench.selectedFixtureId = committedId;
+    }
     if (nextMode === 'reference') {
       workerRef?.switchToReference();
     } else {
@@ -106,6 +109,10 @@
           workbench.applyTelemetry(telemetry);
         },
         onError(message) {
+          const committedId = workerController.getCommittedFixtureId();
+          if (committedId) {
+            workbench.selectedFixtureId = committedId;
+          }
           workbench.setError(message);
         },
       },
