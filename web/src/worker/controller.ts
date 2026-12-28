@@ -115,27 +115,19 @@ export class WorkerController {
     this.callbacks.onStatus('loading');
 
     try {
-      const pcbUrl = new URL(`fixtures/${entry.id}.kicad_pcb`, baseUri);
-      const pcbPromise = fetch(pcbUrl, { signal: abort.signal }).then(async (res) => {
+      const fetchFixtureText = async (filename: string): Promise<string> => {
+        const res = await fetch(new URL(`fixtures/${filename}`, baseUri), {
+          signal: abort.signal,
+        });
         if (!res.ok) {
-          throw new Error(
-            `Failed to fetch ${entry.id}.kicad_pcb (${res.status} ${res.statusText})`,
-          );
+          throw new Error(`Failed to fetch ${filename} (${res.status} ${res.statusText})`);
         }
         return res.text();
-      });
+      };
 
+      const pcbPromise = fetchFixtureText(`${entry.id}.kicad_pcb`);
       const proPromise: Promise<string | null> = entry.hasPro
-        ? fetch(new URL(`fixtures/${entry.id}.kicad_pro`, baseUri), { signal: abort.signal }).then(
-            async (res) => {
-              if (!res.ok) {
-                throw new Error(
-                  `Failed to fetch ${entry.id}.kicad_pro (${res.status} ${res.statusText})`,
-                );
-              }
-              return res.text();
-            },
-          )
+        ? fetchFixtureText(`${entry.id}.kicad_pro`)
         : Promise.resolve(null);
 
       const [pcbText, proText] = await Promise.all([pcbPromise, proPromise]);
