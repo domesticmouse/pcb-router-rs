@@ -11,12 +11,15 @@ import type {
 } from './protocol.ts';
 
 export const ELAPSED_TICK_MS = 250; // 4 Hz main-thread elapsed timer in Running
+export const UNKNOWN_POUR_REVISION = 0xffff_ffff;
 
 export interface RunTelemetry {
   readonly status: RunStatus;
   readonly activePhase: string | null;
   readonly elapsedMs: number;
   readonly totalEvents: number;
+  readonly currentFrameIndex: number;
+  readonly scrubMode: ScrubMode;
   readonly eventMeta: EventMeta | null;
 }
 
@@ -152,7 +155,10 @@ export class WorkerController {
   private committedFixture: CommittedFixture | null = null;
   private activeMode: EngineMode = 'reference';
   private scrubMode: ScrubMode = 'FollowLive';
+  private currentFrameIndex = 0;
+  private renderedPourRevision = UNKNOWN_POUR_REVISION;
   private latestFrame: DynamicFrameScene | null = null;
+  private latestEventMeta: EventMeta | null = null;
   private latestPours: DynamicFrameScene['pours'] = undefined;
   private pinnedMissedPourUpdate = false;
   private pendingIntent: PendingIntent | null = null;
@@ -192,21 +198,109 @@ export class WorkerController {
     return this.scrubMode;
   }
 
+  getCurrentFrameIndex(): number {
+    return this.currentFrameIndex;
+  }
+
+  toggleLive(): void {
+    this.setScrubMode(this.scrubMode === 'FollowLive' ? 'Pinned' : 'FollowLive');
+  }
+
   setScrubMode(mode: ScrubMode): void {
     const prev = this.scrubMode;
     this.scrubMode = mode;
-    if (prev === 'Pinned' && mode === 'FollowLive' && this.latestFrame) {
-      const frameToEmit: DynamicFrameScene =
-        this.pinnedMissedPourUpdate && this.latestFrame.pours === undefined
-          ? { ...this.latestFrame, pours: this.latestPours }
-          : this.latestFrame;
-      this.pinnedMissedPourUpdate = false;
-      this.callbacks.onFrame(frameToEmit);
+
+    if (prev === 'Pinned' && mode === 'FollowLive') {
+      if (this.status === 'Finished' && this.totalEvents > 0) {
+        const lastIndex = this.totalEvents - 1;
+        if (this.currentFrameIndex !== lastIndex && this.worker && this.workerReady) {
+          this.setTelemetry(
+            this.status,
+            this.activePhase,
+            this.elapsedMs,
+            this.totalEvents,
+            this.eventMeta,
+          );
+          this.worker.postMessage({
+            type: 'getFrame',
+            runId: this.activeRunId,
+            frameIndex: lastIndex,
+            knownPourRevision: this.renderedPourRevision,
+          });
+          return;
+        }
+      } else if (this.latestFrame) {
+        const frameToEmit: DynamicFrameScene =
+          this.pinnedMissedPourUpdate && this.latestFrame.pours === undefined
+            ? { ...this.latestFrame, pours: this.latestPours }
+            : this.latestFrame;
+        this.pinnedMissedPourUpdate = false;
+        this.emitFrame(frameToEmit);
+        this.setTelemetry(
+          this.status,
+          this.activePhase,
+          this.elapsedMs,
+          this.totalEvents,
+          this.latestEventMeta ?? this.eventMeta,
+        );
+        return;
+      }
+    }
+
+    if (prev !== mode) {
+      this.setTelemetry(
+        this.status,
+        this.activePhase,
+        this.elapsedMs,
+        this.totalEvents,
+        this.eventMeta,
+      );
     }
   }
 
+  /**
+   * Request a specific post-run timeline frame via `getFrame`, switching `ScrubMode` to `Pinned`
+   * and passing `renderedPourRevision` so adjacent frames sharing a pour revision skip
+   * re-triangulation in WASM.
+   */
+  requestFrame(frameIndex: number): void {
+    if (
+      this.disposed ||
+      this.status !== 'Finished' ||
+      this.totalEvents <= 0 ||
+      !this.worker ||
+      !this.workerReady
+    ) {
+      return;
+    }
+    const clamped = Math.max(0, Math.min(this.totalEvents - 1, Math.trunc(frameIndex)));
+    this.scrubMode = 'Pinned';
+    this.setTelemetry(
+      this.status,
+      this.activePhase,
+      this.elapsedMs,
+      this.totalEvents,
+      this.eventMeta,
+    );
+    this.worker.postMessage({
+      type: 'getFrame',
+      runId: this.activeRunId,
+      frameIndex: clamped,
+      knownPourRevision: this.renderedPourRevision,
+    });
+  }
+
+  private emitFrame(frame: DynamicFrameScene): void {
+    this.renderedPourRevision = frame.pourRevision;
+    this.currentFrameIndex = frame.frameIndex;
+    this.callbacks.onFrame(frame);
+  }
+
   private resetLatestFrameCache(): void {
+    this.currentFrameIndex = 0;
+    this.renderedPourRevision = UNKNOWN_POUR_REVISION;
     this.latestFrame = null;
+    this.latestEventMeta = null;
     this.latestPours = undefined;
     this.pinnedMissedPourUpdate = false;
   }
@@ -468,6 +562,8 @@ export class WorkerController {
       activePhase,
       elapsedMs,
       totalEvents,
+      currentFrameIndex: this.currentFrameIndex,
+      scrubMode: this.scrubMode,
       eventMeta,
     });
   }
@@ -669,26 +765,35 @@ export class WorkerController {
           return;
         }
         this.latestFrame = msg.frame;
+        this.latestEventMeta = msg.eventMeta;
         if (msg.frame.pours !== undefined) {
           this.latestPours = msg.frame.pours;
           if (this.scrubMode === 'Pinned') {
             this.pinnedMissedPourUpdate = true;
           }
         }
-        this.setTelemetry(
-          'Running',
-          msg.activePhase,
-          this.elapsedMs,
-          msg.totalEvents,
-          msg.eventMeta,
-        );
         if (this.scrubMode === 'FollowLive') {
           const frameToEmit: DynamicFrameScene =
             this.pinnedMissedPourUpdate && msg.frame.pours === undefined
               ? { ...msg.frame, pours: this.latestPours }
               : msg.frame;
           this.pinnedMissedPourUpdate = false;
-          this.callbacks.onFrame(frameToEmit);
+          this.emitFrame(frameToEmit);
+          this.setTelemetry(
+            'Running',
+            msg.activePhase,
+            this.elapsedMs,
+            msg.totalEvents,
+            msg.eventMeta,
+          );
+        } else {
+          this.setTelemetry(
+            'Running',
+            msg.activePhase,
+            this.elapsedMs,
+            msg.totalEvents,
+            this.eventMeta,
+          );
         }
         break;
       }
@@ -698,6 +803,7 @@ export class WorkerController {
           return;
         }
         this.latestFrame = msg.frame;
+        this.latestEventMeta = msg.eventMeta;
         if (msg.frame.pours !== undefined) {
           this.latestPours = msg.frame.pours;
           if (this.scrubMode === 'Pinned') {
@@ -705,20 +811,28 @@ export class WorkerController {
           }
         }
         this.stopElapsedTimer();
-        this.setTelemetry(
-          'Finished',
-          msg.eventMeta.phase,
-          msg.elapsedMs,
-          msg.totalEvents,
-          msg.eventMeta,
-        );
         if (this.scrubMode === 'FollowLive') {
           const frameToEmit: DynamicFrameScene =
             this.pinnedMissedPourUpdate && msg.frame.pours === undefined
               ? { ...msg.frame, pours: this.latestPours }
               : msg.frame;
           this.pinnedMissedPourUpdate = false;
-          this.callbacks.onFrame(frameToEmit);
+          this.emitFrame(frameToEmit);
+          this.setTelemetry(
+            'Finished',
+            msg.eventMeta.phase,
+            msg.elapsedMs,
+            msg.totalEvents,
+            msg.eventMeta,
+          );
+        } else {
+          this.setTelemetry(
+            'Finished',
+            msg.eventMeta.phase,
+            msg.elapsedMs,
+            msg.totalEvents,
+            this.eventMeta ?? msg.eventMeta,
+          );
         }
         break;
       }
@@ -727,7 +841,7 @@ export class WorkerController {
         if (msg.runId !== this.activeRunId) {
           return;
         }
-        this.callbacks.onFrame(msg.frame);
+        this.emitFrame(msg.frame);
         if (this.activeMode === 'reference') {
           this.setTelemetry('Idle', null, 0, 1, msg.eventMeta);
         } else {

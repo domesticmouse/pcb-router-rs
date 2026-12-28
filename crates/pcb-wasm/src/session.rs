@@ -694,4 +694,90 @@ mod tests {
         let f0_cleared = session.get_frame(11, 0, Some(1)).unwrap();
         assert_eq!(f0_cleared.frame.pours, PourPayload::Cleared);
     }
+
+    #[test]
+    fn get_frame_handles_pour_revision_skip_retriangulate_and_zero_reset() {
+        let mut builder = Board::builder("pour_scrub_test", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        builder.add_net("GND");
+        let board = builder.build();
+        let gnd = board.nets[0].id;
+        let origin = (10_000_000, 10_000_000);
+
+        let mut store = TimelineStore::new(&board);
+        // Frame 0: PhaseStarted (pour_revision == 0, no pours)
+        store.push(RouteEvent::PhaseStarted {
+            phase: RoutePhase::SignalRouting,
+        });
+        // Frame 1: PoursUpdated (pour_revision == 1, non-empty pour)
+        store.push(RouteEvent::PoursUpdated {
+            zones: vec![FilledZone {
+                net: gnd,
+                layer: LayerId::BOTTOM,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::new(vec![
+                    Point::mm(1.0, 1.0),
+                    Point::mm(19.0, 1.0),
+                    Point::mm(19.0, 19.0),
+                    Point::mm(1.0, 19.0),
+                ]))],
+            }],
+        });
+        // Frame 2: PhaseStarted (still pour_revision == 1)
+        store.push(RouteEvent::PhaseStarted {
+            phase: RoutePhase::PostOpt,
+        });
+
+        let session = Session {
+            board: Some(board),
+            reference: None,
+            timeline: Some(store),
+            origin_nm: origin,
+            active_run_id: 42,
+        };
+
+        // 1. Re-triangulate on demand when snapshot.pour_revision (1) != known_pour_revision (0)
+        let f1_updated = session.get_frame(42, 1, Some(0)).unwrap();
+        assert_eq!(f1_updated.frame.frame_index, 1);
+        assert_eq!(f1_updated.frame.pour_revision, 1);
+        match &f1_updated.frame.pours {
+            PourPayload::Updated {
+                vertices,
+                indices,
+                ranges,
+            } => {
+                assert!(!vertices.is_empty());
+                assert!(!indices.is_empty());
+                assert_eq!(indices.len() % 3, 0);
+                assert_eq!(ranges.len(), 1);
+            }
+            other => panic!("expected Updated pours for frame 1, got {other:?}"),
+        }
+
+        // 2. Skip pour triangulation on adjacent frame 2 sharing pour_revision == 1
+        let f2_skipped = session.get_frame(42, 2, Some(1)).unwrap();
+        assert_eq!(f2_skipped.frame.frame_index, 2);
+        assert_eq!(f2_skipped.frame.pour_revision, 1);
+        assert_eq!(f2_skipped.frame.pours, PourPayload::Unchanged);
+        assert!(
+            f2_skipped
+                .frame
+                .meta_json()
+                .contains("\"poursChanged\":false")
+        );
+
+        // 3. Explicit Cleared (pours: null) when scrubbing back to pour_revision == 0 from rev 1
+        let f0_reset = session.get_frame(42, 0, Some(1)).unwrap();
+        assert_eq!(f0_reset.frame.frame_index, 0);
+        assert_eq!(f0_reset.frame.pour_revision, 0);
+        assert_eq!(f0_reset.frame.pours, PourPayload::Cleared);
+        let f0_meta = f0_reset.frame.meta_json();
+        assert!(f0_meta.contains("\"poursChanged\":true"));
+        assert!(f0_meta.contains("\"pourRanges\":null"));
+
+        // 4. Out-of-bounds frame_index clamps to the final frame (index 2)
+        let f_clamped = session.get_frame(42, 999, Some(1)).unwrap();
+        assert_eq!(f_clamped.frame.frame_index, 2);
+        assert_eq!(f_clamped.frame.pours, PourPayload::Unchanged);
+    }
 }

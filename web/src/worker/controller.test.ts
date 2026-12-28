@@ -553,4 +553,168 @@ describe('WorkerController', () => {
 
     controller.dispose();
   });
+
+  it('requests scrubbed frames with renderedPourRevision in Finished and jumps back to latest on Live', () => {
+    const { controller, workers, onFrame, onTelemetry } = setupController();
+
+    controller.loadBoardStrings('kick_drum', '(kicad_pcb)', null, 'grid');
+    const worker = workers[0]!;
+    worker.emit({ type: 'ready' });
+    const loadReq = worker.posted[1]!;
+    if (loadReq.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker.emit({
+      type: 'boardLoaded',
+      requestId: loadReq.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const runReq = worker.posted[2]!;
+    if (runReq.type !== 'startRun') throw new Error('expected startRun');
+
+    // Requesting a frame while Running is ignored
+    controller.requestFrame(0);
+    expect(worker.posted.filter((m) => m.type === 'getFrame')).toHaveLength(0);
+
+    // Finish the run on frame 4 with pourRevision = 2
+    worker.emit({
+      type: 'runComplete',
+      runId: runReq.runId,
+      totalEvents: 5,
+      elapsedMs: 100,
+      eventMeta: makeStubMeta(4, 'Pour Fill'),
+      frame: makeStubFrame(4, 2),
+    });
+    expect(onTelemetry).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: 'Finished',
+        currentFrameIndex: 4,
+        scrubMode: 'FollowLive',
+      }),
+    );
+
+    // Scrub to frame 1 -> switches to Pinned and passes knownPourRevision = 2
+    controller.requestFrame(1);
+    expect(controller.getScrubMode()).toBe('Pinned');
+    const get1 = worker.posted.at(-1)!;
+    expect(get1).toEqual({
+      type: 'getFrame',
+      runId: runReq.runId,
+      frameIndex: 1,
+      knownPourRevision: 2,
+    });
+
+    // Worker responds with frame 1 (pourRevision = 0)
+    const frame1 = makeStubFrame(1, 0);
+    worker.emit({
+      type: 'frameData',
+      runId: runReq.runId,
+      eventMeta: makeStubMeta(1, 'Signal Routing'),
+      frame: frame1,
+    });
+    expect(onFrame).toHaveBeenLastCalledWith(frame1);
+    expect(onTelemetry).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: 'Finished',
+        currentFrameIndex: 1,
+        scrubMode: 'Pinned',
+      }),
+    );
+
+    // Clicking Live while Pinned in Finished switches back to FollowLive and fetches final frame (4)
+    // using the currently rendered pourRevision (0)
+    controller.toggleLive();
+    expect(controller.getScrubMode()).toBe('FollowLive');
+    const getLast = worker.posted.at(-1)!;
+    expect(getLast).toEqual({
+      type: 'getFrame',
+      runId: runReq.runId,
+      frameIndex: 4,
+      knownPourRevision: 0,
+    });
+
+    const frame4 = makeStubFrame(4, 2);
+    worker.emit({
+      type: 'frameData',
+      runId: runReq.runId,
+      eventMeta: makeStubMeta(4, 'Pour Fill'),
+      frame: frame4,
+    });
+    expect(onFrame).toHaveBeenLastCalledWith(frame4);
+    expect(onTelemetry).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: 'Finished',
+        currentFrameIndex: 4,
+        scrubMode: 'FollowLive',
+      }),
+    );
+
+    controller.dispose();
+  });
+
+  it('preserves pinned frame across runComplete and jumps to latest frame when clicking Live', () => {
+    const { controller, workers, onFrame, onTelemetry } = setupController();
+
+    controller.loadBoardStrings('kick_drum', '(kicad_pcb)', null, 'grid');
+    const worker = workers[0]!;
+    worker.emit({ type: 'ready' });
+    const loadReq = worker.posted[1]!;
+    if (loadReq.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker.emit({
+      type: 'boardLoaded',
+      requestId: loadReq.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const runReq = worker.posted[2]!;
+    if (runReq.type !== 'startRun') throw new Error('expected startRun');
+
+    // Deliver frame 2 while FollowLive
+    const frame2 = makeStubFrame(2, 0);
+    worker.emit({
+      type: 'progress',
+      runId: runReq.runId,
+      totalEvents: 3,
+      activePhase: 'Signal Routing',
+      elapsedMs: 50,
+      eventMeta: makeStubMeta(2, 'Signal Routing'),
+      frame: frame2,
+    });
+    expect(onFrame).toHaveBeenCalledTimes(1);
+
+    // User clicks Live mid-run -> Pinned on frame 2
+    controller.toggleLive();
+    expect(controller.getScrubMode()).toBe('Pinned');
+    expect(onTelemetry).toHaveBeenLastCalledWith(
+      expect.objectContaining({ currentFrameIndex: 2, scrubMode: 'Pinned' }),
+    );
+
+    // Run completes at frame 9 (totalEvents = 10) -> pinned frame 2 is preserved!
+    worker.emit({
+      type: 'runComplete',
+      runId: runReq.runId,
+      totalEvents: 10,
+      elapsedMs: 200,
+      eventMeta: makeStubMeta(9, 'Pour Fill'),
+      frame: makeStubFrame(9, 1),
+    });
+    expect(onFrame).toHaveBeenCalledTimes(1);
+    expect(onTelemetry).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: 'Finished',
+        totalEvents: 10,
+        currentFrameIndex: 2,
+        scrubMode: 'Pinned',
+      }),
+    );
+
+    // Clicking Live while Pinned in Finished requests final frame 9 with knownPourRevision = 0
+    controller.toggleLive();
+    expect(controller.getScrubMode()).toBe('FollowLive');
+    expect(worker.posted.at(-1)).toEqual({
+      type: 'getFrame',
+      runId: runReq.runId,
+      frameIndex: 9,
+      knownPourRevision: 0,
+    });
+
+    controller.dispose();
+  });
 });

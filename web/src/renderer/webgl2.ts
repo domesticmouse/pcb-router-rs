@@ -1,3 +1,4 @@
+import { isLayerVisible, isMultiLayerPadVisible } from '../state/visibility.ts';
 import {
   BLIT_FRAGMENT_SHADER,
   BLIT_VERTEX_SHADER,
@@ -514,8 +515,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
       for (const bucket of scene.multiLayerPads) {
         if (bucket.count === 0) continue;
-        const anyVisible = bucket.layerIds.some((id) => this.isLayerVisible(id));
-        if (!anyVisible) continue;
+        if (!isMultiLayerPadVisible(vis, bucket.layerIds)) continue;
         this.drawSdfRange(
           res.staticSdfVao,
           bucket,
@@ -603,7 +603,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
   }
 
   private isLayerVisible(layerId: number): boolean {
-    return this.visibility.layers[layerId] ?? true;
+    return isLayerVisible(this.visibility, layerId);
   }
 
   private initGlResources(): void {

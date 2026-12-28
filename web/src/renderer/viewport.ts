@@ -1,22 +1,11 @@
 import { Camera } from './camera.ts';
 import type { BoardRenderer, RectNm } from './types.ts';
 
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
-    return false;
-  }
-  const tag = target.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-    return true;
-  }
-  return target.isContentEditable;
-}
-
 /**
  * Imperative canvas interaction controller outside Svelte reactive proxies.
  *
  * Handles left/middle-drag pan, scroll-wheel and trackpad-pinch cursor-anchored zoom,
- * `ResizeObserver` HiDPI resizing, `Fit (F)`, and dirty-flagged `requestAnimationFrame` renders.
+ * `ResizeObserver` HiDPI resizing, `fitBoard()`, and dirty-flagged `requestAnimationFrame` renders.
  */
 export class ViewportController {
   private readonly canvas: HTMLCanvasElement;
@@ -40,7 +29,6 @@ export class ViewportController {
   private readonly onPointerMove: (e: PointerEvent) => void;
   private readonly onPointerUp: (e: PointerEvent) => void;
   private readonly onWheel: (e: WheelEvent) => void;
-  private readonly onKeyDown: (e: KeyboardEvent) => void;
 
   constructor(canvas: HTMLCanvasElement, renderer: BoardRenderer) {
     this.canvas = canvas;
@@ -98,21 +86,11 @@ export class ViewportController {
       this.requestRender();
     };
 
-    this.onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
-      if (isEditableElement(e.target)) return;
-      if (e.key === 'f' || e.key === 'F') {
-        e.preventDefault();
-        this.fitBoard();
-      }
-    };
-
     canvas.addEventListener('pointerdown', this.onPointerDown);
     canvas.addEventListener('pointermove', this.onPointerMove);
     canvas.addEventListener('pointerup', this.onPointerUp);
     canvas.addEventListener('pointercancel', this.onPointerUp);
     canvas.addEventListener('wheel', this.onWheel, { passive: false });
-    window.addEventListener('keydown', this.onKeyDown);
 
     this.resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -175,7 +153,6 @@ export class ViewportController {
     this.canvas.removeEventListener('pointerup', this.onPointerUp);
     this.canvas.removeEventListener('pointercancel', this.onPointerUp);
     this.canvas.removeEventListener('wheel', this.onWheel);
-    window.removeEventListener('keydown', this.onKeyDown);
   }
 
   private handleResize(width: number, height: number): void {

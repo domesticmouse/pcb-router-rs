@@ -2,10 +2,20 @@
   import wasmAssetUrl from './wasm-pkg/pcb_wasm_bg.wasm?url';
   import BoardCanvas from './components/BoardCanvas.svelte';
   import ErrorBanner from './components/ErrorBanner.svelte';
+  import LayerSidebar from './components/LayerSidebar.svelte';
+  import TimelineBar from './components/TimelineBar.svelte';
   import Toolbar from './components/Toolbar.svelte';
-  import { createDefaultVisibility } from './renderer/types.ts';
+  import type { LayerVisibility } from './renderer/types.ts';
   import { ViewportController } from './renderer/viewport.ts';
   import { WebGL2BoardRenderer, WebGL2UnavailableError } from './renderer/webgl2.ts';
+  import { dispatchGlobalShortcut } from './state/shortcuts.ts';
+  import {
+    createVisibility,
+    toggleLayer,
+    toggleLayerByIndex,
+    toggleOverlay,
+    type OverlayKey,
+  } from './state/visibility.ts';
   import { WorkbenchState } from './state/workbench.svelte.ts';
   import {
     WorkerController,
@@ -19,8 +29,17 @@
   let canvasEl: HTMLCanvasElement | undefined = $state(undefined);
 
   // Imperative handles live strictly outside Svelte reactive proxies.
+  let rendererRef: WebGL2BoardRenderer | null = null;
   let viewportRef: ViewportController | null = null;
   let workerRef: WorkerController | null = null;
+  let currentVisibility: LayerVisibility = createVisibility([]);
+
+  function applyVisibility(next: LayerVisibility): void {
+    currentVisibility = next;
+    workbench.visibility = next;
+    rendererRef?.setVisibility(next);
+    viewportRef?.requestRender();
+  }
 
   function handleSelectFixture(fixtureId: string): void {
     if (fixtureId === workbench.selectedFixtureId) return;
@@ -64,6 +83,60 @@
     workbench.clearError();
   }
 
+  function handleToggleLayer(layerId: number): void {
+    applyVisibility(toggleLayer(currentVisibility, layerId));
+  }
+
+  function handleToggleLayerByIndex(index: number): void {
+    const next = toggleLayerByIndex(currentVisibility, workbench.layers, index);
+    if (next !== currentVisibility) {
+      applyVisibility(next);
+    }
+  }
+
+  function handleToggleOverlay(key: OverlayKey): void {
+    applyVisibility(toggleOverlay(currentVisibility, key));
+  }
+
+  function handleStepTimeline(delta: -1 | 1): void {
+    if (workbench.status !== 'Finished' || workbench.totalEvents <= 0) return;
+    const nextIndex = Math.max(
+      0,
+      Math.min(workbench.totalEvents - 1, workbench.currentFrameIndex + delta),
+    );
+    if (nextIndex === workbench.currentFrameIndex) return;
+    workerRef?.requestFrame(nextIndex);
+  }
+
+  function handleScrubFrame(frameIndex: number): void {
+    workerRef?.requestFrame(frameIndex);
+  }
+
+  function handleToggleLive(): void {
+    workerRef?.toggleLive();
+  }
+
+  $effect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      dispatchGlobalShortcut(event, {
+        canStepTimeline: () =>
+          workbench.mode !== 'reference' &&
+          workbench.status === 'Finished' &&
+          workbench.totalEvents > 0,
+        hasError: () => workbench.errorMessage !== null,
+        onFit: handleFit,
+        onStepTimeline: handleStepTimeline,
+        onToggleLayer: handleToggleLayerByIndex,
+        onDismissError: handleDismissError,
+      });
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  });
+
   $effect(() => {
     const canvas = canvasEl;
     if (!canvas) return;
@@ -81,6 +154,7 @@
       workbench.status = 'Error';
       return;
     }
+    rendererRef = renderer;
 
     const viewport = new ViewportController(canvas, renderer);
     viewportRef = viewport;
@@ -91,8 +165,14 @@
       callbacks: {
         onBoardLoaded(scene, { refitCamera }) {
           workbench.boardLoaded = true;
+          workbench.layers = [...scene.layers];
           if (refitCamera) {
-            renderer.setVisibility(createDefaultVisibility(scene.layers));
+            const nextVis = createVisibility(scene.layers);
+            currentVisibility = nextVis;
+            workbench.visibility = nextVis;
+            renderer.setVisibility(nextVis);
+          } else {
+            renderer.setVisibility(currentVisibility);
           }
           renderer.setStaticBoard(scene);
           if (refitCamera) {
@@ -142,6 +222,7 @@
 
     return () => {
       abort.abort();
+      rendererRef = null;
       viewportRef = null;
       workerRef = null;
       workerController.dispose();
@@ -172,8 +253,27 @@
   <ErrorBanner message={workbench.errorMessage} onDismiss={handleDismissError} />
 
   <div class="workspace-row">
+    <LayerSidebar
+      layers={workbench.layers}
+      visibility={workbench.visibility}
+      disabled={!workbench.boardLoaded || workbench.webglUnavailableReason !== null}
+      onToggleLayer={handleToggleLayer}
+      onToggleOverlay={handleToggleOverlay}
+    />
     <BoardCanvas webglUnavailableReason={workbench.webglUnavailableReason} bind:canvasEl />
   </div>
+
+  <TimelineBar
+    mode={workbench.mode}
+    status={workbench.status}
+    scrubMode={workbench.scrubMode}
+    currentFrameIndex={workbench.currentFrameIndex}
+    totalEvents={workbench.totalEvents}
+    eventMeta={workbench.eventMeta}
+    onStep={handleStepTimeline}
+    onScrub={handleScrubFrame}
+    onToggleLive={handleToggleLive}
+  />
 </div>
 
 <style>
