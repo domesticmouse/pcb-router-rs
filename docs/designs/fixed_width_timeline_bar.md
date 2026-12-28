@@ -1,14 +1,14 @@
 # Fixed-Width Timeline Bar in GPUI Kit App
 
 *   **Author:** Brett Morgan
-*   **Status:** Proposed
+*   **Status:** Implemented
 *   **Date:** 2026-12-28
 
 --------------------------------------------------------------------------------
 
 ## Overview
 
-The GPUI Kit desktop viewer (`crates/pcb-ui`) renders a full-width `44px` bottom timeline bar (spanning below the `220px` left layer sidebar) during routed modes (`GridRouter` and `ShapeRouter`) to scrub and step through recorded routing events. Today, the controls placed to the right of the `flex_1` scrub slider expand and contract as event labels, frame counts, and the `Live` toggle text change. That width drift continuously resizes the slider track while the user drags or steps through frames.
+The GPUI Kit desktop viewer ([`crates/pcb-ui`](../../crates/pcb-ui/src/app.rs)) renders a full-width `44px` bottom timeline bar (spanning below the `220px` left layer sidebar) during routed modes (`GridRouter` and `ShapeRouter`) to scrub and step through recorded routing events. Previously, the controls placed to the right of the `flex_1` scrub slider expanded and contracted as event labels, frame counts, and the `Live` toggle text changed, continuously resizing the slider track while the user dragged or stepped through frames.
 
 This design locks the width of every variable-content sibling in the timeline bar and adds a hover tooltip on the event label so the scrub slider keeps fixed pixel endpoints during live runs, stepping, and scrubbing without losing access to the full event description.
 

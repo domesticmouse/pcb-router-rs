@@ -12,7 +12,7 @@ Optional EMI and return-path **Stitching Via** policies — **Return-Path Vias**
 
 ## Consequences
 
-- Execution order is fixed as **(1) Baseline connectivity & large-island stitching → (2) Return-Path Vias → (3) Board-edge Via Fence → (4) Periodic stitching grid → (5) Final `pcb-pour` pass**, with every pass deduplicating against all already-placed same-net vias and **Through-Hole Pads (THT)** and skipping blocked sites without ripping up tracks or relaxing DRC.
+- Execution order ([`crates/pcb-pour/src/config.rs`](../../crates/pcb-pour/src/config.rs), [`emi.rs`](../../crates/pcb-pour/src/emi.rs), [`pipeline.rs`](../../crates/pcb-pour/src/pipeline.rs)) is fixed as **(1) Baseline connectivity & large-island stitching → (2) Return-Path Vias → (3) Board-edge Via Fence → (4) Periodic stitching grid → (5) Final `pcb-pour` pass**, with every pass deduplicating against all already-placed same-net vias and **Through-Hole Pads (THT)** and skipping blocked sites without ripping up tracks or relaxing DRC.
 - All EMI vias reuse ADR-0008's legal placement polygon and **Routing Target** via dimensions, with an optional `extra_clearance_nm` safety margin (default `0`) and optional deterministic `max_vias: Option<usize>` budget caps (default `None`).
 - Concrete defaults:
   - **Return-Path Vias** (`ReturnPathStitchConfig`): `2.0 mm` (`2_000_000 nm`) max **Centerline Distance**; `1` closest-legal companion via per unsatisfied qualifying signal via in deterministic `(x, y, net_id)` order, with greedy cluster sharing across nearby signal vias.
