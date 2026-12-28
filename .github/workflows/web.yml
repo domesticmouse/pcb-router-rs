@@ -115,6 +115,37 @@ jobs:
           test ! -e web/dist/fixtures/README.md
           test ! -e web/dist/fixtures/manifest.json
 
+      - name: Read Playwright version from pnpm-lock.yaml
+        id: playwright-version
+        run: |
+          version=$(node -e "const fs = require('node:fs'); const lock = fs.readFileSync('web/pnpm-lock.yaml', 'utf8'); const m = lock.match(/'@playwright\/test@([^']+)'/); if (!m) { console.error('Unable to locate @playwright/test version in web/pnpm-lock.yaml'); process.exit(1); } console.log(m[1]);")
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium system dependencies
+        run: pnpm --dir web exec playwright install-deps chromium
+
+      - name: Install Playwright Chromium browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: pnpm --dir web exec playwright install chromium
+
+      - name: Run Playwright WebGL2 E2E smoke suite
+        run: pnpm --dir web run test:e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-e2e-artifacts
+          path: web/test-results
+          if-no-files-found: ignore
+
       - name: Report bundle sizes
         run: |
           {

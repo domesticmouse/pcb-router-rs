@@ -6,7 +6,7 @@ import svelteConfig from './svelte.config.js';
 
 export default ts.config(
   {
-    ignores: ['dist/', 'node_modules/', 'src/wasm-pkg/'],
+    ignores: ['dist/', 'node_modules/', 'src/wasm-pkg/', 'test-results/', 'playwright-report/'],
   },
   js.configs.recommended,
   ...ts.configs.recommended,
@@ -20,7 +20,15 @@ export default ts.config(
     },
   },
   {
-    files: ['scripts/**/*.mjs', 'vite.config.ts', 'eslint.config.js', 'svelte.config.js'],
+    files: [
+      'scripts/**/*.mjs',
+      'e2e/**/*.mjs',
+      'e2e/**/*.ts',
+      'playwright.config.ts',
+      'vite.config.ts',
+      'eslint.config.js',
+      'svelte.config.js',
+    ],
     languageOptions: {
       globals: {
         ...globals.node,

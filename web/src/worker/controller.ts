@@ -87,7 +87,7 @@ const DEFAULT_FIXTURE_ID = 'kick_drum';
 export async function fetchFixtureIndex(
   baseUri: string = document.baseURI,
   signal?: AbortSignal,
-  fetchFn: typeof fetch = globalThis.fetch,
+  fetchFn: typeof fetch = (input, init) => globalThis.fetch(input, init),
 ): Promise<FixtureIndexEntry[]> {
   const url = new URL('fixtures/index.json', baseUri);
   const res = await fetchFn(url, { signal });
@@ -181,7 +181,7 @@ export class WorkerController {
     this.createWorker =
       options.createWorker ??
       (() => new Worker(new URL('./router.worker.ts', import.meta.url), { type: 'module' }));
-    this.fetchFn = options.fetchFn ?? globalThis.fetch;
+    this.fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.now = options.now ?? (() => performance.now());
     this.setIntervalFn = options.setIntervalFn ?? ((fn, ms) => globalThis.setInterval(fn, ms));
     this.clearIntervalFn = options.clearIntervalFn ?? ((id) => globalThis.clearInterval(id));
