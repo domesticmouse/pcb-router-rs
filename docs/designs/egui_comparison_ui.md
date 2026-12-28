@@ -104,6 +104,7 @@ Excluded Sibling GUI Crate (macos-latest CI in ui-egui.yml; own Cargo.lock)
 ```
 
 Because excluded crates cannot inherit `[workspace.lints]` or root `[profile.*]`, `crates/pcb-ui-egui/Cargo.toml` duplicates:
+
 *   `[lints.rust] unsafe_code = "forbid"` and all 11 `[lints.clippy]` rules from root [`Cargo.toml`](../../Cargo.toml).
 *   `[profile.dev]` (`debug = "limited"`, `split-debuginfo = "unpacked"`) and `[profile.dev.package."*"] opt-level = 3` from [`crates/pcb-ui/Cargo.toml`](../../crates/pcb-ui/Cargo.toml) so `wgpu`, `earcutr`, `i_overlay`, and routing dependencies run at full speed during local `cargo run` evaluation.
 
@@ -120,31 +121,31 @@ To match [`crates/pcb-ui/src/canvas.rs`](../../crates/pcb-ui/src/canvas.rs)'s vi
 
 ```text
 Board + Memoized FrameSnapshot (Arc<FrameSnapshot> cached per (run_id, frame_index))
-        │
-        ▼  rebuilt only on fixture load / run_id / pour_revision
-┌──────────────────────────────────────────────────────────────────────┐
-│ Tier 1 — World-Space Cache (src/scene.rs, zero egui deps, i64/f64)   │
-│  • StaticBoardCache: outline, cutouts, keepouts (with earcutr tris   │
-│    for concave fills), pads, layer_order                             │
-│  • PourMeshCache: earcutr triangles + WorldAabb per (run, rev, zone) │
-│  • Camera: f64 pan subtraction (+Y up nm -> +Y down screen px)       │
-└───────────────────────────────┬──────────────────────────────────────┘
-                                │ on paint: WorldAabb cull + f64->f32 projection
-                                ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│ Z-Ordered Painter Submission (src/canvas.rs)                         │
-│  1. #0f172a backdrop + #0d2219 substrate fill + #facc15 outline/cuts │
-│  2. Translucent 0x40 copper pours (egui::Shape::Mesh from Tier 1)    │
-│  3. Keepout fills (0x38, earcutr mesh for concave) + 1.0 px strokes  │
-│  4. Bottom-to-top feathered copper tracks (0xe6, min 1.0 px width)   │
-│  5. Pads (0xeb; SMD in layer color, THT #d4a017, drills #0f172a)     │
-│  6. Vias (#e2e8f0 outer ring, #0f172a drill)                         │
-└──────────────────────────────────────────────────────────────────────┘
+        |
+        v  rebuilt only on fixture load / run_id / pour_revision
++----------------------------------------------------------------------+
+| Tier 1 — World-Space Cache (src/scene.rs, zero egui deps, i64/f64)   |
+|  • StaticBoardCache: outline, cutouts, keepouts (with earcutr tris   |
+|    for concave fills), pads, layer_order                             |
+|  • PourMeshCache: earcutr triangles + WorldAabb per (run, rev, zone) |
+|  • Camera: f64 pan subtraction (+Y up nm -> +Y down screen px)       |
++-------------------------------+--------------------------------------+
+                                | on paint: WorldAabb cull + f64->f32 projection
+                                v
++----------------------------------------------------------------------+
+| Z-Ordered Painter Submission (src/canvas.rs)                         |
+|  1. #0f172a backdrop + #0d2219 substrate fill + #facc15 outline/cuts |
+|  2. Translucent 0x40 copper pours (egui::Shape::Mesh from Tier 1)    |
+|  3. Keepout fills (0x38, earcutr mesh for concave) + 1.0 px strokes  |
+|  4. Bottom-to-top feathered copper tracks (0xe6, min 1.0 px width)   |
+|  5. Pads (0xeb; SMD in layer color, THT #d4a017, drills #0f172a)     |
+|  6. Vias (#e2e8f0 outer ring, #0f172a drill)                         |
++----------------------------------------------------------------------+
 ```
 
 *   **Snapshot memoization:** `EguiPcbViewerApp` caches `(run_id, frame_index, Arc<FrameSnapshot>)` so pan, zoom, hover, and `4 Hz` elapsed-time repaints never re-lock `TimelineStore` or reconstruct `FrameSnapshot`.
 *   **Draw order and anti-aliasing parity:** Tracks, pads, vias, and strokes render as feathered `egui::Shape` primitives (preserving CPU alpha-feathering without hardware MSAA font blur), while translucent `0x40` pours and concave outline/cutout/keepout fills render via `egui::Shape::Mesh(Arc<egui::epaint::Mesh>)` projected directly from Tier 1 `earcutr` triangles in exact z-order matching [`crates/pcb-ui/src/canvas.rs`](../../crates/pcb-ui/src/canvas.rs).
-*   **Measured escalation path:** If hands-on profiling on `combined_unit` breaches `16 ms/frame`, pre-tessellating feathered shapes into independently keyed `Arc<egui::epaint::Mesh>` buckets (and optionally overscan `Mesh::translate`) is documented in `## Future Improvements` rather than built speculatively in v1.
+*   **Measured escalation path:** If hands-on profiling on `combined_unit` breaches `16 ms/frame`, pre-tessellating feathered shapes into independently keyed `Arc<egui::epaint::Mesh>` buckets (and optionally overscan `Mesh::translate`) is documented in [Future Improvements](#future-improvements) rather than built speculatively in v1.
 
 ### 4. Push Wakeups (`0 Hz` Idle) and Single-Owner `<= 200 ms` Shutdown (`src/platform.rs`)
 
@@ -205,15 +206,15 @@ Board + Memoized FrameSnapshot (Arc<FrameSnapshot> cached per (run_id, frame_ind
     4.  `cargo test --manifest-path crates/pcb-ui-egui/Cargo.toml -- --nocapture` (covering `state`, `platform`, `scene`, `wgpu::Backends::METAL`, and headless `egui::Context` smoke + `0 Hz` idle quiescence tests).
 *   **Rollback vs. Cutover:**
     *   *If `gpui-kit` wins:* delete `crates/pcb-ui-egui/` and `.github/workflows/ui-egui.yml`, and remove `"crates/pcb-ui-egui"` from root [`Cargo.toml`](../../Cargo.toml).
-    *   *If `eframe`/`egui` wins:* in one PR, delete `crates/pcb-ui/`, rename `crates/pcb-ui-egui/` to `crates/pcb-ui/` (updating package name, worker thread name, and `Cargo.lock`), replace `.github/workflows/ui.yml` with the `egui` job and full core-crate `paths:` triggers (removing `.github/workflows/ui-egui.yml`), and update [`README.md`](../../README.md), [`crates/README.md`](../../crates/README.md), and [`docs/adr/0013-workspace-dependency-policy.md`](../adr/0013-workspace-dependency-policy.md).
+    *   *If `eframe`/`egui` wins:* in one PR, delete `crates/pcb-ui/`, rename `crates/pcb-ui-egui/` to `crates/pcb-ui/` (updating package name, worker thread name, window title `"PCB Router Viewer (egui)"` -> `"PCB Router Viewer"`, and `Cargo.lock`), remove `"crates/pcb-ui-egui"` from root [`Cargo.toml`](../../Cargo.toml), replace `.github/workflows/ui.yml` with the `egui` job and full core-crate `paths:` triggers (removing `.github/workflows/ui-egui.yml`), and update [`README.md`](../../README.md), [`crates/README.md`](../../crates/README.md), and [`docs/adr/0013-workspace-dependency-policy.md`](../adr/0013-workspace-dependency-policy.md).
 
 ## Risks & Mitigations
 
 *   **Phase 0 `wgpu` Metal SPDX blocker (`glow` fallback breaks Metal parity):** If `wgpu`'s Metal-only transitive graph pulls an unavoidable forbidden license, falling back to deprecated OpenGL (`glow`) would break Metal-vs-Metal parity with `gpui-kit`. *Mitigation:* Run `cargo deny check licenses` in Phase 0 before writing UI code; treat `glow` strictly as a Phase 0-only contingency (explicitly noting the backend asymmetry) or stop the experiment immediately.
-*   **Dense-board frame budget (`> 16 ms/frame` on `combined_unit` or larger boards):** Tier 1 re-projects visible primitives on every camera and chrome-repaint frame. *Mitigation:* Verify `combined_unit` (312 nets, 564 footprints, 4 layers) manually in `--release`; if active pan/zoom or pinned chrome ticks breach `16 ms`, escalate to pre-tessellated `Arc<egui::epaint::Mesh>` caching (documented in `## Future Improvements`) rather than building it speculatively in v1.
+*   **Dense-board frame budget (`> 16 ms/frame` on `combined_unit` or larger boards):** Tier 1 re-projects visible primitives on every camera and chrome-repaint frame. *Mitigation:* Verify `combined_unit` (312 nets, 564 footprints, 4 layers) manually in `--release`; if active pan/zoom or pinned chrome ticks breach `16 ms`, escalate to pre-tessellated `Arc<egui::epaint::Mesh>` caching (documented in [Future Improvements](#future-improvements)) rather than building it speculatively in v1.
 *   **Transitive `unsafe` FFI and vendored font provenance:** `eframe`/`wgpu`/`winit`/`objc2` introduce transitive FFI `unsafe` code, and vendoring wrong font releases could introduce `OFL-1.1`. *Mitigation:* Enforce `unsafe_code = "forbid"` in `crates/pcb-ui-egui`, pin exact `Apache-2.0` upstream font releases with verbatim `LICENSE` files, and keep the crate isolated from root [`Cargo.toml`](../../Cargo.toml).
 *   **Code drift between duplicated `crates/pcb-ui` and `crates/pcb-ui-egui`:** Copying `state.rs`, `platform.rs`, and world-space `scene.rs` creates drift risk if both crates remain long-term. *Mitigation:* Time-box the toolkit evaluation and freeze `crates/pcb-ui` features until one crate is deleted; note that core-crate API changes on `main` will not automatically trigger `ui-egui.yml` during the evaluation.
-*   **Narrow-window timeline clipping (`< 756 px`):** Fixed-width timeline slots (`552 px` right-hand controls + `56 px` step buttons + `120 px` min slider + spacing) clip below `~756 px`, matching [`docs/designs/fixed_width_timeline_bar.md`](fixed_width_timeline_bar.md). *Mitigation:* Treat `1280×820` as the evaluation baseline without designing a speculative narrow-window layout.
+*   **Narrow-window timeline clipping (`< 756 px`):** Fixed-width timeline slots (`496 px` right-hand controls + `56 px` step buttons + `120 px` min slider + `84 px` padding/gaps = `756 px`) clip below `~756 px`, matching [`docs/designs/fixed_width_timeline_bar.md`](fixed_width_timeline_bar.md). *Mitigation:* Treat `1280×820` as the evaluation baseline without designing a speculative narrow-window layout.
 *   **Cold `macos-latest` CI latency:** First-run `wgpu` compilation on `macos-latest` adds several minutes of CI wall-clock time. *Mitigation:* Isolate `Swatinem/rust-cache@v2` to `crates/pcb-ui-egui`, path-scope `ui-egui.yml`, and keep it out of branch protection.
 
 ## Alternatives Considered
@@ -322,7 +323,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
 *   **Type / Scope:** Self-contained `cargo-deny` license configuration (Phase 0 gate + CI step).
 *   **Rationale:** Enforce [`docs/adr/0013-workspace-dependency-policy.md`](../adr/0013-workspace-dependency-policy.md)'s 10-license SPDX allowlist across the transitive dependency graph using standard `cargo-deny` (handling compound `OR`/`AND`/`WITH`/parentheses and legacy `/` expressions) with zero files outside `crates/pcb-ui-egui/`.
 *   **Proposed Changes:**
-    *   Configure `[licenses]` with `allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unlicense", "CC0-1.0", "Apache-2.0 WITH LLVM-exception"]` and `unused-allowed-license = "allow"`.
+    *   Configure `[licenses]` with `version = 2`, `allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unlicense", "CC0-1.0", "Apache-2.0 WITH LLVM-exception"]`, and `unused-allowed-license = "allow"`.
     *   Reject all unlisted licenses (`OFL-1.1`, `Ubuntu-font-1.0`, `MPL-2.0`, `BSL-1.0`) and unlicensed (`license = null`) third-party crates by default.
 
 #### 3. `crates/pcb-ui-egui/Cargo.toml`, `crates/pcb-ui-egui/Cargo.lock`, and Phase 0 stub `crates/pcb-ui-egui/src/main.rs` (Create)
@@ -331,7 +332,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
 *   **Rationale:** Pin exact `crates.io` `eframe`/`egui`/`wgpu` versions with minimal ADR-0013-clean features, explicit macOS `wgpu` Metal activation, and full lint/dev-profile parity with [`crates/pcb-ui/Cargo.toml`](../../crates/pcb-ui/Cargo.toml). A minimal stub `src/main.rs` (`fn main() {}`) makes Phase 0 `cargo metadata`/`cargo tree`/`cargo deny` and Phase 1 `cargo test` buildable before Item 10 replaces it.
 *   **Proposed Changes:**
     *   Declare `[package]` `name = "pcb-ui-egui"`, `version = "0.1.0"`, `edition = "2024"`, `license = "Apache-2.0"`, `publish = false`.
-    *   Dependencies: `eframe = { version = "0.38.1", default-features = false, features = ["wgpu"] }`, `egui = { version = "0.38.1", default-features = false }`, `earcutr = "0.4"`, and path dependencies on `pcb-core`, `pcb-harness`, `pcb-pour`, `pcb-router-grid`, `pcb-router-shape`, `pcb-svg`, `pcb-trace` (plus `tempfile = "3"` under `[dev-dependencies]`). Omit `clipboard`, `default_fonts`, and `persistence`.
+    *   Dependencies: `eframe = { version = "0.38.1", default-features = false, features = ["wgpu_no_default_features"] }`, `egui = { version = "0.38.1", default-features = false }`, `earcutr = "0.4"`, and path dependencies on `pcb-core`, `pcb-harness`, `pcb-pour`, `pcb-router-grid`, `pcb-router-shape`, `pcb-svg`, `pcb-trace` (plus `tempfile = "3"` under `[dev-dependencies]`). Omit `clipboard`, `default_fonts`, and `persistence`.
     *   Target-gated `[target.'cfg(target_os = "macos")'.dependencies]`: `wgpu = { version = "30", default-features = false, features = ["metal"] }`.
     *   Duplicate `[lints.rust]` (`unsafe_code = "forbid"`), all 11 `[lints.clippy]` rules from root [`Cargo.toml`](../../Cargo.toml), and `[profile.dev]` (`debug = "limited"`, `split-debuginfo = "unpacked"`) + `[profile.dev.package."*"] opt-level = 3` from [`crates/pcb-ui/Cargo.toml`](../../crates/pcb-ui/Cargo.toml).
     *   Create stub `crates/pcb-ui-egui/src/main.rs` (`fn main() {}`).
@@ -355,7 +356,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
 #### 6. `crates/pcb-ui-egui/src/platform.rs` (Create)
 
 *   **Type / Scope:** Headless fixture loader and persistent background routing worker (`std` + workspace crates only; zero `egui` deps) and unit tests.
-*   **Rationale:** Preserve 1-slot mailbox coalescing, `PourPipeline` wrapping, worker pour deduplication (skipping redundant pour snapshots when `pour_revision` is unchanged), `catch_unwind` panic capture, and `PCB_FIXTURES_DIR` support (defaulting to `pcb_harness::default_fixtures_dir()`, workspace `fixtures/kicad`) while adding push wakeups and idempotent `<= 200 ms` shutdown.
+*   **Rationale:** Preserve 1-slot mailbox coalescing, `PourPipeline` wrapping, worker pour deduplication (deduplicating unchanged `FilledZone` `Arc`s against `last_pours` on the worker thread before calling `TimelineStore::push_deduped_pours`), `catch_unwind` panic capture, and `PCB_FIXTURES_DIR` support (defaulting to `pcb_harness::default_fixtures_dir()`, workspace `fixtures/kicad`) while adding push wakeups and idempotent `<= 200 ms` shutdown.
 *   **Proposed Changes:**
     *   Copy [`crates/pcb-ui/src/platform.rs`](../../crates/pcb-ui/src/platform.rs) and its unit tests (renaming worker thread to `"pcb-ui-egui-worker"`).
     *   Add `pub fn with_on_update(on_update: Arc<dyn Fn() + Send + Sync>) -> Self` alongside `RunController::new()`, storing `on_update: Option<Arc<dyn Fn() + Send + Sync>>` (no `repaint_pending` coalescer in `platform.rs`; `egui::Context::request_repaint()` is already thread-safe and internally coalesced).
@@ -363,7 +364,6 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
     *   Add `shutdown_attempted: AtomicBool` to `RunController` so `shutdown(timeout) -> bool` waits at most once across `on_exit` and `Drop`, and on subsequent calls returns the current `guard.worker_exited` flag immediately without waiting.
     *   Include an error message naming `PCB_FIXTURES_DIR` when fixture discovery fails.
     *   Add unit tests verifying: (a) `on_update` fires on events and terminal status transitions, and (b) a second `shutdown(200ms)` after an initial timeout returns immediately (`< 10 ms`) with the current `worker_exited` boolean.
-    *   **Phase 1 checkpoint:** Add `mod platform; mod scene; mod state;` to stub `src/main.rs` after Item 7 and confirm `cargo test --manifest-path crates/pcb-ui-egui/Cargo.toml` passes.
 
 #### 7. `crates/pcb-ui-egui/src/scene.rs` (Create)
 
@@ -373,13 +373,14 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
     *   Extract `WorldAabb`, `Camera` (keeping `pub fn world_to_local_px(&self, wx_nm: f64, wy_nm: f64) -> (f64, f64)` verbatim alongside `local_px_to_world`, `zoom_at_local_px`, `pan_by_px`, `fit_board`, `visible_world_aabb`), `parse_hex_rgb`, `StaticBoardCache`, `PourMeshCache`, `track_aabb`, and `via_aabb` from [`crates/pcb-ui/src/canvas.rs`](../../crates/pcb-ui/src/canvas.rs) together with all existing geometry/camera/triangulation unit tests.
     *   Promote extracted internals needed by `src/canvas.rs` (`StaticBoardCache` fields, `layer_color_rgb`, `CachedPad` and `is_visible`, `CachedKeepout`, `CachedKeepoutGeom`, `CachedPourPoly`, `CachedZoneMesh`, `PourMeshCache::get_or_build`, `track_aabb`, `via_aabb`) to `pub(crate)`.
     *   Pre-triangulate concave `board.outline_polygon`, `board.cutouts`, and `CachedKeepoutGeom::Polygon` via `earcutr` inside `StaticBoardCache` so `canvas.rs` can render concave fills as `egui::Shape::Mesh` without using `convex_polygon`.
+    *   **Phase 1 checkpoint:** Add `mod platform; mod scene; mod state;` to stub `src/main.rs` and confirm `cargo test --manifest-path crates/pcb-ui-egui/Cargo.toml` passes.
 
 #### 8. `crates/pcb-ui-egui/src/canvas.rs` (Create)
 
 *   **Type / Scope:** Tier 1 screen-space `egui` canvas renderer, macOS gesture handler, and unit tests.
 *   **Rationale:** Deliver anti-aliased PCB rendering within `16 ms/frame` on `combined_unit` with exact z-order and macOS pan/zoom gesture parity to [`crates/pcb-ui/src/canvas.rs`](../../crates/pcb-ui/src/canvas.rs).
 *   **Proposed Changes:**
-    *   Define `BoardCanvasState` (holding `Camera`, `PourMeshCache`, and `pending_fit: bool`) and `pub(crate) struct CanvasFrame<'a> { pub run_id: u64, pub frame_index: usize, pub static_cache: &'a StaticBoardCache, pub snapshot: &'a FrameSnapshot }`.
+    *   Define `BoardCanvasState` (holding `Camera`, `PourMeshCache`, and `pending_fit: bool`) and `pub(crate) struct CanvasFrame<'a> { pub run_id: u64, pub static_cache: &'a StaticBoardCache, pub snapshot: &'a FrameSnapshot }`.
     *   Add local projection helper `world_to_screen_pos(camera: &Camera, rect: egui::Rect, wx_nm: f64, wy_nm: f64) -> egui::Pos2` wrapping `Camera::world_to_local_px`.
     *   Implement `show_canvas(&mut self, ui: &mut egui::Ui, frame: Option<CanvasFrame<'_>>, vis: &LayerVisibility)`:
         *   Allocate full `CentralPanel` rect with `Sense::click_and_drag()` and clip painter to `canvas_rect`.
@@ -393,7 +394,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
 *   **Rationale:** Implement full UI parity using stock `TopBottomPanel`, `SidePanel`, and `CentralPanel` with a lightweight headless smoke/quiescence test seam and no test-only production telemetry fields.
 *   **Proposed Changes:**
     *   Implement `pub(crate) fn install_fonts(ctx: &egui::Context)` inline in `src/app.rs` using `egui::FontDefinitions::empty()` + `include_bytes!("../assets/fonts/Roboto-Regular.ttf")` (`FontFamily::Proportional`, plus secondary fallback in `FontFamily::Monospace`) and `include_bytes!("../assets/fonts/DroidSansMono.ttf")` (`FontFamily::Monospace`).
-    *   Define `EguiPcbViewerApp` owning `RunController` (sole owner), fixture list, `selected_fixture_id`, `board`, `reference` (`RoutingSolution` from fixture load), `static_cache: Option<StaticBoardCache>`, `static_store` (`Arc<RwLock<TimelineStore>>` holding the 1-frame `KiCadReference` snapshot), `memoized_frame: Option<(u64, usize, Arc<FrameSnapshot>)>`, `EngineMode`, `LayerVisibility`, `ScrubMode`, `active_run`, `error_banner`, and `BoardCanvasState`.
+    *   Define `EguiPcbViewerApp` owning `RunController` (sole owner), fixture list, `selected_fixture_id`, `board`, `reference` (`RoutingSolution` from fixture load), `static_cache: Option<StaticBoardCache>`, `static_store: Option<(u64, Arc<RwLock<TimelineStore>>)>` (holding the 1-frame `KiCadReference` snapshot and static `run_id`), `memoized_frame: Option<(u64, usize, Arc<FrameSnapshot>)>`, `EngineMode`, `LayerVisibility`, `ScrubMode`, `active_run`, `error_banner`, and `BoardCanvasState`.
     *   Implement `pub fn render_ui(&mut self, ctx: &egui::Context)`:
         *   Poll active-run state transitions (attaching terminal errors to `error_banner`), refresh `memoized_frame` only when `(run_id, frame_index)` changes, and schedule `ctx.request_repaint_after(Duration::from_millis(250))` strictly while `status.is_active()` (zero requests when idle).
         *   Dispatch global shortcuts (`F`, `Left`/`Right`, `1`–`9`) when `!ctx.wants_keyboard_input()`, no `ComboBox` popup is open, and `!modifiers.command && !modifiers.ctrl`; call `slider_response.surrender_focus()` on `clicked() || drag_stopped()` so `Left`/`Right` never double-step.
@@ -429,7 +430,7 @@ Implementation proceeds in order: **Phase 0 Dependency & License Gate** (Items 1
 *   **Proposed Changes:**
     *   Trigger on `push`/`pull_request` to `main` with `paths:` scoped to `crates/pcb-ui-egui/**`, `.github/workflows/ui-egui.yml`, plus `workflow_dispatch`.
     *   Set `permissions: contents: read`, concurrency group `ui-egui-${{ github.ref }}` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`, and `Swatinem/rust-cache@v2` with `workspaces: crates/pcb-ui-egui`.
-    *   Run on `macos-latest` with `dtolnay/rust-toolchain@stable` (`clippy`, `rustfmt`) and `EmbarkStudios/cargo-deny-action@v2` (configured with `arguments: --manifest-path crates/pcb-ui-egui/Cargo.toml check licenses`):
+    *   Run on `macos-latest` with `dtolnay/rust-toolchain@stable` (`clippy`, `rustfmt`) and `EmbarkStudios/cargo-deny-action@v2` (`with: manifest-path: crates/pcb-ui-egui/Cargo.toml`, `command: check`, `command-arguments: licenses`, `arguments: ""`):
         1.  `cargo deny --manifest-path crates/pcb-ui-egui/Cargo.toml check licenses`
         2.  `cargo fmt --manifest-path crates/pcb-ui-egui/Cargo.toml -- --check`
         3.  `cargo clippy --manifest-path crates/pcb-ui-egui/Cargo.toml --all-targets -- -D warnings`
