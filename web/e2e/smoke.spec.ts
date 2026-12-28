@@ -3,6 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 interface CapturedGlWindow extends Window {
   __capturedWebGL2?: WebGL2RenderingContext;
   __capturedLoseCtx?: WEBGL_lose_context | null;
+  __capturedGlErrors?: number[];
 }
 
 interface CanvasPixelStats {
@@ -78,6 +79,11 @@ async function readCanvasStats(page: Page): Promise<CanvasPixelStats> {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     const glError = gl.getError();
+    if (glError !== 0) {
+      const win = window as CapturedGlWindow;
+      win.__capturedGlErrors = win.__capturedGlErrors ?? [];
+      win.__capturedGlErrors.push(glError);
+    }
 
     let nonBackdropCount = 0;
     let substrateCount = 0;
@@ -171,12 +177,17 @@ test.describe('WebGL2 PCB Viewer smoke suite', () => {
   });
 
   test.afterEach(async ({ page }) => {
-    const glError = await page.evaluate(() => {
-      const gl = (window as CapturedGlWindow).__capturedWebGL2;
-      if (!gl || gl.isContextLost()) return 0;
-      return gl.getError();
+    const glErrors = await page.evaluate(() => {
+      const win = window as CapturedGlWindow;
+      const recorded = [...(win.__capturedGlErrors ?? [])];
+      const gl = win.__capturedWebGL2;
+      if (gl && !gl.isContextLost()) {
+        const err = gl.getError();
+        if (err !== 0) recorded.push(err);
+      }
+      return recorded;
     });
-    expect(glError, 'WebGL2 gl.getError() should be NO_ERROR').toBe(0);
+    expect(glErrors, 'WebGL2 gl.getError() should never report a non-zero error').toEqual([]);
     expect(consoleErrors, 'No console.error messages expected').toEqual([]);
     expect(pageErrors, 'No uncaught pageerror exceptions expected').toEqual([]);
   });
