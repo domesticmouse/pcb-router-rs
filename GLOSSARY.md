@@ -39,7 +39,7 @@ _Avoid_: Edge margin, filled distance
 ### Pads, Vias, and Connectivity
 
 **Through-Hole Pad (THT)**:
-A plated pad with a drilled barrel that pierces the entire board stackup regardless of which copper layers carry its annular ring.
+A plated pad with a drilled barrel that pierces the entire board stackup regardless of which copper layers carry its annular ring; on unflashed copper layers, foreign copper must still maintain **Edge-to-Edge Clearance** from the barrel.
 _Avoid_: PTH pad, thru-hole
 
 **Surface-Mount Pad (SMD)**:
@@ -63,11 +63,11 @@ A plated via whose **Via Span** connects an outer layer to an inner layer (blind
 _Avoid_: Partial via, inner via
 
 **Drill Overlap**:
-A mechanical collision between two drilled barrels with intersecting vertical spans — either a via and a **Through-Hole Pad (THT)** across the full stackup, or two same-net vias with overlapping **Via Spans** — whose **Centerline Distance** is smaller than the sum of their drill radii.
+A mechanical collision between two same-net drilled barrels with intersecting vertical spans — either a same-net via and a **Through-Hole Pad (THT)** across the full stackup, or two same-net vias with overlapping **Via Spans** — whose **Centerline Distance** is smaller than the sum of their drill radii.
 _Avoid_: Hole clearance violation, via-in-THT-pad
 
 **Electrical Contact**:
-Copper-to-copper touch or overlap between two same-net board features on at least one shared copper layer, joining them into a single electrically connected component.
+Copper-to-copper touch or overlap between two same-net board features on at least one shared copper layer — or between a solid-flooded same-net **Filled Copper Zone** and an unflashed **Through-Hole Pad (THT)** plated barrel — joining them into a single electrically connected component.
 _Avoid_: Short (reserved for different-net copper contact)
 
 ### Copper Zones
