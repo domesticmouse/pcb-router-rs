@@ -34,7 +34,7 @@ export type WorkerRequest =
       readonly type: 'getFrame';
       readonly runId: number;
       readonly frameIndex: number;
-      readonly knownPourRevision: number;
+      readonly knownPourRevision?: number;
     };
 
 export type WorkerResponse =

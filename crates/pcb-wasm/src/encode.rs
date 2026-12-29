@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use pcb_core::{
-    Board, FilledZone, LayerId, LayerRole, LayerSet, Pad, PadShape, Point, Rect, Track, Via,
+    Board, FilledZone, LayerId, LayerRole, LayerSet, Pad, PadShape, Point, Polygon, Rect, Track,
+    Via,
 };
 use pcb_trace::{EventKind, EventMeta, FrameSnapshot, format_phase};
 
@@ -316,11 +317,31 @@ fn ordered_layer_ids<V>(board: &Board, present: &BTreeMap<LayerId, V>) -> Vec<La
     order
 }
 
+fn encode_poly_or_rect(
+    polygon: Option<&Polygon>,
+    rect: Rect,
+    origin_nm: (i64, i64),
+    poly_vertices: &mut Vec<f32>,
+    poly_indices: &mut Vec<u32>,
+    sdf_instances: &mut Vec<f32>,
+) {
+    if let Some(poly) = polygon.filter(|p| p.vertices.len() >= 3) {
+        triangulate_polygon(&poly.vertices, origin_nm, poly_vertices, poly_indices);
+        push_ring_strokes(sdf_instances, &poly.vertices, origin_nm);
+    } else {
+        triangulate_rect(rect, origin_nm, poly_vertices, poly_indices);
+        if rect.width().0 > 0 && rect.height().0 > 0 {
+            let corners = rect_corners(rect);
+            push_ring_strokes(sdf_instances, &corners, origin_nm);
+        }
+    }
+}
+
 /// Encode static board geometry (substrate, cutouts, keepouts, pads, drills, and stackup
 /// metadata) in board-center-relative `f32` millimeters.
 ///
-/// Reference copper pours are intentionally NOT triangulated here so lazy board re-hydration
-/// before a routed run never wastes work.
+/// Reference **Filled Copper Zones** are intentionally NOT triangulated here so lazy board
+/// re-hydration before a routed run never wastes work.
 pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardData {
     let layers: Vec<LayerMeta> = board
         .layers
@@ -340,30 +361,14 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
     // 1. Board Substrate & Board Outline strokes
     let substrate_start = index_pos(&poly_indices);
     let outline_stroke_start = instance_count(&sdf_instances);
-    if let Some(poly) = board
-        .outline_polygon
-        .as_ref()
-        .filter(|p| p.vertices.len() >= 3)
-    {
-        triangulate_polygon(
-            &poly.vertices,
-            origin_nm,
-            &mut poly_vertices,
-            &mut poly_indices,
-        );
-        push_ring_strokes(&mut sdf_instances, &poly.vertices, origin_nm);
-    } else {
-        triangulate_rect(
-            board.outline,
-            origin_nm,
-            &mut poly_vertices,
-            &mut poly_indices,
-        );
-        if board.outline.width().0 > 0 && board.outline.height().0 > 0 {
-            let corners = rect_corners(board.outline);
-            push_ring_strokes(&mut sdf_instances, &corners, origin_nm);
-        }
-    }
+    encode_poly_or_rect(
+        board.outline_polygon.as_ref(),
+        board.outline,
+        origin_nm,
+        &mut poly_vertices,
+        &mut poly_indices,
+        &mut sdf_instances,
+    );
     let substrate = IndexRange {
         index_offset: substrate_start,
         index_count: index_pos(&poly_indices) - substrate_start,
@@ -401,21 +406,14 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
     let keepout_fill_start = index_pos(&poly_indices);
     let keepout_stroke_start = instance_count(&sdf_instances);
     for ko in &board.keepouts {
-        if let Some(poly) = ko.polygon.as_ref().filter(|p| p.vertices.len() >= 3) {
-            triangulate_polygon(
-                &poly.vertices,
-                origin_nm,
-                &mut poly_vertices,
-                &mut poly_indices,
-            );
-            push_ring_strokes(&mut sdf_instances, &poly.vertices, origin_nm);
-        } else {
-            triangulate_rect(ko.rect, origin_nm, &mut poly_vertices, &mut poly_indices);
-            if ko.rect.width().0 > 0 && ko.rect.height().0 > 0 {
-                let corners = rect_corners(ko.rect);
-                push_ring_strokes(&mut sdf_instances, &corners, origin_nm);
-            }
-        }
+        encode_poly_or_rect(
+            ko.polygon.as_ref(),
+            ko.rect,
+            origin_nm,
+            &mut poly_vertices,
+            &mut poly_indices,
+            &mut sdf_instances,
+        );
     }
     let keepout_fills = IndexRange {
         index_offset: keepout_fill_start,
@@ -921,7 +919,7 @@ impl DynamicFrameData {
 mod tests {
     use std::sync::Arc;
 
-    use pcb_core::{FilledPolygon, FilledZone, FilledZoneKind, Keepout, NetId, Nm, PadId, Polygon};
+    use pcb_core::{FilledPolygon, FilledZone, FilledZoneKind, Keepout, NetId, Nm, PadId};
     use pcb_trace::NetCopper;
 
     use super::*;

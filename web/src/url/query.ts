@@ -1,6 +1,6 @@
 import type { EngineMode, FixtureIndexEntry } from '../worker/protocol.ts';
 
-const DEFAULT_FIXTURE_ID = 'kick_drum';
+export const DEFAULT_FIXTURE_ID = 'kick_drum';
 
 export interface ResolvedInitialQuery {
   readonly fixture: FixtureIndexEntry | null;

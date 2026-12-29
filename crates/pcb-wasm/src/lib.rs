@@ -111,6 +111,28 @@ impl EncodedStaticBoard {
     }
 }
 
+fn tracks_array(frame: &DynamicFrameData) -> Float32Array {
+    Float32Array::from(frame.tracks_buffer.as_slice())
+}
+
+fn vias_array(frame: &DynamicFrameData) -> Float32Array {
+    Float32Array::from(frame.vias_buffer.as_slice())
+}
+
+fn pour_vertices_array(frame: &DynamicFrameData) -> Option<Float32Array> {
+    match &frame.pours {
+        PourPayload::Updated { vertices, .. } => Some(Float32Array::from(vertices.as_slice())),
+        PourPayload::Unchanged | PourPayload::Cleared => None,
+    }
+}
+
+fn pour_indices_array(frame: &DynamicFrameData) -> Option<Uint32Array> {
+    match &frame.pours {
+        PourPayload::Updated { indices, .. } => Some(Uint32Array::from(indices.as_slice())),
+        PourPayload::Unchanged | PourPayload::Cleared => None,
+    }
+}
+
 /// Thin `#[wasm_bindgen]` handle for an encoded dynamic copper frame.
 ///
 /// The Web Worker reads `meta_json()` once via `JSON.parse()`, copies typed arrays out of WASM
@@ -136,30 +158,26 @@ impl EncodedFrame {
 
     /// Copy the `8 × f32` `CAPSULE` track SDF instance buffer out of WASM linear memory.
     pub fn tracks_buffer(&self) -> Float32Array {
-        Float32Array::from(self.inner.tracks_buffer.as_slice())
+        tracks_array(&self.inner)
     }
 
     /// Copy the `8 × f32` `CIRCLE` via (outer + drill) SDF instance buffer out of WASM memory.
     pub fn vias_buffer(&self) -> Float32Array {
-        Float32Array::from(self.inner.vias_buffer.as_slice())
+        vias_array(&self.inner)
     }
 
-    /// Copy the triangulated copper pour `(x, y)` `f32` mm vertex buffer when `poursChanged` is
-    /// `true` and `pourRanges` is non-null; returns `undefined` (`None`) otherwise.
+    /// Copy the triangulated **Filled Copper Zone** `(x, y)` `f32` mm vertex buffer when
+    /// `poursChanged` is `true` and `pourRanges` is non-null; returns `undefined` (`None`)
+    /// otherwise.
     pub fn pour_vertices(&self) -> Option<Float32Array> {
-        match &self.inner.pours {
-            PourPayload::Updated { vertices, .. } => Some(Float32Array::from(vertices.as_slice())),
-            PourPayload::Unchanged | PourPayload::Cleared => None,
-        }
+        pour_vertices_array(&self.inner)
     }
 
-    /// Copy the triangulated copper pour `u32` triangle index buffer when `poursChanged` is
-    /// `true` and `pourRanges` is non-null; returns `undefined` (`None`) otherwise.
+    /// Copy the triangulated **Filled Copper Zone** `u32` triangle index buffer when
+    /// `poursChanged` is `true` and `pourRanges` is non-null; returns `undefined` (`None`)
+    /// otherwise.
     pub fn pour_indices(&self) -> Option<Uint32Array> {
-        match &self.inner.pours {
-            PourPayload::Updated { indices, .. } => Some(Uint32Array::from(indices.as_slice())),
-            PourPayload::Unchanged | PourPayload::Cleared => None,
-        }
+        pour_indices_array(&self.inner)
     }
 }
 
@@ -183,28 +201,22 @@ impl EncodedRunResult {
 
     /// Copy the `8 × f32` `CAPSULE` track SDF instance buffer out of WASM linear memory.
     pub fn tracks_buffer(&self) -> Float32Array {
-        Float32Array::from(self.inner.frame.tracks_buffer.as_slice())
+        tracks_array(&self.inner.frame)
     }
 
     /// Copy the `8 × f32` `CIRCLE` via (outer + drill) SDF instance buffer out of WASM memory.
     pub fn vias_buffer(&self) -> Float32Array {
-        Float32Array::from(self.inner.frame.vias_buffer.as_slice())
+        vias_array(&self.inner.frame)
     }
 
-    /// Copy the triangulated copper pour `(x, y)` `f32` mm vertex buffer if changed.
+    /// Copy the triangulated **Filled Copper Zone** `(x, y)` `f32` mm vertex buffer if changed.
     pub fn pour_vertices(&self) -> Option<Float32Array> {
-        match &self.inner.frame.pours {
-            PourPayload::Updated { vertices, .. } => Some(Float32Array::from(vertices.as_slice())),
-            PourPayload::Unchanged | PourPayload::Cleared => None,
-        }
+        pour_vertices_array(&self.inner.frame)
     }
 
-    /// Copy the triangulated copper pour `u32` triangle index buffer if changed.
+    /// Copy the triangulated **Filled Copper Zone** `u32` triangle index buffer if changed.
     pub fn pour_indices(&self) -> Option<Uint32Array> {
-        match &self.inner.frame.pours {
-            PourPayload::Updated { indices, .. } => Some(Uint32Array::from(indices.as_slice())),
-            PourPayload::Unchanged | PourPayload::Cleared => None,
-        }
+        pour_indices_array(&self.inner.frame)
     }
 }
 
@@ -278,21 +290,17 @@ impl WasmSession {
             .map_err(|e| JsValue::from_str(&e))
     }
 
-    /// Encode a specific frame from the active timeline, skipping pour triangulation when
-    /// `known_pour_revision` matches the snapshot's `pour_revision`.
+    /// Encode a specific frame from the active timeline, skipping **Filled Copper Zone**
+    /// triangulation when `known_pour_revision` matches the snapshot's `pour_revision` (pass
+    /// `None` / `undefined` when no pour revision is cached).
     pub fn get_frame(
         &self,
         run_id: u32,
         frame_index: u32,
-        known_pour_revision: u32,
+        known_pour_revision: Option<u32>,
     ) -> Result<EncodedFrame, JsValue> {
-        let known = if known_pour_revision == u32::MAX {
-            None
-        } else {
-            Some(known_pour_revision as usize)
-        };
         self.inner
-            .get_frame(run_id, frame_index, known)
+            .get_frame(run_id, frame_index, known_pour_revision.map(|r| r as usize))
             .map(|res| EncodedFrame {
                 inner: res.frame,
                 event_meta_json: res.event_meta_json,
@@ -303,6 +311,9 @@ impl WasmSession {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -310,5 +321,29 @@ mod tests {
         init_runtime();
         let timer = pcb_core::time::ElapsedTimer::start();
         assert!(timer.elapsed_ms() >= 0.0);
+    }
+
+    #[test]
+    fn wasm_session_get_frame_accepts_optional_known_pour_revision() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/kicad/sample_breakout.kicad_pcb");
+        let pcb_text = fs::read_to_string(fixture).unwrap();
+
+        let mut session = WasmSession::new();
+        let _board = session.load_board(&pcb_text, None).unwrap();
+        let ref_frame = session.load_reference(1).unwrap();
+        let pour_rev = ref_frame.inner.pour_revision;
+
+        let fresh = session.get_frame(1, 0, None).unwrap();
+        assert!(matches!(fresh.inner.pours, PourPayload::Updated { .. }));
+
+        let unchanged = session.get_frame(1, 0, Some(pour_rev)).unwrap();
+        assert_eq!(unchanged.inner.pours, PourPayload::Unchanged);
+
+        let mismatched = session.get_frame(1, 0, Some(u32::MAX)).unwrap();
+        assert!(matches!(
+            mismatched.inner.pours,
+            PourPayload::Updated { .. }
+        ));
     }
 }

@@ -27,7 +27,7 @@
 
   const canScrub = $derived(status === 'Finished' && totalEvents > 0);
   const canToggleLive = $derived(
-    status === 'Running' || (status === 'Finished' && totalEvents > 0),
+    (status === 'Running' || status === 'Finished') && totalEvents > 0,
   );
   const isFollowLive = $derived(scrubMode === 'FollowLive');
   const sliderMax = $derived(Math.max(0, totalEvents - 1));
