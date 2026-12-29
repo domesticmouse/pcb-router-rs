@@ -1,4 +1,5 @@
 import type { LayerMeta, LayerVisibility } from '../renderer/types.ts';
+import { DEFAULT_FIXTURE_ID } from '../url/query.ts';
 import type { RunTelemetry } from '../worker/controller.ts';
 import type {
   EngineMode,
@@ -18,7 +19,7 @@ import { createVisibility } from './visibility.ts';
  */
 export class WorkbenchState {
   fixtures: FixtureIndexEntry[] = $state([]);
-  selectedFixtureId = $state('kick_drum');
+  selectedFixtureId = $state(DEFAULT_FIXTURE_ID);
   mode: EngineMode = $state('reference');
   status: RunStatus = $state('Loading');
   activePhase: string | null = $state(null);

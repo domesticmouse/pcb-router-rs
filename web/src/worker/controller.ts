@@ -11,7 +11,6 @@ import type {
 } from './protocol.ts';
 
 export const ELAPSED_TICK_MS = 250; // 4 Hz main-thread elapsed timer in Running
-export const UNKNOWN_POUR_REVISION = 0xffff_ffff;
 
 export interface RunTelemetry {
   readonly status: RunStatus;
@@ -54,6 +53,9 @@ interface CommittedFixture {
   readonly proText: string | null;
 }
 
+type AfterLoadAction =
+  { readonly kind: 'reference' } | { readonly kind: 'run'; readonly mode: RoutedMode };
+
 type PendingIntent =
   | {
       readonly kind: 'loadFixture';
@@ -71,15 +73,26 @@ type PendingIntent =
       readonly kind: 'reference';
     };
 
+interface InFlightFetch {
+  readonly abort: AbortController;
+  readonly fixtureId: string;
+  mode: EngineMode;
+}
+
 interface InFlightLoad {
   readonly requestId: number;
   readonly fixture: CommittedFixture;
   readonly refitCamera: boolean;
-  readonly afterLoad:
-    { readonly kind: 'reference' } | { readonly kind: 'run'; readonly mode: RoutedMode };
+  afterLoad: AfterLoadAction;
 }
 
-const DEFAULT_FIXTURE_ID = 'kick_drum';
+interface TelemetryPatch {
+  readonly status?: RunStatus;
+  readonly activePhase?: string | null;
+  readonly elapsedMs?: number;
+  readonly totalEvents?: number;
+  readonly eventMeta?: EventMeta | null;
+}
 
 /**
  * Fetch the sorted fixture index emitted by the Vite fixture plugin (`fixtures/index.json`).
@@ -108,15 +121,6 @@ export async function fetchFixtureIndex(
 }
 
 /**
- * Pick the default fixture (`kick_drum` if present, otherwise the first alphabetical entry).
- */
-export function selectDefaultFixture(
-  entries: readonly FixtureIndexEntry[],
-): FixtureIndexEntry | null {
-  return entries.find((entry) => entry.id === DEFAULT_FIXTURE_ID) ?? entries[0] ?? null;
-}
-
-/**
  * Imperative Dedicated Web Worker orchestrator living strictly outside Svelte reactive proxies.
  *
  * Enforces:
@@ -124,6 +128,7 @@ export function selectDefaultFixture(
  * - Closure-captured monotonic `workerGen`, `requestId`, and `runId` fencing
  * - `AbortController` cancellation of in-flight fixture fetches
  * - 1-slot `pendingIntent` coalescing while a fresh worker boots (`init` -> `ready`)
+ * - In-place mode retargeting across in-flight fixture fetches, booting loads, and `loadBoard`
  * - Hard-cancel `stop()` via `worker.terminate()` + eager unloaded-worker respawn
  * - Lazy re-hydration of retained fixture strings on next `Run` or `KiCad Reference` switch
  * - Unconditional worker recycle on fixture switch, `Stop`, fatal crash/OOM, and before any
@@ -156,15 +161,16 @@ export class WorkerController {
   private activeMode: EngineMode = 'reference';
   private scrubMode: ScrubMode = 'FollowLive';
   private currentFrameIndex = 0;
-  private renderedPourRevision = UNKNOWN_POUR_REVISION;
+  private hasRenderedRunFrame = false;
+  private renderedPourRevision: number | null = null;
   private latestFrame: DynamicFrameScene | null = null;
   private latestEventMeta: EventMeta | null = null;
   private latestPours: DynamicFrameScene['pours'] = undefined;
   private pinnedMissedPourUpdate = false;
-  private frameRequestInFlight = false;
+  private inFlightFrameIndex: number | null = null;
   private pendingScrubFrameIndex: number | null = null;
   private pendingIntent: PendingIntent | null = null;
-  private fetchAbort: AbortController | null = null;
+  private inFlightFetch: InFlightFetch | null = null;
 
   private status: RunStatus = 'Idle';
   private activePhase: string | null = null;
@@ -212,50 +218,59 @@ export class WorkerController {
     if (this.status !== 'Running' && this.status !== 'Finished') {
       return;
     }
+    if (mode === 'Pinned' && !this.hasRenderedRunFrame) {
+      return;
+    }
     const prev = this.scrubMode;
     this.scrubMode = mode;
 
     if (prev === 'Pinned' && mode === 'FollowLive') {
       if (this.status === 'Finished' && this.totalEvents > 0) {
         const lastIndex = this.totalEvents - 1;
-        if (this.currentFrameIndex !== lastIndex && this.worker && this.workerReady) {
-          this.setTelemetry(
-            this.status,
-            this.activePhase,
-            this.elapsedMs,
-            this.totalEvents,
-            this.eventMeta,
-          );
+        if (
+          (!this.hasRenderedRunFrame ||
+            this.currentFrameIndex !== lastIndex ||
+            this.inFlightFrameIndex !== null) &&
+          this.worker &&
+          this.workerReady
+        ) {
+          this.notifyTelemetry();
           this.dispatchGetFrame(lastIndex);
           return;
         }
       } else if (this.status === 'Running' && this.latestFrame) {
-        const frameToEmit: DynamicFrameScene =
-          this.pinnedMissedPourUpdate && this.latestFrame.pours === undefined
-            ? { ...this.latestFrame, pours: this.latestPours }
-            : this.latestFrame;
-        this.pinnedMissedPourUpdate = false;
-        this.emitFrame(frameToEmit);
-        this.setTelemetry(
-          this.status,
-          this.activePhase,
-          this.elapsedMs,
-          this.totalEvents,
-          this.latestEventMeta ?? this.eventMeta,
-        );
+        this.emitLiveFrame(this.latestFrame);
+        this.patchTelemetry({ eventMeta: this.latestEventMeta ?? this.eventMeta });
         return;
       }
     }
 
     if (prev !== mode) {
-      this.setTelemetry(
-        this.status,
-        this.activePhase,
-        this.elapsedMs,
-        this.totalEvents,
-        this.eventMeta,
-      );
+      this.notifyTelemetry();
     }
+  }
+
+  /**
+   * Step the post-run timeline by `delta` (`-1` or `+1`), accumulating rapid presses across
+   * in-flight `getFrame` round-trips while keeping `currentFrameIndex` as rendered truth.
+   */
+  stepFrame(delta: -1 | 1): void {
+    if (
+      this.disposed ||
+      this.status !== 'Finished' ||
+      this.totalEvents <= 0 ||
+      !this.worker ||
+      !this.workerReady
+    ) {
+      return;
+    }
+    const baseIndex =
+      this.pendingScrubFrameIndex ?? this.inFlightFrameIndex ?? this.currentFrameIndex;
+    const nextIndex = Math.max(0, Math.min(this.totalEvents - 1, baseIndex + delta));
+    if (nextIndex === baseIndex) {
+      return;
+    }
+    this.requestFrame(nextIndex);
   }
 
   /**
@@ -276,47 +291,89 @@ export class WorkerController {
     }
     const clamped = Math.max(0, Math.min(this.totalEvents - 1, Math.trunc(frameIndex)));
     this.scrubMode = 'Pinned';
-    this.setTelemetry(
-      this.status,
-      this.activePhase,
-      this.elapsedMs,
-      this.totalEvents,
-      this.eventMeta,
-    );
+    this.notifyTelemetry();
     this.dispatchGetFrame(clamped);
   }
 
   private dispatchGetFrame(frameIndex: number): void {
     if (!this.worker || !this.workerReady) return;
-    if (this.frameRequestInFlight) {
-      this.pendingScrubFrameIndex = frameIndex;
+    if (this.inFlightFrameIndex !== null) {
+      this.pendingScrubFrameIndex = frameIndex === this.inFlightFrameIndex ? null : frameIndex;
       return;
     }
-    this.frameRequestInFlight = true;
+    this.inFlightFrameIndex = frameIndex;
     this.pendingScrubFrameIndex = null;
     this.worker.postMessage({
       type: 'getFrame',
       runId: this.activeRunId,
       frameIndex,
-      knownPourRevision: this.renderedPourRevision,
+      knownPourRevision: this.renderedPourRevision ?? undefined,
     });
+  }
+
+  private recordIncomingFrame(frame: DynamicFrameScene, meta: EventMeta): void {
+    this.latestFrame = frame;
+    this.latestEventMeta = meta;
+    if (frame.pours !== undefined) {
+      this.latestPours = frame.pours;
+      if (this.scrubMode === 'Pinned') {
+        this.pinnedMissedPourUpdate = true;
+      }
+    }
+  }
+
+  private emitLiveFrame(frame: DynamicFrameScene): void {
+    const frameToEmit: DynamicFrameScene =
+      this.pinnedMissedPourUpdate && frame.pours === undefined
+        ? { ...frame, pours: this.latestPours }
+        : frame;
+    this.pinnedMissedPourUpdate = false;
+    this.emitFrame(frameToEmit);
   }
 
   private emitFrame(frame: DynamicFrameScene): void {
     this.renderedPourRevision = frame.pourRevision;
     this.currentFrameIndex = frame.frameIndex;
+    if (this.activeMode !== 'reference') {
+      this.hasRenderedRunFrame = true;
+    }
     this.callbacks.onFrame(frame);
   }
 
   private resetLatestFrameCache(): void {
     this.currentFrameIndex = 0;
-    this.renderedPourRevision = UNKNOWN_POUR_REVISION;
+    this.hasRenderedRunFrame = false;
+    this.renderedPourRevision = null;
     this.latestFrame = null;
     this.latestEventMeta = null;
     this.latestPours = undefined;
     this.pinnedMissedPourUpdate = false;
-    this.frameRequestInFlight = false;
+    this.inFlightFrameIndex = null;
     this.pendingScrubFrameIndex = null;
+  }
+
+  /**
+   * Retarget an in-flight fixture `fetch()`, booting `loadFixture` intent, or in-flight
+   * `loadBoard` parse to `mode` in place without aborting or restarting the fixture load.
+   */
+  private retargetInFlightLoading(mode: EngineMode): boolean {
+    if (this.inFlightFetch) {
+      this.activeMode = mode;
+      this.inFlightFetch.mode = mode;
+      return true;
+    }
+    if (this.pendingIntent?.kind === 'loadFixture') {
+      this.activeMode = mode;
+      this.pendingIntent = { ...this.pendingIntent, mode };
+      return true;
+    }
+    if (this.inFlightLoad) {
+      this.activeMode = mode;
+      this.inFlightLoad.afterLoad =
+        mode === 'reference' ? { kind: 'reference' } : { kind: 'run', mode };
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -330,9 +387,13 @@ export class WorkerController {
   ): Promise<void> {
     if (this.disposed) return;
 
-    this.fetchAbort?.abort();
-    const abort = new AbortController();
-    this.fetchAbort = abort;
+    this.inFlightFetch?.abort.abort();
+    const fetchState: InFlightFetch = {
+      abort: new AbortController(),
+      fixtureId: entry.id,
+      mode,
+    };
+    this.inFlightFetch = fetchState;
 
     this.stopElapsedTimer();
     this.activeMode = mode;
@@ -352,12 +413,12 @@ export class WorkerController {
       this.terminateWorker();
     }
 
-    this.setTelemetry('Loading', null, 0, 0, null);
+    this.resetTelemetry('Loading');
 
     try {
       const fetchFixtureText = async (filename: string): Promise<string> => {
         const res = await this.fetchFn(new URL(`fixtures/${filename}`, baseUri), {
-          signal: abort.signal,
+          signal: fetchState.abort.signal,
         });
         if (!res.ok) {
           throw new Error(`Failed to fetch ${filename} (${res.status} ${res.statusText})`);
@@ -371,22 +432,19 @@ export class WorkerController {
         : Promise.resolve(null);
 
       const [pcbText, proText] = await Promise.all([pcbPromise, proPromise]);
-      if (abort.signal.aborted || this.disposed) {
+      if (fetchState.abort.signal.aborted || this.disposed || this.inFlightFetch !== fetchState) {
         return;
       }
-      this.loadBoardStrings(entry.id, pcbText, proText, mode);
+      const targetMode = fetchState.mode;
+      this.inFlightFetch = null;
+      this.loadBoardStrings(entry.id, pcbText, proText, targetMode);
     } catch (err) {
-      if (abort.signal.aborted || this.disposed) {
+      if (fetchState.abort.signal.aborted || this.disposed || this.inFlightFetch !== fetchState) {
         return;
       }
+      this.inFlightFetch = null;
       const message = err instanceof Error ? err.message : String(err);
-      this.setTelemetry(
-        'Error',
-        this.activePhase,
-        this.elapsedMs,
-        this.totalEvents,
-        this.eventMeta,
-      );
+      this.patchTelemetry({ status: 'Error' });
       this.callbacks.onError(message);
     }
   }
@@ -402,15 +460,15 @@ export class WorkerController {
   ): void {
     if (this.disposed) return;
 
-    this.fetchAbort?.abort();
-    this.fetchAbort = null;
+    this.inFlightFetch?.abort.abort();
+    this.inFlightFetch = null;
     this.stopElapsedTimer();
 
     this.activeMode = mode;
     this.scrubMode = 'FollowLive';
     this.resetLatestFrameCache();
     this.activeRunId = ++this.nextRunId;
-    this.setTelemetry('Loading', null, 0, 0, null);
+    this.resetTelemetry('Loading');
 
     const intent: PendingIntent = {
       kind: 'loadFixture',
@@ -443,17 +501,18 @@ export class WorkerController {
   }
 
   /**
-   * Start a routed run (`GridRouter` or `ShapeRouter`) on the currently committed fixture.
+   * Start a routed run (`GridRouter` or `ShapeRouter`) on the currently committed fixture, or
+   * retarget an in-flight fixture load in place.
    *
    * - Unconditionally recycles the worker if a previous routed run has executed on it.
    * - Lazily re-hydrates retained fixture strings (preserving `Camera`) if the worker is unloaded.
    * - Keeps initial first-run warm when transitioning from `KiCad Reference`.
    */
   startRun(mode: RoutedMode): void {
-    if (this.disposed || !this.committedFixture) return;
+    if (this.disposed) return;
+    if (this.retargetInFlightLoading(mode)) return;
+    if (!this.committedFixture) return;
 
-    this.fetchAbort?.abort();
-    this.fetchAbort = null;
     this.stopElapsedTimer();
 
     this.activeMode = mode;
@@ -465,14 +524,14 @@ export class WorkerController {
 
     // Always recycle if a previous routed run has executed on this worker or no worker exists.
     if (!this.worker || this.hasExecutedRoutedRun) {
-      this.setTelemetry('Loading', null, 0, 0, null);
+      this.resetTelemetry('Loading');
       this.pendingIntent = intent;
       this.spawnFreshWorker();
       return;
     }
 
     if (!this.workerReady) {
-      this.setTelemetry('Loading', null, 0, 0, null);
+      this.resetTelemetry('Loading');
       this.pendingIntent = intent;
       return;
     }
@@ -481,14 +540,14 @@ export class WorkerController {
   }
 
   /**
-   * Switch to `KiCad Reference` mode on the currently committed fixture, cancelling any active
-   * run while preserving `Camera` and `LayerVisibility`.
+   * Switch to `KiCad Reference` mode on the currently committed fixture (or retarget an in-flight
+   * fixture load in place), cancelling any active run while preserving `Camera` and
+   * `LayerVisibility`.
    */
   switchToReference(): void {
     if (this.disposed) return;
+    if (this.retargetInFlightLoading('reference')) return;
 
-    this.fetchAbort?.abort();
-    this.fetchAbort = null;
     this.stopElapsedTimer();
 
     this.activeMode = 'reference';
@@ -497,7 +556,7 @@ export class WorkerController {
     this.activeRunId = ++this.nextRunId;
 
     if (!this.committedFixture) {
-      this.setTelemetry('Idle', null, 0, 0, null);
+      this.resetTelemetry('Idle');
       return;
     }
 
@@ -505,14 +564,14 @@ export class WorkerController {
 
     // If a routed run is actively executing, hard-cancel by terminating and respawning.
     if (!this.worker || this.status === 'Running') {
-      this.setTelemetry('Loading', null, 0, 0, null);
+      this.resetTelemetry('Loading');
       this.pendingIntent = intent;
       this.spawnFreshWorker();
       return;
     }
 
     if (!this.workerReady) {
-      this.setTelemetry('Loading', null, 0, 0, null);
+      this.resetTelemetry('Loading');
       this.pendingIntent = intent;
       return;
     }
@@ -528,22 +587,18 @@ export class WorkerController {
   stop(): void {
     if (this.disposed || this.status !== 'Running') return;
 
-    this.fetchAbort?.abort();
-    this.fetchAbort = null;
+    this.inFlightFetch?.abort.abort();
+    this.inFlightFetch = null;
     this.stopElapsedTimer();
 
     this.activeRequestId = ++this.nextRequestId;
     this.inFlightLoad = null;
     this.activeRunId = ++this.nextRunId;
     this.pendingIntent = null;
+    this.inFlightFrameIndex = null;
+    this.pendingScrubFrameIndex = null;
 
-    this.setTelemetry(
-      'Cancelled',
-      this.activePhase,
-      this.elapsedMs,
-      this.totalEvents,
-      this.eventMeta,
-    );
+    this.patchTelemetry({ status: 'Cancelled' });
 
     // Synchronously terminate the running worker and eagerly respawn an unloaded worker.
     this.spawnFreshWorker();
@@ -551,34 +606,44 @@ export class WorkerController {
 
   dispose(): void {
     this.disposed = true;
-    this.fetchAbort?.abort();
-    this.fetchAbort = null;
+    this.inFlightFetch?.abort.abort();
+    this.inFlightFetch = null;
     this.stopElapsedTimer();
     this.pendingIntent = null;
     this.inFlightLoad = null;
+    this.inFlightFrameIndex = null;
+    this.pendingScrubFrameIndex = null;
     this.terminateWorker();
   }
 
-  private setTelemetry(
-    status: RunStatus,
-    activePhase: string | null,
-    elapsedMs: number,
-    totalEvents: number,
-    eventMeta: EventMeta | null,
-  ): void {
-    this.status = status;
-    this.activePhase = activePhase;
-    this.elapsedMs = elapsedMs;
-    this.totalEvents = totalEvents;
-    this.eventMeta = eventMeta;
+  private notifyTelemetry(): void {
     this.callbacks.onTelemetry({
-      status,
-      activePhase,
-      elapsedMs,
-      totalEvents,
+      status: this.status,
+      activePhase: this.activePhase,
+      elapsedMs: this.elapsedMs,
+      totalEvents: this.totalEvents,
       currentFrameIndex: this.currentFrameIndex,
       scrubMode: this.scrubMode,
-      eventMeta,
+      eventMeta: this.eventMeta,
+    });
+  }
+
+  private patchTelemetry(patch: TelemetryPatch): void {
+    if (patch.status !== undefined) this.status = patch.status;
+    if (patch.activePhase !== undefined) this.activePhase = patch.activePhase;
+    if (patch.elapsedMs !== undefined) this.elapsedMs = patch.elapsedMs;
+    if (patch.totalEvents !== undefined) this.totalEvents = patch.totalEvents;
+    if (patch.eventMeta !== undefined) this.eventMeta = patch.eventMeta;
+    this.notifyTelemetry();
+  }
+
+  private resetTelemetry(status: RunStatus): void {
+    this.patchTelemetry({
+      status,
+      activePhase: null,
+      elapsedMs: 0,
+      totalEvents: 0,
+      eventMeta: null,
     });
   }
 
@@ -591,7 +656,7 @@ export class WorkerController {
         return;
       }
       const nextElapsed = Math.max(0, this.now() - this.runStartedAtMs);
-      this.setTelemetry('Running', this.activePhase, nextElapsed, this.totalEvents, this.eventMeta);
+      this.patchTelemetry({ status: 'Running', elapsedMs: nextElapsed });
     }, ELAPSED_TICK_MS);
   }
 
@@ -614,6 +679,8 @@ export class WorkerController {
     this.workerLoadedFixtureId = null;
     this.hasExecutedRoutedRun = false;
     this.inFlightLoad = null;
+    this.inFlightFrameIndex = null;
+    this.pendingScrubFrameIndex = null;
   }
 
   private spawnFreshWorker(): void {
@@ -651,10 +718,12 @@ export class WorkerController {
     this.stopElapsedTimer();
     this.pendingIntent = null;
     this.inFlightLoad = null;
+    this.inFlightFrameIndex = null;
+    this.pendingScrubFrameIndex = null;
     this.activeRequestId = ++this.nextRequestId;
     this.activeRunId = ++this.nextRunId;
 
-    this.setTelemetry('Error', this.activePhase, this.elapsedMs, this.totalEvents, this.eventMeta);
+    this.patchTelemetry({ status: 'Error' });
     this.callbacks.onError(message);
 
     if (respawn) {
@@ -686,7 +755,7 @@ export class WorkerController {
       case 'run': {
         if (!this.committedFixture) return;
         if (this.workerLoadedFixtureId !== this.committedFixture.fixtureId) {
-          this.setTelemetry('Loading', null, 0, 0, null);
+          this.resetTelemetry('Loading');
           this.dispatchLoadBoard(this.committedFixture, false, { kind: 'run', mode: intent.mode });
         } else {
           this.dispatchStartRun(intent.mode);
@@ -695,11 +764,11 @@ export class WorkerController {
       }
       case 'reference': {
         if (!this.committedFixture) {
-          this.setTelemetry('Idle', null, 0, 0, null);
+          this.resetTelemetry('Idle');
           return;
         }
         if (this.workerLoadedFixtureId !== this.committedFixture.fixtureId) {
-          this.setTelemetry('Loading', null, 0, 0, null);
+          this.resetTelemetry('Loading');
           this.dispatchLoadBoard(this.committedFixture, false, { kind: 'reference' });
         } else {
           this.dispatchLoadReference();
@@ -712,7 +781,7 @@ export class WorkerController {
   private dispatchLoadBoard(
     fixture: CommittedFixture,
     refitCamera: boolean,
-    afterLoad: { readonly kind: 'reference' } | { readonly kind: 'run'; readonly mode: RoutedMode },
+    afterLoad: AfterLoadAction,
   ): void {
     if (!this.worker || !this.workerReady) return;
     const requestId = ++this.nextRequestId;
@@ -738,7 +807,8 @@ export class WorkerController {
     const runId = ++this.nextRunId;
     this.activeRunId = runId;
     this.hasExecutedRoutedRun = true;
-    this.setTelemetry('Running', null, 0, 0, null);
+    this.hasRenderedRunFrame = false;
+    this.resetTelemetry('Running');
     this.startElapsedTimer();
     this.worker.postMessage({ type: 'startRun', runId, mode });
   }
@@ -778,36 +848,21 @@ export class WorkerController {
         if (msg.runId !== this.activeRunId || this.status !== 'Running') {
           return;
         }
-        this.latestFrame = msg.frame;
-        this.latestEventMeta = msg.eventMeta;
-        if (msg.frame.pours !== undefined) {
-          this.latestPours = msg.frame.pours;
-          if (this.scrubMode === 'Pinned') {
-            this.pinnedMissedPourUpdate = true;
-          }
-        }
+        this.recordIncomingFrame(msg.frame, msg.eventMeta);
         if (this.scrubMode === 'FollowLive') {
-          const frameToEmit: DynamicFrameScene =
-            this.pinnedMissedPourUpdate && msg.frame.pours === undefined
-              ? { ...msg.frame, pours: this.latestPours }
-              : msg.frame;
-          this.pinnedMissedPourUpdate = false;
-          this.emitFrame(frameToEmit);
-          this.setTelemetry(
-            'Running',
-            msg.activePhase,
-            this.elapsedMs,
-            msg.totalEvents,
-            msg.eventMeta,
-          );
+          this.emitLiveFrame(msg.frame);
+          this.patchTelemetry({
+            status: 'Running',
+            activePhase: msg.activePhase,
+            totalEvents: msg.totalEvents,
+            eventMeta: msg.eventMeta,
+          });
         } else {
-          this.setTelemetry(
-            'Running',
-            msg.activePhase,
-            this.elapsedMs,
-            msg.totalEvents,
-            this.eventMeta,
-          );
+          this.patchTelemetry({
+            status: 'Running',
+            activePhase: msg.activePhase,
+            totalEvents: msg.totalEvents,
+          });
         }
         break;
       }
@@ -816,37 +871,24 @@ export class WorkerController {
         if (msg.runId !== this.activeRunId) {
           return;
         }
-        this.latestFrame = msg.frame;
-        this.latestEventMeta = msg.eventMeta;
-        if (msg.frame.pours !== undefined) {
-          this.latestPours = msg.frame.pours;
-          if (this.scrubMode === 'Pinned') {
-            this.pinnedMissedPourUpdate = true;
-          }
-        }
+        this.recordIncomingFrame(msg.frame, msg.eventMeta);
         this.stopElapsedTimer();
         if (this.scrubMode === 'FollowLive') {
-          const frameToEmit: DynamicFrameScene =
-            this.pinnedMissedPourUpdate && msg.frame.pours === undefined
-              ? { ...msg.frame, pours: this.latestPours }
-              : msg.frame;
-          this.pinnedMissedPourUpdate = false;
-          this.emitFrame(frameToEmit);
-          this.setTelemetry(
-            'Finished',
-            msg.eventMeta.phase,
-            msg.elapsedMs,
-            msg.totalEvents,
-            msg.eventMeta,
-          );
+          this.emitLiveFrame(msg.frame);
+          this.patchTelemetry({
+            status: 'Finished',
+            activePhase: msg.eventMeta.phase,
+            elapsedMs: msg.elapsedMs,
+            totalEvents: msg.totalEvents,
+            eventMeta: msg.eventMeta,
+          });
         } else {
-          this.setTelemetry(
-            'Finished',
-            msg.eventMeta.phase,
-            msg.elapsedMs,
-            msg.totalEvents,
-            this.eventMeta ?? msg.eventMeta,
-          );
+          this.patchTelemetry({
+            status: 'Finished',
+            activePhase: msg.eventMeta.phase,
+            elapsedMs: msg.elapsedMs,
+            totalEvents: msg.totalEvents,
+          });
         }
         break;
       }
@@ -855,22 +897,27 @@ export class WorkerController {
         if (msg.runId !== this.activeRunId) {
           return;
         }
-        this.frameRequestInFlight = false;
+        this.inFlightFrameIndex = null;
         this.emitFrame(msg.frame);
         if (this.activeMode === 'reference') {
-          this.setTelemetry('Idle', null, 0, 1, msg.eventMeta);
+          this.patchTelemetry({
+            status: 'Idle',
+            activePhase: null,
+            elapsedMs: 0,
+            totalEvents: 1,
+            eventMeta: msg.eventMeta,
+          });
         } else {
-          this.setTelemetry(
-            this.status,
-            msg.eventMeta.phase,
-            this.elapsedMs,
-            this.totalEvents,
-            msg.eventMeta,
-          );
+          this.patchTelemetry({
+            activePhase: msg.eventMeta.phase,
+            eventMeta: msg.eventMeta,
+          });
           if (this.pendingScrubFrameIndex !== null && this.status === 'Finished') {
             const nextIndex = this.pendingScrubFrameIndex;
             this.pendingScrubFrameIndex = null;
-            this.dispatchGetFrame(nextIndex);
+            if (nextIndex !== this.currentFrameIndex) {
+              this.dispatchGetFrame(nextIndex);
+            }
           }
         }
         break;
@@ -886,6 +933,10 @@ export class WorkerController {
         if (msg.requestId !== undefined && this.inFlightLoad?.requestId === msg.requestId) {
           this.inFlightLoad = null;
         }
+        if (msg.runId !== undefined && msg.runId === this.activeRunId) {
+          this.inFlightFrameIndex = null;
+          this.pendingScrubFrameIndex = null;
+        }
         if (msg.fatal) {
           // Do not respawn on `init` failure to avoid an infinite broken-WASM respawn loop.
           this.handleFatalWorkerCrash(msg.message, msg.kind !== 'init');
@@ -893,13 +944,7 @@ export class WorkerController {
         }
         // Non-fatal error (`fatal: false`): keep worker alive.
         this.stopElapsedTimer();
-        this.setTelemetry(
-          'Error',
-          this.activePhase,
-          this.elapsedMs,
-          this.totalEvents,
-          this.eventMeta,
-        );
+        this.patchTelemetry({ status: 'Error' });
         this.callbacks.onError(msg.message);
         break;
       }

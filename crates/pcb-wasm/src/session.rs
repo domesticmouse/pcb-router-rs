@@ -20,6 +20,32 @@ use crate::encode::{
 /// Minimum wall-clock interval (in milliseconds) between throttled `on_progress` pushes (~30 Hz).
 pub const PROGRESS_THROTTLE_MS: f64 = 33.0;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RouteMode {
+    Grid,
+    Shape,
+}
+
+impl RouteMode {
+    fn parse(mode: &str) -> Result<Self, String> {
+        match mode {
+            "grid" => Ok(Self::Grid),
+            "shape" => Ok(Self::Shape),
+            _ => Err(format!("unknown routing mode: {mode}")),
+        }
+    }
+}
+
+fn fallback_event_meta(index: usize) -> EventMeta {
+    EventMeta {
+        index,
+        phase: RoutePhase::SignalRouting,
+        iteration: None,
+        net: None,
+        kind: EventKind::PhaseStarted,
+    }
+}
+
 /// Dynamic frame paired with its serialized [`EventMeta`] JSON.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameWithMeta {
@@ -125,13 +151,10 @@ where
         if should_push {
             let frame_index = self.store.len().saturating_sub(1);
             let snapshot = self.store.frame_at(frame_index);
-            let meta = self.store.event_meta(frame_index).unwrap_or(EventMeta {
-                index: frame_index,
-                phase: RoutePhase::SignalRouting,
-                iteration: None,
-                net: None,
-                kind: EventKind::PhaseStarted,
-            });
+            let meta = self
+                .store
+                .event_meta(frame_index)
+                .unwrap_or_else(|| fallback_event_meta(frame_index));
             let frame = encode_dynamic_frame(
                 self.board,
                 &snapshot,
@@ -241,13 +264,9 @@ impl Session {
         let store =
             TimelineStore::from_static_solution(board, reference, RoutePhase::SignalRouting);
         let snapshot = store.frame_at(0);
-        let meta = store.event_meta(0).unwrap_or(EventMeta {
-            index: 0,
-            phase: RoutePhase::SignalRouting,
-            iteration: None,
-            net: None,
-            kind: EventKind::PhaseStarted,
-        });
+        let meta = store
+            .event_meta(0)
+            .unwrap_or_else(|| fallback_event_meta(0));
         let frame = encode_dynamic_frame(board, &snapshot, 0, self.origin_nm, None);
         let event_meta_json = encode_event_meta_json(meta, Some(board));
 
@@ -298,9 +317,7 @@ impl Session {
         let Some(board) = self.board.as_ref() else {
             return Err("no board loaded".to_string());
         };
-        if mode != "grid" && mode != "shape" {
-            return Err(format!("unknown routing mode: {mode}"));
-        }
+        let route_mode = RouteMode::parse(mode)?;
 
         let mut store = TimelineStore::new(board);
         let last_sent_pour_revision = {
@@ -312,16 +329,15 @@ impl Session {
                 on_progress,
             );
 
-            let outcome = match mode {
-                "grid" => {
+            let outcome = match route_mode {
+                RouteMode::Grid => {
                     let pipeline = PourPipeline::new(GridRouter::default());
                     pipeline.route_observed(board, Some(&mut observer))
                 }
-                "shape" => {
+                RouteMode::Shape => {
                     let pipeline = PourPipeline::new(ShapeRouter::default());
                     pipeline.route_observed(board, Some(&mut observer))
                 }
-                _ => unreachable!("mode validated above"),
             };
 
             outcome.map_err(|e| e.to_string())?;
@@ -332,13 +348,9 @@ impl Session {
         let total_events = store.len();
         let final_index = total_events.saturating_sub(1);
         let snapshot = store.frame_at(final_index);
-        let final_meta = store.event_meta(final_index).unwrap_or(EventMeta {
-            index: final_index,
-            phase: RoutePhase::SignalRouting,
-            iteration: None,
-            net: None,
-            kind: EventKind::PhaseStarted,
-        });
+        let final_meta = store
+            .event_meta(final_index)
+            .unwrap_or_else(|| fallback_event_meta(final_index));
         let frame = encode_dynamic_frame(
             board,
             &snapshot,
@@ -388,13 +400,9 @@ impl Session {
 
         let clamped = (frame_index as usize).min(timeline.len().saturating_sub(1));
         let snapshot = timeline.frame_at(clamped);
-        let meta = timeline.event_meta(clamped).unwrap_or(EventMeta {
-            index: clamped,
-            phase: RoutePhase::SignalRouting,
-            iteration: None,
-            net: None,
-            kind: EventKind::PhaseStarted,
-        });
+        let meta = timeline
+            .event_meta(clamped)
+            .unwrap_or_else(|| fallback_event_meta(clamped));
         let frame = encode_dynamic_frame(
             board,
             &snapshot,

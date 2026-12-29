@@ -52,10 +52,6 @@
     if (nextMode === workbench.mode) return;
     workbench.mode = nextMode;
     workbench.clearError();
-    const committedId = workerRef?.getCommittedFixtureId();
-    if (committedId) {
-      workbench.selectedFixtureId = committedId;
-    }
     if (workbench.fixtures.some((f) => f.id === workbench.selectedFixtureId)) {
       syncViewerUrl(workbench.selectedFixtureId, nextMode);
     }
@@ -100,13 +96,7 @@
   }
 
   function handleStepTimeline(delta: -1 | 1): void {
-    if (workbench.status !== 'Finished' || workbench.totalEvents <= 0) return;
-    const nextIndex = Math.max(
-      0,
-      Math.min(workbench.totalEvents - 1, workbench.currentFrameIndex + delta),
-    );
-    if (nextIndex === workbench.currentFrameIndex) return;
-    workerRef?.requestFrame(nextIndex);
+    workerRef?.stepFrame(delta);
   }
 
   function handleScrubFrame(frameIndex: number): void {

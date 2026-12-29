@@ -68,6 +68,18 @@ interface BlitProgram {
   uAlpha: WebGLUniformLocation;
 }
 
+interface FrameTransform {
+  readonly panXMm: number;
+  readonly panYMm: number;
+  readonly zoomPxPerMm: number;
+  readonly pxMm: number;
+}
+
+interface SdfBufferBinding {
+  readonly vao: WebGLVertexArrayObject;
+  readonly vbo: WebGLBuffer;
+}
+
 interface GlResources {
   poly: PolyProgram;
   sdf: SdfProgram;
@@ -77,15 +89,12 @@ interface GlResources {
   staticPolyVao: WebGLVertexArrayObject;
   staticPolyVbo: WebGLBuffer;
   staticPolyIbo: WebGLBuffer;
-  staticSdfVao: WebGLVertexArrayObject;
-  staticSdfVbo: WebGLBuffer;
+  staticSdf: SdfBufferBinding;
   pourPolyVao: WebGLVertexArrayObject;
   pourPolyVbo: WebGLBuffer;
   pourPolyIbo: WebGLBuffer;
-  tracksSdfVao: WebGLVertexArrayObject;
-  tracksSdfVbo: WebGLBuffer;
-  viasSdfVao: WebGLVertexArrayObject;
-  viasSdfVbo: WebGLBuffer;
+  tracksSdf: SdfBufferBinding;
+  viasSdf: SdfBufferBinding;
   msaaFbo: WebGLFramebuffer;
   msaaRb: WebGLRenderbuffer;
   resolveFbo: WebGLFramebuffer;
@@ -365,51 +374,22 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     }
 
     // Compute board-center-relative pan in f64 mm on CPU before uploading f32 uniforms.
-    const panXMm = (this.camera.panXNm - scene.originNm[0]) * 1e-6;
-    const panYMm = (this.camera.panYNm - scene.originNm[1]) * 1e-6;
     const zoomPxPerMm = this.camera.zoomPxPerNm * 1e6;
-    const pxMm = 1.0 / (zoomPxPerMm * this.dpr);
+    const transform: FrameTransform = {
+      panXMm: (this.camera.panXNm - scene.originNm[0]) * 1e-6,
+      panYMm: (this.camera.panYNm - scene.originNm[1]) * 1e-6,
+      zoomPxPerMm,
+      pxMm: 1.0 / (zoomPxPerMm * this.dpr),
+    };
 
     const vis = this.visibility;
 
     // ── Stage 1: Board Substrate, Board Outline, interior cutouts ──────────────
     if (vis.outline) {
-      this.drawPolyRange(
-        res.staticPolyVao,
-        scene.substrate,
-        COLOR_SUBSTRATE,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-      );
-      this.drawSdfRange(
-        res.staticSdfVao,
-        scene.outlineStrokes,
-        COLOR_OUTLINE,
-        1.5,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-        pxMm,
-      );
-      this.drawPolyRange(
-        res.staticPolyVao,
-        scene.cutouts,
-        COLOR_BACKDROP,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-      );
-      this.drawSdfRange(
-        res.staticSdfVao,
-        scene.cutoutStrokes,
-        COLOR_OUTLINE,
-        1.3,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-        pxMm,
-      );
+      this.drawPolyRange(res.staticPolyVao, scene.substrate, COLOR_SUBSTRATE, transform);
+      this.drawSdfRange(res.staticSdf, scene.outlineStrokes, COLOR_OUTLINE, 1.5, transform);
+      this.drawPolyRange(res.staticPolyVao, scene.cutouts, COLOR_BACKDROP, transform);
+      this.drawSdfRange(res.staticSdf, scene.cutoutStrokes, COLOR_OUTLINE, 1.3, transform);
     }
 
     // ── Stage 2: Filled Copper Zones (bottom-to-top, 4x MSAA FBO composite) ──
@@ -421,14 +401,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
         const rgb = this.layerColors.get(layerId) ?? FALLBACK_LAYER_RGB;
         this.renderIntoMsaaAndBlit(ALPHA_POUR, () => {
-          this.drawPolyRange(
-            res.pourPolyVao,
-            pourRange,
-            [rgb[0], rgb[1], rgb[2], 1.0],
-            panXMm,
-            panYMm,
-            zoomPxPerMm,
-          );
+          this.drawPolyRange(res.pourPolyVao, pourRange, [rgb[0], rgb[1], rgb[2], 1.0], transform);
         });
       }
     }
@@ -441,22 +414,11 @@ export class WebGL2BoardRenderer implements BoardRenderer {
             res.staticPolyVao,
             scene.keepoutFills,
             [COLOR_KEEPOUT_FILL[0], COLOR_KEEPOUT_FILL[1], COLOR_KEEPOUT_FILL[2], 1.0],
-            panXMm,
-            panYMm,
-            zoomPxPerMm,
+            transform,
           );
         });
       }
-      this.drawSdfRange(
-        res.staticSdfVao,
-        scene.keepoutStrokes,
-        COLOR_KEEPOUT_STROKE,
-        1.0,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-        pxMm,
-      );
+      this.drawSdfRange(res.staticSdf, scene.keepoutStrokes, COLOR_KEEPOUT_STROKE, 1.0, transform);
     }
 
     // ── Stage 4: Round-capped tracks (bottom-to-top, 4x MSAA FBO composite) ──
@@ -470,14 +432,11 @@ export class WebGL2BoardRenderer implements BoardRenderer {
         const rgb = this.layerColors.get(layerId) ?? FALLBACK_LAYER_RGB;
         this.renderIntoMsaaAndBlit(ALPHA_TRACK, () => {
           this.drawSdfRange(
-            res.tracksSdfVao,
+            res.tracksSdf,
             trackRange,
             [rgb[0], rgb[1], rgb[2], 1.0],
             1.0,
-            panXMm,
-            panYMm,
-            zoomPxPerMm,
-            pxMm,
+            transform,
           );
         });
       }
@@ -491,77 +450,29 @@ export class WebGL2BoardRenderer implements BoardRenderer {
         if (!smdRange || smdRange.count === 0) continue;
         const rgb = this.layerColors.get(layerId) ?? FALLBACK_LAYER_RGB;
         this.drawSdfRange(
-          res.staticSdfVao,
+          res.staticSdf,
           smdRange,
           [rgb[0], rgb[1], rgb[2], ALPHA_PAD],
           1.0,
-          panXMm,
-          panYMm,
-          zoomPxPerMm,
-          pxMm,
+          transform,
         );
       }
 
-      this.drawSdfRange(
-        res.staticSdfVao,
-        scene.thtPads,
-        COLOR_THT_PAD,
-        1.0,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-        pxMm,
-      );
+      this.drawSdfRange(res.staticSdf, scene.thtPads, COLOR_THT_PAD, 1.0, transform);
 
       for (const bucket of scene.multiLayerPads) {
         if (bucket.count === 0) continue;
         if (!isMultiLayerPadVisible(vis, bucket.layerIds)) continue;
-        this.drawSdfRange(
-          res.staticSdfVao,
-          bucket,
-          COLOR_THT_PAD,
-          1.0,
-          panXMm,
-          panYMm,
-          zoomPxPerMm,
-          pxMm,
-        );
+        this.drawSdfRange(res.staticSdf, bucket, COLOR_THT_PAD, 1.0, transform);
       }
 
-      this.drawSdfRange(
-        res.staticSdfVao,
-        scene.padDrills,
-        COLOR_DRILL,
-        1.5,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-        pxMm,
-      );
+      this.drawSdfRange(res.staticSdf, scene.padDrills, COLOR_DRILL, 1.5, transform);
     }
 
     // ── Stage 6: Through-Vias (outer ring #e2e8f0, drill #0f172a) ────────────
     if (vis.vias && frame) {
-      this.drawSdfRange(
-        res.viasSdfVao,
-        frame.outerRange,
-        COLOR_VIA_OUTER,
-        1.5,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-        pxMm,
-      );
-      this.drawSdfRange(
-        res.viasSdfVao,
-        frame.drillRange,
-        COLOR_DRILL,
-        1.5,
-        panXMm,
-        panYMm,
-        zoomPxPerMm,
-        pxMm,
-      );
+      this.drawSdfRange(res.viasSdf, frame.outerRange, COLOR_VIA_OUTER, 1.5, transform);
+      this.drawSdfRange(res.viasSdf, frame.drillRange, COLOR_DRILL, 1.5, transform);
     }
   }
 
@@ -579,18 +490,18 @@ export class WebGL2BoardRenderer implements BoardRenderer {
       gl.deleteProgram(r.blit.program);
       gl.deleteVertexArray(r.blitVao);
       gl.deleteVertexArray(r.staticPolyVao);
-      gl.deleteVertexArray(r.staticSdfVao);
+      gl.deleteVertexArray(r.staticSdf.vao);
       gl.deleteVertexArray(r.pourPolyVao);
-      gl.deleteVertexArray(r.tracksSdfVao);
-      gl.deleteVertexArray(r.viasSdfVao);
+      gl.deleteVertexArray(r.tracksSdf.vao);
+      gl.deleteVertexArray(r.viasSdf.vao);
       gl.deleteBuffer(r.quadVbo);
       gl.deleteBuffer(r.staticPolyVbo);
       gl.deleteBuffer(r.staticPolyIbo);
-      gl.deleteBuffer(r.staticSdfVbo);
+      gl.deleteBuffer(r.staticSdf.vbo);
       gl.deleteBuffer(r.pourPolyVbo);
       gl.deleteBuffer(r.pourPolyIbo);
-      gl.deleteBuffer(r.tracksSdfVbo);
-      gl.deleteBuffer(r.viasSdfVbo);
+      gl.deleteBuffer(r.tracksSdf.vbo);
+      gl.deleteBuffer(r.viasSdf.vbo);
       gl.deleteFramebuffer(r.msaaFbo);
       gl.deleteRenderbuffer(r.msaaRb);
       gl.deleteFramebuffer(r.resolveFbo);
@@ -649,22 +560,23 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     const blitVao = gl.createVertexArray();
     if (!blitVao) throw new Error('Failed to create BLIT VAO');
 
+    const createSdfBinding = (): SdfBufferBinding => {
+      const vbo = createBuf();
+      return { vao: createSdfVao(gl, quadVbo, vbo), vbo };
+    };
+
     const staticPolyVbo = createBuf();
     const staticPolyIbo = createBuf();
     const staticPolyVao = createPolyVao(gl, staticPolyVbo, staticPolyIbo);
 
-    const staticSdfVbo = createBuf();
-    const staticSdfVao = createSdfVao(gl, quadVbo, staticSdfVbo);
+    const staticSdf = createSdfBinding();
 
     const pourPolyVbo = createBuf();
     const pourPolyIbo = createBuf();
     const pourPolyVao = createPolyVao(gl, pourPolyVbo, pourPolyIbo);
 
-    const tracksSdfVbo = createBuf();
-    const tracksSdfVao = createSdfVao(gl, quadVbo, tracksSdfVbo);
-
-    const viasSdfVbo = createBuf();
-    const viasSdfVao = createSdfVao(gl, quadVbo, viasSdfVbo);
+    const tracksSdf = createSdfBinding();
+    const viasSdf = createSdfBinding();
 
     const msaaFbo = gl.createFramebuffer();
     const msaaRb = gl.createRenderbuffer();
@@ -692,15 +604,12 @@ export class WebGL2BoardRenderer implements BoardRenderer {
       staticPolyVao,
       staticPolyVbo,
       staticPolyIbo,
-      staticSdfVao,
-      staticSdfVbo,
+      staticSdf,
       pourPolyVao,
       pourPolyVbo,
       pourPolyIbo,
-      tracksSdfVao,
-      tracksSdfVbo,
-      viasSdfVao,
-      viasSdfVbo,
+      tracksSdf,
+      viasSdf,
       msaaFbo,
       msaaRb,
       resolveFbo,
@@ -765,7 +674,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
       gl.STATIC_DRAW,
     );
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.staticSdfVbo);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.staticSdf.vbo);
     gl.bufferData(
       gl.ARRAY_BUFFER,
       scene ? scene.sdfInstances : new Float32Array(0),
@@ -778,14 +687,14 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     const gl = this.gl;
     const frame = this.dynamicFrame;
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.tracksSdfVbo);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.tracksSdf.vbo);
     gl.bufferData(
       gl.ARRAY_BUFFER,
       frame ? frame.tracksBuffer : new Float32Array(0),
       gl.DYNAMIC_DRAW,
     );
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.viasSdfVbo);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.viasSdf.vbo);
     gl.bufferData(gl.ARRAY_BUFFER, frame ? frame.viasBuffer : new Float32Array(0), gl.DYNAMIC_DRAW);
   }
 
@@ -809,17 +718,15 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     vao: WebGLVertexArrayObject,
     range: IndexRange,
     color: Rgba,
-    panXMm: number,
-    panYMm: number,
-    zoomPxPerMm: number,
+    transform: FrameTransform,
   ): void {
     if (!this.res || range.indexCount === 0) return;
     const gl = this.gl;
     const p = this.res.poly;
 
     gl.useProgram(p.program);
-    gl.uniform2f(p.uPanMm, panXMm, panYMm);
-    gl.uniform1f(p.uZoomPxPerMm, zoomPxPerMm);
+    gl.uniform2f(p.uPanMm, transform.panXMm, transform.panYMm);
+    gl.uniform1f(p.uZoomPxPerMm, transform.zoomPxPerMm);
     gl.uniform2f(p.uViewportPx, this.cssWidth, this.cssHeight);
     gl.uniform4f(p.uColor, color[0], color[1], color[2], color[3]);
 
@@ -829,37 +736,28 @@ export class WebGL2BoardRenderer implements BoardRenderer {
   }
 
   private drawSdfRange(
-    vao: WebGLVertexArrayObject,
+    binding: SdfBufferBinding,
     range: InstanceRange,
     color: Rgba,
     minWidthPx: number,
-    panXMm: number,
-    panYMm: number,
-    zoomPxPerMm: number,
-    pxMm: number,
+    transform: FrameTransform,
   ): void {
     if (!this.res || range.count === 0) return;
     const gl = this.gl;
     const s = this.res.sdf;
 
     gl.useProgram(s.program);
-    gl.uniform2f(s.uPanMm, panXMm, panYMm);
-    gl.uniform1f(s.uZoomPxPerMm, zoomPxPerMm);
+    gl.uniform2f(s.uPanMm, transform.panXMm, transform.panYMm);
+    gl.uniform1f(s.uZoomPxPerMm, transform.zoomPxPerMm);
     gl.uniform2f(s.uViewportPx, this.cssWidth, this.cssHeight);
     gl.uniform1f(s.uMinWidthPx, minWidthPx);
-    gl.uniform1f(s.uPxMm, pxMm);
+    gl.uniform1f(s.uPxMm, transform.pxMm);
     gl.uniform4f(s.uColor, color[0], color[1], color[2], color[3]);
 
-    gl.bindVertexArray(vao);
+    gl.bindVertexArray(binding.vao);
     // Offset instance attribute pointers for non-zero base instance in WebGL2.
-    const instVbo =
-      vao === this.res.staticSdfVao
-        ? this.res.staticSdfVbo
-        : vao === this.res.tracksSdfVao
-          ? this.res.tracksSdfVbo
-          : this.res.viasSdfVbo;
     const baseByteOffset = range.offset * SDF_STRIDE_BYTES;
-    gl.bindBuffer(gl.ARRAY_BUFFER, instVbo);
+    gl.bindBuffer(gl.ARRAY_BUFFER, binding.vbo);
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, SDF_STRIDE_BYTES, baseByteOffset);
     gl.vertexAttribPointer(2, 4, gl.FLOAT, false, SDF_STRIDE_BYTES, baseByteOffset + 16);
 

@@ -2,8 +2,12 @@
 /**
  * Verifies ADR-0016 JS dependency and SPDX license policy:
  *  1. Browser runtime `dependencies` in `web/package.json` contain only `svelte`.
- *  2. All installed packages (prod + dev) satisfy the permissive Apache-2.0-compatible
- *     SPDX allowlist (with documented dev-only `BlueOak-1.0.0` allowance).
+ *  2. Production runtime dependencies (`--prod`) satisfy the permissive
+ *     Apache-2.0-compatible SPDX allowlist with zero exceptions.
+ *  3. All installed packages (prod + dev) satisfy the permissive Apache-2.0-compatible
+ *     SPDX allowlist, with narrow build/CLI-only `devDependencies` exceptions for
+ *     `BlueOak-1.0.0`, `lightningcss`/`lightningcss-*` (`MPL-2.0`, transitive from
+ *     Vite 8), and `argparse` (`Python-2.0`, transitive from ESLint 9).
  */
 
 import { execFileSync } from 'node:child_process';

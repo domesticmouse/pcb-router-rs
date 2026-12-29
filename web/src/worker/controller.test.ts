@@ -460,6 +460,20 @@ describe('WorkerController', () => {
       expect.objectContaining({ status: 'Running', elapsedMs: 500 }),
     );
 
+    // Render an initial progress frame before pinning
+    const initialFrame = makeStubFrame(1, 0);
+    const initialMeta = makeStubMeta(1, 'Signal Routing');
+    worker.emit({
+      type: 'progress',
+      runId: runReq.runId,
+      totalEvents: 2,
+      activePhase: 'Signal Routing',
+      elapsedMs: 500,
+      eventMeta: initialMeta,
+      frame: initialFrame,
+    });
+    expect(onFrame).toHaveBeenCalledTimes(1);
+
     // Pin the canvas mid-run: incoming progress and runComplete must NOT swap the canvas frame
     controller.setScrubMode('Pinned');
     worker.emit({
@@ -471,7 +485,7 @@ describe('WorkerController', () => {
       eventMeta: makeStubMeta(9, 'Post-Opt'),
       frame: makeStubFrame(9),
     });
-    expect(onFrame).not.toHaveBeenCalled();
+    expect(onFrame).toHaveBeenCalledTimes(1);
 
     worker.emit({
       type: 'runComplete',
@@ -482,9 +496,15 @@ describe('WorkerController', () => {
       frame: makeStubFrame(19),
     });
     expect(scheduler.activeCount()).toBe(0);
-    expect(onFrame).not.toHaveBeenCalled();
+    expect(onFrame).toHaveBeenCalledTimes(1);
     expect(onTelemetry).toHaveBeenLastCalledWith(
-      expect.objectContaining({ status: 'Finished', elapsedMs: 612.5, totalEvents: 20 }),
+      expect.objectContaining({
+        status: 'Finished',
+        elapsedMs: 612.5,
+        totalEvents: 20,
+        currentFrameIndex: 1,
+        eventMeta: initialMeta,
+      }),
     );
 
     controller.dispose();
@@ -712,6 +732,569 @@ describe('WorkerController', () => {
       type: 'getFrame',
       runId: runReq.runId,
       frameIndex: 9,
+      knownPourRevision: 0,
+    });
+
+    controller.dispose();
+  });
+
+  it('retargets initial load to GridRouter across fetch(), worker boot, and in-flight loadBoard', async () => {
+    // (a) Retarget during in-flight fetch()
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<(res: Response) => void> = [];
+    const fetchFn = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+        resolvers.push(resolve);
+      });
+    }) as unknown as typeof fetch;
+
+    const a = setupController({ fetchFn });
+    const fetchPromise = a.controller.loadFixture(
+      { id: 'kick_drum', hasPro: false },
+      'reference',
+      'https://example.test/viewer/',
+    );
+    a.controller.startRun('grid');
+    expect(signals[0]!.aborted).toBe(false);
+    expect(a.controller.getStatus()).toBe('Loading');
+
+    resolvers[0]!(new Response('(kicad_pcb kick)', { status: 200 }));
+    await fetchPromise;
+
+    expect(a.workers).toHaveLength(1);
+    const workerA = a.workers[0]!;
+    workerA.emit({ type: 'ready' });
+    const loadA = workerA.posted.find((m) => m.type === 'loadBoard');
+    if (!loadA || loadA.type !== 'loadBoard') throw new Error('expected loadBoard');
+    workerA.emit({
+      type: 'boardLoaded',
+      requestId: loadA.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    expect(workerA.posted.filter((m) => m.type === 'loadReference')).toHaveLength(0);
+    expect(workerA.posted.at(-1)).toMatchObject({ type: 'startRun', mode: 'grid' });
+    expect(a.controller.getStatus()).toBe('Running');
+    a.controller.dispose();
+
+    // (b) Retarget during booting worker's pendingIntent
+    const b = setupController();
+    b.controller.loadBoardStrings('kick_drum', '(kicad_pcb kick)', null, 'reference');
+    b.controller.startRun('grid');
+    expect(b.workers).toHaveLength(1);
+    const workerB = b.workers[0]!;
+    workerB.emit({ type: 'ready' });
+    const loadB = workerB.posted.find((m) => m.type === 'loadBoard');
+    if (!loadB || loadB.type !== 'loadBoard') throw new Error('expected loadBoard');
+    workerB.emit({
+      type: 'boardLoaded',
+      requestId: loadB.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    expect(workerB.posted.filter((m) => m.type === 'loadReference')).toHaveLength(0);
+    expect(workerB.posted.at(-1)).toMatchObject({ type: 'startRun', mode: 'grid' });
+    expect(b.controller.getStatus()).toBe('Running');
+    b.controller.dispose();
+
+    // (c) Retarget during in-flight loadBoard
+    const c = setupController();
+    c.controller.loadBoardStrings('kick_drum', '(kicad_pcb kick)', null, 'reference');
+    const workerC = c.workers[0]!;
+    workerC.emit({ type: 'ready' });
+    const loadC = workerC.posted.find((m) => m.type === 'loadBoard');
+    if (!loadC || loadC.type !== 'loadBoard') throw new Error('expected loadBoard');
+
+    c.controller.startRun('grid');
+    expect(c.workers).toHaveLength(1);
+    expect(workerC.posted.filter((m) => m.type === 'loadBoard')).toHaveLength(1);
+    expect(c.controller.getStatus()).toBe('Loading');
+
+    workerC.emit({
+      type: 'boardLoaded',
+      requestId: loadC.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    expect(workerC.posted.filter((m) => m.type === 'loadReference')).toHaveLength(0);
+    expect(workerC.posted.at(-1)).toMatchObject({ type: 'startRun', mode: 'grid' });
+    expect(c.controller.getStatus()).toBe('Running');
+    c.controller.dispose();
+  });
+
+  it('retargets initial routed deep link to KiCad Reference without launching a routed run', async () => {
+    // (a) Retarget during in-flight fetch()
+    const resolvers: Array<(res: Response) => void> = [];
+    const signals: AbortSignal[] = [];
+    const fetchFn = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+        resolvers.push(resolve);
+      });
+    }) as unknown as typeof fetch;
+
+    const a = setupController({ fetchFn });
+    const fetchPromise = a.controller.loadFixture(
+      { id: 'drum_sequencer_riser', hasPro: false },
+      'grid',
+      'https://example.test/viewer/',
+    );
+    a.controller.switchToReference();
+    expect(signals[0]!.aborted).toBe(false);
+    expect(a.controller.getStatus()).toBe('Loading');
+
+    resolvers[0]!(new Response('(kicad_pcb drum)', { status: 200 }));
+    await fetchPromise;
+
+    const workerA = a.workers[0]!;
+    workerA.emit({ type: 'ready' });
+    const loadA = workerA.posted.find((m) => m.type === 'loadBoard');
+    if (!loadA || loadA.type !== 'loadBoard') throw new Error('expected loadBoard');
+    workerA.emit({
+      type: 'boardLoaded',
+      requestId: loadA.requestId,
+      scene: makeStubStaticScene('drum_sequencer_riser'),
+    });
+    expect(workerA.posted.filter((m) => m.type === 'startRun')).toHaveLength(0);
+    const refA = workerA.posted.at(-1)!;
+    expect(refA.type).toBe('loadReference');
+    if (refA.type !== 'loadReference') throw new Error('expected loadReference');
+    workerA.emit({
+      type: 'frameData',
+      runId: refA.runId,
+      eventMeta: makeStubMeta(0),
+      frame: makeStubFrame(0),
+    });
+    expect(a.controller.getStatus()).toBe('Idle');
+    a.controller.dispose();
+
+    // (b) Retarget during worker boot
+    const b = setupController();
+    b.controller.loadBoardStrings('drum_sequencer_riser', '(kicad_pcb drum)', null, 'grid');
+    b.controller.switchToReference();
+    expect(b.controller.getStatus()).toBe('Loading');
+    expect(b.workers).toHaveLength(1);
+    const workerB = b.workers[0]!;
+    workerB.emit({ type: 'ready' });
+    const loadB = workerB.posted.find((m) => m.type === 'loadBoard');
+    if (!loadB || loadB.type !== 'loadBoard') throw new Error('expected loadBoard');
+    workerB.emit({
+      type: 'boardLoaded',
+      requestId: loadB.requestId,
+      scene: makeStubStaticScene('drum_sequencer_riser'),
+    });
+    expect(workerB.posted.filter((m) => m.type === 'startRun')).toHaveLength(0);
+    expect(workerB.posted.at(-1)?.type).toBe('loadReference');
+    b.controller.dispose();
+
+    // (c) Retarget during in-flight loadBoard
+    const c = setupController();
+    c.controller.loadBoardStrings('drum_sequencer_riser', '(kicad_pcb drum)', null, 'grid');
+    const workerC = c.workers[0]!;
+    workerC.emit({ type: 'ready' });
+    const loadC = workerC.posted.find((m) => m.type === 'loadBoard');
+    if (!loadC || loadC.type !== 'loadBoard') throw new Error('expected loadBoard');
+
+    c.controller.switchToReference();
+    expect(c.controller.getStatus()).toBe('Loading');
+    expect(workerC.terminated).toBe(false);
+
+    workerC.emit({
+      type: 'boardLoaded',
+      requestId: loadC.requestId,
+      scene: makeStubStaticScene('drum_sequencer_riser'),
+    });
+    expect(workerC.posted.filter((m) => m.type === 'startRun')).toHaveLength(0);
+    const refC = workerC.posted.at(-1)!;
+    expect(refC.type).toBe('loadReference');
+    if (refC.type !== 'loadReference') throw new Error('expected loadReference');
+    workerC.emit({
+      type: 'frameData',
+      runId: refC.runId,
+      eventMeta: makeStubMeta(0),
+      frame: makeStubFrame(0),
+    });
+    expect(c.controller.getStatus()).toBe('Idle');
+    c.controller.dispose();
+  });
+
+  it('retargets in-flight fixture switch A -> B without dropping B or reusing B worker heap for A', async () => {
+    // (a) During fetch() of fixture B after A is committed
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<(res: Response) => void> = [];
+    const fetchFn = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+        resolvers.push(resolve);
+      });
+    }) as unknown as typeof fetch;
+
+    const a = setupController({ fetchFn });
+    a.controller.loadBoardStrings('fixture_a', '(kicad_pcb A)', null, 'reference');
+    completeReferenceBoot(a.workers[0]!, 'fixture_a');
+    expect(a.controller.getCommittedFixtureId()).toBe('fixture_a');
+
+    const switchPromise = a.controller.loadFixture(
+      { id: 'fixture_b', hasPro: false },
+      'reference',
+      'https://example.test/viewer/',
+    );
+    expect(a.workers[0]!.terminated).toBe(true);
+
+    // Click GridRouter while B is fetching
+    a.controller.startRun('grid');
+    expect(signals[0]!.aborted).toBe(false);
+
+    resolvers[0]!(new Response('(kicad_pcb B)', { status: 200 }));
+    await switchPromise;
+
+    expect(a.workers).toHaveLength(2);
+    const workerB1 = a.workers[1]!;
+    workerB1.emit({ type: 'ready' });
+    const loadsB1 = workerB1.posted.filter((m) => m.type === 'loadBoard');
+    expect(loadsB1).toHaveLength(1);
+    expect(loadsB1[0]).toMatchObject({ type: 'loadBoard', pcbText: '(kicad_pcb B)' });
+    const loadReqB1 = loadsB1[0]!;
+    if (loadReqB1.type !== 'loadBoard') throw new Error('expected loadBoard');
+    workerB1.emit({
+      type: 'boardLoaded',
+      requestId: loadReqB1.requestId,
+      scene: makeStubStaticScene('fixture_b'),
+    });
+    expect(a.controller.getCommittedFixtureId()).toBe('fixture_b');
+    expect(a.onBoardLoaded).toHaveBeenLastCalledWith(expect.anything(), { refitCamera: true });
+    expect(workerB1.posted.at(-1)).toMatchObject({ type: 'startRun', mode: 'grid' });
+    a.controller.dispose();
+
+    // (b) During in-flight loadBoard(B) after A is committed
+    const b = setupController();
+    b.controller.loadBoardStrings('fixture_a', '(kicad_pcb A)', null, 'reference');
+    completeReferenceBoot(b.workers[0]!, 'fixture_a');
+
+    b.controller.loadBoardStrings('fixture_b', '(kicad_pcb B)', null, 'reference');
+    expect(b.workers[0]!.terminated).toBe(true);
+    expect(b.workers).toHaveLength(2);
+    const workerB2 = b.workers[1]!;
+    workerB2.emit({ type: 'ready' });
+    const loadReqB2 = workerB2.posted.find((m) => m.type === 'loadBoard');
+    if (!loadReqB2 || loadReqB2.type !== 'loadBoard') throw new Error('expected loadBoard');
+
+    // Click GridRouter while loadBoard(B) is in flight
+    b.controller.startRun('grid');
+    expect(workerB2.terminated).toBe(false);
+    expect(b.workers).toHaveLength(2);
+    // Must NOT enqueue loadBoard(A) behind loadBoard(B) on workerB2!
+    const loadsB2 = workerB2.posted.filter((m) => m.type === 'loadBoard');
+    expect(loadsB2).toHaveLength(1);
+    expect(loadsB2[0]).toMatchObject({ type: 'loadBoard', pcbText: '(kicad_pcb B)' });
+
+    workerB2.emit({
+      type: 'boardLoaded',
+      requestId: loadReqB2.requestId,
+      scene: makeStubStaticScene('fixture_b'),
+    });
+    expect(b.controller.getCommittedFixtureId()).toBe('fixture_b');
+    expect(workerB2.posted.at(-1)).toMatchObject({ type: 'startRun', mode: 'grid' });
+    b.controller.dispose();
+  });
+
+  it('switches modes cleanly while Running and while a respawned worker is booting', () => {
+    const { controller, workers } = setupController();
+
+    controller.loadBoardStrings('kick_drum', '(kicad_pcb)', null, 'grid');
+    const worker1 = workers[0]!;
+    worker1.emit({ type: 'ready' });
+    const load1 = worker1.posted[1]!;
+    if (load1.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker1.emit({
+      type: 'boardLoaded',
+      requestId: load1.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    expect(controller.getStatus()).toBe('Running');
+
+    // Switch to KiCad Reference mid-run -> hard-cancels worker1, spawns worker2
+    controller.switchToReference();
+    expect(worker1.terminated).toBe(true);
+    expect(workers).toHaveLength(2);
+    expect(controller.getStatus()).toBe('Loading');
+
+    // While worker2 is still booting, switch again to ShapeRouter -> coalesces on worker2
+    controller.startRun('shape');
+    expect(workers).toHaveLength(2);
+    const worker2 = workers[1]!;
+    worker2.emit({ type: 'ready' });
+    const load2 = worker2.posted.find((m) => m.type === 'loadBoard');
+    if (!load2 || load2.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker2.emit({
+      type: 'boardLoaded',
+      requestId: load2.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    expect(worker2.posted.at(-1)).toMatchObject({ type: 'startRun', mode: 'shape' });
+
+    controller.dispose();
+  });
+
+  it('accumulates rapid stepFrame(+1) and stepFrame(-1) across in-flight getFrame calls and clamps boundaries', () => {
+    const { controller, workers, onFrame } = setupController();
+
+    controller.loadBoardStrings('kick_drum', '(kicad_pcb)', null, 'grid');
+    const worker = workers[0]!;
+    worker.emit({ type: 'ready' });
+    const loadReq = worker.posted[1]!;
+    if (loadReq.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker.emit({
+      type: 'boardLoaded',
+      requestId: loadReq.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const runReq = worker.posted[2]!;
+    if (runReq.type !== 'startRun') throw new Error('expected startRun');
+
+    // Finish run with 6 events (indices 0..5), currently at frame 5
+    worker.emit({
+      type: 'runComplete',
+      runId: runReq.runId,
+      totalEvents: 6,
+      elapsedMs: 120,
+      eventMeta: makeStubMeta(5, 'Pour Fill'),
+      frame: makeStubFrame(5, 2),
+    });
+    expect(controller.getCurrentFrameIndex()).toBe(5);
+
+    // Stepping past upper bound is a no-op
+    controller.stepFrame(1);
+    expect(worker.posted.filter((m) => m.type === 'getFrame')).toHaveLength(0);
+
+    // Rapidly press Left 3 times while frame 4 is in flight -> target accumulates 5 -> 4 -> 3 -> 2
+    controller.stepFrame(-1);
+    controller.stepFrame(-1);
+    controller.stepFrame(-1);
+
+    // Only one getFrame (for frame 4) is dispatched while in flight; rendered truth stays 5
+    const getFrames1 = worker.posted.filter((m) => m.type === 'getFrame');
+    expect(getFrames1).toHaveLength(1);
+    expect(getFrames1[0]).toMatchObject({ type: 'getFrame', frameIndex: 4, knownPourRevision: 2 });
+    expect(controller.getCurrentFrameIndex()).toBe(5);
+
+    // Frame 4 arrives -> updates rendered truth to 4 and immediately dispatches accumulated target (2)
+    const frame4 = makeStubFrame(4, 1);
+    worker.emit({
+      type: 'frameData',
+      runId: runReq.runId,
+      eventMeta: makeStubMeta(4, 'Post-Opt'),
+      frame: frame4,
+    });
+    expect(onFrame).toHaveBeenLastCalledWith(frame4);
+    expect(controller.getCurrentFrameIndex()).toBe(4);
+
+    const getFrames2 = worker.posted.filter((m) => m.type === 'getFrame');
+    expect(getFrames2).toHaveLength(2);
+    expect(getFrames2[1]).toMatchObject({ type: 'getFrame', frameIndex: 2, knownPourRevision: 1 });
+
+    // While frame 2 is in flight, step Left past 0 (clamps at 0), then step Right once (-> 1)
+    controller.stepFrame(-1); // 1
+    controller.stepFrame(-1); // 0
+    controller.stepFrame(-1); // clamped at 0
+    controller.stepFrame(1); // 1
+
+    worker.emit({
+      type: 'frameData',
+      runId: runReq.runId,
+      eventMeta: makeStubMeta(2, 'Signal Routing'),
+      frame: makeStubFrame(2, 0),
+    });
+    expect(controller.getCurrentFrameIndex()).toBe(2);
+
+    const getFrames3 = worker.posted.filter((m) => m.type === 'getFrame');
+    expect(getFrames3).toHaveLength(3);
+    expect(getFrames3[2]).toMatchObject({ type: 'getFrame', frameIndex: 1, knownPourRevision: 0 });
+
+    // While frame 1 is in flight, step forward (+1 -> 2) then back (-1 -> 1, matching in-flight)
+    // so no redundant getFrame(1) is sent after frame 1 returns
+    controller.stepFrame(1);
+    controller.stepFrame(-1);
+    worker.emit({
+      type: 'frameData',
+      runId: runReq.runId,
+      eventMeta: makeStubMeta(1, 'Signal Routing'),
+      frame: makeStubFrame(1, 0),
+    });
+    expect(controller.getCurrentFrameIndex()).toBe(1);
+    expect(worker.posted.filter((m) => m.type === 'getFrame')).toHaveLength(3);
+
+    controller.dispose();
+  });
+
+  it('ignores pinning before first run frame renders and handles 1-event run + pinned pour recovery', () => {
+    const { controller, workers, onFrame, onTelemetry } = setupController();
+
+    controller.loadBoardStrings('kick_drum', '(kicad_pcb)', null, 'grid');
+    const worker1 = workers[0]!;
+    worker1.emit({ type: 'ready' });
+    const load1 = worker1.posted[1]!;
+    if (load1.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker1.emit({
+      type: 'boardLoaded',
+      requestId: load1.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const run1 = worker1.posted[2]!;
+    if (run1.type !== 'startRun') throw new Error('expected startRun');
+
+    // Pinning before any run frame renders MUST be ignored
+    controller.setScrubMode('Pinned');
+    expect(controller.getScrubMode()).toBe('FollowLive');
+    controller.toggleLive();
+    expect(controller.getScrubMode()).toBe('FollowLive');
+
+    // 1-event run completes -> renders frame 0 cleanly (not stranded!)
+    const onlyFrame = makeStubFrame(0, 1);
+    const onlyMeta = makeStubMeta(0, 'Pour Fill');
+    worker1.emit({
+      type: 'runComplete',
+      runId: run1.runId,
+      totalEvents: 1,
+      elapsedMs: 15,
+      eventMeta: onlyMeta,
+      frame: onlyFrame,
+    });
+    expect(onFrame).toHaveBeenCalledTimes(1);
+    expect(onFrame).toHaveBeenLastCalledWith(onlyFrame);
+    expect(onTelemetry).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: 'Finished',
+        totalEvents: 1,
+        currentFrameIndex: 0,
+        eventMeta: onlyMeta,
+        scrubMode: 'FollowLive',
+      }),
+    );
+
+    // Now that frame 0 rendered, pinning and returning to Live works cleanly without extra getFrame
+    controller.toggleLive();
+    expect(controller.getScrubMode()).toBe('Pinned');
+    controller.toggleLive();
+    expect(controller.getScrubMode()).toBe('FollowLive');
+    expect(worker1.posted.filter((m) => m.type === 'getFrame')).toHaveLength(0);
+
+    // Start a second run to verify pinned-missed-pour-update recovery when switching back to FollowLive
+    controller.startRun('shape');
+    const worker2 = workers[1]!;
+    worker2.emit({ type: 'ready' });
+    const load2 = worker2.posted.find((m) => m.type === 'loadBoard');
+    if (!load2 || load2.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker2.emit({
+      type: 'boardLoaded',
+      requestId: load2.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const run2 = worker2.posted.find((m) => m.type === 'startRun');
+    if (!run2 || run2.type !== 'startRun') throw new Error('expected startRun');
+
+    // Frame 0 renders -> now pinning is permitted
+    worker2.emit({
+      type: 'progress',
+      runId: run2.runId,
+      totalEvents: 1,
+      activePhase: 'Signal Routing',
+      elapsedMs: 10,
+      eventMeta: makeStubMeta(0, 'Signal Routing'),
+      frame: makeStubFrame(0, 0),
+    });
+    controller.setScrubMode('Pinned');
+    expect(controller.getScrubMode()).toBe('Pinned');
+
+    // While pinned, a pour update arrives (frame 1), followed by a pour-unchanged frame (frame 2)
+    const updatedPours: DynamicFrameScene['pours'] = {
+      vertices: new Float32Array([0, 0, 1, 0, 0, 1]),
+      indices: new Uint32Array([0, 1, 2]),
+      ranges: [{ layerId: 0, indexOffset: 0, indexCount: 3 }],
+    };
+    worker2.emit({
+      type: 'progress',
+      runId: run2.runId,
+      totalEvents: 2,
+      activePhase: 'Pour Fill',
+      elapsedMs: 20,
+      eventMeta: makeStubMeta(1, 'Pour Fill'),
+      frame: { ...makeStubFrame(1, 3), pours: updatedPours },
+    });
+    worker2.emit({
+      type: 'progress',
+      runId: run2.runId,
+      totalEvents: 3,
+      activePhase: 'Pour Fill',
+      elapsedMs: 30,
+      eventMeta: makeStubMeta(2, 'Pour Fill'),
+      frame: { ...makeStubFrame(2, 3), pours: undefined },
+    });
+
+    // Returning to FollowLive patches the missed pour payload onto latestFrame
+    controller.setScrubMode('FollowLive');
+    expect(onFrame).toHaveBeenLastCalledWith(
+      expect.objectContaining({ frameIndex: 2, pourRevision: 3, pours: updatedPours }),
+    );
+
+    controller.dispose();
+  });
+
+  it('recovers to the final frame when clicking Live while a stepFrame getFrame is in flight', () => {
+    const { controller, workers } = setupController();
+
+    controller.loadBoardStrings('kick_drum', '(kicad_pcb)', null, 'grid');
+    const worker = workers[0]!;
+    worker.emit({ type: 'ready' });
+    const loadReq = worker.posted[1]!;
+    if (loadReq.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker.emit({
+      type: 'boardLoaded',
+      requestId: loadReq.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const runReq = worker.posted[2]!;
+    if (runReq.type !== 'startRun') throw new Error('expected startRun');
+
+    // Finish on frame 5 (last frame)
+    worker.emit({
+      type: 'runComplete',
+      runId: runReq.runId,
+      totalEvents: 6,
+      elapsedMs: 90,
+      eventMeta: makeStubMeta(5, 'Pour Fill'),
+      frame: makeStubFrame(5, 2),
+    });
+
+    // Step left to frame 4 -> inFlightFrameIndex = 4, currentFrameIndex still 5
+    controller.stepFrame(-1);
+    expect(controller.getScrubMode()).toBe('Pinned');
+    expect(worker.posted.filter((m) => m.type === 'getFrame')).toHaveLength(1);
+
+    // Click Live BEFORE frame 4 arrives -> switches to FollowLive and queues frame 5
+    controller.toggleLive();
+    expect(controller.getScrubMode()).toBe('FollowLive');
+
+    // When frame 4 returns (pourRevision = 0), controller automatically requests frame 5
+    worker.emit({
+      type: 'frameData',
+      runId: runReq.runId,
+      eventMeta: makeStubMeta(4, 'Signal Routing'),
+      frame: makeStubFrame(4, 0),
+    });
+    const getFrames = worker.posted.filter((m) => m.type === 'getFrame');
+    expect(getFrames).toHaveLength(2);
+    expect(getFrames[1]).toEqual({
+      type: 'getFrame',
+      runId: runReq.runId,
+      frameIndex: 5,
       knownPourRevision: 0,
     });
 

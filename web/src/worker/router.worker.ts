@@ -4,7 +4,7 @@ import init, { type EncodedFrame, WasmSession } from '../wasm-pkg/pcb_wasm.js';
 import { decodeDynamicFrameScene, decodeStaticBoardScene } from '../renderer/decode.ts';
 import type { DynamicFrameScene } from '../renderer/types.ts';
 import { classifyWorkerError } from './classify.ts';
-import type { EventMeta, WorkerRequest, WorkerResponse } from './protocol.ts';
+import type { EventMeta, WorkerErrorKind, WorkerRequest, WorkerResponse } from './protocol.ts';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -71,6 +71,36 @@ function extractFrame(handle: FrameBufferHandle): {
   return { frame, transfer };
 }
 
+function postFrameFromHandle(runId: number, handle: EncodedFrame): void {
+  let eventMetaJson: string;
+  let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
+  try {
+    eventMetaJson = handle.event_meta_json();
+    extracted = extractFrame(handle);
+  } finally {
+    handle.free();
+  }
+
+  const eventMeta = JSON.parse(eventMetaJson) as EventMeta;
+  post({ type: 'frameData', runId, eventMeta, frame: extracted.frame }, extracted.transfer);
+}
+
+function postError(
+  err: unknown,
+  defaultKind: WorkerErrorKind,
+  ids: { readonly requestId?: number; readonly runId?: number } = {},
+): void {
+  const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), defaultKind);
+  post({
+    type: 'error',
+    ...(ids.requestId !== undefined ? { requestId: ids.requestId } : {}),
+    ...(ids.runId !== undefined ? { runId: ids.runId } : {}),
+    fatal: classified.fatal,
+    kind: classified.kind,
+    message: classified.message,
+  });
+}
+
 function handleMessage(msg: WorkerRequest): void {
   if (msg.type === 'init') {
     if (initialized || initializing) {
@@ -92,13 +122,7 @@ function handleMessage(msg: WorkerRequest): void {
         }
       } catch (err) {
         initializing = false;
-        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'init');
-        post({
-          type: 'error',
-          fatal: true,
-          kind: classified.kind,
-          message: classified.message,
-        });
+        postError(err, 'init');
       }
     })();
     return;
@@ -134,14 +158,7 @@ function handleMessage(msg: WorkerRequest): void {
           sdfInstances.buffer,
         ]);
       } catch (err) {
-        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'parse');
-        post({
-          type: 'error',
-          requestId: msg.requestId,
-          fatal: classified.fatal,
-          kind: classified.kind,
-          message: classified.message,
-        });
+        postError(err, 'parse', { requestId: msg.requestId });
       }
       break;
     }
@@ -149,30 +166,9 @@ function handleMessage(msg: WorkerRequest): void {
     case 'loadReference': {
       readAndClearLastPanicMessage();
       try {
-        const handle = session.load_reference(msg.runId);
-        let eventMetaJson: string;
-        let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
-        try {
-          eventMetaJson = handle.event_meta_json();
-          extracted = extractFrame(handle);
-        } finally {
-          handle.free();
-        }
-
-        const eventMeta = JSON.parse(eventMetaJson) as EventMeta;
-        post(
-          { type: 'frameData', runId: msg.runId, eventMeta, frame: extracted.frame },
-          extracted.transfer,
-        );
+        postFrameFromHandle(msg.runId, session.load_reference(msg.runId));
       } catch (err) {
-        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'internal');
-        post({
-          type: 'error',
-          runId: msg.runId,
-          fatal: classified.fatal,
-          kind: classified.kind,
-          message: classified.message,
-        });
+        postError(err, 'internal', { runId: msg.runId });
       }
       break;
     }
@@ -228,14 +224,7 @@ function handleMessage(msg: WorkerRequest): void {
           extracted.transfer,
         );
       } catch (err) {
-        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'route');
-        post({
-          type: 'error',
-          runId: msg.runId,
-          fatal: classified.fatal,
-          kind: classified.kind,
-          message: classified.message,
-        });
+        postError(err, 'route', { runId: msg.runId });
       }
       break;
     }
@@ -243,30 +232,12 @@ function handleMessage(msg: WorkerRequest): void {
     case 'getFrame': {
       readAndClearLastPanicMessage();
       try {
-        const handle = session.get_frame(msg.runId, msg.frameIndex, msg.knownPourRevision);
-        let eventMetaJson: string;
-        let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
-        try {
-          eventMetaJson = handle.event_meta_json();
-          extracted = extractFrame(handle);
-        } finally {
-          handle.free();
-        }
-
-        const eventMeta = JSON.parse(eventMetaJson) as EventMeta;
-        post(
-          { type: 'frameData', runId: msg.runId, eventMeta, frame: extracted.frame },
-          extracted.transfer,
+        postFrameFromHandle(
+          msg.runId,
+          session.get_frame(msg.runId, msg.frameIndex, msg.knownPourRevision),
         );
       } catch (err) {
-        const classified = classifyWorkerError(err, readAndClearLastPanicMessage(), 'internal');
-        post({
-          type: 'error',
-          runId: msg.runId,
-          fatal: classified.fatal,
-          kind: classified.kind,
-          message: classified.message,
-        });
+        postError(err, 'internal', { runId: msg.runId });
       }
       break;
     }
