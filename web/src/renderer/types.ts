@@ -107,18 +107,3 @@ export interface BoardRenderer {
   render(): void;
   dispose(): void;
 }
-
-export function createDefaultVisibility(layers: readonly LayerMeta[]): LayerVisibility {
-  const layerMap: Record<number, boolean> = {};
-  for (const layer of layers) {
-    layerMap[layer.id] = true;
-  }
-  return {
-    layers: layerMap,
-    outline: true,
-    pads: true,
-    vias: true,
-    keepouts: true,
-    pours: true,
-  };
-}

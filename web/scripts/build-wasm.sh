@@ -3,6 +3,7 @@ set -euo pipefail
 
 MODE="dev"
 NO_OPT="false"
+PRINT_WBG_VERSION="false"
 
 for arg in "$@"; do
   case "$arg" in
@@ -15,13 +16,16 @@ for arg in "$@"; do
     --no-opt)
       NO_OPT="true"
       ;;
+    --print-wbg-version)
+      PRINT_WBG_VERSION="true"
+      ;;
     -h|--help)
-      echo "Usage: $0 [--dev | --release] [--no-opt]"
+      echo "Usage: $0 [--dev | --release] [--no-opt] | --print-wbg-version"
       exit 0
       ;;
     *)
       echo "Error: unknown argument '$arg'" >&2
-      echo "Usage: $0 [--dev | --release] [--no-opt]" >&2
+      echo "Usage: $0 [--dev | --release] [--no-opt] | --print-wbg-version" >&2
       exit 1
       ;;
   esac
@@ -51,6 +55,11 @@ EXPECTED_WBG_VERSION="$(awk '
 if [[ -z "$EXPECTED_WBG_VERSION" ]]; then
   echo "Error: could not determine wasm-bindgen version from ${LOCK_PATH}" >&2
   exit 1
+fi
+
+if [[ "$PRINT_WBG_VERSION" == "true" ]]; then
+  echo "$EXPECTED_WBG_VERSION"
+  exit 0
 fi
 
 if ! command -v wasm-bindgen >/dev/null 2>&1; then
