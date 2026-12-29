@@ -26,14 +26,7 @@ runs:
       id: wbg
       shell: bash
       run: |
-        WBG_VERSION="$(awk '
-          $0 == "name = \"wasm-bindgen\"" { found = 1; next }
-          found && /^version = / {
-            gsub(/^version = "|"/, "", $0)
-            print $0
-            exit
-          }
-        ' crates/pcb-wasm/Cargo.lock)"
+        WBG_VERSION="$(./web/scripts/build-wasm.sh --print-wbg-version)"
         if [[ -z "$WBG_VERSION" ]]; then
           echo "Failed to parse wasm-bindgen version from crates/pcb-wasm/Cargo.lock" >&2
           exit 1
