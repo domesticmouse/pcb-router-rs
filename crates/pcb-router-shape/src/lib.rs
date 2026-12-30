@@ -71,8 +71,8 @@ pub use post_opt::{
     canonicalize_solution_with_verbatim, normalize_track_endpoints, optimize_net,
 };
 pub use pour_penalties::{
-    DEFAULT_ANTIPAD_WEB_COST_NM, DEFAULT_POUR_CROSS_COST_FACTOR, PourPenalties,
-    clip_segment_to_polygon,
+    DEFAULT_ANTIPAD_WEB_COST_NM, DEFAULT_POUR_CROSS_COST_FACTOR, PourCrossScratch, PourPenalties,
+    clip_segment_to_polygon, clip_segment_to_polygon_into,
 };
 pub use rails::{EscapeRails, LayerRails};
 pub use spatial::{
