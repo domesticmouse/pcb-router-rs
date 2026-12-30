@@ -25,8 +25,9 @@ use self::elements::{
     parse_zone_pour_rules,
 };
 use self::geometry::{
-    chain_open_segments_mm, collect_graphic_edge_cuts, collect_graphic_edge_cuts_slice,
-    compute_edge_bounds_mm, compute_fallback_bounds_mm, parse_at_opt_rot, parse_pts_mm, parse_xy,
+    DEFAULT_ARC_TOL_MM, MAX_ARC_STEPS, chain_open_segments_mm, collect_graphic_edge_cuts,
+    collect_graphic_edge_cuts_slice, compute_edge_bounds_mm, compute_fallback_bounds_mm,
+    parse_at_opt_rot, parse_pts_mm, parse_xy, sanitize_arc_tol_mm, tessellate_arc_mm_checked,
 };
 use self::rules::resolve_design_rules;
 
@@ -257,7 +258,9 @@ pub fn parse_kicad_pcb_str(
     }
 
     let mut warnings = Vec::new();
-    let arc_tol = options.arc_tolerance_mm.unwrap_or(0.001).max(0.0001);
+    let mut pad_warnings = 0usize;
+    let mut arc_cap_hits = 0usize;
+    let arc_tol = sanitize_arc_tol_mm(options.arc_tolerance_mm.unwrap_or(DEFAULT_ARC_TOL_MM));
 
     let format_version = root.find_child("version").and_then(|v| v.get(1)?.as_u32());
     let generator = root
@@ -298,6 +301,7 @@ pub fn parse_kicad_pcb_str(
         arc_tol,
         &mut edge_closed_loops_mm,
         &mut edge_open_segs_mm,
+        &mut arc_cap_hits,
     );
 
     for fp in root
@@ -316,6 +320,7 @@ pub fn parse_kicad_pcb_str(
             arc_tol,
             &mut edge_closed_loops_mm,
             &mut edge_open_segs_mm,
+            &mut arc_cap_hits,
         );
 
         let fp_zone_connect =
@@ -330,6 +335,7 @@ pub fn parse_kicad_pcb_str(
                 &layer_map,
                 layers.len(),
                 &mut net_registry,
+                &mut pad_warnings,
                 &mut warnings,
             ) {
                 raw_pads.push(rp);
@@ -344,6 +350,7 @@ pub fn parse_kicad_pcb_str(
                 &layer_map,
                 layers.len(),
                 arc_tol,
+                &mut arc_cap_hits,
             ) {
                 raw_keepouts.push(ko);
             }
@@ -407,7 +414,10 @@ pub fn parse_kicad_pcb_str(
             continue;
         };
         arcs_count += 1;
-        let pts = tessellate_arc_mm(start, mid, end, arc_tol);
+        let (pts, cap_hit) = tessellate_arc_mm_checked(start, mid, end, arc_tol);
+        if cap_hit {
+            arc_cap_hits += 1;
+        }
         for pair in pts.windows(2) {
             raw_tracks.push(RawTrack {
                 net,
@@ -459,6 +469,7 @@ pub fn parse_kicad_pcb_str(
                 &layer_map,
                 layers.len(),
                 arc_tol,
+                &mut arc_cap_hits,
             ) {
                 raw_keepouts.push(ko);
             }
@@ -492,7 +503,7 @@ pub fn parse_kicad_pcb_str(
             if let Some(poly_expr) = find_child_in(zone, "polygon")
                 && let Some(pts_expr) = find_child_in(poly_expr, "pts")
             {
-                let pts = parse_pts_mm(pts_expr, arc_tol);
+                let pts = parse_pts_mm(pts_expr, arc_tol, &mut arc_cap_hits);
                 for l in &layers {
                     if zone_layer_set.contains(l.id) {
                         raw_zone_outlines.push(RawZoneOutline {
@@ -515,19 +526,22 @@ pub fn parse_kicad_pcb_str(
         // Group filled polygons by layer in deterministic stackup order.
         let mut fills_by_layer: BTreeMap<LayerId, Vec<Vec<(f64, f64)>>> = BTreeMap::new();
         for fp in children_in(zone, "filled_polygon") {
-            let fill_layer = find_child_in(fp, "layer")
-                .and_then(|l| l.get(1)?.as_atom())
-                .and_then(|name| layer_map.get(name).copied())
-                .or_else(|| match &zone_layer_set {
+            let fill_layer = match find_child_in(fp, "layer") {
+                Some(layer_expr) => layer_expr
+                    .get(1)
+                    .and_then(SExpr::as_atom)
+                    .and_then(|name| layer_map.get(name).copied()),
+                None => match &zone_layer_set {
                     LayerSet::Single(l) => Some(*l),
                     LayerSet::Some(v) => v.first().copied(),
                     LayerSet::All => layers.first().map(|l| l.id),
-                });
+                },
+            };
             let Some(layer) = fill_layer else {
                 continue;
             };
             if let Some(pts_expr) = find_child_in(fp, "pts") {
-                let pts = parse_pts_mm(pts_expr, arc_tol);
+                let pts = parse_pts_mm(pts_expr, arc_tol, &mut arc_cap_hits);
                 if pts.len() >= 3 {
                     filled_polygons_count += 1;
                     fills_by_layer.entry(layer).or_default().push(pts);
@@ -550,7 +564,13 @@ pub fn parse_kicad_pcb_str(
         }
     }
 
-    let (mut nets, _net_name_map) = net_registry.into_parts();
+    if arc_cap_hits > 0 {
+        warnings.push(format!(
+            "{arc_cap_hits} arc/circle primitive(s) hit the {MAX_ARC_STEPS}-step tessellation cap at tolerance {arc_tol}mm; chord error may exceed tolerance"
+        ));
+    }
+
+    let (mut nets, net_name_map) = net_registry.into_parts();
 
     // 4. Chain Edge.Cuts segments into closed loops and determine coordinate bounds.
     let mut all_edge_loops = edge_closed_loops_mm;
@@ -762,6 +782,7 @@ pub fn parse_kicad_pcb_str(
         &tracks,
         &vias,
         &mut nets,
+        &net_name_map,
         &mut warnings,
     );
 

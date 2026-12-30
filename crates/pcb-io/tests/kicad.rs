@@ -4,8 +4,8 @@ use std::path::Path;
 use pcb_core::{LayerId, Nm, PadId, PadShape};
 use pcb_drc::check_drc;
 use pcb_io::{
-    KicadError, KicadLoadOptions, NetRuleOverride, RuleSource, load_kicad_pcb_file,
-    parse_kicad_pcb_str,
+    DesignRulesOverride, KicadError, KicadLoadOptions, NetRuleOverride, RuleSource,
+    load_kicad_pcb_file, parse_kicad_pcb_str,
 };
 
 const SAMPLE_KICAD_8: &str = r#"(kicad_pcb
@@ -2081,4 +2081,422 @@ fn load_kicad_pcb_file_warns_when_sibling_kicad_dru_exists() {
     );
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn skips_explicit_non_copper_filled_polygon_while_preserving_omitted_layer_fallback() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (37 "F.SilkS" user)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (zone
+        (net 1) (net_name "GND") (layers "F.Cu" "B.Cu")
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+        (filled_polygon (layer "F.SilkS") (pts (xy 2 2) (xy 6 2) (xy 6 6) (xy 2 6)))
+        (filled_polygon (layer "Unknown.Cu") (pts (xy 2 2) (xy 6 2) (xy 6 6) (xy 2 6)))
+        (filled_polygon (layer "B.Cu") (pts (xy 2 2) (xy 18 2) (xy 18 8) (xy 2 8)))
+        (filled_polygon (pts (xy 3 3) (xy 17 3) (xy 17 7) (xy 3 7)))
+      )
+    )
+    "#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default())
+        .expect("board with non-copper filled_polygon must parse");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    // Only B.Cu (explicit copper) and omitted-layer fallback (F.Cu) should be imported.
+    assert_eq!(loaded.metadata.filled_polygons_count, 2);
+    assert_eq!(loaded.reference.zones.len(), 2);
+    assert_eq!(loaded.reference.zones[0].layer, LayerId(0));
+    assert_eq!(loaded.reference.zones[0].polygons.len(), 1);
+    assert_eq!(loaded.reference.zones[1].layer, LayerId(1));
+    assert_eq!(loaded.reference.zones[1].polygons.len(), 1);
+}
+
+#[test]
+fn hardens_numeric_parsing_against_non_finite_and_sub_nanometer_values() {
+    let pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (setup
+        (trace_min 1e-9)
+        (via_min_size 1e-9)
+        (via_min_drill 1e-9)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "Test:U1"
+        (at 0 0)
+        (property "Reference" "U1")
+        (pad "1" np_thru_hole circle (at 2 2) (size 1e-9 1e-9) (drill 1e-9) (layers "*.Cu"))
+        (pad "2" thru_hole circle (at 5 5) (size 1.0 1.0) (drill 1e-9) (layers "*.Cu") (net 1 "GND"))
+        (pad "3" smd rect (at NaN 5) (size 1.0 1.0) (layers "F.Cu") (net 1 "GND"))
+        (pad "4" smd rect (at 8 5) (size inf 1.0) (layers "F.Cu") (net 1 "GND"))
+      )
+      (zone
+        (net 1) (net_name "GND") (layer "F.Cu")
+        (min_thickness 1e-9)
+        (fill yes (thermal_bridge_width 1e-9))
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+      )
+    )
+    "#;
+
+    let pro = r#"{
+      "board": {
+        "design_settings": {
+          "rules": {
+            "min_via_diameter": 1e-9,
+            "min_through_hole_diameter": 1e-9
+          }
+        }
+      },
+      "net_settings": {
+        "classes": [
+          {
+            "name": "Default",
+            "track_width": 1e-9,
+            "via_diameter": 1e-9,
+            "via_drill": 1e-9
+          },
+          {
+            "name": "Power",
+            "priority": 1,
+            "track_width": 1e-9,
+            "nets": ["GND"]
+          }
+        ]
+      }
+    }"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, Some(pro), &KicadLoadOptions::default())
+        .expect("sub-nanometer and non-finite inputs must not fail validation");
+    assert_eq!(loaded.board.validate(), Ok(()));
+
+    // Only pad "2" survives (NPTH with 0nm drill and NaN/inf pads are skipped).
+    assert_eq!(loaded.board.pads.len(), 1);
+    assert_eq!(loaded.board.pads[0].name, "U1.2");
+    assert_eq!(loaded.board.pads[0].drill, None);
+
+    // Zone rules fall back to positive defaults with warnings.
+    assert_eq!(loaded.board.zones.len(), 1);
+    assert_eq!(
+        loaded.board.zones[0].min_thickness,
+        pcb_core::ZoneOutline::DEFAULT_MIN_THICKNESS
+    );
+    assert_eq!(
+        loaded.board.zones[0].thermal_bridge_width,
+        pcb_core::ZoneOutline::DEFAULT_THERMAL_BRIDGE_WIDTH
+    );
+    assert!(
+        loaded.warnings.iter().any(|w| w.contains("min_thickness")),
+        "expected min_thickness warning: {:?}",
+        loaded.warnings
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("thermal_bridge_width")),
+        "expected thermal_bridge_width warning: {:?}",
+        loaded.warnings
+    );
+
+    // Sub-nanometer .kicad_pro and setup rules were ignored so defaults remain positive.
+    assert!(loaded.board.rules.trace_width > Nm::ZERO);
+    assert!(loaded.board.rules.via_diameter > Nm::ZERO);
+    assert!(loaded.board.rules.via_drill > Nm::ZERO);
+    assert_eq!(loaded.board.rules.min_via_diameter, None);
+    assert_eq!(loaded.board.rules.min_via_drill, None);
+    assert_eq!(loaded.board.nets[0].trace_width, None);
+
+    // Positive legacy `(setup ...)` rules apply cleanly, while negative values are ignored.
+    let setup_pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (setup
+        (trace_min 0.2)
+        (via_min_size 0.5)
+        (via_min_drill 0.25)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+    )
+    "#;
+    let loaded_setup = parse_kicad_pcb_str(setup_pcb, None, &KicadLoadOptions::default())
+        .expect("positive setup rules must parse");
+    assert_eq!(loaded_setup.metadata.rule_source, RuleSource::KicadPcbSetup);
+    assert_eq!(loaded_setup.board.rules.trace_width, Nm::from_mm(0.2));
+    assert_eq!(loaded_setup.board.rules.via_diameter, Nm::from_mm(0.5));
+    assert_eq!(loaded_setup.board.rules.via_drill, Nm::from_mm(0.25));
+
+    let neg_setup_pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (setup
+        (trace_min -0.2)
+        (via_min_size -0.5)
+        (via_min_drill -0.25)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+    )
+    "#;
+    let loaded_neg = parse_kicad_pcb_str(neg_setup_pcb, None, &KicadLoadOptions::default())
+        .expect("negative setup rules must be ignored");
+    assert_eq!(loaded_neg.metadata.rule_source, RuleSource::Default);
+}
+
+#[test]
+fn clamps_fallback_via_drill_below_small_via_diameters() {
+    // 1. Target via_diameter <= 10_000 nm with via_drill >= via_diameter.
+    let opts_small_target = KicadLoadOptions {
+        rules_override: DesignRulesOverride {
+            via_diameter: Some(Nm(10_000)),
+            via_drill: Some(Nm(12_000)),
+            ..DesignRulesOverride::default()
+        },
+        ..KicadLoadOptions::default()
+    };
+    let loaded = parse_kicad_pcb_str(SAMPLE_KICAD_8, None, &opts_small_target)
+        .expect("small via_diameter fallback drill must stay strictly below diameter");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert_eq!(loaded.board.rules.via_diameter, Nm(10_000));
+    assert_eq!(loaded.board.rules.via_drill, Nm(5_000));
+
+    // 2. Effective min_via_diameter <= 10_000 nm with effective min_via_drill >= min_via_diameter.
+    let opts_small_floor = KicadLoadOptions {
+        rules_override: DesignRulesOverride {
+            via_diameter: Some(Nm(10_000)),
+            min_via_diameter: Some(Nm(6_000)),
+            via_drill: Some(Nm(8_000)),
+            ..DesignRulesOverride::default()
+        },
+        ..KicadLoadOptions::default()
+    };
+    let loaded_floor = parse_kicad_pcb_str(SAMPLE_KICAD_8, None, &opts_small_floor)
+        .expect("small min_via_diameter fallback min_via_drill must stay strictly below floor");
+    assert_eq!(loaded_floor.board.validate(), Ok(()));
+    assert_eq!(loaded_floor.board.rules.min_via_diameter, Some(Nm(6_000)));
+    assert_eq!(loaded_floor.board.rules.min_via_drill, Some(Nm(3_000)));
+}
+
+#[test]
+fn edge_cuts_circle_and_large_arcs_honor_tolerance_sanitization_and_emit_cap_warning() {
+    // 1. 50 mm radius circular board meets 0.001 mm sagitta with 497 vertices and 0 cap warnings.
+    let circle_50_pcb = r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_circle (center 50 50) (end 100 50) (layer "Edge.Cuts"))
+      (gr_circle (center -1e308 0) (end 1e308 0) (layer "Edge.Cuts"))
+    )
+    "#;
+    let loaded_50 = parse_kicad_pcb_str(circle_50_pcb, None, &KicadLoadOptions::default())
+        .expect("50 mm circular board must parse");
+    assert_eq!(loaded_50.board.validate(), Ok(()));
+    let poly_50 = loaded_50
+        .board
+        .outline_polygon
+        .as_ref()
+        .expect("circular board must produce outline_polygon");
+    assert_eq!(poly_50.vertices.len(), 497);
+    assert!(
+        !loaded_50
+            .warnings
+            .iter()
+            .any(|w| w.contains("tessellation cap")),
+        "50 mm circle must not hit 1024-step cap: {:?}",
+        loaded_50.warnings
+    );
+
+    // Non-finite or non-positive arc_tolerance_mm sanitizes to 0.001 mm (exact 497 vertices).
+    for bad_tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5, 0.0] {
+        let opts = KicadLoadOptions {
+            arc_tolerance_mm: Some(bad_tol),
+            ..KicadLoadOptions::default()
+        };
+        let loaded = parse_kicad_pcb_str(circle_50_pcb, None, &opts)
+            .expect("invalid arc_tolerance_mm must sanitize cleanly");
+        assert_eq!(
+            loaded
+                .board
+                .outline_polygon
+                .as_ref()
+                .unwrap()
+                .vertices
+                .len(),
+            497,
+            "arc_tolerance_mm={bad_tol:?} should fall back to 0.001 mm"
+        );
+    }
+
+    // Tiny positive tolerance clamps to 0.0001 mm, where r = 50 mm requires 1571 > 1024 steps
+    // and emits a single summarized cap warning.
+    let opts_tiny = KicadLoadOptions {
+        arc_tolerance_mm: Some(1e-9),
+        ..KicadLoadOptions::default()
+    };
+    let loaded_tiny = parse_kicad_pcb_str(circle_50_pcb, None, &opts_tiny)
+        .expect("tiny arc_tolerance_mm must clamp and emit cap warning");
+    assert_eq!(
+        loaded_tiny
+            .board
+            .outline_polygon
+            .as_ref()
+            .unwrap()
+            .vertices
+            .len(),
+        1024
+    );
+    let cap_warnings: Vec<_> = loaded_tiny
+        .warnings
+        .iter()
+        .filter(|w| w.contains("1024-step tessellation cap"))
+        .collect();
+    assert_eq!(
+        cap_warnings.len(),
+        1,
+        "expected 1 summarized cap warning: {:?}",
+        loaded_tiny.warnings
+    );
+    assert!(
+        cap_warnings[0].contains("1 arc/circle"),
+        "unexpected cap warning text: {}",
+        cap_warnings[0]
+    );
+
+    // 2. Multiple cap-hitting primitives (Edge.Cuts circle + Edge.Cuts arc + copper track arc
+    //    + keepout polygon arc + zone polygon arc + filled_polygon arc) produce ONE summary warning.
+    let r = 4000.0_f64;
+    let mid = r * std::f64::consts::FRAC_PI_4.cos();
+    let multi_cap_pcb = format!(
+        r#"
+    (kicad_pcb (version 20240108) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (gr_circle (center 500 500) (end 800 500) (layer "Edge.Cuts"))
+      (gr_arc (start {r} 0) (mid {mid} {mid}) (end 0 {r}) (layer "Edge.Cuts"))
+      (arc (start {r} 0) (mid {mid} {mid}) (end 0 {r}) (width 0.25) (layer "F.Cu") (net 1))
+      (zone
+        (net 0) (net_name "") (layer "F.Cu") (name "KO_ARC")
+        (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed))
+        (polygon (pts (xy 0 0) (arc (start {r} 0) (mid {mid} {mid}) (end 0 {r}))))
+      )
+      (zone
+        (net 1) (net_name "GND") (layer "F.Cu")
+        (polygon (pts (xy 0 0) (arc (start {r} 0) (mid {mid} {mid}) (end 0 {r}))))
+        (filled_polygon (layer "F.Cu") (pts (xy 0 0) (arc (start {r} 0) (mid {mid} {mid}) (end 0 {r}))))
+      )
+    )
+    "#
+    );
+    let loaded_multi = parse_kicad_pcb_str(&multi_cap_pcb, None, &KicadLoadOptions::default())
+        .expect("multiple cap-hitting arcs/circles must parse");
+    assert_eq!(loaded_multi.board.validate(), Ok(()));
+    assert_eq!(loaded_multi.reference.tracks.len(), 1024);
+    let multi_cap_warnings: Vec<_> = loaded_multi
+        .warnings
+        .iter()
+        .filter(|w| w.contains("1024-step tessellation cap"))
+        .collect();
+    assert_eq!(
+        multi_cap_warnings.len(),
+        1,
+        "expected exactly 1 summarized cap warning: {:?}",
+        loaded_multi.warnings
+    );
+    assert!(
+        multi_cap_warnings[0].contains("6 arc/circle"),
+        "expected all 6 cap-hitting primitives counted, got: {}",
+        multi_cap_warnings[0]
+    );
+}
+
+#[test]
+fn pad_warning_cap_is_independent_of_prior_board_warnings() {
+    use std::fmt::Write;
+
+    let mut body = String::new();
+    // Emit 18 non-pad warnings (invalid footprint zone_connect) before the custom pads.
+    for i in 1..=18 {
+        let _ = writeln!(
+            body,
+            r#"      (footprint "Test:FP{i}" (at {i} 2) (property "Reference" "R{i}") (zone_connect 99))"#
+        );
+    }
+    // Now add 19 custom/trapezoid pads in a subsequent footprint.
+    body.push_str("      (footprint \"Test:CUSTOM\" (at 2 6) (property \"Reference\" \"U1\")\n");
+    for i in 1..=19 {
+        let shape = if i % 2 == 0 { "trapezoid" } else { "custom" };
+        let x = f64::from(i);
+        let _ = writeln!(
+            body,
+            r#"        (pad "{i}" smd {shape} (at {x} 0) (size 0.8 0.8) (layers "F.Cu") (net "GND"))"#
+        );
+    }
+    body.push_str("      )\n");
+
+    let pcb = format!(
+        r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 30 12) (layer "Edge.Cuts"))
+{body}    )"#
+    );
+
+    let loaded = parse_kicad_pcb_str(&pcb, None, &KicadLoadOptions::default())
+        .expect("board with many footprint and pad warnings must parse");
+    assert_eq!(loaded.board.validate(), Ok(()));
+
+    let fp_warnings = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("unrecognized zone_connect"))
+        .count();
+    let pad_warnings = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("as bounding rect"))
+        .count();
+    assert_eq!(fp_warnings, 18, "all 18 footprint warnings must be kept");
+    assert_eq!(
+        pad_warnings, 16,
+        "dedicated pad warning cap must emit 16 pad warnings regardless of prior warnings"
+    );
 }

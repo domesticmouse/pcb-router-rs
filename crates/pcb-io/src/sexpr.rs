@@ -63,10 +63,14 @@ impl<'a> SExpr<'a> {
         }
     }
 
-    /// Parse this atom as an `f64`, returning `None` for lists or non-numeric atoms.
+    /// Parse this atom as a finite `f64`, returning `None` for lists, non-numeric atoms,
+    /// `NaN`, or infinities.
     #[inline]
     pub fn as_f64(&self) -> Option<f64> {
-        self.as_atom()?.parse::<f64>().ok()
+        self.as_atom()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
     }
 
     /// Parse this atom as a `u32`, returning `None` for lists or non-integer atoms.
@@ -626,5 +630,23 @@ mod tests {
             "s-expr parse error at line 42: unexpected closing ')'"
         );
         assert!(err.source().is_none());
+    }
+
+    #[test]
+    fn as_f64_rejects_non_finite_values() {
+        let tree =
+            parse_sexpr("(vals NaN -NaN inf -inf infinity -infinity 0.0 -3.25 1e-9)").unwrap();
+        let list = tree.as_list().unwrap();
+        for item in &list[1..=6] {
+            assert_eq!(
+                item.as_f64(),
+                None,
+                "non-finite atom {:?} must return None",
+                item.as_atom()
+            );
+        }
+        assert_eq!(list[7].as_f64(), Some(0.0));
+        assert_eq!(list[8].as_f64(), Some(-3.25));
+        assert_eq!(list[9].as_f64(), Some(1e-9));
     }
 }
