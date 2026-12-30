@@ -20,8 +20,8 @@ use pcb_core::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::astar::{
-    AstarCounters, AstarEndpoint, AstarFailReason, AstarParams, AstarPath, AstarScratch,
-    DynamicCostHook, DynamicEval, StrictDynamicEvaluator, TrunkTarget,
+    AstarCounters, AstarEndpoint, AstarFailReason, AstarParams, AstarPath, AstarQuery,
+    AstarScratch, DynamicCostHook, DynamicEval, StrictDynamicEvaluator, TrunkTarget,
     run_hybrid_c2_astar_with_trunks_observed,
 };
 use crate::congestion::{
@@ -2182,19 +2182,22 @@ impl<'a> ShapeEngine<'a> {
             Some(&self.pour_penalties),
             iteration,
         );
-        let res = run_hybrid_c2_astar_with_trunks_observed(
-            &self.static_idx,
-            &self.rails,
-            &mut self.scratch,
-            &mut evaluator,
+        let query = AstarQuery {
+            static_idx: &self.static_idx,
+            rails: &self.rails,
             net,
             active_w,
-            &self.routable_layers,
-            &self.power_layer_mask,
+            routable_layers: &self.routable_layers,
+            power_layer_mask: &self.power_layer_mask,
             sources,
             targets,
-            &trunk_targets,
             params,
+        };
+        let res = run_hybrid_c2_astar_with_trunks_observed(
+            &query,
+            &trunk_targets,
+            &mut self.scratch,
+            &mut evaluator,
             &mut self.counters,
             observer,
         );

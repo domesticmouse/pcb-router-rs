@@ -10,8 +10,8 @@ use pcb_core::{
 use rustc_hash::FxHashSet;
 
 use crate::astar::{
-    AstarCounters, AstarEndpoint, AstarParams, AstarScratch, DynamicCostHook, DynamicEval,
-    run_hybrid_c2_astar,
+    AstarCounters, AstarEndpoint, AstarParams, AstarQuery, AstarScratch, DynamicCostHook,
+    DynamicEval, run_hybrid_c2_astar,
 };
 use crate::congestion::{PathFinderDynamicEvaluator, SparseHistoryMap};
 use crate::engine::ShapeConfig;
@@ -231,20 +231,18 @@ impl<'a> ShapeKernelBench<'a> {
             PathFinderDynamicEvaluator::new(&self.static_idx, &mut self.dyn_idx, &self.history, 2);
         let mut counters = AstarCounters::default();
 
-        let result = run_hybrid_c2_astar(
-            &self.static_idx,
-            &self.rails,
-            &mut self.scratch,
-            &mut evaluator,
-            self.astar_case.net,
-            self.astar_case.active_w,
-            &self.routable_layers,
-            &self.power_layer_mask,
-            &self.astar_case.sources,
-            &self.astar_case.targets,
-            &self.astar_case.params,
-            &mut counters,
-        );
+        let query = AstarQuery {
+            static_idx: &self.static_idx,
+            rails: &self.rails,
+            net: self.astar_case.net,
+            active_w: self.astar_case.active_w,
+            routable_layers: &self.routable_layers,
+            power_layer_mask: &self.power_layer_mask,
+            sources: &self.astar_case.sources,
+            targets: &self.astar_case.targets,
+            params: &self.astar_case.params,
+        };
+        let result = run_hybrid_c2_astar(&query, &mut self.scratch, &mut evaluator, &mut counters);
 
         let seg_count = result.map_or(0, |p| p.chain.len() as u64);
         counters.pops.wrapping_add(seg_count)
