@@ -24,6 +24,14 @@ _Avoid_: Copper clearance, trace gap
 The shortest open-air separation between the outer copper edges of two features, obtained by subtracting each feature's copper radius or half-width from their **Centerline Distance** (or from a pad edge to a trace centerline).
 _Avoid_: Center distance, spacing
 
+**Hole-to-Copper Clearance**:
+The shortest separation between the drilled edge of a **Through-Hole Pad (THT)**, **Non-Plated Through-Hole (NPTH)**, or via barrel and the outer copper edge of any different-net (or netless) feature on a layer spanned by the drill.
+_Avoid_: Drill clearance, barrel spacing
+
+**Hole-to-Hole Clearance**:
+The shortest edge-to-edge separation between two drilled barrels — same-net or different-net — whose vertical **Via Spans** or through-hole spans share at least one copper layer.
+_Avoid_: Drill spacing, barrel clearance
+
 **Signed Board Margin**:
 The signed distance from a copper feature to the nearest board edge (outer `Edge.Cuts` outline or interior cutout): positive when strictly inside the **Board Substrate**, zero when touching or crossing an edge, and negative when outside the outline or inside a cutout.
 _Avoid_: Edge clearance, outline distance
@@ -63,8 +71,8 @@ A plated via whose **Via Span** connects an outer layer to an inner layer (blind
 _Avoid_: Partial via, inner via
 
 **Drill Overlap**:
-A mechanical collision between two same-net drilled barrels with intersecting vertical spans — either a same-net via and a **Through-Hole Pad (THT)** across the full stackup, or two same-net vias with overlapping **Via Spans** — whose **Centerline Distance** is smaller than the sum of their drill radii.
-_Avoid_: Hole clearance violation, via-in-THT-pad
+A physical mechanical collision between two drilled barrels (same-net or different-net) with intersecting vertical spans — such as a via and a **Through-Hole Pad (THT)** or **Non-Plated Through-Hole (NPTH)**, or two vias with overlapping **Via Spans** — whose **Centerline Distance** is smaller than the sum of their drill radii (negative **Hole-to-Hole Clearance**).
+_Avoid_: Hole clearance violation, hole-to-hole clearance violation, via-in-THT-pad
 
 **Electrical Contact**:
 Copper-to-copper touch or overlap between two same-net board features on at least one shared copper layer — or between a solid-flooded same-net **Filled Copper Zone** and an unflashed **Through-Hole Pad (THT)** plated barrel — joining them into a single electrically connected component.
