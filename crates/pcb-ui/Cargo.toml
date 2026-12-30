@@ -15,7 +15,6 @@ pcb-harness = { path = "../pcb-harness" }
 pcb-pour = { path = "../pcb-pour" }
 pcb-router-grid = { path = "../pcb-router-grid" }
 pcb-router-shape = { path = "../pcb-router-shape" }
-pcb-svg = { path = "../pcb-svg" }
 pcb-trace = { path = "../pcb-trace" }
 
 [dev-dependencies]

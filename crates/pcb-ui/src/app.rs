@@ -17,14 +17,15 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px, rgb,
 };
-use pcb_core::{Board, LayerId, RoutePhase, RoutingSolution};
+use pcb_core::{Board, LayerId, RoutePhase};
 use pcb_harness::FixtureSummary;
-use pcb_trace::TimelineStore;
+use pcb_trace::{TimelineStore, format_phase};
 
 use crate::canvas::{BoardCanvas, parse_hex_rgb};
 use crate::platform::{self, RunController, RunHandle};
 use crate::state::{
-    EngineMode, LayerVisibility, RunStatus, ScrubMode, format_event_label, format_phase,
+    EngineMode, FixtureSelection, KeyShortcut, LayerVisibility, RunStatus, ScrubMode,
+    resolve_key_shortcut,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -41,9 +42,8 @@ pub struct PcbViewerApp {
     focus_handle: FocusHandle,
     fixtures: Vec<FixtureSummary>,
     fixture_select: Entity<SelectState<SearchableVec<SharedString>>>,
-    selected_fixture_id: Option<String>,
+    fixture_selection: FixtureSelection,
     board: Option<Arc<Board>>,
-    reference: Option<Arc<RoutingSolution>>,
     mode: EngineMode,
     visibility: LayerVisibility,
     scrub_mode: ScrubMode,
@@ -54,6 +54,7 @@ pub struct PcbViewerApp {
     timeline_slider: Entity<SliderState>,
     poll_task: Option<Task<()>>,
     last_seen_events: usize,
+    last_seen_evicted: usize,
     last_seen_status: RunStatus,
     last_elapsed_bucket: u64,
     _subscriptions: Vec<Subscription>,
@@ -107,7 +108,7 @@ impl PcbViewerApp {
             |this, _state, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
                 if let SelectEvent::Confirm(Some(id)) = event {
                     let id_str = id.to_string();
-                    if this.selected_fixture_id.as_deref() != Some(id_str.as_str()) {
+                    if this.fixture_selection.should_load(&id_str) {
                         this.load_fixture_by_id(&id_str, window, cx);
                     }
                     this.focus_handle.focus(window, cx);
@@ -118,24 +119,28 @@ impl PcbViewerApp {
         subscriptions.push(cx.subscribe_in(
             &timeline_slider,
             window,
-            |this, _state, event: &SliderEvent, _window, cx| {
+            |this, _state, event: &SliderEvent, window, cx| {
                 let value = match event {
                     SliderEvent::Change(v) | SliderEvent::Release(v) => v.end(),
                 };
                 let target_idx = value.max(0.0).round() as usize;
                 this.scrub_to_index(target_idx, cx);
+                if should_refocus_after_slider_event(event) {
+                    this.focus_handle.focus(window, cx);
+                }
             },
         ));
 
         let initial_id = initial_idx.map(|i| fixtures[i].id.clone());
+        let fixture_selection =
+            FixtureSelection::new(fixtures.iter().map(|f| f.id.clone()).collect());
         let mut app = Self {
             controller,
             focus_handle,
             fixtures,
             fixture_select,
-            selected_fixture_id: None,
+            fixture_selection,
             board: None,
-            reference: None,
             mode: EngineMode::KiCadReference,
             visibility: LayerVisibility::default(),
             scrub_mode: ScrubMode::FollowLive,
@@ -146,6 +151,7 @@ impl PcbViewerApp {
             timeline_slider,
             poll_task: None,
             last_seen_events: 0,
+            last_seen_evicted: 0,
             last_seen_status: RunStatus::Idle,
             last_elapsed_bucket: 0,
             _subscriptions: subscriptions,
@@ -176,16 +182,38 @@ impl PcbViewerApp {
         }
     }
 
-    fn load_fixture_by_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.controller.cancel_active();
-        self.poll_task = None;
-        self.active_run = None;
-        self.selected_fixture_id = Some(id.to_string());
+    fn sync_window_counts(&mut self) -> (usize, usize) {
+        if self.mode.is_routed() {
+            if let Some(handle) = &self.active_run {
+                let (len, evicted) = {
+                    let guard = handle.store.read().unwrap_or_else(|e| e.into_inner());
+                    (guard.len(), guard.evicted_count())
+                };
+                let delta_evicted = evicted.saturating_sub(self.last_seen_evicted);
+                if delta_evicted > 0 {
+                    self.scrub_mode.adjust_for_eviction(delta_evicted);
+                }
+                self.last_seen_events = len;
+                self.last_seen_evicted = evicted;
+                return (len, evicted);
+            }
+            (0, 0)
+        } else {
+            (self.static_store.as_ref().map_or(0, |_| 1), 0)
+        }
+    }
 
-        match platform::load_fixture(id) {
+    fn load_fixture_by_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = self
+            .fixture_selection
+            .apply_load_result(id, platform::load_fixture(id));
+        match loaded {
             Ok((board, reference)) => {
+                self.controller.cancel_active();
+                self.poll_task = None;
+                self.active_run = None;
+
                 let board = Arc::new(board);
-                let reference = Arc::new(reference);
                 let visibility = LayerVisibility::for_board(&board);
                 let static_run_id = self.controller.next_run_id();
                 let static_timeline = Arc::new(RwLock::new(TimelineStore::from_static_solution(
@@ -195,16 +223,23 @@ impl PcbViewerApp {
                 )));
 
                 self.board = Some(Arc::clone(&board));
-                self.reference = Some(reference);
                 self.visibility = visibility.clone();
                 self.static_store = Some((static_run_id, Arc::clone(&static_timeline)));
                 self.error_banner = None;
                 self.scrub_mode = ScrubMode::FollowLive;
                 self.last_seen_events = 1;
+                self.last_seen_evicted = 0;
                 self.last_seen_status = RunStatus::Idle;
 
                 self.canvas.update(cx, |canvas, cx| {
-                    canvas.set_board(&board, static_run_id, static_timeline, 0, visibility, cx);
+                    canvas.set_board(
+                        &board,
+                        static_run_id,
+                        static_timeline,
+                        Some(0),
+                        visibility,
+                        cx,
+                    );
                 });
 
                 if self.mode.is_routed() {
@@ -214,7 +249,12 @@ impl PcbViewerApp {
                     cx.notify();
                 }
             }
-            Err(err) => {
+            Err((rollback_idx, err)) => {
+                let rollback_path =
+                    rollback_idx.map(|row| gpui_kit::component::IndexPath::default().row(row));
+                self.fixture_select.update(cx, |select, cx| {
+                    select.set_selected_index(rollback_path, window, cx);
+                });
                 self.error_banner = Some(format!("Failed to load fixture '{id}': {err}"));
                 cx.notify();
             }
@@ -234,6 +274,8 @@ impl PcbViewerApp {
             self.poll_task = None;
             self.active_run = None;
             self.scrub_mode = ScrubMode::FollowLive;
+            self.last_seen_events = self.static_store.as_ref().map_or(0, |_| 1);
+            self.last_seen_evicted = 0;
             self.last_seen_status = RunStatus::Idle;
             self.error_banner = None;
 
@@ -241,7 +283,7 @@ impl PcbViewerApp {
                 let run_id = *run_id;
                 let store = Arc::clone(store);
                 self.canvas.update(cx, |canvas, cx| {
-                    canvas.set_timeline(run_id, store, 0, cx);
+                    canvas.set_timeline(run_id, store, Some(0), 0, cx);
                 });
             }
             self.sync_slider_range(0, 0, window, cx);
@@ -256,22 +298,31 @@ impl PcbViewerApp {
         let Some(board) = self.board.as_ref().map(Arc::clone) else {
             return;
         };
+        let Some(handle) = self.controller.start_run(board, self.mode) else {
+            return;
+        };
 
         self.error_banner = None;
         self.scrub_mode = ScrubMode::FollowLive;
-        let handle = self.controller.start_run(board, self.mode);
-        self.last_seen_events = handle.event_count();
+        let (event_count, evicted_count) = {
+            let guard = handle.store.read().unwrap_or_else(|e| e.into_inner());
+            (guard.len(), guard.evicted_count())
+        };
+        self.last_seen_events = event_count;
+        self.last_seen_evicted = evicted_count;
         self.last_seen_status = handle.status();
         self.last_elapsed_bucket = 0;
 
         let run_id = handle.run_id;
         let store = Arc::clone(&handle.store);
+        let initial_frame = (event_count > 0).then(|| self.scrub_mode.effective_frame(event_count));
         self.active_run = Some(handle);
 
         self.canvas.update(cx, |canvas, cx| {
-            canvas.set_timeline(run_id, store, 0, cx);
+            canvas.set_timeline(run_id, store, initial_frame, evicted_count, cx);
         });
-        self.sync_slider_range(0, 0, window, cx);
+        let max_idx = event_count.saturating_sub(1);
+        self.sync_slider_range(max_idx, initial_frame.unwrap_or(0), window, cx);
         self.spawn_poll_task(window, cx);
         cx.notify();
     }
@@ -280,6 +331,7 @@ impl PcbViewerApp {
         self.controller.cancel_active();
         if let Some(handle) = &self.active_run {
             handle.cancel();
+            self.last_seen_status = handle.status();
         }
         cx.notify();
     }
@@ -308,17 +360,18 @@ impl PcbViewerApp {
                             return false;
                         };
 
-                        let event_count = handle.event_count();
+                        let approx_events = handle.event_count();
+                        let approx_evicted = handle.evicted_count();
                         let status = handle.status();
                         let elapsed_bucket =
                             handle.elapsed().as_millis() as u64 / ELAPSED_UPDATE_STEP_MS;
 
-                        let events_changed = event_count != this.last_seen_events;
+                        let timeline_changed = approx_events != this.last_seen_events
+                            || approx_evicted != this.last_seen_evicted;
                         let status_changed = status != this.last_seen_status;
                         let elapsed_changed = elapsed_bucket != this.last_elapsed_bucket;
 
-                        if events_changed || status_changed || elapsed_changed {
-                            this.last_seen_events = event_count;
+                        if timeline_changed || status_changed || elapsed_changed {
                             this.last_seen_status = status.clone();
                             this.last_elapsed_bucket = elapsed_bucket;
 
@@ -326,16 +379,37 @@ impl PcbViewerApp {
                                 this.error_banner = Some(msg.clone());
                             }
 
-                            if events_changed {
-                                let max_idx = event_count.saturating_sub(1);
-                                let effective = this.scrub_mode.effective_frame(event_count);
-                                this.sync_slider_range(max_idx, effective, window, cx);
+                            if timeline_changed {
+                                let (event_count, evicted_count) = {
+                                    let guard =
+                                        handle.store.read().unwrap_or_else(|e| e.into_inner());
+                                    (guard.len(), guard.evicted_count())
+                                };
+                                let became_non_empty =
+                                    this.last_seen_events == 0 && event_count > 0;
+                                let delta_evicted =
+                                    evicted_count.saturating_sub(this.last_seen_evicted);
+                                this.last_seen_events = event_count;
+                                this.last_seen_evicted = evicted_count;
 
-                                // Notify BoardCanvas ONLY in FollowLive mode; never repaint canvas
-                                // on watermark ticks while Pinned.
-                                if this.scrub_mode.is_live() {
+                                if delta_evicted > 0 {
+                                    this.scrub_mode.adjust_for_eviction(delta_evicted);
+                                }
+
+                                let max_idx = event_count.saturating_sub(1);
+                                let effective = (event_count > 0)
+                                    .then(|| this.scrub_mode.effective_frame(event_count));
+                                this.sync_slider_range(max_idx, effective.unwrap_or(0), window, cx);
+
+                                // Notify BoardCanvas in FollowLive mode, on first event arrival,
+                                // or when compaction shifted the rolling window; never repaint on
+                                // ordinary watermark ticks while Pinned.
+                                if this.scrub_mode.is_live()
+                                    || delta_evicted > 0
+                                    || became_non_empty
+                                {
                                     this.canvas.update(cx, |canvas, cx| {
-                                        canvas.set_frame(effective, cx);
+                                        canvas.set_frame(effective, evicted_count, cx);
                                     });
                                 }
                             }
@@ -357,11 +431,11 @@ impl PcbViewerApp {
     }
 
     fn scrub_to_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let total = self.current_event_count();
+        let (total, evicted) = self.sync_window_counts();
         self.scrub_mode.scrub_to(index, total);
-        let frame = self.scrub_mode.effective_frame(total);
+        let frame = (total > 0).then(|| self.scrub_mode.effective_frame(total));
         self.canvas.update(cx, |canvas, cx| {
-            canvas.set_frame(frame, cx);
+            canvas.set_frame(frame, evicted, cx);
         });
         cx.notify();
     }
@@ -370,13 +444,13 @@ impl PcbViewerApp {
         if !self.mode.is_routed() {
             return;
         }
-        let total = self.current_event_count();
+        let (total, evicted) = self.sync_window_counts();
         self.scrub_mode.step_back(total);
-        let frame = self.scrub_mode.effective_frame(total);
+        let frame = (total > 0).then(|| self.scrub_mode.effective_frame(total));
         let max_idx = total.saturating_sub(1);
-        self.sync_slider_range(max_idx, frame, window, cx);
+        self.sync_slider_range(max_idx, frame.unwrap_or(0), window, cx);
         self.canvas.update(cx, |canvas, cx| {
-            canvas.set_frame(frame, cx);
+            canvas.set_frame(frame, evicted, cx);
         });
         cx.notify();
     }
@@ -385,29 +459,29 @@ impl PcbViewerApp {
         if !self.mode.is_routed() {
             return;
         }
-        let total = self.current_event_count();
+        let (total, evicted) = self.sync_window_counts();
         self.scrub_mode.step_forward(total);
-        let frame = self.scrub_mode.effective_frame(total);
+        let frame = (total > 0).then(|| self.scrub_mode.effective_frame(total));
         let max_idx = total.saturating_sub(1);
-        self.sync_slider_range(max_idx, frame, window, cx);
+        self.sync_slider_range(max_idx, frame.unwrap_or(0), window, cx);
         self.canvas.update(cx, |canvas, cx| {
-            canvas.set_frame(frame, cx);
+            canvas.set_frame(frame, evicted, cx);
         });
         cx.notify();
     }
 
     fn toggle_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let total = self.current_event_count();
+        let (total, evicted) = self.sync_window_counts();
         if self.scrub_mode.is_live() {
             let cur = self.scrub_mode.effective_frame(total);
             self.scrub_mode = ScrubMode::Pinned(cur);
         } else {
             self.scrub_mode.follow_live();
-            let frame = self.scrub_mode.effective_frame(total);
+            let frame = (total > 0).then(|| self.scrub_mode.effective_frame(total));
             let max_idx = total.saturating_sub(1);
-            self.sync_slider_range(max_idx, frame, window, cx);
+            self.sync_slider_range(max_idx, frame.unwrap_or(0), window, cx);
             self.canvas.update(cx, |canvas, cx| {
-                canvas.set_frame(frame, cx);
+                canvas.set_frame(frame, evicted, cx);
             });
         }
         cx.notify();
@@ -432,25 +506,29 @@ impl PcbViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+        let mods = &event.keystroke.modifiers;
+        let Some(shortcut) = resolve_key_shortcut(
+            event.keystroke.key.as_str(),
+            mods.platform,
+            mods.control,
+            mods.alt,
+        ) else {
             return;
-        }
-        let key = event.keystroke.key.as_str();
-        match key {
-            "f" => {
+        };
+        match shortcut {
+            KeyShortcut::FitBoard => {
                 self.canvas.update(cx, |canvas, cx| canvas.request_fit(cx));
                 cx.stop_propagation();
             }
-            "left" => {
+            KeyShortcut::StepBack => {
                 self.step_back(window, cx);
                 cx.stop_propagation();
             }
-            "right" => {
+            KeyShortcut::StepForward => {
                 self.step_forward(window, cx);
                 cx.stop_propagation();
             }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                let idx = (key.as_bytes()[0] - b'1') as usize;
+            KeyShortcut::ToggleLayer(idx) => {
                 if let Some(board) = &self.board
                     && self.visibility.toggle_layer_index(board, idx)
                 {
@@ -459,7 +537,6 @@ impl PcbViewerApp {
                     cx.stop_propagation();
                 }
             }
-            _ => {}
         }
     }
 
@@ -475,7 +552,7 @@ impl PcbViewerApp {
             guard.event_meta(frame)
         });
         match meta {
-            Some(m) => format_event_label(m, self.board.as_deref()),
+            Some(m) => m.format_label(self.board.as_deref()),
             None => format!("Event {}", frame + 1),
         }
     }
@@ -617,7 +694,7 @@ impl PcbViewerApp {
             for (idx, layer) in board.layers.iter().enumerate() {
                 let layer_id = layer.id;
                 let checked = self.visibility.is_layer_visible(layer_id);
-                let swatch_rgb = parse_hex_rgb(pcb_svg::layer_color(&board, layer_id));
+                let swatch_rgb = parse_hex_rgb(pcb_core::layer_color(&board, layer_id));
                 let label = if idx < 9 {
                     format!("{} [{}]", layer.name, idx + 1)
                 } else {
@@ -915,5 +992,28 @@ impl Render for PcbViewerApp {
                 ),
         )
         .child(timeline_bar)
+    }
+}
+
+/// Returns `true` when focus should return to the root app view so scrubbing the timeline slider
+/// never traps keyboard shortcuts (`F`, `Left`/`Right`, `1`–`9`).
+const fn should_refocus_after_slider_event(event: &SliderEvent) -> bool {
+    matches!(event, SliderEvent::Release(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::slider::{SliderEvent, SliderValue};
+
+    use super::should_refocus_after_slider_event;
+
+    #[test]
+    fn slider_release_refocuses_root_while_drag_change_does_not() {
+        assert!(!should_refocus_after_slider_event(&SliderEvent::Change(
+            SliderValue::Single(3.0)
+        )));
+        assert!(should_refocus_after_slider_event(&SliderEvent::Release(
+            SliderValue::Single(3.0)
+        )));
     }
 }

@@ -2,8 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use pcb_core::{Board, LayerId, RoutePhase};
-use pcb_trace::{EventKind, EventMeta};
+use pcb_core::{Board, LayerId};
 
 /// Active board inspection / routing engine mode.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -117,6 +116,95 @@ impl ScrubMode {
         let cur = self.effective_frame(total_events);
         self.scrub_to(cur.saturating_add(1), total_events);
     }
+
+    /// Shift a paused scrubber index backward by `delta_evicted` after rolling-window compaction
+    /// so it remains anchored on the same logical event (clamping to `0` if that event was
+    /// evicted). No-op in [`ScrubMode::FollowLive`].
+    pub fn adjust_for_eviction(&mut self, delta_evicted: usize) {
+        if let Self::Pinned(idx) = self {
+            *idx = idx.saturating_sub(delta_evicted);
+        }
+    }
+}
+
+/// Tracks the currently committed fixture ID alongside the available fixture list so failed loads
+/// never desynchronize dropdown selection or block retrying the failed fixture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FixtureSelection {
+    available_ids: Vec<String>,
+    committed_id: Option<String>,
+}
+
+impl FixtureSelection {
+    /// Construct selection state for an ordered list of available fixture IDs.
+    pub fn new(available_ids: Vec<String>) -> Self {
+        Self {
+            available_ids,
+            committed_id: None,
+        }
+    }
+
+    /// Zero-based index of the currently committed fixture in `available_ids`, if any.
+    pub fn committed_index(&self) -> Option<usize> {
+        let id = self.committed_id.as_deref()?;
+        self.available_ids.iter().position(|entry| entry == id)
+    }
+
+    /// Returns `true` when selecting `candidate_id` should trigger a fixture load attempt.
+    pub fn should_load(&self, candidate_id: &str) -> bool {
+        self.committed_id.as_deref() != Some(candidate_id)
+    }
+
+    /// Commit `candidate_id` on `Ok`, or preserve the previous selection and return its dropdown
+    /// rollback index on `Err`.
+    pub fn apply_load_result<T, E>(
+        &mut self,
+        candidate_id: &str,
+        result: Result<T, E>,
+    ) -> Result<T, (Option<usize>, E)> {
+        match result {
+            Ok(value) => {
+                self.committed_id = Some(candidate_id.to_string());
+                Ok(value)
+            }
+            Err(err) => Err((self.committed_index(), err)),
+        }
+    }
+}
+
+/// Keyboard shortcut recognized by `PcbViewerApp`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeyShortcut {
+    /// Fit the board outline into the viewport (`F`).
+    FitBoard,
+    /// Step the timeline backward by one event (`Left`).
+    StepBack,
+    /// Step the timeline forward by one event (`Right`).
+    StepForward,
+    /// Toggle the 0-based copper layer index (`1`–`9`).
+    ToggleLayer(usize),
+}
+
+/// Classify a key-down event into a [`KeyShortcut`], ignoring chords with `platform`, `control`,
+/// or `alt` modifiers held.
+pub fn resolve_key_shortcut(
+    key: &str,
+    platform: bool,
+    control: bool,
+    alt: bool,
+) -> Option<KeyShortcut> {
+    if platform || control || alt {
+        return None;
+    }
+    match key {
+        "f" => Some(KeyShortcut::FitBoard),
+        "left" => Some(KeyShortcut::StepBack),
+        "right" => Some(KeyShortcut::StepForward),
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => Some(KeyShortcut::ToggleLayer(
+            (key.as_bytes()[0] - b'1') as usize,
+        )),
+        _ => None,
+    }
 }
 
 /// Per-layer and structural overlay visibility flags.
@@ -220,52 +308,9 @@ impl RunStatus {
     }
 }
 
-/// Human-readable display name for a [`RoutePhase`].
-pub const fn format_phase(phase: RoutePhase) -> &'static str {
-    match phase {
-        RoutePhase::PlaneFanout => "Plane Fanout",
-        RoutePhase::SignalRouting => "Signal Routing",
-        RoutePhase::PostOpt => "Post-Opt",
-        RoutePhase::PourFill => "Pour Fill",
-        RoutePhase::PourStitch => "Pour Stitch",
-        RoutePhase::StrandedRecovery => "Stranded Recovery",
-    }
-}
-
-/// Format an [`EventMeta`] into a concise human-readable timeline label on demand.
-pub fn format_event_label(meta: EventMeta, board: Option<&Board>) -> String {
-    let phase = format_phase(meta.phase);
-    let iter_part = meta
-        .iteration
-        .map(|it| format!(" · Iter {it}"))
-        .unwrap_or_default();
-
-    let net_name = |net_id: pcb_core::NetId| -> String {
-        board
-            .and_then(|b| b.net(net_id))
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| format!("Net {}", net_id.0))
-    };
-
-    match meta.kind {
-        EventKind::PhaseStarted => format!("Phase: {phase}"),
-        EventKind::IterationStarted => format!("{phase}{iter_part}"),
-        EventKind::NetRouted => match meta.net {
-            Some(id) => format!("{phase}{iter_part} · Routed {}", net_name(id)),
-            None => format!("{phase}{iter_part} · Net routed"),
-        },
-        EventKind::NetRippedUp => match meta.net {
-            Some(id) => format!("{phase}{iter_part} · Ripped up {}", net_name(id)),
-            None => format!("{phase}{iter_part} · Net ripped up"),
-        },
-        EventKind::LockedCopperAdded => format!("{phase}{iter_part} · Locked copper added"),
-        EventKind::PoursUpdated => format!("{phase}{iter_part} · Pours updated"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use pcb_core::{Board, NetId, Rect};
+    use pcb_core::{Board, Rect};
 
     use super::*;
 
@@ -371,92 +416,90 @@ mod tests {
     }
 
     #[test]
-    fn format_event_label_covers_all_kinds() {
-        let board = sample_board();
-        let gnd = board.nets[0].id;
+    fn scrub_mode_adjust_for_eviction_shifts_pinned_and_clamps_to_zero() {
+        let mut live = ScrubMode::FollowLive;
+        live.adjust_for_eviction(50);
+        assert_eq!(live, ScrubMode::FollowLive);
 
-        let m_phase = EventMeta {
-            index: 0,
-            phase: RoutePhase::PlaneFanout,
-            iteration: None,
-            net: None,
-            conflicting_nets: None,
-            unrouted_nets: None,
-            kind: EventKind::PhaseStarted,
-        };
-        assert_eq!(
-            format_event_label(m_phase, Some(&board)),
-            "Phase: Plane Fanout"
-        );
+        let mut pinned = ScrubMode::Pinned(100);
+        pinned.adjust_for_eviction(25);
+        assert_eq!(pinned, ScrubMode::Pinned(75));
 
-        let m_iter = EventMeta {
-            index: 1,
-            phase: RoutePhase::SignalRouting,
-            iteration: Some(2),
-            net: None,
-            conflicting_nets: None,
-            unrouted_nets: None,
-            kind: EventKind::IterationStarted,
-        };
-        assert_eq!(
-            format_event_label(m_iter, Some(&board)),
-            "Signal Routing · Iter 2"
-        );
+        // Evicting more events than the pinned index saturates at 0.
+        pinned.adjust_for_eviction(200);
+        assert_eq!(pinned, ScrubMode::Pinned(0));
+    }
 
-        let m_routed = EventMeta {
-            index: 2,
-            phase: RoutePhase::SignalRouting,
-            iteration: Some(2),
-            net: Some(gnd),
-            conflicting_nets: None,
-            unrouted_nets: None,
-            kind: EventKind::NetRouted,
-        };
-        assert_eq!(
-            format_event_label(m_routed, Some(&board)),
-            "Signal Routing · Iter 2 · Routed GND"
-        );
+    #[test]
+    fn fixture_selection_rolls_back_on_error_and_allows_retry() {
+        let mut sel = FixtureSelection::new(vec![
+            "alpha".to_string(),
+            "beta".to_string(),
+            "gamma".to_string(),
+        ]);
+        assert_eq!(sel.committed_id.as_deref(), None);
+        assert_eq!(sel.committed_index(), None);
+        assert!(sel.should_load("alpha"));
 
-        let m_ripped = EventMeta {
-            index: 3,
-            phase: RoutePhase::SignalRouting,
-            iteration: Some(2),
-            net: Some(NetId(999)),
-            conflicting_nets: None,
-            unrouted_nets: None,
-            kind: EventKind::NetRippedUp,
-        };
-        assert_eq!(
-            format_event_label(m_ripped, Some(&board)),
-            "Signal Routing · Iter 2 · Ripped up Net 999"
-        );
+        // Failed initial load leaves committed_id as None so retry is allowed.
+        let err = sel
+            .apply_load_result::<(), _>("alpha", Err("io error"))
+            .unwrap_err();
+        assert_eq!(err, (None, "io error"));
+        assert_eq!(sel.committed_id.as_deref(), None);
+        assert!(sel.should_load("alpha"));
 
-        let m_locked = EventMeta {
-            index: 4,
-            phase: RoutePhase::PourStitch,
-            iteration: None,
-            net: None,
-            conflicting_nets: None,
-            unrouted_nets: None,
-            kind: EventKind::LockedCopperAdded,
-        };
-        assert_eq!(
-            format_event_label(m_locked, Some(&board)),
-            "Pour Stitch · Locked copper added"
-        );
+        // Successful load commits beta at index 1.
+        sel.apply_load_result::<_, &str>("beta", Ok(())).unwrap();
+        assert_eq!(sel.committed_id.as_deref(), Some("beta"));
+        assert_eq!(sel.committed_index(), Some(1));
+        assert!(!sel.should_load("beta"));
+        assert!(sel.should_load("gamma"));
 
-        let m_pours = EventMeta {
-            index: 5,
-            phase: RoutePhase::PourFill,
-            iteration: None,
-            net: None,
-            conflicting_nets: None,
-            unrouted_nets: None,
-            kind: EventKind::PoursUpdated,
-        };
+        // Failed switch to gamma preserves beta and returns rollback index 1.
+        let err = sel
+            .apply_load_result::<(), _>("gamma", Err("bad kicad file"))
+            .unwrap_err();
+        assert_eq!(err, (Some(1), "bad kicad file"));
+        assert_eq!(sel.committed_id.as_deref(), Some("beta"));
+        assert_eq!(sel.committed_index(), Some(1));
+        assert!(sel.should_load("gamma"));
+
+        // Retrying gamma after fix now succeeds.
+        sel.apply_load_result::<_, &str>("gamma", Ok(())).unwrap();
+        assert_eq!(sel.committed_id.as_deref(), Some("gamma"));
+        assert_eq!(sel.committed_index(), Some(2));
+    }
+
+    #[test]
+    fn resolve_key_shortcut_guards_platform_control_and_alt_modifiers() {
         assert_eq!(
-            format_event_label(m_pours, None),
-            "Pour Fill · Pours updated"
+            resolve_key_shortcut("f", false, false, false),
+            Some(KeyShortcut::FitBoard)
         );
+        assert_eq!(
+            resolve_key_shortcut("left", false, false, false),
+            Some(KeyShortcut::StepBack)
+        );
+        assert_eq!(
+            resolve_key_shortcut("right", false, false, false),
+            Some(KeyShortcut::StepForward)
+        );
+        assert_eq!(
+            resolve_key_shortcut("1", false, false, false),
+            Some(KeyShortcut::ToggleLayer(0))
+        );
+        assert_eq!(
+            resolve_key_shortcut("9", false, false, false),
+            Some(KeyShortcut::ToggleLayer(8))
+        );
+        assert_eq!(resolve_key_shortcut("0", false, false, false), None);
+
+        // Any platform / control / alt modifier suppresses shortcuts.
+        assert_eq!(resolve_key_shortcut("f", true, false, false), None);
+        assert_eq!(resolve_key_shortcut("left", false, true, false), None);
+        assert_eq!(resolve_key_shortcut("right", false, false, true), None);
+        assert_eq!(resolve_key_shortcut("1", false, false, true), None);
+        assert_eq!(resolve_key_shortcut("f", false, false, true), None);
     }
 }

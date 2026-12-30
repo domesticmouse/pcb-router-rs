@@ -3,13 +3,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Context, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels,
-    Point as GpuiPoint, Render, ScrollDelta, ScrollEvent, Styled, Window, canvas, div, fill,
-    point as gpui_point, px, rgb, rgba, size as gpui_size,
+    App, Bounds, ContentMask, Context, Corners, Hsla, InteractiveElement, IntoElement, LineCap,
+    LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathBuilder, PathStyle, PinchEvent, Pixels, Point as GpuiPoint, Render, ScrollDelta,
+    ScrollEvent, StrokeOptions, Styled, Window, canvas, div, fill, point as gpui_point, px, rgb,
+    rgba, size as gpui_size,
 };
 use pcb_core::{
     Board, FilledPolygon, FilledZone, LayerId, LayerSet, PadShape, Point as WorldPoint, Rect,
@@ -27,6 +28,12 @@ pub const MAX_ZOOM_PX_PER_NM: f64 = 1e-2;
 const FIT_PADDING_FACTOR: f64 = 1.10;
 /// Number of line segments used to approximate a circle/oval arc in `PathBuilder`.
 const CIRCLE_SEGMENTS: usize = 20;
+/// Maximum number of cached copper pour meshes before sweeping dead entries / oldest eviction.
+const POUR_MESH_CACHE_CAP: usize = 1_024;
+/// Minimum screen-space radius (px) for copper circles (pads and via outer rings).
+const MIN_COPPER_CIRCLE_RADIUS_PX: f32 = 0.75;
+/// Minimum screen-space radius (px) below which drill holes are skipped rather than clamped up.
+const MIN_DRILL_RADIUS_PX: f32 = 0.5;
 
 /// Axis-aligned bounding box in world nanometers (`f64`).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -206,7 +213,7 @@ impl Camera {
     }
 }
 
-/// Parse a `#rrggbb` hex string (such as `pcb_svg::layer_color` output) into a `0xRRGGBB` u32.
+/// Parse a `#rrggbb` hex string (such as `pcb_core::layer_color` output) into a `0xRRGGBB` u32.
 pub fn parse_hex_rgb(hex: &str) -> u32 {
     let trimmed = hex.trim_start_matches('#');
     u32::from_str_radix(trimmed, 16).unwrap_or(0x94a3b8)
@@ -308,7 +315,7 @@ impl StaticBoardCache {
         let layer_order: Vec<LayerId> = board.layers.iter().rev().map(|l| l.id).collect();
         let mut layer_colors = BTreeMap::new();
         for layer in &board.layers {
-            let hex = pcb_svg::layer_color(board, layer.id);
+            let hex = pcb_core::layer_color(board, layer.id);
             layer_colors.insert(layer.id, parse_hex_rgb(hex));
         }
 
@@ -320,7 +327,7 @@ impl StaticBoardCache {
                     LayerSet::Single(l) => layer_colors
                         .get(l)
                         .copied()
-                        .unwrap_or_else(|| parse_hex_rgb(pcb_svg::layer_color(board, *l))),
+                        .unwrap_or_else(|| parse_hex_rgb(pcb_core::layer_color(board, *l))),
                     LayerSet::All | LayerSet::Some(_) => 0xd4a017,
                 };
                 let r = pad.shape.bounding_radius_nm();
@@ -448,13 +455,22 @@ fn build_zone_mesh(zone: &FilledZone) -> CachedZoneMesh {
     }
 }
 
-/// Cache of triangulated copper pour meshes keyed by `(run_id, pour_revision, zone_idx)`.
+struct PourMeshEntry {
+    weak: Weak<FilledZone>,
+    mesh: Rc<CachedZoneMesh>,
+    inserted_seq: u64,
+}
+
+/// Cache of triangulated copper pour meshes keyed by `Arc::as_ptr(zone) as usize` with a
+/// [`Weak<FilledZone>`] ABA guard.
 ///
-/// Cleared on fixture switch or new `run_id` so memory stays bounded.
+/// Cleared on fixture switch or new `run_id`, and bounded to [`POUR_MESH_CACHE_CAP`] entries by
+/// sweeping dead `Weak` entries and falling back to oldest-entry eviction if still over cap.
 #[derive(Default)]
 pub struct PourMeshCache {
     active_run_id: u64,
-    entries: HashMap<(u64, usize, usize), Rc<CachedZoneMesh>>,
+    next_seq: u64,
+    entries: HashMap<usize, PourMeshEntry>,
 }
 
 impl PourMeshCache {
@@ -463,37 +479,81 @@ impl PourMeshCache {
         if self.active_run_id != run_id {
             self.entries.clear();
             self.active_run_id = run_id;
+            self.next_seq = 0;
         }
     }
 
-    fn get_or_build(
-        &mut self,
-        run_id: u64,
-        pour_revision: usize,
-        zone_idx: usize,
-        zone: &FilledZone,
-    ) -> Rc<CachedZoneMesh> {
-        self.reset_for_run(run_id);
-        let key = (run_id, pour_revision, zone_idx);
-        if let Some(existing) = self.entries.get(&key) {
-            return Rc::clone(existing);
+    fn evict_over_cap(&mut self, keep_key: usize) {
+        self.entries
+            .retain(|_, entry| entry.weak.strong_count() > 0);
+
+        while self.entries.len() > POUR_MESH_CACHE_CAP {
+            let oldest_key = self
+                .entries
+                .iter()
+                .filter(|&(&k, _)| k != keep_key)
+                .min_by_key(|(_, entry)| entry.inserted_seq)
+                .map(|(&k, _)| k);
+            match oldest_key {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => break,
+            }
         }
-        let mesh = Rc::new(build_zone_mesh(zone));
-        self.entries.insert(key, Rc::clone(&mesh));
+    }
+
+    fn get_or_build(&mut self, run_id: u64, zone: &Arc<FilledZone>) -> Rc<CachedZoneMesh> {
+        self.reset_for_run(run_id);
+        let key = Arc::as_ptr(zone) as usize;
+        let zone_weak = Arc::downgrade(zone);
+
+        if let Some(existing) = self.entries.get(&key)
+            && existing.weak.strong_count() > 0
+            && existing.weak.ptr_eq(&zone_weak)
+        {
+            return Rc::clone(&existing.mesh);
+        }
+
+        let mesh = Rc::new(build_zone_mesh(zone.as_ref()));
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            key,
+            PourMeshEntry {
+                weak: zone_weak,
+                mesh: Rc::clone(&mesh),
+                inserted_seq: seq,
+            },
+        );
+
+        if self.entries.len() > POUR_MESH_CACHE_CAP {
+            self.evict_over_cap(key);
+        }
+
         mesh
     }
 }
 
+struct MemoizedFrame {
+    run_id: u64,
+    evicted_count: usize,
+    frame_index: usize,
+    snapshot: Rc<FrameSnapshot>,
+}
+
 /// Isolated GPUI `Entity` rendering the interactive 2D PCB viewport.
 ///
-/// Memoizes `(run_id, frame_index, Rc<FrameSnapshot>)` so pan, zoom, and layer-visibility
-/// repaints never acquire [`TimelineStore`]'s `RwLock`.
+/// Memoizes `(run_id, evicted_count, frame_index)` -> `Rc<FrameSnapshot>` so pan, zoom, and
+/// layer-visibility repaints never acquire [`TimelineStore`]'s `RwLock`, while compaction and
+/// empty Frame 0 startups never serve stale snapshots.
 pub struct BoardCanvas {
     static_cache: Option<Rc<StaticBoardCache>>,
     run_id: u64,
     store: Option<Arc<RwLock<TimelineStore>>>,
-    frame_index: usize,
-    memoized_frame: Option<(u64, usize, Rc<FrameSnapshot>)>,
+    frame_index: Option<usize>,
+    evicted_count: usize,
+    memoized_frame: Option<MemoizedFrame>,
     pour_cache: Rc<RefCell<PourMeshCache>>,
     visibility: LayerVisibility,
     camera: Rc<RefCell<Camera>>,
@@ -516,7 +576,8 @@ impl BoardCanvas {
             static_cache: None,
             run_id: 0,
             store: None,
-            frame_index: 0,
+            frame_index: None,
+            evicted_count: 0,
             memoized_frame: None,
             pour_cache: Rc::new(RefCell::new(PourMeshCache::default())),
             visibility: LayerVisibility::default(),
@@ -534,14 +595,19 @@ impl BoardCanvas {
         board: &Board,
         run_id: u64,
         store: Arc<RwLock<TimelineStore>>,
-        frame_index: usize,
+        frame_index: Option<usize>,
         visibility: LayerVisibility,
         cx: &mut Context<Self>,
     ) {
+        let evicted_count = store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .evicted_count();
         self.static_cache = Some(Rc::new(StaticBoardCache::from_board(board)));
         self.run_id = run_id;
         self.store = Some(store);
         self.frame_index = frame_index;
+        self.evicted_count = evicted_count;
         self.memoized_frame = None;
         self.pour_cache.borrow_mut().reset_for_run(run_id);
         self.visibility = visibility;
@@ -554,13 +620,15 @@ impl BoardCanvas {
         &mut self,
         run_id: u64,
         store: Arc<RwLock<TimelineStore>>,
-        frame_index: usize,
+        frame_index: Option<usize>,
+        evicted_count: usize,
         cx: &mut Context<Self>,
     ) {
         let run_changed = self.run_id != run_id;
         self.run_id = run_id;
         self.store = Some(store);
         self.frame_index = frame_index;
+        self.evicted_count = evicted_count;
         if run_changed {
             self.memoized_frame = None;
             self.pour_cache.borrow_mut().reset_for_run(run_id);
@@ -568,10 +636,25 @@ impl BoardCanvas {
         cx.notify();
     }
 
-    /// Update the active timeline frame index without changing the board or camera.
-    pub fn set_frame(&mut self, frame_index: usize, cx: &mut Context<Self>) {
-        if self.frame_index != frame_index {
+    fn set_frame_state(&mut self, frame_index: Option<usize>, evicted_count: usize) -> bool {
+        if self.frame_index != frame_index || self.evicted_count != evicted_count {
             self.frame_index = frame_index;
+            self.evicted_count = evicted_count;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update the active timeline frame index and eviction watermark without changing the board
+    /// or camera.
+    pub fn set_frame(
+        &mut self,
+        frame_index: Option<usize>,
+        evicted_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.set_frame_state(frame_index, evicted_count) {
             cx.notify();
         }
     }
@@ -591,20 +674,35 @@ impl BoardCanvas {
     }
 
     fn resolve_snapshot(&mut self) -> Rc<FrameSnapshot> {
-        if let Some((cached_run, cached_frame, snap)) = &self.memoized_frame
-            && *cached_run == self.run_id
-            && *cached_frame == self.frame_index
+        let Some(frame_index) = self.frame_index else {
+            return Rc::new(FrameSnapshot::default());
+        };
+        if let Some(cached) = &self.memoized_frame
+            && cached.run_id == self.run_id
+            && cached.evicted_count == self.evicted_count
+            && cached.frame_index == frame_index
         {
-            return Rc::clone(snap);
+            return Rc::clone(&cached.snapshot);
         }
 
-        let snap = if let Some(store) = &self.store {
-            let guard = store.read().unwrap_or_else(|e| e.into_inner());
-            Rc::new(guard.frame_at(self.frame_index))
-        } else {
-            Rc::new(FrameSnapshot::default())
+        let Some(store) = &self.store else {
+            return Rc::new(FrameSnapshot::default());
         };
-        self.memoized_frame = Some((self.run_id, self.frame_index, Rc::clone(&snap)));
+        let guard = store.read().unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return Rc::new(FrameSnapshot::default());
+        }
+        let actual_evicted = guard.evicted_count();
+        let snap = Rc::new(guard.frame_at(frame_index));
+        drop(guard);
+
+        self.evicted_count = actual_evicted;
+        self.memoized_frame = Some(MemoizedFrame {
+            run_id: self.run_id,
+            evicted_count: actual_evicted,
+            frame_index,
+            snapshot: Rc::clone(&snap),
+        });
         snap
     }
 }
@@ -670,8 +768,27 @@ fn paint_polygon_stroke(
     }
 }
 
-fn paint_circle_fill(center: GpuiPoint<Pixels>, radius_px: f32, color: Hsla, window: &mut Window) {
-    let r = radius_px.max(0.75);
+/// Compute the screen-space drill hole radius in pixels, returning `None` when `drill_nm <= 0`
+/// or when the projected radius is below [`MIN_DRILL_RADIUS_PX`].
+fn drill_radius_px(drill_nm: i64, zoom_px_per_nm: f64) -> Option<f32> {
+    if drill_nm <= 0 {
+        return None;
+    }
+    let r = ((drill_nm as f64) * zoom_px_per_nm * 0.5) as f32;
+    (r >= MIN_DRILL_RADIUS_PX).then_some(r)
+}
+
+fn paint_circle_fill(
+    center: GpuiPoint<Pixels>,
+    radius_px: f32,
+    min_radius_px: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let r = radius_px.max(min_radius_px);
+    if r <= 0.0 {
+        return;
+    }
     let mut pb = PathBuilder::fill();
     for i in 0..CIRCLE_SEGMENTS {
         let angle = (i as f32) * std::f32::consts::TAU / (CIRCLE_SEGMENTS as f32);
@@ -759,6 +876,19 @@ fn paint_rotated_rounded_rect(
     }
 }
 
+fn diagonal_track_stroke_options(width_px: f32) -> StrokeOptions {
+    StrokeOptions {
+        line_width: width_px,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }
+}
+
+fn orthogonal_track_cap_radii(width_px: f32) -> Corners<Pixels> {
+    Corners::all(px(width_px * 0.5))
+}
+
 fn paint_track(
     track: &Track,
     cam: &Camera,
@@ -775,7 +905,7 @@ fn paint_track(
     let p1 = cam.world_to_window(track.start, bounds);
     let p2 = cam.world_to_window(track.end, bounds);
 
-    // Fast path: orthogonal tracks use paint_quad (zero CPU path tessellation).
+    // Fast path: orthogonal tracks use a round-capped paint_quad capsule (zero CPU tessellation).
     if track.start.x == track.end.x || track.start.y == track.end.y {
         let half = px(w_px * 0.5);
         let min_x = p1.x.min(p2.x) - half;
@@ -786,9 +916,10 @@ fn paint_track(
             gpui_point(min_x, min_y),
             gpui_size(max_x - min_x, max_y - min_y),
         );
-        window.paint_quad(fill(rect, color));
+        window.paint_quad(fill(rect, color).corner_radii(orthogonal_track_cap_radii(w_px)));
     } else {
-        let mut pb = PathBuilder::stroke(px(w_px));
+        let mut pb = PathBuilder::stroke(px(w_px))
+            .with_style(PathStyle::Stroke(diagonal_track_stroke_options(w_px)));
         pb.move_to(p1);
         pb.line_to(p2);
         if let Ok(path) = pb.build() {
@@ -886,16 +1017,11 @@ fn paint_board_scene(
                 continue;
             }
             let fill_color = color_with_alpha(static_cache.layer_color_rgb(layer_id), 0x40);
-            for (zone_idx, zone) in snapshot.pours.iter().enumerate() {
+            for zone in &snapshot.pours {
                 if zone.layer != layer_id {
                     continue;
                 }
-                let mesh = pour_cache.get_or_build(
-                    run_id,
-                    snapshot.pour_revision,
-                    zone_idx,
-                    zone.as_ref(),
-                );
+                let mesh = pour_cache.get_or_build(run_id, zone);
                 if !mesh.aabb.intersects(&visible_aabb) {
                     continue;
                 }
@@ -1017,7 +1143,7 @@ fn paint_board_scene(
                 }
                 PadShape::Circle { diameter } => {
                     let r_px = ((diameter.0 as f64) * cam.zoom_px_per_nm * 0.5) as f32;
-                    paint_circle_fill(center, r_px, pad_color, window);
+                    paint_circle_fill(center, r_px, MIN_COPPER_CIRCLE_RADIUS_PX, pad_color, window);
                 }
                 PadShape::Oval { width, height } => {
                     let w_px = ((width.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
@@ -1053,9 +1179,10 @@ fn paint_board_scene(
                 }
             }
 
-            if let Some(drill_nm) = pad.drill_nm {
-                let dr_px = ((drill_nm as f64) * cam.zoom_px_per_nm * 0.5) as f32;
-                paint_circle_fill(center, dr_px, drill_color, window);
+            if let Some(drill_nm) = pad.drill_nm
+                && let Some(dr_px) = drill_radius_px(drill_nm, cam.zoom_px_per_nm)
+            {
+                paint_circle_fill(center, dr_px, 0.0, drill_color, window);
             }
         }
     }
@@ -1071,9 +1198,16 @@ fn paint_board_scene(
                 }
                 let center = cam.world_to_window(via.position, bounds);
                 let outer_r = ((via.diameter.0 as f64) * cam.zoom_px_per_nm * 0.5) as f32;
-                let inner_r = ((via.drill.0 as f64) * cam.zoom_px_per_nm * 0.5) as f32;
-                paint_circle_fill(center, outer_r, via_outer, window);
-                paint_circle_fill(center, inner_r, via_drill, window);
+                paint_circle_fill(
+                    center,
+                    outer_r,
+                    MIN_COPPER_CIRCLE_RADIUS_PX,
+                    via_outer,
+                    window,
+                );
+                if let Some(inner_r) = drill_radius_px(via.drill.0, cam.zoom_px_per_nm) {
+                    paint_circle_fill(center, inner_r, 0.0, via_drill, window);
+                }
             }
         }
     }
@@ -1216,9 +1350,26 @@ impl Render for BoardCanvas {
 
 #[cfg(test)]
 mod tests {
-    use pcb_core::{FilledZoneKind, NetId, Polygon};
+    use pcb_core::{FilledZoneKind, NetId, Nm, Polygon, RouteEvent, RoutePhase};
+    use pcb_trace::TimelineLimits;
 
     use super::*;
+
+    fn make_rect_zone(x_max_mm: f64) -> Arc<FilledZone> {
+        let rect = Polygon::new(vec![
+            WorldPoint::mm(0.0, 0.0),
+            WorldPoint::mm(x_max_mm, 0.0),
+            WorldPoint::mm(x_max_mm, 4.0),
+            WorldPoint::mm(0.0, 4.0),
+        ]);
+        Arc::new(FilledZone {
+            net: NetId(1),
+            layer: LayerId::TOP,
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(rect)],
+        })
+    }
 
     #[test]
     fn camera_projection_unprojection_round_trips_and_flips_y() {
@@ -1309,17 +1460,17 @@ mod tests {
             WorldPoint::mm(4.0, 10.0),
             WorldPoint::mm(0.0, 10.0),
         ]);
-        let zone = FilledZone {
+        let zone = Arc::new(FilledZone {
             net: NetId(1),
             layer: LayerId::TOP,
             kind: FilledZoneKind::Pour,
             clearance: None,
             polygons: vec![FilledPolygon::solid(l_shape)],
-        };
+        });
 
         let mut cache = PourMeshCache::default();
-        let m1 = cache.get_or_build(1, 1, 0, &zone);
-        let m2 = cache.get_or_build(1, 1, 0, &zone);
+        let m1 = cache.get_or_build(1, &zone);
+        let m2 = cache.get_or_build(1, &zone);
         assert!(Rc::ptr_eq(&m1, &m2));
         assert!(matches!(
             m1.polygons.first(),
@@ -1328,5 +1479,168 @@ mod tests {
 
         cache.reset_for_run(2);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn pour_mesh_cache_weak_aba_guard_sweeps_dead_and_evicts_oldest_over_cap() {
+        let mut cache = PourMeshCache::default();
+
+        // Populate POUR_MESH_CACHE_CAP entries whose Arcs are dropped immediately, leaving dead
+        // Weak guards in the cache.
+        for i in 0..POUR_MESH_CACHE_CAP {
+            let dead_zone = make_rect_zone(1.0 + i as f64);
+            let _ = cache.get_or_build(1, &dead_zone);
+        }
+        assert_eq!(cache.entries.len(), POUR_MESH_CACHE_CAP);
+
+        // Inserting one live zone pushes past POUR_MESH_CACHE_CAP and sweeps all dead Weak entries.
+        let survivor = make_rect_zone(99.0);
+        let survivor_mesh = cache.get_or_build(1, &survivor);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(Rc::ptr_eq(
+            &survivor_mesh,
+            &cache.get_or_build(1, &survivor)
+        ));
+
+        // Verify Weak ABA guard: if a dead Weak entry is left at a slot, a distinct live zone at
+        // another address builds a fresh mesh, and a dead Weak never matches any live Arc.
+        let dead_key = Arc::as_ptr(&survivor) as usize;
+        let dropped_zone = make_rect_zone(5.0);
+        let dropped_weak = Arc::downgrade(&dropped_zone);
+        drop(dropped_zone);
+        cache.entries.get_mut(&dead_key).unwrap().weak = dropped_weak;
+        let rebuilt = cache.get_or_build(1, &survivor);
+        assert!(!Rc::ptr_eq(&survivor_mesh, &rebuilt));
+
+        // Now fill past cap with simultaneously LIVE zones: dead sweep removes 0 entries, so
+        // oldest-entry eviction must cap size at POUR_MESH_CACHE_CAP and evict the oldest zone.
+        cache.reset_for_run(2);
+        let mut live_zones = Vec::with_capacity(POUR_MESH_CACHE_CAP + 4);
+        for i in 0..POUR_MESH_CACHE_CAP {
+            let z = make_rect_zone(2.0 + i as f64);
+            let _ = cache.get_or_build(2, &z);
+            live_zones.push(z);
+        }
+        assert_eq!(cache.entries.len(), POUR_MESH_CACHE_CAP);
+        let oldest_key = Arc::as_ptr(&live_zones[0]) as usize;
+        assert!(cache.entries.contains_key(&oldest_key));
+
+        let extra = make_rect_zone(5000.0);
+        let _ = cache.get_or_build(2, &extra);
+        assert_eq!(cache.entries.len(), POUR_MESH_CACHE_CAP);
+        assert!(!cache.entries.contains_key(&oldest_key));
+        assert!(cache.entries.contains_key(&(Arc::as_ptr(&extra) as usize)));
+    }
+
+    #[test]
+    fn board_canvas_never_memoizes_empty_frame_zero_and_invalidates_on_compaction() {
+        let mut builder = Board::builder("canvas_memo", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let net1 = builder.add_net("SIG1");
+        let board = builder.build();
+
+        let store = Arc::new(RwLock::new(TimelineStore::with_limits(
+            &board,
+            TimelineLimits { max_events: 4 },
+        )));
+        let mut canvas = BoardCanvas::new();
+        canvas.run_id = 1;
+        canvas.store = Some(Arc::clone(&store));
+
+        // Before Event 0 arrives: neither None nor Some(0) may memoize an empty snapshot.
+        let empty_none = canvas.resolve_snapshot();
+        assert!(empty_none.nets.is_empty());
+        assert!(canvas.memoized_frame.is_none());
+
+        canvas.frame_index = Some(0);
+        let empty_zero = canvas.resolve_snapshot();
+        assert!(empty_zero.nets.is_empty());
+        assert!(canvas.memoized_frame.is_none());
+
+        // Reset back to None (the startup state) and push Event 0 with a track.
+        canvas.frame_index = None;
+        let t0 = Track {
+            net: net1,
+            layer: LayerId::TOP,
+            start: WorldPoint::mm(1.0, 1.0),
+            end: WorldPoint::mm(5.0, 1.0),
+            width: Nm::from_um(200),
+        };
+        store.write().unwrap().push(RouteEvent::NetRouted {
+            net: net1,
+            tracks: vec![t0.clone()],
+            vias: Vec::new(),
+        });
+
+        // Transitioning None -> Some(0) must register as a change and resolve Event 0's track.
+        assert!(canvas.set_frame_state(Some(0), 0));
+        let f0 = canvas.resolve_snapshot();
+        assert_eq!(f0.nets.len(), 1);
+        assert_eq!(f0.nets[0].tracks, vec![t0]);
+        assert!(canvas.memoized_frame.is_some());
+
+        // Repeated resolve on identical (run_id, evicted_count, frame_index) returns cached Rc.
+        let f0_again = canvas.resolve_snapshot();
+        assert!(Rc::ptr_eq(&f0, &f0_again));
+
+        // Push more events to trigger compaction (max_events = 4) and update net1 to a new track.
+        let t_new = Track {
+            net: net1,
+            layer: LayerId::TOP,
+            start: WorldPoint::mm(2.0, 3.0),
+            end: WorldPoint::mm(9.0, 3.0),
+            width: Nm::from_um(250),
+        };
+        {
+            let mut guard = store.write().unwrap();
+            guard.push(RouteEvent::NetRouted {
+                net: net1,
+                tracks: vec![t_new.clone()],
+                vias: Vec::new(),
+            });
+            for _ in 0..4 {
+                guard.push(RouteEvent::PhaseStarted {
+                    phase: RoutePhase::SignalRouting,
+                });
+            }
+        }
+
+        let evicted = store.read().unwrap().evicted_count();
+        assert!(evicted > 0);
+        // Even though frame_index stays Some(0), a new evicted_count must invalidate memoization.
+        assert!(canvas.set_frame_state(Some(0), evicted));
+        let f0_post_compact = canvas.resolve_snapshot();
+        assert!(!Rc::ptr_eq(&f0, &f0_post_compact));
+        assert_eq!(f0_post_compact.nets.len(), 1);
+        assert_eq!(f0_post_compact.nets[0].tracks, vec![t_new]);
+    }
+
+    #[test]
+    fn drill_radius_px_guards_non_positive_and_skips_subpixel_drills() {
+        // Zero and negative drills are never painted.
+        assert_eq!(drill_radius_px(0, 1e-4), None);
+        assert_eq!(drill_radius_px(-100_000, 1e-4), None);
+
+        // Zoomed out: 0.3 mm drill at 2e-6 px/nm -> radius = 0.3 px < 0.5 px -> skipped so it
+        // cannot be clamped up to 0.75 px and erase the via ring or swallow a THT pad.
+        assert_eq!(drill_radius_px(300_000, 2e-6), None);
+
+        // Exactly at threshold (0.5 px) and above: returned unclamped.
+        let at_threshold = drill_radius_px(1_000_000, 1e-6).expect("0.5 px should render");
+        assert!((at_threshold - 0.5).abs() < 1e-6);
+
+        let zoomed_in = drill_radius_px(300_000, 2e-5).expect("3.0 px should render");
+        assert!((zoomed_in - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn orthogonal_and_diagonal_tracks_use_round_cap_parity() {
+        let w = 6.0_f32;
+        let radii = orthogonal_track_cap_radii(w);
+        assert_eq!(radii, Corners::all(px(3.0)));
+
+        let stroke = diagonal_track_stroke_options(w);
+        assert_eq!(stroke.line_width, w);
+        assert_eq!(stroke.line_cap, LineCap::Round);
+        assert_eq!(stroke.line_join, LineJoin::Round);
     }
 }
