@@ -108,6 +108,14 @@ _Avoid_: Ground plane, solid layer
 A **Power Layer** partitioned among multiple power-rail **Zone Outlines** (with any overlapping regions resolved by zone priority) rather than dedicated to a single net.
 _Avoid_: Power plane, multi-rail layer
 
+**Reference Plane**:
+The nearest adjacent copper layer carrying poured **Filled Copper Zones** (excluding **Teardrops**) that provides the high-frequency return-current path beneath a signal track, whether it is a single-net **Copper Plane** or a **Split Plane**.
+_Avoid_: Return layer, ground layer (when power pours also serve as return paths)
+
+**Copper Sliver**:
+An acute, outward-pointing convex wedge of unioned copper on a single layer sharp enough to cause etching undercut, acid traps, or copper peeling during fabrication.
+_Avoid_: Acute track junction, acid trap, narrow neck
+
 **Zone Outline**:
 The unfilled target boundary and clearance specification on a board declaring where copper may be poured for a net on a copper layer.
 _Avoid_: Filled zone, copper pour, copper island
