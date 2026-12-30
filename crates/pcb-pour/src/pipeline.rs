@@ -3,11 +3,15 @@
 
 use std::cmp::Reverse;
 
+use pcb_core::observe::{
+    TrackMultiKey, ViaMultiKey, check_cancelled, emit_event, track_multi_key, via_multi_key,
+    wants_events,
+};
 use pcb_core::time::ElapsedTimer;
 use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection,
-    PhaseTiming, Point, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase, RouteSeed,
-    RouteStats, Router, SeededRouter, Track, Via,
+    PhaseTiming, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase, RouteSeed,
+    RouteStats, Router, SeededRouter, Track, Via, ZoneOutline,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -131,61 +135,8 @@ pub(crate) fn pour_err_to_route_err(err: PourError) -> RouteError {
     RouteError::RoutingFailed(format!("pour failed: {err}"))
 }
 
-#[inline]
-fn check_cancelled(observer: &Option<&mut (dyn RouteObserver + '_)>) -> Result<(), RouteError> {
-    if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
-        return Err(RouteError::Cancelled);
-    }
-    Ok(())
-}
-
-#[inline]
-fn wants_events(observer: &Option<&mut (dyn RouteObserver + '_)>) -> bool {
-    observer.as_deref().is_some_and(RouteObserver::wants_events)
-}
-
-#[inline]
-fn emit_event(
-    observer: &mut Option<&mut (dyn RouteObserver + '_)>,
-    event: RouteEvent,
-) -> Result<(), RouteError> {
-    if let Some(obs) = observer.as_deref_mut()
-        && obs.on_event(event).is_break()
-    {
-        return Err(RouteError::Cancelled);
-    }
-    Ok(())
-}
-
-type TrackMultiKey = (u32, u8, i64, i64, i64, i64, i64);
-type ViaMultiKey = (u32, i64, i64, i64, i64, u8, u8);
-
-fn track_multi_key(t: &Track) -> TrackMultiKey {
-    (
-        t.net.0,
-        t.layer.0,
-        t.start.x.0,
-        t.start.y.0,
-        t.end.x.0,
-        t.end.y.0,
-        t.width.0,
-    )
-}
-
-fn via_multi_key(v: &Via) -> ViaMultiKey {
-    (
-        v.net.0,
-        v.position.x.0,
-        v.position.y.0,
-        v.diameter.0,
-        v.drill.0,
-        v.start_layer.0,
-        v.end_layer.0,
-    )
-}
-
 /// Multiset of immutable copper already emitted via [`RouteEvent::LockedCopperAdded`] so
-/// Tier 2/3 per-net diffs never double-count locked copper.
+/// Tier 1–3 per-net diffs never double-count locked copper.
 #[derive(Default)]
 struct EmittedLockedCopper {
     tracks: FxHashMap<TrackMultiKey, usize>,
@@ -289,6 +240,12 @@ fn classify_poured_nets(board: &Board) -> (Vec<NetId>, Vec<NetId>) {
     ordered_poured.sort_by_key(|&(prio, track_w, net)| (Reverse(prio), Reverse(track_w), net));
 
     let ordered_nets: Vec<NetId> = ordered_poured.iter().map(|&(_, _, net)| net).collect();
+    let mut sorted_layer_zones: FxHashMap<LayerId, Vec<&ZoneOutline>> = FxHashMap::default();
+    let mut indexed_zones: Vec<(usize, &ZoneOutline)> = board.zones.iter().enumerate().collect();
+    indexed_zones.sort_by_key(|&(zi, z)| (Reverse(z.priority), zi));
+    for (_, z) in indexed_zones {
+        sorted_layer_zones.entry(z.layer).or_default().push(z);
+    }
     let mut deferred_nets = Vec::new();
 
     for &net_id in &ordered_nets {
@@ -305,10 +262,16 @@ fn classify_poured_nets(board: &Board) -> (Vec<NetId>, Vec<NetId>) {
                 continue;
             }
             connectable_pads += 1;
-            let covered = board
-                .zones
-                .iter()
-                .any(|z| z.net == net_id && z.outline.contains_point(pad.position));
+            let covered = board.layers.iter().any(|layer| {
+                sorted_layer_zones
+                    .get(&layer.id)
+                    .and_then(|zones| {
+                        zones
+                            .iter()
+                            .find(|z| z.outline.contains_point(pad.position))
+                    })
+                    .is_some_and(|win| win.net == net_id)
+            });
             if !covered {
                 all_covered = false;
                 break;
@@ -420,11 +383,10 @@ impl<R: SeededRouter> PourPipeline<R> {
 
         let nets_with_plane_trunks: FxHashSet<NetId> =
             fanout.plane_trunks.iter().map(|t| t.net).collect();
-        let locked_fanout_tracks: FxHashSet<(NetId, LayerId, Point, Point)> = fanout
-            .tracks
-            .iter()
-            .map(|tr| (tr.net, tr.layer, tr.start, tr.end))
-            .collect();
+        let locked_fanout_tracks: FxHashSet<TrackMultiKey> =
+            fanout.tracks.iter().map(track_multi_key).collect();
+        let mut locked_immutable_vias: FxHashSet<ViaMultiKey> =
+            fanout.vias.iter().map(via_multi_key).collect();
 
         // Nets carrying inner Power-layer `plane_trunks` are NOT added to `skip_nets`:
         // locked fanout stubs/vias + THT barrels already unify in-zone pads with the trunk so
@@ -519,6 +481,7 @@ impl<R: SeededRouter> PourPipeline<R> {
             total_rescued_islands += stitch_out.rescued_islands;
 
             if stitch_out.placed_vias != 0 {
+                locked_immutable_vias.extend(vias[vias_before_stitch..].iter().map(via_multi_key));
                 if wants_events(&observer) {
                     let added_vias = vias[vias_before_stitch..].to_vec();
                     emitted_locked.record(&[], &added_vias);
@@ -560,6 +523,11 @@ impl<R: SeededRouter> PourPipeline<R> {
             let mut rec_stats = RecoveryStats::default();
             let tracks_before_t1 = tracks.len();
             let vias_before_t1 = vias.len();
+            let before_t1 = if wants_events(&observer) {
+                Some(emitted_locked.non_locked_by_net(&tracks, &vias))
+            } else {
+                None
+            };
             let mut missing = recover_tier1_dogbone(
                 board,
                 net_id,
@@ -571,23 +539,15 @@ impl<R: SeededRouter> PourPipeline<R> {
                 &mut rec_stats,
             );
             if rec_stats.modified {
-                if wants_events(&observer) {
-                    let added_tracks = tracks[tracks_before_t1..].to_vec();
-                    let added_vias = vias[vias_before_t1..].to_vec();
-                    emitted_locked.record(&added_tracks, &added_vias);
+                if let Some(before) = before_t1 {
                     emit_event(
                         &mut observer,
                         RouteEvent::PhaseStarted {
                             phase: RoutePhase::StrandedRecovery,
                         },
                     )?;
-                    emit_event(
-                        &mut observer,
-                        RouteEvent::LockedCopperAdded {
-                            tracks: added_tracks,
-                            vias: added_vias,
-                        },
-                    )?;
+                    let after = emitted_locked.non_locked_by_net(&tracks, &vias);
+                    emit_non_locked_net_diffs(&mut observer, &before, &after)?;
                 }
                 check_cancelled(&observer)?;
                 let dirty = ctx.dirty_layers_for_copper(
@@ -629,6 +589,7 @@ impl<R: SeededRouter> PourPipeline<R> {
                     &mut state,
                     &mut tracks,
                     &mut vias,
+                    &higher_priority_nets,
                     &self.config,
                     &mut rec_stats,
                     observer.as_deref(),
@@ -671,6 +632,7 @@ impl<R: SeededRouter> PourPipeline<R> {
                     &mut tracks,
                     &mut vias,
                     &locked_fanout_tracks,
+                    &locked_immutable_vias,
                     &higher_priority_nets,
                     &self.config,
                     &mut rec_stats,
@@ -2273,5 +2235,392 @@ mod tests {
         let mut silent = SilentObserver;
         pipe.route_observed(&board2, Some(&mut silent))
             .expect("silent observer route succeeds");
+    }
+
+    #[test]
+    fn classify_poured_nets_respects_winning_zone_shadowing_and_valid_layers() {
+        let full = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0));
+
+        // Case 1: Higher-priority foreign zone (GND, prio 1) shadows VCC (prio 0) at VCC's pad
+        // on the only layer carrying a VCC zone -> VCC must NOT be deferred!
+        let mut b1 = Board::builder("shadowed", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let gnd1 = b1.add_net("GND");
+        let vcc1 = b1.add_net("VCC");
+        b1.add_tht_pad(
+            "G1",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(gnd1),
+        );
+        b1.add_tht_pad(
+            "G2",
+            Point::mm(16.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(gnd1),
+        );
+        b1.add_tht_pad(
+            "V1",
+            Point::mm(6.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(vcc1),
+        );
+        b1.add_tht_pad(
+            "V2",
+            Point::mm(14.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(vcc1),
+        );
+        let mut z_vcc1 = ZoneOutline::new(vcc1, LayerId::BOTTOM, full.clone(), Nm::from_um(250));
+        z_vcc1.priority = 0;
+        let mut z_gnd1 = ZoneOutline::new(
+            gnd1,
+            LayerId::BOTTOM,
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 10.0, 19.0)),
+            Nm::from_um(250),
+        );
+        z_gnd1.priority = 1;
+        b1.add_zone_outline(z_vcc1);
+        b1.add_zone_outline(z_gnd1);
+        let board1 = b1.build();
+        let (_, deferred1) = classify_poured_nets(&board1);
+        assert!(
+            !deferred1.contains(&vcc1),
+            "VCC pad V1 is shadowed by higher-priority GND zone on B.Cu"
+        );
+
+        // Case 2: Equal-priority foreign zone with LOWER zone_index shadows VCC on B.Cu -> NOT deferred.
+        let mut b2 =
+            Board::builder("eq_prio_shadow", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let gnd2 = b2.add_net("GND");
+        let vcc2 = b2.add_net("VCC");
+        b2.add_tht_pad(
+            "V1",
+            Point::mm(6.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(vcc2),
+        );
+        b2.add_tht_pad(
+            "V2",
+            Point::mm(14.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(vcc2),
+        );
+        b2.add_zone_outline(ZoneOutline::new(
+            gnd2,
+            LayerId::BOTTOM,
+            full.clone(),
+            Nm::from_um(250),
+        ));
+        b2.add_zone_outline(ZoneOutline::new(
+            vcc2,
+            LayerId::BOTTOM,
+            full.clone(),
+            Nm::from_um(250),
+        ));
+        let (_, deferred2) = classify_poured_nets(&b2.build());
+        assert!(
+            !deferred2.contains(&vcc2),
+            "lower zone_index equal-priority foreign zone shadows VCC"
+        );
+
+        // Case 3: Shadowed on B.Cu, but unshadowed winning zone on F.Cu -> IS deferred!
+        let mut board3 = board1;
+        board3.zones.push(ZoneOutline::new(
+            vcc1,
+            LayerId::TOP,
+            full.clone(),
+            Nm::from_um(250),
+        ));
+        let (_, deferred3) = classify_poured_nets(&board3);
+        assert!(
+            deferred3.contains(&vcc1),
+            "VCC has an unshadowed winning zone on F.Cu so it must be deferred"
+        );
+
+        // Case 4: Zone only on an invalid copper layer (LayerId(99) not in board.layers) -> NOT deferred!
+        let mut b4 =
+            Board::builder("invalid_layer_zone", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let vcc4 = b4.add_net("VCC");
+        b4.add_tht_pad(
+            "V1",
+            Point::mm(6.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(vcc4),
+        );
+        b4.add_tht_pad(
+            "V2",
+            Point::mm(14.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(vcc4),
+        );
+        b4.add_zone_outline(ZoneOutline::new(vcc4, LayerId(99), full, Nm::from_um(250)));
+        let (_, deferred4) = classify_poured_nets(&b4.build());
+        assert!(
+            !deferred4.contains(&vcc4),
+            "invalid copper layer zone must not defer a poured net"
+        );
+    }
+
+    #[test]
+    fn tier1_emits_non_locked_net_diffs_and_tier3_rips_up_tier1_via_without_observer_desync() {
+        use std::ops::ControlFlow;
+        use std::sync::Mutex;
+
+        // 2-layer board:
+        // - GND has a B.Cu pour [1..19, 1..19], a THT anchor pad at (3, 10), an SMD pad G1 at
+        //   (10, 10) that Tier 1 rescues with a dog-bone stub + via, and an SMD pad G2 at (16, 10)
+        //   surrounded by a SIG blocking track so Tier 1 cannot rescue G2 (forcing Tier 3!).
+        // - Tier 3's mock router verifies G1's Tier 1 dog-bone track AND Tier 1 dog-bone via are
+        //   in `seed.existing_tracks`/`seed.existing_vias` (NOT locked!), rips them up, and routes
+        //   a single clean F.Cu track connecting all 3 GND pads while shifting SIG out of the way.
+        let mut b =
+            Board::builder("t1_t3_observer_sync", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        b.add_tht_pad(
+            "G0",
+            Point::mm(3.0, 10.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(0.6),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "G2",
+            Point::mm(16.0, 10.0),
+            Nm::from_mm(0.6),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "S1",
+            Point::mm(14.5, 6.0),
+            Nm::from_mm(0.6),
+            LayerId::TOP,
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "S2",
+            Point::mm(14.5, 14.0),
+            Nm::from_mm(0.6),
+            LayerId::TOP,
+            Some(sig),
+        );
+        // Via-keepout around G2 so Tier 1 cannot drop a dog-bone via near G2.
+        b.add_keepout_with_restrictions(
+            "NO_VIA_G2",
+            Rect::from_mm(14.0, 8.0, 18.5, 12.0),
+            pcb_core::LayerSet::All,
+            pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        b.add_zone(
+            gnd,
+            LayerId::BOTTOM,
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+            Nm::from_um(250),
+        );
+        let board = b.build();
+
+        struct Tier3RipupMock {
+            gnd: NetId,
+            sig: NetId,
+            saw_tier1_via_unlocked: Mutex<bool>,
+        }
+        impl Router for Tier3RipupMock {
+            fn name(&self) -> &str {
+                "tier3-ripup-mock"
+            }
+            fn route(&self, _board: &Board) -> Result<RouteOutput, RouteError> {
+                unreachable!()
+            }
+        }
+        impl SeededRouter for Tier3RipupMock {
+            fn route_seeded(
+                &self,
+                board: &Board,
+                seed: &RouteSeed,
+            ) -> Result<RouteOutput, RouteError> {
+                self.route_seeded_observed(board, seed, None)
+            }
+
+            fn route_seeded_observed(
+                &self,
+                _board: &Board,
+                seed: &RouteSeed,
+                mut observer: Option<&mut (dyn RouteObserver + '_)>,
+            ) -> Result<RouteOutput, RouteError> {
+                let mut out = RouteOutput::default();
+                out.solution.tracks = seed.locked_tracks.clone();
+                out.solution.vias = seed.locked_vias.clone();
+                if !seed.allow_ripup {
+                    // Stage 1: route SIG; Tier 2: no-op.
+                    if !seed.skip_nets.contains(&self.sig) {
+                        let sig_track = Track {
+                            net: self.sig,
+                            layer: LayerId::TOP,
+                            start: Point::mm(14.5, 6.0),
+                            end: Point::mm(14.5, 14.0),
+                            width: Nm::from_um(250),
+                        };
+                        out.solution.tracks.push(sig_track.clone());
+                        if wants_events(&observer) {
+                            emit_event(
+                                &mut observer,
+                                RouteEvent::NetRouted {
+                                    net: self.sig,
+                                    tracks: vec![sig_track],
+                                    vias: Vec::new(),
+                                },
+                            )?;
+                        }
+                    }
+                    return Ok(out);
+                }
+                // Stage 3 Tier 3: Tier 1 dog-bone track and via of GND MUST be in existing_* (unlocked!).
+                assert!(
+                    seed.existing_tracks.iter().any(|t| t.net == self.gnd),
+                    "Tier 1 dog-bone track must be rip-upable in Tier 3"
+                );
+                assert!(
+                    seed.existing_vias.iter().any(|v| v.net == self.gnd),
+                    "Tier 1 dog-bone via must be rip-upable in Tier 3"
+                );
+                assert!(
+                    !seed.locked_vias.iter().any(|v| v.net == self.gnd),
+                    "Tier 1 dog-bone via must NOT be locked in Tier 3"
+                );
+                *self.saw_tier1_via_unlocked.lock().unwrap() = true;
+
+                // Rip up Tier 1 track+via (omit them!) and replace with a clean single-layer route.
+                out.solution.tracks.push(Track {
+                    net: self.gnd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(3.0, 10.0),
+                    end: Point::mm(16.0, 10.0),
+                    width: Nm::from_um(250),
+                });
+                out.solution.tracks.push(Track {
+                    net: self.sig,
+                    layer: LayerId::TOP,
+                    start: Point::mm(14.5, 6.0),
+                    end: Point::mm(14.5, 14.0),
+                    width: Nm::from_um(250),
+                });
+                Ok(out)
+            }
+        }
+
+        struct EventLog(Vec<RouteEvent>);
+        impl RouteObserver for EventLog {
+            fn on_event(&mut self, event: RouteEvent) -> ControlFlow<()> {
+                self.0.push(event);
+                ControlFlow::Continue(())
+            }
+        }
+
+        let mock = Tier3RipupMock {
+            gnd,
+            sig,
+            saw_tier1_via_unlocked: Mutex::new(false),
+        };
+        let pipe = PourPipeline::with_config(
+            mock,
+            PourPipelineConfig {
+                max_recovery_iterations: 1,
+                ..PourPipelineConfig::default()
+            },
+        );
+        let mut log = EventLog(Vec::new());
+        let out = pipe
+            .route_observed(&board, Some(&mut log))
+            .expect("pipeline succeeds");
+
+        assert!(*pipe.inner().saw_tier1_via_unlocked.lock().unwrap());
+
+        // Tier 1 must NEVER emit RouteEvent::LockedCopperAdded!
+        assert!(
+            !log.0
+                .iter()
+                .any(|ev| matches!(ev, RouteEvent::LockedCopperAdded { .. })),
+            "Tier 1 dog-bone copper must not emit LockedCopperAdded; events={:?}",
+            log.0
+        );
+
+        // Reconstruct final observer state from emitted events and verify exact copper multiset
+        // parity with `out.solution` (zero ghost Tier 1 tracks or vias!).
+        let mut obs_by_net: FxHashMap<NetId, (Vec<Track>, Vec<Via>)> = FxHashMap::default();
+        let mut obs_locked_tracks: Vec<Track> = Vec::new();
+        let mut obs_locked_vias: Vec<Via> = Vec::new();
+        let mut saw_t1_net_routed_with_via = false;
+        for ev in &log.0 {
+            match ev {
+                RouteEvent::NetRouted { net, tracks, vias } => {
+                    if *net == gnd && !vias.is_empty() {
+                        saw_t1_net_routed_with_via = true;
+                    }
+                    obs_by_net.insert(*net, (tracks.clone(), vias.clone()));
+                }
+                RouteEvent::NetRippedUp { net } => {
+                    obs_by_net.remove(net);
+                }
+                RouteEvent::LockedCopperAdded { tracks, vias } => {
+                    obs_locked_tracks.extend(tracks.iter().cloned());
+                    obs_locked_vias.extend(vias.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_t1_net_routed_with_via,
+            "Tier 1 must emit NetRouted containing its dog-bone stub + via"
+        );
+
+        let mut obs_tracks: Vec<TrackMultiKey> = obs_by_net
+            .values()
+            .flat_map(|(ts, _)| ts.iter())
+            .chain(obs_locked_tracks.iter())
+            .map(track_multi_key)
+            .collect();
+        let mut obs_vias: Vec<ViaMultiKey> = obs_by_net
+            .values()
+            .flat_map(|(_, vs)| vs.iter())
+            .chain(obs_locked_vias.iter())
+            .map(via_multi_key)
+            .collect();
+        let mut sol_tracks: Vec<TrackMultiKey> =
+            out.solution.tracks.iter().map(track_multi_key).collect();
+        let mut sol_vias: Vec<ViaMultiKey> = out.solution.vias.iter().map(via_multi_key).collect();
+        obs_tracks.sort_unstable();
+        obs_vias.sort_unstable();
+        sol_tracks.sort_unstable();
+        sol_vias.sort_unstable();
+
+        assert_eq!(
+            obs_tracks, sol_tracks,
+            "observer tracks must match solution"
+        );
+        assert_eq!(obs_vias, sol_vias, "observer vias must match solution");
+        assert!(
+            sol_vias.is_empty(),
+            "ripped-up Tier 1 via must be gone from both solution and observer"
+        );
     }
 }

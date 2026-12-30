@@ -32,7 +32,7 @@ use rustc_hash::FxHashMap;
 use crate::PourError;
 use crate::config::{PourPipelineConfig, resolve_escape_max_radius_nm};
 use crate::filler::fill_candidate_zones_for_layers;
-use crate::legality::StaticLegalityIndex;
+use crate::legality::{LEGAL_SAFETY_EPS_NM, StaticLegalityIndex};
 use crate::stitch::make_through_via;
 
 /// Radial ring step (0.1 mm) for concentric escape-via search.
@@ -323,17 +323,36 @@ pub(crate) fn run_plane_fanout(
         let pad_layer_trackable =
             layer_allows_tracks(board, pad_layer, config.allow_power_layer_tracks);
 
-        let hits_target = |pt: Point| -> bool {
+        let hits_target = |pt: Point, placed_vias: &[Via]| -> bool {
             task.target_layers.iter().any(|&l| {
-                indexed_inner_polys
+                let in_pre_poly = indexed_inner_polys
                     .get(&(net_id, l))
-                    .is_some_and(|polys| polys.iter().any(|p| p.contains_point(pt)))
+                    .is_some_and(|polys| polys.iter().any(|p| p.contains_point(pt)));
+                if !in_pre_poly {
+                    return false;
+                }
+                let zone_clr =
+                    winning_zone_at(&sorted_layer_zones, l, pt).map_or(Nm::ZERO, |z| z.clearance);
+                // Reject points falling inside an already-placed foreign fanout via's effective
+                // Anti-Pad on layer `l` (every Stage 0 fanout via is a full-stackup Through-Via).
+                !placed_vias.iter().any(|v| {
+                    if v.net == net_id {
+                        return false;
+                    }
+                    let foreign_via_r = v.diameter.max(v.drill).half_f64();
+                    let clr = legality
+                        .net_clearances()
+                        .effective_clearance(Some(net_id), Some(v.net))
+                        .max(zone_clr)
+                        .0 as f64;
+                    pt.distance_nm(v.position) < foreign_via_r + clr + LEGAL_SAFETY_EPS_NM
+                })
             })
         };
 
         // Priority 1: Via-in-pad when `allow_via_in_pad == true`.
         if board.rules.allow_via_in_pad
-            && hits_target(pad.position)
+            && hits_target(pad.position, &out.vias)
             && legality.is_via_legal(board, net_id, pad.position, &out.tracks, &out.vias, 0)
             && let Some(via) = make_through_via(board, net_id, pad.position)
         {
@@ -363,7 +382,7 @@ pub(crate) fn run_plane_fanout(
                     continue;
                 }
                 let d = pad.position.distance_nm(v.position);
-                if d <= max_r_f64 && hits_target(v.position) {
+                if d <= max_r_f64 && hits_target(v.position, &out.vias) {
                     share_targets.push((d, v.position));
                 }
             }
@@ -384,7 +403,7 @@ pub(crate) fn run_plane_fanout(
                     return;
                 }
                 let d = pad.position.distance_nm(other.position);
-                if d <= max_r_f64 && hits_target(other.position) {
+                if d <= max_r_f64 && hits_target(other.position, &out.vias) {
                     share_targets.push((d, other.position));
                 }
             });
@@ -402,7 +421,7 @@ pub(crate) fn run_plane_fanout(
                         let cx = pad.position.x.0 + ((r as f64) * angle.cos()).round() as i64;
                         let cy = pad.position.y.0 + ((r as f64) * angle.sin()).round() as i64;
                         let pt = Point::nm(cx, cy);
-                        if !hits_target(pt) {
+                        if !hits_target(pt, &out.vias) {
                             continue;
                         }
                         if !legality.is_via_legal(board, net_id, pt, &out.tracks, &out.vias, 0) {
@@ -2227,5 +2246,246 @@ mod tests {
         let out_flashed = run_plane_fanout(&b_flashed, &PourPipelineConfig::default()).unwrap();
         assert_eq!(out_flashed.shared_count, 1);
         assert_eq!(out_flashed.tracks.len(), 1);
+    }
+
+    #[test]
+    fn run_plane_fanout_incrementally_rejects_points_inside_foreign_fanout_antipad() {
+        // 4-layer board: F.Cu (Signal), In1.Cu (Power - GND, large 1.5 mm zone clearance),
+        // In2.Cu (Power - VCC, priority 1 so VCC fans out first), B.Cu (Signal).
+        let mut b = Board::builder("fanout_antipad_inc", Rect::from_mm(0.0, 0.0, 26.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Power));
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+
+        // VCC SMD pad at (10.0, 8.0) -> fans out first via VIP (via_diameter=0.6mm -> r=0.3mm).
+        b.add_smd_circle_pad(
+            "V1",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(vcc),
+        );
+        // GND SMD pad at (11.4, 8.0) (1.4 mm east of V1):
+        // - `is_via_legal` alone would allow a GND via at (11.4, 8.0) because
+        //   via_r + foreign_via_r + eff_clr = 0.3 + 0.3 + 0.2 = 0.8 mm < 1.4 mm.
+        // - `pre_candidates` (filled with no vias) covers (11.4, 8.0).
+        // - But VCC's already-placed fanout via at (10.0, 8.0) carves an Anti-Pad of radius
+        //   foreign_via_r (0.3 mm) + zone.clearance (1.5 mm) + LEGAL_SAFETY_EPS_NM (16 nm) = 1.800016 mm
+        //   out of GND's In1.Cu zone!
+        // Therefore `hits_target` MUST reject (11.4, 8.0) and push GND's via outside 1.800016 mm.
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(11.4, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        // Anchor pads so neither zone is pruned as dead copper during fill_zones verification.
+        b.add_tht_pad(
+            "G_ANCHOR",
+            Point::mm(22.0, 8.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "V_ANCHOR",
+            Point::mm(4.0, 8.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(vcc),
+        );
+
+        let full = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 25.5, 15.5));
+        let mut z_gnd = ZoneOutline::new(gnd, LayerId(1), full.clone(), Nm::from_mm(1.5));
+        z_gnd.priority = 0;
+        let mut z_vcc = ZoneOutline::new(vcc, LayerId(2), full, Nm::from_um(200));
+        z_vcc.priority = 1;
+        b.add_zone_outline(z_gnd);
+        b.add_zone_outline(z_vcc);
+
+        let mut board = b.build();
+        board.rules.clearance = Nm::from_um(200);
+        board.rules.via_diameter = Nm::from_um(600);
+        board.rules.via_drill = Nm::from_um(300);
+        board.rules.allow_via_in_pad = true;
+
+        let res = run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout ok");
+        assert_eq!(res.dedicated_count, 2, "both VCC and GND must fan out");
+        assert_eq!(res.vias.len(), 2);
+
+        let vcc_via = res.vias.iter().find(|v| v.net == vcc).expect("vcc via");
+        let gnd_via = res.vias.iter().find(|v| v.net == gnd).expect("gnd via");
+        assert_eq!(vcc_via.position, Point::mm(10.0, 8.0));
+        assert_ne!(
+            gnd_via.position,
+            Point::mm(11.4, 8.0),
+            "GND via must NOT be placed via VIP inside VCC's 1.8 mm Anti-Pad"
+        );
+        let min_antipad_r = 300_000.0 + 1_500_000.0 + LEGAL_SAFETY_EPS_NM;
+        let actual_dist = gnd_via.position.distance_nm(vcc_via.position);
+        assert!(
+            actual_dist >= min_antipad_r,
+            "GND fanout via must lie outside VCC Anti-Pad ({actual_dist} < {min_antipad_r})"
+        );
+        // Verify the placed GND via actually lands in solid copper of the post-fanout GND plane!
+        let poured = crate::fill_zones(&board, &res.tracks, &res.vias).expect("fill_zones ok");
+        let gnd_zone = poured
+            .zones
+            .iter()
+            .find(|z| z.net == gnd && z.layer == LayerId(1))
+            .expect("gnd zone filled");
+        assert!(
+            gnd_zone
+                .polygons
+                .iter()
+                .any(|p| p.contains_point(gnd_via.position)),
+            "GND fanout via must land inside post-fanout GND copper, not inside VCC Anti-Pad"
+        );
+
+        // Case 2: Exact boundary + same-net via non-rejection + Priority 3 THT rejection when
+        // THT lies inside foreign fanout Anti-Pad (also kills `v.net == net_id` and `<` -> `<=`).
+        let mut b2 = Board::builder("fanout_antipad_p3", Rect::from_mm(0.0, 0.0, 26.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Power));
+        let gnd2 = b2.add_net("GND");
+        let vcc2 = b2.add_net("VCC");
+
+        // VCC fans out first via VIP at (10.0, 8.0) (r=0.3 mm).
+        b2.add_smd_circle_pad(
+            "V1",
+            Point::mm(10.0, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(vcc2),
+        );
+        // GND THT pad at (11.5, 8.0) (dist 1.5 mm < 0.3 + 1.5 + eps = 1.800016 mm -> inside VCC Anti-Pad!).
+        b2.add_tht_pad(
+            "G_THT_VOID",
+            Point::mm(11.5, 8.0),
+            Nm::from_mm(0.8),
+            Nm::from_mm(0.4),
+            Some(gnd2),
+        );
+        // GND SMD pad at (12.2, 8.0): via-keepout blocks dedicated vias around G1, so Priority 3
+        // tries sharing G_THT_VOID (0.7 mm away), which MUST be rejected by `hits_target`!
+        b2.add_smd_circle_pad(
+            "G1",
+            Point::mm(12.2, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd2),
+        );
+        // Second GND SMD pad at (19.0, 8.0) + third GND SMD pad at (20.5, 8.0) (same-net via sharing):
+        // verifies same-net fanout via does NOT reject `hits_target`.
+        b2.add_smd_circle_pad(
+            "G2",
+            Point::mm(19.0, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd2),
+        );
+        b2.add_smd_circle_pad(
+            "G3",
+            Point::mm(20.45, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd2),
+        );
+        // Via keepout around G1 ([10.2..14.5, 5.5..10.5]) and G3 ([19.32..23.0, 5.5..10.5]),
+        // leaving G2 at (19.0, 8.0) just outside NO_VIA_G3 (0.32 mm > 0.3 mm via_r) so G2 gets
+        // a dedicated VIP while G3 must share G2's same-net fanout via.
+        b2.add_keepout_with_restrictions(
+            "NO_VIA_G1",
+            Rect::from_mm(10.2, 5.5, 14.5, 10.5),
+            LayerSet::All,
+            pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        b2.add_keepout_with_restrictions(
+            "NO_VIA_G3",
+            Rect::from_mm(19.32, 5.5, 23.0, 10.5),
+            LayerSet::All,
+            pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        let full2 = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 25.5, 15.5));
+        let mut z_gnd2 = ZoneOutline::new(gnd2, LayerId(1), full2.clone(), Nm::from_mm(1.5));
+        z_gnd2.priority = 0;
+        let mut z_vcc2 = ZoneOutline::new(vcc2, LayerId(2), full2, Nm::from_um(200));
+        z_vcc2.priority = 1;
+        b2.add_zone_outline(z_gnd2);
+        b2.add_zone_outline(z_vcc2);
+
+        let mut board2 = b2.build();
+        board2.rules.clearance = Nm::from_um(200);
+        board2.rules.via_diameter = Nm::from_um(600);
+        board2.rules.via_drill = Nm::from_um(300);
+        board2.rules.allow_via_in_pad = true;
+
+        let cfg2 = PourPipelineConfig {
+            fanout_max_radius_nm: Some(1_450_000),
+            ..PourPipelineConfig::default()
+        };
+        let res2 = run_plane_fanout(&board2, &cfg2).expect("fanout2 ok");
+        // V1 (dedicated VIP) + G2 (dedicated VIP) = 2 dedicated;
+        // G3 shares G2's same-net fanout via (shared_count == 1);
+        // G1 cannot share G_THT_VOID (inside VCC Anti-Pad) and has via keepout -> unfanned (1)!
+        assert_eq!(res2.dedicated_count, 2);
+        assert_eq!(res2.shared_count, 1, "G3 must share G2's same-net via");
+        assert_eq!(
+            res2.unfanned_count, 1,
+            "G1 must NOT share G_THT_VOID inside VCC's Anti-Pad"
+        );
+
+        // Case 3: Exact boundary `dist == foreign_via_r + clr + LEGAL_SAFETY_EPS_NM` (1_800_016 nm)
+        // must be accepted via VIP (kills `<` -> `<=` mutant).
+        let mut b3 = Board::builder("fanout_antipad_exact", Rect::from_mm(0.0, 0.0, 26.0, 16.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Power));
+        let gnd3 = b3.add_net("GND");
+        let vcc3 = b3.add_net("VCC");
+        b3.add_smd_circle_pad(
+            "V1",
+            Point::nm(10_000_000, 8_000_000),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(vcc3),
+        );
+        let exact_boundary_pt = Point::nm(10_000_000 + 300_000 + 1_500_000 + 16, 8_000_000);
+        b3.add_smd_circle_pad(
+            "G_EXACT",
+            exact_boundary_pt,
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd3),
+        );
+        let full3 = Polygon::from_rect(Rect::from_mm(0.5, 0.5, 25.5, 15.5));
+        let mut z_gnd3 = ZoneOutline::new(gnd3, LayerId(1), full3.clone(), Nm::from_mm(1.5));
+        z_gnd3.priority = 0;
+        let mut z_vcc3 = ZoneOutline::new(vcc3, LayerId(2), full3, Nm::from_um(200));
+        z_vcc3.priority = 1;
+        b3.add_zone_outline(z_gnd3);
+        b3.add_zone_outline(z_vcc3);
+        let mut board3 = b3.build();
+        board3.rules.clearance = Nm::from_um(200);
+        board3.rules.via_diameter = Nm::from_um(600);
+        board3.rules.via_drill = Nm::from_um(300);
+        board3.rules.allow_via_in_pad = true;
+
+        let res3 = run_plane_fanout(&board3, &PourPipelineConfig::default()).expect("fanout3 ok");
+        let gnd3_via = res3.vias.iter().find(|v| v.net == gnd3).expect("gnd3 via");
+        assert_eq!(
+            gnd3_via.position, exact_boundary_pt,
+            "dist == foreign_via_r + clr + LEGAL_SAFETY_EPS_NM must NOT be rejected"
+        );
+        assert!(
+            res3.tracks.is_empty(),
+            "exact boundary pad should fan out via VIP without a stub"
+        );
     }
 }

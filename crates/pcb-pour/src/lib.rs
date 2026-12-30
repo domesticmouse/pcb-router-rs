@@ -147,6 +147,8 @@ where
 
 /// Fallibly maps `items` in parallel when executing inside a caller-provided multi-threaded Rayon
 /// pool with `feature = "parallel"`, or serially otherwise.
+///
+/// Always returns the lowest-index `Err` deterministically regardless of Rayon scheduling.
 pub(crate) fn par_try_map<T, U, E, F>(items: &[T], f: F) -> Result<Vec<U>, E>
 where
     T: Sync,
@@ -157,7 +159,8 @@ where
     #[cfg(feature = "parallel")]
     if should_parallelize(items.len()) {
         use rayon::prelude::*;
-        return items.par_iter().map(&f).collect();
+        let results: Vec<Result<U, E>> = items.par_iter().map(&f).collect();
+        return results.into_iter().collect();
     }
     items.iter().map(f).collect()
 }
@@ -341,6 +344,45 @@ mod tests {
                 fill_zones(&board, &tracks, &[]).unwrap()
             });
             assert_eq!(serial, parallel);
+        }
+    }
+
+    #[test]
+    fn par_try_map_returns_lowest_index_error_deterministically() {
+        let items: Vec<usize> = (0..8).collect();
+
+        // Serial Ok path preserves input index order.
+        let ok_serial: Result<Vec<usize>, usize> = par_try_map(&items, |&i| Ok(i * 10));
+        assert_eq!(ok_serial, Ok(vec![0, 10, 20, 30, 40, 50, 60, 70]));
+
+        // Serial Err path returns the lowest failing index.
+        let err_serial: Result<Vec<usize>, usize> =
+            par_try_map(&items, |&i| if i == 2 || i == 5 { Err(i) } else { Ok(i) });
+        assert_eq!(err_serial, Err(2));
+
+        #[cfg(feature = "parallel")]
+        {
+            use std::num::NonZeroUsize;
+            use std::time::Duration;
+
+            pcb_harness::with_thread_pool(NonZeroUsize::new(4), || {
+                let ok_par: Result<Vec<usize>, usize> = par_try_map(&items, |&i| Ok(i * 10));
+                assert_eq!(ok_par, Ok(vec![0, 10, 20, 30, 40, 50, 60, 70]));
+
+                // Force higher-index failures (5, 7) to complete well before lower-index failure (2)
+                // across repeated runs; `par_try_map` must always return `Err(2)`.
+                for _ in 0..5 {
+                    let err_par: Result<Vec<usize>, usize> = par_try_map(&items, |&i| match i {
+                        2 => {
+                            std::thread::sleep(Duration::from_millis(3));
+                            Err(2)
+                        }
+                        5 | 7 => Err(i),
+                        _ => Ok(i),
+                    });
+                    assert_eq!(err_par, Err(2));
+                }
+            });
         }
     }
 }
