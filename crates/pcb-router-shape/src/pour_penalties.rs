@@ -27,7 +27,7 @@ use pcb_core::{
     Board, LayerRole, NetId, Nm, PadConnection, Point, Rect, Segment, penalized_pour_zone_flags,
 };
 
-use crate::spatial::{CoarseBinGrid, DynamicSpatialIndex, StaticIndex};
+use crate::spatial::{CoarseBinGrid, DynViaId, DynamicSpatialIndex, StaticIndex};
 
 /// Default fractional length surcharge for foreign-net segments crossing a penalized
 /// **Zone Outline** (`0.40` = `+40%`, matching ADR-0011 / #171).
@@ -298,6 +298,8 @@ impl<'a> PourPenalties<'a> {
     /// Exact local **Anti-Pad** web-preservation penalty in nm-equivalent cost for placing a
     /// candidate via of `active_net` at `pos` with outer `via_diam` spanning `lo_layer..=hi_layer`.
     ///
+    /// Dynamic vias listed in `exclude_vias` (for example, live candidate vias under evaluation
+    /// during post-opt promotion) are ignored so they are never self-counted.
     /// Capped at `2 * antipad_web_cost` per via (ADR-0011).
     #[expect(clippy::too_many_arguments)]
     pub fn antipad_web_penalty_nm(
@@ -309,6 +311,7 @@ impl<'a> PourPenalties<'a> {
         lo_layer: u8,
         hi_layer: u8,
         active_net: NetId,
+        exclude_vias: &[DynViaId],
     ) -> u64 {
         if self.power_planes.is_empty() {
             return 0;
@@ -346,10 +349,9 @@ impl<'a> PourPenalties<'a> {
 
             // 1. Static drilled pads (THT / NPTH) punching an Anti-Pad in `zone`.
             if !static_idx.drill_tree().is_empty() {
-                let q = expand_rect_saturating(
-                    pbb,
-                    base_expand.saturating_add(self.max_drilled_pad_radius_nm),
-                );
+                let q = pbb.expand_saturating(Nm(
+                    base_expand.saturating_add(self.max_drilled_pad_radius_nm)
+                ));
                 let _ = static_idx.drill_tree().query_while(q, |pi_u32| {
                     let pad = &board.pads[pi_u32 as usize];
                     let Some(pad_drill) = pad.drill else {
@@ -396,10 +398,9 @@ impl<'a> PourPenalties<'a> {
 
             // 2. Static locked / fixed vias spanning `plane.layer_idx`.
             if !static_idx.locked_via_tree().is_empty() {
-                let q = expand_rect_saturating(
-                    pbb,
-                    base_expand.saturating_add(self.max_locked_via_radius_nm),
-                );
+                let q = pbb.expand_saturating(Nm(
+                    base_expand.saturating_add(self.max_locked_via_radius_nm)
+                ));
                 let _ = static_idx.locked_via_tree().query_while(q, |vi_u32| {
                     let lv = &static_idx.locked_vias()[vi_u32 as usize];
                     if lv.via.net == zone.net || plane.layer_idx < lv.lo || plane.layer_idx > lv.hi
@@ -429,12 +430,11 @@ impl<'a> PourPenalties<'a> {
 
             // 3. Dynamic vias spanning `plane.layer_idx`.
             if dyn_idx.live_via_count() != 0 {
-                let q = expand_rect_saturating(
-                    pbb,
-                    base_expand.saturating_add(dyn_idx.max_via_radius_nm()),
-                );
-                dyn_idx.query_vias(q, |_, dv| {
+                let q = pbb
+                    .expand_saturating(Nm(base_expand.saturating_add(dyn_idx.max_via_radius_nm())));
+                dyn_idx.query_vias(q, |vid, dv| {
                     if total_neighbors >= 2
+                        || exclude_vias.contains(&vid)
                         || dv.net == zone.net
                         || !dv.spans_layer(plane.layer_idx)
                     {
@@ -493,14 +493,6 @@ impl<'a> PourPenalties<'a> {
 fn point_punches_zone(pt: Point, zone: &PowerZoneEntry<'_>, r_antipad: f64, board: &Board) -> bool {
     zone.poly.contains_point(pt)
         || point_to_polygon_distance_nm(pt, &board.zones[zone.zone_index].outline) <= r_antipad
-}
-
-#[inline]
-fn expand_rect_saturating(r: Rect, pad: i64) -> Rect {
-    Rect {
-        min: Point::nm(r.min.x.0.saturating_sub(pad), r.min.y.0.saturating_sub(pad)),
-        max: Point::nm(r.max.x.0.saturating_add(pad), r.max.y.0.saturating_add(pad)),
-    }
 }
 
 #[inline]
@@ -685,7 +677,8 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 1,
-                gnd
+                gnd,
+                &[]
             ),
             0
         );
@@ -842,7 +835,8 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 2,
-                sig1
+                sig1,
+                &[]
             ),
             0
         );
@@ -855,7 +849,8 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 2,
-                sig1
+                sig1,
+                &[]
             ),
             0
         );
@@ -868,7 +863,8 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 2,
-                gnd
+                gnd,
+                &[]
             ),
             0
         );
@@ -881,7 +877,8 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 2,
-                sig1
+                sig1,
+                &[]
             ),
             DEFAULT_ANTIPAD_WEB_COST_NM as u64
         );
@@ -894,12 +891,13 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 2,
-                sig1
+                sig1,
+                &[]
             ),
             (DEFAULT_ANTIPAD_WEB_COST_NM as u64) * 2
         );
         // Dynamic via at (4.0, 5.0) triggers 1x at (4.0, 4.0) (dist 1.0mm < 0.6+0.6+0.25 = 1.45mm).
-        dyn_idx.insert_via(
+        let dyn_v1 = dyn_idx.insert_via(
             Point::mm(4.0, 5.0),
             Nm::from_um(600),
             Nm::from_um(300),
@@ -915,12 +913,27 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 2,
-                sig1
+                sig1,
+                &[]
             ),
             DEFAULT_ANTIPAD_WEB_COST_NM as u64
         );
+        // Excluding `dyn_v1` drops the penalty back to 0 (prevents live-via self-counting).
+        assert_eq!(
+            pp.antipad_web_penalty_nm(
+                &sidx,
+                &mut dyn_idx,
+                Point::mm(4.0, 4.0),
+                Nm::from_um(600),
+                0,
+                2,
+                sig1,
+                &[dyn_v1]
+            ),
+            0
+        );
         // A second dynamic via at (5.0, 4.0) brings it to 2x; a third stays capped at 2x.
-        dyn_idx.insert_via(
+        let dyn_v2 = dyn_idx.insert_via(
             Point::mm(5.0, 4.0),
             Nm::from_um(600),
             Nm::from_um(300),
@@ -944,9 +957,24 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 2,
-                sig1
+                sig1,
+                &[]
             ),
             (DEFAULT_ANTIPAD_WEB_COST_NM as u64) * 2
+        );
+        // Excluding two of the three nearby dynamic vias leaves exactly 1 neighbor (1x).
+        assert_eq!(
+            pp.antipad_web_penalty_nm(
+                &sidx,
+                &mut dyn_idx,
+                Point::mm(4.0, 4.0),
+                Nm::from_um(600),
+                0,
+                2,
+                sig1,
+                &[dyn_v1, dyn_v2]
+            ),
+            DEFAULT_ANTIPAD_WEB_COST_NM as u64
         );
         // Layer span (0..=0) not spanning Power layer In1.Cu (1) -> 0.
         assert_eq!(
@@ -957,7 +985,8 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 0,
-                sig1
+                sig1,
+                &[]
             ),
             0
         );
@@ -1271,7 +1300,8 @@ mod tests {
                 Nm::from_um(600),
                 1,
                 1,
-                sig1
+                sig1,
+                &[]
             ),
             0
         );
@@ -1284,7 +1314,8 @@ mod tests {
                 Nm::from_um(600),
                 1,
                 1,
-                sig1
+                sig1,
+                &[]
             ),
             cost1
         );
@@ -1297,7 +1328,8 @@ mod tests {
                 Nm::from_um(600),
                 1,
                 1,
-                sig1
+                sig1,
+                &[]
             ),
             cost1 * 2
         );
@@ -1310,7 +1342,8 @@ mod tests {
                 Nm::from_um(600),
                 2,
                 3,
-                sig1
+                sig1,
+                &[]
             ),
             0
         );
@@ -1324,7 +1357,8 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 3,
-                sig1
+                sig1,
+                &[]
             ),
             cost1
         );
@@ -1337,7 +1371,8 @@ mod tests {
                 Nm::from_um(600),
                 0,
                 3,
-                sig1
+                sig1,
+                &[]
             ),
             0
         );
@@ -1351,7 +1386,8 @@ mod tests {
                 Nm::from_um(600),
                 1,
                 1,
-                sig1
+                sig1,
+                &[]
             ),
             0
         );
@@ -1363,7 +1399,8 @@ mod tests {
                 Nm::from_um(600),
                 1,
                 1,
-                sig1
+                sig1,
+                &[]
             ),
             cost1
         );
@@ -1376,7 +1413,8 @@ mod tests {
                 Nm::from_um(600),
                 1,
                 1,
-                sig1
+                sig1,
+                &[]
             ),
             cost1 * 2
         );
@@ -1389,7 +1427,16 @@ mod tests {
             Point::mm(10.1, 23.0),
         ] {
             assert_eq!(
-                pp.antipad_web_penalty_nm(&sidx, &mut dyn_idx, pt, Nm::from_um(600), 1, 1, sig1),
+                pp.antipad_web_penalty_nm(
+                    &sidx,
+                    &mut dyn_idx,
+                    pt,
+                    Nm::from_um(600),
+                    1,
+                    1,
+                    sig1,
+                    &[]
+                ),
                 0
             );
         }
@@ -1435,7 +1482,8 @@ mod tests {
                 Nm::from_um(600),
                 1,
                 1,
-                sig1
+                sig1,
+                &[]
             ),
             0
         );
@@ -1447,7 +1495,8 @@ mod tests {
                 Nm::from_um(600),
                 1,
                 1,
-                sig1
+                sig1,
+                &[]
             ),
             cost1
         );
@@ -1457,7 +1506,16 @@ mod tests {
             Point::mm(10.1, 8.0),
         ] {
             assert_eq!(
-                pp.antipad_web_penalty_nm(&sidx, &mut dyn_idx, pt, Nm::from_um(600), 1, 1, sig1),
+                pp.antipad_web_penalty_nm(
+                    &sidx,
+                    &mut dyn_idx,
+                    pt,
+                    Nm::from_um(600),
+                    1,
+                    1,
+                    sig1,
+                    &[]
+                ),
                 0
             );
         }

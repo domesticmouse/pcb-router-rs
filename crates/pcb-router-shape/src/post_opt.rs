@@ -26,12 +26,13 @@
 
 use std::cmp::Ordering;
 use std::f64::consts::SQRT_2;
+use std::ops::ControlFlow;
 
 use pcb_core::distance::{point_to_pad_distance_nm, point_to_segment_distance_nm};
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
-    Board, LayerId, NetId, Nm, Point, Segment, Track, Via, resolve_layer_index,
-    resolve_via_span_indices,
+    Board, CONTACT_EPS_NM, LayerId, NetId, Nm, Point, Rect, Segment, Track, Via,
+    resolve_layer_index, resolve_via_span_indices,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -808,40 +809,78 @@ fn via_contacts_plane_trunk(
 }
 
 /// Compute the sorted set of distinct copper layers within `v.lo_layer..=v.hi_layer` where
-/// same-net copper (routed tracks, locked tracks, or same-net pads) contacts `v.via.position`.
+/// same-net live routed tracks, locked tracks, or flashed pads make copper **Electrical Contact**
+/// with `v.via.position` (queried via `dyn_idx` and `static_idx`).
 fn via_touched_layers(
     static_idx: &StaticIndex<'_>,
+    dyn_idx: &mut CoarseBinGrid,
     net: NetId,
     v: &OptVia,
-    edges: &[OptEdge],
 ) -> Vec<u8> {
     let board = static_idx.board();
     let pos = v.via.position;
     let via_r = v.via.diameter.half_f64();
+    let via_r_ceil = v.via.diameter.half_ceil().0.max(0);
+    let eps_ceil = CONTACT_EPS_NM.ceil() as i64;
+    let q = Rect::new(pos, pos)
+        .expand_saturating(Nm(via_r_ceil.saturating_add(eps_ceil).saturating_add(1)));
     let mut layers: Vec<u8> = Vec::new();
 
     for li in v.lo_layer..=v.hi_layer {
         let layer_id = board.layers[li as usize].id;
-        let touched_routed = edges.iter().any(|e| {
-            e.layer_idx == li && point_to_segment_distance_nm(pos, e.track.segment()) <= 1.0
-        });
+
+        let mut touched_routed = false;
+        if dyn_idx.live_track_count() != 0 {
+            dyn_idx.query_tracks(li, q, |_, dt| {
+                if !touched_routed
+                    && dt.net == net
+                    && point_to_segment_distance_nm(pos, dt.seg)
+                        <= dt.width.half_f64() + via_r + CONTACT_EPS_NM
+                {
+                    touched_routed = true;
+                }
+            });
+        }
         if touched_routed {
             layers.push(li);
             continue;
         }
-        let touched_locked = static_idx.locked_tracks().iter().any(|lt| {
-            lt.track.net == net
-                && lt.layer_idx == li
-                && point_to_segment_distance_nm(pos, lt.track.segment())
-                    <= lt.track.width.half_f64() + via_r
-        });
+
+        let mut touched_locked = false;
+        let lt_tree = &static_idx.locked_track_trees()[li as usize];
+        if !lt_tree.is_empty() {
+            let _ = lt_tree.query_while(q, |ti_u32| {
+                let lt = &static_idx.locked_tracks()[ti_u32 as usize];
+                if lt.track.net == net
+                    && point_to_segment_distance_nm(pos, lt.track.segment())
+                        <= lt.track.width.half_f64() + via_r + CONTACT_EPS_NM
+                {
+                    touched_locked = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+        }
         if touched_locked {
             layers.push(li);
             continue;
         }
-        let touched_pad = board
-            .pads_on_net(net)
-            .any(|pad| pad.layers.contains(layer_id) && point_to_pad_distance_nm(pos, pad) <= 1.0);
+
+        let mut touched_pad = false;
+        let pad_tree = &static_idx.pad_trees()[li as usize];
+        if !pad_tree.is_empty() {
+            let _ = pad_tree.query_while(q, |pi_u32| {
+                let pad = &board.pads[pi_u32 as usize];
+                if pad.net == Some(net)
+                    && pad.layers.contains(layer_id)
+                    && point_to_pad_distance_nm(pos, pad) <= via_r + CONTACT_EPS_NM
+                {
+                    touched_pad = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+        }
         if touched_pad {
             layers.push(li);
         }
@@ -986,7 +1025,7 @@ fn run_via_minimization(
         if via_contacts_plane_trunk(v.via.position, v.lo_layer, v.hi_layer, trunks) {
             continue;
         }
-        let touched = via_touched_layers(ctx.static_idx, net, v, edges);
+        let touched = via_touched_layers(ctx.static_idx, ctx.dyn_idx, net, v);
         let redundant_tht =
             has_same_net_tht_pad_covering_layers(ctx.static_idx, v.via.position, net, &touched);
         if touched.len() <= 1 || redundant_tht {
@@ -1032,7 +1071,7 @@ fn try_promote_one_via_pair(
         if via_has_fixed_contact(ctx.static_idx, net, v, trunks) {
             continue;
         }
-        let touched = via_touched_layers(ctx.static_idx, net, v, edges);
+        let touched = via_touched_layers(ctx.static_idx, ctx.dyn_idx, net, v);
         if touched.len() == 2 {
             via_meta.push((vi, v.via.position, touched[0], touched[1]));
             via_by_pos.insert(v.via.position, vi);
@@ -1070,13 +1109,26 @@ fn try_promote_one_via_pair(
                 {
                     // Check `v_b` touches the exact same layer pair `{layer_a, layer_b}` and
                     // has degree 1 on `layer_b`.
-                    let b_touches = via_touched_layers(ctx.static_idx, net, &vias[vi_b], edges);
+                    let b_touches =
+                        via_touched_layers(ctx.static_idx, ctx.dyn_idx, net, &vias[vi_b]);
                     let b_deg_b = adj.get(&(cur, layer_b)).map_or(0, Vec::len);
                     if !b_touches.contains(&layer_a) || b_deg_b != 1 {
                         break;
                     }
 
-                    // Found candidate via pair `(vi_a, vi_b)`!
+                    // Found candidate via pair `(vi_a, vi_b)`! Exclude both live candidate vias
+                    // so `antipad_web_penalty_nm` does not self-count them in `dyn_idx`.
+                    let mut exclude = [DynViaId(0); 2];
+                    let mut excl_len = 0;
+                    if let Some(vid_a) = vias[vi_a].vid {
+                        exclude[excl_len] = vid_a;
+                        excl_len += 1;
+                    }
+                    if let Some(vid_b) = vias[vi_b].vid {
+                        exclude[excl_len] = vid_b;
+                        excl_len += 1;
+                    }
+                    let exclude_vias = &exclude[..excl_len];
                     let p_b = cur;
                     let antipad_a = ctx.pour_penalties.antipad_web_penalty_nm(
                         ctx.static_idx,
@@ -1086,6 +1138,7 @@ fn try_promote_one_via_pair(
                         vias[vi_a].lo_layer,
                         vias[vi_a].hi_layer,
                         net,
+                        exclude_vias,
                     );
                     let antipad_b = ctx.pour_penalties.antipad_web_penalty_nm(
                         ctx.static_idx,
@@ -1095,6 +1148,7 @@ fn try_promote_one_via_pair(
                         vias[vi_b].lo_layer,
                         vias[vi_b].hi_layer,
                         net,
+                        exclude_vias,
                     );
                     let old_bridge_cost = evaluate_chain_cost_nm(
                         ctx.cfg,
@@ -2990,24 +3044,28 @@ mod mutation_tests {
             hi_layer: hi,
             vid: Some(DynViaId(0)),
         };
+        let mut empty_dyn = CoarseBinGrid::with_default_bin_size(board.outline, board.layers.len());
         // At (12, 10) touching same-net locked track on layer 1 (dist = 0 <= 0.4mm).
         let v_lt = mk_via(Point::mm(12.0, 10.0), 0, 2);
-        assert_eq!(via_touched_layers(&static_idx, n1, &v_lt, &[]), vec![1]);
+        assert_eq!(
+            via_touched_layers(&static_idx, &mut empty_dyn, n1, &v_lt),
+            vec![1]
+        );
         assert!(via_has_fixed_contact(&static_idx, n1, &v_lt, &[]));
         // At (12, 10.39) -> dist = 0.39mm <= 0.1 + 0.3 = 0.4mm -> touches locked track!
         let v_lt_edge = mk_via(Point::mm(12.0, 10.39), 0, 2);
         assert_eq!(
-            via_touched_layers(&static_idx, n1, &v_lt_edge, &[]),
+            via_touched_layers(&static_idx, &mut empty_dyn, n1, &v_lt_edge),
             vec![1]
         );
         assert!(via_has_fixed_contact(&static_idx, n1, &v_lt_edge, &[]));
         // At (12, 10.45) -> dist = 0.45mm > 0.4mm -> does NOT touch locked track.
         let v_lt_far = mk_via(Point::mm(12.0, 10.45), 0, 2);
-        assert!(via_touched_layers(&static_idx, n1, &v_lt_far, &[]).is_empty());
+        assert!(via_touched_layers(&static_idx, &mut empty_dyn, n1, &v_lt_far).is_empty());
         assert!(!via_has_fixed_contact(&static_idx, n1, &v_lt_far, &[]));
         // Foreign locked track at (12, 5) -> NOT counted.
         let v_foreign_lt = mk_via(Point::mm(12.0, 5.0), 0, 2);
-        assert!(via_touched_layers(&static_idx, n1, &v_foreign_lt, &[]).is_empty());
+        assert!(via_touched_layers(&static_idx, &mut empty_dyn, n1, &v_foreign_lt).is_empty());
         assert!(!via_has_fixed_contact(&static_idx, n1, &v_foreign_lt, &[]));
         // Locked track on layer 1 but via span is 0..=0 -> does NOT touch.
         let v_lt_wrong_span = mk_via(Point::mm(12.0, 10.0), 0, 0);
@@ -3027,7 +3085,10 @@ mod mutation_tests {
 
         // 3. via_has_fixed_contact with same-net pad, PlaneTrunk, and locked via.
         let v_pad = mk_via(Point::mm(4.0, 10.0), 0, 2);
-        assert_eq!(via_touched_layers(&static_idx, n1, &v_pad, &[]), vec![0]);
+        assert_eq!(
+            via_touched_layers(&static_idx, &mut empty_dyn, n1, &v_pad),
+            vec![0]
+        );
         assert!(via_has_fixed_contact(&static_idx, n1, &v_pad, &[]));
 
         let v_trunk = mk_via(Point::mm(8.0, 8.0), 0, 2);
@@ -3805,6 +3866,14 @@ mod mutation_tests {
             );
             let indexed_fp = [IndexedFilledPolygon::new(&trunk_fp)];
             let trunks = [(1u8, indexed_fp.as_slice())]; // layer 1!
+            let mut dyn_idx =
+                CoarseBinGrid::with_default_bin_size(board.outline, board.layers.len());
+            let tid = dyn_idx.insert_track(
+                Segment::new(Point::mm(2.0, 6.0), Point::mm(6.0, 6.0)),
+                w,
+                0,
+                n1,
+            );
             let edges = vec![OptEdge {
                 track: make_track(
                     n1,
@@ -3814,7 +3883,7 @@ mod mutation_tests {
                     w,
                 ),
                 layer_idx: 0, // layer 0!
-                tid: Some(DynTrackId(0)),
+                tid: Some(tid),
             }];
             let anchors = compute_net_anchors(&static_idx, n1, w, &trunks, &edges, &[]);
             assert!(!anchors.contains(&(Point::mm(6.0, 6.0), 0)));
@@ -3825,7 +3894,10 @@ mod mutation_tests {
                 hi_layer: 1,
                 vid: Some(DynViaId(0)),
             };
-            assert_eq!(via_touched_layers(&static_idx, n1, &v, &edges), vec![0]);
+            assert_eq!(
+                via_touched_layers(&static_idx, &mut dyn_idx, n1, &v),
+                vec![0]
+            );
         }
 
         // 4. shortcut_unanchored_chains:
@@ -5310,5 +5382,506 @@ mod mutation_tests {
             vid: None,
         };
         assert!(via_has_fixed_contact(&static_idx, n1, &blind_flashed, &[]));
+    }
+
+    #[test]
+    fn via_touched_layers_uses_copper_contact_radii_and_live_spatial_indices() {
+        use pcb_core::{Layer, LayerRole, LayerSet, RouteSeed};
+
+        let mut b = Board::builder("vtl_copper", Rect::from_mm(0.0, 0.0, 30.0, 30.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+            ])
+            .rules(test_rules());
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        // Flashed circular SMD pad on F.Cu (r = 250_000 nm) at (5, 5).
+        b.add_smd_circle_pad(
+            "P_SMD",
+            Point::mm(5.0, 5.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(n1),
+        );
+        // Partial-layer THT pad flashed on F.Cu + B.Cu only (NOT In1.Cu) at (15, 5).
+        b.add_pad(
+            "P_THT",
+            Point::mm(15.0, 5.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_um(1_000),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(2)]),
+            Some(n1),
+            Some(Nm::from_um(500)),
+        );
+        let board = b.build();
+
+        // Locked same-net track on In1.Cu (layer 1): width = 200_000 nm (half = 100_000).
+        let locked_tr = make_track(
+            n1,
+            LayerId(1),
+            Point::mm(20.0, 10.0),
+            Point::mm(26.0, 10.0),
+            Nm::from_um(200),
+        );
+        let seed = RouteSeed {
+            locked_tracks: vec![locked_tr],
+            ..Default::default()
+        };
+        let static_idx = StaticIndex::build(&board, &seed).unwrap();
+        let mut dyn_idx = CoarseBinGrid::with_default_bin_size(board.outline, board.layers.len());
+
+        // Dynamic same-net track on B.Cu (layer 2): y = 20 mm, width = 200_000 nm (half = 100_000).
+        let live_tid = dyn_idx.insert_track(
+            Segment::new(Point::mm(5.0, 20.0), Point::mm(12.0, 20.0)),
+            Nm::from_um(200),
+            2,
+            n1,
+        );
+        // Dynamic foreign-net track on layer 2 at y = 24 mm -> must never count for n1.
+        dyn_idx.insert_track(
+            Segment::new(Point::mm(5.0, 24.0), Point::mm(12.0, 24.0)),
+            Nm::from_um(200),
+            2,
+            n2,
+        );
+        // Dynamic same-net track on layer 0 that is subsequently removed -> dead edge must NOT count.
+        let dead_tid = dyn_idx.insert_track(
+            Segment::new(Point::mm(5.0, 26.0), Point::mm(12.0, 26.0)),
+            Nm::from_um(200),
+            0,
+            n1,
+        );
+        dyn_idx.remove_track(dead_tid);
+
+        let mk_via = |pos: Point, lo: u8, hi: u8| OptVia {
+            via: Via {
+                net: n1,
+                position: pos,
+                diameter: Nm::from_um(600), // via_r = 300_000 nm
+                drill: Nm::from_um(300),
+                start_layer: LayerId(lo),
+                end_layer: LayerId(hi),
+            },
+            lo_layer: lo,
+            hi_layer: hi,
+            vid: Some(DynViaId(0)),
+        };
+
+        // 1. Dynamic track copper contact radius = 100_000 + 300_000 + 10 = 400_010 nm.
+        assert_eq!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(8_000_000, 20_400_010), 0, 2),
+            ),
+            vec![2]
+        );
+        // Inside broadphase `q` (`dx = 300_000, dy = 300_000 <= 400_011`) but outside exact
+        // Euclidean radius (`hypot(300_000, 300_000) = 424_264 > 400_010`) -> kills `+ -> *`.
+        assert!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(12_300_000, 20_300_000), 0, 2),
+            )
+            .is_empty()
+        );
+        assert!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(8_000_000, 20_400_012), 0, 2),
+            )
+            .is_empty()
+        );
+        // Foreign dynamic track at dist 0 -> empty.
+        assert!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::mm(8.0, 24.0), 0, 2),
+            )
+            .is_empty()
+        );
+        // Removed dynamic track (e.tid == None) at dist 0 -> empty.
+        assert!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::mm(8.0, 26.0), 0, 2),
+            )
+            .is_empty()
+        );
+
+        // 2. Locked track copper contact radius = 100_000 + 300_000 + 10 = 400_010 nm.
+        assert_eq!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(23_000_000, 10_400_010), 0, 2),
+            ),
+            vec![1]
+        );
+        // Inside broadphase `q` (`dx = 300_000, dy = 300_000`) but outside Euclidean 400_010 nm.
+        assert!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(26_300_000, 10_300_000), 0, 2),
+            )
+            .is_empty()
+        );
+        assert!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(23_000_000, 10_400_012), 0, 2),
+            )
+            .is_empty()
+        );
+
+        // 3. Flashed SMD pad copper contact radius: pad r (250_000) + via_r (300_000) + eps (10) = 550_010 nm.
+        assert_eq!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(5_550_010, 5_000_000), 0, 2),
+            ),
+            vec![0]
+        );
+        // Inside broadphase `q` (`dx = 400_000, dy = 400_000 <= 550_011`) but `point_to_pad =
+        // hypot(400_000, 400_000) - 250_000 = 315_685 > 300_010` -> kills `+ -> *`.
+        assert!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(5_400_000, 5_400_000), 0, 2),
+            )
+            .is_empty()
+        );
+        assert!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::nm(5_550_012, 5_000_000), 0, 2),
+            )
+            .is_empty()
+        );
+        // Unflashed inner layer (layer 1) of partial-layer THT pad must NOT count.
+        assert_eq!(
+            via_touched_layers(
+                &static_idx,
+                &mut dyn_idx,
+                n1,
+                &mk_via(Point::mm(15.0, 5.0), 0, 2),
+            ),
+            vec![0, 2]
+        );
+
+        // 4. End-to-end run_via_minimization preserves a via that relies on copper-overlap
+        //    contact (offset > 1 nm from both pad and routed track centerlines).
+        let overlap_pos = Point::nm(5_400_000, 5_000_000); // 150 um outside pad edge (<= 300 um via_r)
+        let b_track_tid = dyn_idx.insert_track(
+            Segment::new(
+                Point::nm(5_400_000, 5_200_000),
+                Point::nm(10_000_000, 5_200_000),
+            ),
+            Nm::from_um(200),
+            2,
+            n1,
+        );
+        let overlap_vid =
+            dyn_idx.insert_via(overlap_pos, Nm::from_um(600), Nm::from_um(300), 0, 2, n1);
+        let mut edges = vec![
+            OptEdge {
+                track: make_track(
+                    n1,
+                    LayerId(2),
+                    Point::mm(5.0, 20.0),
+                    Point::mm(12.0, 20.0),
+                    Nm::from_um(200),
+                ),
+                layer_idx: 2,
+                tid: Some(live_tid),
+            },
+            OptEdge {
+                track: make_track(
+                    n1,
+                    LayerId(2),
+                    Point::nm(5_400_000, 5_200_000),
+                    Point::nm(10_000_000, 5_200_000),
+                    Nm::from_um(200),
+                ),
+                layer_idx: 2,
+                tid: Some(b_track_tid),
+            },
+        ];
+        let mut vias = vec![OptVia {
+            via: Via {
+                net: n1,
+                position: overlap_pos,
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(0),
+                end_layer: LayerId(2),
+            },
+            lo_layer: 0,
+            hi_layer: 2,
+            vid: Some(overlap_vid),
+        }];
+        let pp = PourPenalties::new(&board, &static_idx, 0.0, Nm::ZERO);
+        let rails = EscapeRails::build(&board);
+        let mut scratch = AstarScratch::new();
+        let mut counters = AstarCounters::default();
+        let mut dc = 0u64;
+        let mut dd = 0u64;
+        let routable = [0u8, 1u8, 2u8];
+        let power_mask = [false, false, false];
+        let cfg = PostOptConfig {
+            routable_layers: &routable,
+            power_layer_mask: &power_mask,
+            via_cost_nm: 2_250_000,
+            bend_cost_nm: 50_000,
+            layer_bias_factor: 0.15,
+            power_layer_surcharge_factor: 0.0,
+            steiner_pitch_nm: 2_000_000,
+            local_steiner_pitch_nm: 500_000,
+            enable_via_minimization: true,
+            enable_trace_spreading: false,
+        };
+        let mut ctx = PostOptContext {
+            static_idx: &static_idx,
+            pour_penalties: &pp,
+            rails: &rails,
+            dyn_idx: &mut dyn_idx,
+            scratch: &mut scratch,
+            cfg: &cfg,
+            counters: &mut counters,
+            dyn_candidates: &mut dc,
+            dyn_dist_calls: &mut dd,
+        };
+        let mut stats = PostOptStats::default();
+        run_via_minimization(
+            &mut ctx,
+            n1,
+            Nm::from_um(200),
+            &[],
+            &mut edges,
+            &mut vias,
+            &mut stats,
+        );
+        assert_eq!(
+            vias.len(),
+            1,
+            "copper-overlap via touching pad on L0 and track on L2 must be preserved"
+        );
+        assert_eq!(stats.dangling_vias_removed, 0);
+    }
+
+    #[test]
+    fn try_promote_one_via_pair_excludes_live_candidate_vias_from_antipad_penalty() {
+        use crate::pour_penalties::DEFAULT_ANTIPAD_WEB_COST_NM;
+        use pcb_core::{Layer, LayerRole, LayerSet, Polygon, RouteSeed, ZoneOutline};
+
+        // 4-layer board with a Power plane on In1.Cu so antipad_web_penalty_nm is active.
+        let mut b = Board::builder("promo_no_self_count", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+            ])
+            .rules(test_rules());
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 10.0),
+            Nm::from_um(600),
+            LayerId(0),
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(18.0, 10.0),
+            Nm::from_um(600),
+            LayerId(0),
+            Some(sig),
+        );
+        let mut z = ZoneOutline::new(
+            gnd,
+            LayerId(1),
+            Polygon::new(vec![
+                Point::mm(0.0, 0.0),
+                Point::mm(30.0, 0.0),
+                Point::mm(30.0, 20.0),
+                Point::mm(0.0, 20.0),
+            ]),
+            Nm::from_um(300),
+        );
+        z.min_thickness = Nm::from_um(250);
+        b.add_zone_outline(z);
+        // Keepout on F.Cu forcing any promoted F.Cu bridge between (6, 10) and (14, 10) to detour
+        // by +2.0 mm in Y (2 * 0.6 mm + extra), costing ~9.2 mm instead of 8.0 mm.
+        b.add_keepout(
+            "KO_DETOUR",
+            Rect::from_mm(9.0, 9.2, 11.0, 10.8),
+            LayerSet::Single(LayerId(0)),
+        );
+        let board = b.build();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let pp = PourPenalties::new(&board, &static_idx, 0.0, Nm(DEFAULT_ANTIPAD_WEB_COST_NM));
+        assert!(pp.is_antipad_active());
+
+        let mut dyn_idx = CoarseBinGrid::with_default_bin_size(board.outline, board.layers.len());
+        let w = Nm::from_um(200);
+        let seg_left = Segment::new(Point::mm(2.0, 10.0), Point::mm(6.0, 10.0));
+        let seg_bridge = Segment::new(Point::mm(6.0, 10.0), Point::mm(14.0, 10.0));
+        let seg_right = Segment::new(Point::mm(14.0, 10.0), Point::mm(18.0, 10.0));
+        let tid_l = dyn_idx.insert_track(seg_left, w, 0, sig);
+        let tid_b = dyn_idx.insert_track(seg_bridge, w, 3, sig);
+        let tid_r = dyn_idx.insert_track(seg_right, w, 0, sig);
+        let vid_a = dyn_idx.insert_via(
+            Point::mm(6.0, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            0,
+            3,
+            sig,
+        );
+        let vid_b = dyn_idx.insert_via(
+            Point::mm(14.0, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            0,
+            3,
+            sig,
+        );
+
+        let mut edges = vec![
+            OptEdge {
+                track: make_track(sig, LayerId(0), seg_left.start, seg_left.end, w),
+                layer_idx: 0,
+                tid: Some(tid_l),
+            },
+            OptEdge {
+                track: make_track(sig, LayerId(3), seg_bridge.start, seg_bridge.end, w),
+                layer_idx: 3,
+                tid: Some(tid_b),
+            },
+            OptEdge {
+                track: make_track(sig, LayerId(0), seg_right.start, seg_right.end, w),
+                layer_idx: 0,
+                tid: Some(tid_r),
+            },
+        ];
+        let mut vias = vec![
+            OptVia {
+                via: Via {
+                    net: sig,
+                    position: Point::mm(6.0, 10.0),
+                    diameter: Nm::from_um(600),
+                    drill: Nm::from_um(300),
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(3),
+                },
+                lo_layer: 0,
+                hi_layer: 3,
+                vid: Some(vid_a),
+            },
+            OptVia {
+                via: Via {
+                    net: sig,
+                    position: Point::mm(14.0, 10.0),
+                    diameter: Nm::from_um(600),
+                    drill: Nm::from_um(300),
+                    start_layer: LayerId(0),
+                    end_layer: LayerId(3),
+                },
+                lo_layer: 0,
+                hi_layer: 3,
+                vid: Some(vid_b),
+            },
+        ];
+
+        // Choose via_cost_nm so that:
+        // - old_bridge_cost = 8_000_000 (on B.Cu, preferred horizontal)
+        // - 2 * via_cost_nm = 600_000 => true old_cost = 8_600_000 nm (with 0 antipad neighbors)
+        // - promoted F.Cu detour around keepout [9..11, 9.2..10.8] costs ~9_050_000 nm
+        // - false self-counted old_cost would be 8_600_000 + 2 * 375_000 = 9_350_000 > 9_050_000!
+        // Thus without `exclude_vias`, promotion would falsely fire; with `exclude_vias`, it MUST NOT.
+        let rails = EscapeRails::build(&board);
+        let mut scratch = AstarScratch::new();
+        let mut counters = AstarCounters::default();
+        let mut dc = 0u64;
+        let mut dd = 0u64;
+        let routable = [0u8, 2u8, 3u8];
+        let power_mask = [false, true, false, false];
+        let cfg = PostOptConfig {
+            routable_layers: &routable,
+            power_layer_mask: &power_mask,
+            via_cost_nm: 300_000,
+            bend_cost_nm: 50_000,
+            layer_bias_factor: 0.0,
+            power_layer_surcharge_factor: 0.0,
+            steiner_pitch_nm: 1_000_000,
+            local_steiner_pitch_nm: 500_000,
+            enable_via_minimization: true,
+            enable_trace_spreading: false,
+        };
+        let mut ctx = PostOptContext {
+            static_idx: &static_idx,
+            pour_penalties: &pp,
+            rails: &rails,
+            dyn_idx: &mut dyn_idx,
+            scratch: &mut scratch,
+            cfg: &cfg,
+            counters: &mut counters,
+            dyn_candidates: &mut dc,
+            dyn_dist_calls: &mut dd,
+        };
+
+        // First verify the promoted F.Cu detour exists and sits strictly in (8_600_000, 9_350_000).
+        let (detour_pts, detour_cost) = find_promoted_bridge_on_layer(
+            &mut ctx,
+            sig,
+            w,
+            Point::mm(6.0, 10.0),
+            Point::mm(14.0, 10.0),
+            0,
+        )
+        .expect("F.Cu detour around keepout should exist");
+        assert!(detour_pts.len() >= 3);
+        let true_old_cost = 8_000_000 + 2 * 300_000;
+        let self_counted_old_cost = true_old_cost + 2 * (DEFAULT_ANTIPAD_WEB_COST_NM as u64);
+        assert!(
+            detour_cost > true_old_cost && detour_cost < self_counted_old_cost,
+            "detour_cost ({detour_cost}) must sit between true ({true_old_cost}) and self-counted ({self_counted_old_cost})"
+        );
+
+        let mut stats = PostOptStats::default();
+        let promoted =
+            try_promote_one_via_pair(&mut ctx, sig, w, &[], &mut edges, &mut vias, &mut stats);
+        assert!(
+            !promoted,
+            "promotion must be rejected when live candidate vias are not self-counted"
+        );
+        assert_eq!(stats.via_pairs_promoted, 0);
+        assert_eq!(vias.len(), 2);
     }
 }

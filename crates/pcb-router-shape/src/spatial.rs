@@ -17,6 +17,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// Default spatial bin pitch for [`CoarseBinGrid`] (`3 mm` = `3_000_000 nm`, ADR-0015 / #179).
 pub const DEFAULT_BIN_SIZE_NM: i64 = 3_000_000;
 
+/// Maximum permitted total per-layer bins (`layer_count * nx * ny`) in [`CoarseBinGrid`]
+/// before [`crate::ShapeRouter`] rejects the configuration with `RouteError::InvalidConfig`.
+pub const MAX_COARSE_BINS: usize = 4_000_000;
+
 /// Handle to a dynamically indexed track inside a [`DynamicSpatialIndex`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DynTrackId(pub u32);
@@ -679,7 +683,8 @@ impl<'a> StaticIndex<'a> {
     ///
     /// `seed.locked_tracks` and `seed.locked_vias` always enter the static index.
     /// `seed.existing_tracks` and `seed.existing_vias` also enter the static index when
-    /// `!seed.allow_ripup` or when their net appears in `seed.skip_nets`.
+    /// `!seed.allow_ripup`, when their net appears in `seed.skip_nets`, or when their net
+    /// has fewer than `2` pads on `board` (matching `pcb-router-grid`).
     pub fn build_with_zones(
         board: &'a Board,
         seed: &RouteSeed,
@@ -753,6 +758,19 @@ impl<'a> StaticIndex<'a> {
 
         // 3. Locked & non-ripup seed tracks and vias.
         let skip_set: FxHashSet<NetId> = seed.skip_nets.iter().copied().collect();
+        let mut pad_counts: FxHashMap<NetId, usize> = FxHashMap::default();
+        if seed.allow_ripup {
+            for pad in &board.pads {
+                if let Some(net) = pad.net {
+                    *pad_counts.entry(net).or_insert(0) += 1;
+                }
+            }
+        }
+        let is_locked_existing = |net: NetId| -> bool {
+            !seed.allow_ripup
+                || skip_set.contains(&net)
+                || pad_counts.get(&net).copied().unwrap_or(0) < 2
+        };
 
         let mut locked_tracks: Vec<IndexedTrack> = Vec::new();
         let mut lt_entries: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl];
@@ -774,7 +792,7 @@ impl<'a> StaticIndex<'a> {
             push_locked_track(tr)?;
         }
         for tr in &seed.existing_tracks {
-            if !seed.allow_ripup || skip_set.contains(&tr.net) {
+            if is_locked_existing(tr.net) {
                 push_locked_track(tr)?;
             }
         }
@@ -802,7 +820,7 @@ impl<'a> StaticIndex<'a> {
             push_locked_via(v)?;
         }
         for v in &seed.existing_vias {
-            if !seed.allow_ripup || skip_set.contains(&v.net) {
+            if is_locked_existing(v.net) {
                 push_locked_via(v)?;
             }
         }
@@ -1477,12 +1495,41 @@ mod tests {
             .outline_polygon(outline_poly);
         let n1 = b.add_net("SIG1");
         let n2 = b.add_net("SIG2");
+        let n_single = b.add_net("SINGLE");
         b.add_tht_pad(
             "J1.1",
             Point::mm(3.0, 3.0),
             Nm::from_mm(1.6),
             Nm::from_um(800),
             Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "J1.2",
+            Point::mm(6.0, 3.0),
+            Nm::from_um(600),
+            pcb_core::LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "J2.1",
+            Point::mm(10.0, 3.0),
+            Nm::from_um(600),
+            pcb_core::LayerId(0),
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "J2.2",
+            Point::mm(14.0, 3.0),
+            Nm::from_um(600),
+            pcb_core::LayerId(0),
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "J3.1",
+            Point::mm(16.0, 3.0),
+            Nm::from_um(600),
+            pcb_core::LayerId(0),
+            Some(n_single),
         );
         let board = b.build();
 
@@ -1552,19 +1599,39 @@ mod tests {
         );
         assert!(hits.is_empty());
 
-        // Case B: allow_ripup = true, skip_nets = [n1] -> only skipped net enters static index.
+        // Case B: allow_ripup = true, skip_nets = [n1] -> skipped net n1 and <2-pad net n_single
+        // enter static index; 2-pad non-skipped net n2 stays ripupable.
+        let track_single = pcb_core::Track {
+            net: n_single,
+            layer: pcb_core::LayerId(0),
+            start: Point::mm(15.0, 5.0),
+            end: Point::mm(15.0, 6.0),
+            width: Nm::from_um(200),
+        };
+        let via_single = pcb_core::Via {
+            net: n_single,
+            position: Point::mm(16.0, 7.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(250),
+            start_layer: pcb_core::LayerId(0),
+            end_layer: pcb_core::LayerId(1),
+        };
         let seed_skip_n1 = RouteSeed {
-            existing_tracks: vec![track_n1, track_n2],
-            existing_vias: vec![via_n1, via_n2],
+            existing_tracks: vec![track_n1, track_n2, track_single],
+            existing_vias: vec![via_n1, via_n2, via_single],
             allow_ripup: true,
             skip_nets: vec![n1],
             ..Default::default()
         };
         let idx_b = StaticIndex::build(&board, &seed_skip_n1).expect("valid index B");
-        assert_eq!(idx_b.locked_tracks().len(), 1);
-        assert_eq!(idx_b.locked_tracks()[0].track.net, n1);
-        assert_eq!(idx_b.locked_vias().len(), 1);
-        assert_eq!(idx_b.locked_vias()[0].via.net, n1);
+        let locked_track_nets: Vec<NetId> = idx_b
+            .locked_tracks()
+            .iter()
+            .map(|it| it.track.net)
+            .collect();
+        let locked_via_nets: Vec<NetId> = idx_b.locked_vias().iter().map(|iv| iv.via.net).collect();
+        assert_eq!(locked_track_nets, vec![n1, n_single]);
+        assert_eq!(locked_via_nets, vec![n1, n_single]);
     }
 
     #[test]

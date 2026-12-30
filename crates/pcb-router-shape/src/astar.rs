@@ -18,7 +18,7 @@ use std::mem::size_of;
 
 use pcb_core::distance::{point_to_segment_distance_nm, segment_to_segment_distance_nm};
 use pcb_core::spatial::IndexedFilledPolygon;
-use pcb_core::{LayerSet, NetId, Nm, Point, Rect, Segment};
+use pcb_core::{LayerSet, NetId, Nm, Point, Rect, RouteObserver, Segment};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::inflation::{
@@ -230,11 +230,6 @@ impl<'a, D: DynamicSpatialIndex> StrictDynamicEvaluator<'a, D> {
 }
 
 #[inline]
-fn ceil_half_i64(v: i64) -> i64 {
-    (v.max(0) as u64).div_ceil(2) as i64
-}
-
-#[inline]
 fn can_improve(best_g: &FxHashMap<StateKey, u64>, key: StateKey, cand_g: u64) -> bool {
     cand_g < best_g.get(&key).copied().unwrap_or(u64::MAX)
 }
@@ -244,24 +239,16 @@ fn weighted_heuristic(dist_nm: f64, weight: f64) -> u64 {
     (dist_nm * weight).round() as u64
 }
 
-#[inline]
-fn expand_rect_saturating(r: Rect, pad: i64) -> Rect {
-    Rect {
-        min: Point::nm(r.min.x.0.saturating_sub(pad), r.min.y.0.saturating_sub(pad)),
-        max: Point::nm(r.max.x.0.saturating_add(pad), r.max.y.0.saturating_add(pad)),
-    }
-}
-
 impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
     fn eval_segment(&mut self, seg: Segment, width: Nm, layer_idx: u8, net: NetId) -> DynamicEval {
         if self.dyn_idx.live_track_count() == 0 && self.dyn_idx.live_via_count() == 0 {
             return DynamicEval::Allow { extra_cost_nm: 0 };
         }
         let half_w = width.half_f64();
-        let half_w_ceil = ceil_half_i64(width.0);
+        let half_w_ceil = width.half_ceil().0.max(0);
         let max_clr = self.static_idx.max_board_clearance_nm();
         let sbb = seg.bbox();
-        let q = expand_rect_saturating(sbb, half_w_ceil.saturating_add(max_clr).saturating_add(2));
+        let q = sbb.expand_saturating(Nm(half_w_ceil.saturating_add(max_clr).saturating_add(2)));
 
         // 1. Dynamic tracks on layer_idx.
         if self.dyn_idx.live_track_count() != 0 {
@@ -280,7 +267,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                 let actual =
                     segment_to_segment_distance_nm(seg, dt.seg) - half_w - dt.width.half_f64();
                 if actual < clr as f64 {
-                    let dt_hw = ceil_half_i64(dt.width.0);
+                    let dt_hw = dt.width.half_ceil().0.max(0);
                     blocked_env = Some(OctEnvelope::from_segment(
                         dt.seg,
                         Nm(dt_hw),
@@ -312,7 +299,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                 let actual =
                     point_to_segment_distance_nm(dv.pos, seg) - half_w - dv.diameter.half_f64();
                 if actual < clr as f64 {
-                    let dv_r = ceil_half_i64(dv.diameter.0);
+                    let dv_r = dv.diameter.half_ceil().0.max(0);
                     blocked_env = Some(OctEnvelope::from_circle(
                         dv.pos,
                         Nm(dv_r),
@@ -344,11 +331,11 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         }
         let (lo, hi) = (lo_layer.min(hi_layer), lo_layer.max(hi_layer));
         let via_r = diameter.half_f64();
-        let via_r_ceil = ceil_half_i64(diameter.max(drill).0);
+        let via_r_ceil = diameter.max(drill).half_ceil().0.max(0);
         let via_drill_r = drill.half_f64();
         let max_clr = self.static_idx.max_board_clearance_nm();
         let pbb = Rect::new(pos, pos);
-        let q = expand_rect_saturating(pbb, via_r_ceil.saturating_add(max_clr).saturating_add(2));
+        let q = pbb.expand_saturating(Nm(via_r_ceil.saturating_add(max_clr).saturating_add(2)));
 
         // 1. Dynamic vias with overlapping Via Spans (drill overlap for ANY net + foreign clearance).
         if self.dyn_idx.live_via_count() != 0 {
@@ -504,6 +491,8 @@ pub enum AstarFailReason {
     PopCap,
     /// Open set exhausted with no legal path.
     Exhausted,
+    /// Search was cooperatively cancelled by a [`RouteObserver`].
+    Cancelled,
 }
 
 /// Successful path returned by [`run_hybrid_c2_astar`].
@@ -575,6 +564,44 @@ pub fn run_hybrid_c2_astar_with_trunks<H: DynamicCostHook>(
     trunk_targets: &[TrunkTarget<'_>],
     params: &AstarParams,
     counters: &mut AstarCounters,
+) -> Result<AstarPath, AstarFailReason> {
+    run_hybrid_c2_astar_with_trunks_observed(
+        static_idx,
+        rails,
+        scratch,
+        dynamic_hook,
+        net,
+        active_w,
+        routable_layers,
+        power_layer_mask,
+        sources,
+        targets,
+        trunk_targets,
+        params,
+        counters,
+        None,
+    )
+}
+
+/// Run Hybrid C2 continuous strictly-octilinear multi-source/multi-target A\* with optional
+/// continuous [`TrunkTarget`] polygons and cooperative [`RouteObserver`] cancellation polling
+/// every `1,024` pops (`local_pops & 0x3FF == 0`).
+#[expect(clippy::too_many_arguments)]
+pub fn run_hybrid_c2_astar_with_trunks_observed<H: DynamicCostHook>(
+    static_idx: &StaticIndex<'_>,
+    rails: &EscapeRails,
+    scratch: &mut AstarScratch,
+    dynamic_hook: &mut H,
+    net: NetId,
+    active_w: Nm,
+    routable_layers: &[u8],
+    power_layer_mask: &[bool],
+    sources: &[AstarEndpoint],
+    targets: &[AstarEndpoint],
+    trunk_targets: &[TrunkTarget<'_>],
+    params: &AstarParams,
+    counters: &mut AstarCounters,
+    observer: Option<&dyn RouteObserver>,
 ) -> Result<AstarPath, AstarFailReason> {
     if sources.is_empty() || (targets.is_empty() && trunk_targets.is_empty()) {
         return Err(AstarFailReason::NoEndpoints);
@@ -693,6 +720,9 @@ pub fn run_hybrid_c2_astar_with_trunks<H: DynamicCostHook>(
         }
         counters.pops += 1;
         local_pops += 1;
+        if local_pops & 0x3FF == 0 && observer.is_some_and(RouteObserver::is_cancelled) {
+            return Err(AstarFailReason::Cancelled);
+        }
 
         if let Some(&target_idx) = scratch.target_set.get(&cur_key) {
             goal = Some((item.node_idx, Some(target_idx)));
@@ -1373,7 +1403,7 @@ pub fn run_hybrid_c2_astar_with_trunks<H: DynamicCostHook>(
                             if !allow_via_in_pad_escape(cur.pos, pad.position) {
                                 continue;
                             }
-                            let via_r_ceil = ceil_half_i64(via_diam.0);
+                            let via_r_ceil = via_diam.half_ceil().0.max(0);
                             let env = OctEnvelope::from_pad(pad, Nm(via_r_ceil));
                             let mut via_escape_points = via_in_pad_escape_points(cur.pos, &env);
                             via_escape_points.sort_unstable_by_key(|p| (p.x.0, p.y.0));
@@ -1670,10 +1700,10 @@ fn emit_steiner_candidates(
 fn via_in_pad_escape_points(cur_pos: Point, env: &OctEnvelope) -> [Point; 8] {
     let cx = cur_pos.x.0;
     let cy = cur_pos.y.0;
-    let d_ne = ceil_half_i64(env.u_max - (cx + cy));
-    let d_sw = ceil_half_i64((cx + cy) - env.u_min);
-    let d_se = ceil_half_i64(env.v_max - (cx - cy));
-    let d_nw = ceil_half_i64((cx - cy) - env.v_min);
+    let d_ne = Nm(env.u_max - (cx + cy)).half_ceil().0.max(0);
+    let d_sw = Nm((cx + cy) - env.u_min).half_ceil().0.max(0);
+    let d_se = Nm(env.v_max - (cx - cy)).half_ceil().0.max(0);
+    let d_nw = Nm((cx - cy) - env.v_min).half_ceil().0.max(0);
     [
         Point::nm(env.x_max, cy),
         Point::nm(env.x_min, cy),
@@ -1759,7 +1789,7 @@ fn push_static_blocker_walkaround(
     out: &mut Vec<(Point, u8)>,
 ) {
     let board = static_idx.board();
-    let half_w_ceil = ceil_half_i64(width.0);
+    let half_w_ceil = width.half_ceil().0.max(0);
     let edge_clr = board.rules.edge_clearance.0;
 
     match blocker {
@@ -1824,7 +1854,7 @@ fn push_static_blocker_walkaround(
             }
             let lt = &static_idx.locked_tracks()[ti];
             let clr = board.effective_clearance(Some(net), Some(lt.track.net)).0;
-            let lt_hw = ceil_half_i64(lt.track.width.0);
+            let lt_hw = lt.track.width.half_ceil().0.max(0);
             let env = OctEnvelope::from_segment(
                 lt.track.segment(),
                 Nm(lt_hw),
@@ -1838,7 +1868,7 @@ fn push_static_blocker_walkaround(
             }
             let lv = &static_idx.locked_vias()[vi];
             let clr = board.effective_clearance(Some(net), Some(lv.via.net)).0;
-            let lv_r = ceil_half_i64(lv.via.diameter.0);
+            let lv_r = lv.via.diameter.half_ceil().0.max(0);
             let env = OctEnvelope::from_circle(
                 lv.via.position,
                 Nm(lv_r),
@@ -2009,14 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn helpers_ceil_half_can_improve_weighted_heuristic_and_dir_of() {
-        assert_eq!(ceil_half_i64(-5), 0);
-        assert_eq!(ceil_half_i64(0), 0);
-        assert_eq!(ceil_half_i64(1), 1);
-        assert_eq!(ceil_half_i64(2), 1);
-        assert_eq!(ceil_half_i64(3), 2);
-        assert_eq!(ceil_half_i64(101), 51);
-
+    fn helpers_can_improve_weighted_heuristic_and_dir_of() {
         let mut best_g: FxHashMap<StateKey, u64> = FxHashMap::default();
         let k = (10, 20, 0);
         assert!(can_improve(&best_g, k, 500));
@@ -2963,7 +2986,7 @@ mod tests {
             //     so with max_pops = 1 the vertical segment to that corner MUST be pushed
             //     by the octilinear walkaround branch!
             let pad_env =
-                OctEnvelope::from_pad(&board.pads[0], Nm(ceil_half_i64(200_000) + 150_000));
+                OctEnvelope::from_pad(&board.pads[0], Nm(Nm(200_000).half_ceil().0 + 150_000));
             let oct_corner = pad_env
                 .unique_corners()
                 .into_iter()
@@ -4484,5 +4507,169 @@ mod tests {
             0,
             2
         ));
+    }
+
+    #[test]
+    fn astar_inner_pop_loop_polls_cancellation_every_1024_pops() {
+        use pcb_core::RouteEvent;
+        use std::cell::Cell;
+        use std::ops::ControlFlow;
+
+        struct PollCountdownObserver {
+            cancel_on_poll: usize,
+            polls: Cell<usize>,
+        }
+        impl RouteObserver for PollCountdownObserver {
+            fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
+                ControlFlow::Continue(())
+            }
+            fn wants_events(&self) -> bool {
+                false
+            }
+            fn is_cancelled(&self) -> bool {
+                let n = self.polls.get() + 1;
+                self.polls.set(n);
+                n >= self.cancel_on_poll
+            }
+        }
+
+        // Single-layer board with target walled inside a closed keepout ring so A* explores > 2,048 pops.
+        let mut b =
+            Board::builder("cancel_1024", Rect::from_mm(0.0, 0.0, 60.0, 60.0)).rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(300),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(5.0, 30.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(55.0, 30.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n1),
+        );
+        // Full-height wall blocking layer 0 completely so search cannot reach P2 on single layer.
+        b.add_keepout(
+            "WALL",
+            Rect::from_mm(30.0, 0.0, 32.0, 60.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        let board = b.build();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let rails = EscapeRails::build(&board);
+        let mut dyn_idx =
+            CoarseBinGrid::new(board.outline, board.layers.len(), DEFAULT_BIN_SIZE_NM);
+        let mut scratch = AstarScratch::new();
+        let sources = [AstarEndpoint {
+            pos: Point::mm(5.0, 30.0),
+            layer_idx: 0,
+            tag: 0,
+        }];
+        let targets = [AstarEndpoint {
+            pos: Point::mm(55.0, 30.0),
+            layer_idx: 0,
+            tag: 0,
+        }];
+        let params = AstarParams {
+            steiner_pitch_nm: 500_000,
+            local_steiner_pitch_nm: 250_000,
+            via_cost_nm: 2_250_000,
+            bend_cost_nm: 50_000,
+            layer_bias_factor: 0.15,
+            power_layer_surcharge_factor: 2.0,
+            heuristic_weight: 1.0,
+            max_pops: 3_000,
+        };
+
+        // 1. Cancelling on the 1st poll triggers at exactly pop 1,024.
+        let obs1 = PollCountdownObserver {
+            cancel_on_poll: 1,
+            polls: Cell::new(0),
+        };
+        let mut counters1 = AstarCounters::default();
+        let mut hook1 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let res1 = run_hybrid_c2_astar_with_trunks_observed(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook1,
+            n1,
+            Nm::from_um(200),
+            &[0],
+            &[false, false],
+            &sources,
+            &targets,
+            &[],
+            &params,
+            &mut counters1,
+            Some(&obs1),
+        );
+        assert_eq!(res1, Err(AstarFailReason::Cancelled));
+        assert_eq!(counters1.pops, 1_024);
+        assert_eq!(obs1.polls.get(), 1);
+
+        // 2. Cancelling on the 2nd poll triggers at exactly pop 2,048.
+        let obs2 = PollCountdownObserver {
+            cancel_on_poll: 2,
+            polls: Cell::new(0),
+        };
+        let mut counters2 = AstarCounters::default();
+        let mut hook2 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let res2 = run_hybrid_c2_astar_with_trunks_observed(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook2,
+            n1,
+            Nm::from_um(200),
+            &[0],
+            &[false, false],
+            &sources,
+            &targets,
+            &[],
+            &params,
+            &mut counters2,
+            Some(&obs2),
+        );
+        assert_eq!(res2, Err(AstarFailReason::Cancelled));
+        assert_eq!(counters2.pops, 2_048);
+        assert_eq!(obs2.polls.get(), 2);
+
+        // 3. Uncancelled observer reaches PopCap (3,000) after 2 polls (1,024 & 2,048).
+        let obs_never = PollCountdownObserver {
+            cancel_on_poll: usize::MAX,
+            polls: Cell::new(0),
+        };
+        let mut counters3 = AstarCounters::default();
+        let mut hook3 = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        let res3 = run_hybrid_c2_astar_with_trunks_observed(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook3,
+            n1,
+            Nm::from_um(200),
+            &[0],
+            &[false, false],
+            &sources,
+            &targets,
+            &[],
+            &params,
+            &mut counters3,
+            Some(&obs_never),
+        );
+        assert_eq!(res3, Err(AstarFailReason::PopCap));
+        assert_eq!(counters3.pops, 3_000);
+        assert_eq!(obs_never.polls.get(), 2);
     }
 }

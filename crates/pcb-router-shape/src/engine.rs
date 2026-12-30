@@ -5,6 +5,10 @@
 use std::mem::size_of;
 use std::time::Duration;
 
+use pcb_core::observe::{
+    TrackMultiKey, ViaMultiKey, check_cancelled, emit_event, track_multi_key, via_multi_key,
+    wants_events,
+};
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::time::{ElapsedTimer, duration_to_ms};
 use pcb_core::{
@@ -16,8 +20,9 @@ use pcb_core::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::astar::{
-    AstarCounters, AstarEndpoint, AstarParams, AstarPath, AstarScratch, DynamicCostHook,
-    DynamicEval, StrictDynamicEvaluator, TrunkTarget, run_hybrid_c2_astar_with_trunks,
+    AstarCounters, AstarEndpoint, AstarFailReason, AstarParams, AstarPath, AstarScratch,
+    DynamicCostHook, DynamicEval, StrictDynamicEvaluator, TrunkTarget,
+    run_hybrid_c2_astar_with_trunks_observed,
 };
 use crate::congestion::{
     ConflictReport, PathFinderDynamicEvaluator, STAGNATION_NEIGHBOR_RADIUS_NM, SparseHistoryMap,
@@ -37,7 +42,8 @@ use crate::pour_penalties::{
 };
 use crate::rails::EscapeRails;
 use crate::spatial::{
-    CoarseBinGrid, DEFAULT_BIN_SIZE_NM, DynTrackId, DynViaId, DynamicSpatialIndex, StaticIndex,
+    CoarseBinGrid, DEFAULT_BIN_SIZE_NM, DynTrackId, DynViaId, DynamicSpatialIndex, MAX_COARSE_BINS,
+    StaticIndex,
 };
 
 /// Default maximum PathFinder rip-up-and-reroute iterations (ADR-0015 / #176).
@@ -78,10 +84,10 @@ pub struct ShapeConfig {
     /// (default `2.0` = `+2.0x`, i.e., `3x` total length cost; ADR-0015 / #171).
     pub power_layer_track_surcharge: f64,
     /// Fractional length surcharge for foreign-net segments crossing penalized **Zone Outlines**
-    /// (default `0.40` = `+40%`; `<= 0.0` disables with zero allocation; ADR-0011 / #171).
+    /// (default `0.40` = `+40%`; `0.0` disables with zero allocation; ADR-0011 / #171).
     pub pour_cross_cost_factor: f64,
     /// **Anti-Pad** web-preservation penalty per offending neighbor on `LayerRole::Power` layers
-    /// (default `0.375 mm`, capped at `2x = 0.75 mm`; `<= 0` disables with zero allocation;
+    /// (default `0.375 mm`, capped at `2x = 0.75 mm`; `0` disables with zero allocation;
     /// ADR-0011 / #171).
     pub antipad_web_cost: Nm,
     /// Enable post-routing via minimization (dangling/duplicate removal + local via-pair
@@ -155,57 +161,88 @@ impl Router for ShapeRouter {
     }
 }
 
-#[inline]
-fn check_cancelled(observer: &Option<&mut (dyn RouteObserver + '_)>) -> Result<(), RouteError> {
-    if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
-        return Err(RouteError::Cancelled);
+fn validate_shape_config(board: &Board, config: &ShapeConfig) -> Result<(), RouteError> {
+    if config.bin_size_nm <= 0 {
+        return Err(RouteError::InvalidConfig(format!(
+            "bin_size_nm must be > 0 (got {})",
+            config.bin_size_nm
+        )));
+    }
+    let w = (board.outline.max.x.0 as i128 - board.outline.min.x.0 as i128).max(1) as u128;
+    let h = (board.outline.max.y.0 as i128 - board.outline.min.y.0 as i128).max(1) as u128;
+    let bin = config.bin_size_nm as u128;
+    let nx = w.div_ceil(bin);
+    let ny = h.div_ceil(bin);
+    let total_layer_bins = (board.layers.len() as u128)
+        .saturating_mul(nx)
+        .saturating_mul(ny);
+    if total_layer_bins > MAX_COARSE_BINS as u128 {
+        return Err(RouteError::InvalidConfig(format!(
+            "CoarseBinGrid total_layer_bins ({total_layer_bins}) exceeds MAX_COARSE_BINS ({MAX_COARSE_BINS}) for bin_size_nm={}",
+            config.bin_size_nm
+        )));
+    }
+    if config.steiner_pitch <= Nm::ZERO {
+        return Err(RouteError::InvalidConfig(format!(
+            "steiner_pitch must be > 0 (got {})",
+            config.steiner_pitch
+        )));
+    }
+    if config.local_steiner_pitch <= Nm::ZERO {
+        return Err(RouteError::InvalidConfig(format!(
+            "local_steiner_pitch must be > 0 (got {})",
+            config.local_steiner_pitch
+        )));
+    }
+    if config.via_cost < Nm::ZERO {
+        return Err(RouteError::InvalidConfig(format!(
+            "via_cost must be >= 0 (got {})",
+            config.via_cost
+        )));
+    }
+    if config.bend_cost < Nm::ZERO {
+        return Err(RouteError::InvalidConfig(format!(
+            "bend_cost must be >= 0 (got {})",
+            config.bend_cost
+        )));
+    }
+    if config.max_neckdown_length < Nm::ZERO {
+        return Err(RouteError::InvalidConfig(format!(
+            "max_neckdown_length must be >= 0 (got {})",
+            config.max_neckdown_length
+        )));
+    }
+    if config.antipad_web_cost < Nm::ZERO {
+        return Err(RouteError::InvalidConfig(format!(
+            "antipad_web_cost must be >= 0 (got {})",
+            config.antipad_web_cost
+        )));
+    }
+    if !config.layer_bias_factor.is_finite() || config.layer_bias_factor < 0.0 {
+        return Err(RouteError::InvalidConfig(format!(
+            "layer_bias_factor must be finite and >= 0.0 (got {})",
+            config.layer_bias_factor
+        )));
+    }
+    if !config.power_layer_track_surcharge.is_finite() || config.power_layer_track_surcharge < 0.0 {
+        return Err(RouteError::InvalidConfig(format!(
+            "power_layer_track_surcharge must be finite and >= 0.0 (got {})",
+            config.power_layer_track_surcharge
+        )));
+    }
+    if !config.pour_cross_cost_factor.is_finite() || config.pour_cross_cost_factor < 0.0 {
+        return Err(RouteError::InvalidConfig(format!(
+            "pour_cross_cost_factor must be finite and >= 0.0 (got {})",
+            config.pour_cross_cost_factor
+        )));
+    }
+    if !config.heuristic_weight.is_finite() || config.heuristic_weight < 1.0 {
+        return Err(RouteError::InvalidConfig(format!(
+            "heuristic_weight must be finite and >= 1.0 (got {})",
+            config.heuristic_weight
+        )));
     }
     Ok(())
-}
-
-#[inline]
-fn wants_events(observer: &Option<&mut (dyn RouteObserver + '_)>) -> bool {
-    observer.as_deref().is_some_and(RouteObserver::wants_events)
-}
-
-#[inline]
-fn emit_event(
-    observer: &mut Option<&mut (dyn RouteObserver + '_)>,
-    event: RouteEvent,
-) -> Result<(), RouteError> {
-    if let Some(obs) = observer.as_deref_mut()
-        && obs.on_event(event).is_break()
-    {
-        return Err(RouteError::Cancelled);
-    }
-    Ok(())
-}
-
-type TrackMultiKey = (u32, u8, i64, i64, i64, i64, i64);
-type ViaMultiKey = (u32, i64, i64, i64, i64, u8, u8);
-
-fn track_multi_key(t: &Track) -> TrackMultiKey {
-    (
-        t.net.0,
-        t.layer.0,
-        t.start.x.0,
-        t.start.y.0,
-        t.end.x.0,
-        t.end.y.0,
-        t.width.0,
-    )
-}
-
-fn via_multi_key(v: &Via) -> ViaMultiKey {
-    (
-        v.net.0,
-        v.position.x.0,
-        v.position.y.0,
-        v.diameter.0,
-        v.drill.0,
-        v.start_layer.0,
-        v.end_layer.0,
-    )
 }
 
 fn subtract_locked_copper(
@@ -457,6 +494,7 @@ impl<'a> ShapeEngine<'a> {
         config: &'a ShapeConfig,
         seed: &'a RouteSeed,
     ) -> Result<Self, RouteError> {
+        validate_shape_config(board, config)?;
         let static_idx = StaticIndex::build(board, seed)?;
         let pour_penalties = PourPenalties::new(
             board,
@@ -769,6 +807,52 @@ impl<'a> ShapeEngine<'a> {
             );
             if components.len() < 2 {
                 // Already fully connected by touching pads, locked copper, and/or plane trunks.
+                // When `seed.allow_ripup == true`, still warm-start any `existing_*` copper for
+                // this net so it stays collision-checked, emitted verbatim if unconflicted, and
+                // ripupable if it blocks another net (matching `pcb-router-grid`).
+                if seed.allow_ripup {
+                    let net_tracks: Vec<Track> = seed
+                        .existing_tracks
+                        .iter()
+                        .filter(|t| t.net == net)
+                        .cloned()
+                        .collect();
+                    let net_vias: Vec<Via> = seed
+                        .existing_vias
+                        .iter()
+                        .filter(|v| v.net == net)
+                        .cloned()
+                        .collect();
+                    if !net_tracks.is_empty() || !net_vias.is_empty() {
+                        let mut state = NetRouteState {
+                            net,
+                            pad_indices,
+                            pad_escapes: Vec::new(),
+                            components,
+                            component_order: Vec::new(),
+                            seeded_geometry: None,
+                            tracks: Vec::new(),
+                            vias: Vec::new(),
+                            track_ids: Vec::new(),
+                            via_ids: Vec::new(),
+                            unrouted_connections: 0,
+                            had_route: false,
+                        };
+                        self.warm_start_net(&mut state, net_tracks, net_vias)?;
+                        if wants_events(&observer) {
+                            emit_event(
+                                &mut observer,
+                                RouteEvent::NetRouted {
+                                    net,
+                                    tracks: state.tracks.clone(),
+                                    vias: state.vias.clone(),
+                                },
+                            )?;
+                        }
+                        check_cancelled(&observer)?;
+                        net_states.push(state);
+                    }
+                }
                 continue;
             }
 
@@ -952,7 +1036,13 @@ impl<'a> ShapeEngine<'a> {
                         )?;
                     }
 
-                    self.route_net_pathfinder(&mut net_states[ni], iter, pop_cap, h_weight);
+                    self.route_net_pathfinder(
+                        &mut net_states[ni],
+                        iter,
+                        pop_cap,
+                        h_weight,
+                        observer.as_deref(),
+                    )?;
 
                     // Pop-cap fallback: retain prior statically-legal route if reroute regressed.
                     if should_restore_backup(
@@ -980,7 +1070,13 @@ impl<'a> ShapeEngine<'a> {
                         )?;
                     }
                 } else {
-                    self.route_net_pathfinder(&mut net_states[ni], iter, pop_cap, h_weight);
+                    self.route_net_pathfinder(
+                        &mut net_states[ni],
+                        iter,
+                        pop_cap,
+                        h_weight,
+                        observer.as_deref(),
+                    )?;
                     if wants_events(&observer) {
                         emit_event(
                             &mut observer,
@@ -1038,19 +1134,19 @@ impl<'a> ShapeEngine<'a> {
             let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
             self.sample_heap(route_bytes);
 
-            if conflict_count == 0 {
-                if total_unrouted == 0 || iter >= 2 {
-                    break;
-                }
-                stagnation_count = STAGNATION_THRESHOLD;
-            }
-
             let progress_key = (conflict_count, total_unrouted);
             if progress_key < best_progress_key {
                 best_progress_key = progress_key;
                 stagnation_count = 0;
             } else {
                 stagnation_count = stagnation_count.saturating_add(1);
+            }
+
+            if conflict_count == 0 {
+                if total_unrouted == 0 || iter >= 2 {
+                    break;
+                }
+                stagnation_count = STAGNATION_THRESHOLD;
             }
 
             // Stamp localized conflict bboxes into sparse 0.5 mm history map.
@@ -1357,10 +1453,11 @@ impl<'a> ShapeEngine<'a> {
         iteration: u32,
         pop_cap: u64,
         heuristic_weight: f64,
-    ) {
+        observer: Option<&dyn RouteObserver>,
+    ) -> Result<(), RouteError> {
         if state.components.len() < 2 {
             state.unrouted_connections = 0;
-            return;
+            return Ok(());
         }
 
         let net = state.net;
@@ -1397,27 +1494,26 @@ impl<'a> ShapeEngine<'a> {
                 last_layer_idx,
                 iteration,
                 &params,
-            );
+                observer,
+            )?;
 
+            let mut pad0_uncommitted = !first_ok;
             if !first_ok {
                 unrouted += 1;
-                for e in state.pad_escapes[0]
-                    .full_width
-                    .iter()
-                    .chain(state.pad_escapes[0].necked.iter())
-                {
-                    tree_vertices.push((e.handoff, e.layer_idx));
-                }
             }
 
             for idx in 2..state.pad_indices.len() {
                 let pi = state.pad_indices[idx];
-                let ok = self.connect_pad_to_tree(
+                let (head, tail) = state.pad_escapes.split_at_mut(idx);
+                let uncommitted_pad0 =
+                    pad0_uncommitted.then(|| (state.pad_indices[0], &mut head[0]));
+                let (ok, committed_pad0) = self.connect_pad_to_tree(
                     net,
                     active_w,
                     pi,
-                    &mut state.pad_escapes[idx],
+                    &mut tail[0],
                     &mut tree_vertices,
+                    uncommitted_pad0,
                     &mut state.tracks,
                     &mut state.vias,
                     &mut state.track_ids,
@@ -1429,7 +1525,11 @@ impl<'a> ShapeEngine<'a> {
                     last_layer_idx,
                     iteration,
                     &params,
-                );
+                    observer,
+                )?;
+                if committed_pad0 {
+                    pad0_uncommitted = false;
+                }
                 if !ok {
                     unrouted += 1;
                 }
@@ -1439,7 +1539,7 @@ impl<'a> ShapeEngine<'a> {
             if !state.tracks.is_empty() || !state.vias.is_empty() {
                 state.had_route = true;
             }
-            return;
+            return Ok(());
         }
 
         // General seeded-component path (supports pre-connected pad clusters, same-net locked
@@ -1481,7 +1581,8 @@ impl<'a> ShapeEngine<'a> {
                 last_layer_idx,
                 iteration,
                 &params,
-            );
+                observer,
+            )?;
             if !ok {
                 unrouted += 1;
             }
@@ -1497,6 +1598,7 @@ impl<'a> ShapeEngine<'a> {
         if !state.tracks.is_empty() || !state.vias.is_empty() {
             state.had_route = true;
         }
+        Ok(())
     }
 
     fn absorb_component_into_tree(
@@ -1560,7 +1662,8 @@ impl<'a> ShapeEngine<'a> {
         last_layer_idx: u8,
         iteration: u32,
         params: &AstarParams,
-    ) -> bool {
+        observer: Option<&dyn RouteObserver>,
+    ) -> Result<bool, RouteError> {
         // Synthesize sparse PlaneTrunk candidate entry points for any trunks in `comp` (sources)
         // when `comp` itself owns an isolated pour island (e.g. stranded pad inside a small
         // pour island during Tier 2/3 recovery).
@@ -1636,7 +1739,7 @@ impl<'a> ShapeEngine<'a> {
         for use_necked in [false, true] {
             if use_necked {
                 let mut added_any = false;
-                for &lpi in &comp.local_pads {
+                for &lpi in comp.local_pads.iter().chain(tree_local_pads.iter()) {
                     self.ensure_necked_fallback(pad_indices[lpi], net, &mut pad_escapes[lpi]);
                     if !pad_escapes[lpi].necked.is_empty() {
                         added_any = true;
@@ -1729,7 +1832,7 @@ impl<'a> ShapeEngine<'a> {
             cap_nearest_endpoints(&mut dst_eps, &comp_pad_positions, 16);
             dst_eps.extend_from_slice(&trunk_entry_eps);
 
-            let res = self.run_astar_pathfinder_with_trunks(
+            if let Some(path) = self.run_astar_pathfinder_with_trunks(
                 net,
                 active_w,
                 &src_eps,
@@ -1737,8 +1840,8 @@ impl<'a> ShapeEngine<'a> {
                 tree_trunk_indices,
                 iteration,
                 params,
-            );
-            if let Ok(path) = res {
+                observer,
+            )? {
                 let src_esc =
                     (path.source_tag != usize::MAX).then(|| &src_escapes_table[path.source_tag]);
                 let dst_esc =
@@ -1760,10 +1863,10 @@ impl<'a> ShapeEngine<'a> {
                     bottom_layer,
                     last_layer_idx,
                 );
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1787,12 +1890,14 @@ impl<'a> ShapeEngine<'a> {
         last_layer_idx: u8,
         iteration: u32,
         params: &AstarParams,
-    ) -> bool {
+        observer: Option<&dyn RouteObserver>,
+    ) -> Result<bool, RouteError> {
         // Cross-layer width-first priority: try full-width escapes on both pads first.
         let src_eps = escapes_to_endpoints(&src_set.full_width);
         let dst_eps = escapes_to_endpoints(&dst_set.full_width);
-        let res1 = self.run_astar_pathfinder(net, active_w, &src_eps, &dst_eps, iteration, params);
-        if let Ok(path) = res1 {
+        if let Some(path) = self.run_astar_pathfinder(
+            net, active_w, &src_eps, &dst_eps, iteration, params, observer,
+        )? {
             self.commit_path(
                 net,
                 active_w,
@@ -1810,7 +1915,7 @@ impl<'a> ShapeEngine<'a> {
                 bottom_layer,
                 last_layer_idx,
             );
-            return true;
+            return Ok(true);
         }
 
         // Lazy fallback: ensure necked escapes are populated for both pads if needed.
@@ -1829,8 +1934,9 @@ impl<'a> ShapeEngine<'a> {
         let src_eps = escapes_to_endpoints(&src_all);
         let dst_eps = escapes_to_endpoints(&dst_all);
 
-        let res2 = self.run_astar_pathfinder(net, active_w, &src_eps, &dst_eps, iteration, params);
-        if let Ok(path) = res2 {
+        if let Some(path) = self.run_astar_pathfinder(
+            net, active_w, &src_eps, &dst_eps, iteration, params, observer,
+        )? {
             self.commit_path(
                 net,
                 active_w,
@@ -1848,9 +1954,9 @@ impl<'a> ShapeEngine<'a> {
                 bottom_layer,
                 last_layer_idx,
             );
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1861,6 +1967,7 @@ impl<'a> ShapeEngine<'a> {
         pad_idx: usize,
         pad_set: &mut PadEscapeSet,
         tree_vertices: &mut Vec<(Point, u8)>,
+        uncommitted_pad0: Option<(usize, &mut PadEscapeSet)>,
         tracks: &mut Vec<Track>,
         vias: &mut Vec<Via>,
         track_ids: &mut Vec<DynTrackId>,
@@ -1872,30 +1979,44 @@ impl<'a> ShapeEngine<'a> {
         last_layer_idx: u8,
         iteration: u32,
         params: &AstarParams,
-    ) -> bool {
-        if tree_vertices.is_empty() {
-            return false;
+        observer: Option<&dyn RouteObserver>,
+    ) -> Result<(bool, bool), RouteError> {
+        if tree_vertices.is_empty() && uncommitted_pad0.is_none() {
+            return Ok((false, false));
         }
-        let source_eps: Vec<AstarEndpoint> = tree_vertices
-            .iter()
-            .enumerate()
-            .map(|(i, &(pos, layer_idx))| AstarEndpoint {
-                pos,
-                layer_idx,
-                tag: i,
-            })
-            .collect();
 
-        // Try full-width escapes first (sources = growing tree, targets = single pad escapes).
+        // Try full-width escapes first (sources = growing tree OR uncommitted pad 0,
+        // which are mutually exclusive; targets = single pad escapes).
+        let src_eps_fw: Vec<AstarEndpoint> = match uncommitted_pad0 {
+            Some((_, ref pad0_set)) => escapes_to_endpoints(&pad0_set.full_width),
+            None => tree_vertices
+                .iter()
+                .map(|&(pos, layer_idx)| AstarEndpoint {
+                    pos,
+                    layer_idx,
+                    tag: 0,
+                })
+                .collect(),
+        };
         let dst_eps = escapes_to_endpoints(&pad_set.full_width);
-        let res1 =
-            self.run_astar_pathfinder(net, active_w, &source_eps, &dst_eps, iteration, params);
-        if let Ok(path) = res1 {
+        if let Some(path) = self.run_astar_pathfinder(
+            net,
+            active_w,
+            &src_eps_fw,
+            &dst_eps,
+            iteration,
+            params,
+            observer,
+        )? {
+            let src_esc = uncommitted_pad0
+                .as_ref()
+                .map(|(_, s)| &s.full_width[path.source_tag]);
+            let committed_pad0 = src_esc.is_some();
             self.commit_path(
                 net,
                 active_w,
                 &path,
-                None,
+                src_esc,
                 Some(&pad_set.full_width[path.target_tag]),
                 tree_vertices,
                 tracks,
@@ -1908,24 +2029,52 @@ impl<'a> ShapeEngine<'a> {
                 bottom_layer,
                 last_layer_idx,
             );
-            return true;
+            return Ok((true, committed_pad0));
         }
 
-        // Lazy fallback to necked escapes.
+        // Lazy fallback to necked escapes (on both `pad_set` and optional uncommitted pad 0).
         self.ensure_necked_fallback(pad_idx, net, pad_set);
+        let mut src_escapes_table: Vec<PadEscape> = Vec::new();
+        let src_eps_all: Vec<AstarEndpoint> = match uncommitted_pad0 {
+            Some((pad0_idx, pad0_set)) => {
+                self.ensure_necked_fallback(pad0_idx, net, pad0_set);
+                src_escapes_table = self.filter_dynamically_clear_escapes(net, pad0_set);
+                if src_escapes_table.is_empty() {
+                    src_escapes_table = all_escapes(pad0_set);
+                }
+                escapes_to_endpoints(&src_escapes_table)
+            }
+            None => tree_vertices
+                .iter()
+                .map(|&(pos, layer_idx)| AstarEndpoint {
+                    pos,
+                    layer_idx,
+                    tag: 0,
+                })
+                .collect(),
+        };
         let mut dst_all = self.filter_dynamically_clear_escapes(net, pad_set);
         if dst_all.is_empty() {
             dst_all = all_escapes(pad_set);
         }
         let dst_eps = escapes_to_endpoints(&dst_all);
-        let res2 =
-            self.run_astar_pathfinder(net, active_w, &source_eps, &dst_eps, iteration, params);
-        if let Ok(path) = res2 {
+        if let Some(path) = self.run_astar_pathfinder(
+            net,
+            active_w,
+            &src_eps_all,
+            &dst_eps,
+            iteration,
+            params,
+            observer,
+        )? {
+            let src_esc =
+                (!src_escapes_table.is_empty()).then(|| &src_escapes_table[path.source_tag]);
+            let committed_pad0 = src_esc.is_some();
             self.commit_path(
                 net,
                 active_w,
                 &path,
-                None,
+                src_esc,
                 Some(&dst_all[path.target_tag]),
                 tree_vertices,
                 tracks,
@@ -1938,9 +2087,9 @@ impl<'a> ShapeEngine<'a> {
                 bottom_layer,
                 last_layer_idx,
             );
-            return true;
+            return Ok((true, committed_pad0));
         }
-        false
+        Ok((false, false))
     }
 
     fn ensure_necked_fallback(&mut self, pad_idx: usize, net: NetId, set: &mut PadEscapeSet) {
@@ -1979,6 +2128,7 @@ impl<'a> ShapeEngine<'a> {
         out
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn run_astar_pathfinder(
         &mut self,
         net: NetId,
@@ -1987,7 +2137,8 @@ impl<'a> ShapeEngine<'a> {
         targets: &[AstarEndpoint],
         iteration: u32,
         params: &AstarParams,
-    ) -> Result<AstarPath, crate::astar::AstarFailReason> {
+        observer: Option<&dyn RouteObserver>,
+    ) -> Result<Option<AstarPath>, RouteError> {
         self.run_astar_pathfinder_with_trunks(
             net,
             active_w,
@@ -1996,6 +2147,7 @@ impl<'a> ShapeEngine<'a> {
             &[],
             iteration,
             params,
+            observer,
         )
     }
 
@@ -2009,7 +2161,8 @@ impl<'a> ShapeEngine<'a> {
         tree_trunk_indices: &[usize],
         iteration: u32,
         params: &AstarParams,
-    ) -> Result<AstarPath, crate::astar::AstarFailReason> {
+        observer: Option<&dyn RouteObserver>,
+    ) -> Result<Option<AstarPath>, RouteError> {
         let mut trunk_targets: Vec<TrunkTarget<'_>> = Vec::with_capacity(tree_trunk_indices.len());
         for &ti in tree_trunk_indices {
             let accel = &self.trunk_accels[ti];
@@ -2029,7 +2182,7 @@ impl<'a> ShapeEngine<'a> {
             Some(&self.pour_penalties),
             iteration,
         );
-        let res = run_hybrid_c2_astar_with_trunks(
+        let res = run_hybrid_c2_astar_with_trunks_observed(
             &self.static_idx,
             &self.rails,
             &mut self.scratch,
@@ -2043,10 +2196,17 @@ impl<'a> ShapeEngine<'a> {
             &trunk_targets,
             params,
             &mut self.counters,
+            observer,
         );
         self.dyn_candidates += evaluator.dyn_candidates;
         self.dyn_dist_calls += evaluator.dist_calls;
-        res
+        match res {
+            Ok(path) => Ok(Some(path)),
+            Err(AstarFailReason::Cancelled) => Err(RouteError::Cancelled),
+            Err(
+                AstarFailReason::NoEndpoints | AstarFailReason::PopCap | AstarFailReason::Exhausted,
+            ) => Ok(None),
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2401,11 +2561,6 @@ fn cap_nearest_endpoints(eps: &mut Vec<AstarEndpoint>, ref_pts: &[Point], max_le
 }
 
 #[inline]
-fn ceil_half_nm_i64(nm: Nm) -> i64 {
-    (nm.0.max(0) as u64).div_ceil(2) as i64
-}
-
-#[inline]
 const fn segment_midpoint(edge: Segment) -> Point {
     Point::nm(
         edge.start.x.0 + (edge.end.x.0 - edge.start.x.0) / 2,
@@ -2430,7 +2585,7 @@ fn synthesize_trunk_entry_points(
     allow_same_layer_entry: bool,
     counters: &mut crate::narrowphase::NarrowphaseCounters,
 ) -> Vec<Point> {
-    let via_r_i64 = ceil_half_nm_i64(via_diam);
+    let via_r_i64 = via_diam.half_ceil().0.max(0);
     let via_r = via_r_i64.max(1) as f64;
     let mut raw_pts: Vec<Point> = Vec::new();
 
@@ -3044,8 +3199,9 @@ mod tests {
         let params = engine.astar_params(25_000, 1.15);
         assert!(
             engine
-                .run_astar_pathfinder(n2, Nm::from_um(200), &src, &dst, 1, &params)
-                .is_ok()
+                .run_astar_pathfinder(n2, Nm::from_um(200), &src, &dst, 1, &params, None)
+                .expect("uncancelled")
+                .is_some()
         );
         assert!(engine.dyn_candidates > 0);
         assert!(engine.dyn_dist_calls > 0);
@@ -3582,7 +3738,8 @@ mod tests {
             unrouted_connections: 0,
             had_route: false,
         };
-        eng3.route_net_pathfinder(&mut st, 1, 25_000, 1.15);
+        eng3.route_net_pathfinder(&mut st, 1, 25_000, 1.15, None)
+            .expect("uncancelled");
         assert!(st.tracks.is_empty());
         assert_eq!(st.vias.len(), 1);
         assert!(st.had_route);
@@ -3602,7 +3759,8 @@ mod tests {
             unrouted_connections: 0,
             had_route: false,
         };
-        eng3.route_net_pathfinder(&mut st_empty, 1, 25_000, 1.15);
+        eng3.route_net_pathfinder(&mut st_empty, 1, 25_000, 1.15, None)
+            .expect("uncancelled");
         assert!(!st_empty.had_route);
         assert_eq!(st_empty.unrouted_connections, 1);
 
@@ -4139,8 +4297,7 @@ mod tests {
     fn slice5_seeded_unit_boundaries_absorb_cap_midpoint_winding_and_via_warm_start() {
         use pcb_core::{DesignRules, FilledPolygon, Layer, LayerId, PlaneTrunk, Polygon};
 
-        // 1. Direct tests for is_plain_pad_components, cap_nearest_endpoints, ceil_half_nm_i64,
-        //    segment_midpoint.
+        // 1. Direct tests for is_plain_pad_components, cap_nearest_endpoints, segment_midpoint.
         let single_pad_comp = SeededComponent {
             local_pads: vec![0],
             fixed_track_indices: Vec::new(),
@@ -4196,8 +4353,6 @@ mod tests {
         assert_eq!(eps[0].tag, 1);
         assert_eq!(eps[1].tag, 2);
 
-        assert_eq!(ceil_half_nm_i64(Nm(600_000)), 300_000);
-        assert_eq!(ceil_half_nm_i64(Nm(600_001)), 300_001);
         assert_eq!(
             segment_midpoint(Segment::new(Point::mm(2.0, 4.0), Point::mm(8.0, 10.0))),
             Point::mm(5.0, 7.0)
@@ -5533,5 +5688,909 @@ mod slice6_engine_tests {
         assert_eq!(tracks_by_net.get(&NetId(1)), Some(&vec![t2, t1]));
         assert_eq!(vias_by_net.get(&NetId(1)), Some(&vec![v1]));
         assert_eq!(vias_by_net.get(&NetId(2)), Some(&vec![v2]));
+    }
+
+    #[test]
+    fn shape_config_validation_rejects_invalid_and_accepts_exact_boundaries() {
+        let mut b = Board::builder("cfg_val", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 5.0),
+            Nm::from_um(500),
+            pcb_core::LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(8.0, 5.0),
+            Nm::from_um(500),
+            pcb_core::LayerId::TOP,
+            Some(n1),
+        );
+        let board = b.build();
+
+        // Exact valid boundaries pass.
+        let valid_edge = ShapeConfig {
+            bin_size_nm: 1_000_000,
+            steiner_pitch: Nm(1),
+            local_steiner_pitch: Nm(1),
+            via_cost: Nm::ZERO,
+            bend_cost: Nm::ZERO,
+            max_neckdown_length: Nm::ZERO,
+            antipad_web_cost: Nm::ZERO,
+            layer_bias_factor: 0.0,
+            power_layer_track_surcharge: 0.0,
+            pour_cross_cost_factor: 0.0,
+            heuristic_weight: 1.0,
+            ..ShapeConfig::default()
+        };
+        assert!(validate_shape_config(&board, &valid_edge).is_ok());
+
+        // Exact MAX_COARSE_BINS boundary with non-zero origin (kills `- -> +` on width/height):
+        // 2 layers * (3000 - 1000) * (2000 - 1000) = 4_000_000 ok; +1 in X -> err.
+        let board_bin_exact = Board::builder(
+            "bin_exact",
+            Rect::new(Point::nm(1_000, 1_000), Point::nm(3_000, 2_000)),
+        )
+        .build();
+        let cfg_bin_exact = ShapeConfig {
+            bin_size_nm: 1,
+            ..ShapeConfig::default()
+        };
+        assert!(validate_shape_config(&board_bin_exact, &cfg_bin_exact).is_ok());
+        let board_bin_over = Board::builder(
+            "bin_over",
+            Rect::new(Point::nm(1_000, 1_000), Point::nm(3_001, 2_000)),
+        )
+        .build();
+        assert!(matches!(
+            validate_shape_config(&board_bin_over, &cfg_bin_exact),
+            Err(RouteError::InvalidConfig(_))
+        ));
+
+        // Every invalid config rejects via ShapeRouter::route without panicking or OOMing.
+        let invalid_cases: Vec<ShapeConfig> = vec![
+            ShapeConfig {
+                bin_size_nm: 0,
+                ..Default::default()
+            },
+            ShapeConfig {
+                bin_size_nm: -1,
+                ..Default::default()
+            },
+            ShapeConfig {
+                bin_size_nm: 1, // 2 * 10_000_000^2 >> MAX_COARSE_BINS
+                ..Default::default()
+            },
+            ShapeConfig {
+                steiner_pitch: Nm::ZERO,
+                ..Default::default()
+            },
+            ShapeConfig {
+                steiner_pitch: Nm(-1),
+                ..Default::default()
+            },
+            ShapeConfig {
+                local_steiner_pitch: Nm::ZERO,
+                ..Default::default()
+            },
+            ShapeConfig {
+                local_steiner_pitch: Nm(-1),
+                ..Default::default()
+            },
+            ShapeConfig {
+                via_cost: Nm(-1),
+                ..Default::default()
+            },
+            ShapeConfig {
+                bend_cost: Nm(-1),
+                ..Default::default()
+            },
+            ShapeConfig {
+                max_neckdown_length: Nm(-1),
+                ..Default::default()
+            },
+            ShapeConfig {
+                antipad_web_cost: Nm(-1),
+                ..Default::default()
+            },
+            ShapeConfig {
+                layer_bias_factor: -0.01,
+                ..Default::default()
+            },
+            ShapeConfig {
+                layer_bias_factor: f64::NAN,
+                ..Default::default()
+            },
+            ShapeConfig {
+                layer_bias_factor: f64::INFINITY,
+                ..Default::default()
+            },
+            ShapeConfig {
+                power_layer_track_surcharge: -0.01,
+                ..Default::default()
+            },
+            ShapeConfig {
+                power_layer_track_surcharge: f64::NAN,
+                ..Default::default()
+            },
+            ShapeConfig {
+                power_layer_track_surcharge: f64::INFINITY,
+                ..Default::default()
+            },
+            ShapeConfig {
+                pour_cross_cost_factor: -0.01,
+                ..Default::default()
+            },
+            ShapeConfig {
+                pour_cross_cost_factor: f64::NAN,
+                ..Default::default()
+            },
+            ShapeConfig {
+                pour_cross_cost_factor: f64::INFINITY,
+                ..Default::default()
+            },
+            ShapeConfig {
+                heuristic_weight: 0.99,
+                ..Default::default()
+            },
+            ShapeConfig {
+                heuristic_weight: f64::NAN,
+                ..Default::default()
+            },
+            ShapeConfig {
+                heuristic_weight: f64::INFINITY,
+                ..Default::default()
+            },
+        ];
+        for cfg in invalid_cases {
+            let res = ShapeRouter::with_config(cfg.clone()).route(&board);
+            assert!(
+                matches!(res, Err(RouteError::InvalidConfig(_))),
+                "expected InvalidConfig for {cfg:?}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stagnation_recovery_escalates_once_on_zero_conflicts_unrouted_and_preserves_iter2_cap() {
+        use pcb_core::{DesignRules, Layer, LayerId, LayerRole, LayerSet};
+
+        // Part A: 1-layer board with a U-shaped pocket trapping greedy heuristic_weight = 100.0
+        // within a small pop cap on iter 1 (conflict_count == 0, total_unrouted == 1), then
+        // solved on iter 2 when stagnation escalation drops heuristic_weight to 1.0!
+        let mut b = Board::builder("stag_escalate", Rect::from_mm(0.0, 0.0, 40.0, 30.0))
+            .custom_layers(vec![Layer::with_role(
+                LayerId(0),
+                "F.Cu",
+                LayerRole::Signal,
+            )])
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(300),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        // Pad A sits at the entrance of a deep dead-end U-pocket pointing toward Pad B (+X),
+        // with open space behind Pad A (-X). Greedy `heuristic_weight = 100.0` dives into the
+        // dead-end pocket and exhausts its pop cap on iter 1 (`conflict_count == 0, unrouted == 1`),
+        // whereas escalated `heuristic_weight = 1.0` on iter 2 (`stagnating == true`) backs out
+        // and routes cleanly around the pocket.
+        b.add_smd_circle_pad(
+            "PA",
+            Point::mm(8.0, 15.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "PB",
+            Point::mm(28.0, 15.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(n1),
+        );
+        // Deep pocket walls around [7..25, 12..18], closed on the right (+X) and open on the left (-X).
+        b.add_keepout(
+            "WALL_E",
+            Rect::from_mm(24.0, 12.0, 25.0, 18.0),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "WALL_N",
+            Rect::from_mm(7.0, 17.5, 25.0, 18.5),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "WALL_S",
+            Rect::from_mm(7.0, 11.5, 25.0, 12.5),
+            LayerSet::Single(LayerId(0)),
+        );
+        let board = b.build();
+
+        // Find a pop budget where greedy h=100.0 fails on iter 1, while escalated h=1.0 succeeds on iter 2.
+        let mut escalated_solved = false;
+        for pop_cap in [40u64, 60, 80, 120, 180, 250, 350, 500] {
+            let cfg_base = ShapeConfig {
+                steiner_pitch: Nm::from_um(500),
+                local_steiner_pitch: Nm::from_um(250),
+                heuristic_weight: 100.0,
+                max_pops_per_connection: pop_cap,
+                emit_debug_overlay: false,
+                ..Default::default()
+            };
+            let out1 = ShapeRouter::with_config(ShapeConfig {
+                max_iterations: 1,
+                ..cfg_base.clone()
+            })
+            .route(&board)
+            .unwrap();
+            if !out1.stats.notes[0].contains("unrouted=1") {
+                continue;
+            }
+            let out2 = ShapeRouter::with_config(ShapeConfig {
+                max_iterations: 10,
+                ..cfg_base
+            })
+            .route(&board)
+            .unwrap();
+            if out2.stats.notes[0].contains("unrouted=0") {
+                assert_eq!(out2.stats.iterations, 2);
+                assert!(pcb_drc::check_drc(&board, &out2.solution).is_clean());
+                escalated_solved = true;
+                break;
+            }
+        }
+        assert!(
+            escalated_solved,
+            "expected stagnation escalation on iter 2 to rescue an iter-1 zero-conflict unrouted net"
+        );
+
+        // Part B: Genuinely unroutable board (closed keepout ring) still stops at iter == 2.
+        let mut b_unr = Board::builder("stag_unr", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .custom_layers(vec![Layer::with_role(
+                LayerId(0),
+                "F.Cu",
+                LayerRole::Signal,
+            )])
+            .rules(DesignRules::default());
+        let nu = b_unr.add_net("NU");
+        b_unr.add_smd_circle_pad(
+            "U1",
+            Point::mm(4.0, 10.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(nu),
+        );
+        b_unr.add_smd_circle_pad(
+            "U2",
+            Point::mm(16.0, 10.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(nu),
+        );
+        b_unr.add_keepout(
+            "WALL",
+            Rect::from_mm(9.0, 0.0, 11.0, 20.0),
+            LayerSet::Single(LayerId(0)),
+        );
+        let board_unr = b_unr.build();
+        let out_unr = ShapeRouter::with_config(ShapeConfig {
+            max_iterations: 10,
+            max_pops_per_connection: 500,
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route(&board_unr)
+        .unwrap();
+        assert_eq!(out_unr.stats.iterations, 2);
+        assert!(out_unr.stats.notes[0].contains("unrouted=1"));
+    }
+
+    #[test]
+    fn pad0_uncommitted_neckdown_escape_commits_on_use_when_first_pair_fails() {
+        use pcb_core::{DesignRules, Layer, LayerId, LayerRole};
+
+        // 1-layer board with wide net N1 (target 0.50 mm, floor 0.15 mm, clearance 0.15 mm).
+        let mut b = Board::builder("pad0_neck_commit", Rect::from_mm(0.0, 0.0, 25.0, 15.0))
+            .custom_layers(vec![Layer::with_role(
+                LayerId(0),
+                "F.Cu",
+                LayerRole::Signal,
+            )])
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                min_trace_width: Some(Nm::from_um(150)),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(400),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        let blk = b.add_net("BLK");
+        // Pad 0 at (6, 7.5): 0.25 mm SMD pad flanked at y = 7.5 +/- 0.55 mm by 0.25 mm BLK pads.
+        // Gap from Pad 0 center to BLK pad edge = 0.55 - 0.125 = 0.425 mm.
+        // Full 0.50 mm trace requires 0.25 + 0.15 = 0.400 mm? Make flank at +/- 0.50 mm ->
+        // center-to-edge = 0.50 - 0.125 = 0.375 mm < 0.400 mm (full 0.50 mm BLOCKED!),
+        // while 0.20 mm necked stub requires 0.10 + 0.15 = 0.250 mm <= 0.375 mm (LEGAL!).
+        b.add_smd_rect_pad(
+            "P0",
+            Point::mm(6.0, 7.5),
+            Nm::from_um(250),
+            Nm::from_um(250),
+            LayerId(0),
+            Some(n1),
+        );
+        // Pad 1 at (6, 0.15) is closer to P0 than P2 (7.35 mm vs 9 mm), inside edge clearance -> !first_ok!
+        b.add_smd_rect_pad(
+            "P1_BLOCKED",
+            Point::mm(6.0, 0.15),
+            Nm::from_um(250),
+            Nm::from_um(250),
+            LayerId(0),
+            Some(n1),
+        );
+        // Pad 2 and Pad 3 in open space.
+        b.add_smd_rect_pad(
+            "P2",
+            Point::mm(15.0, 7.5),
+            Nm::from_um(500),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_rect_pad(
+            "P3",
+            Point::mm(20.0, 7.5),
+            Nm::from_um(500),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_rect_pad(
+            "B_UP",
+            Point::mm(6.0, 8.0),
+            Nm::from_um(250),
+            Nm::from_um(250),
+            LayerId(0),
+            Some(blk),
+        );
+        b.add_smd_rect_pad(
+            "B_DN",
+            Point::mm(6.0, 7.0),
+            Nm::from_um(250),
+            Nm::from_um(250),
+            LayerId(0),
+            Some(blk),
+        );
+        let mut board = b.build();
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n1)
+            .unwrap()
+            .trace_width = Some(Nm::from_um(500));
+
+        // Sanity-check Pad 0 truly has NO full-width escape and DOES have a necked escape.
+        let sidx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut np_c = crate::narrowphase::NarrowphaseCounters::default();
+        let p0_esc =
+            compute_pad_escapes(&sidx, &board.pads[0], n1, &[0], Nm::from_mm(2.0), &mut np_c);
+        assert!(p0_esc.full_width.is_empty(), "P0 must require neckdown");
+        assert!(!p0_esc.necked.is_empty(), "P0 must have necked escape");
+
+        let out = ShapeRouter::with_config(ShapeConfig {
+            max_iterations: 2,
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route(&board)
+        .unwrap();
+
+        // Pad 0's neckdown stub must be committed (touching P0 at width < 500 um), and P0, P2, P3
+        // must belong to the same electrically connected component (zero dangling mid-air tracks!).
+        let p0_pos = board.pads[0].position;
+        let has_p0_necked_stub = out.solution.tracks.iter().any(|t| {
+            t.net == n1 && t.width < Nm::from_um(500) && (t.start == p0_pos || t.end == p0_pos)
+        });
+        assert!(
+            has_p0_necked_stub,
+            "expected committed neckdown stub at P0, got tracks: {:?}",
+            out.solution.tracks
+        );
+
+        let n1_pads: Vec<&Pad> = board.pads_on_net(n1).collect();
+        let comps = build_net_components(
+            &board,
+            n1,
+            &n1_pads,
+            &[],
+            &[],
+            &[],
+            &out.solution.tracks,
+            &out.solution.vias,
+        );
+        // P0 (local 0), P2 (local 2), P3 (local 3) must be unified in one component; only P1 is isolated.
+        let p0_comp = comps
+            .iter()
+            .find(|c| c.local_pads.contains(&0))
+            .expect("P0 component");
+        assert!(
+            p0_comp.local_pads.contains(&2) && p0_comp.local_pads.contains(&3),
+            "P0, P2, and P3 must be electrically connected (no dangling mid-air track): {comps:?}"
+        );
+        // No clearance/short/margin DRC violations (only expected UnconnectedNet for blocked P1).
+        let drc = pcb_drc::check_drc(&board, &out.solution);
+        let non_unrouted: Vec<_> = drc
+            .violations
+            .iter()
+            .filter(|v| !matches!(v.kind, pcb_drc::ViolationKind::UnconnectedNet { .. }))
+            .collect();
+        assert!(
+            non_unrouted.is_empty(),
+            "unexpected non-unrouted DRC errors: {non_unrouted:?}"
+        );
+    }
+
+    #[test]
+    fn connect_component_to_tree_runs_necked_fallback_on_tree_local_pads() {
+        use pcb_core::{DesignRules, Layer, LayerId, LayerRole, LayerSet};
+
+        // 1-layer board: wide net N1 (target 0.50 mm, floor 0.15 mm, clearance 0.15 mm).
+        // Component 0 (tree_local_pads): Pad A at (6, 7.5) is legal for a zero-length 0.50 mm segment
+        // at its center (so `full_width` is non-empty and `necked` starts empty!), but is surrounded
+        // by a keepout gate with a 0.35 mm slot so ONLY a lazy `ensure_necked_fallback` stub on
+        // `tree_local_pads` can escape!
+        // Component 1 (comp.local_pads): Pad B at (18, 7.5) is enclosed in a keepout (so `comp.local_pads`
+        // has NO necked escapes at all) while a locked stub extends from Pad B out into open space.
+        let mut b = Board::builder("tree_local_neck", Rect::from_mm(0.0, 0.0, 25.0, 15.0))
+            .custom_layers(vec![Layer::with_role(
+                LayerId(0),
+                "F.Cu",
+                LayerRole::Signal,
+            )])
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                min_trace_width: Some(Nm::from_um(150)),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(400),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        b.add_smd_rect_pad(
+            "PA",
+            Point::mm(6.0, 7.5),
+            Nm::from_um(250),
+            Nm::from_um(250),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_rect_pad(
+            "PB",
+            Point::mm(18.0, 7.5),
+            Nm::from_um(250),
+            Nm::from_um(250),
+            LayerId(0),
+            Some(n1),
+        );
+        // Tight pocket around PA (6.0, 7.5): inner walls at 260 um from center so zero-length
+        // 500 um (half = 250 um) is statically legal at PA center (`full_width` non-empty, `necked`
+        // starts EMPTY!), while moving in any direction inside the box violates 500 um clearance.
+        // East wall leaves a 300 um slot at y in [7.35..7.65]: blocks 500 um trace, allows 200 um
+        // necked stub out to (6.85, 7.5) outside the pocket!
+        b.add_keepout(
+            "GATE_W",
+            Rect::from_mm(5.4, 6.8, 5.74, 8.2),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "GATE_N",
+            Rect::from_mm(5.4, 7.76, 6.65, 8.2),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "GATE_S",
+            Rect::from_mm(5.4, 6.8, 6.65, 7.24),
+            LayerSet::Single(LayerId(0)),
+        );
+        // East wall split to leave a 0.30 mm slot at y in [7.35..7.65].
+        b.add_keepout(
+            "GATE_EN",
+            Rect::from_mm(6.26, 7.65, 6.65, 8.2),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "GATE_ES",
+            Rect::from_mm(6.26, 6.8, 6.65, 7.35),
+            LayerSet::Single(LayerId(0)),
+        );
+        // Solid keepout enclosing PB completely so PB has ZERO full-width or necked escapes;
+        // PB connects via a pre-existing locked stub exiting west to (14.5, 7.5).
+        b.add_keepout(
+            "PB_BOX",
+            Rect::from_mm(15.5, 5.0, 20.5, 10.0),
+            LayerSet::Single(LayerId(0)),
+        );
+        let mut board = b.build();
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n1)
+            .unwrap()
+            .trace_width = Some(Nm::from_um(500));
+
+        let locked_pb_stub = Track {
+            net: n1,
+            layer: LayerId(0),
+            start: Point::mm(18.0, 7.5),
+            end: Point::mm(14.5, 7.5),
+            width: Nm::from_um(500),
+        };
+        let seed = RouteSeed {
+            locked_tracks: vec![locked_pb_stub],
+            ..Default::default()
+        };
+
+        // Sanity-check initial escapes: PA has full_width & empty necked; PB has empty full_width & empty necked.
+        let sidx = StaticIndex::build(&board, &seed).unwrap();
+        let mut np_c = crate::narrowphase::NarrowphaseCounters::default();
+        let pa_esc =
+            compute_pad_escapes(&sidx, &board.pads[0], n1, &[0], Nm::from_mm(2.0), &mut np_c);
+        assert!(!pa_esc.full_width.is_empty() && pa_esc.necked.is_empty());
+        let pb_esc =
+            compute_pad_escapes(&sidx, &board.pads[1], n1, &[0], Nm::from_mm(2.0), &mut np_c);
+        assert!(pb_esc.full_width.is_empty() && pb_esc.necked.is_empty());
+
+        let out = ShapeRouter::with_config(ShapeConfig {
+            max_iterations: 2,
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route_seeded(&board, &seed)
+        .unwrap();
+        assert!(
+            out.stats.notes[0].contains("unrouted=0"),
+            "expected lazy necked fallback on tree_local_pads to connect PA to PB: {:?}",
+            out.stats.notes
+        );
+        // Verify connectivity (the locked stub crosses PB's keepout by design, so check connectivity + zero clearances).
+        let n1_pads: Vec<&Pad> = board.pads_on_net(n1).collect();
+        let comps = build_net_components(
+            &board,
+            n1,
+            &n1_pads,
+            &[],
+            &[],
+            &[],
+            &out.solution.tracks,
+            &out.solution.vias,
+        );
+        assert_eq!(comps.len(), 1, "PA and PB must be connected: {comps:?}");
+    }
+
+    #[test]
+    fn allow_ripup_preserves_single_pad_and_already_connected_seed_copper() {
+        use pcb_core::{DesignRules, Layer, LayerId, LayerRole};
+
+        // Part A + B: 2-layer board with:
+        // - SINGLE (1 pad): existing track + via across board -> must be locked in StaticIndex & emitted verbatim.
+        // - PRE (2 touching pads => components.len() == 1): existing track + via in open space -> must be warm-started,
+        //   collision-checked, and emitted verbatim when unconflicted.
+        // - SIG (2 pads): must detour cleanly around BOTH SINGLE and PRE's existing copper (0 DRC).
+        let mut b = Board::builder("ripup_preserve", Rect::from_mm(0.0, 0.0, 25.0, 20.0)).rules(
+            DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(400),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            },
+        );
+        let single = b.add_net("SINGLE");
+        let pre_tr_only = b.add_net("PRE_TR");
+        let pre_via_only = b.add_net("PRE_VIA");
+        let pre_empty = b.add_net("PRE_EMPTY");
+        let sig = b.add_net("SIG");
+
+        b.add_smd_circle_pad(
+            "S1",
+            Point::mm(10.0, 4.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(single),
+        );
+        // Three already-connected (>= 2 touching pads, components.len() == 1) nets covering:
+        // (1) existing tracks only, (2) existing vias only, and (3) neither (must NOT emit NetRouted).
+        b.add_smd_circle_pad(
+            "PRT1",
+            Point::mm(14.0, 15.0),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(pre_tr_only),
+        );
+        b.add_smd_circle_pad(
+            "PRT2",
+            Point::mm(14.4, 15.0),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(pre_tr_only),
+        );
+        b.add_smd_circle_pad(
+            "PRV1",
+            Point::mm(18.0, 15.0),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(pre_via_only),
+        );
+        b.add_smd_circle_pad(
+            "PRV2",
+            Point::mm(18.4, 15.0),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(pre_via_only),
+        );
+        b.add_smd_circle_pad(
+            "PRE1",
+            Point::mm(4.0, 16.0),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(pre_empty),
+        );
+        b.add_smd_circle_pad(
+            "PRE2",
+            Point::mm(4.4, 16.0),
+            Nm::from_um(600),
+            LayerId::TOP,
+            Some(pre_empty),
+        );
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(4.0, 10.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "G2",
+            Point::mm(20.0, 10.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(sig),
+        );
+        let board = b.build();
+
+        let single_tr = Track {
+            net: single,
+            layer: LayerId::TOP,
+            start: Point::mm(10.0, 4.0),
+            end: Point::mm(10.0, 12.0),
+            width: Nm::from_um(200),
+        };
+        let single_via = Via {
+            net: single,
+            position: Point::mm(10.0, 12.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+        };
+        let pre_tr = Track {
+            net: pre_tr_only,
+            layer: LayerId::TOP,
+            start: Point::mm(14.0, 15.0),
+            end: Point::mm(14.0, 17.0),
+            width: Nm::from_um(200),
+        };
+        let pre_via = Via {
+            net: pre_via_only,
+            position: Point::mm(18.0, 17.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(300),
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+        };
+
+        struct NetEventRecorder(Vec<NetId>);
+        impl RouteObserver for NetEventRecorder {
+            fn on_event(&mut self, event: RouteEvent) -> std::ops::ControlFlow<()> {
+                if let RouteEvent::NetRouted { net, .. } = event {
+                    self.0.push(net);
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        let mut rec = NetEventRecorder(Vec::new());
+        let seed = RouteSeed {
+            existing_tracks: vec![single_tr.clone(), pre_tr.clone()],
+            existing_vias: vec![single_via.clone(), pre_via.clone()],
+            allow_ripup: true,
+            ..Default::default()
+        };
+        let out = ShapeRouter::with_config(ShapeConfig {
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route_seeded_observed(&board, &seed, Some(&mut rec))
+        .unwrap();
+        assert!(out.solution.tracks.contains(&single_tr));
+        assert!(out.solution.vias.contains(&single_via));
+        assert!(out.solution.tracks.contains(&pre_tr));
+        assert!(out.solution.vias.contains(&pre_via));
+        assert!(rec.0.contains(&pre_tr_only));
+        assert!(rec.0.contains(&pre_via_only));
+        assert!(
+            !rec.0.contains(&pre_empty),
+            "already-connected net with no existing copper must not be warm-started: {:?}",
+            rec.0
+        );
+        let drc = pcb_drc::check_drc(&board, &out.solution);
+        assert!(drc.is_clean(), "expected 0 DRC, got {:?}", drc.violations);
+
+        // Part C: Already-connected >= 2-pad net PRE whose redundant existing_track completely
+        // blocks a single-layer SIG corridor gets ripped up on iter >= 2 when allow_ripup == true.
+        let mut b2 = Board::builder("ripup_pre_blocker", Rect::from_mm(0.0, 0.0, 20.0, 12.0))
+            .custom_layers(vec![Layer::with_role(
+                LayerId(0),
+                "F.Cu",
+                LayerRole::Signal,
+            )])
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(400),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let pre2 = b2.add_net("PRE");
+        let sig2 = b2.add_net("SIG");
+        b2.add_smd_circle_pad(
+            "PR1",
+            Point::mm(10.0, 10.0),
+            Nm::from_um(600),
+            LayerId(0),
+            Some(pre2),
+        );
+        b2.add_smd_circle_pad(
+            "PR2",
+            Point::mm(10.4, 10.0),
+            Nm::from_um(600),
+            LayerId(0),
+            Some(pre2),
+        );
+        b2.add_smd_circle_pad(
+            "G1",
+            Point::mm(4.0, 6.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(sig2),
+        );
+        b2.add_smd_circle_pad(
+            "G2",
+            Point::mm(16.0, 6.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(sig2),
+        );
+        let board2 = b2.build();
+        // Blocking redundant track on PRE spanning nearly the full board height across SIG's path.
+        let blocking_pre_tr = Track {
+            net: pre2,
+            layer: LayerId(0),
+            start: Point::mm(10.0, 0.5),
+            end: Point::mm(10.0, 11.5),
+            width: Nm::from_um(200),
+        };
+        let seed2 = RouteSeed {
+            existing_tracks: vec![blocking_pre_tr.clone()],
+            allow_ripup: true,
+            ..Default::default()
+        };
+        let out2 = ShapeRouter::with_config(ShapeConfig {
+            emit_debug_overlay: false,
+            ..Default::default()
+        })
+        .route_seeded(&board2, &seed2)
+        .unwrap();
+        assert!(
+            !out2.solution.tracks.contains(&blocking_pre_tr),
+            "blocking redundant existing_track on already-connected PRE must be ripped up"
+        );
+        let drc2 = pcb_drc::check_drc(&board2, &out2.solution);
+        assert!(
+            drc2.is_clean(),
+            "expected 0 DRC after ripup, got {:?}",
+            drc2.violations
+        );
+    }
+
+    #[test]
+    fn route_seeded_observed_unwinds_immediately_on_astar_inner_pop_cancellation() {
+        use pcb_core::{DesignRules, Layer, LayerId, LayerRole, LayerSet};
+        use std::cell::Cell;
+        use std::ops::ControlFlow;
+
+        struct CancelInsideAstarObserver {
+            cancel_on_poll: usize,
+            polls: Cell<usize>,
+        }
+        impl RouteObserver for CancelInsideAstarObserver {
+            fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
+                ControlFlow::Continue(())
+            }
+            fn wants_events(&self) -> bool {
+                false
+            }
+            fn is_cancelled(&self) -> bool {
+                let n = self.polls.get() + 1;
+                self.polls.set(n);
+                n >= self.cancel_on_poll
+            }
+        }
+
+        // Single-layer board with a full-height keepout wall so A* exceeds 1,024 pops on iter 1.
+        let mut b = Board::builder("cancel_engine_astar", Rect::from_mm(0.0, 0.0, 60.0, 60.0))
+            .custom_layers(vec![Layer::with_role(
+                LayerId(0),
+                "F.Cu",
+                LayerRole::Signal,
+            )])
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(300),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(5.0, 30.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(55.0, 30.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(n1),
+        );
+        b.add_keepout(
+            "WALL",
+            Rect::from_mm(30.0, 0.0, 32.0, 60.0),
+            LayerSet::Single(LayerId(0)),
+        );
+        let board = b.build();
+
+        let router = ShapeRouter::with_config(ShapeConfig {
+            steiner_pitch: Nm::from_mm(1.0),
+            local_steiner_pitch: Nm::from_um(500),
+            max_pops_per_connection: 5_000,
+            max_iterations: 2,
+            emit_debug_overlay: false,
+            ..Default::default()
+        });
+
+        // Pre-A* check_cancelled calls: route_seeded_observed (1), run_pathfinder (2),
+        // post-net-init (3), iter 1 start (4), net 0 start (5).
+        // Poll #6 occurs inside A* at pop 1,024!
+        let mut obs = CancelInsideAstarObserver {
+            cancel_on_poll: 6,
+            polls: Cell::new(0),
+        };
+        let res = router.route_seeded_observed(&board, &RouteSeed::default(), Some(&mut obs));
+        assert_eq!(res, Err(RouteError::Cancelled));
+        assert_eq!(obs.polls.get(), 6);
     }
 }

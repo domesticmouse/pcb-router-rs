@@ -10,6 +10,8 @@ use crate::solution::{FilledPolygon, RouteOutput, Track, Via};
 pub enum RouteError {
     /// Input board failed structural validation.
     InvalidBoard(String),
+    /// Router configuration failed validation.
+    InvalidConfig(String),
     /// Router failed to produce a valid routing result.
     RoutingFailed(String),
     /// Input board uses a feature not supported by this router.
@@ -22,6 +24,7 @@ impl fmt::Display for RouteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidBoard(msg) => write!(f, "invalid board: {msg}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
             Self::RoutingFailed(msg) => write!(f, "routing failed: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported board feature: {msg}"),
             Self::Cancelled => write!(f, "routing cancelled"),
@@ -226,6 +229,10 @@ mod tests {
             .expect("default route_seeded_observed delegates to route_seeded");
         assert_eq!(obs_out.solution.tracks, obs_seed.locked_tracks);
         assert_eq!(RouteError::Cancelled.to_string(), "routing cancelled");
+        assert_eq!(
+            RouteError::InvalidConfig("bad bin size".to_string()).to_string(),
+            "invalid config: bad bin size"
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ pub use astar::{
     ASTAR_SCRATCH_SOFT_SHRINK_CAP, AstarCounters, AstarEndpoint, AstarFailReason, AstarParams,
     AstarPath, AstarScratch, DynamicCostHook, DynamicEval, HeapItem, SearchNode, StateKey,
     StrictDynamicEvaluator, TrunkTarget, octilinear_dist_to_rect_nm, run_hybrid_c2_astar,
-    run_hybrid_c2_astar_with_trunks,
+    run_hybrid_c2_astar_with_trunks, run_hybrid_c2_astar_with_trunks_observed,
 };
 pub use congestion::{
     CROSSING_BASE_NM, ConflictReport, DynamicConflict, HISTORY_CELL_PITCH_NM, HISTORY_INC_BASE_NM,
@@ -77,5 +77,5 @@ pub use pour_penalties::{
 pub use rails::{EscapeRails, LayerRails};
 pub use spatial::{
     CoarseBinGrid, DEFAULT_BIN_SIZE_NM, DynTrack, DynTrackId, DynVia, DynViaId,
-    DynamicSpatialIndex, LockedZoneEntry, StaticIndex,
+    DynamicSpatialIndex, LockedZoneEntry, MAX_COARSE_BINS, StaticIndex,
 };
