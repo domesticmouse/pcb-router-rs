@@ -47,6 +47,7 @@
   );
   const fitDisabled = $derived(!boardLoaded || webglUnavailable);
   const controlsDisabled = $derived(webglUnavailable || fixtures.length === 0);
+  const modeDisabled = $derived(controlsDisabled || !boardLoaded);
 
   const statusSummary = $derived.by(() => {
     if (mode === 'reference') {
@@ -104,7 +105,7 @@
           type="button"
           class={['seg-btn', { active: mode === item.id }]}
           aria-pressed={mode === item.id}
-          disabled={controlsDisabled}
+          disabled={modeDisabled}
           onclick={() => onSelectMode(item.id)}
         >
           {item.label}

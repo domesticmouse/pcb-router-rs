@@ -25,6 +25,7 @@ interface FrameBufferHandle {
 
 interface RawProgressMeta {
   totalEvents: number;
+  evictedCount?: number;
   activePhase: string;
   elapsedMs: number;
   eventMeta: EventMeta;
@@ -32,6 +33,7 @@ interface RawProgressMeta {
 
 interface RawRunCompleteMeta {
   totalEvents: number;
+  evictedCount?: number;
   elapsedMs: number;
   eventMeta: EventMeta;
 }
@@ -192,6 +194,7 @@ function handleMessage(msg: WorkerRequest): void {
                 type: 'progress',
                 runId: msg.runId,
                 totalEvents: meta.totalEvents,
+                evictedCount: meta.evictedCount ?? 0,
                 activePhase: meta.activePhase,
                 elapsedMs: meta.elapsedMs,
                 eventMeta: meta.eventMeta,
@@ -217,6 +220,7 @@ function handleMessage(msg: WorkerRequest): void {
             type: 'runComplete',
             runId: msg.runId,
             totalEvents: meta.totalEvents,
+            evictedCount: meta.evictedCount ?? 0,
             elapsedMs: meta.elapsedMs,
             eventMeta: meta.eventMeta,
             frame: extracted.frame,

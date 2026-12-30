@@ -2,6 +2,13 @@ import { Camera } from './camera.ts';
 import type { BoardRenderer, RectNm } from './types.ts';
 
 /**
+ * Maximum magnitude of the exponent passed to `Math.exp()` for a single wheel event.
+ * Clamps extreme/runaway scroll deltas to `[e^-2, e^2]` (~0.135x..7.39x) so `Math.exp()`
+ * never overflows to `Infinity` or underflows to `0`.
+ */
+export const MAX_WHEEL_ZOOM_EXPONENT = 2.0;
+
+/**
  * Imperative canvas interaction controller outside Svelte reactive proxies.
  *
  * Handles left/middle-drag pan, scroll-wheel and trackpad-pinch cursor-anchored zoom,
@@ -35,7 +42,9 @@ export class ViewportController {
     this.renderer = renderer;
 
     this.onPointerDown = (e: PointerEvent) => {
+      if (this.disposed) return;
       if (e.button !== 0 && e.button !== 1) return;
+      if (this.activePointerId !== null) return;
       e.preventDefault();
       this.activePointerId = e.pointerId;
       this.lastClientX = e.clientX;
@@ -45,7 +54,7 @@ export class ViewportController {
     };
 
     this.onPointerMove = (e: PointerEvent) => {
-      if (this.activePointerId !== e.pointerId) return;
+      if (this.disposed || this.activePointerId !== e.pointerId) return;
       const dx = e.clientX - this.lastClientX;
       const dy = e.clientY - this.lastClientY;
       this.lastClientX = e.clientX;
@@ -56,7 +65,7 @@ export class ViewportController {
     };
 
     this.onPointerUp = (e: PointerEvent) => {
-      if (this.activePointerId !== e.pointerId) return;
+      if (this.disposed || this.activePointerId !== e.pointerId) return;
       this.activePointerId = null;
       if (this.canvas.hasPointerCapture(e.pointerId)) {
         this.canvas.releasePointerCapture(e.pointerId);
@@ -65,10 +74,14 @@ export class ViewportController {
     };
 
     this.onWheel = (e: WheelEvent) => {
+      if (this.disposed) return;
       e.preventDefault();
+      if (!Number.isFinite(e.deltaY) || e.deltaY === 0) return;
+
       const rect = this.canvas.getBoundingClientRect();
       const lx = e.clientX - rect.left;
       const ly = e.clientY - rect.top;
+      if (!Number.isFinite(lx) || !Number.isFinite(ly)) return;
 
       // Normalize deltaMode (0: pixel, 1: line, 2: page)
       let deltaY = e.deltaY;
@@ -80,7 +93,13 @@ export class ViewportController {
 
       // Trackpad pinch gestures arrive as wheel events with ctrlKey=true and smaller deltaY.
       const sensitivity = e.ctrlKey ? 0.01 : 0.0018;
-      const factor = Math.exp(-deltaY * sensitivity);
+      const rawExponent = -deltaY * sensitivity;
+      if (!Number.isFinite(rawExponent) || rawExponent === 0) return;
+      const clampedExponent = Math.max(
+        -MAX_WHEEL_ZOOM_EXPONENT,
+        Math.min(MAX_WHEEL_ZOOM_EXPONENT, rawExponent),
+      );
+      const factor = Math.exp(clampedExponent);
       this.camera.zoomAtLocalPx(lx, ly, factor);
       this.renderer.setCamera(this.camera.snapshot());
       this.requestRender();
@@ -107,6 +126,7 @@ export class ViewportController {
   }
 
   setBoardOutline(outline: RectNm | null): void {
+    if (this.disposed) return;
     this.boardOutline = outline;
     if (outline) {
       this.fitBoard();
@@ -116,7 +136,7 @@ export class ViewportController {
   }
 
   fitBoard(): void {
-    if (!this.boardOutline) return;
+    if (this.disposed || !this.boardOutline) return;
     if (this.cssWidth <= 0 || this.cssHeight <= 0) {
       this.pendingFit = true;
       return;
@@ -132,7 +152,7 @@ export class ViewportController {
     if (this.disposed || this.rafId !== null) {
       return;
     }
-    this.rafId = window.requestAnimationFrame(() => {
+    this.rafId = globalThis.requestAnimationFrame(() => {
       this.rafId = null;
       if (!this.disposed) {
         this.renderer.render();
@@ -143,8 +163,16 @@ export class ViewportController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.activePointerId !== null) {
+      const pointerId = this.activePointerId;
+      this.activePointerId = null;
+      if (this.canvas.hasPointerCapture(pointerId)) {
+        this.canvas.releasePointerCapture(pointerId);
+      }
+    }
+    this.canvas.classList.remove('grabbing');
     if (this.rafId !== null) {
-      window.cancelAnimationFrame(this.rafId);
+      globalThis.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
     this.resizeObserver.disconnect();
@@ -170,7 +198,7 @@ export class ViewportController {
       this.camera.panByPx(dx, dy);
     }
 
-    this.renderer.resize(width, height, window.devicePixelRatio || 1);
+    this.renderer.resize(width, height, globalThis.devicePixelRatio || 1);
 
     if (this.pendingFit && this.boardOutline) {
       if (this.camera.fitBoard(this.boardOutline, width, height)) {

@@ -161,6 +161,7 @@ export class WorkerController {
   private activeMode: EngineMode = 'reference';
   private scrubMode: ScrubMode = 'FollowLive';
   private currentFrameIndex = 0;
+  private lastEvictedCount = 0;
   private hasRenderedRunFrame = false;
   private renderedPourRevision: number | null = null;
   private latestFrame: DynamicFrameScene | null = null;
@@ -342,6 +343,7 @@ export class WorkerController {
 
   private resetLatestFrameCache(): void {
     this.currentFrameIndex = 0;
+    this.lastEvictedCount = 0;
     this.hasRenderedRunFrame = false;
     this.renderedPourRevision = null;
     this.latestFrame = null;
@@ -350,6 +352,21 @@ export class WorkerController {
     this.pinnedMissedPourUpdate = false;
     this.inFlightFrameIndex = null;
     this.pendingScrubFrameIndex = null;
+  }
+
+  private applyEvictionShift(evictedCount: number | undefined, totalEvents: number): void {
+    const nextEvicted = evictedCount ?? 0;
+    if (nextEvicted > this.lastEvictedCount) {
+      const delta = nextEvicted - this.lastEvictedCount;
+      this.lastEvictedCount = nextEvicted;
+      if (this.scrubMode === 'Pinned') {
+        this.currentFrameIndex = Math.max(0, this.currentFrameIndex - delta);
+      }
+    }
+    if (this.scrubMode === 'Pinned') {
+      this.currentFrameIndex =
+        totalEvents > 0 ? Math.min(this.currentFrameIndex, totalEvents - 1) : 0;
+    }
   }
 
   /**
@@ -570,8 +587,9 @@ export class WorkerController {
       return;
     }
 
+    this.resetTelemetry('Loading');
+
     if (!this.workerReady) {
-      this.resetTelemetry('Loading');
       this.pendingIntent = intent;
       return;
     }
@@ -768,7 +786,9 @@ export class WorkerController {
           return;
         }
         if (this.workerLoadedFixtureId !== this.committedFixture.fixtureId) {
-          this.resetTelemetry('Loading');
+          if (this.status !== 'Loading') {
+            this.resetTelemetry('Loading');
+          }
           this.dispatchLoadBoard(this.committedFixture, false, { kind: 'reference' });
         } else {
           this.dispatchLoadReference();
@@ -797,6 +817,9 @@ export class WorkerController {
 
   private dispatchLoadReference(): void {
     if (!this.worker || !this.workerReady) return;
+    if (this.status !== 'Loading') {
+      this.resetTelemetry('Loading');
+    }
     const runId = ++this.nextRunId;
     this.activeRunId = runId;
     this.worker.postMessage({ type: 'loadReference', runId });
@@ -848,6 +871,7 @@ export class WorkerController {
         if (msg.runId !== this.activeRunId || this.status !== 'Running') {
           return;
         }
+        this.applyEvictionShift(msg.evictedCount, msg.totalEvents);
         this.recordIncomingFrame(msg.frame, msg.eventMeta);
         if (this.scrubMode === 'FollowLive') {
           this.emitLiveFrame(msg.frame);
@@ -871,6 +895,7 @@ export class WorkerController {
         if (msg.runId !== this.activeRunId) {
           return;
         }
+        this.applyEvictionShift(msg.evictedCount, msg.totalEvents);
         this.recordIncomingFrame(msg.frame, msg.eventMeta);
         this.stopElapsedTimer();
         if (this.scrubMode === 'FollowLive') {

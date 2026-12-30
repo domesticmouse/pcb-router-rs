@@ -19,7 +19,11 @@ function validStaticMetaJson(): string {
     smdPadsByLayer: [{ layerId: 0, offset: 5, count: 2 }],
     thtPads: { offset: 7, count: 1 },
     multiLayerPads: [{ layerIds: [0, 1], offset: 8, count: 1 }],
-    padDrills: { offset: 9, count: 1 },
+    padDrills: {
+      all: { offset: 9, count: 1 },
+      byLayer: [{ layerId: 0, offset: 10, count: 1 }],
+      multiLayer: [{ layerIds: [0, 1], offset: 11, count: 1 }],
+    },
   });
 }
 
@@ -27,7 +31,7 @@ describe('decodeStaticBoardScene', () => {
   it('decodes valid static board metadata and typed-array buffers', () => {
     const polyVertices = new Float32Array(12); // 6 vertices
     const polyIndices = new Uint32Array([0, 1, 2, 0, 2, 3, 3, 4, 5]); // 9 indices
-    const sdfInstances = new Float32Array(10 * SDF_INSTANCE_STRIDE);
+    const sdfInstances = new Float32Array(12 * SDF_INSTANCE_STRIDE);
 
     const scene = decodeStaticBoardScene(
       validStaticMetaJson(),
@@ -42,6 +46,11 @@ describe('decodeStaticBoardScene', () => {
     expect(scene.substrate).toEqual({ indexOffset: 0, indexCount: 6 });
     expect(scene.smdPadsByLayer).toEqual([{ layerId: 0, offset: 5, count: 2 }]);
     expect(scene.multiLayerPads).toEqual([{ layerIds: [0, 1], offset: 8, count: 1 }]);
+    expect(scene.padDrills).toEqual({
+      all: { offset: 9, count: 1 },
+      byLayer: [{ layerId: 0, offset: 10, count: 1 }],
+      multiLayer: [{ layerIds: [0, 1], offset: 11, count: 1 }],
+    });
     expect(scene.polyVertices).toBe(polyVertices);
     expect(scene.polyIndices).toBe(polyIndices);
     expect(scene.sdfInstances).toBe(sdfInstances);
@@ -50,21 +59,46 @@ describe('decodeStaticBoardScene', () => {
   it('rejects out-of-bounds POLY index ranges', () => {
     const polyVertices = new Float32Array(8);
     const polyIndices = new Uint32Array(5); // shorter than substrate.indexCount (6)
-    const sdfInstances = new Float32Array(10 * SDF_INSTANCE_STRIDE);
+    const sdfInstances = new Float32Array(12 * SDF_INSTANCE_STRIDE);
 
     expect(() =>
       decodeStaticBoardScene(validStaticMetaJson(), polyVertices, polyIndices, sdfInstances),
     ).toThrow(/substrate/i);
   });
 
-  it('rejects out-of-bounds SDF instance ranges', () => {
+  it('rejects out-of-bounds SDF instance ranges across padDrills buckets', () => {
     const polyVertices = new Float32Array(12);
     const polyIndices = new Uint32Array(9);
-    const sdfInstances = new Float32Array(9 * SDF_INSTANCE_STRIDE); // missing padDrills (offset 9, count 1)
 
+    // Missing padDrills.all (offset 9, count 1)
     expect(() =>
-      decodeStaticBoardScene(validStaticMetaJson(), polyVertices, polyIndices, sdfInstances),
-    ).toThrow(/padDrills/i);
+      decodeStaticBoardScene(
+        validStaticMetaJson(),
+        polyVertices,
+        polyIndices,
+        new Float32Array(9 * SDF_INSTANCE_STRIDE),
+      ),
+    ).toThrow(/padDrills\.all/i);
+
+    // Missing padDrills.byLayer (offset 10, count 1)
+    expect(() =>
+      decodeStaticBoardScene(
+        validStaticMetaJson(),
+        polyVertices,
+        polyIndices,
+        new Float32Array(10 * SDF_INSTANCE_STRIDE),
+      ),
+    ).toThrow(/padDrills\.byLayer/i);
+
+    // Missing padDrills.multiLayer (offset 11, count 1)
+    expect(() =>
+      decodeStaticBoardScene(
+        validStaticMetaJson(),
+        polyVertices,
+        polyIndices,
+        new Float32Array(11 * SDF_INSTANCE_STRIDE),
+      ),
+    ).toThrow(/padDrills\.multiLayer/i);
   });
 });
 

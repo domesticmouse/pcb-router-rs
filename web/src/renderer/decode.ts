@@ -6,6 +6,7 @@ import type {
   LayerInstanceRange,
   LayerMeta,
   MultiLayerInstanceRange,
+  PadDrillRanges,
   PourMeshData,
   RectNm,
   StaticBoardScene,
@@ -28,7 +29,7 @@ interface RawStaticBoardMeta {
   smdPadsByLayer: LayerInstanceRange[];
   thtPads: InstanceRange;
   multiLayerPads: MultiLayerInstanceRange[];
-  padDrills: InstanceRange;
+  padDrills: PadDrillRanges;
 }
 
 interface RawDynamicFrameMeta {
@@ -101,13 +102,19 @@ export function decodeStaticBoardScene(
   validateInstanceRange('cutoutStrokes', meta.cutoutStrokes, instanceCount);
   validateInstanceRange('keepoutStrokes', meta.keepoutStrokes, instanceCount);
   validateInstanceRange('thtPads', meta.thtPads, instanceCount);
-  validateInstanceRange('padDrills', meta.padDrills, instanceCount);
+  validateInstanceRange('padDrills.all', meta.padDrills.all, instanceCount);
 
   for (const r of meta.smdPadsByLayer) {
     validateInstanceRange(`smdPadsByLayer[${r.layerId}]`, r, instanceCount);
   }
   for (const r of meta.multiLayerPads) {
     validateInstanceRange(`multiLayerPads[${r.layerIds.join(',')}]`, r, instanceCount);
+  }
+  for (const r of meta.padDrills.byLayer) {
+    validateInstanceRange(`padDrills.byLayer[${r.layerId}]`, r, instanceCount);
+  }
+  for (const r of meta.padDrills.multiLayer) {
+    validateInstanceRange(`padDrills.multiLayer[${r.layerIds.join(',')}]`, r, instanceCount);
   }
 
   return {
