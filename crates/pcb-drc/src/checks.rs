@@ -5,12 +5,12 @@ use crate::{
     ViolationKind, flush_sorted_violations,
 };
 use pcb_core::distance::{
-    point_to_board_margin_closest_nm, point_to_keepout_closest_nm, point_to_pad_closest_nm,
-    point_to_segment_closest_nm, segment_to_board_margin_closest_nm, segment_to_keepout_closest_nm,
-    segment_to_pad_closest_nm, segment_to_segment_closest_nm,
+    point_to_indexed_board_margin_closest_nm, point_to_keepout_closest_nm, point_to_pad_closest_nm,
+    point_to_segment_closest_nm, segment_to_indexed_board_margin_closest_nm,
+    segment_to_keepout_closest_nm, segment_to_pad_closest_nm, segment_to_segment_closest_nm,
 };
 use pcb_core::spatial::{AabbEntry, AabbTree};
-use pcb_core::{FilledZoneKind, LayerRole, NetId, Nm, Point};
+use pcb_core::{FilledZoneKind, LayerRole, NetId, Nm, Point, Rect};
 
 pub(crate) fn check_tracks_vias_and_pads(
     ctx: &DrcContext<'_>,
@@ -27,6 +27,8 @@ pub(crate) fn check_tracks_vias_and_pads(
         via_bboxes,
         keepout_trees,
         keepout_tree_all,
+        outline_indexed,
+        cutout_indexed,
     } = ctx;
     let board = *board;
     let solution = *solution;
@@ -115,7 +117,12 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
 
         // Board edge & cutout clearance
-        let margin = segment_to_board_margin_closest_nm(track.segment(), board);
+        let margin = segment_to_indexed_board_margin_closest_nm(
+            track.segment(),
+            board,
+            outline_indexed.as_ref(),
+            cutout_indexed,
+        );
         let copper_margin = margin.margin_nm - track.width.half_f64();
         let req_edge = board.rules.edge_clearance.0;
         if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
@@ -173,13 +180,18 @@ pub(crate) fn check_tracks_vias_and_pads(
 
     for (vi, via) in solution.vias.iter().enumerate() {
         let label = format!("via#{vi}({})", via.net);
-        if layer_slot_by_id[via.start_layer.0 as usize] == INVALID_LAYER_SLOT
-            || layer_slot_by_id[via.end_layer.0 as usize] == INVALID_LAYER_SLOT
-        {
+        let start_invalid = layer_slot_by_id[via.start_layer.0 as usize] == INVALID_LAYER_SLOT;
+        let end_invalid = layer_slot_by_id[via.end_layer.0 as usize] == INVALID_LAYER_SLOT;
+        if start_invalid || end_invalid {
+            let invalid_layer = if start_invalid {
+                via.start_layer
+            } else {
+                via.end_layer
+            };
             violations.push(DrcViolation {
                 severity: Severity::Error,
                 kind: ViolationKind::InvalidLayer {
-                    layer: via.start_layer,
+                    layer: invalid_layer,
                     item: label.clone(),
                 },
                 location: via.position,
@@ -248,7 +260,12 @@ pub(crate) fn check_tracks_vias_and_pads(
             }
         }
 
-        let margin = point_to_board_margin_closest_nm(via.position, board);
+        let margin = point_to_indexed_board_margin_closest_nm(
+            via.position,
+            board,
+            outline_indexed.as_ref(),
+            cutout_indexed,
+        );
         let copper_margin = margin.margin_nm - via.diameter.half_f64();
         let req_edge = board.rules.edge_clearance.0;
         if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
@@ -330,9 +347,15 @@ pub(crate) fn check_tracks_vias_and_pads(
             index: pi as u32,
         };
         pad_entries_all.push(entry);
+        let drill_entry = pad.drill.map(|drill| AabbEntry {
+            bbox: Rect::from_center_size(pad.position, drill, drill).expand(excess),
+            index: pi as u32,
+        });
         for (l_idx, &lid) in valid_layers.iter().enumerate() {
             if pad.layers.contains(lid) {
                 pad_entries_by_layer[l_idx].push(entry);
+            } else if let Some(de) = drill_entry {
+                pad_entries_by_layer[l_idx].push(de);
             }
         }
     }
@@ -415,12 +438,14 @@ pub(crate) fn check_tracks_vias_and_pads(
         flush_sorted_violations(&mut item_violations, violations);
     }
 
-    // 4. Track-to-Pad clearances (different nets or unconnected pads, shared layer).
+    // 4. Track-to-Pad clearances (different nets or unconnected pads, flashed shape ∪ drill
+    //    on flashed layers and drilled barrel on unflashed layers).
     for (ti, track) in solution.tracks.iter().enumerate() {
         let l_slot = track_layer_slots[ti];
         if l_slot == INVALID_LAYER_SLOT {
             continue;
         }
+        let half_w = track.width.half_f64();
         let t_bb = track_bboxes[ti].expand(Nm(net_index.clearance(Some(track.net)).0.max(0) + 2));
         pad_trees[l_slot as usize].query(t_bb, |pi_u32| {
             let pi = pi_u32 as usize;
@@ -429,8 +454,28 @@ pub(crate) fn check_tracks_vias_and_pads(
                 return;
             }
             let req = net_index.effective_clearance(Some(track.net), pad.net).0 as f64;
-            let cp = segment_to_pad_closest_nm(track.segment(), pad);
-            let actual = cp.distance_nm - track.width.half_f64();
+            let (actual, loc) = if pad.layers.contains(track.layer) {
+                let cp = segment_to_pad_closest_nm(track.segment(), pad);
+                let mut best_actual = cp.distance_nm - half_w;
+                let mut best_loc = cp.midpoint();
+                if let Some(drill) = pad.drill {
+                    let cp_drill = point_to_segment_closest_nm(pad.position, track.segment());
+                    let drill_edge = (cp_drill.distance_nm - drill.half_f64()).max(0.0);
+                    if drill_edge < cp.distance_nm {
+                        best_actual = drill_edge - half_w;
+                        best_loc = cp_drill.midpoint();
+                    }
+                }
+                (best_actual, best_loc)
+            } else if let Some(drill) = pad.drill {
+                let cp_drill = point_to_segment_closest_nm(pad.position, track.segment());
+                (
+                    cp_drill.distance_nm - half_w - drill.half_f64(),
+                    cp_drill.midpoint(),
+                )
+            } else {
+                return;
+            };
             if actual + CLEARANCE_EPS_NM < req {
                 item_violations.push((
                     pi_u32,
@@ -443,7 +488,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                             item_a: format!("track#{ti}({})", track.net),
                             item_b: format!("pad({})", pad.name),
                         },
-                        location: cp.midpoint(),
+                        location: loc,
                         message: format!(
                             "track#{ti}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
                             track.net,
@@ -516,40 +561,37 @@ pub(crate) fn check_tracks_vias_and_pads(
         pad_tree_all.query(v_bb_clr, |pi_u32| {
             let pi = pi_u32 as usize;
             let pad = &board.pads[pi];
-            let mut check_pad_drill_overlap = |pad_drill: Nm| {
-                let center_dist = via.position.distance_nm(pad.position);
-                let min_drill_sep = via.drill.half_f64() + pad_drill.half_f64();
-                if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
-                    let loc = Point::nm(
-                        via.position.x.0.midpoint(pad.position.x.0),
-                        via.position.y.0.midpoint(pad.position.y.0),
-                    );
-                    item_violations.push((
-                        pi_u32,
-                        DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::DrillOverlap {
-                                item_a: format!("via#{vi}({})", via.net),
-                                item_b: format!("pad({})", pad.name),
-                                actual_nm: center_dist.round() as i64,
-                                required_nm: min_drill_sep.round() as i64,
-                            },
-                            location: loc,
-                            message: format!(
-                                "via#{vi}({}) / pad {} drills overlap ({:.3}mm < {:.3}mm)",
-                                via.net,
-                                pad.name,
-                                center_dist / 1e6,
-                                min_drill_sep / 1e6
-                            ),
-                        },
-                    ));
-                }
-            };
 
             if pad.net == Some(via.net) {
                 if let Some(pad_drill) = pad.drill {
-                    check_pad_drill_overlap(pad_drill);
+                    let center_dist = via.position.distance_nm(pad.position);
+                    let min_drill_sep = via.drill.half_f64() + pad_drill.half_f64();
+                    if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
+                        let loc = Point::nm(
+                            via.position.x.0.midpoint(pad.position.x.0),
+                            via.position.y.0.midpoint(pad.position.y.0),
+                        );
+                        item_violations.push((
+                            pi_u32,
+                            DrcViolation {
+                                severity: Severity::Error,
+                                kind: ViolationKind::DrillOverlap {
+                                    item_a: format!("via#{vi}({})", via.net),
+                                    item_b: format!("pad({})", pad.name),
+                                    actual_nm: center_dist.round() as i64,
+                                    required_nm: min_drill_sep.round() as i64,
+                                },
+                                location: loc,
+                                message: format!(
+                                    "via#{vi}({}) / pad {} drills overlap ({:.3}mm < {:.3}mm)",
+                                    via.net,
+                                    pad.name,
+                                    center_dist / 1e6,
+                                    min_drill_sep / 1e6
+                                ),
+                            },
+                        ));
+                    }
                 } else if !board.rules.allow_via_in_pad
                     && v_bb.intersects(pad_bboxes[pi])
                     && let Some(&shared_layer) = valid_layers
@@ -578,41 +620,65 @@ pub(crate) fn check_tracks_vias_and_pads(
                 }
                 return;
             }
-            if let Some(&shared_layer) = valid_layers
+            let via_r = via.diameter.half_f64();
+            let req = net_index
+                .effective_clearance(Some(via.net), pad.net)
+                .0 as f64;
+            let (report_layer, actual, loc) = if let Some(&shared_layer) = valid_layers
                 .iter()
                 .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
             {
-                let req = net_index
-                    .effective_clearance(Some(via.net), pad.net)
-                    .0 as f64;
                 let cp = point_to_pad_closest_nm(via.position, pad);
-                let actual = cp.distance_nm - via.diameter.half_f64();
-                if actual + CLEARANCE_EPS_NM < req {
-                    item_violations.push((
-                        pi_u32,
-                        DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::Clearance {
-                                actual_nm: actual.round() as i64,
-                                required_nm: req.round() as i64,
-                                layer: shared_layer,
-                                item_a: format!("via#{vi}({})", via.net),
-                                item_b: format!("pad({})", pad.name),
-                            },
-                            location: cp.midpoint(),
-                            message: format!(
-                                "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
-                                via.net,
-                                pad.name,
-                                actual / 1e6,
-                                req / 1e6,
-                                shared_layer
-                            ),
-                        },
-                    ));
+                let mut best_actual = cp.distance_nm - via_r;
+                let mut best_loc = cp.midpoint();
+                if let Some(pad_drill) = pad.drill {
+                    let drill_edge =
+                        (via.position.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0);
+                    if drill_edge < cp.distance_nm {
+                        best_actual = drill_edge - via_r;
+                        best_loc = Point::nm(
+                            via.position.x.0.midpoint(pad.position.x.0),
+                            via.position.y.0.midpoint(pad.position.y.0),
+                        );
+                    }
                 }
-            } else if let Some(pad_drill) = pad.drill {
-                check_pad_drill_overlap(pad_drill);
+                (shared_layer, best_actual, best_loc)
+            } else if let Some(pad_drill) = pad.drill
+                && let Some(&via_layer) = valid_layers.iter().find(|&&l| via.spans_layer(l))
+            {
+                let center_dist = via.position.distance_nm(pad.position);
+                let actual = center_dist - via_r - pad_drill.half_f64();
+                let loc = Point::nm(
+                    via.position.x.0.midpoint(pad.position.x.0),
+                    via.position.y.0.midpoint(pad.position.y.0),
+                );
+                (via_layer, actual, loc)
+            } else {
+                return;
+            };
+            if actual + CLEARANCE_EPS_NM < req {
+                item_violations.push((
+                    pi_u32,
+                    DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req.round() as i64,
+                            layer: report_layer,
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("pad({})", pad.name),
+                        },
+                        location: loc,
+                        message: format!(
+                            "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                            via.net,
+                            pad.name,
+                            actual / 1e6,
+                            req / 1e6,
+                            report_layer
+                        ),
+                    },
+                ));
             }
         });
         flush_sorted_violations(&mut item_violations, violations);

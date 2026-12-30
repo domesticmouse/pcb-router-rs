@@ -2,7 +2,7 @@ use pcb_core::distance::{
     point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
     segment_to_board_margin_nm, segment_to_keepout_distance_nm,
 };
-use pcb_core::{Board, NetId, Nm, Pad, Rect, RouteError, Segment};
+use pcb_core::{Board, NetId, Nm, Pad, Point, Rect, RouteError, Segment};
 
 use crate::grid::{
     GridEngine, GridGeom, STATIC_DIAG_BSLASH_BLOCKED, STATIC_DIAG_SLASH_BLOCKED,
@@ -41,6 +41,56 @@ fn pad_layer_indices(geom: GridGeom, board: &Board, pad: &Pad, out: &mut [u8; 25
     count
 }
 
+/// Partition stackup layer indices in `0..geom.nl` into flashed layers (`pad.layers.contains`)
+/// and — when `pad.drill.is_some()` — unflashed barrel layers (`!pad.layers.contains`).
+#[inline]
+fn pad_flashed_and_unflashed_layers(
+    geom: GridGeom,
+    board: &Board,
+    pad: &Pad,
+    flashed_out: &mut [u8; 256],
+    unflashed_out: &mut [u8; 256],
+) -> (usize, usize) {
+    let mut flashed_count = 0usize;
+    let mut unflashed_count = 0usize;
+    let has_drill = pad.drill.is_some();
+    for l in 0..geom.nl {
+        if pad.layers.contains(board.layers[l as usize].id) {
+            flashed_out[flashed_count] = l;
+            flashed_count += 1;
+        } else if has_drill {
+            unflashed_out[unflashed_count] = l;
+            unflashed_count += 1;
+        }
+    }
+    (flashed_count, unflashed_count)
+}
+
+#[inline]
+fn pad_flashed_bbox(pad: &Pad) -> Rect {
+    let bb = pad.bbox();
+    if let Some(drill) = pad.drill {
+        let dbb = Rect::from_center_size(pad.position, drill, drill);
+        Rect {
+            min: Point::new(bb.min.x.min(dbb.min.x), bb.min.y.min(dbb.min.y)),
+            max: Point::new(bb.max.x.max(dbb.max.x), bb.max.y.max(dbb.max.y)),
+        }
+    } else {
+        bb
+    }
+}
+
+#[inline]
+fn point_to_pad_flashed_distance_nm(pt: Point, pad: &Pad) -> f64 {
+    let d_shape = point_to_pad_distance_nm(pt, pad);
+    if let Some(drill) = pad.drill {
+        let d_drill = (pt.distance_nm(pad.position) - drill.half_f64()).max(0.0);
+        d_shape.min(d_drill)
+    } else {
+        d_shape
+    }
+}
+
 /// Deterministic base-rule pad cell visitor shared across initial stamping, active-net
 /// unstamping, and active-net restamping so all three visit the exact same cell set.
 fn visit_pad_base_cells(
@@ -56,23 +106,56 @@ fn visit_pad_base_cells(
     let base_req_t = base_half_t + clr;
     let base_req_v = half_v + clr;
 
-    let mut layer_indices = [0u8; 256];
-    let layer_count = pad_layer_indices(geom, board, pad, &mut layer_indices);
-    if layer_count == 0 {
+    let mut flashed_layers = [0u8; 256];
+    let mut unflashed_layers = [0u8; 256];
+    let (flashed_count, unflashed_count) = pad_flashed_and_unflashed_layers(
+        geom,
+        board,
+        pad,
+        &mut flashed_layers,
+        &mut unflashed_layers,
+    );
+    if flashed_count == 0 && unflashed_count == 0 {
         return Ok(());
     }
 
-    let (x0, x1, y0, y1) = geom.bbox_cell_range(pad.bbox(), base_req_v.max(base_req_t));
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let pt = geom.cell_point(x, y);
-            let d = point_to_pad_distance_nm(pt, pad);
-            let blocks_track = d < base_req_t;
-            let blocks_via = d < base_req_v;
-            if blocks_track || blocks_via {
-                for &l in &layer_indices[..layer_count] {
-                    let id = geom.idx(x, y, l);
-                    f(id, blocks_track, blocks_via)?;
+    let flashed = &flashed_layers[..flashed_count];
+    let unflashed = &unflashed_layers[..unflashed_count];
+    let max_req = base_req_v.max(base_req_t);
+    if !flashed.is_empty() {
+        let (x0, x1, y0, y1) = geom.bbox_cell_range(pad_flashed_bbox(pad), max_req);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let pt = geom.cell_point(x, y);
+                let d = point_to_pad_flashed_distance_nm(pt, pad);
+                let blocks_track = d < base_req_t;
+                let blocks_via = d < base_req_v;
+                if blocks_track || blocks_via {
+                    for &l in flashed {
+                        let id = geom.idx(x, y, l);
+                        f(id, blocks_track, blocks_via)?;
+                    }
+                }
+            }
+        }
+    }
+    if !unflashed.is_empty()
+        && let Some(drill) = pad.drill
+    {
+        let drill_r = drill.half_f64();
+        let (x0, x1, y0, y1) =
+            geom.bbox_cell_range(Rect::from_center_size(pad.position, drill, drill), max_req);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let pt = geom.cell_point(x, y);
+                let d = (pt.distance_nm(pad.position) - drill_r).max(0.0);
+                let blocks_track = d < base_req_t;
+                let blocks_via = d < base_req_v;
+                if blocks_track || blocks_via {
+                    for &l in unflashed {
+                        let id = geom.idx(x, y, l);
+                        f(id, blocks_track, blocks_via)?;
+                    }
                 }
             }
         }
@@ -298,7 +381,8 @@ impl PadObstacleGrid {
         let base_half_t = base_trace_w.half_f64();
         let active_half_t = active_trace_w.half_f64();
         let half_v = board.rules.via_diameter.half_f64();
-        let mut layer_indices = [0u8; 256];
+        let mut flashed_layers = [0u8; 256];
+        let mut unflashed_layers = [0u8; 256];
 
         if is_neckdown {
             // Neckdown override net: pad_occ_via stays unified (plus any additive outer via ring
@@ -309,8 +393,14 @@ impl PadObstacleGrid {
                 if pad.net == Some(net_id) {
                     continue;
                 }
-                let layer_count = pad_layer_indices(geom, board, pad, &mut layer_indices);
-                if layer_count == 0 {
+                let (flashed_count, unflashed_count) = pad_flashed_and_unflashed_layers(
+                    geom,
+                    board,
+                    pad,
+                    &mut flashed_layers,
+                    &mut unflashed_layers,
+                );
+                if flashed_count == 0 && unflashed_count == 0 {
                     continue;
                 }
 
@@ -330,23 +420,56 @@ impl PadObstacleGrid {
                 } else {
                     req_t
                 };
-                let (x0, x1, y0, y1) = geom.bbox_cell_range(pad.bbox(), max_req);
 
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let pt = geom.cell_point(x, y);
-                        let d = point_to_pad_distance_nm(pt, pad);
-                        let block_t = d < req_t;
-                        let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
-                        if block_t || ring_v {
-                            for &l in &layer_indices[..layer_count] {
-                                let id = geom.idx(x, y, l);
-                                if block_t {
-                                    track_mask[id] = true;
+                let flashed = &flashed_layers[..flashed_count];
+                let unflashed = &unflashed_layers[..unflashed_count];
+                if !flashed.is_empty() {
+                    let (x0, x1, y0, y1) = geom.bbox_cell_range(pad_flashed_bbox(pad), max_req);
+                    for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            let pt = geom.cell_point(x, y);
+                            let d = point_to_pad_flashed_distance_nm(pt, pad);
+                            let block_t = d < req_t;
+                            let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
+                            if block_t || ring_v {
+                                for &l in flashed {
+                                    let id = geom.idx(x, y, l);
+                                    if block_t {
+                                        track_mask[id] = true;
+                                    }
+                                    if ring_v {
+                                        inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                                        self.temp_override_via.push(id);
+                                    }
                                 }
-                                if ring_v {
-                                    inc_refcount(&mut self.pad_occ_via, id, "via")?;
-                                    self.temp_override_via.push(id);
+                            }
+                        }
+                    }
+                }
+                if !unflashed.is_empty()
+                    && let Some(drill) = pad.drill
+                {
+                    let drill_r = drill.half_f64();
+                    let (x0, x1, y0, y1) = geom.bbox_cell_range(
+                        Rect::from_center_size(pad.position, drill, drill),
+                        max_req,
+                    );
+                    for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            let pt = geom.cell_point(x, y);
+                            let d = (pt.distance_nm(pad.position) - drill_r).max(0.0);
+                            let block_t = d < req_t;
+                            let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
+                            if block_t || ring_v {
+                                for &l in unflashed {
+                                    let id = geom.idx(x, y, l);
+                                    if block_t {
+                                        track_mask[id] = true;
+                                    }
+                                    if ring_v {
+                                        inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                                        self.temp_override_via.push(id);
+                                    }
                                 }
                             }
                         }
@@ -381,8 +504,14 @@ impl PadObstacleGrid {
                 continue;
             }
 
-            let layer_count = pad_layer_indices(geom, board, pad, &mut layer_indices);
-            if layer_count == 0 {
+            let (flashed_count, unflashed_count) = pad_flashed_and_unflashed_layers(
+                geom,
+                board,
+                pad,
+                &mut flashed_layers,
+                &mut unflashed_layers,
+            );
+            if flashed_count == 0 && unflashed_count == 0 {
                 continue;
             }
 
@@ -392,24 +521,55 @@ impl PadObstacleGrid {
                 (false, true) => override_req_v,
                 (false, false) => unreachable!(),
             };
-            let (x0, x1, y0, y1) = geom.bbox_cell_range(pad.bbox(), max_req);
-
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let pt = geom.cell_point(x, y);
-                    let d = point_to_pad_distance_nm(pt, pad);
-                    let ring_t = need_track_ring && d >= base_req_t && d < override_req_t;
-                    let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
-                    if ring_t || ring_v {
-                        for &l in &layer_indices[..layer_count] {
-                            let id = geom.idx(x, y, l);
-                            if ring_t {
-                                inc_refcount(&mut self.pad_occ_track, id, "track")?;
-                                self.temp_override_track.push(id);
+            let flashed = &flashed_layers[..flashed_count];
+            let unflashed = &unflashed_layers[..unflashed_count];
+            if !flashed.is_empty() {
+                let (x0, x1, y0, y1) = geom.bbox_cell_range(pad_flashed_bbox(pad), max_req);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let pt = geom.cell_point(x, y);
+                        let d = point_to_pad_flashed_distance_nm(pt, pad);
+                        let ring_t = need_track_ring && d >= base_req_t && d < override_req_t;
+                        let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
+                        if ring_t || ring_v {
+                            for &l in flashed {
+                                let id = geom.idx(x, y, l);
+                                if ring_t {
+                                    inc_refcount(&mut self.pad_occ_track, id, "track")?;
+                                    self.temp_override_track.push(id);
+                                }
+                                if ring_v {
+                                    inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                                    self.temp_override_via.push(id);
+                                }
                             }
-                            if ring_v {
-                                inc_refcount(&mut self.pad_occ_via, id, "via")?;
-                                self.temp_override_via.push(id);
+                        }
+                    }
+                }
+            }
+            if !unflashed.is_empty()
+                && let Some(drill) = pad.drill
+            {
+                let drill_r = drill.half_f64();
+                let (x0, x1, y0, y1) = geom
+                    .bbox_cell_range(Rect::from_center_size(pad.position, drill, drill), max_req);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let pt = geom.cell_point(x, y);
+                        let d = (pt.distance_nm(pad.position) - drill_r).max(0.0);
+                        let ring_t = need_track_ring && d >= base_req_t && d < override_req_t;
+                        let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
+                        if ring_t || ring_v {
+                            for &l in unflashed {
+                                let id = geom.idx(x, y, l);
+                                if ring_t {
+                                    inc_refcount(&mut self.pad_occ_track, id, "track")?;
+                                    self.temp_override_track.push(id);
+                                }
+                                if ring_v {
+                                    inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                                    self.temp_override_via.push(id);
+                                }
                             }
                         }
                     }
@@ -813,13 +973,27 @@ mod tests {
                         {
                             vb = true;
                         }
-                        if !pad.layers.contains(layer_id) {
+                        let flashed = pad.layers.contains(layer_id);
+                        let d = if flashed {
+                            let d_shape = point_to_pad_distance_nm(pt, pad);
+                            if !board.rules.allow_via_in_pad
+                                && pad.is_smd()
+                                && d_shape < half_v + 1.0
+                            {
+                                vb = true;
+                            }
+                            if let Some(pad_drill) = pad.drill {
+                                let d_drill =
+                                    (pt.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0);
+                                d_shape.min(d_drill)
+                            } else {
+                                d_shape
+                            }
+                        } else if let Some(pad_drill) = pad.drill {
+                            (pt.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0)
+                        } else {
                             continue;
-                        }
-                        let d = point_to_pad_distance_nm(pt, pad);
-                        if !board.rules.allow_via_in_pad && pad.is_smd() && d < half_v + 1.0 {
-                            vb = true;
-                        }
+                        };
                         if pad.net != Some(net_id) {
                             let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
                             if d < active_half_t + clr {
@@ -1616,5 +1790,148 @@ mod tests {
         // sit at exact d == 0.1mm == half_t from KO_TRACK_BOUNDARY [8.1..8.5, 2.0..2.5] -> both CLEAR!
         assert!(!engine.is_static_diag_blocked(engine.idx(15, 4, 0), true));
         assert!(!engine.is_static_diag_blocked(engine.idx(15, 4, 0), false));
+    }
+
+    #[test]
+    fn pad_obstacle_grid_unflashed_barrel_and_drill_gt_shape_with_overrides() {
+        let mut b = Board::builder("unflashed_grid", Rect::from_mm(0.0, 0.0, 12.0, 8.0)).layers(4);
+        let n_norm = b.add_net("NORM");
+        let n_neck = b.add_net_with_rules("NECK", Some(Nm::from_um(120)), Some(Nm::from_um(400)));
+        let n_wide = b.add_net_with_rules("WIDE", Some(Nm::from_um(500)), Some(Nm::from_um(350)));
+        let n_obs = b.add_net("OBS");
+
+        // Partial-layer foreign THT pad: flashed on L0 & L3 only, shape=1.4mm, drill=0.8mm.
+        b.add_pad(
+            "F_PARTIAL",
+            Point::mm(4.0, 4.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n_obs),
+            Some(Nm::from_mm(0.8)),
+        );
+        // Flashed foreign THT pad with drill (1.0 mm) > shape (0.6 mm).
+        b.add_pad(
+            "F_DRILL_GT",
+            Point::mm(8.0, 4.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.6),
+            },
+            0,
+            LayerSet::All,
+            Some(n_obs),
+            Some(Nm::from_mm(1.0)),
+        );
+        // Unconnected layerless NPTH (flashed_count == 0, unflashed_count == 4).
+        b.add_pad(
+            "NPTH_EMPTY",
+            Point::mm(6.0, 6.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.8),
+            },
+            0,
+            LayerSet::Some(vec![]),
+            None,
+            Some(Nm::from_mm(0.8)),
+        );
+        let board = b.build();
+        let cfg = GridConfig::default();
+        let mut engine = GridEngine::new(&board, &cfg).unwrap();
+
+        for net_id in [n_norm, n_neck, n_wide, n_obs] {
+            let active_w = board.effective_trace_width(net_id);
+            let track_ov = engine
+                .pad_obstacles
+                .begin_net(engine.geom, &board, net_id)
+                .unwrap();
+            let (ref_t, ref_v) = brute_force_obstacle_masks(&board, engine.geom, net_id, &[]);
+            for id in 0..engine.geom.total_cells() {
+                let c = engine.cell_of(id);
+                let got_t = engine.is_track_cell_statically_blocked(c.x, c.y, c.l, id, active_w)
+                    || engine
+                        .pad_obstacles
+                        .is_track_blocked(id, track_ov.as_deref());
+                let got_v =
+                    engine.is_static_via_blocked(id) || engine.pad_obstacles.is_via_blocked(id);
+                assert_eq!(got_t, ref_t[id], "track mismatch net={net_id} at {c:?}");
+                assert_eq!(got_v, ref_v[id], "via mismatch net={net_id} at {c:?}");
+            }
+            engine.pad_obstacles.end_net(engine.geom, &board, net_id);
+        }
+    }
+
+    #[test]
+    fn pad_obstacle_grid_exact_boundary_equality_flashed_and_unflashed() {
+        // Choose exact pitch=0.25mm-aligned dimensions so grid cells land on exact
+        // `d == base_req_t`, `d == base_req_v`, `d == req_t`, and `d == override_req_v`:
+        // - base: trace_width=0.20mm (half=0.10), via_diameter=0.70mm (half=0.35), clr=0.15mm
+        //   => base_req_t = 0.25mm, base_req_v = 0.50mm
+        // - neck_hi: trace_width=0.10mm (half=0.05), clr=0.45mm
+        //   => req_t = 0.50mm, override_req_v = 0.80mm — use clr=0.40mm => override_req_v=0.75mm,
+        //   and neck_eq: trace_width=0.10mm (half=0.05), clr=0.20mm => req_t=0.25mm
+        let mut b = Board::builder("exact_pad_bounds", Rect::from_mm(0.0, 0.0, 10.0, 8.0))
+            .layers(4)
+            .rules(pcb_core::DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                via_diameter: Nm::from_um(700),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n_norm = b.add_net("NORM");
+        let n_neck_eq =
+            b.add_net_with_rules("NECK_EQ", Some(Nm::from_um(100)), Some(Nm::from_um(200)));
+        let n_neck_hi =
+            b.add_net_with_rules("NECK_HI", Some(Nm::from_um(100)), Some(Nm::from_um(400)));
+        let n_obs = b.add_net("OBS");
+
+        // Partial-layer THT at (5.0, 4.0) with shape Circle(1.50mm, r=0.75mm) and drill 1.00mm (r=0.50mm).
+        // Flashed L0/L3:
+        //   - d == 0.25mm at x = 6.00mm (r=0.75 + 0.25 = 1.00mm) -> exact base_req_t & neck_eq req_t!
+        //   - d == 0.50mm at x = 6.25mm (r=0.75 + 0.50 = 1.25mm) -> exact base_req_v!
+        // Unflashed L1/L2:
+        //   - d == 0.25mm at x = 5.75mm (r=0.50 + 0.25 = 0.75mm) -> exact base_req_t & neck_eq req_t!
+        //   - d == 0.50mm at x = 6.00mm (r=0.50 + 0.50 = 1.00mm) -> exact base_req_v!
+        //   - d == 0.75mm at x = 6.25mm (r=0.50 + 0.75 = 1.25mm) -> exact neck_hi override_req_v!
+        b.add_pad(
+            "THT_EXACT",
+            Point::mm(5.0, 4.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.50),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n_obs),
+            Some(Nm::from_mm(1.00)),
+        );
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_um(250),
+            ..Default::default()
+        };
+        let mut engine = GridEngine::new(&board, &cfg).unwrap();
+
+        for net_id in [n_norm, n_neck_eq, n_neck_hi] {
+            let active_w = board.effective_trace_width(net_id);
+            let track_ov = engine
+                .pad_obstacles
+                .begin_net(engine.geom, &board, net_id)
+                .unwrap();
+            let (ref_t, ref_v) = brute_force_obstacle_masks(&board, engine.geom, net_id, &[]);
+            for id in 0..engine.geom.total_cells() {
+                let c = engine.cell_of(id);
+                let got_t = engine.is_track_cell_statically_blocked(c.x, c.y, c.l, id, active_w)
+                    || engine
+                        .pad_obstacles
+                        .is_track_blocked(id, track_ov.as_deref());
+                let got_v =
+                    engine.is_static_via_blocked(id) || engine.pad_obstacles.is_via_blocked(id);
+                assert_eq!(got_t, ref_t[id], "track boundary net={net_id} at {c:?}");
+                assert_eq!(got_v, ref_v[id], "via boundary net={net_id} at {c:?}");
+            }
+            engine.pad_obstacles.end_net(engine.geom, &board, net_id);
+        }
     }
 }

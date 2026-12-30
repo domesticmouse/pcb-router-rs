@@ -10,7 +10,7 @@ mod zones;
 
 use rustc_hash::FxHashSet;
 
-use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
+use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon, IndexedPolygon};
 use pcb_core::{Board, FilledZoneKind, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
 
 pub use crate::connectivity::classify_stitching_vias;
@@ -41,6 +41,8 @@ pub(crate) struct DrcContext<'a> {
     pub(crate) via_bboxes: Vec<Rect>,
     pub(crate) keepout_trees: Vec<AabbTree>,
     pub(crate) keepout_tree_all: AabbTree,
+    pub(crate) outline_indexed: Option<IndexedPolygon<'a>>,
+    pub(crate) cutout_indexed: Vec<IndexedPolygon<'a>>,
 }
 
 /// Per-layer spatial indices built during track/via/pad checks and reused by filled-zone checks.
@@ -130,7 +132,7 @@ pub enum ViolationKind {
         /// Explanation of the violated via rule.
         reason: String,
     },
-    /// Mechanical **Drill Overlap** between two drilled barrels with intersecting vertical spans.
+    /// Mechanical **Drill Overlap** between two same-net drilled barrels with intersecting vertical spans.
     DrillOverlap {
         /// Label identifying the first drilled feature.
         item_a: String,
@@ -413,6 +415,19 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         .collect();
     let keepout_tree_all = AabbTree::build(keepout_entries_all);
 
+    let needs_board_margin_index =
+        !solution.tracks.is_empty() || !solution.vias.is_empty() || !solution.zones.is_empty();
+    let outline_indexed = if needs_board_margin_index {
+        board.outline_polygon.as_ref().map(IndexedPolygon::new)
+    } else {
+        None
+    };
+    let cutout_indexed = if needs_board_margin_index {
+        board.cutouts.iter().map(IndexedPolygon::new).collect()
+    } else {
+        Vec::new()
+    };
+
     let ctx = DrcContext {
         board,
         solution,
@@ -424,6 +439,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         via_bboxes,
         keepout_trees,
         keepout_tree_all,
+        outline_indexed,
+        cutout_indexed,
     };
 
     let feature_trees = checks::check_tracks_vias_and_pads(&ctx, &mut violations);

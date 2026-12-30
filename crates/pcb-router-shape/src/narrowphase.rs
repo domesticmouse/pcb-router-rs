@@ -272,7 +272,8 @@ pub fn check_segment_static_counted(
         .saturating_add(1);
     let q_clr = expand_rect_saturating(sbb, clr_expand);
 
-    // 3. Foreign & unconnected pads (SMD, THT, NPTH) on layer_idx.
+    // 3. Foreign & unconnected pads (SMD, THT, NPTH) and unflashed drill barrels on layer_idx.
+    let layer_id = board.layers[li].id;
     let pad_tree = &static_idx.pad_trees()[li];
     if !pad_tree.is_empty() {
         counters.aabb_queries += 1;
@@ -285,7 +286,22 @@ pub fn check_segment_static_counted(
             }
             counters.dist_calls += 1;
             let req = static_idx.effective_clearance_nm(Some(net), pad.net) as f64;
-            let actual = segment_to_pad_distance_nm(seg, pad) - half_w;
+            let actual = if pad.layers.contains(layer_id) {
+                let shape_d = segment_to_pad_distance_nm(seg, pad);
+                let dist = if let Some(drill) = pad.drill {
+                    let drill_d = (point_to_segment_distance_nm(pad.position, seg)
+                        - drill.half_f64())
+                    .max(0.0);
+                    shape_d.min(drill_d)
+                } else {
+                    shape_d
+                };
+                dist - half_w
+            } else if let Some(drill) = pad.drill {
+                point_to_segment_distance_nm(pad.position, seg) - drill.half_f64() - half_w
+            } else {
+                return ControlFlow::Continue(());
+            };
             if actual < req {
                 blocked = Some(StaticBlocker::Pad(pi));
                 return ControlFlow::Break(());
@@ -502,8 +518,10 @@ pub fn check_via_static_counted(
         .saturating_add(1);
     let q_clr = expand_rect_saturating(pos_rect, clr_expand);
 
-    // 4. Pads on each spanned layer: foreign/unconnected clearance + same-net SMD via-in-pad.
+    // 4. Pads on each spanned layer: foreign/unconnected clearance (flashed shape ∪ drill
+    //    and unflashed drilled barrels) + same-net SMD via-in-pad.
     for li in (lo as usize)..=(hi as usize) {
+        let layer_id = board.layers[li].id;
         let pad_tree = &static_idx.pad_trees()[li];
         if pad_tree.is_empty() {
             continue;
@@ -525,7 +543,20 @@ pub fn check_via_static_counted(
             }
             counters.dist_calls += 1;
             let req = static_idx.effective_clearance_nm(Some(net), pad.net) as f64;
-            let actual = point_to_pad_distance_nm(pos, pad) - via_radius;
+            let actual = if pad.layers.contains(layer_id) {
+                let shape_d = point_to_pad_distance_nm(pos, pad);
+                let dist = if let Some(drill) = pad.drill {
+                    let drill_d = (pos.distance_nm(pad.position) - drill.half_f64()).max(0.0);
+                    shape_d.min(drill_d)
+                } else {
+                    shape_d
+                };
+                dist - via_radius
+            } else if let Some(drill) = pad.drill {
+                pos.distance_nm(pad.position) - drill.half_f64() - via_radius
+            } else {
+                return ControlFlow::Continue(());
+            };
             if actual < req {
                 blocked = Some(StaticBlocker::Pad(pi));
                 return ControlFlow::Break(());
@@ -678,13 +709,30 @@ pub fn is_via_statically_legal(
 /// Returns `true` if `pos` is the exact center of a same-net **Through-Hole Pad (THT)**,
 /// which provides a free inter-layer transition without synthesizing a via (ADR-0015 / #170).
 pub fn has_same_net_tht_pad(static_idx: &StaticIndex<'_>, pos: Point, net: NetId) -> bool {
+    has_same_net_tht_pad_covering_layers(static_idx, pos, net, &[])
+}
+
+/// Returns `true` if `pos` is the exact center of a same-net **Through-Hole Pad (THT)**
+/// whose flashed `pad.layers` cover every stackup layer index in `layer_indices`.
+pub fn has_same_net_tht_pad_covering_layers(
+    static_idx: &StaticIndex<'_>,
+    pos: Point,
+    net: NetId,
+    layer_indices: &[u8],
+) -> bool {
     let board = static_idx.board();
     let mut found = false;
     let _ = static_idx
         .drill_tree()
         .query_while(Rect::new(pos, pos), |pi_u32| {
             let pad = &board.pads[pi_u32 as usize];
-            if pad.net == Some(net) && pad.drill.is_some() && pad.position == pos {
+            if pad.net == Some(net)
+                && pad.drill.is_some()
+                && pad.position == pos
+                && layer_indices
+                    .iter()
+                    .all(|&li| pad.layers.contains(board.layers[li as usize].id))
+            {
                 found = true;
                 return ControlFlow::Break(());
             }
@@ -2430,5 +2478,170 @@ mod tests {
             check_via_static(&idx, Point::mm(5.0, 16.1), Nm::ZERO, Nm::ZERO, 0, 0, n1),
             Err(StaticBlocker::LockedZone(0))
         );
+    }
+
+    #[test]
+    fn unflashed_tht_barrel_and_drill_gt_shape_clearance_and_covering_layers() {
+        let mut b = Board::builder("shape_unflashed_tht", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .layers(4)
+            .rules(test_rules());
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+
+        // Pad 0: Foreign partial-layer THT (flashed on L0 & L3 only, shape=1.4mm, drill=0.8mm).
+        b.add_pad(
+            "F_PARTIAL",
+            Point::mm(10.0, 10.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n2),
+            Some(Nm::from_mm(0.8)),
+        );
+        // Pad 1: Foreign flashed THT with drill (0.8mm) > shape (0.6mm).
+        b.add_pad(
+            "F_DRILL_GT",
+            Point::mm(20.0, 10.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(0.6),
+            },
+            0,
+            LayerSet::All,
+            Some(n2),
+            Some(Nm::from_mm(0.8)),
+        );
+        // Pad 2: Same-net partial-layer THT (flashed on L0 & L3 only).
+        b.add_pad(
+            "S_PARTIAL",
+            Point::mm(5.0, 5.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n1),
+            Some(Nm::from_mm(0.6)),
+        );
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+
+        // 1. Track on unflashed L1 vs F_PARTIAL (drill r=0.4, half_w=0.1, clr=0.2 -> boundary 0.70mm):
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(8.0, 10.699), Point::mm(12.0, 10.699)),
+                Nm::from_um(200),
+                1,
+                n1,
+            ),
+            Err(StaticBlocker::Pad(0))
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(8.0, 10.700), Point::mm(12.0, 10.700)),
+                Nm::from_um(200),
+                1,
+                n1,
+            ),
+            Ok(())
+        );
+
+        // 2. Track on flashed L0 vs F_DRILL_GT (shape r=0.3 -> clr 0.60mm; drill r=0.4 -> clr 0.70mm):
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(18.0, 10.650), Point::mm(22.0, 10.650)),
+                Nm::from_um(200),
+                0,
+                n1,
+            ),
+            Err(StaticBlocker::Pad(1))
+        );
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(18.0, 10.700), Point::mm(22.0, 10.700)),
+                Nm::from_um(200),
+                0,
+                n1,
+            ),
+            Ok(())
+        );
+
+        // 3. Buried via on L1..=L2 vs F_PARTIAL: outside drill overlap (0.4 + 0.15 = 0.55 mm)
+        //    yet inside copper-to-barrel clearance (0.4 + 0.3 + 0.2 = 0.90 mm) -> Pad(0)!
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(10.70, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                1,
+                2,
+                n1,
+            ),
+            Err(StaticBlocker::Pad(0))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(10.90, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                1,
+                2,
+                n1,
+            ),
+            Ok(())
+        );
+
+        // 4. Via on flashed L0 vs F_DRILL_GT (shape clr 0.80mm vs drill clr 0.90mm):
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(20.85, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1,
+            ),
+            Err(StaticBlocker::Pad(1))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(20.90, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                0,
+                n1,
+            ),
+            Ok(())
+        );
+
+        // 5. has_same_net_tht_pad_covering_layers checks flashed coverage of all requested layers:
+        assert!(has_same_net_tht_pad_covering_layers(
+            &idx,
+            Point::mm(5.0, 5.0),
+            n1,
+            &[0, 3],
+        ));
+        assert!(!has_same_net_tht_pad_covering_layers(
+            &idx,
+            Point::mm(5.0, 5.0),
+            n1,
+            &[0, 1],
+        ));
+        assert!(!has_same_net_tht_pad_covering_layers(
+            &idx,
+            Point::mm(10.0, 10.0),
+            n1,
+            &[0, 3],
+        ));
     }
 }

@@ -896,13 +896,20 @@ pub fn run_hybrid_c2_astar_with_trunks<H: DynamicCostHook>(
                             params,
                         );
                         let mkey = (mid.x.0, mid.y.0, cur.layer_idx);
+                        let has_tht_transition_at_mid = tht_covers_layer_pair(
+                            board,
+                            &tht_layers,
+                            mid,
+                            cur.layer_idx,
+                            t.layer_idx,
+                        );
                         let allow_mid = allow_cross_layer_dogleg_mid(
                             targets.len(),
                             local_pops,
                             cur.dir,
                             cur.pos,
                             params.local_steiner_pitch_nm,
-                            tht_layers.contains_key(&(mid.x.0, mid.y.0))
+                            has_tht_transition_at_mid
                                 || check_via_static_counted(
                                     static_idx,
                                     mid,
@@ -1461,7 +1468,17 @@ pub fn run_hybrid_c2_astar_with_trunks<H: DynamicCostHook>(
     for pair in chain.windows(2) {
         let (p0, l0) = pair[0];
         let (_, l1) = pair[1];
-        if l0 != l1 && !tht_layers.contains_key(&(p0.x.0, p0.y.0)) {
+        if l0 != l1
+            && !should_suppress_via_at_tht(
+                board,
+                &tht_layers,
+                trunk_targets,
+                routable_layers,
+                p0,
+                l0,
+                l1,
+            )
+        {
             vias.push(p0);
         }
     }
@@ -1472,6 +1489,43 @@ pub fn run_hybrid_c2_astar_with_trunks<H: DynamicCostHook>(
         target_tag,
         vias,
         total_cost_nm,
+    })
+}
+
+#[inline]
+fn tht_covers_layer_pair(
+    board: &pcb_core::Board,
+    tht_layers: &FxHashMap<(i64, i64), LayerSet>,
+    pos: Point,
+    from_layer: u8,
+    to_layer: u8,
+) -> bool {
+    let from_id = board.layers[from_layer as usize].id;
+    let to_id = board.layers[to_layer as usize].id;
+    tht_layers
+        .get(&(pos.x.0, pos.y.0))
+        .is_some_and(|ls| ls.contains(from_id) && ls.contains(to_id))
+}
+
+#[inline]
+fn should_suppress_via_at_tht(
+    board: &pcb_core::Board,
+    tht_layers: &FxHashMap<(i64, i64), LayerSet>,
+    trunk_targets: &[TrunkTarget<'_>],
+    routable_layers: &[u8],
+    pos: Point,
+    from_layer: u8,
+    to_layer: u8,
+) -> bool {
+    tht_layers.get(&(pos.x.0, pos.y.0)).is_some_and(|ls| {
+        let id0 = board.layers[from_layer as usize].id;
+        let id1 = board.layers[to_layer as usize].id;
+        ls.contains(id0)
+            && (ls.contains(id1)
+                || trunk_targets.iter().any(|tr| {
+                    is_cross_layer_non_routable_trunk(tr, from_layer, pos, routable_layers)
+                        && tr.layer_idx == to_layer
+                }))
     })
 }
 
@@ -1711,9 +1765,13 @@ fn push_static_blocker_walkaround(
     match blocker {
         StaticBlocker::Pad(pi) => {
             let pad = &board.pads[pi];
-            let clr = board.effective_clearance(Some(net), pad.net).0;
-            let env = OctEnvelope::from_pad(pad, Nm(half_w_ceil.saturating_add(clr)));
-            push_envelope_walkaround(&env, layer_idx, seen, out);
+            let clr = static_idx.effective_clearance_nm(Some(net), pad.net);
+            let layer_id = board.layers[layer_idx as usize].id;
+            if let Some(env) =
+                OctEnvelope::from_pad_on_layer(pad, layer_id, Nm(half_w_ceil.saturating_add(clr)))
+            {
+                push_envelope_walkaround(&env, layer_idx, seen, out);
+            }
         }
         StaticBlocker::Keepout(ki) => {
             let ko = &board.keepouts[ki];
@@ -4163,5 +4221,268 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p_k.vias.len(), 1);
+    }
+
+    #[test]
+    fn partial_layer_tht_walkaround_via_suppression_and_plane_trunk_retention() {
+        // 4-layer board: L0(Signal), L1(Power), L2(Signal), L3(Signal)
+        let mut b = Board::builder("shape_tht_astar", Rect::from_mm(0.0, 0.0, 24.0, 14.0))
+            .custom_layers(vec![
+                pcb_core::Layer::with_role(LayerId(0), "F.Cu", pcb_core::LayerRole::Signal),
+                pcb_core::Layer::with_role(LayerId(1), "In1.Cu", pcb_core::LayerRole::Power),
+                pcb_core::Layer::with_role(LayerId(2), "In2.Cu", pcb_core::LayerRole::Signal),
+                pcb_core::Layer::with_role(LayerId(3), "B.Cu", pcb_core::LayerRole::Signal),
+            ])
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(200),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+
+        // Same-net partial-layer THT pad on N1 flashed on L0 & L3 only (unflashed on L1 & L2).
+        b.add_pad(
+            "SELF_THT",
+            Point::mm(8.0, 7.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n1),
+            Some(Nm::from_mm(0.6)),
+        );
+        // Foreign partial-layer THT pad on N2 flashed on L0 & L3 only (shape=2.0mm, drill=0.8mm)
+        // placed at (14.0, 7.0) right on an In2.Cu (L2) path!
+        b.add_pad(
+            "FOREIGN_THT",
+            Point::mm(14.0, 7.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(2.0),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n2),
+            Some(Nm::from_mm(0.8)),
+        );
+        let board = b.build();
+        let si = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let rails = EscapeRails::build(&board);
+        let mut scratch = AstarScratch::new();
+        let mut dyn_grid = CoarseBinGrid::new(board.outline, 4, DEFAULT_BIN_SIZE_NM);
+        let params = default_params();
+
+        // 1. Walkaround of FOREIGN_THT on unflashed L2 uses barrel envelope (r=0.4mm + 0.1 + 0.2 = 0.7mm),
+        //    succeeds, and never violates narrowphase!
+        let mut hook = StrictDynamicEvaluator::new(&si, &mut dyn_grid);
+        let mut c1 = AstarCounters::default();
+        let p_walk = run_hybrid_c2_astar_with_trunks(
+            &si,
+            &rails,
+            &mut scratch,
+            &mut hook,
+            n1,
+            Nm::from_um(200),
+            &[0, 2, 3],
+            &[false, true, false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(11.0, 7.0),
+                layer_idx: 2,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(17.0, 7.0),
+                layer_idx: 2,
+                tag: 1,
+            }],
+            &[],
+            &params,
+            &mut c1,
+        )
+        .expect("must walk around foreign unflashed THT barrel on L2");
+        assert!(p_walk.vias.is_empty());
+        for w in p_walk.chain.windows(2) {
+            if w[0].1 == w[1].1 {
+                assert!(
+                    crate::check_segment_static(
+                        &si,
+                        Segment::new(w[0].0, w[1].0),
+                        Nm::from_um(200),
+                        w[0].1,
+                        n1
+                    )
+                    .is_ok(),
+                    "walkaround segment must clear barrel: {w:?}"
+                );
+            }
+        }
+
+        // 2. Same-net SELF_THT ([L0, L3]): L0 -> L3 transition at SELF_THT is free (0 vias),
+        //    whereas L0 -> L2 MUST synthesize a real via (not at SELF_THT)!
+        let mut c2 = AstarCounters::default();
+        let p_l0_l3 = run_hybrid_c2_astar_with_trunks(
+            &si,
+            &rails,
+            &mut scratch,
+            &mut hook,
+            n1,
+            Nm::from_um(200),
+            &[0, 2, 3],
+            &[false, true, false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(8.0, 7.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(8.0, 10.0),
+                layer_idx: 3,
+                tag: 1,
+            }],
+            &[],
+            &params,
+            &mut c2,
+        )
+        .expect("L0 -> L3 through SELF_THT");
+        assert!(
+            p_l0_l3.vias.is_empty(),
+            "flashed L0 -> L3 through SELF_THT must emit 0 vias: {:?}",
+            p_l0_l3
+        );
+
+        let mut c3 = AstarCounters::default();
+        let p_l0_l2 = run_hybrid_c2_astar_with_trunks(
+            &si,
+            &rails,
+            &mut scratch,
+            &mut hook,
+            n1,
+            Nm::from_um(200),
+            &[0, 2, 3],
+            &[false, true, false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(6.0, 7.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: Point::mm(8.0, 10.0),
+                layer_idx: 2,
+                tag: 1,
+            }],
+            &[],
+            &params,
+            &mut c3,
+        )
+        .expect("L0 -> L2 must route around SELF_THT via real via");
+        assert_eq!(
+            p_l0_l2.vias.len(),
+            1,
+            "unflashed L2 cannot transition freely through SELF_THT: {:?}",
+            p_l0_l2
+        );
+        assert_ne!(
+            p_l0_l2.vias[0],
+            Point::mm(8.0, 7.0),
+            "synthesized via must not collide with SELF_THT barrel"
+        );
+
+        // 3. Cross-layer PlaneTrunk transition on non-routable Power layer L1 (unflashed on SELF_THT)
+        //    is RETAINED: routing from L0 into SELF_THT transitions freely into L1 trunk with 0 vias!
+        let trunk_fp =
+            pcb_core::FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(4.0, 4.0, 12.0, 10.0)));
+        let trunk_ips = [pcb_core::spatial::IndexedFilledPolygon::new(&trunk_fp)];
+        let trunk_target = TrunkTarget {
+            layer_idx: 1,
+            polys: &trunk_ips,
+            bbox: Rect::from_mm(4.0, 4.0, 12.0, 10.0),
+            allow_same_layer_entry: false,
+        };
+        let mut c4 = AstarCounters::default();
+        let p_trunk = run_hybrid_c2_astar_with_trunks(
+            &si,
+            &rails,
+            &mut scratch,
+            &mut hook,
+            n1,
+            Nm::from_um(200),
+            &[0, 2, 3],
+            &[false, true, false, false],
+            &[AstarEndpoint {
+                pos: Point::mm(8.0, 7.0),
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[],
+            &[trunk_target],
+            &params,
+            &mut c4,
+        )
+        .expect("flashed L0 -> unflashed Power PlaneTrunk L1 via SELF_THT barrel");
+        assert!(
+            p_trunk.vias.is_empty(),
+            "cross-layer PlaneTrunk transition via SELF_THT must suppress via: {:?}",
+            p_trunk
+        );
+        assert_eq!(p_trunk.chain.last().unwrap().1, 1);
+
+        // 4. Direct truth-table verification of tht_covers_layer_pair & should_suppress_via_at_tht
+        //    so unflashed source/target layers and mismatched trunk layers never suppress vias.
+        let mut tht_map: FxHashMap<(i64, i64), LayerSet> = FxHashMap::default();
+        tht_map.insert(
+            (8_000_000, 7_000_000),
+            LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        );
+        let p_tht = Point::mm(8.0, 7.0);
+        let routable = [0u8, 2u8, 3u8];
+        // tht_covers_layer_pair requires BOTH layers flashed:
+        assert!(tht_covers_layer_pair(&board, &tht_map, p_tht, 0, 3));
+        assert!(!tht_covers_layer_pair(&board, &tht_map, p_tht, 0, 2));
+        assert!(!tht_covers_layer_pair(&board, &tht_map, p_tht, 2, 0));
+        // should_suppress_via_at_tht:
+        let trunk_l1 = TrunkTarget {
+            layer_idx: 1,
+            polys: &trunk_ips,
+            bbox: Rect::from_mm(4.0, 4.0, 12.0, 10.0),
+            allow_same_layer_entry: false,
+        };
+        assert!(should_suppress_via_at_tht(
+            &board,
+            &tht_map,
+            &[trunk_l1],
+            &routable,
+            p_tht,
+            0,
+            1
+        ));
+        // Unflashed from_layer (L2) -> flashed to_layer (L0) must NOT suppress via:
+        assert!(!should_suppress_via_at_tht(
+            &board,
+            &tht_map,
+            &[],
+            &routable,
+            p_tht,
+            2,
+            0
+        ));
+        // Flashed from_layer (L0) -> unflashed to_layer (L2) when trunk is on L1 (not L2) must NOT suppress:
+        let trunk_l1_b = TrunkTarget {
+            layer_idx: 1,
+            polys: &trunk_ips,
+            bbox: Rect::from_mm(4.0, 4.0, 12.0, 10.0),
+            allow_same_layer_entry: false,
+        };
+        assert!(!should_suppress_via_at_tht(
+            &board,
+            &tht_map,
+            &[trunk_l1_b],
+            &routable,
+            p_tht,
+            0,
+            2
+        ));
     }
 }
