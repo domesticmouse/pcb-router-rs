@@ -9,7 +9,7 @@ use pcb_core::{DebugLayer, DebugPrimitive, NetId, Nm, Point, Rect, Segment};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::astar::{DynamicCostHook, DynamicEval};
-use crate::pour_penalties::PourPenalties;
+use crate::pour_penalties::{PourCrossScratch, PourPenalties};
 use crate::spatial::{CoarseBinGrid, DynTrackId, DynViaId, DynamicSpatialIndex, StaticIndex};
 
 /// Sparse spatial history cell pitch (`0.5 mm` = `500_000 nm`, ADR-0015 / #176).
@@ -345,6 +345,7 @@ pub struct PathFinderDynamicEvaluator<'a> {
     dyn_idx: &'a mut CoarseBinGrid,
     history: &'a SparseHistoryMap,
     pour_penalties: Option<&'a PourPenalties<'a>>,
+    pour_scratch: PourCrossScratch,
     iteration: u32,
     /// Number of dynamic broadphase candidates inspected.
     pub dyn_candidates: u64,
@@ -377,6 +378,7 @@ impl<'a> PathFinderDynamicEvaluator<'a> {
             dyn_idx,
             history,
             pour_penalties,
+            pour_scratch: PourCrossScratch::new(),
             iteration: iteration.max(1),
             dyn_candidates: 0,
             dist_calls: 0,
@@ -390,7 +392,12 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
             .history
             .segment_history_cost(self.dyn_idx, layer_idx, seg);
         if let Some(pp) = self.pour_penalties {
-            extra_cost = extra_cost.saturating_add(pp.pour_cross_penalty_nm(seg, layer_idx, net));
+            extra_cost = extra_cost.saturating_add(pp.pour_cross_penalty_nm_with_scratch(
+                seg,
+                layer_idx,
+                net,
+                &mut self.pour_scratch,
+            ));
         }
 
         if self.dyn_idx.live_track_count() == 0 && self.dyn_idx.live_via_count() == 0 {
@@ -624,7 +631,6 @@ pub fn detect_dynamic_conflicts(
     live_track_ids: &[DynTrackId],
     live_via_ids: &[DynViaId],
 ) -> (ConflictReport, u64, u64) {
-    let board = static_idx.board();
     let max_clr = static_idx.max_board_clearance_nm();
     let max_track_hw = dyn_idx.max_track_half_w_nm();
     let max_via_r = dyn_idx.max_via_radius_nm();
@@ -652,7 +658,7 @@ pub fn detect_dynamic_conflicts(
                 return;
             }
             dcalls += 1;
-            let clr = board.effective_clearance(Some(t1.net), Some(t2.net)).0;
+            let clr = static_idx.effective_clearance_nm(Some(t1.net), Some(t2.net));
             let actual =
                 segment_to_segment_distance_nm(t1.seg, t2.seg) - t1_hw_f - t2.width.half_f64();
             if actual < clr as f64 {
@@ -689,7 +695,7 @@ pub fn detect_dynamic_conflicts(
                     return;
                 }
                 vdcalls += 1;
-                let clr = board.effective_clearance(Some(t1.net), Some(v.net)).0;
+                let clr = static_idx.effective_clearance_nm(Some(t1.net), Some(v.net));
                 let actual =
                     point_to_segment_distance_nm(v.pos, t1.seg) - t1_hw_f - v.diameter.half_f64();
                 if actual < clr as f64 {
@@ -736,7 +742,7 @@ pub fn detect_dynamic_conflicts(
             let center_dist = v1.pos.distance_nm(v2.pos);
             let drill_overlap = center_dist < v1_drill_r + v2.drill.half_f64();
             let clr = if v1.net != v2.net {
-                board.effective_clearance(Some(v1.net), Some(v2.net)).0
+                static_idx.effective_clearance_nm(Some(v1.net), Some(v2.net))
             } else {
                 0
             };

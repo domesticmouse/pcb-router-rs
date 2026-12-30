@@ -40,6 +40,26 @@ pub const DEFAULT_ANTIPAD_WEB_COST_NM: i64 = 375_000;
 /// Tolerance for deduplicating parametric intersection splits along `t in [0, 1]`.
 const PARAM_EPS: f64 = 1e-9;
 
+/// Reusable scratch buffers for allocation-free continuous pour-crossing evaluation.
+///
+/// Reusing a single `PourCrossScratch` across [`PourPenalties::pour_cross_penalty_nm_with_scratch`]
+/// calls eliminates per-segment `Vec` allocations for claimed intervals, parametric split points,
+/// and polygon-clipped segment intervals.
+#[derive(Clone, Debug, Default)]
+pub struct PourCrossScratch {
+    claimed: Vec<(f64, f64)>,
+    ts: Vec<f64>,
+    seg_intervals: Vec<(f64, f64)>,
+}
+
+impl PourCrossScratch {
+    /// Create an empty reusable scratch buffer (allocates `0` bytes until first use).
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 struct PourCrossZone<'a> {
     net: NetId,
     penalized: bool,
@@ -253,7 +273,23 @@ impl<'a> PourPenalties<'a> {
 
     /// Exact continuous pour-crossing penalty in nm-equivalent cost for candidate segment `seg`
     /// on `layer_idx` belonging to `active_net`.
+    ///
+    /// For allocation-free hot loops, prefer [`Self::pour_cross_penalty_nm_with_scratch`].
     pub fn pour_cross_penalty_nm(&self, seg: Segment, layer_idx: u8, active_net: NetId) -> u64 {
+        let mut scratch = PourCrossScratch::new();
+        self.pour_cross_penalty_nm_with_scratch(seg, layer_idx, active_net, &mut scratch)
+    }
+
+    /// Exact continuous pour-crossing penalty in nm-equivalent cost for candidate segment `seg`
+    /// on `layer_idx` belonging to `active_net`, reusing caller-owned `scratch` buffers to avoid
+    /// per-segment heap allocations.
+    pub fn pour_cross_penalty_nm_with_scratch(
+        &self,
+        seg: Segment,
+        layer_idx: u8,
+        active_net: NetId,
+        scratch: &mut PourCrossScratch,
+    ) -> u64 {
         let Some(zones) = self.cross_layers.get(layer_idx as usize) else {
             return 0;
         };
@@ -266,26 +302,31 @@ impl<'a> PourPenalties<'a> {
         }
         let seg_bbox = seg.bbox();
 
-        let mut claimed: Vec<(f64, f64)> = Vec::new();
+        scratch.claimed.clear();
         let mut penalized_t = 0.0f64;
 
         for zone in zones {
-            if is_full_interval(&claimed) {
+            if is_full_interval(&scratch.claimed) {
                 break;
             }
             if !zone.bbox.intersects(seg_bbox) {
                 continue;
             }
-            let seg_intervals = clip_segment_to_polygon(seg, &zone.poly);
-            if seg_intervals.is_empty() {
+            clip_segment_to_polygon_into(
+                seg,
+                &zone.poly,
+                &mut scratch.ts,
+                &mut scratch.seg_intervals,
+            );
+            if scratch.seg_intervals.is_empty() {
                 continue;
             }
             let charges_penalty = zone.penalized && zone.net != active_net;
-            for (a, b) in seg_intervals {
+            for &(a, b) in &scratch.seg_intervals {
                 if charges_penalty {
-                    penalized_t += uncovered_length(a, b, &claimed);
+                    penalized_t += uncovered_length(a, b, &scratch.claimed);
                 }
-                union_interval(&mut claimed, a, b);
+                union_interval(&mut scratch.claimed, a, b);
             }
         }
 
@@ -337,8 +378,9 @@ impl<'a> PourPenalties<'a> {
             let layer_id = board.layers[plane.layer_idx as usize].id;
             let eff_clr_cand = zone
                 .clearance
-                .max(board.effective_clearance(Some(zone.net), Some(active_net)))
-                .0 as f64;
+                .0
+                .max(static_idx.effective_clearance_nm(Some(zone.net), Some(active_net)))
+                as f64;
             let r_antipad_cand = half_cand + eff_clr_cand;
             let min_thick = zone.min_thickness.0 as f64;
             let max_clr = max_board_clr.max(plane.max_zone_clearance_nm);
@@ -366,8 +408,9 @@ impl<'a> PourPenalties<'a> {
 
                     let eff_clr_pad = zone
                         .clearance
-                        .max(board.effective_clearance(Some(zone.net), pad.net))
-                        .0 as f64;
+                        .0
+                        .max(static_idx.effective_clearance_nm(Some(zone.net), pad.net))
+                        as f64;
                     let pad_on_layer = pad.layers.contains(layer_id);
                     let edge_dist = if pad_on_layer {
                         point_to_pad_distance_nm(pos, pad)
@@ -407,10 +450,10 @@ impl<'a> PourPenalties<'a> {
                     {
                         return ControlFlow::Continue(());
                     }
-                    let eff_clr_via = zone
-                        .clearance
-                        .max(board.effective_clearance(Some(zone.net), Some(lv.via.net)))
-                        .0 as f64;
+                    let eff_clr_via =
+                        zone.clearance.0.max(
+                            static_idx.effective_clearance_nm(Some(zone.net), Some(lv.via.net)),
+                        ) as f64;
                     let r_antipad_via = lv.via.diameter.half_f64() + eff_clr_via;
                     let thresh = r_antipad_via + r_antipad_cand + min_thick;
                     if pos.distance_nm(lv.via.position) < thresh
@@ -442,8 +485,9 @@ impl<'a> PourPenalties<'a> {
                     }
                     let eff_clr_via = zone
                         .clearance
-                        .max(board.effective_clearance(Some(zone.net), Some(dv.net)))
-                        .0 as f64;
+                        .0
+                        .max(static_idx.effective_clearance_nm(Some(zone.net), Some(dv.net)))
+                        as f64;
                     let r_antipad_via = dv.diameter.half_f64() + eff_clr_via;
                     let thresh = r_antipad_via + r_antipad_cand + min_thick;
                     if pos.distance_nm(dv.pos) < thresh
@@ -520,47 +564,55 @@ fn uncovered_length(a: f64, b: f64, claimed: &[(f64, f64)]) -> f64 {
     total + (b - cur).max(0.0)
 }
 
-/// Insert `[a, b]` into a sorted, disjoint interval list, merging overlapping/touching intervals.
+/// Insert `[a, b]` into a sorted, disjoint interval list in place, merging overlapping or
+/// touching intervals without allocating an intermediate `Vec`.
 fn union_interval(intervals: &mut Vec<(f64, f64)>, mut a: f64, mut b: f64) {
     if b <= a + PARAM_EPS {
         return;
     }
-    let mut out: Vec<(f64, f64)> = Vec::with_capacity(intervals.len() + 1);
-    let mut inserted = false;
-    for &(ia, ib) in intervals.iter() {
-        if ib < a - PARAM_EPS {
-            out.push((ia, ib));
-        } else if ia > b + PARAM_EPS {
-            if !inserted {
-                out.push((a, b));
-                inserted = true;
-            }
-            out.push((ia, ib));
-        } else {
-            a = a.min(ia);
-            b = b.max(ib);
-        }
+    let start = intervals.partition_point(|&(_, ib)| ib < a - PARAM_EPS);
+    let end = start + intervals[start..].partition_point(|&(ia, _)| ia <= b + PARAM_EPS);
+    if start == end {
+        intervals.insert(start, (a, b));
+    } else {
+        a = a.min(intervals[start].0);
+        b = b.max(intervals[end - 1].1);
+        intervals[start] = (a, b);
+        intervals.drain((start + 1)..end);
     }
-    if !inserted {
-        out.push((a, b));
-    }
-    *intervals = out;
 }
 
 /// Exact 1D parametric clipping of `seg` (`P(t) = start + t * (end - start)`, `t in [0, 1]`)
 /// against a general (possibly concave) [`IndexedPolygon`].
 ///
 /// Returns sorted, merged `[t0, t1]` intervals where `seg` lies inside or on the boundary of `poly`.
+/// For allocation-free hot loops, prefer [`clip_segment_to_polygon_into`].
 pub fn clip_segment_to_polygon(seg: Segment, poly: &IndexedPolygon<'_>) -> Vec<(f64, f64)> {
+    let mut ts = Vec::new();
+    let mut out = Vec::new();
+    clip_segment_to_polygon_into(seg, poly, &mut ts, &mut out);
+    out
+}
+
+/// Exact 1D parametric clipping of `seg` (`P(t) = start + t * (end - start)`, `t in [0, 1]`)
+/// against a general (possibly concave) [`IndexedPolygon`], writing sorted, merged `[t0, t1]`
+/// intervals into `out` while reusing `ts_buf` without per-call heap allocations.
+pub fn clip_segment_to_polygon_into(
+    seg: Segment,
+    poly: &IndexedPolygon<'_>,
+    ts_buf: &mut Vec<f64>,
+    out: &mut Vec<(f64, f64)>,
+) {
+    out.clear();
     if seg.start == seg.end {
-        return Vec::new();
+        return;
     }
     let rx = (seg.end.x.0 - seg.start.x.0) as f64;
     let ry = (seg.end.y.0 - seg.start.y.0) as f64;
 
-    let mut ts: Vec<f64> = Vec::with_capacity(8);
-    ts.push(0.0);
-    ts.push(1.0);
+    ts_buf.clear();
+    ts_buf.push(0.0);
+    ts_buf.push(1.0);
 
     let ax = seg.start.x.0 as f64;
     let ay = seg.start.y.0 as f64;
@@ -579,17 +631,16 @@ pub fn clip_segment_to_polygon(seg: Segment, poly: &IndexedPolygon<'_>) -> Vec<(
             let t = (qpx * sy - qpy * sx) / denom;
             let u = (qpx * ry - qpy * rx) / denom;
             if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-                ts.push(t);
+                ts_buf.push(t);
             }
         }
         ControlFlow::Continue(())
     });
 
-    ts.sort_unstable_by(f64::total_cmp);
-    ts.dedup();
+    ts_buf.sort_unstable_by(f64::total_cmp);
+    ts_buf.dedup();
 
-    let mut inside_intervals: Vec<(f64, f64)> = Vec::new();
-    for pair in ts.windows(2) {
+    for pair in ts_buf.windows(2) {
         let t0 = pair[0];
         let t1 = pair[1];
         let t_mid = 0.5 * (t0 + t1);
@@ -598,17 +649,15 @@ pub fn clip_segment_to_polygon(seg: Segment, poly: &IndexedPolygon<'_>) -> Vec<(
             (ay + t_mid * ry).round() as i64,
         );
         if poly.contains_point(mid) {
-            if let Some(last) = inside_intervals.last_mut()
+            if let Some(last) = out.last_mut()
                 && last.1 == t0
             {
                 last.1 = t1;
             } else {
-                inside_intervals.push((t0, t1));
+                out.push((t0, t1));
             }
         }
     }
-
-    inside_intervals
 }
 
 #[cfg(test)]
@@ -1519,5 +1568,140 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn pour_cross_scratch_parity_and_in_place_union_interval() {
+        // 1. In-place union_interval exhaustive cases (degenerate, empty, prepend, append,
+        //    middle insert, overlap extend, multi-interval bridge, PARAM_EPS touch boundary).
+        let mut ivs: Vec<(f64, f64)> = Vec::new();
+        union_interval(&mut ivs, 0.5, 0.5 + 0.5 * PARAM_EPS);
+        assert!(ivs.is_empty(), "degenerate interval must be ignored");
+
+        union_interval(&mut ivs, 0.4, 0.5);
+        assert_eq!(ivs, vec![(0.4, 0.5)]);
+
+        // Prepend & append disjoint.
+        union_interval(&mut ivs, 0.1, 0.2);
+        union_interval(&mut ivs, 0.8, 0.9);
+        assert_eq!(ivs, vec![(0.1, 0.2), (0.4, 0.5), (0.8, 0.9)]);
+
+        // Disjoint middle insert.
+        union_interval(&mut ivs, 0.6, 0.7);
+        assert_eq!(ivs, vec![(0.1, 0.2), (0.4, 0.5), (0.6, 0.7), (0.8, 0.9)]);
+
+        // Single-interval overlap extending both ends without draining neighbors.
+        union_interval(&mut ivs, 0.35, 0.55);
+        assert_eq!(ivs, vec![(0.1, 0.2), (0.35, 0.55), (0.6, 0.7), (0.8, 0.9)]);
+
+        // Multi-interval bridge spanning 3 existing intervals (drains 2 slots in place).
+        union_interval(&mut ivs, 0.15, 0.65);
+        assert_eq!(ivs, vec![(0.1, 0.7), (0.8, 0.9)]);
+
+        // Touching within PARAM_EPS merges cleanly on both sides.
+        union_interval(&mut ivs, 0.7 + 0.5 * PARAM_EPS, 0.8 - 0.5 * PARAM_EPS);
+        assert_eq!(ivs, vec![(0.1, 0.9)]);
+
+        // Exact boundary equality: `ib == a - PARAM_EPS` and `ia == b + PARAM_EPS` merge,
+        // while intervals strictly beyond `PARAM_EPS` remain disjoint.
+        let mut exact_ivs = vec![(0.0, 0.25), (0.75, 1.0)];
+        union_interval(&mut exact_ivs, 0.25 + PARAM_EPS, 0.75 - PARAM_EPS);
+        assert_eq!(exact_ivs, vec![(0.0, 1.0)]);
+
+        // 2. Reusable PourCrossScratch parity across multiple zones, concave U-shape,
+        //    shadowing priority, own-net exemption, and dirty-buffer clearing.
+        let mut b = Board::builder("scratch_parity", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+            ]);
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        let sig = b.add_net("SIG");
+
+        // Concave U-shaped penalized GND zone on B.Cu.
+        let u_poly = Polygon::new(vec![
+            Point::mm(2.0, 2.0),
+            Point::mm(18.0, 2.0),
+            Point::mm(18.0, 16.0),
+            Point::mm(13.0, 16.0),
+            Point::mm(13.0, 7.0),
+            Point::mm(7.0, 7.0),
+            Point::mm(7.0, 16.0),
+            Point::mm(2.0, 16.0),
+        ]);
+        let mut z_gnd = ZoneOutline::new(gnd, LayerId(2), u_poly.clone(), Nm::from_um(300));
+        z_gnd.priority = 0;
+
+        // Higher-priority unpenalized VCC window shadowing part of the right arm of the U.
+        let mut z_vcc_b = ZoneOutline::new(
+            vcc,
+            LayerId(2),
+            rect_poly_mm(14.0, 10.0, 20.0, 16.0),
+            Nm::from_um(300),
+        );
+        z_vcc_b.priority = 2;
+        let z_vcc_pwr = ZoneOutline::new(
+            vcc,
+            LayerId(1),
+            rect_poly_mm(0.0, 0.0, 30.0, 20.0),
+            Nm::from_um(300),
+        );
+
+        // Second disjoint penalized GND zone on B.Cu.
+        let mut z_gnd_right = ZoneOutline::new(
+            gnd,
+            LayerId(2),
+            rect_poly_mm(22.0, 4.0, 28.0, 16.0),
+            Nm::from_um(300),
+        );
+        z_gnd_right.priority = 0;
+
+        b.add_zone_outline(z_gnd);
+        b.add_zone_outline(z_vcc_b);
+        b.add_zone_outline(z_vcc_pwr);
+        b.add_zone_outline(z_gnd_right);
+        let board = b.build();
+        let sidx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let pp = PourPenalties::new(&board, &sidx, DEFAULT_POUR_CROSS_COST_FACTOR, Nm::ZERO);
+
+        let segments = [
+            Segment::new(Point::mm(0.0, 12.0), Point::mm(29.0, 12.0)),
+            Segment::new(Point::mm(2.0, 4.0), Point::mm(26.0, 15.0)),
+            Segment::new(Point::mm(15.0, 11.0), Point::mm(17.0, 15.0)),
+            Segment::new(Point::mm(0.0, 19.0), Point::mm(29.0, 19.0)),
+            Segment::new(Point::mm(5.0, 5.0), Point::mm(5.0, 5.0)),
+        ];
+
+        let mut scratch = PourCrossScratch::new();
+        for pass in 0..3 {
+            for &seg in &segments {
+                for layer_idx in [0u8, 2u8, 9u8] {
+                    for net in [sig, gnd, vcc] {
+                        let expected = pp.pour_cross_penalty_nm(seg, layer_idx, net);
+                        let actual = pp.pour_cross_penalty_nm_with_scratch(
+                            seg,
+                            layer_idx,
+                            net,
+                            &mut scratch,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "scratch parity mismatch on pass {pass} seg {seg:?} layer {layer_idx} net {net:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify clip_segment_to_polygon_into clears pre-populated dirty buffers cleanly.
+        let ip = IndexedPolygon::new(&u_poly);
+        let mut ts_buf = vec![-99.0, 42.0, 123.0];
+        let mut out = vec![(0.9, 1.0)];
+        let seg = Segment::new(Point::mm(0.0, 12.0), Point::mm(20.0, 12.0));
+        clip_segment_to_polygon_into(seg, &ip, &mut ts_buf, &mut out);
+        assert_eq!(out, clip_segment_to_polygon(seg, &ip));
+        assert_eq!(out.len(), 2);
     }
 }

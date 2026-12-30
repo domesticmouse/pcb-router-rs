@@ -210,13 +210,11 @@ fn find_necked_escapes_on_layer(
         }
 
         // 1. Try 1-segment octilinear stubs in all 8 directions, collecting the shortest
-        //    legal handoff per direction at this widest legal width.
+        //    legal handoff per direction at this widest legal width. When `max_len_nm < 150 µm`,
+        //    fall back to probing `max_len_nm` directly so fine-pitch boards are not starved.
         let mut found_one_seg: Vec<PadEscape> = Vec::new();
         for &(dx, dy) in &DIRS8 {
-            for &len_nm in &ONE_SEG_LENS_NM {
-                if len_nm > max_len_nm {
-                    break;
-                }
+            let mut try_len = |len_nm: i64| -> Option<PadEscape> {
                 let p1 = octilinear_step(origin, dx, dy, len_nm);
                 let seg1 = Segment::new(origin, p1);
                 if check_segment_static_counted(static_idx, seg1, stub_w, layer_idx, net, counters)
@@ -231,13 +229,28 @@ fn find_necked_escapes_on_layer(
                     )
                     .is_ok()
                 {
-                    found_one_seg.push(PadEscape {
+                    Some(PadEscape {
                         layer_idx,
                         handoff: p1,
                         stubs: vec![(seg1, stub_w)],
-                    });
+                    })
+                } else {
+                    None
+                }
+            };
+            let mut tried_any = false;
+            for &len_nm in &ONE_SEG_LENS_NM {
+                if len_nm > max_len_nm {
                     break;
                 }
+                tried_any = true;
+                if let Some(esc) = try_len(len_nm) {
+                    found_one_seg.push(esc);
+                    break;
+                }
+            }
+            if !tried_any && let Some(esc) = try_len(max_len_nm) {
+                found_one_seg.push(esc);
             }
         }
         if !found_one_seg.is_empty() {
@@ -548,14 +561,15 @@ mod tests {
             Nm::from_um(150),
             &mut counters,
         );
-        assert!(!exact_150.is_empty());
+        assert_eq!(exact_150.len(), 8);
         for esc in &exact_150 {
             assert_eq!(esc.layer_idx, 0);
             assert_eq!(esc.stubs.len(), 1);
             assert!(esc.stubs[0].1 < Nm::from_um(600));
+            assert!(esc.stubs[0].0.length_nm() <= 150_000.5);
         }
 
-        // Slightly above 150 um also succeeds (catches > mutated to <).
+        // Slightly above 150 um uses the 150 um preset without duplicating a 200 um fallback.
         let above_150 = compute_necked_fallback(
             &static_idx,
             &board.pads[0],
@@ -564,7 +578,10 @@ mod tests {
             Nm::from_um(200),
             &mut counters,
         );
-        assert!(!above_150.is_empty());
+        assert_eq!(above_150.len(), 8);
+        for esc in &above_150 {
+            assert!(esc.stubs[0].0.length_nm() <= 150_000.5);
+        }
 
         // Zero max_neckdown_length returns immediately without any static checks.
         let mut zero_counters = NarrowphaseCounters::default();
@@ -579,8 +596,9 @@ mod tests {
         assert!(zero.is_empty());
         assert_eq!(zero_counters, NarrowphaseCounters::default());
 
-        // Tighter than minimum 1-seg length (100 um) yields no escape.
-        let too_short = compute_necked_fallback(
+        // Shorter than 150 um (100 um) falls back to probing `max_neckdown_length` directly
+        // so fine-pitch boards are not starved of escapes.
+        let short_100 = compute_necked_fallback(
             &static_idx,
             &board.pads[0],
             n_pwr,
@@ -588,7 +606,17 @@ mod tests {
             Nm::from_um(100),
             &mut counters,
         );
-        assert!(too_short.is_empty());
+        assert_eq!(short_100.len(), 8);
+        for esc in &short_100 {
+            assert_eq!(esc.layer_idx, 0);
+            assert_eq!(esc.stubs.len(), 1);
+            assert!(esc.stubs[0].1 < Nm::from_um(600));
+            assert!(
+                esc.stubs[0].0.length_nm() <= 100_000.5,
+                "fallback stub must respect max_neckdown_length (100 um), got {} nm",
+                esc.stubs[0].0.length_nm()
+            );
+        }
     }
 
     #[test]
@@ -708,6 +736,137 @@ mod tests {
                 0,
                 n_sig,
             ));
+        }
+    }
+
+    #[test]
+    fn neckdown_fallback_escapes_statically_blocked_pad_below_150_um() {
+        // Fine-pitch pad at (5.0, 5.0) with active_w = 600 um (half_w = 300 um) and a keepout
+        // starting at y = 5.20 mm (200 um north of pad center):
+        // - Full 600 um width is statically blocked at pad center (200 um < 300 um).
+        // - At 150 um neckdown width (half_w = 75 um), pad center and southbound stubs are legal.
+        // - A 120 um southbound stub lands at y = 4.88 mm (320 um >= 300 um -> full-width legal!).
+        // - An 80 um stub lands at y = 4.92 mm (280 um < 300 um -> still blocked at full width).
+        let mut b = Board::builder("sub_150_escape", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(
+            DesignRules {
+                trace_width: Nm::from_um(200),
+                min_trace_width: Some(Nm::from_um(150)),
+                clearance: Nm::from_um(150),
+                min_clearance: Some(Nm::from_um(150)),
+                edge_clearance: Nm::from_um(500),
+                ..Default::default()
+            },
+        );
+        let n_pwr = b.add_net_with_rules("PWR", Some(Nm::from_um(600)), None);
+        b.add_smd_rect_pad(
+            "U1.1",
+            Point::mm(5.0, 5.0),
+            Nm::from_um(300),
+            Nm::from_um(300),
+            LayerId::TOP,
+            Some(n_pwr),
+        );
+        b.add_keepout(
+            "KO_NORTH",
+            Rect::from_mm(3.0, 5.20, 7.0, 7.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        let board = b.build();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut counters = NarrowphaseCounters::default();
+
+        // 80 um is too short to clear the 100 um deficit from keepout y = 5.20 mm.
+        let too_short = compute_pad_escapes(
+            &static_idx,
+            &board.pads[0],
+            n_pwr,
+            &[0],
+            Nm::from_um(80),
+            &mut counters,
+        );
+        assert!(too_short.full_width.is_empty());
+        assert!(too_short.necked.is_empty());
+
+        // 120 um (< 150 um minimum preset) falls back to probing `max_neckdown_length` directly
+        // and succeeds southbound with exact 120 um stub length.
+        let escaped = compute_pad_escapes(
+            &static_idx,
+            &board.pads[0],
+            n_pwr,
+            &[0],
+            Nm::from_um(120),
+            &mut counters,
+        );
+        assert!(escaped.full_width.is_empty());
+        assert!(
+            !escaped.necked.is_empty(),
+            "max_neckdown_length = 120 um (< 150 um) must synthesize a legal fallback escape"
+        );
+        for esc in &escaped.necked {
+            assert_eq!(esc.layer_idx, 0);
+            assert_eq!(esc.stubs.len(), 1);
+            let (seg, w) = esc.stubs[0];
+            assert!(is_octilinear(seg.start, seg.end));
+            assert!(w < Nm::from_um(600));
+            assert!(seg.length_nm() <= 120_000.5);
+            assert!(is_segment_statically_legal(&static_idx, seg, w, 0, n_pwr));
+            assert!(is_segment_statically_legal(
+                &static_idx,
+                Segment::new(esc.handoff, esc.handoff),
+                Nm::from_um(600),
+                0,
+                n_pwr,
+            ));
+        }
+
+        // Exact preset boundary: when 150 um is still blocked (need 200 um clearance) and
+        // `max_neckdown_length == 250 um`, the 250 um preset must be tried (`len_nm > max_len_nm`,
+        // not `>=`).
+        let mut b2 = Board::builder("exact_250_escape", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(
+            DesignRules {
+                trace_width: Nm::from_um(200),
+                min_trace_width: Some(Nm::from_um(150)),
+                clearance: Nm::from_um(150),
+                min_clearance: Some(Nm::from_um(150)),
+                edge_clearance: Nm::from_um(500),
+                ..Default::default()
+            },
+        );
+        let n_pwr2 = b2.add_net_with_rules("PWR", Some(Nm::from_um(600)), None);
+        b2.add_smd_rect_pad(
+            "U1.1",
+            Point::mm(5.0, 5.0),
+            Nm::from_um(300),
+            Nm::from_um(300),
+            LayerId::TOP,
+            Some(n_pwr2),
+        );
+        // Keepout starts at y = 5.10 mm (100 um north of pad center):
+        // - at 150 um south (y = 4.85 mm): dist = 250 um < 300 um (blocked!)
+        // - at 250 um south (y = 4.75 mm): dist = 350 um >= 300 um (legal!)
+        b2.add_keepout(
+            "KO_NORTH2",
+            Rect::from_mm(3.0, 5.10, 7.0, 7.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        let board2 = b2.build();
+        let static_idx2 = StaticIndex::build(&board2, &RouteSeed::default()).unwrap();
+        let escaped_250 = compute_pad_escapes(
+            &static_idx2,
+            &board2.pads[0],
+            n_pwr2,
+            &[0],
+            Nm::from_um(250),
+            &mut counters,
+        );
+        assert!(escaped_250.full_width.is_empty());
+        assert!(
+            !escaped_250.necked.is_empty(),
+            "exact 250 um preset must be probed when 150 um is blocked"
+        );
+        for esc in &escaped_250.necked {
+            assert_eq!(esc.stubs.len(), 1);
+            assert!(esc.stubs[0].0.length_nm() <= 250_000.5);
         }
     }
 }

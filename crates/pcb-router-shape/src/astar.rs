@@ -1227,7 +1227,6 @@ pub fn run_hybrid_c2_astar_with_trunks_observed<H: DynamicCostHook>(
                                 },
                                 counters,
                             );
-                            break;
                         }
                     }
                 }
@@ -1853,7 +1852,7 @@ fn push_static_blocker_walkaround(
                 return;
             }
             let lt = &static_idx.locked_tracks()[ti];
-            let clr = board.effective_clearance(Some(net), Some(lt.track.net)).0;
+            let clr = static_idx.effective_clearance_nm(Some(net), Some(lt.track.net));
             let lt_hw = lt.track.width.half_ceil().0.max(0);
             let env = OctEnvelope::from_segment(
                 lt.track.segment(),
@@ -1867,7 +1866,7 @@ fn push_static_blocker_walkaround(
                 return;
             }
             let lv = &static_idx.locked_vias()[vi];
-            let clr = board.effective_clearance(Some(net), Some(lv.via.net)).0;
+            let clr = static_idx.effective_clearance_nm(Some(net), Some(lv.via.net));
             let lv_r = lv.via.diameter.half_ceil().0.max(0);
             let env = OctEnvelope::from_circle(
                 lv.via.position,
@@ -4671,5 +4670,163 @@ mod tests {
         assert_eq!(res3, Err(AstarFailReason::PopCap));
         assert_eq!(counters3.pops, 3_000);
         assert_eq!(obs_never.polls.get(), 2);
+    }
+
+    #[test]
+    fn walkaround_doglegs_evaluate_both_and_select_cheaper_second_dogleg() {
+        // Construct a single-layer board where a static keepout blocks the direct start -> target
+        // segment and spawns non-octilinear walkaround corners `wp`. For every walkaround corner,
+        // penalize the first `octilinear_doglegs(start, wp)[0]` midpoint heavily while keeping
+        // the second midpoint free. Without the early `break;` removed, A* stops after pushing
+        // the penalized first dogleg and never evaluates the cheaper second dogleg.
+        struct PenalizeFirstDoglegHook {
+            start: Point,
+            penalized_mids: FxHashSet<Point>,
+            penalty_nm: u64,
+        }
+
+        impl DynamicCostHook for PenalizeFirstDoglegHook {
+            fn eval_segment(
+                &mut self,
+                seg: Segment,
+                _width: Nm,
+                _layer_idx: u8,
+                _net: NetId,
+            ) -> DynamicEval {
+                let extra_cost_nm = if (seg.start == self.start
+                    && self.penalized_mids.contains(&seg.end))
+                    || self.penalized_mids.contains(&seg.start)
+                {
+                    self.penalty_nm
+                } else {
+                    0
+                };
+                DynamicEval::Allow { extra_cost_nm }
+            }
+
+            fn eval_via(
+                &mut self,
+                _pos: Point,
+                _diameter: Nm,
+                _drill: Nm,
+                _lo_layer: u8,
+                _hi_layer: u8,
+                _net: NetId,
+            ) -> DynamicEval {
+                DynamicEval::Allow { extra_cost_nm: 0 }
+            }
+        }
+
+        let mut b = Board::builder("both_doglegs", Rect::from_mm(0.0, 0.0, 24.0, 20.0))
+            .layers(1)
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                edge_clearance: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        let start = Point::mm(2.0, 10.0);
+        let target = Point::mm(20.0, 10.0);
+        b.add_smd_circle_pad("P1", start, Nm::from_um(400), LayerId::TOP, Some(n1));
+        b.add_smd_circle_pad("P2", target, Nm::from_um(400), LayerId::TOP, Some(n1));
+        b.add_keepout(
+            "KO",
+            Rect::from_mm(9.0, 8.0, 13.0, 12.0),
+            LayerSet::Single(LayerId::TOP),
+        );
+        let board = b.build();
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let rails = EscapeRails::build(&board);
+
+        // Precompute the exact walkaround corners emitted for the keepout and collect every
+        // first-dogleg midpoint `octilinear_doglegs(start, wp)[0]` so it incurs a huge surcharge.
+        let mut seen = FxHashSet::default();
+        let mut walkarounds = Vec::new();
+        push_static_blocker_walkaround(
+            &static_idx,
+            StaticBlocker::Keepout(0),
+            Nm::from_um(200),
+            n1,
+            0,
+            &mut seen,
+            &mut walkarounds,
+        );
+        let mut penalized_mids = FxHashSet::default();
+        let mut cheap_mids = FxHashSet::default();
+        for &(wp, _) in &walkarounds {
+            let [m0, m1] = octilinear_doglegs(start, wp);
+            if let (Some(first), Some(second)) = (m0, m1) {
+                penalized_mids.insert(first);
+                cheap_mids.insert(second);
+            }
+        }
+        assert!(
+            !penalized_mids.is_empty(),
+            "keepout walkaround corners must produce non-octilinear dogleg pairs from start"
+        );
+        // Ensure the two midpoint sets are disjoint so penalizing first never penalizes second.
+        assert!(penalized_mids.is_disjoint(&cheap_mids));
+
+        let penalty_nm = 50_000_000;
+        let mut hook = PenalizeFirstDoglegHook {
+            start,
+            penalized_mids: penalized_mids.clone(),
+            penalty_nm,
+        };
+        let mut scratch = AstarScratch::new();
+        let mut counters = AstarCounters::default();
+        let params = AstarParams {
+            steiner_pitch_nm: 50_000_000,
+            local_steiner_pitch_nm: 50_000_000,
+            via_cost_nm: 2_250_000,
+            bend_cost_nm: 50_000,
+            layer_bias_factor: 0.0,
+            power_layer_surcharge_factor: 0.0,
+            heuristic_weight: 1.0,
+            max_pops: 2_000,
+        };
+        let path = run_hybrid_c2_astar(
+            &static_idx,
+            &rails,
+            &mut scratch,
+            &mut hook,
+            n1,
+            Nm::from_um(200),
+            &[0],
+            &[false],
+            &[AstarEndpoint {
+                pos: start,
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &[AstarEndpoint {
+                pos: target,
+                layer_idx: 0,
+                tag: 0,
+            }],
+            &params,
+            &mut counters,
+        )
+        .expect("walkaround route around keepout must succeed");
+
+        assert!(
+            path.total_cost_nm < penalty_nm,
+            "A* must pick the unpenalized second walkaround dogleg (cost {} >= penalty {})",
+            path.total_cost_nm,
+            penalty_nm
+        );
+        assert!(
+            path.chain
+                .iter()
+                .all(|&(p, _)| !penalized_mids.contains(&p)),
+            "winning path must avoid penalized first-dogleg midpoints: {:?}",
+            path.chain
+        );
+        assert!(
+            path.chain.iter().any(|&(p, _)| cheap_mids.contains(&p)),
+            "winning path should traverse one of the cheaper second-dogleg midpoints: {:?}",
+            path.chain
+        );
     }
 }

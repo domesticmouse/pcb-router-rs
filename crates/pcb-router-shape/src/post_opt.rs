@@ -25,6 +25,7 @@
 //! updates [`CoarseBinGrid`].
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::f64::consts::SQRT_2;
 use std::ops::ControlFlow;
 
@@ -44,7 +45,7 @@ use crate::inflation::{is_octilinear, octilinear_doglegs};
 use crate::narrowphase::{
     NarrowphaseCounters, check_segment_static_counted, has_same_net_tht_pad_covering_layers,
 };
-use crate::pour_penalties::PourPenalties;
+use crate::pour_penalties::{PourCrossScratch, PourPenalties};
 use crate::rails::EscapeRails;
 use crate::spatial::{CoarseBinGrid, DynTrackId, DynViaId, DynamicSpatialIndex, StaticIndex};
 
@@ -166,6 +167,7 @@ struct OptVia {
 struct StrictPourDynamicEvaluator<'a> {
     strict: StrictDynamicEvaluator<'a, CoarseBinGrid>,
     pour_penalties: &'a PourPenalties<'a>,
+    pour_scratch: PourCrossScratch,
 }
 
 impl<'a> StrictPourDynamicEvaluator<'a> {
@@ -177,6 +179,7 @@ impl<'a> StrictPourDynamicEvaluator<'a> {
         Self {
             strict: StrictDynamicEvaluator::new(static_idx, dyn_idx),
             pour_penalties,
+            pour_scratch: PourCrossScratch::new(),
         }
     }
 }
@@ -185,9 +188,12 @@ impl DynamicCostHook for StrictPourDynamicEvaluator<'_> {
     fn eval_segment(&mut self, seg: Segment, width: Nm, layer_idx: u8, net: NetId) -> DynamicEval {
         match self.strict.eval_segment(seg, width, layer_idx, net) {
             DynamicEval::Allow { extra_cost_nm } => {
-                let pour = self
-                    .pour_penalties
-                    .pour_cross_penalty_nm(seg, layer_idx, net);
+                let pour = self.pour_penalties.pour_cross_penalty_nm_with_scratch(
+                    seg,
+                    layer_idx,
+                    net,
+                    &mut self.pour_scratch,
+                );
                 DynamicEval::Allow {
                     extra_cost_nm: extra_cost_nm.saturating_add(pour),
                 }
@@ -526,6 +532,10 @@ fn run_local_cleanup(
 }
 
 /// Exact integer collinear merge across unanchored degree-2 vertices of uniform `target_width`.
+///
+/// Builds mutable vertex adjacency once and sweeps sorted degree-2 candidate vertices in a single
+/// pass (`O(E log E)`), deferring `dyn_idx` re-insertion of merged surviving edges until the end
+/// of the pass.
 fn merge_collinear_edges(
     dyn_idx: &mut CoarseBinGrid,
     net: NetId,
@@ -534,56 +544,71 @@ fn merge_collinear_edges(
     edges: &mut Vec<OptEdge>,
     stats: &mut PostOptStats,
 ) {
-    let max_merges = edges.len();
-    for _ in 0..max_merges {
-        let adj = build_adjacency(edges);
-        let mut keys: Vec<(Point, u8)> = adj.keys().copied().collect();
-        keys.sort_unstable_by_key(|&(p, li)| (li, p.x.0, p.y.0));
+    let mut adj = build_adjacency(edges);
+    let mut candidates: Vec<(Point, u8)> = adj
+        .iter()
+        .filter(|&(key, inc)| inc.len() == 2 && !anchors.contains(key))
+        .map(|(&key, _)| key)
+        .collect();
+    candidates.sort_unstable_by_key(|&(p, li)| (li, p.x.0, p.y.0));
 
-        let mut merged_any = false;
-        for key in keys {
-            if anchors.contains(&key) {
-                continue;
-            }
-            let inc = &adj[&key];
-            if inc.len() != 2 {
-                continue;
-            }
-            let e1_idx = inc[0];
-            let e2_idx = inc[1];
-            let (Some(tid1), Some(tid2)) = (edges[e1_idx].tid, edges[e2_idx].tid) else {
-                continue;
-            };
-            let w = edges[e1_idx].track.width;
-            if w != target_width {
-                continue;
-            }
-            let (p, li) = key;
-            let a = other_endpoint(&edges[e1_idx].track, p);
-            let b = other_endpoint(&edges[e2_idx].track, p);
-            if !are_collinear_same_direction(a, p, b) {
-                continue;
-            }
+    let mut dirty = vec![false; edges.len()];
+    let mut merged_any = false;
 
-            dyn_idx.remove_track(tid1);
-            dyn_idx.remove_track(tid2);
-            let new_tid = dyn_idx.insert_track(Segment::new(a, b), w, li, net);
-            edges[e1_idx].track.start = a;
-            edges[e1_idx].track.end = b;
-            edges[e1_idx].tid = Some(new_tid);
-            edges[e2_idx].tid = None;
-            stats.collinear_merges += 1;
-            merged_any = true;
-            break;
+    for key in candidates {
+        let Some(inc) = adj.get(&key) else {
+            continue;
+        };
+        if inc.len() != 2 {
+            continue;
         }
-        if !merged_any {
-            break;
+        let (e1_idx, e2_idx) = (inc[0].min(inc[1]), inc[0].max(inc[1]));
+        let w = edges[e1_idx].track.width;
+        if w != target_width || edges[e2_idx].track.width != target_width {
+            continue;
+        }
+        let (p, li) = key;
+        let a = other_endpoint(&edges[e1_idx].track, p);
+        let b = other_endpoint(&edges[e2_idx].track, p);
+        if !are_collinear_same_direction(a, p, b) {
+            continue;
+        }
+
+        if let Some(tid2) = edges[e2_idx].tid.take() {
+            dyn_idx.remove_track(tid2);
+        }
+        edges[e1_idx].track.start = a;
+        edges[e1_idx].track.end = b;
+        dirty[e1_idx] = true;
+
+        adj.remove(&key);
+        if let Some(inc_b) = adj.get_mut(&(b, li))
+            && let Some(slot) = inc_b.iter_mut().find(|slot| **slot == e2_idx)
+        {
+            *slot = e1_idx;
+        }
+
+        stats.collinear_merges += 1;
+        merged_any = true;
+    }
+
+    if merged_any {
+        for (idx, e) in edges.iter_mut().enumerate() {
+            if dirty[idx]
+                && let Some(old_tid) = e.tid
+            {
+                dyn_idx.remove_track(old_tid);
+                let new_tid =
+                    dyn_idx.insert_track(e.track.segment(), e.track.width, e.layer_idx, net);
+                e.tid = Some(new_tid);
+            }
         }
         edges.retain(|e| e.tid.is_some());
     }
 }
 
-/// Iteratively prune unanchored degree-1 leaf edges (dangling spurs).
+/// Iteratively prune unanchored degree-1 leaf edges (dangling spurs) via topological leaf peeling
+/// (`O(E)`).
 fn prune_dangling_spurs(
     dyn_idx: &mut CoarseBinGrid,
     target_width: Nm,
@@ -591,29 +616,59 @@ fn prune_dangling_spurs(
     edges: &mut Vec<OptEdge>,
     stats: &mut PostOptStats,
 ) {
-    let max_rounds = edges.len();
-    for _ in 0..max_rounds {
-        let adj = build_adjacency(edges);
-        let mut to_remove: Vec<usize> = Vec::new();
-        for (&(p, li), inc) in &adj {
-            if inc.len() == 1 && !anchors.contains(&(p, li)) {
-                let ei = inc[0];
-                if edges[ei].track.width == target_width {
-                    to_remove.push(ei);
-                }
+    let mut adj = build_adjacency(edges);
+    let mut queue: VecDeque<(Point, u8)> = VecDeque::new();
+    for e in edges.iter() {
+        let Some(_) = e.tid else {
+            continue;
+        };
+        if e.track.width != target_width {
+            continue;
+        }
+        for p in [e.track.start, e.track.end] {
+            let key = (p, e.layer_idx);
+            if !anchors.contains(&key) && adj.get(&key).is_some_and(|inc| inc.len() == 1) {
+                queue.push_back(key);
             }
         }
-        if to_remove.is_empty() {
-            break;
+    }
+
+    let mut pruned_any = false;
+    while let Some(key) = queue.pop_front() {
+        let Some(inc) = adj.get(&key) else {
+            continue;
+        };
+        if inc.len() != 1 {
+            continue;
         }
-        to_remove.sort_unstable();
-        to_remove.dedup();
-        for ei in to_remove {
-            if let Some(tid) = edges[ei].tid.take() {
-                dyn_idx.remove_track(tid);
-                stats.spurs_pruned += 1;
+        let ei = inc[0];
+        if edges[ei].track.width != target_width {
+            continue;
+        }
+        let Some(tid) = edges[ei].tid.take() else {
+            continue;
+        };
+        dyn_idx.remove_track(tid);
+        stats.spurs_pruned += 1;
+        pruned_any = true;
+
+        let (p, li) = key;
+        let other = other_endpoint(&edges[ei].track, p);
+        adj.remove(&key);
+        let other_key = (other, li);
+        if !anchors.contains(&other_key)
+            && let Some(inc_other) = adj.get_mut(&other_key)
+        {
+            if let Some(pos) = inc_other.iter().position(|&x| x == ei) {
+                inc_other.swap_remove(pos);
+            }
+            if inc_other.len() == 1 {
+                queue.push_back(other_key);
             }
         }
+    }
+
+    if pruned_any {
         edges.retain(|e| e.tid.is_some());
     }
 }
@@ -680,6 +735,7 @@ fn shortcut_unanchored_chains(
     }
 
     let board = ctx.static_idx.board();
+    let mut pour_scratch = PourCrossScratch::new();
     for (li, mut pts, mut chain_edges) in chains {
         let layer_id = board.layers[li as usize].id;
         let max_steps = pts.len();
@@ -697,8 +753,14 @@ fn shortcut_unanchored_chains(
                 for w in pts[i..=j].windows(2) {
                     let seg = Segment::new(w[0], w[1]);
                     old_len_nm = old_len_nm.saturating_add(seg.length_nm().round() as u64);
-                    old_pour_pen = old_pour_pen
-                        .saturating_add(ctx.pour_penalties.pour_cross_penalty_nm(seg, li, net));
+                    old_pour_pen = old_pour_pen.saturating_add(
+                        ctx.pour_penalties.pour_cross_penalty_nm_with_scratch(
+                            seg,
+                            li,
+                            net,
+                            &mut pour_scratch,
+                        ),
+                    );
                 }
 
                 // Build candidate 1-seg or 2-seg exact octilinear shortcuts.
@@ -721,8 +783,14 @@ fn shortcut_unanchored_chains(
                     for w in cand.windows(2) {
                         let seg = Segment::new(w[0], w[1]);
                         new_len_nm = new_len_nm.saturating_add(seg.length_nm().round() as u64);
-                        new_pour_pen = new_pour_pen
-                            .saturating_add(ctx.pour_penalties.pour_cross_penalty_nm(seg, li, net));
+                        new_pour_pen = new_pour_pen.saturating_add(
+                            ctx.pour_penalties.pour_cross_penalty_nm_with_scratch(
+                                seg,
+                                li,
+                                net,
+                                &mut pour_scratch,
+                            ),
+                        );
                     }
                     // Strictly fewer segments or strictly shorter wirelength, without
                     // regressing wirelength or ADR-0011 pour-crossing penalty.
@@ -951,6 +1019,7 @@ fn evaluate_chain_cost_nm(
 
     let mut total = 0u64;
     let mut prev_dir: Option<(i64, i64)> = None;
+    let mut pour_scratch = PourCrossScratch::new();
     for w in pts.windows(2) {
         let seg = Segment::new(w[0], w[1]);
         let len_f = seg.length_nm();
@@ -975,7 +1044,12 @@ fn evaluate_chain_cost_nm(
         {
             cost = cost.saturating_add(cfg.bend_cost_nm);
         }
-        cost = cost.saturating_add(pour_penalties.pour_cross_penalty_nm(seg, layer_idx, net));
+        cost = cost.saturating_add(pour_penalties.pour_cross_penalty_nm_with_scratch(
+            seg,
+            layer_idx,
+            net,
+            &mut pour_scratch,
+        ));
         total = total.saturating_add(cost);
         prev_dir = Some(dir);
     }
@@ -1563,8 +1637,10 @@ fn triplet_length_nm(p: Point, a: Point, b: Point, q: Point) -> u64 {
 }
 
 #[inline]
+#[expect(clippy::too_many_arguments)]
 fn triplet_pour_penalty(
     pour_penalties: &PourPenalties<'_>,
+    pour_scratch: &mut PourCrossScratch,
     p: Point,
     a: Point,
     b: Point,
@@ -1575,10 +1651,11 @@ fn triplet_pour_penalty(
     let mut total = 0u64;
     for (u, v) in [(p, a), (a, b), (b, q)] {
         if u != v {
-            total = total.saturating_add(pour_penalties.pour_cross_penalty_nm(
+            total = total.saturating_add(pour_penalties.pour_cross_penalty_nm_with_scratch(
                 Segment::new(u, v),
                 layer_idx,
                 net,
+                pour_scratch,
             ));
         }
     }
@@ -1604,6 +1681,9 @@ fn bsearch_slide_limit(max_k: i64, mut is_legal: impl FnMut(i64) -> bool) -> i64
 }
 
 /// Stage 3: Toggleable trace spreading / corridor centering.
+///
+/// Builds vertex adjacency once per pass and updates moved/collapsed endpoints in place (`O(E)`
+/// per pass).
 fn run_trace_spreading(
     ctx: &mut PostOptContext<'_, '_>,
     net: NetId,
@@ -1615,9 +1695,11 @@ fn run_trace_spreading(
 ) {
     let board = ctx.static_idx.board();
     let cap_nm = (board.rules.clearance.0.saturating_mul(2)).clamp(0, TRACE_SPREAD_MAX_CAP_NM);
+    let mut pour_scratch = PourCrossScratch::new();
 
     for _pass in 0..TRACE_SPREAD_MAX_PASSES {
         let anchors = compute_net_anchors(ctx.static_idx, net, target_width, trunks, edges, vias);
+        let mut adj = build_adjacency(edges);
         let mut moves_this_pass = 0u64;
 
         // Deterministic edge order by (layer_idx, min_x, min_y, max_x, max_y).
@@ -1648,34 +1730,15 @@ fn run_trace_spreading(
                 continue;
             }
 
-            // Find unique adjacent edges at `a` and `b` on `li` (must both be degree 2).
-            let mut prev_ei = None;
-            let mut deg_a = 0usize;
-            let mut next_ei = None;
-            let mut deg_b = 0usize;
-            for (oi, oe) in edges.iter().enumerate() {
-                if oe.tid.is_none() || oe.layer_idx != li {
-                    continue;
-                }
-                if oe.track.start == a || oe.track.end == a {
-                    deg_a += 1;
-                    if oi != ei {
-                        prev_ei = Some(oi);
-                    }
-                }
-                if oe.track.start == b || oe.track.end == b {
-                    deg_b += 1;
-                    if oi != ei {
-                        next_ei = Some(oi);
-                    }
-                }
-            }
-            let (Some(e_prev), Some(e_next)) = (prev_ei, next_ei) else {
+            // O(1) lookup of unique adjacent edges at `a` and `b` on `li` (must both be degree 2).
+            let (Some(inc_a), Some(inc_b)) = (adj.get(&(a, li)), adj.get(&(b, li))) else {
                 continue;
             };
-            if deg_a != 2 || deg_b != 2 {
+            if inc_a.len() != 2 || inc_b.len() != 2 {
                 continue;
             }
+            let e_prev = if inc_a[0] == ei { inc_a[1] } else { inc_a[0] };
+            let e_next = if inc_b[0] == ei { inc_b[1] } else { inc_b[0] };
 
             let p = other_endpoint(&edges[e_prev].track, a);
             let q = other_endpoint(&edges[e_next].track, b);
@@ -1708,16 +1771,26 @@ fn run_trace_spreading(
                 continue;
             }
 
-            let old_pour = triplet_pour_penalty(ctx.pour_penalties, p, a, b, q, li, net);
-            let new_pour = triplet_pour_penalty(ctx.pour_penalties, p, a_new, b_new, q, li, net);
+            let old_pour =
+                triplet_pour_penalty(ctx.pour_penalties, &mut pour_scratch, p, a, b, q, li, net);
+            let new_pour = triplet_pour_penalty(
+                ctx.pour_penalties,
+                &mut pour_scratch,
+                p,
+                a_new,
+                b_new,
+                q,
+                li,
+                net,
+            );
             if new_pour > old_pour {
                 continue;
             }
 
-            // Apply slide in place and update CoarseBinGrid incrementally.
-            update_edge_endpoints(ctx.dyn_idx, &mut edges[e_prev], p, a_new, net);
-            update_edge_endpoints(ctx.dyn_idx, &mut edges[ei], a_new, b_new, net);
-            update_edge_endpoints(ctx.dyn_idx, &mut edges[e_next], b_new, q, net);
+            // Apply slide in place and update both CoarseBinGrid and vertex adjacency incrementally.
+            update_edge_endpoints_with_adj(ctx.dyn_idx, &mut adj, edges, e_prev, p, a_new, net);
+            update_edge_endpoints_with_adj(ctx.dyn_idx, &mut adj, edges, ei, a_new, b_new, net);
+            update_edge_endpoints_with_adj(ctx.dyn_idx, &mut adj, edges, e_next, b_new, q, net);
 
             moves_this_pass += 1;
             stats.spread_moves += 1;
@@ -1733,6 +1806,43 @@ fn run_trace_spreading(
     // Final collinear merge ONLY (no re-shortcutting, preserving centering).
     let anchors = compute_net_anchors(ctx.static_idx, net, target_width, trunks, edges, vias);
     merge_collinear_edges(ctx.dyn_idx, net, target_width, &anchors, edges, stats);
+}
+
+#[inline]
+fn adj_remove_edge(adj: &mut FxHashMap<(Point, u8), Vec<usize>>, p: Point, li: u8, ei: usize) {
+    if let Some(inc) = adj.get_mut(&(p, li)) {
+        if let Some(pos) = inc.iter().position(|&x| x == ei) {
+            inc.swap_remove(pos);
+        }
+        if inc.is_empty() {
+            adj.remove(&(p, li));
+        }
+    }
+}
+
+/// Update an edge's endpoints, synchronize its [`DynTrackId`] in `dyn_idx`, and keep the
+/// mutable vertex adjacency map `adj` in exact lockstep (`O(1)` per moved edge).
+fn update_edge_endpoints_with_adj(
+    dyn_idx: &mut CoarseBinGrid,
+    adj: &mut FxHashMap<(Point, u8), Vec<usize>>,
+    edges: &mut [OptEdge],
+    ei: usize,
+    new_start: Point,
+    new_end: Point,
+    net: NetId,
+) {
+    let li = edges[ei].layer_idx;
+    if edges[ei].tid.is_some() {
+        let old_start = edges[ei].track.start;
+        let old_end = edges[ei].track.end;
+        adj_remove_edge(adj, old_start, li, ei);
+        adj_remove_edge(adj, old_end, li, ei);
+    }
+    update_edge_endpoints(dyn_idx, &mut edges[ei], new_start, new_end, net);
+    if edges[ei].tid.is_some() {
+        adj.entry((new_start, li)).or_default().push(ei);
+        adj.entry((new_end, li)).or_default().push(ei);
+    }
 }
 
 /// Update an edge's endpoints and synchronize its [`DynTrackId`] in `dyn_idx`.
@@ -2929,9 +3039,16 @@ mod mutation_tests {
         let board = bb.build();
         let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
         let pp = PourPenalties::new(&board, &static_idx, 0.40, Nm::ZERO);
+        let mut pour_scratch = PourCrossScratch::new();
         // 13mm * 0.40 = 5.2mm = 5_200_000 nm
-        assert_eq!(triplet_pour_penalty(&pp, p, a, b, q, 0, n1), 5_200_000);
-        assert_eq!(triplet_pour_penalty(&pp, a, a, b, b, 0, n1), 2_400_000);
+        assert_eq!(
+            triplet_pour_penalty(&pp, &mut pour_scratch, p, a, b, q, 0, n1),
+            5_200_000
+        );
+        assert_eq!(
+            triplet_pour_penalty(&pp, &mut pour_scratch, a, a, b, b, 0, n1),
+            2_400_000
+        );
     }
 
     #[test]
@@ -5883,5 +6000,328 @@ mod mutation_tests {
         );
         assert_eq!(stats.via_pairs_promoted, 0);
         assert_eq!(vias.len(), 2);
+    }
+
+    #[test]
+    fn post_opt_linear_passes_parity_collinear_spurs_and_multi_edge_spreading() {
+        let mut bb = Board::builder(
+            "post_opt_linear_parity",
+            Rect::from_mm(0.0, 0.0, 40.0, 30.0),
+        )
+        .layers(2)
+        .rules(test_rules());
+        let n1 = bb.add_net("N1");
+        let n2 = bb.add_net("N2");
+        bb.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 10.0),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(n1),
+        );
+        bb.add_smd_circle_pad(
+            "P2",
+            Point::mm(26.0, 10.0),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(n1),
+        );
+        // Obstacle pad near the first Z-bend horizontal run so spreading pushes it cleanly.
+        bb.add_smd_circle_pad(
+            "OBS1",
+            Point::mm(8.0, 12.6),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(n2),
+        );
+        // Obstacle pad near the second Z-bend horizontal run on the opposite side.
+        bb.add_smd_circle_pad(
+            "OBS2",
+            Point::mm(18.0, 7.4),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(n2),
+        );
+        let board = bb.build();
+        let w = board.rules.trace_width;
+        let neck_w = Nm::from_um(150);
+
+        // 1. merge_collinear_edges: out-of-order 5-segment collinear chain merges in a single
+        //    O(E log E) pass into 1 edge synchronized with CoarseBinGrid, while mixed-width
+        //    pairs do NOT merge even when anchors are empty.
+        {
+            let mut dyn_idx = CoarseBinGrid::with_default_bin_size(board.outline, 2);
+            let pts = [
+                Point::mm(2.0, 5.0),
+                Point::mm(6.0, 5.0),
+                Point::mm(10.0, 5.0),
+                Point::mm(14.0, 5.0),
+                Point::mm(18.0, 5.0),
+                Point::mm(22.0, 5.0),
+            ];
+            // Deliberately scrambled edge order so rebinding `e2_idx -> e1_idx` updates arbitrary
+            // slots in `adj[b]`.
+            let scrambled = [
+                (pts[2], pts[3]),
+                (pts[0], pts[1]),
+                (pts[4], pts[5]),
+                (pts[1], pts[2]),
+                (pts[3], pts[4]),
+            ];
+            let mut edges: Vec<OptEdge> = scrambled
+                .iter()
+                .map(|&(a, b)| {
+                    let tid = dyn_idx.insert_track(Segment::new(a, b), w, 0, n1);
+                    OptEdge {
+                        track: make_track(n1, LayerId::TOP, a, b, w),
+                        layer_idx: 0,
+                        tid: Some(tid),
+                    }
+                })
+                .collect();
+            let anchors = FxHashSet::default();
+            let mut stats = PostOptStats::default();
+            merge_collinear_edges(&mut dyn_idx, n1, w, &anchors, &mut edges, &mut stats);
+
+            assert_eq!(stats.collinear_merges, 4);
+            assert_eq!(edges.len(), 1);
+            let mut merged = edges[0].track.clone();
+            normalize_track_endpoints(&mut merged);
+            assert_eq!(merged.start, pts[0]);
+            assert_eq!(merged.end, pts[5]);
+            assert_eq!(dyn_idx.live_track_count(), 1);
+            let live_tid = edges[0].tid.expect("surviving edge must have live tid");
+            let dt = dyn_idx.track(live_tid).expect("tid must exist in dyn_idx");
+            assert_eq!(dt.seg, edges[0].track.segment());
+
+            // Mixed widths (both orders: [target, neck] and [neck, target]) with empty anchors
+            // must not merge.
+            for (w1, w2) in [(w, neck_w), (neck_w, w)] {
+                let mut g = CoarseBinGrid::with_default_bin_size(board.outline, 2);
+                let t1 = g.insert_track(Segment::new(pts[0], pts[1]), w1, 0, n1);
+                let t2 = g.insert_track(Segment::new(pts[1], pts[2]), w2, 0, n1);
+                let mut mw_edges = vec![
+                    OptEdge {
+                        track: make_track(n1, LayerId::TOP, pts[0], pts[1], w1),
+                        layer_idx: 0,
+                        tid: Some(t1),
+                    },
+                    OptEdge {
+                        track: make_track(n1, LayerId::TOP, pts[1], pts[2], w2),
+                        layer_idx: 0,
+                        tid: Some(t2),
+                    },
+                ];
+                let mut mw_stats = PostOptStats::default();
+                merge_collinear_edges(&mut g, n1, w, &anchors, &mut mw_edges, &mut mw_stats);
+                assert_eq!(mw_stats.collinear_merges, 0);
+                assert_eq!(mw_edges.len(), 2);
+                assert_eq!(g.live_track_count(), 2);
+            }
+        }
+
+        // 2. prune_dangling_spurs: topological leaf peeling removes a cascading Y-shaped spur,
+        //    a floating unanchored 2-edge chain, and a target-width tail off a necked stub, while
+        //    preserving anchor-to-anchor backbone and the necked stub itself.
+        {
+            let mut dyn_idx = CoarseBinGrid::with_default_bin_size(board.outline, 2);
+            let a0 = Point::mm(2.0, 10.0);
+            let a1 = Point::mm(26.0, 10.0);
+            let v1 = Point::mm(6.0, 10.0);
+            let v2 = Point::mm(6.0, 14.0);
+            let v3 = Point::mm(6.0, 18.0);
+            let v4 = Point::mm(10.0, 14.0);
+            let v5 = Point::mm(14.0, 14.0);
+            let u0 = Point::mm(20.0, 20.0);
+            let u1 = Point::mm(22.0, 20.0);
+            let u2 = Point::mm(24.0, 20.0);
+            let w0 = Point::mm(2.0, 20.0);
+            let w1 = Point::mm(4.0, 20.0);
+            let w2 = Point::mm(6.0, 20.0);
+
+            let specs = [
+                (a0, a1, w),      // backbone (anchored at both ends -> keep)
+                (a0, v1, w),      // Y-spur stem
+                (v1, v2, w),      // Y-spur branch 1a
+                (v2, v3, w),      // Y-spur branch 1b
+                (v2, v4, w),      // Y-spur branch 2a
+                (v4, v5, w),      // Y-spur branch 2b
+                (u0, u1, w),      // floating chain 1
+                (u1, u2, w),      // floating chain 2
+                (w0, w1, neck_w), // necked edge (not target_width -> keep)
+                (w1, w2, w),      // target-width tail off necked edge -> prune
+            ];
+            let mut edges: Vec<OptEdge> = specs
+                .iter()
+                .map(|&(s, t, ew)| {
+                    let tid = dyn_idx.insert_track(Segment::new(s, t), ew, 0, n1);
+                    OptEdge {
+                        track: make_track(n1, LayerId::TOP, s, t, ew),
+                        layer_idx: 0,
+                        tid: Some(tid),
+                    }
+                })
+                .collect();
+            let mut anchors = FxHashSet::default();
+            anchors.insert((a0, 0));
+            anchors.insert((a1, 0));
+            anchors.insert((w0, 0));
+            let mut stats = PostOptStats::default();
+            prune_dangling_spurs(&mut dyn_idx, w, &anchors, &mut edges, &mut stats);
+
+            assert_eq!(stats.spurs_pruned, 8);
+            assert_eq!(edges.len(), 2);
+            assert_eq!(dyn_idx.live_track_count(), 2);
+            assert!(
+                edges
+                    .iter()
+                    .any(|e| e.track.start == a0 && e.track.end == a1)
+            );
+            assert!(
+                edges
+                    .iter()
+                    .any(|e| e.track.start == w0 && e.track.end == w1)
+            );
+        }
+
+        // 3. run_trace_spreading: double Z-bend chain where two horizontal segments share a
+        //    vertical riser and both slide in the same pass, verifying in-place adjacency updates
+        //    and CoarseBinGrid synchronization across passes.
+        {
+            let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            let pp = PourPenalties::new(&board, &static_idx, 0.0, Nm::ZERO);
+            let rails = EscapeRails::build(&board);
+            let mut dyn_idx = CoarseBinGrid::with_default_bin_size(board.outline, 2);
+            let mut scratch = AstarScratch::new();
+            let mut counters = AstarCounters::default();
+            let mut dc = 0u64;
+            let mut dd = 0u64;
+            let routable = [0u8, 1u8];
+            let power_mask = [false, false];
+            let cfg = PostOptConfig {
+                routable_layers: &routable,
+                power_layer_mask: &power_mask,
+                via_cost_nm: 2_250_000,
+                bend_cost_nm: 50_000,
+                layer_bias_factor: 0.15,
+                power_layer_surcharge_factor: 0.0,
+                steiner_pitch_nm: 2_000_000,
+                local_steiner_pitch_nm: 500_000,
+                enable_via_minimization: false,
+                enable_trace_spreading: true,
+            };
+
+            // Chain: P1(2,10) -> (2,12) -> (12,12) [near OBS1@(8,12.6)]
+            //        -> (12,8) -> (26,8) [near OBS2@(18,7.4)] -> P2(26,10)
+            let chain_pts = [
+                Point::mm(2.0, 10.0),
+                Point::mm(2.0, 12.0),
+                Point::mm(12.0, 12.0),
+                Point::mm(12.0, 8.0),
+                Point::mm(26.0, 8.0),
+                Point::mm(26.0, 10.0),
+            ];
+            let mut edges: Vec<OptEdge> = chain_pts
+                .windows(2)
+                .map(|pair| {
+                    let tid = dyn_idx.insert_track(Segment::new(pair[0], pair[1]), w, 0, n1);
+                    OptEdge {
+                        track: make_track(n1, LayerId::TOP, pair[0], pair[1], w),
+                        layer_idx: 0,
+                        tid: Some(tid),
+                    }
+                })
+                .collect();
+
+            let mut ctx = PostOptContext {
+                static_idx: &static_idx,
+                pour_penalties: &pp,
+                rails: &rails,
+                dyn_idx: &mut dyn_idx,
+                scratch: &mut scratch,
+                cfg: &cfg,
+                counters: &mut counters,
+                dyn_candidates: &mut dc,
+                dyn_dist_calls: &mut dd,
+            };
+            let mut stats = PostOptStats::default();
+            run_trace_spreading(&mut ctx, n1, w, &[], &mut edges, &[], &mut stats);
+
+            assert!(
+                stats.spread_moves >= 2,
+                "both horizontal runs around OBS1/OBS2 must spread (got {} moves)",
+                stats.spread_moves
+            );
+            assert_eq!(ctx.dyn_idx.live_track_count(), edges.len());
+            for e in &edges {
+                let tid = e.tid.expect("all surviving spread edges must be live");
+                let dt = ctx
+                    .dyn_idx
+                    .track(tid)
+                    .expect("each surviving edge tid must match dyn_idx");
+                assert_eq!(dt.seg, e.track.segment());
+            }
+            // Verify horizontal segment 1 moved south away from OBS1 (y < 12.0) and
+            // horizontal segment 2 moved north away from OBS2 (y > 8.0).
+            let h1 = edges
+                .iter()
+                .find(|e| {
+                    e.track.start.y == e.track.end.y && e.track.start.x < Point::mm(10.0, 0.0).x
+                })
+                .expect("first horizontal run should survive");
+            let h2 = edges
+                .iter()
+                .find(|e| {
+                    e.track.start.y == e.track.end.y && e.track.end.x > Point::mm(14.0, 0.0).x
+                })
+                .expect("second horizontal run should survive");
+            assert!(
+                h1.track.start.y < Nm::from_mm(12.0),
+                "first horizontal run should slide south away from OBS1, got {:?}",
+                h1.track.start.y
+            );
+            assert!(
+                h2.track.start.y > Nm::from_mm(8.0),
+                "second horizontal run should slide north away from OBS2, got {:?}",
+                h2.track.start.y
+            );
+        }
+
+        // 4. Direct verification of `update_edge_endpoints_with_adj` exact adjacency removal
+        //    at a shared vertex (and collapse-to-zero cleanup).
+        {
+            let mut dyn_idx = CoarseBinGrid::with_default_bin_size(board.outline, 2);
+            let p0 = Point::mm(4.0, 4.0);
+            let p1 = Point::mm(8.0, 4.0);
+            let p2 = Point::mm(12.0, 4.0);
+            let p3 = Point::mm(8.0, 8.0);
+            let t0 = dyn_idx.insert_track(Segment::new(p0, p1), w, 0, n1);
+            let t1 = dyn_idx.insert_track(Segment::new(p1, p2), w, 0, n1);
+            let mut edges = vec![
+                OptEdge {
+                    track: make_track(n1, LayerId::TOP, p0, p1, w),
+                    layer_idx: 0,
+                    tid: Some(t0),
+                },
+                OptEdge {
+                    track: make_track(n1, LayerId::TOP, p1, p2, w),
+                    layer_idx: 0,
+                    tid: Some(t1),
+                },
+            ];
+            let mut adj = build_adjacency(&edges);
+            assert_eq!(adj[&(p1, 0)], vec![0, 1]);
+
+            // Moving edge 0 off shared vertex `p1` must remove ONLY `0` from `adj[&(p1, 0)]`.
+            update_edge_endpoints_with_adj(&mut dyn_idx, &mut adj, &mut edges, 0, p0, p3, n1);
+            assert_eq!(adj[&(p1, 0)], vec![1]);
+            assert_eq!(adj[&(p3, 0)], vec![0]);
+
+            // Collapsing edge 1 to zero length must clear both endpoints from `adj`.
+            update_edge_endpoints_with_adj(&mut dyn_idx, &mut adj, &mut edges, 1, p2, p2, n1);
+            assert!(edges[1].tid.is_none());
+            assert!(!adj.contains_key(&(p1, 0)));
+            assert!(!adj.contains_key(&(p2, 0)));
+        }
     }
 }

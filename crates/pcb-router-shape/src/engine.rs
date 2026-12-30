@@ -15,7 +15,7 @@ use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, IndexedPlaneTrunk, LayerRole, NetId, Nm, Pad,
     PhaseTiming, Point, Rect, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase,
     RouteSeed, RouteStats, Router, RoutingSolution, SeededComponent, SeededRouter, Segment, Track,
-    Via, build_net_components, resolve_layer_index, resolve_via_span_indices,
+    Via, build_net_components, prim_mst_order, resolve_layer_index, resolve_via_span_indices,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -2414,8 +2414,8 @@ fn ordered_routable_nets(board: &Board) -> Vec<NetId> {
     ranked.into_iter().map(|(_, id)| id).collect()
 }
 
-/// Order the pads of `net` in deterministic Prim MST visitation order (starting from the
-/// first pad index on `net`, tie-breaking by ascending pad index).
+/// Order the pads of `net` in deterministic `O(n²)` Prim MST visitation order (starting from
+/// the first pad index on `net`, tie-breaking by ascending pad index).
 fn build_net_prim_order(board: &Board, net: NetId) -> Vec<usize> {
     let pads: Vec<usize> = board
         .pads
@@ -2424,43 +2424,15 @@ fn build_net_prim_order(board: &Board, net: NetId) -> Vec<usize> {
         .filter(|(_, p)| p.net == Some(net))
         .map(|(i, _)| i)
         .collect();
-    if pads.len() <= 2 {
-        return pads;
-    }
-
-    let n = pads.len();
-    let mut in_tree = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    in_tree[0] = true;
-    order.push(pads[0]);
-
-    for _ in 1..n {
-        let mut best_d = f64::INFINITY;
-        let mut best_j = 0usize;
-        for i in 0..n {
-            if !in_tree[i] {
-                continue;
-            }
-            let pi = board.pads[pads[i]].position;
-            for j in 0..n {
-                if in_tree[j] {
-                    continue;
-                }
-                let pj = board.pads[pads[j]].position;
-                let d = octilinear_distance_nm(pi, pj);
-                if d < best_d {
-                    best_d = d;
-                    best_j = j;
-                }
-            }
-        }
-        in_tree[best_j] = true;
-        order.push(pads[best_j]);
-    }
-    order
+    prim_mst_order(pads.len(), 0, |i, j| {
+        octilinear_distance_nm(board.pads[pads[i]].position, board.pads[pads[j]].position)
+    })
+    .into_iter()
+    .map(|idx| pads[idx])
+    .collect()
 }
 
-/// Order [`SeededComponent`]s in deterministic Prim MST visitation order starting from
+/// Order [`SeededComponent`]s in deterministic `O(n²)` Prim MST visitation order starting from
 /// `start_comp` (typically a component carrying a **Plane Trunk**, else `0`).
 fn prim_mst_component_order(
     pads: &[&Pad],
@@ -2468,11 +2440,9 @@ fn prim_mst_component_order(
     trunk_accels: &[IndexedTrunkAccel<'_>],
     start_comp: usize,
 ) -> Vec<usize> {
-    let n = components.len();
-    if n <= 1 {
-        return (0..n).collect();
-    }
-    let comp_dist = |a: &SeededComponent, b: &SeededComponent| -> f64 {
+    prim_mst_order(components.len(), start_comp, |i, j| {
+        let a = &components[i];
+        let b = &components[j];
         let mut best = f64::INFINITY;
         for &pa in &a.local_pads {
             let p_a = pads[pa].position;
@@ -2494,34 +2464,7 @@ fn prim_mst_component_order(
             }
         }
         best
-    };
-
-    let mut in_tree = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    in_tree[start_comp] = true;
-    order.push(start_comp);
-    for _ in 1..n {
-        let mut best_d = f64::INFINITY;
-        let mut best_j = 0usize;
-        for i in 0..n {
-            if !in_tree[i] {
-                continue;
-            }
-            for j in 0..n {
-                if in_tree[j] {
-                    continue;
-                }
-                let d = comp_dist(&components[i], &components[j]);
-                if d < best_d {
-                    best_d = d;
-                    best_j = j;
-                }
-            }
-        }
-        in_tree[best_j] = true;
-        order.push(best_j);
-    }
-    order
+    })
 }
 
 #[inline]
@@ -6592,5 +6535,99 @@ mod slice6_engine_tests {
         let res = router.route_seeded_observed(&board, &RouteSeed::default(), Some(&mut obs));
         assert_eq!(res, Err(RouteError::Cancelled));
         assert_eq!(obs.polls.get(), 6);
+    }
+
+    #[test]
+    fn prim_mst_helpers_preserve_empty_singleton_and_deterministic_tie_breaking() {
+        let mut b = Board::builder("prim_parity", Rect::from_mm(0.0, 0.0, 40.0, 40.0)).layers(2);
+        let n_empty = b.add_net("EMPTY");
+        let n_one = b.add_net("ONE");
+        let n_two = b.add_net("TWO");
+        let n_multi = b.add_net("MULTI");
+
+        b.add_smd_circle_pad(
+            "S0",
+            Point::mm(2.0, 2.0),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(n_one),
+        );
+        b.add_smd_circle_pad(
+            "T0",
+            Point::mm(4.0, 2.0),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(n_two),
+        );
+        b.add_smd_circle_pad(
+            "T1",
+            Point::mm(8.0, 2.0),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(n_two),
+        );
+        // 5-pad star/chain with symmetric equidistant pairs to verify O(n²) Prim tie-breaking:
+        // M0=(10,10), M1=(20,10), M2=(15,10), M3=(5,10), M4=(15,15).
+        // From M0: M2 (dist 5) and M3 (dist 5) tie -> M2 (smaller index) wins.
+        // Next from {M0, M2}: M1 (dist 5 from M2), M3 (dist 5 from M0), M4 (dist 5 from M2) tie
+        // -> M1 wins, then M3, then M4!
+        for (name, pt) in [
+            ("M0", Point::mm(10.0, 10.0)),
+            ("M1", Point::mm(20.0, 10.0)),
+            ("M2", Point::mm(15.0, 10.0)),
+            ("M3", Point::mm(5.0, 10.0)),
+            ("M4", Point::mm(15.0, 15.0)),
+        ] {
+            b.add_smd_circle_pad(name, pt, Nm::from_um(400), LayerId::TOP, Some(n_multi));
+        }
+        let board = b.build();
+
+        assert_eq!(build_net_prim_order(&board, n_empty), Vec::<usize>::new());
+        assert_eq!(build_net_prim_order(&board, n_one), vec![0]);
+        assert_eq!(build_net_prim_order(&board, n_two), vec![1, 2]);
+        assert_eq!(build_net_prim_order(&board, n_multi), vec![3, 5, 4, 6, 7]);
+
+        // Component order: empty, singleton, and 4 components starting from non-zero start_comp.
+        let pads: Vec<&Pad> = board.pads[3..8].iter().collect();
+        let comps = vec![
+            SeededComponent {
+                local_pads: vec![1], // M1=(20,10)
+                fixed_track_indices: Vec::new(),
+                fixed_via_indices: Vec::new(),
+                trunk_indices: Vec::new(),
+            },
+            SeededComponent {
+                local_pads: vec![3], // M3=(5,10)
+                fixed_track_indices: Vec::new(),
+                fixed_via_indices: Vec::new(),
+                trunk_indices: Vec::new(),
+            },
+            SeededComponent {
+                local_pads: vec![0], // M0=(10,10) -> start_comp = 2
+                fixed_track_indices: Vec::new(),
+                fixed_via_indices: Vec::new(),
+                trunk_indices: Vec::new(),
+            },
+            SeededComponent {
+                local_pads: vec![2], // M2=(15,10)
+                fixed_track_indices: Vec::new(),
+                fixed_via_indices: Vec::new(),
+                trunk_indices: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            prim_mst_component_order(&pads, &[], &[], 0),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            prim_mst_component_order(&pads, &comps[..1], &[], 0),
+            vec![0]
+        );
+        // From comp 2 (x=10): comp 1 (x=5, dist 5) and comp 3 (x=15, dist 5) tie -> comp 1 wins,
+        // then comp 3 (dist 5 from comp 2), then comp 0 (x=20, dist 5 from comp 3).
+        assert_eq!(
+            prim_mst_component_order(&pads, &comps, &[], 2),
+            vec![2, 1, 3, 0]
+        );
     }
 }
