@@ -1240,6 +1240,8 @@ mod tests {
             phase: pcb_core::RoutePhase::SignalRouting,
             iteration: Some(2),
             net: Some(net_id),
+            conflicting_nets: None,
+            unrouted_nets: None,
             kind: EventKind::NetRouted,
         };
         let event_json = encode_event_meta_json(meta, Some(&board));

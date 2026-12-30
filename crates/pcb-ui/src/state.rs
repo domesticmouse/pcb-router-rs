@@ -380,6 +380,8 @@ mod tests {
             phase: RoutePhase::PlaneFanout,
             iteration: None,
             net: None,
+            conflicting_nets: None,
+            unrouted_nets: None,
             kind: EventKind::PhaseStarted,
         };
         assert_eq!(
@@ -392,6 +394,8 @@ mod tests {
             phase: RoutePhase::SignalRouting,
             iteration: Some(2),
             net: None,
+            conflicting_nets: None,
+            unrouted_nets: None,
             kind: EventKind::IterationStarted,
         };
         assert_eq!(
@@ -404,6 +408,8 @@ mod tests {
             phase: RoutePhase::SignalRouting,
             iteration: Some(2),
             net: Some(gnd),
+            conflicting_nets: None,
+            unrouted_nets: None,
             kind: EventKind::NetRouted,
         };
         assert_eq!(
@@ -416,6 +422,8 @@ mod tests {
             phase: RoutePhase::SignalRouting,
             iteration: Some(2),
             net: Some(NetId(999)),
+            conflicting_nets: None,
+            unrouted_nets: None,
             kind: EventKind::NetRippedUp,
         };
         assert_eq!(
@@ -428,6 +436,8 @@ mod tests {
             phase: RoutePhase::PourStitch,
             iteration: None,
             net: None,
+            conflicting_nets: None,
+            unrouted_nets: None,
             kind: EventKind::LockedCopperAdded,
         };
         assert_eq!(
@@ -440,6 +450,8 @@ mod tests {
             phase: RoutePhase::PourFill,
             iteration: None,
             net: None,
+            conflicting_nets: None,
+            unrouted_nets: None,
             kind: EventKind::PoursUpdated,
         };
         assert_eq!(
