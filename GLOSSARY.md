@@ -54,6 +54,10 @@ _Avoid_: PTH pad, thru-hole
 An undrilled copper pad present only on its specified copper layers, where placing a via inside the pad copper is governed by via-in-pad design rules.
 _Avoid_: SMT pad
 
+**Exposed Thermal Pad**:
+A large **Surface-Mount Pad (SMD)** beneath a component package (such as a QFN or DFN center pad) intended for heat dissipation and ground/power return, where interior vias are normal and distinct from **Thermal Relief**.
+_Avoid_: Thermal pad, thermal relief, heatsink relief
+
 **Non-Plated Through-Hole (NPTH)**:
 An unplated mechanical drill hole represented as an unconnected all-layer pad whose drill diameter equals its outer diameter.
 _Avoid_: Mounting hole via, plated hole
@@ -105,7 +109,7 @@ The actual solid copper polygons present on a single copper layer for a net (suc
 _Avoid_: Zone outline, pour region
 
 **Thermal Relief**:
-A spoke-and-gap connection joining a same-net pad to a surrounding **Filled Copper Zone** through narrow copper bridges that limit heat dissipation during soldering.
+A spoke-and-gap connection joining a same-net pad to a surrounding **Filled Copper Zone** through narrow copper bridges that limit heat dissipation during soldering, distinct from an **Exposed Thermal Pad**.
 _Avoid_: Thermal pad, wagon wheel, spoked connection
 
 **Anti-Pad**:
