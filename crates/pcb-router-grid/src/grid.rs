@@ -33,6 +33,63 @@ pub(crate) const STATIC_ORTHO_N_BLOCKED: u8 = 0x20;
 pub(crate) const PAD_EDGE_NEARBY: u8 = 0x40;
 pub(crate) const FIXED_EDGE_NEARBY: u8 = 0x80;
 
+/// Returns `true` when `(active_w, active_clr)` can require strictly more track clearance than
+/// the default-anchored radius `base_w/2 + max(c_foreign, base_clr)` against at least one foreign
+/// feature clearance `c_foreign`.
+#[inline]
+pub(crate) fn can_expand_track_clearance(
+    active_w: Nm,
+    active_clr: Nm,
+    base_w: Nm,
+    base_clr: Nm,
+) -> bool {
+    active_w.half_f64() + (active_clr.max(base_clr).0 as f64)
+        > base_w.half_f64() + (base_clr.0 as f64)
+}
+
+/// Returns `true` when `(active_w, active_clr)` can require strictly more track or via clearance
+/// than the default-anchored radii against at least one foreign feature clearance `c_foreign`.
+#[inline]
+pub(crate) fn can_expand_any_clearance(
+    active_w: Nm,
+    active_clr: Nm,
+    base_w: Nm,
+    base_clr: Nm,
+) -> bool {
+    can_expand_track_clearance(active_w, active_clr, base_w, base_clr) || active_clr > base_clr
+}
+
+/// Returns `true` when `(active_w, active_clr)` can require strictly less track clearance than
+/// the default-anchored radius `base_w/2 + max(c_foreign, base_clr)` against at least one foreign
+/// feature clearance `c_foreign`.
+#[inline]
+pub(crate) fn can_shrink_track_clearance(
+    active_w: Nm,
+    active_clr: Nm,
+    base_w: Nm,
+    base_clr: Nm,
+) -> bool {
+    active_w.half_f64() + (active_clr.min(base_clr).0 as f64)
+        < base_w.half_f64() + (base_clr.0 as f64)
+}
+
+/// Invoke `f` for every element in sorted, deduplicated slice `a` not present in sorted slice `b`.
+#[inline]
+fn for_each_sorted_diff(a: &[u32], mut b: &[u32], mut f: impl FnMut(u32)) {
+    for &x in a {
+        while let Some((&y, rest)) = b.split_first() {
+            if y < x {
+                b = rest;
+            } else {
+                break;
+            }
+        }
+        if b.first() != Some(&x) {
+            f(x);
+        }
+    }
+}
+
 /// Conservative integer-nanometer reach `(max_trace_w / 2 + max_clr) + ceil(pitch / sqrt(2))`
 /// used to stamp [`PAD_EDGE_NEARBY`] and [`FIXED_EDGE_NEARBY`] around pad and fixed-copper edges.
 #[inline]
@@ -156,17 +213,41 @@ impl HaloTable {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    fn empty() -> Self {
+        Self {
+            tt: Vec::new(),
+            tv: Vec::new(),
+            vt: Vec::new(),
+            vv: Vec::new(),
+            slash_to_track: Vec::new(),
+            track_to_slash: Vec::new(),
+            bslash_to_track: Vec::new(),
+            track_to_bslash: Vec::new(),
+            slash_to_via: Vec::new(),
+            via_to_slash: Vec::new(),
+            bslash_to_via: Vec::new(),
+            via_to_bslash: Vec::new(),
+        }
+    }
+
+    fn track_is_empty(&self) -> bool {
         self.tt.is_empty()
-            && self.tv.is_empty()
             && self.vt.is_empty()
-            && self.vv.is_empty()
             && self.slash_to_track.is_empty()
             && self.bslash_to_track.is_empty()
-            && self.slash_to_via.is_empty()
-            && self.bslash_to_via.is_empty()
             && self.via_to_slash.is_empty()
             && self.via_to_bslash.is_empty()
+    }
+
+    fn via_is_empty(&self) -> bool {
+        self.tv.is_empty()
+            && self.vv.is_empty()
+            && self.slash_to_via.is_empty()
+            && self.bslash_to_via.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.track_is_empty() && self.via_is_empty()
     }
 
     fn heap_bytes(&self) -> usize {
@@ -187,13 +268,14 @@ impl HaloTable {
     }
 }
 
-/// Precomputed base-anchored halo tables for a single distinct `(trace_width, clearance)` rule class.
+/// Precomputed default-anchored halo tables for a single distinct `(trace_width, clearance)` rule class.
 ///
-/// Net `A` with `(w_A, c_A)` stamps against the board-minimum base rule `(base_w, base_c)`:
-/// - `r_tt = w_A/2 + base_w/2 + c_A`
-/// - `r_tv = w_A/2 + via_d/2 + c_A`
-/// - `r_vt = via_d/2 + base_w/2 + c_A`
-/// - `r_vv = via_d + c_A`
+/// Net `A` with `(w_A, c_A)` stamps permanently against the board default anchor `(base_w, base_c)`
+/// using `anchor_c = max(c_A, base_c)`:
+/// - `r_tt = w_A/2 + base_w/2 + anchor_c`
+/// - `r_tv = w_A/2 + via_d/2 + anchor_c`
+/// - `r_vt = via_d/2 + base_w/2 + anchor_c`
+/// - `r_vv = via_d + anchor_c`
 pub(crate) struct NetRuleHalos {
     pub(crate) trace_width: Nm,
     pub(crate) clearance: Nm,
@@ -205,11 +287,19 @@ pub(crate) struct NetRuleHalos {
 }
 
 impl NetRuleHalos {
-    fn new(trace_width: Nm, clearance: Nm, base_w: Nm, via_d: Nm, pitch_f: f64) -> Self {
-        let r_tt = trace_width.half_f64() + base_w.half_f64() + clearance.0 as f64;
-        let r_tv = trace_width.half_f64() + via_d.half_f64() + clearance.0 as f64;
-        let r_vt = via_d.half_f64() + base_w.half_f64() + clearance.0 as f64;
-        let r_vv = via_d.0 as f64 + clearance.0 as f64;
+    fn new(
+        trace_width: Nm,
+        clearance: Nm,
+        base_w: Nm,
+        base_c: Nm,
+        via_d: Nm,
+        pitch_f: f64,
+    ) -> Self {
+        let anchor_c = clearance.max(base_c).0 as f64;
+        let r_tt = trace_width.half_f64() + base_w.half_f64() + anchor_c;
+        let r_tv = trace_width.half_f64() + via_d.half_f64() + anchor_c;
+        let r_vt = via_d.half_f64() + base_w.half_f64() + anchor_c;
+        let r_vv = via_d.0 as f64 + anchor_c;
         let table = HaloTable::from_annuli((0.0, 0.0, 0.0, 0.0), (r_tt, r_tv, r_vt, r_vv), pitch_f);
         Self {
             trace_width,
@@ -227,15 +317,29 @@ impl NetRuleHalos {
     }
 }
 
-/// Positive outer annular halo offsets `[r_base(A), r_exact(A, B))` temporarily stamped
-/// from already-routed net `A` when routing a net `B` whose rule exceeds `(base_w, base_c)`.
+/// Pairwise clearance delta between an already-routed net `A` (permanently stamped at its
+/// default-anchored radii `a.r_*`) and an active net `B` (`(b.trace_width, b.clearance)`).
+///
+/// Track/diagonal channels (`tt`, `vt`) and via channels (`tv`, `vv`) independently either expand
+/// (`+1` on outer annulus `[r_anchor, req)`) or shrink (`-1` on exact deduplicated
+/// `set_diff(anchor_cells(A), core_cells(A, B))`). Discrete lattice table emptiness is tracked
+/// separately from continuous stub/seeded-via annulus presence so zero-offset discrete tables
+/// skip lattice cell loops in `O(1)`.
 pub(crate) struct PairwiseAnnulusHalos {
-    pub(crate) is_empty: bool,
-    pub(crate) inner_tt: f64,
-    pub(crate) outer_tt: f64,
-    pub(crate) inner_tv: f64,
-    pub(crate) outer_tv: f64,
-    pub(crate) table: HaloTable,
+    pub(crate) add_table: HaloTable,
+    pub(crate) add_table_is_empty: bool,
+    pub(crate) add_stub_radii: (f64, f64, f64, f64),
+    pub(crate) add_via_radii: (f64, f64, f64, f64),
+    pub(crate) has_add_continuous: bool,
+    pub(crate) sub_table: HaloTable,
+    pub(crate) core_table: HaloTable,
+    pub(crate) sub_track_table_is_empty: bool,
+    pub(crate) sub_via_table_is_empty: bool,
+    pub(crate) has_sub_continuous: bool,
+    pub(crate) sub_stub_radii: (f64, f64, f64, f64),
+    pub(crate) sub_via_radii: (f64, f64, f64, f64),
+    pub(crate) core_stub_radii: (f64, f64, f64, f64),
+    pub(crate) core_via_radii: (f64, f64, f64, f64),
 }
 
 impl PairwiseAnnulusHalos {
@@ -246,24 +350,122 @@ impl PairwiseAnnulusHalos {
         let req_vt = via_d.half_f64() + b.trace_width.half_f64() + eff_c;
         let req_vv = via_d.0 as f64 + eff_c;
 
-        let table = HaloTable::from_annuli(
-            (a.r_tt, a.r_tv, a.r_vt, a.r_vv),
-            (req_tt, req_tv, req_vt, req_vv),
-            pitch_f,
+        let add_track = req_tt > a.r_tt + 1e-6;
+        let add_via = req_tv > a.r_tv + 1e-6;
+        let add_table = if add_track || add_via {
+            HaloTable::from_annuli(
+                (
+                    if add_track { a.r_tt } else { 0.0 },
+                    if add_via { a.r_tv } else { 0.0 },
+                    if add_track { a.r_vt } else { 0.0 },
+                    if add_via { a.r_vv } else { 0.0 },
+                ),
+                (
+                    if add_track { req_tt } else { 0.0 },
+                    if add_via { req_tv } else { 0.0 },
+                    if add_track { req_vt } else { 0.0 },
+                    if add_via { req_vv } else { 0.0 },
+                ),
+                pitch_f,
+            )
+        } else {
+            HaloTable::empty()
+        };
+        let add_table_is_empty = add_table.is_empty();
+        let add_stub_radii = (
+            if add_track { a.r_tt } else { 0.0 },
+            if add_track { req_tt } else { 0.0 },
+            if add_via { a.r_tv } else { 0.0 },
+            if add_via { req_tv } else { 0.0 },
         );
-        let is_empty = table.is_empty() && req_tt <= a.r_tt + 1e-6 && req_tv <= a.r_tv + 1e-6;
+        let add_via_radii = (
+            if add_track { a.r_vt } else { 0.0 },
+            if add_track { req_vt } else { 0.0 },
+            if add_via { a.r_vv } else { 0.0 },
+            if add_via { req_vv } else { 0.0 },
+        );
+        let has_add_continuous = add_track || add_via;
+
+        let sub_track = req_tt + 1e-6 < a.r_tt;
+        let sub_via = req_tv + 1e-6 < a.r_tv;
+        let (sub_table, core_table) = if sub_track || sub_via {
+            let sub = HaloTable::from_annuli(
+                (
+                    if sub_track { req_tt } else { 0.0 },
+                    if sub_via { req_tv } else { 0.0 },
+                    if sub_track { req_vt } else { 0.0 },
+                    if sub_via { req_vv } else { 0.0 },
+                ),
+                (
+                    if sub_track { a.r_tt } else { 0.0 },
+                    if sub_via { a.r_tv } else { 0.0 },
+                    if sub_track { a.r_vt } else { 0.0 },
+                    if sub_via { a.r_vv } else { 0.0 },
+                ),
+                pitch_f,
+            );
+            let core = HaloTable::from_annuli(
+                (0.0, 0.0, 0.0, 0.0),
+                (
+                    if sub_track { req_tt } else { 0.0 },
+                    if sub_via { req_tv } else { 0.0 },
+                    if sub_track { req_vt } else { 0.0 },
+                    if sub_via { req_vv } else { 0.0 },
+                ),
+                pitch_f,
+            );
+            (sub, core)
+        } else {
+            (HaloTable::empty(), HaloTable::empty())
+        };
+        let sub_track_table_is_empty = sub_table.track_is_empty();
+        let sub_via_table_is_empty = sub_table.via_is_empty();
+        let has_sub_continuous = sub_track || sub_via;
+        let sub_stub_radii = (
+            if sub_track { req_tt } else { 0.0 },
+            if sub_track { a.r_tt } else { 0.0 },
+            if sub_via { req_tv } else { 0.0 },
+            if sub_via { a.r_tv } else { 0.0 },
+        );
+        let sub_via_radii = (
+            if sub_track { req_vt } else { 0.0 },
+            if sub_track { a.r_vt } else { 0.0 },
+            if sub_via { req_vv } else { 0.0 },
+            if sub_via { a.r_vv } else { 0.0 },
+        );
+        let core_stub_radii = (
+            0.0,
+            if sub_track { req_tt } else { 0.0 },
+            0.0,
+            if sub_via { req_tv } else { 0.0 },
+        );
+        let core_via_radii = (
+            0.0,
+            if sub_track { req_vt } else { 0.0 },
+            0.0,
+            if sub_via { req_vv } else { 0.0 },
+        );
+
         Self {
-            is_empty,
-            inner_tt: a.r_tt,
-            outer_tt: req_tt,
-            inner_tv: a.r_tv,
-            outer_tv: req_tv,
-            table,
+            add_table,
+            add_table_is_empty,
+            add_stub_radii,
+            add_via_radii,
+            has_add_continuous,
+            sub_table,
+            core_table,
+            sub_track_table_is_empty,
+            sub_via_table_is_empty,
+            has_sub_continuous,
+            sub_stub_radii,
+            sub_via_radii,
+            core_stub_radii,
+            core_via_radii,
         }
     }
 
     fn heap_bytes(&self) -> usize {
-        self.table.heap_bytes()
+        self.add_table.heap_bytes() + self.sub_table.heap_bytes() + self.core_table.heap_bytes()
     }
 }
 
@@ -427,15 +629,15 @@ pub(crate) struct GridEngine<'a> {
     pub(crate) outline_indexed: Option<IndexedPolygon<'a>>,
     /// Pre-indexed interior board cutouts (if any).
     pub(crate) cutouts_indexed: Vec<IndexedPolygon<'a>>,
-    /// Minimum net trace width across all nets (anchor for asymmetric inter-net stamping).
+    /// Board default trace width anchor (`board.rules.trace_width`) for inter-net stamping.
     pub(crate) base_w: Nm,
-    /// Minimum net clearance across all nets (anchor for asymmetric inter-net stamping).
+    /// Board default clearance anchor (`board.rules.clearance`) for inter-net stamping.
     pub(crate) base_c: Nm,
-    /// Maximum clearance across all nets (for conservative Tier-2 foreign-pad BVH query padding).
+    /// Maximum clearance across all nets (for conservative BVH query padding).
     pub(crate) max_clr: Nm,
-    /// Cached base-anchored halos per distinct `(trace_width, clearance)` rule class.
+    /// Cached default-anchored halos per distinct `(trace_width, clearance)` rule class.
     pub(crate) rule_halos: Vec<NetRuleHalos>,
-    /// Cached pairwise outer annular deltas indexed `[rule_a][rule_b]`.
+    /// Cached pairwise additive/subtractive deltas indexed `[rule_a][rule_b]`.
     pub(crate) pairwise_annuli: Vec<Vec<PairwiseAnnulusHalos>>,
     /// Precomputed halo offsets `(dx, dy)` (excluding `(0, 0)`) for same-net via drill overlap.
     pub(crate) halo_via_drill: Vec<(i32, i32)>,
@@ -447,16 +649,25 @@ pub(crate) struct GridEngine<'a> {
     pub(crate) occ_diag_slash: Vec<u16>,
     /// Present occupancy count for `\` diagonal steps in unit square `sq`.
     pub(crate) occ_diag_bslash: Vec<u16>,
-    /// Temporary wide/HV outer-ring stamps recorded for exact rollback on net exit.
+    /// Temporary additive (`+1`) outer-ring stamps recorded for exact rollback on net exit.
     pub(crate) temp_net_occ_t: Vec<u32>,
     pub(crate) temp_net_occ_v: Vec<u32>,
     pub(crate) temp_net_occ_slash: Vec<u32>,
     pub(crate) temp_net_occ_bslash: Vec<u32>,
-    /// Reusable per-net stamping and congestion scratch buffers (`Vec<u32>`).
+    /// Temporary subtractive (`-1`) `anchor \ core` deltas recorded for exact rollback on net exit.
+    pub(crate) temp_net_sub_t: Vec<u32>,
+    pub(crate) temp_net_sub_v: Vec<u32>,
+    pub(crate) temp_net_sub_slash: Vec<u32>,
+    pub(crate) temp_net_sub_bslash: Vec<u32>,
+    /// Reusable per-net stamping, core-set, and congestion scratch buffers (`Vec<u32>`).
     pub(crate) stamped_t: Vec<u32>,
     pub(crate) stamped_v: Vec<u32>,
     pub(crate) stamped_slash: Vec<u32>,
     pub(crate) stamped_bslash: Vec<u32>,
+    pub(crate) core_t: Vec<u32>,
+    pub(crate) core_v: Vec<u32>,
+    pub(crate) core_slash: Vec<u32>,
+    pub(crate) core_bslash: Vec<u32>,
     pub(crate) congested_cells: Vec<u32>,
     pub(crate) congested_diag: Vec<u32>,
     /// Accumulated PathFinder history cost at `idx` (tracks and vias).
@@ -501,6 +712,18 @@ pub(crate) struct GridEngine<'a> {
     /// Deterministic counter of initial A* heap seeds pushed across `astar_search_to_tree` calls.
     #[cfg(test)]
     pub(crate) total_astar_heap_seeds: u64,
+    /// Deterministic counter of `apply_annular_net_deltas` invocations that entered the route loop.
+    #[cfg(test)]
+    pub(crate) total_annular_delta_calls: u64,
+    /// Deterministic counter of lattice cell scans executed inside `apply_annular_net_deltas`.
+    #[cfg(test)]
+    pub(crate) total_annular_lattice_scans: u64,
+    /// Deterministic counter of `collect_route_halo_cells` calls inside `apply_annular_net_deltas`.
+    #[cfg(test)]
+    pub(crate) total_annular_collect_calls: u64,
+    /// Deterministic counter of subtraction core-set collections inside `apply_annular_net_deltas`.
+    #[cfg(test)]
+    pub(crate) total_sub_core_scans: u64,
 }
 
 impl<'a> GridEngine<'a> {
@@ -519,18 +742,16 @@ impl<'a> GridEngine<'a> {
         let nl = geom.nl;
         let total = geom.total_cells();
 
-        // Minimum-base anchor across all nets so every net satisfies w_A >= base_w, c_A >= base_c.
-        let mut base_w = board.rules.trace_width;
-        let mut base_c = board.rules.clearance;
-        let mut max_w = board.rules.trace_width;
-        let mut max_clr = board.rules.clearance;
-        let mut distinct_rules: Vec<(Nm, Nm)> =
-            vec![(board.rules.trace_width, board.rules.clearance)];
+        // Anchor permanently at board defaults (`rules.trace_width`, `rules.clearance`) so narrow or
+        // tighter-clearance nets never pull down the anchor for default nets.
+        let base_w = board.rules.trace_width;
+        let base_c = board.rules.clearance;
+        let mut max_w = base_w;
+        let mut max_clr = base_c;
+        let mut distinct_rules: Vec<(Nm, Nm)> = vec![(base_w, base_c)];
         for net in &board.nets {
             let w = board.effective_trace_width(net.id);
-            let c = board.effective_clearance(Some(net.id), None);
-            base_w = base_w.min(w);
-            base_c = base_c.min(c);
+            let c = board.effective_clearance(Some(net.id), Some(net.id));
             max_w = max_w.max(w);
             max_clr = max_clr.max(c);
             if !distinct_rules.contains(&(w, c)) {
@@ -542,7 +763,7 @@ impl<'a> GridEngine<'a> {
 
         let rule_halos: Vec<NetRuleHalos> = distinct_rules
             .iter()
-            .map(|&(w, c)| NetRuleHalos::new(w, c, base_w, via_d, pitch_f))
+            .map(|&(w, c)| NetRuleHalos::new(w, c, base_w, base_c, via_d, pitch_f))
             .collect();
         let pairwise_annuli: Vec<Vec<PairwiseAnnulusHalos>> = rule_halos
             .iter()
@@ -719,10 +940,18 @@ impl<'a> GridEngine<'a> {
             temp_net_occ_v: Vec::new(),
             temp_net_occ_slash: Vec::new(),
             temp_net_occ_bslash: Vec::new(),
+            temp_net_sub_t: Vec::new(),
+            temp_net_sub_v: Vec::new(),
+            temp_net_sub_slash: Vec::new(),
+            temp_net_sub_bslash: Vec::new(),
             stamped_t: Vec::new(),
             stamped_v: Vec::new(),
             stamped_slash: Vec::new(),
             stamped_bslash: Vec::new(),
+            core_t: Vec::new(),
+            core_v: Vec::new(),
+            core_slash: Vec::new(),
+            core_bslash: Vec::new(),
             congested_cells: Vec::new(),
             congested_diag: Vec::new(),
             history: vec![0; total],
@@ -749,6 +978,14 @@ impl<'a> GridEngine<'a> {
             ripups: 0,
             #[cfg(test)]
             total_astar_heap_seeds: 0,
+            #[cfg(test)]
+            total_annular_delta_calls: 0,
+            #[cfg(test)]
+            total_annular_lattice_scans: 0,
+            #[cfg(test)]
+            total_annular_collect_calls: 0,
+            #[cfg(test)]
+            total_sub_core_scans: 0,
         };
 
         // Populate static_flags at base `board.rules.trace_width` (not global max_trace_w),
@@ -781,7 +1018,7 @@ impl<'a> GridEngine<'a> {
     #[inline]
     pub(crate) fn rule_index_for_net(&self, net_id: NetId) -> usize {
         let w = self.board.effective_trace_width(net_id);
-        let c = self.board.effective_clearance(Some(net_id), None);
+        let c = self.board.effective_clearance(Some(net_id), Some(net_id));
         self.rule_halos
             .iter()
             .position(|r| r.trace_width == w && r.clearance == c)
@@ -789,9 +1026,9 @@ impl<'a> GridEngine<'a> {
     }
 
     #[inline]
-    pub(crate) fn exceeds_base_rule(&self, rule_idx: usize) -> bool {
+    pub(crate) fn needs_pairwise_delta(&self, rule_idx: usize) -> bool {
         let r = &self.rule_halos[rule_idx];
-        r.trace_width > self.base_w || r.clearance > self.base_c
+        r.trace_width != self.base_w || r.clearance != self.base_c
     }
 
     #[inline]
@@ -1094,10 +1331,18 @@ impl<'a> GridEngine<'a> {
             + self.temp_net_occ_v.capacity() * std::mem::size_of::<u32>()
             + self.temp_net_occ_slash.capacity() * std::mem::size_of::<u32>()
             + self.temp_net_occ_bslash.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_sub_t.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_sub_v.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_sub_slash.capacity() * std::mem::size_of::<u32>()
+            + self.temp_net_sub_bslash.capacity() * std::mem::size_of::<u32>()
             + self.stamped_t.capacity() * std::mem::size_of::<u32>()
             + self.stamped_v.capacity() * std::mem::size_of::<u32>()
             + self.stamped_slash.capacity() * std::mem::size_of::<u32>()
             + self.stamped_bslash.capacity() * std::mem::size_of::<u32>()
+            + self.core_t.capacity() * std::mem::size_of::<u32>()
+            + self.core_v.capacity() * std::mem::size_of::<u32>()
+            + self.core_slash.capacity() * std::mem::size_of::<u32>()
+            + self.core_bslash.capacity() * std::mem::size_of::<u32>()
             + self.congested_cells.capacity() * std::mem::size_of::<u32>()
             + self.congested_diag.capacity() * std::mem::size_of::<u32>()
             + self.history.capacity() * std::mem::size_of::<u32>()
@@ -1148,7 +1393,7 @@ impl<'a> GridEngine<'a> {
         collect_route_halo_cells(
             geom,
             route,
-            &halos.table,
+            Some(&halos.table),
             true,
             halos.trace_width,
             (0.0, halos.r_tt, 0.0, halos.r_tv),
@@ -1201,10 +1446,15 @@ impl<'a> GridEngine<'a> {
         }
     }
 
-    /// Temporarily stamp the positive outer annular deltas `[r_base(A), r_exact(A, B))`
-    /// from all currently routed nets `A != skip_slot` into `occ_*` before checking conflicts
-    /// or routing a net `B` (`active_rule_idx`) whose rule exceeds `(base_w, base_c)`.
+    /// Temporarily adjust occupancy grids for all currently routed nets `A != skip_slot` from
+    /// their default-anchored radii `r_anchor(A)` to exact pairwise radii `req(A, B)` for active
+    /// net `B` (`active_rule_idx`):
+    /// - Expanding channels add `+1` on outer annulus `[r_anchor(A), req(A, B))`.
+    /// - Shrinking channels (narrow / tighter-clearance nets) subtract `-1` on exact deduplicated
+    ///   `set_diff(anchor_cells(A), core_cells(A, B))`, skipping lattice loops in `O(1)` when the
+    ///   discrete subtraction table is empty.
     ///
+    /// Default-rule nets (`!needs_pairwise_delta`) return immediately in `O(1)`.
     /// Must be paired with [`Self::rollback_annular_net_deltas`] on every exit path.
     pub(crate) fn apply_annular_net_deltas(
         &mut self,
@@ -1216,12 +1466,21 @@ impl<'a> GridEngine<'a> {
         debug_assert!(self.temp_net_occ_v.is_empty());
         debug_assert!(self.temp_net_occ_slash.is_empty());
         debug_assert!(self.temp_net_occ_bslash.is_empty());
+        debug_assert!(self.temp_net_sub_t.is_empty());
+        debug_assert!(self.temp_net_sub_v.is_empty());
+        debug_assert!(self.temp_net_sub_slash.is_empty());
+        debug_assert!(self.temp_net_sub_bslash.is_empty());
 
-        if !self.exceeds_base_rule(active_rule_idx) {
+        if !self.needs_pairwise_delta(active_rule_idx) {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.total_annular_delta_calls += 1;
         }
 
         let geom = self.geom;
+        let via_d = self.board.rules.via_diameter;
 
         for (slot, maybe_route) in routes.iter().enumerate() {
             if slot == skip_slot {
@@ -1231,54 +1490,137 @@ impl<'a> GridEngine<'a> {
                 continue;
             };
             let ann = &self.pairwise_annuli[other.rule_idx][active_rule_idx];
-            if ann.is_empty {
-                continue;
-            }
-
             let other_halos = &self.rule_halos[other.rule_idx];
-            let active_halos = &self.rule_halos[active_rule_idx];
-            let eff_c = other_halos.clearance.max(active_halos.clearance).0 as f64;
-            let req_vt = self.board.rules.via_diameter.half_f64()
-                + active_halos.trace_width.half_f64()
-                + eff_c;
-            let req_vv = self.board.rules.via_diameter.0 as f64 + eff_c;
-            collect_route_halo_cells(
-                geom,
-                other,
-                &ann.table,
-                false,
-                other_halos.trace_width,
-                (ann.inner_tt, ann.outer_tt, ann.inner_tv, ann.outer_tv),
-                (other_halos.r_vt, req_vt, other_halos.r_vv, req_vv),
-                self.board.rules.via_diameter,
-                &mut self.stamped_t,
-                &mut self.stamped_v,
-                &mut self.stamped_slash,
-                &mut self.stamped_bslash,
-            );
+            let has_offgrid = !other.stub_segments.is_empty() || !other.seeded_vias.is_empty();
 
-            for &id in &self.stamped_t {
-                self.occ_track[id as usize] = self.occ_track[id as usize].saturating_add(1);
-                self.temp_net_occ_t.push(id);
+            // 1. Additive (+1) outer annulus for expanding channels.
+            let run_add_lattice = !ann.add_table_is_empty;
+            let run_add_cont = ann.has_add_continuous && has_offgrid;
+            if run_add_lattice || run_add_cont {
+                #[cfg(test)]
+                {
+                    self.total_annular_collect_calls += 1;
+                    if run_add_lattice {
+                        self.total_annular_lattice_scans += 1;
+                    }
+                }
+                collect_route_halo_cells(
+                    geom,
+                    other,
+                    run_add_lattice.then_some(&ann.add_table),
+                    false,
+                    other_halos.trace_width,
+                    ann.add_stub_radii,
+                    ann.add_via_radii,
+                    via_d,
+                    &mut self.stamped_t,
+                    &mut self.stamped_v,
+                    &mut self.stamped_slash,
+                    &mut self.stamped_bslash,
+                );
+                for &id in &self.stamped_t {
+                    self.occ_track[id as usize] = self.occ_track[id as usize].saturating_add(1);
+                    self.temp_net_occ_t.push(id);
+                }
+                for &id in &self.stamped_v {
+                    self.occ_via[id as usize] = self.occ_via[id as usize].saturating_add(1);
+                    self.temp_net_occ_v.push(id);
+                }
+                for &sq in &self.stamped_slash {
+                    self.occ_diag_slash[sq as usize] =
+                        self.occ_diag_slash[sq as usize].saturating_add(1);
+                    self.temp_net_occ_slash.push(sq);
+                }
+                for &sq in &self.stamped_bslash {
+                    self.occ_diag_bslash[sq as usize] =
+                        self.occ_diag_bslash[sq as usize].saturating_add(1);
+                    self.temp_net_occ_bslash.push(sq);
+                }
             }
-            for &id in &self.stamped_v {
-                self.occ_via[id as usize] = self.occ_via[id as usize].saturating_add(1);
-                self.temp_net_occ_v.push(id);
-            }
-            for &sq in &self.stamped_slash {
-                self.occ_diag_slash[sq as usize] =
-                    self.occ_diag_slash[sq as usize].saturating_add(1);
-                self.temp_net_occ_slash.push(sq);
-            }
-            for &sq in &self.stamped_bslash {
-                self.occ_diag_bslash[sq as usize] =
-                    self.occ_diag_bslash[sq as usize].saturating_add(1);
-                self.temp_net_occ_bslash.push(sq);
+
+            // 2. Subtractive (-1) exact deduplicated `set_diff(anchor_cells(A), core_cells(A, B))`
+            //    for shrinking channels (narrow and/or tighter-clearance active nets).
+            let run_sub_lattice = !ann.sub_track_table_is_empty || !ann.sub_via_table_is_empty;
+            let run_sub_cont = ann.has_sub_continuous && has_offgrid;
+            if run_sub_lattice || run_sub_cont {
+                #[cfg(test)]
+                {
+                    self.total_annular_collect_calls += 1;
+                    if run_sub_lattice {
+                        self.total_annular_lattice_scans += 1;
+                    }
+                }
+                collect_route_halo_cells(
+                    geom,
+                    other,
+                    run_sub_lattice.then_some(&ann.sub_table),
+                    false,
+                    other_halos.trace_width,
+                    ann.sub_stub_radii,
+                    ann.sub_via_radii,
+                    via_d,
+                    &mut self.stamped_t,
+                    &mut self.stamped_v,
+                    &mut self.stamped_slash,
+                    &mut self.stamped_bslash,
+                );
+
+                let has_sub_cand = [
+                    &self.stamped_t,
+                    &self.stamped_v,
+                    &self.stamped_slash,
+                    &self.stamped_bslash,
+                ]
+                .iter()
+                .any(|v| !v.is_empty());
+                if has_sub_cand {
+                    #[cfg(test)]
+                    {
+                        self.total_sub_core_scans += 1;
+                    }
+                    collect_route_halo_cells(
+                        geom,
+                        other,
+                        Some(&ann.core_table),
+                        true,
+                        other_halos.trace_width,
+                        ann.core_stub_radii,
+                        ann.core_via_radii,
+                        via_d,
+                        &mut self.core_t,
+                        &mut self.core_v,
+                        &mut self.core_slash,
+                        &mut self.core_bslash,
+                    );
+                    for_each_sorted_diff(&self.stamped_t, &self.core_t, |id| {
+                        debug_assert!(self.occ_track[id as usize] > 0);
+                        self.occ_track[id as usize] = self.occ_track[id as usize].saturating_sub(1);
+                        self.temp_net_sub_t.push(id);
+                    });
+                    for_each_sorted_diff(&self.stamped_v, &self.core_v, |id| {
+                        debug_assert!(self.occ_via[id as usize] > 0);
+                        self.occ_via[id as usize] = self.occ_via[id as usize].saturating_sub(1);
+                        self.temp_net_sub_v.push(id);
+                    });
+                    for_each_sorted_diff(&self.stamped_slash, &self.core_slash, |sq| {
+                        debug_assert!(self.occ_diag_slash[sq as usize] > 0);
+                        self.occ_diag_slash[sq as usize] =
+                            self.occ_diag_slash[sq as usize].saturating_sub(1);
+                        self.temp_net_sub_slash.push(sq);
+                    });
+                    for_each_sorted_diff(&self.stamped_bslash, &self.core_bslash, |sq| {
+                        debug_assert!(self.occ_diag_bslash[sq as usize] > 0);
+                        self.occ_diag_bslash[sq as usize] =
+                            self.occ_diag_bslash[sq as usize].saturating_sub(1);
+                        self.temp_net_sub_bslash.push(sq);
+                    });
+                }
             }
         }
     }
 
-    /// Exact rollback of all temporary stamps applied by [`Self::apply_annular_net_deltas`].
+    /// Exact rollback of all temporary additive (`+1`) and subtractive (`-1`) deltas applied by
+    /// [`Self::apply_annular_net_deltas`].
     pub(crate) fn rollback_annular_net_deltas(&mut self) {
         for id in self.temp_net_occ_t.drain(..) {
             self.occ_track[id as usize] = self.occ_track[id as usize].saturating_sub(1);
@@ -1291,6 +1633,18 @@ impl<'a> GridEngine<'a> {
         }
         for sq in self.temp_net_occ_bslash.drain(..) {
             self.occ_diag_bslash[sq as usize] = self.occ_diag_bslash[sq as usize].saturating_sub(1);
+        }
+        for id in self.temp_net_sub_t.drain(..) {
+            self.occ_track[id as usize] = self.occ_track[id as usize].saturating_add(1);
+        }
+        for id in self.temp_net_sub_v.drain(..) {
+            self.occ_via[id as usize] = self.occ_via[id as usize].saturating_add(1);
+        }
+        for sq in self.temp_net_sub_slash.drain(..) {
+            self.occ_diag_slash[sq as usize] = self.occ_diag_slash[sq as usize].saturating_add(1);
+        }
+        for sq in self.temp_net_sub_bslash.drain(..) {
+            self.occ_diag_bslash[sq as usize] = self.occ_diag_bslash[sq as usize].saturating_add(1);
         }
     }
 
@@ -1423,14 +1777,14 @@ impl<'a> GridEngine<'a> {
     }
 }
 
-/// Expand a routed net's track cells, diagonal edges, vias, and off-grid pad stubs through
-/// `table` (and continuous stub clearance bounds `stub_radii = (in_tt, out_tt, in_tv, out_tv)`)
-/// into sorted, deduplicated `stamped_*` cell lists.
+/// Expand a routed net's lattice features (when `table` is `Some`) and off-grid pad stubs /
+/// ripupable seeded vias (through `stub_radii = (in_tt, out_tt, in_tv, out_tv)` and
+/// `via_radii = (in_vt, out_vt, in_vv, out_vv)`) into sorted, deduplicated `stamped_*` cell lists.
 #[expect(clippy::too_many_arguments)]
 fn collect_route_halo_cells(
     geom: GridGeom,
     route: &NetRoute,
-    table: &HaloTable,
+    table: Option<&HaloTable>,
     include_self_diag: bool,
     route_active_w: Nm,
     stub_radii: (f64, f64, f64, f64),
@@ -1446,86 +1800,88 @@ fn collect_route_halo_cells(
     stamped_slash.clear();
     stamped_bslash.clear();
 
-    for &idx in &route.track_cells {
-        let c = geom.cell_of(idx);
-        for &(dx, dy) in &table.tt {
-            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
-                stamped_t.push(geom.idx(nx, ny, c.l) as u32);
-            }
-        }
-        for &(dx, dy) in &table.tv {
-            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
-                stamped_v.push(geom.idx(nx, ny, c.l) as u32);
-            }
-        }
-        for &(dx, dy) in &table.track_to_slash {
-            if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
-                stamped_slash.push(geom.idx(sx, sy, c.l) as u32);
-            }
-        }
-        for &(dx, dy) in &table.track_to_bslash {
-            if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
-                stamped_bslash.push(geom.idx(sx, sy, c.l) as u32);
-            }
-        }
-    }
-
-    for &sq in &route.diag_slash_cells {
-        if include_self_diag {
-            stamped_slash.push(sq as u32);
-            stamped_bslash.push(sq as u32);
-        }
-        let c = geom.cell_of(sq);
-        for &(dx, dy) in &table.slash_to_track {
-            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
-                stamped_t.push(geom.idx(nx, ny, c.l) as u32);
-            }
-        }
-        for &(dx, dy) in &table.slash_to_via {
-            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
-                stamped_v.push(geom.idx(nx, ny, c.l) as u32);
-            }
-        }
-    }
-
-    for &sq in &route.diag_bslash_cells {
-        if include_self_diag {
-            stamped_slash.push(sq as u32);
-            stamped_bslash.push(sq as u32);
-        }
-        let c = geom.cell_of(sq);
-        for &(dx, dy) in &table.bslash_to_track {
-            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
-                stamped_t.push(geom.idx(nx, ny, c.l) as u32);
-            }
-        }
-        for &(dx, dy) in &table.bslash_to_via {
-            if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
-                stamped_v.push(geom.idx(nx, ny, c.l) as u32);
-            }
-        }
-    }
-
-    for &(vx, vy, l_lo, l_hi) in &route.vias {
-        for l in l_lo..=l_hi {
-            for &(dx, dy) in &table.vt {
-                if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
-                    stamped_t.push(geom.idx(nx, ny, l) as u32);
+    if let Some(table) = table {
+        for &idx in &route.track_cells {
+            let c = geom.cell_of(idx);
+            for &(dx, dy) in &table.tt {
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    stamped_t.push(geom.idx(nx, ny, c.l) as u32);
                 }
             }
-            for &(dx, dy) in &table.vv {
-                if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
-                    stamped_v.push(geom.idx(nx, ny, l) as u32);
+            for &(dx, dy) in &table.tv {
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    stamped_v.push(geom.idx(nx, ny, c.l) as u32);
                 }
             }
-            for &(dx, dy) in &table.via_to_slash {
-                if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
-                    stamped_slash.push(geom.idx(sx, sy, l) as u32);
+            for &(dx, dy) in &table.track_to_slash {
+                if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
+                    stamped_slash.push(geom.idx(sx, sy, c.l) as u32);
                 }
             }
-            for &(dx, dy) in &table.via_to_bslash {
-                if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
-                    stamped_bslash.push(geom.idx(sx, sy, l) as u32);
+            for &(dx, dy) in &table.track_to_bslash {
+                if let Some((sx, sy)) = geom.offset_diag_xy(c.x, c.y, dx, dy) {
+                    stamped_bslash.push(geom.idx(sx, sy, c.l) as u32);
+                }
+            }
+        }
+
+        for &sq in &route.diag_slash_cells {
+            if include_self_diag {
+                stamped_slash.push(sq as u32);
+                stamped_bslash.push(sq as u32);
+            }
+            let c = geom.cell_of(sq);
+            for &(dx, dy) in &table.slash_to_track {
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    stamped_t.push(geom.idx(nx, ny, c.l) as u32);
+                }
+            }
+            for &(dx, dy) in &table.slash_to_via {
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    stamped_v.push(geom.idx(nx, ny, c.l) as u32);
+                }
+            }
+        }
+
+        for &sq in &route.diag_bslash_cells {
+            if include_self_diag {
+                stamped_slash.push(sq as u32);
+                stamped_bslash.push(sq as u32);
+            }
+            let c = geom.cell_of(sq);
+            for &(dx, dy) in &table.bslash_to_track {
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    stamped_t.push(geom.idx(nx, ny, c.l) as u32);
+                }
+            }
+            for &(dx, dy) in &table.bslash_to_via {
+                if let Some((nx, ny)) = geom.offset_xy(c.x, c.y, dx, dy) {
+                    stamped_v.push(geom.idx(nx, ny, c.l) as u32);
+                }
+            }
+        }
+
+        for &(vx, vy, l_lo, l_hi) in &route.vias {
+            for l in l_lo..=l_hi {
+                for &(dx, dy) in &table.vt {
+                    if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                        stamped_t.push(geom.idx(nx, ny, l) as u32);
+                    }
+                }
+                for &(dx, dy) in &table.vv {
+                    if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                        stamped_v.push(geom.idx(nx, ny, l) as u32);
+                    }
+                }
+                for &(dx, dy) in &table.via_to_slash {
+                    if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
+                        stamped_slash.push(geom.idx(sx, sy, l) as u32);
+                    }
+                }
+                for &(dx, dy) in &table.via_to_bslash {
+                    if let Some((sx, sy)) = geom.offset_diag_xy(vx, vy, dx, dy) {
+                        stamped_bslash.push(geom.idx(sx, sy, l) as u32);
+                    }
                 }
             }
         }
@@ -1535,45 +1891,57 @@ fn collect_route_halo_cells(
     // and ripupable seeded tracks using each segment's actual width (shrinking for necked stubs
     // and expanding for ripupable seeded tracks wider than `route_active_w`).
     let (in_tt, out_tt, in_tv, out_tv) = stub_radii;
-    for stub in &route.stub_segments {
-        let delta = stub.width.half_f64() - route_active_w.half_f64();
-        let eff_in_tt = if in_tt > 0.0 {
-            (in_tt + delta).max(0.0)
-        } else {
-            0.0
-        };
-        let eff_out_tt = (out_tt + delta).max(0.0);
-        let eff_in_tv = if in_tv > 0.0 {
-            (in_tv + delta).max(0.0)
-        } else {
-            0.0
-        };
-        let eff_out_tv = (out_tv + delta).max(0.0);
-        let max_stub_r = eff_out_tt.max(eff_out_tv);
-        let seg = stub.seg;
-        let l = stub.layer;
-        let (x0, x1, y0, y1) = geom.bbox_cell_range(seg.bbox(), max_stub_r);
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let pt = geom.cell_point(x, y);
-                let d = point_to_segment_distance_nm(pt, seg);
-                if d >= eff_in_tt && d < eff_out_tt {
-                    stamped_t.push(geom.idx(x, y, l) as u32);
-                }
-                if d >= eff_in_tv && d < eff_out_tv {
-                    stamped_v.push(geom.idx(x, y, l) as u32);
-                }
-                if x + 1 < geom.nx && y + 1 < geom.ny {
-                    let p11 = geom.cell_point(x + 1, y + 1);
-                    let p10 = geom.cell_point(x + 1, y);
-                    let p01 = geom.cell_point(x, y + 1);
-                    let ds = segment_to_segment_distance_nm(Segment::new(pt, p11), seg);
-                    if ds >= eff_in_tt && ds < eff_out_tt {
-                        stamped_slash.push(geom.idx(x, y, l) as u32);
+    let has_stub_tt = out_tt > in_tt;
+    let has_stub_tv = out_tv > in_tv;
+    if has_stub_tt || has_stub_tv {
+        for stub in &route.stub_segments {
+            let delta = stub.width.half_f64() - route_active_w.half_f64();
+            let eff_in_tt = if has_stub_tt && in_tt > 0.0 {
+                (in_tt + delta).max(0.0)
+            } else {
+                0.0
+            };
+            let eff_out_tt = if has_stub_tt {
+                (out_tt + delta).max(0.0)
+            } else {
+                0.0
+            };
+            let eff_in_tv = if has_stub_tv && in_tv > 0.0 {
+                (in_tv + delta).max(0.0)
+            } else {
+                0.0
+            };
+            let eff_out_tv = if has_stub_tv {
+                (out_tv + delta).max(0.0)
+            } else {
+                0.0
+            };
+            let max_stub_r = eff_out_tt.max(eff_out_tv);
+            let seg = stub.seg;
+            let l = stub.layer;
+            let (x0, x1, y0, y1) = geom.bbox_cell_range(seg.bbox(), max_stub_r);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let pt = geom.cell_point(x, y);
+                    let d = point_to_segment_distance_nm(pt, seg);
+                    if has_stub_tt && d >= eff_in_tt && d < eff_out_tt {
+                        stamped_t.push(geom.idx(x, y, l) as u32);
                     }
-                    let db = segment_to_segment_distance_nm(Segment::new(p10, p01), seg);
-                    if db >= eff_in_tt && db < eff_out_tt {
-                        stamped_bslash.push(geom.idx(x, y, l) as u32);
+                    if has_stub_tv && d >= eff_in_tv && d < eff_out_tv {
+                        stamped_v.push(geom.idx(x, y, l) as u32);
+                    }
+                    if has_stub_tt && x + 1 < geom.nx && y + 1 < geom.ny {
+                        let p11 = geom.cell_point(x + 1, y + 1);
+                        let p10 = geom.cell_point(x + 1, y);
+                        let p01 = geom.cell_point(x, y + 1);
+                        let ds = segment_to_segment_distance_nm(Segment::new(pt, p11), seg);
+                        if ds >= eff_in_tt && ds < eff_out_tt {
+                            stamped_slash.push(geom.idx(x, y, l) as u32);
+                        }
+                        let db = segment_to_segment_distance_nm(Segment::new(p10, p01), seg);
+                        if db >= eff_in_tt && db < eff_out_tt {
+                            stamped_bslash.push(geom.idx(x, y, l) as u32);
+                        }
                     }
                 }
             }
@@ -1582,22 +1950,32 @@ fn collect_route_halo_cells(
 
     // Stamp continuous clearance halos around off-grid ripupable seeded vias.
     let (in_vt, out_vt, in_vv, out_vv) = via_radii;
-    if out_vt.max(out_vv) > 0.0 {
+    let has_via_vt = out_vt > in_vt;
+    let has_via_vv = out_vv > in_vv;
+    if has_via_vt || has_via_vv {
         for &(pos, diam, l_lo, l_hi) in &route.seeded_vias {
             let extra_r = (diam.half_f64() - base_via_d.half_f64()).max(0.0);
-            let eff_in_vt = if in_vt > 0.0 { in_vt + extra_r } else { 0.0 };
-            let eff_out_vt = out_vt + extra_r;
-            let eff_in_vv = if in_vv > 0.0 { in_vv + extra_r } else { 0.0 };
-            let eff_out_vv = out_vv + extra_r;
+            let eff_in_vt = if has_via_vt && in_vt > 0.0 {
+                in_vt + extra_r
+            } else {
+                0.0
+            };
+            let eff_out_vt = if has_via_vt { out_vt + extra_r } else { 0.0 };
+            let eff_in_vv = if has_via_vv && in_vv > 0.0 {
+                in_vv + extra_r
+            } else {
+                0.0
+            };
+            let eff_out_vv = if has_via_vv { out_vv + extra_r } else { 0.0 };
             let max_r = eff_out_vt.max(eff_out_vv);
             let (x0, x1, y0, y1) = geom.bbox_cell_range(Rect::new(pos, pos), max_r);
             for y in y0.saturating_sub(1)..=y1 {
                 for x in x0.saturating_sub(1)..=x1 {
                     let pt = geom.cell_point(x, y);
                     let d = pt.distance_nm(pos);
-                    let bt = d >= eff_in_vt && d < eff_out_vt;
-                    let bv = d >= eff_in_vv && d < eff_out_vv;
-                    let (bs, bb) = if x + 1 < geom.nx && y + 1 < geom.ny {
+                    let bt = has_via_vt && d >= eff_in_vt && d < eff_out_vt;
+                    let bv = has_via_vv && d >= eff_in_vv && d < eff_out_vv;
+                    let (bs, bb) = if has_via_vt && x + 1 < geom.nx && y + 1 < geom.ny {
                         let p11 = geom.cell_point(x + 1, y + 1);
                         let p10 = geom.cell_point(x + 1, y);
                         let p01 = geom.cell_point(x, y + 1);
@@ -2189,16 +2567,16 @@ mod tests {
         };
         let mut engine = GridEngine::new(&board, &cfg).expect("engine");
 
-        // rule_index_for_net & exceeds_base_rule
+        // rule_index_for_net & needs_pairwise_delta
         let idx_base = engine.rule_index_for_net(n_base);
         let idx_wide = engine.rule_index_for_net(n_wide);
         let idx_clr = engine.rule_index_for_net(n_clr);
         assert_ne!(idx_wide, idx_base);
         assert_ne!(idx_clr, idx_base);
         assert_ne!(idx_wide, idx_clr);
-        assert!(!engine.exceeds_base_rule(idx_base));
-        assert!(engine.exceeds_base_rule(idx_wide));
-        assert!(engine.exceeds_base_rule(idx_clr));
+        assert!(!engine.needs_pairwise_delta(idx_base));
+        assert!(engine.needs_pairwise_delta(idx_wide));
+        assert!(engine.needs_pairwise_delta(idx_clr));
 
         // apply_annular_net_deltas & rollback_annular_net_deltas
         let r_base = NetRoute {
@@ -2368,7 +2746,7 @@ mod tests {
         collect_route_halo_cells(
             engine.geom,
             &stub_route,
-            &empty_table,
+            Some(&empty_table),
             false,
             board.rules.trace_width,
             (0.0, 0.0, 0.0, 0.0),
@@ -2386,7 +2764,7 @@ mod tests {
         collect_route_halo_cells(
             engine.geom,
             &stub_route,
-            &empty_table,
+            Some(&empty_table),
             false,
             board.rules.trace_width,
             (0.0, 1.2 * pitch_f, 0.0, 1.7 * pitch_f),
@@ -2408,7 +2786,7 @@ mod tests {
         collect_route_halo_cells(
             engine.geom,
             &stub_route,
-            &empty_table,
+            Some(&empty_table),
             false,
             board.rules.trace_width,
             (0.8 * pitch_f, 1.6 * pitch_f, 1.2 * pitch_f, 2.2 * pitch_f),
@@ -2732,7 +3110,7 @@ mod tests {
         collect_route_halo_cells(
             geom,
             &r_big,
-            &empty_table,
+            Some(&empty_table),
             false,
             Nm::from_um(250),
             (0.0, 0.0, 0.0, 0.0),
@@ -2753,7 +3131,7 @@ mod tests {
             collect_route_halo_cells(
                 geom,
                 &route,
-                &empty_table,
+                Some(&empty_table),
                 false,
                 Nm::from_um(250),
                 (0.0, 0.0, 0.0, 0.0),
@@ -3199,7 +3577,7 @@ mod tests {
         collect_route_halo_cells(
             geom,
             &route,
-            &empty_table,
+            Some(&empty_table),
             false,
             active_w,
             (500_000.0, 750_000.0, 750_000.0, 1_000_000.0),
@@ -3241,7 +3619,7 @@ mod tests {
         collect_route_halo_cells(
             geom,
             &corner_route,
-            &empty_table,
+            Some(&empty_table),
             false,
             active_w,
             (0.0, 300_000.0, 0.0, 300_000.0),
@@ -3278,7 +3656,7 @@ mod tests {
             collect_route_halo_cells(
                 geom,
                 &pt_route,
-                &empty_table,
+                Some(&empty_table),
                 false,
                 active_w,
                 (0.0, 200_000.0, 0.0, 200_000.0),
@@ -3340,7 +3718,7 @@ mod tests {
         collect_route_halo_cells(
             geom,
             &route,
-            &empty_table,
+            Some(&empty_table),
             false,
             active_w,
             (0.0, 400_000.0, 0.0, 600_000.0),
@@ -3367,7 +3745,7 @@ mod tests {
         collect_route_halo_cells(
             geom,
             &route,
-            &empty_table,
+            Some(&empty_table),
             false,
             active_w,
             (400_000.0, 600_000.0, 600_000.0, 800_000.0),
@@ -3384,6 +3762,42 @@ mod tests {
         assert!(!sv.contains(&(geom.idx(6, 9, 0) as u32))); // 750 < 900
         assert!(sv.contains(&(geom.idx(6, 10, 0) as u32))); // 1000 in [900, 1100)
         assert!(!sv.contains(&(geom.idx(6, 11, 0) as u32))); // 1250 >= 1100
+
+        // 3. Disabled single channel (`out == in == 0.0`) must NOT stamp even when `delta > 0`
+        //    (kills `out_tt > in_tt` and `out_tv > in_tv` `> -> >=` mutants).
+        collect_route_halo_cells(
+            geom,
+            &route,
+            None,
+            false,
+            active_w,
+            (0.0, 0.0, 0.0, 600_000.0),
+            (0.0, 0.0, 0.0, 0.0),
+            Nm::from_um(600),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        assert!(st.is_empty() && ss.is_empty() && sb.is_empty());
+        assert!(!sv.is_empty());
+
+        collect_route_halo_cells(
+            geom,
+            &route,
+            None,
+            false,
+            active_w,
+            (0.0, 400_000.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 0.0),
+            Nm::from_um(600),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        assert!(!st.is_empty());
+        assert!(sv.is_empty());
     }
 
     #[test]
@@ -3617,5 +4031,675 @@ mod tests {
         eng.static_flags[ko_e_l0] &= !STATIC_ORTHO_E_BLOCKED;
         assert!(!eng.is_ortho_statically_blocked(16, 6, 0, ko_e_l0, true, base_w));
         assert!(!eng.is_ortho_statically_blocked(16, 6, 0, ko_e_l0, true, narrow_w));
+    }
+
+    #[test]
+    fn tighter_netclass_clearance_honored_without_pulling_down_default_anchor() {
+        use pcb_core::DesignRules;
+        use pcb_harness::{HarnessConfig, Scenario, run_scenario};
+
+        let mut b = Board::builder("tighter_clr", Rect::from_mm(0.0, 0.0, 14.0, 8.0))
+            .layers(1)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.25),
+                min_trace_width: Some(Nm::from_mm(0.125)),
+                clearance: Nm::from_mm(0.40),
+                min_clearance: Some(Nm::from_mm(0.10)),
+                edge_clearance: Nm::from_mm(0.30),
+                ..Default::default()
+            });
+        let n_def = b.add_net("DEF");
+        let n_t1 = b.add_net_with_rules("TIGHT_1", None, Some(Nm::from_mm(0.10)));
+        let n_t2 = b.add_net_with_rules("TIGHT_2", None, Some(Nm::from_mm(0.15)));
+        let n_hv = b.add_net_with_rules("HV", None, Some(Nm::from_mm(0.60)));
+
+        // Narrow single-layer corridor [y = 3.60..4.65] (1.05 mm clear) between two keepout walls:
+        // Two 0.25 mm tracks at y = 3.75 mm and y = 4.25 mm sit 0.50 mm center-to-center = 0.25 mm
+        // edge-to-edge clearance: LEGAL under max(0.10, 0.15) = 0.15 mm, IMPOSSIBLE under clamped
+        // rules.clearance = 0.40 mm (which requires 0.65 mm center-to-center, exceeding the 2 legal
+        // grid rows y=3.75, 4.00, 4.25, 4.50 -> max separation 0.75 mm wait: tighten wall to
+        // [3.60..4.40] so ONLY y=3.75 and y=4.25 (0.50 mm apart) fit inside the corridor!).
+        b.add_keepout(
+            "WALL_BOT",
+            Rect::from_mm(4.0, 0.0, 10.0, 3.60),
+            pcb_core::LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "WALL_TOP",
+            Rect::from_mm(4.0, 4.40, 10.0, 8.0),
+            pcb_core::LayerSet::Single(LayerId(0)),
+        );
+        b.add_smd_circle_pad(
+            "T1_A",
+            Point::mm(2.0, 3.75),
+            Nm::from_mm(0.30),
+            LayerId(0),
+            Some(n_t1),
+        );
+        b.add_smd_circle_pad(
+            "T1_B",
+            Point::mm(12.0, 3.75),
+            Nm::from_mm(0.30),
+            LayerId(0),
+            Some(n_t1),
+        );
+        b.add_smd_circle_pad(
+            "T2_A",
+            Point::mm(2.0, 4.25),
+            Nm::from_mm(0.30),
+            LayerId(0),
+            Some(n_t2),
+        );
+        b.add_smd_circle_pad(
+            "T2_B",
+            Point::mm(12.0, 4.25),
+            Nm::from_mm(0.30),
+            LayerId(0),
+            Some(n_t2),
+        );
+        let board = b.build();
+        board.validate().expect("valid board");
+
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.25),
+            ..Default::default()
+        };
+        let eng = GridEngine::new(&board, &cfg).expect("engine");
+        assert_eq!(eng.base_w, board.rules.trace_width);
+        assert_eq!(eng.base_c, board.rules.clearance);
+
+        let r_def = eng.rule_index_for_net(n_def);
+        let r_t1 = eng.rule_index_for_net(n_t1);
+        let r_t2 = eng.rule_index_for_net(n_t2);
+        let r_hv = eng.rule_index_for_net(n_hv);
+        assert_eq!(eng.rule_halos[r_def].clearance, Nm::from_mm(0.40));
+        assert_eq!(eng.rule_halos[r_t1].clearance, Nm::from_mm(0.10));
+        assert_eq!(eng.rule_halos[r_t2].clearance, Nm::from_mm(0.15));
+        assert_eq!(eng.rule_halos[r_hv].clearance, Nm::from_mm(0.60));
+        assert!(!eng.needs_pairwise_delta(r_def));
+        assert!(eng.needs_pairwise_delta(r_t1));
+        assert!(eng.needs_pairwise_delta(r_t2));
+        assert!(eng.needs_pairwise_delta(r_hv));
+
+        // End-to-end GridRouter + DRC must route both tighter-clearance nets through the corridor
+        // at <= 0.25 mm edge-to-edge separation (< 0.40 mm default clearance) with 0 DRC violations.
+        let router = GridRouter::new(cfg);
+        let routed = router.route(&board).expect("tighter-clearance route");
+        let outcome = run_scenario(
+            &router,
+            &Scenario {
+                id: "tighter_clr_corridor",
+                description: "tighter named netclass clearances route cleanly in tight corridor",
+                board,
+            },
+            &HarnessConfig {
+                output_dir: None,
+                ..Default::default()
+            },
+        );
+        assert!(outcome.error.is_none(), "error: {:?}", outcome.error);
+        assert!(
+            outcome.drc.is_clean(),
+            "expected clean DRC under tighter netclass clearance, got: {:?}",
+            outcome.drc.violations
+        );
+        let sol = &routed.solution;
+        let t1_segs: Vec<Segment> = sol
+            .tracks
+            .iter()
+            .filter(|t| t.net == n_t1)
+            .map(Track::segment)
+            .collect();
+        let t2_segs: Vec<Segment> = sol
+            .tracks
+            .iter()
+            .filter(|t| t.net == n_t2)
+            .map(Track::segment)
+            .collect();
+        let min_edge_gap = t1_segs
+            .iter()
+            .flat_map(|&s1| {
+                t2_segs
+                    .iter()
+                    .map(move |&s2| segment_to_segment_distance_nm(s1, s2) - 250_000.0)
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (150_000.0 - 1.0..400_000.0).contains(&min_edge_gap),
+            "expected tighter gap in [0.15mm, 0.40mm), got {} um",
+            min_edge_gap / 1000.0
+        );
+    }
+
+    #[test]
+    fn narrow_and_tight_anchor_minus_core_subtraction_matches_brute_force_oracle() {
+        use pcb_core::DesignRules;
+
+        // Board covering ALL quadrants of `(active_w, active_clr)` vs `(base_w=0.40mm, base_c=0.30mm)`:
+        // - DEFAULT:       (0.40, 0.30)
+        // - NARROW:        (0.10, 0.30)  -> track shrinks, via unchanged
+        // - TIGHT:         (0.40, 0.10)  -> track & via both shrink against tight nets
+        // - NARROW_TIGHT:  (0.10, 0.10)  -> deep shrink on both track & via
+        // - NARROW_HV_MIX: (0.10, 0.40)  -> track shrinks (-0.05mm) while via EXPANDS (+0.10mm) vs DEFAULT!
+        // - WIDE_TIGHT_MIX:(0.90, 0.10)  -> track EXPANDS (+0.05mm) while via SHRINKS (-0.20mm) vs TIGHT!
+        // - WIDE_HV:       (0.80, 0.50)  -> pure expand on both track & via
+        let mut b = Board::builder("sub_oracle", Rect::from_mm(0.0, 0.0, 8.0, 8.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.40),
+                min_trace_width: Some(Nm::from_mm(0.10)),
+                clearance: Nm::from_mm(0.30),
+                min_clearance: Some(Nm::from_mm(0.10)),
+                via_diameter: Nm::from_mm(0.60),
+                via_drill: Nm::from_mm(0.30),
+                edge_clearance: Nm::from_mm(0.20),
+                ..Default::default()
+            });
+        let n_def = b.add_net("DEF");
+        let n_narrow = b.add_net_with_rules("NARROW", Some(Nm::from_mm(0.10)), None);
+        let n_tight = b.add_net_with_rules("TIGHT", None, Some(Nm::from_mm(0.10)));
+        let n_nt = b.add_net_with_rules("NT", Some(Nm::from_mm(0.10)), Some(Nm::from_mm(0.10)));
+        let n_nhv = b.add_net_with_rules("NHV", Some(Nm::from_mm(0.10)), Some(Nm::from_mm(0.40)));
+        let n_wt = b.add_net_with_rules("WT", Some(Nm::from_mm(0.90)), Some(Nm::from_mm(0.10)));
+        let n_whv = b.add_net_with_rules("WHV", Some(Nm::from_mm(0.80)), Some(Nm::from_mm(0.50)));
+        let all_nets = [n_def, n_narrow, n_tight, n_nt, n_nhv, n_wt, n_whv];
+        let board = b.build();
+        board.validate().expect("valid oracle board");
+
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.25),
+            ..Default::default()
+        };
+        let mut eng = GridEngine::new(&board, &cfg).expect("engine");
+        let geom = eng.geom;
+        let pitch_f = geom.pitch as f64;
+        let via_d = board.rules.via_diameter;
+
+        // Build a rich multi-feature route with overlapping adjacent track cells (exercising
+        // multi-cell self-overlap!), both `/` and `\` diagonals, a grid via, full & necked stubs,
+        // and an oversized off-grid seeded via.
+        let make_rich_route = |net_id: NetId, rule_idx: usize, active_w: Nm| NetRoute {
+            net_id,
+            rule_idx,
+            paths: Vec::new(),
+            track_cells: vec![
+                geom.idx(10, 10, 0),
+                geom.idx(11, 10, 0),
+                geom.idx(12, 10, 0),
+                geom.idx(12, 11, 0),
+            ],
+            diag_slash_cells: vec![geom.idx(13, 12, 0)],
+            diag_bslash_cells: vec![geom.idx(15, 12, 0)],
+            vias: vec![(16, 16, 0, 1)],
+            stub_segments: vec![
+                StubSegment {
+                    seg: Segment::new(Point::mm(2.5, 2.5), Point::mm(2.12, 2.63)),
+                    layer: 0,
+                    width: active_w,
+                },
+                StubSegment {
+                    seg: Segment::new(Point::mm(3.0, 2.75), Point::mm(3.38, 2.88)),
+                    layer: 0,
+                    width: Nm::from_mm(0.10).min(active_w),
+                },
+            ],
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: vec![(Point::mm(5.12, 5.13), Nm::from_mm(0.80), 0, 1)],
+            seeded_geometry: None,
+        };
+
+        // Helper: independent exact single-net occupancy bitsets for route A against active rule B.
+        let brute_exact_occ = |route_a: &NetRoute, w_a: Nm, c_a: Nm, w_b: Nm, c_b: Nm| {
+            let eff_c = c_a.max(c_b).0 as f64;
+            let req_tt = w_a.half_f64() + w_b.half_f64() + eff_c;
+            let req_tv = w_a.half_f64() + via_d.half_f64() + eff_c;
+            let req_vt = via_d.half_f64() + w_b.half_f64() + eff_c;
+            let req_vv = via_d.0 as f64 + eff_c;
+            let exact_table = HaloTable::from_annuli(
+                (0.0, 0.0, 0.0, 0.0),
+                (req_tt, req_tv, req_vt, req_vv),
+                pitch_f,
+            );
+            let (mut et, mut ev, mut es, mut eb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            collect_route_halo_cells(
+                geom,
+                route_a,
+                Some(&exact_table),
+                true,
+                w_a,
+                (0.0, req_tt, 0.0, req_tv),
+                (0.0, req_vt, 0.0, req_vv),
+                via_d,
+                &mut et,
+                &mut ev,
+                &mut es,
+                &mut eb,
+            );
+            let total = geom.total_cells();
+            let to_mask = |v: &[u32]| {
+                let mut m = vec![false; total];
+                for &id in v {
+                    m[id as usize] = true;
+                }
+                m
+            };
+            (to_mask(&et), to_mask(&ev), to_mask(&es), to_mask(&eb))
+        };
+
+        for &net_a in &all_nets {
+            let rule_a = eng.rule_index_for_net(net_a);
+            let w_a = eng.rule_halos[rule_a].trace_width;
+            let c_a = eng.rule_halos[rule_a].clearance;
+            let route_a = make_rich_route(net_a, rule_a, w_a);
+            eng.stamp_net(&route_a, 1);
+
+            let snap_t = eng.occ_track.clone();
+            let snap_v = eng.occ_via.clone();
+            let snap_s = eng.occ_diag_slash.clone();
+            let snap_b = eng.occ_diag_bslash.clone();
+            let routes = vec![Some(route_a.clone()), None];
+
+            for &net_b in &all_nets {
+                let rule_b = eng.rule_index_for_net(net_b);
+                let w_b = eng.rule_halos[rule_b].trace_width;
+                let c_b = eng.rule_halos[rule_b].clearance;
+
+                eng.apply_annular_net_deltas(&routes, 1, rule_b);
+                let (exp_t, exp_v, exp_s, exp_b) = brute_exact_occ(&route_a, w_a, c_a, w_b, c_b);
+
+                for id in 0..geom.total_cells() {
+                    assert_eq!(
+                        eng.occ_track[id] > 0,
+                        exp_t[id],
+                        "occ_track mismatch A={net_a} B={net_b} at {:?} (occ={})",
+                        geom.cell_of(id),
+                        eng.occ_track[id]
+                    );
+                    assert_eq!(
+                        eng.occ_via[id] > 0,
+                        exp_v[id],
+                        "occ_via mismatch A={net_a} B={net_b} at {:?} (occ={})",
+                        geom.cell_of(id),
+                        eng.occ_via[id]
+                    );
+                    assert_eq!(
+                        eng.occ_diag_slash[id] > 0,
+                        exp_s[id],
+                        "occ_diag_slash mismatch A={net_a} B={net_b} at {:?} (occ={})",
+                        geom.cell_of(id),
+                        eng.occ_diag_slash[id]
+                    );
+                    assert_eq!(
+                        eng.occ_diag_bslash[id] > 0,
+                        exp_b[id],
+                        "occ_diag_bslash mismatch A={net_a} B={net_b} at {:?} (occ={})",
+                        geom.cell_of(id),
+                        eng.occ_diag_bslash[id]
+                    );
+                }
+
+                eng.rollback_annular_net_deltas();
+                assert_eq!(eng.occ_track, snap_t);
+                assert_eq!(eng.occ_via, snap_v);
+                assert_eq!(eng.occ_diag_slash, snap_s);
+                assert_eq!(eng.occ_diag_bslash, snap_b);
+                assert!(eng.temp_net_occ_t.is_empty());
+                assert!(eng.temp_net_occ_v.is_empty());
+                assert!(eng.temp_net_occ_slash.is_empty());
+                assert!(eng.temp_net_occ_bslash.is_empty());
+                assert!(eng.temp_net_sub_t.is_empty());
+                assert!(eng.temp_net_sub_v.is_empty());
+                assert!(eng.temp_net_sub_slash.is_empty());
+                assert!(eng.temp_net_sub_bslash.is_empty());
+            }
+
+            eng.stamp_net(&route_a, -1);
+            assert!(eng.occ_track.iter().all(|&x| x == 0));
+            assert!(eng.occ_via.iter().all(|&x| x == 0));
+            assert!(eng.occ_diag_slash.iter().all(|&x| x == 0));
+            assert!(eng.occ_diag_bslash.iter().all(|&x| x == 0));
+        }
+    }
+
+    #[test]
+    fn narrow_net_does_not_trigger_default_net_restamping_and_zero_offset_tables_skip_lattice() {
+        use pcb_core::DesignRules;
+
+        // Board modeled on fixtures' .kicad_pro rules: default 0.250 mm, clearance 0.200 mm,
+        // via 0.600 mm, pitch 0.250 mm, plus 1 narrow net at 0.127 mm (zero discrete shrink
+        // offsets: [388.5, 450.0) um crosses no lattice shell!) and 1 slightly wider net at
+        // 0.280 mm (zero discrete add offsets: [450.0, 465.0) um crosses no lattice shell!).
+        let mut b = Board::builder("no_restamp", Rect::from_mm(0.0, 0.0, 16.0, 14.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_um(250),
+                min_trace_width: Some(Nm::from_um(127)),
+                clearance: Nm::from_um(200),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                edge_clearance: Nm::from_um(300),
+                ..Default::default()
+            });
+        let mut def_nets = Vec::new();
+        for i in 0..6 {
+            let nid = b.add_net(format!("D{i}"));
+            let y = 2.0 + i as f64 * 1.5;
+            b.add_smd_circle_pad(
+                format!("D{i}_A"),
+                Point::mm(2.0, y),
+                Nm::from_mm(0.5),
+                LayerId(0),
+                Some(nid),
+            );
+            b.add_smd_circle_pad(
+                format!("D{i}_B"),
+                Point::mm(14.0, y),
+                Nm::from_mm(0.5),
+                LayerId(0),
+                Some(nid),
+            );
+            def_nets.push(nid);
+        }
+        let n_narrow = b.add_net_with_rules("NARROW_127", Some(Nm::from_um(127)), None);
+        b.add_smd_circle_pad(
+            "NK_A",
+            Point::mm(2.0, 11.5),
+            Nm::from_mm(0.5),
+            LayerId(0),
+            Some(n_narrow),
+        );
+        b.add_smd_circle_pad(
+            "NK_B",
+            Point::mm(14.0, 11.5),
+            Nm::from_mm(0.5),
+            LayerId(0),
+            Some(n_narrow),
+        );
+        let n_slight_wide = b.add_net_with_rules("SLIGHT_WIDE", Some(Nm::from_um(280)), None);
+        let board = b.build();
+        board.validate().expect("valid board");
+
+        let cfg = GridConfig {
+            pitch: Nm::from_um(250),
+            ..Default::default()
+        };
+        let mut eng = GridEngine::new(&board, &cfg).expect("engine");
+
+        // 1. Default anchor is NOT pulled down by the narrow net.
+        assert_eq!(eng.base_w, Nm::from_um(250));
+        assert_eq!(eng.base_c, Nm::from_um(200));
+
+        let r_def = eng.rule_index_for_net(def_nets[0]);
+        let r_narrow = eng.rule_index_for_net(n_narrow);
+        let r_slight = eng.rule_index_for_net(n_slight_wide);
+        assert!(!eng.needs_pairwise_delta(r_def));
+        assert!(eng.needs_pairwise_delta(r_narrow));
+        assert!(eng.needs_pairwise_delta(r_slight));
+
+        // 2. Split discrete-table emptiness vs continuous stub presence:
+        let ann_sub = &eng.pairwise_annuli[r_def][r_narrow];
+        assert!(ann_sub.sub_track_table_is_empty);
+        assert!(ann_sub.has_sub_continuous);
+        let ann_add = &eng.pairwise_annuli[r_def][r_slight];
+        assert!(ann_add.add_table_is_empty);
+        assert!(ann_add.has_add_continuous);
+
+        // 3. Default nets do ZERO annular delta calls; zero-offset narrow & slight-wide nets do
+        //    ZERO lattice scans even when routes contain both lattice cells and off-grid stubs!
+        //    Also test lattice-only route (0 collect calls!), stub-only route (collects only the
+        //    matching add/sub side, never the opposite side), and seeded-via-only route!
+        let route_lattice_only = NetRoute {
+            net_id: def_nets[0],
+            rule_idx: r_def,
+            paths: Vec::new(),
+            track_cells: vec![eng.idx(8, 8, 0), eng.idx(9, 8, 0)],
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: Vec::new(),
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+        eng.stamp_net(&route_lattice_only, 1);
+        let routes_lat = vec![Some(route_lattice_only.clone()), None];
+
+        // Default net: 0 delta calls, 0 collect calls, 0 lattice scans.
+        eng.apply_annular_net_deltas(&routes_lat, 1, r_def);
+        assert_eq!(eng.total_annular_delta_calls, 0);
+        assert_eq!(eng.total_annular_collect_calls, 0);
+        assert_eq!(eng.total_annular_lattice_scans, 0);
+        eng.rollback_annular_net_deltas();
+
+        // Narrow 0.127mm and slight-wide 0.280mm against lattice-only route: 0 collect calls, 0 lattice scans!
+        eng.apply_annular_net_deltas(&routes_lat, 1, r_narrow);
+        assert_eq!(eng.total_annular_delta_calls, 1);
+        assert_eq!(eng.total_annular_collect_calls, 0);
+        assert_eq!(eng.total_annular_lattice_scans, 0);
+        eng.rollback_annular_net_deltas();
+
+        eng.apply_annular_net_deltas(&routes_lat, 1, r_slight);
+        assert_eq!(eng.total_annular_collect_calls, 0);
+        assert_eq!(eng.total_annular_lattice_scans, 0);
+        eng.rollback_annular_net_deltas();
+        eng.stamp_net(&route_lattice_only, -1);
+
+        // Stub-only route (no seeded_vias): narrow runs sub-only (1 collect, 0 core scans when
+        // stub is centered on grid so [388.5, 450) hits 0 cells); slight-wide runs add-only (1 collect)!
+        let stub_seg = Segment::new(Point::mm(6.0, 6.0), Point::mm(6.0, 6.0));
+        let route_stub_only = NetRoute {
+            stub_segments: vec![StubSegment {
+                seg: stub_seg,
+                layer: 0,
+                width: Nm::from_um(250),
+            }],
+            ..route_lattice_only.clone()
+        };
+        eng.stamp_net(&route_stub_only, 1);
+        let routes_stub = vec![Some(route_stub_only.clone()), None];
+
+        eng.apply_annular_net_deltas(&routes_stub, 1, r_narrow);
+        assert_eq!(eng.total_annular_collect_calls, 1);
+        assert_eq!(eng.total_annular_lattice_scans, 0);
+        assert_eq!(eng.total_sub_core_scans, 0);
+        eng.rollback_annular_net_deltas();
+
+        eng.apply_annular_net_deltas(&routes_stub, 1, r_slight);
+        assert_eq!(eng.total_annular_collect_calls, 2);
+        assert_eq!(eng.total_annular_lattice_scans, 0);
+        eng.rollback_annular_net_deltas();
+        eng.stamp_net(&route_stub_only, -1);
+
+        // Off-grid stub placed so ONLY diagonal slash/bslash or track cells land in [388.5, 450):
+        // Point (6.0, 6.0) -> (6.0, 6.0) shifted by (0.09, 0.0) so (22, 24) at x=5.50 has d=590um,
+        // (26, 24) at x=6.50 has d=410um in [388.5, 450)! That triggers 1 core scan.
+        let route_stub_hit = NetRoute {
+            stub_segments: vec![StubSegment {
+                seg: Segment::new(Point::mm(6.09, 6.0), Point::mm(6.09, 6.0)),
+                layer: 0,
+                width: Nm::from_um(250),
+            }],
+            ..route_lattice_only
+        };
+        eng.stamp_net(&route_stub_hit, 1);
+        let routes_hit = vec![Some(route_stub_hit.clone()), None];
+        eng.apply_annular_net_deltas(&routes_hit, 1, r_narrow);
+        assert_eq!(eng.total_sub_core_scans, 1);
+        assert_eq!(eng.occ_track[eng.idx(26, 24, 0)], 0);
+        eng.rollback_annular_net_deltas();
+        assert_eq!(eng.occ_track[eng.idx(26, 24, 0)], 1);
+        eng.stamp_net(&route_stub_hit, -1);
+
+        // 4. Full PathFinder run on 6 default nets + 1 narrow 0.127 mm net:
+        //    Only the 1 narrow net ever enters `apply_annular_net_deltas` (2 calls on a 1-iter
+        //    converged run: routing pass + convergence pass), with 0 lattice scans!
+        let mut eng_run = GridEngine::new(&board, &cfg).expect("engine");
+        let outcome = eng_run.run(None).expect("run");
+        assert_eq!(outcome.iterations, 1);
+        assert_eq!(
+            eng_run.total_annular_delta_calls, 2,
+            "only the single narrow net (routing + convergence pass) should invoke annular deltas"
+        );
+        assert_eq!(
+            eng_run.total_annular_lattice_scans, 0,
+            "0.127 mm narrow net at 0.25 mm pitch has empty discrete table and must skip lattice scans"
+        );
+    }
+
+    #[test]
+    fn clearance_predicates_sorted_diff_and_non_empty_lattice_scan_counters() {
+        use pcb_core::DesignRules;
+
+        // 1. Direct unit tests for `can_expand_track_clearance`, `can_expand_any_clearance`, and
+        //    `can_shrink_track_clearance` across exact boundaries (kills `-> true`, `> -> >=`,
+        //    `+ -> *`, `+ -> -`).
+        let bw = Nm::from_um(400); // half = 200
+        let bc = Nm::from_um(300); // base sum = 500
+        assert!(!can_expand_track_clearance(bw, bc, bw, bc));
+        assert!(!can_expand_any_clearance(bw, bc, bw, bc));
+        assert!(!can_shrink_track_clearance(bw, bc, bw, bc));
+        // Narrow + elevated clearance whose sum == base sum (100/2 + 450 = 500 == 200 + 300):
+        assert!(!can_expand_track_clearance(
+            Nm::from_um(100),
+            Nm::from_um(450),
+            bw,
+            bc
+        ));
+        assert!(can_expand_any_clearance(
+            Nm::from_um(100),
+            Nm::from_um(450),
+            bw,
+            bc
+        ));
+        assert!(can_shrink_track_clearance(
+            Nm::from_um(100),
+            Nm::from_um(450),
+            bw,
+            bc
+        ));
+        // Narrow + elevated clearance strictly exceeding base sum (100/2 + 460 = 510 > 500):
+        assert!(can_expand_track_clearance(
+            Nm::from_um(100),
+            Nm::from_um(460),
+            bw,
+            bc
+        ));
+        // Pure narrow (100, 300): never expands, shrinks.
+        assert!(!can_expand_track_clearance(Nm::from_um(100), bc, bw, bc));
+        assert!(!can_expand_any_clearance(Nm::from_um(100), bc, bw, bc));
+        assert!(can_shrink_track_clearance(Nm::from_um(100), bc, bw, bc));
+        // Pure tight clearance (400, 100): never expands, shrinks.
+        assert!(!can_expand_track_clearance(bw, Nm::from_um(100), bw, bc));
+        assert!(!can_expand_any_clearance(bw, Nm::from_um(100), bw, bc));
+        assert!(can_shrink_track_clearance(bw, Nm::from_um(100), bw, bc));
+        // Wide + tight clearance (600, 100): expands (300+300>500) AND shrinks (300+100<500).
+        assert!(can_expand_track_clearance(
+            Nm::from_um(600),
+            Nm::from_um(100),
+            bw,
+            bc
+        ));
+        assert!(can_shrink_track_clearance(
+            Nm::from_um(600),
+            Nm::from_um(100),
+            bw,
+            bc
+        ));
+
+        // 2. Direct unit test for `for_each_sorted_diff`:
+        let mut out = Vec::new();
+        for_each_sorted_diff(&[1, 3, 5, 7, 9], &[0, 3, 4, 7, 10], |x| out.push(x));
+        assert_eq!(out, vec![1, 5, 9]);
+
+        // 3. Non-empty additive and subtractive discrete lattice scans increment
+        //    `total_annular_lattice_scans` (kills `+= -> *=` on both add and sub scan counters),
+        //    and single-buffer non-empty sub candidates (`v`, `slash`, `bslash`) each trigger
+        //    `total_sub_core_scans` (kills `|| -> &&` and `delete !` on `has_sub_cand`).
+        let mut b = Board::builder("scan_counts", Rect::from_mm(0.0, 0.0, 8.0, 8.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_um(400),
+                min_trace_width: Some(Nm::from_um(100)),
+                clearance: Nm::from_um(300),
+                min_clearance: Some(Nm::from_um(100)),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                ..Default::default()
+            });
+        let n_def = b.add_net("DEF");
+        let n_wide = b.add_net_with_rules("WIDE", Some(Nm::from_um(900)), None);
+        let n_tight = b.add_net_with_rules("TIGHT", Some(Nm::from_um(100)), Some(Nm::from_um(100)));
+        let n_tight_only = b.add_net_with_rules("TIGHT_V", None, Some(Nm::from_um(100)));
+        let n_wide_tight =
+            b.add_net_with_rules("WIDE_TIGHT", Some(Nm::from_um(800)), Some(Nm::from_um(100)));
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_um(250),
+            ..Default::default()
+        };
+        let mut eng = GridEngine::new(&board, &cfg).unwrap();
+        let r_def = eng.rule_index_for_net(n_def);
+        let r_wide = eng.rule_index_for_net(n_wide);
+        let r_tight = eng.rule_index_for_net(n_tight);
+        let r_tight_only = eng.rule_index_for_net(n_tight_only);
+        let r_wide_tight = eng.rule_index_for_net(n_wide_tight);
+
+        let r_track = NetRoute {
+            net_id: n_def,
+            rule_idx: r_def,
+            paths: Vec::new(),
+            track_cells: vec![eng.idx(12, 12, 0)],
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: Vec::new(),
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+        eng.stamp_net(&r_track, 1);
+        let routes = vec![Some(r_track.clone()), None];
+        eng.apply_annular_net_deltas(&routes, 1, r_wide);
+        assert_eq!(eng.total_annular_lattice_scans, 1);
+        eng.rollback_annular_net_deltas();
+
+        eng.apply_annular_net_deltas(&routes, 1, r_tight);
+        assert_eq!(eng.total_annular_lattice_scans, 2);
+        assert_eq!(eng.total_sub_core_scans, 1);
+        eng.rollback_annular_net_deltas();
+        eng.stamp_net(&r_track, -1);
+
+        // Mixed-quadrant via-only shrink (`TIGHT_V` vs `WIDE_TIGHT`): track radius delta is 0
+        // (700um == 700um) while via radius shrinks (600um < 800um), so `stamped_v` is non-empty
+        // while `stamped_t`, `stamped_slash`, and `stamped_bslash` are all EMPTY!
+        // Kills `|| -> &&` on `has_sub_cand` (`!stamped_bslash.is_empty()`).
+        let r_via_tight = NetRoute {
+            net_id: n_tight_only,
+            rule_idx: r_tight_only,
+            paths: Vec::new(),
+            track_cells: vec![eng.idx(12, 12, 0)],
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: Vec::new(),
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+        eng.stamp_net(&r_via_tight, 1);
+        let routes_v = vec![Some(r_via_tight.clone()), None];
+        let before_core = eng.total_sub_core_scans;
+        eng.apply_annular_net_deltas(&routes_v, 1, r_wide_tight);
+        assert!(eng.stamped_t.is_empty());
+        assert!(eng.stamped_slash.is_empty());
+        assert!(eng.stamped_bslash.is_empty());
+        assert!(!eng.stamped_v.is_empty());
+        assert!(eng.total_sub_core_scans > before_core);
+        eng.rollback_annular_net_deltas();
+        eng.stamp_net(&r_via_tight, -1);
     }
 }
