@@ -42,8 +42,8 @@ pub mod spatial;
 
 pub use astar::{
     ASTAR_SCRATCH_SOFT_SHRINK_CAP, AstarCounters, AstarEndpoint, AstarFailReason, AstarParams,
-    AstarPath, AstarScratch, DynamicCostHook, DynamicEval, HeapItem, SearchNode, StateKey,
-    StrictDynamicEvaluator, TrunkTarget, octilinear_dist_to_rect_nm, run_hybrid_c2_astar,
+    AstarPath, AstarQuery, AstarScratch, DynamicCostHook, DynamicEval, HeapItem, SearchNode,
+    StateKey, StrictDynamicEvaluator, TrunkTarget, octilinear_dist_to_rect_nm, run_hybrid_c2_astar,
     run_hybrid_c2_astar_with_trunks, run_hybrid_c2_astar_with_trunks_observed,
 };
 pub use congestion::{

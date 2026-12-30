@@ -38,8 +38,8 @@ use pcb_core::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::astar::{
-    AstarCounters, AstarEndpoint, AstarParams, AstarScratch, DynamicCostHook, DynamicEval,
-    StrictDynamicEvaluator, run_hybrid_c2_astar,
+    AstarCounters, AstarEndpoint, AstarParams, AstarQuery, AstarScratch, DynamicCostHook,
+    DynamicEval, StrictDynamicEvaluator, run_hybrid_c2_astar,
 };
 use crate::inflation::{is_octilinear, octilinear_doglegs};
 use crate::narrowphase::{
@@ -1388,20 +1388,18 @@ fn find_promoted_bridge_on_layer(
 
     let mut evaluator =
         StrictPourDynamicEvaluator::new(ctx.static_idx, ctx.dyn_idx, ctx.pour_penalties);
-    let res = run_hybrid_c2_astar(
-        ctx.static_idx,
-        ctx.rails,
-        ctx.scratch,
-        &mut evaluator,
+    let query = AstarQuery {
+        static_idx: ctx.static_idx,
+        rails: ctx.rails,
         net,
-        target_width,
-        &single_layer,
-        ctx.cfg.power_layer_mask,
-        &sources,
-        &targets,
-        &params,
-        ctx.counters,
-    );
+        active_w: target_width,
+        routable_layers: &single_layer,
+        power_layer_mask: ctx.cfg.power_layer_mask,
+        sources: &sources,
+        targets: &targets,
+        params: &params,
+    };
+    let res = run_hybrid_c2_astar(&query, ctx.scratch, &mut evaluator, ctx.counters);
     *ctx.dyn_candidates += evaluator.strict.dyn_candidates;
     *ctx.dyn_dist_calls += evaluator.strict.dist_calls;
 
