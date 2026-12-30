@@ -58,14 +58,6 @@ pub struct NarrowphaseCounters {
     pub dist_calls: u64,
 }
 
-#[inline]
-fn expand_rect_saturating(r: Rect, pad: i64) -> Rect {
-    Rect {
-        min: Point::nm(r.min.x.0.saturating_sub(pad), r.min.y.0.saturating_sub(pad)),
-        max: Point::nm(r.max.x.0.saturating_add(pad), r.max.y.0.saturating_add(pad)),
-    }
-}
-
 /// Check outer `Edge.Cuts` and interior cutout **Signed Board Margin** for a segment.
 fn check_segment_board_margin(
     static_idx: &StaticIndex<'_>,
@@ -110,7 +102,7 @@ fn check_segment_board_margin(
     // 2. Interior cutouts (pruned by cutout_tree BVH).
     if !static_idx.cutout_tree().is_empty() {
         counters.aabb_queries += 1;
-        let q = expand_rect_saturating(sbb, edge_req_ceil);
+        let q = sbb.expand_saturating(Nm(edge_req_ceil));
         let mut blocked = None;
         let _ = static_idx.cutout_tree().query_while(q, |ci_u32| {
             let ci = ci_u32 as usize;
@@ -190,7 +182,7 @@ fn check_via_board_margin(
 
     if !static_idx.cutout_tree().is_empty() {
         counters.aabb_queries += 1;
-        let q = expand_rect_saturating(Rect::new(pos, pos), edge_req_ceil);
+        let q = Rect::new(pos, pos).expand_saturating(Nm(edge_req_ceil));
         let mut blocked = None;
         let _ = static_idx.cutout_tree().query_while(q, |ci_u32| {
             let ci = ci_u32 as usize;
@@ -239,7 +231,7 @@ pub fn check_segment_static_counted(
     let ko_tree = &static_idx.keepout_trees()[li];
     if !ko_tree.is_empty() {
         counters.aabb_queries += 1;
-        let q = expand_rect_saturating(sbb, half_w_ceil + 1);
+        let q = sbb.expand_saturating(Nm(half_w_ceil + 1));
         let mut blocked = None;
         let _ = ko_tree.query_while(q, |ki_u32| {
             let ki = ki_u32 as usize;
@@ -270,7 +262,7 @@ pub fn check_segment_static_counted(
     let clr_expand = half_w_ceil
         .saturating_add(static_idx.max_board_clearance_nm())
         .saturating_add(1);
-    let q_clr = expand_rect_saturating(sbb, clr_expand);
+    let q_clr = sbb.expand_saturating(Nm(clr_expand));
 
     // 3. Foreign & unconnected pads (SMD, THT, NPTH) and unflashed drill barrels on layer_idx.
     let layer_id = board.layers[li].id;
@@ -455,7 +447,7 @@ pub fn check_via_static_counted(
     check_via_board_margin(static_idx, pos, via_radius, via_radius_ceil, counters)?;
 
     // 2. Via Keepouts on any layer in lo..=hi.
-    let q_via = expand_rect_saturating(pos_rect, via_radius_ceil + 1);
+    let q_via = pos_rect.expand_saturating(Nm(via_radius_ceil + 1));
     for li in (lo as usize)..=(hi as usize) {
         let ko_tree = &static_idx.keepout_trees()[li];
         if ko_tree.is_empty() {
@@ -493,7 +485,7 @@ pub fn check_via_static_counted(
     let drill_tree = static_idx.drill_tree();
     if !drill_tree.is_empty() {
         counters.aabb_queries += 1;
-        let q_drill = expand_rect_saturating(pos_rect, via_drill_radius_ceil + 1);
+        let q_drill = pos_rect.expand_saturating(Nm(via_drill_radius_ceil + 1));
         let mut blocked = None;
         let _ = drill_tree.query_while(q_drill, |pi_u32| {
             let pi = pi_u32 as usize;
@@ -516,7 +508,7 @@ pub fn check_via_static_counted(
     let clr_expand = via_radius_ceil
         .saturating_add(static_idx.max_board_clearance_nm())
         .saturating_add(1);
-    let q_clr = expand_rect_saturating(pos_rect, clr_expand);
+    let q_clr = pos_rect.expand_saturating(Nm(clr_expand));
 
     // 4. Pads on each spanned layer: foreign/unconnected clearance (flashed shape ∪ drill
     //    and unflashed drilled barrels) + same-net SMD via-in-pad.

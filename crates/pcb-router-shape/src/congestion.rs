@@ -105,23 +105,6 @@ pub const fn history_cell_rect(cx: i32, cy: i32) -> Rect {
 }
 
 #[inline]
-const fn ceil_half_i64(v: i64) -> i64 {
-    if v <= 0 {
-        0
-    } else {
-        (v as u64).div_ceil(2) as i64
-    }
-}
-
-#[inline]
-fn expand_rect_saturating(r: Rect, pad: i64) -> Rect {
-    Rect {
-        min: Point::nm(r.min.x.0.saturating_sub(pad), r.min.y.0.saturating_sub(pad)),
-        max: Point::nm(r.max.x.0.saturating_add(pad), r.max.y.0.saturating_add(pad)),
-    }
-}
-
-#[inline]
 fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
     let min_x = a.min.x.0.max(b.min.x.0);
     let min_y = a.min.y.0.max(b.min.y.0);
@@ -417,13 +400,13 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
         }
 
         let half_w = width.half_f64();
-        let half_w_ceil = ceil_half_i64(width.0);
+        let half_w_ceil = width.half_ceil().0.max(0);
         let max_clr = self.static_idx.max_board_clearance_nm();
         let sbb = seg.bbox();
         let iter = self.iteration;
         // `DynTrack.bbox` and `DynVia.bbox` are already copper-inflated, so expanding `sbb`
         // by `half_w_ceil + max_clr + 2` is sound without double-counting dynamic radii.
-        let q = expand_rect_saturating(sbb, half_w_ceil.saturating_add(max_clr).saturating_add(2));
+        let q = sbb.expand_saturating(Nm(half_w_ceil.saturating_add(max_clr).saturating_add(2)));
 
         // 1. Live present congestion against foreign dynamic tracks on `layer_idx`.
         if self.dyn_idx.live_track_count() != 0 {
@@ -502,6 +485,7 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
                 lo,
                 hi,
                 net,
+                &[],
             ));
         }
 
@@ -512,12 +496,12 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
         }
 
         let via_r = diameter.half_f64();
-        let via_r_ceil = ceil_half_i64(diameter.max(drill).0);
+        let via_r_ceil = diameter.max(drill).half_ceil().0.max(0);
         let via_drill_r = drill.half_f64();
         let max_clr = self.static_idx.max_board_clearance_nm();
         let pbb = Rect::new(pos, pos);
         let via_pen = scale_present_cost(VIA_CONFLICT_BASE_NM, self.iteration);
-        let q = expand_rect_saturating(pbb, via_r_ceil.saturating_add(max_clr).saturating_add(2));
+        let q = pbb.expand_saturating(Nm(via_r_ceil.saturating_add(max_clr).saturating_add(2)));
 
         // 1. Dynamic vias with overlapping spans: hard-block Drill Overlap; negotiate clearance.
         if self.dyn_idx.live_via_count() != 0 {
@@ -657,10 +641,9 @@ pub fn detect_dynamic_conflicts(
         let t1_hw_f = t1.width.half_f64();
 
         // 1a. Foreign tracks on the same layer (dedup via `tid.0 < other_id.0`).
-        let q_tr = expand_rect_saturating(
-            t1.bbox,
-            max_track_hw.saturating_add(max_clr).saturating_add(1),
-        );
+        let q_tr = t1
+            .bbox
+            .expand_saturating(Nm(max_track_hw.saturating_add(max_clr).saturating_add(1)));
         let mut cands = 0u64;
         let mut dcalls = 0u64;
         dyn_idx.query_tracks(t1.layer_idx, q_tr, |other_id, t2| {
@@ -674,8 +657,8 @@ pub fn detect_dynamic_conflicts(
                 segment_to_segment_distance_nm(t1.seg, t2.seg) - t1_hw_f - t2.width.half_f64();
             if actual < clr as f64 {
                 let overlap_bbox = rect_intersection(
-                    expand_rect_saturating(t1.bbox, clr),
-                    expand_rect_saturating(t2.bbox, clr),
+                    t1.bbox.expand_saturating(Nm(clr)),
+                    t2.bbox.expand_saturating(Nm(clr)),
                 )
                 .unwrap_or(t1.bbox);
                 report.conflicting_nets.insert(t1.net);
@@ -695,10 +678,9 @@ pub fn detect_dynamic_conflicts(
 
         // 1b. Foreign vias spanning `t1.layer_idx`.
         if dyn_idx.live_via_count() != 0 {
-            let q_via = expand_rect_saturating(
-                t1.bbox,
-                max_via_r.saturating_add(max_clr).saturating_add(1),
-            );
+            let q_via = t1
+                .bbox
+                .expand_saturating(Nm(max_via_r.saturating_add(max_clr).saturating_add(1)));
             let mut vcands = 0u64;
             let mut vdcalls = 0u64;
             dyn_idx.query_vias(q_via, |_, v| {
@@ -712,8 +694,8 @@ pub fn detect_dynamic_conflicts(
                     point_to_segment_distance_nm(v.pos, t1.seg) - t1_hw_f - v.diameter.half_f64();
                 if actual < clr as f64 {
                     let overlap_bbox = rect_intersection(
-                        expand_rect_saturating(t1.bbox, clr),
-                        expand_rect_saturating(v.bbox, clr),
+                        t1.bbox.expand_saturating(Nm(clr)),
+                        v.bbox.expand_saturating(Nm(clr)),
                     )
                     .unwrap_or(v.bbox);
                     report.conflicting_nets.insert(t1.net);
@@ -740,8 +722,9 @@ pub fn detect_dynamic_conflicts(
         };
         let v1_r = v1.diameter.half_f64();
         let v1_drill_r = v1.drill.half_f64();
-        let q =
-            expand_rect_saturating(v1.bbox, max_via_r.saturating_add(max_clr).saturating_add(1));
+        let q = v1
+            .bbox
+            .expand_saturating(Nm(max_via_r.saturating_add(max_clr).saturating_add(1)));
         let mut cands = 0u64;
         let mut dcalls = 0u64;
         dyn_idx.query_vias(q, |other_id, v2| {
@@ -763,8 +746,8 @@ pub fn detect_dynamic_conflicts(
                 let lo = v1.lo_layer.max(v2.lo_layer);
                 let hi = v1.hi_layer.min(v2.hi_layer);
                 let overlap_bbox = rect_intersection(
-                    expand_rect_saturating(v1.bbox, clr.max(1)),
-                    expand_rect_saturating(v2.bbox, clr.max(1)),
+                    v1.bbox.expand_saturating(Nm(clr.max(1))),
+                    v2.bbox.expand_saturating(Nm(clr.max(1))),
                 )
                 .unwrap_or(v1.bbox);
                 report.conflicting_nets.insert(v1.net);
@@ -796,7 +779,7 @@ pub fn find_stagnation_neighbor_nets(
     let mut neighbors = FxHashSet::default();
     let num_layers = dyn_idx.layer_count();
     for c in conflicts {
-        let q = expand_rect_saturating(Rect::new(c.center, c.center), radius_nm);
+        let q = Rect::new(c.center, c.center).expand_saturating(Nm(radius_nm));
         for li in 0..num_layers {
             dyn_idx.query_tracks(li as u8, q, |_, dt| {
                 if point_to_segment_distance_nm(c.center, dt.seg) - dt.width.half_f64()
@@ -1057,14 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn helper_math_ceil_half_rect_intersection_and_center() {
-        assert_eq!(ceil_half_i64(-5), 0);
-        assert_eq!(ceil_half_i64(0), 0);
-        assert_eq!(ceil_half_i64(1), 1);
-        assert_eq!(ceil_half_i64(2), 1);
-        assert_eq!(ceil_half_i64(3), 2);
-        assert_eq!(ceil_half_i64(200_000), 100_000);
-
+    fn helper_math_rect_intersection_and_center() {
         let a = Rect::from_mm(2.0, 4.0, 8.0, 10.0);
         assert_eq!(rect_center(a), Point::mm(5.0, 7.0));
 
