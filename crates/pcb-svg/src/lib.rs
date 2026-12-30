@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 
 use pcb_core::{
-    Board, DebugOverlay, DebugPrimitive, LayerSet, PadShape, Point, Polygon, RoutingSolution,
+    Board, DebugOverlay, DebugPrimitive, LayerSet, Pad, PadShape, Point, Polygon, RoutingSolution,
 };
 use pcb_drc::{DrcReport, Severity, classify_stitching_vias};
 
@@ -128,6 +128,100 @@ where
     d
 }
 
+fn write_pad_shape<F>(
+    svg: &mut String,
+    board: &Board,
+    pad: &Pad,
+    fill: &str,
+    scale: f64,
+    map_pt: &F,
+) where
+    F: Fn(Point) -> (f64, f64),
+{
+    let (cx, cy) = map_pt(pad.position);
+    let net_label = pad
+        .net
+        .and_then(|id| board.net(id))
+        .map(|n| n.name.as_str())
+        .unwrap_or("NC");
+
+    // Math CCW +deg corresponds to SVG CW -deg because SVG +Y points downward.
+    let rot_attr = if pad.rotation_mdeg % 360_000 != 0 {
+        format!(
+            r#" transform="rotate({:.3} {cx:.2} {cy:.2})""#,
+            -pad.rotation_deg()
+        )
+    } else {
+        String::new()
+    };
+
+    match pad.shape {
+        PadShape::Circle { diameter } => {
+            let r = (diameter.as_mm() * scale) / 2.0;
+            let _ = writeln!(
+                svg,
+                r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}" fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></circle>"##,
+                escape_xml(&pad.name),
+                escape_xml(net_label)
+            );
+        }
+        PadShape::Rect { width, height } => {
+            let rw = width.as_mm() * scale;
+            let rh = height.as_mm() * scale;
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="0.8"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
+                cx - rw / 2.0,
+                cy - rh / 2.0,
+                escape_xml(&pad.name),
+                escape_xml(net_label)
+            );
+        }
+        PadShape::Oval { width, height } => {
+            let rw = width.as_mm() * scale;
+            let rh = height.as_mm() * scale;
+            let rx = rw.min(rh) / 2.0;
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" ry="{rx:.2}"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
+                cx - rw / 2.0,
+                cy - rh / 2.0,
+                escape_xml(&pad.name),
+                escape_xml(net_label)
+            );
+        }
+        PadShape::RoundRect {
+            width,
+            height,
+            corner_radius,
+        } => {
+            let rw = width.as_mm() * scale;
+            let rh = height.as_mm() * scale;
+            let rx = (corner_radius.as_mm() * scale).min(rw.min(rh) / 2.0);
+            let _ = writeln!(
+                svg,
+                r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" ry="{rx:.2}"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
+                cx - rw / 2.0,
+                cy - rh / 2.0,
+                escape_xml(&pad.name),
+                escape_xml(net_label)
+            );
+        }
+    }
+}
+
+const HEADER_SINGLE_ROW_PX: f64 = 34.0;
+const HEADER_STACKED_PX: f64 = 52.0;
+const HEADER_HORIZONTAL_BUDGET_MARGIN_PX: f64 = 32.0;
+const HEADER_TITLE_CHAR_PX: f64 = 8.0;
+const HEADER_BADGE_CHAR_PX: f64 = 7.4;
+
+fn should_stack_header(title: &str, status_badge: &str, svg_w: f64) -> bool {
+    let estimated_text_w = title.chars().count() as f64 * HEADER_TITLE_CHAR_PX
+        + status_badge.chars().count() as f64 * HEADER_BADGE_CHAR_PX;
+    estimated_text_w > svg_w - HEADER_HORIZONTAL_BUDGET_MARGIN_PX
+}
+
 /// Render a `Board` along with optional `RoutingSolution`, `DrcReport`, and `DebugOverlay`
 /// into a self-contained SVG string.
 ///
@@ -143,7 +237,6 @@ pub fn render_svg(
     let w_mm = board.outline.width().as_mm().max(1.0);
     let h_mm = board.outline.height().as_mm().max(1.0);
     let margin = options.margin_mm;
-    let header_px = 34.0;
     let scale = match options.max_board_px {
         Some(cap) if cap > 0.0 => {
             let max_span = (w_mm + 2.0 * margin).max(h_mm + 2.0 * margin);
@@ -156,25 +249,8 @@ pub fn render_svg(
     let max_y_mm = board.outline.max.y.as_mm();
 
     let svg_w = ((w_mm + 2.0 * margin) * scale).max(420.0);
-    let svg_h = (h_mm + 2.0 * margin) * scale + header_px;
 
-    let map_x = |x_mm: f64| -> f64 { (x_mm - min_x_mm + margin) * scale };
-    let map_y = |y_mm: f64| -> f64 { (max_y_mm - y_mm + margin) * scale + header_px };
-    let map_pt = |p: Point| -> (f64, f64) { (map_x(p.x.as_mm()), map_y(p.y.as_mm())) };
-
-    let mut svg = String::with_capacity(16 * 1024);
-    let _ = writeln!(
-        svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w:.2} {svg_h:.2}" width="{svg_w:.0}" height="{svg_h:.0}">"#
-    );
-
-    // Background
-    let _ = writeln!(
-        svg,
-        r##"  <rect width="100%" height="100%" fill="#0f172a"/>"##
-    );
-
-    // Header banner
+    // Header banner text & layout (stack into two rows on narrow boards to prevent overlap)
     let title = options.title.as_deref().unwrap_or(&board.name);
     let status_badge = match drc {
         Some(r) => {
@@ -207,6 +283,30 @@ pub fn render_svg(
         Some(_) => "#f87171",
         None => "#94a3b8",
     };
+    let stacked_header = should_stack_header(title, &status_badge, svg_w);
+    let header_px = if stacked_header {
+        HEADER_STACKED_PX
+    } else {
+        HEADER_SINGLE_ROW_PX
+    };
+
+    let svg_h = (h_mm + 2.0 * margin) * scale + header_px;
+
+    let map_x = |x_mm: f64| -> f64 { (x_mm - min_x_mm + margin) * scale };
+    let map_y = |y_mm: f64| -> f64 { (max_y_mm - y_mm + margin) * scale + header_px };
+    let map_pt = |p: Point| -> (f64, f64) { (map_x(p.x.as_mm()), map_y(p.y.as_mm())) };
+
+    let mut svg = String::with_capacity(16 * 1024);
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w:.2} {svg_h:.2}" width="{svg_w:.0}" height="{svg_h:.0}">"#
+    );
+
+    // Background
+    let _ = writeln!(
+        svg,
+        r##"  <rect width="100%" height="100%" fill="#0f172a"/>"##
+    );
 
     let _ = writeln!(
         svg,
@@ -216,17 +316,30 @@ pub fn render_svg(
         svg,
         r##"    <rect x="0" y="0" width="{svg_w:.2}" height="{header_px:.2}" fill="#1e293b"/>"##
     );
-    let _ = writeln!(
-        svg,
-        r##"    <text x="12" y="22" fill="#f8fafc" font-size="13" font-weight="600">{}</text>"##,
-        escape_xml(title)
-    );
-    let _ = writeln!(
-        svg,
-        r##"    <text x="{:.2}" y="22" fill="{badge_color}" font-size="12" text-anchor="end">{}</text>"##,
-        svg_w - 12.0,
-        escape_xml(&status_badge)
-    );
+    if stacked_header {
+        let _ = writeln!(
+            svg,
+            r##"    <text x="12" y="20" fill="#f8fafc" font-size="13" font-weight="600">{}</text>"##,
+            escape_xml(title)
+        );
+        let _ = writeln!(
+            svg,
+            r##"    <text x="12" y="40" fill="{badge_color}" font-size="12">{}</text>"##,
+            escape_xml(&status_badge)
+        );
+    } else {
+        let _ = writeln!(
+            svg,
+            r##"    <text x="12" y="22" fill="#f8fafc" font-size="13" font-weight="600">{}</text>"##,
+            escape_xml(title)
+        );
+        let _ = writeln!(
+            svg,
+            r##"    <text x="{:.2}" y="22" fill="{badge_color}" font-size="12" text-anchor="end">{}</text>"##,
+            svg_w - 12.0,
+            escape_xml(&status_badge)
+        );
+    }
     let _ = writeln!(svg, "  </g>");
 
     // Board substrate & outline
@@ -443,44 +556,37 @@ pub fn render_svg(
         let _ = writeln!(svg, "  </g>");
     }
 
-    // Filled copper zones (drawn bottom-to-top under tracks)
-    if let Some(sol) = solution
-        && !sol.zones.is_empty()
-    {
-        for layer in board.layers.iter().rev() {
-            let layer_zones: Vec<_> = sol.zones.iter().filter(|z| z.layer == layer.id).collect();
-            if layer_zones.is_empty() {
-                continue;
-            }
-            let color = layer_color(board, layer.id);
-            let _ = writeln!(
-                svg,
-                r#"  <g id="zones-{}" fill="{color}" fill-opacity="0.20" stroke="{color}" stroke-opacity="0.45" stroke-width="0.6">"#,
-                escape_xml(&layer.name)
-            );
-            for zone in layer_zones {
-                let net_name = board.net(zone.net).map(|n| n.name.as_str()).unwrap_or("?");
-                for poly in &zone.polygons {
-                    if poly.outer.vertices.len() < 3 {
-                        continue;
-                    }
-                    let d = format_filled_polygon_path(&poly.outer, &poly.holes, &map_pt);
-                    let _ = writeln!(
-                        svg,
-                        r#"    <path d="{d}" fill-rule="evenodd"><title>Zone {} on {}</title></path>"#,
-                        escape_xml(net_name),
-                        escape_xml(&layer.name)
-                    );
-                }
-            }
-            let _ = writeln!(svg, "  </g>");
-        }
-    }
+    // Copper layers rendered bottom-to-top so upper-layer copper never hides under lower-layer pads:
+    // for each layer: zones-{layer} -> tracks-{layer} -> SMD & partial-layer pads on {layer}.
+    for layer in board.layers.iter().rev() {
+        let color = layer_color(board, layer.id);
 
-    // Tracks grouped by copper layer (bottom-to-top so Top layer draws last/on top)
-    if let Some(sol) = solution {
-        for layer in board.layers.iter().rev() {
-            let color = layer_color(board, layer.id);
+        if let Some(sol) = solution {
+            let mut layer_zones = sol.zones.iter().filter(|z| z.layer == layer.id).peekable();
+            if layer_zones.peek().is_some() {
+                let _ = writeln!(
+                    svg,
+                    r#"  <g id="zones-{}" fill="{color}" fill-opacity="0.20" stroke="{color}" stroke-opacity="0.45" stroke-width="0.6">"#,
+                    escape_xml(&layer.name)
+                );
+                for zone in layer_zones {
+                    let net_name = board.net(zone.net).map(|n| n.name.as_str()).unwrap_or("?");
+                    for poly in &zone.polygons {
+                        if poly.outer.vertices.len() < 3 {
+                            continue;
+                        }
+                        let d = format_filled_polygon_path(&poly.outer, &poly.holes, &map_pt);
+                        let _ = writeln!(
+                            svg,
+                            r#"    <path d="{d}" fill-rule="evenodd"><title>Zone {} on {}</title></path>"#,
+                            escape_xml(net_name),
+                            escape_xml(&layer.name)
+                        );
+                    }
+                }
+                let _ = writeln!(svg, "  </g>");
+            }
+
             let _ = writeln!(
                 svg,
                 r#"  <g id="tracks-{}" stroke="{color}" stroke-linecap="round" stroke-opacity="0.9">"#,
@@ -512,98 +618,68 @@ pub fn render_svg(
             }
             let _ = writeln!(svg, "  </g>");
         }
+
+        let mut layer_pads = board
+            .pads
+            .iter()
+            .filter(|pad| match &pad.layers {
+                LayerSet::Single(l) => *l == layer.id,
+                LayerSet::Some(ls) => ls.contains(&layer.id),
+                LayerSet::All => false,
+            })
+            .peekable();
+        if layer_pads.peek().is_some() {
+            let _ = writeln!(svg, r#"  <g id="pads-{}">"#, escape_xml(&layer.name));
+            for pad in layer_pads {
+                write_pad_shape(&mut svg, board, pad, color, scale, &map_pt);
+            }
+            let _ = writeln!(svg, "  </g>");
+        }
     }
 
-    // Pads
-    let show_labels = match options.pad_labels {
-        PadLabelMode::Auto { max_pads } => board.pads.len() <= max_pads,
-        PadLabelMode::Always => true,
-        PadLabelMode::Never => false,
-    };
-    let _ = writeln!(svg, r#"  <g id="pads">"#);
-    for pad in &board.pads {
-        let (cx, cy) = map_pt(pad.position);
-        let fill = match &pad.layers {
-            LayerSet::Single(l) => layer_color(board, *l),
-            LayerSet::All | LayerSet::Some(_) => "#d4a017",
-        };
-        let net_label = pad
-            .net
-            .and_then(|id| board.net(id))
-            .map(|n| n.name.as_str())
-            .unwrap_or("NC");
-
-        // Math CCW +deg corresponds to SVG CW -deg because SVG +Y points downward.
-        let rot_attr = if pad.rotation_mdeg % 360_000 != 0 {
-            format!(
-                r#" transform="rotate({:.3} {cx:.2} {cy:.2})""#,
-                -pad.rotation_deg()
-            )
-        } else {
-            String::new()
-        };
-
-        match pad.shape {
-            PadShape::Circle { diameter } => {
-                let r = (diameter.as_mm() * scale) / 2.0;
-                let _ = writeln!(
-                    svg,
-                    r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}" fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></circle>"##,
-                    escape_xml(&pad.name),
-                    escape_xml(net_label)
-                );
-            }
-            PadShape::Rect { width, height } => {
-                let rw = width.as_mm() * scale;
-                let rh = height.as_mm() * scale;
-                let _ = writeln!(
-                    svg,
-                    r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="0.8"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
-                    cx - rw / 2.0,
-                    cy - rh / 2.0,
-                    escape_xml(&pad.name),
-                    escape_xml(net_label)
-                );
-            }
-            PadShape::Oval { width, height } => {
-                let rw = width.as_mm() * scale;
-                let rh = height.as_mm() * scale;
-                let rx = rw.min(rh) / 2.0;
-                let _ = writeln!(
-                    svg,
-                    r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" ry="{rx:.2}"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
-                    cx - rw / 2.0,
-                    cy - rh / 2.0,
-                    escape_xml(&pad.name),
-                    escape_xml(net_label)
-                );
-            }
-            PadShape::RoundRect {
-                width,
-                height,
-                corner_radius,
-            } => {
-                let rw = width.as_mm() * scale;
-                let rh = height.as_mm() * scale;
-                let rx = (corner_radius.as_mm() * scale).min(rw.min(rh) / 2.0);
-                let _ = writeln!(
-                    svg,
-                    r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" ry="{rx:.2}"{rot_attr} fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></rect>"##,
-                    cx - rw / 2.0,
-                    cy - rh / 2.0,
-                    escape_xml(&pad.name),
-                    escape_xml(net_label)
-                );
-            }
+    // Through-hole pads (LayerSet::All annular rings) rendered above all copper layers.
+    let mut tht_pads = board
+        .pads
+        .iter()
+        .filter(|pad| matches!(pad.layers, LayerSet::All))
+        .peekable();
+    if tht_pads.peek().is_some() {
+        let _ = writeln!(svg, r#"  <g id="pads-tht">"#);
+        for pad in tht_pads {
+            write_pad_shape(&mut svg, board, pad, "#d4a017", scale, &map_pt);
         }
-        if let Some(drill) = pad.drill {
+        let _ = writeln!(svg, "  </g>");
+    }
+
+    // Pad drills (THT + NPTH + any drilled partial-layer pads) punch through all copper layers.
+    let mut drilled_pads = board
+        .pads
+        .iter()
+        .filter_map(|pad| pad.drill.map(|drill| (pad, drill)))
+        .peekable();
+    if drilled_pads.peek().is_some() {
+        let _ = writeln!(svg, r#"  <g id="pad-drills">"#);
+        for (pad, drill) in drilled_pads {
+            let (cx, cy) = map_pt(pad.position);
             let dr = (drill.as_mm() * scale) / 2.0;
             let _ = writeln!(
                 svg,
                 r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{dr:.2}" fill="#0f172a"/>"##
             );
         }
-        if show_labels {
+        let _ = writeln!(svg, "  </g>");
+    }
+
+    // Pad labels rendered above all copper and drills.
+    let show_labels = match options.pad_labels {
+        PadLabelMode::Auto { max_pads } => board.pads.len() <= max_pads,
+        PadLabelMode::Always => true,
+        PadLabelMode::Never => false,
+    };
+    if show_labels && !board.pads.is_empty() {
+        let _ = writeln!(svg, r#"  <g id="pad-labels">"#);
+        for pad in &board.pads {
+            let (cx, cy) = map_pt(pad.position);
             let _ = writeln!(
                 svg,
                 r##"    <text x="{cx:.2}" y="{:.2}" fill="#e2e8f0" font-size="8" font-family="monospace" text-anchor="middle">{}</text>"##,
@@ -611,8 +687,8 @@ pub fn render_svg(
                 escape_xml(&pad.name)
             );
         }
+        let _ = writeln!(svg, "  </g>");
     }
-    let _ = writeln!(svg, "  </g>");
 
     // Vias (style Stitching Vias distinctly via pcb_drc::classify_stitching_vias even when drc: None)
     if let Some(sol) = solution
@@ -916,22 +992,24 @@ mod tests {
             b.build()
         };
 
-        fn pads_group(svg: &str) -> &str {
-            let start = svg.find(r#"<g id="pads">"#).expect("missing pads group");
+        fn pad_labels_group(svg: &str) -> Option<&str> {
+            let start = svg.find(r#"<g id="pad-labels">"#)?;
             let rest = &svg[start..];
-            let end = rest.find("  </g>").expect("unclosed pads group");
-            &rest[..end]
+            let end = rest.find("  </g>").expect("unclosed pad-labels group");
+            Some(&rest[..end])
         }
 
         // Auto boundary: 64 pads -> labels shown; 65 pads -> labels hidden.
         let b64 = make_board(64);
         let svg64 = render_svg(&b64, None, None, None, &SvgOptions::default());
-        assert!(pads_group(&svg64).contains(">PAD_0</text>"));
-        assert!(pads_group(&svg64).contains(">PAD_63</text>"));
+        let labels64 = pad_labels_group(&svg64).expect("expected pad-labels at 64 pads");
+        assert!(labels64.contains(">PAD_0</text>"));
+        assert!(labels64.contains(">PAD_63</text>"));
 
         let b65 = make_board(65);
         let svg65_auto = render_svg(&b65, None, None, None, &SvgOptions::default());
-        assert!(!pads_group(&svg65_auto).contains("<text "));
+        assert!(pad_labels_group(&svg65_auto).is_none());
+        assert!(!svg65_auto.contains(">PAD_0</text>"));
 
         // Always (>64 pads): labels shown even at 65 pads.
         let opts_always = SvgOptions {
@@ -939,8 +1017,9 @@ mod tests {
             ..SvgOptions::default()
         };
         let svg65_always = render_svg(&b65, None, None, None, &opts_always);
-        assert!(pads_group(&svg65_always).contains(">PAD_0</text>"));
-        assert!(pads_group(&svg65_always).contains(">PAD_64</text>"));
+        let labels65 = pad_labels_group(&svg65_always).expect("expected pad-labels with Always");
+        assert!(labels65.contains(">PAD_0</text>"));
+        assert!(labels65.contains(">PAD_64</text>"));
 
         // Never (<=64 pads): labels hidden even on a small 2-pad board.
         let b2 = make_board(2);
@@ -949,20 +1028,25 @@ mod tests {
             ..SvgOptions::default()
         };
         let svg2_never = render_svg(&b2, None, None, None, &opts_never);
-        assert!(!pads_group(&svg2_never).contains("<text "));
+        assert!(pad_labels_group(&svg2_never).is_none());
+        assert!(!svg2_never.contains(">PAD_0</text>"));
 
         // Custom Auto threshold: max_pads=1 hides labels on 2-pad board, max_pads=2 shows them.
         let opts_auto_1 = SvgOptions {
             pad_labels: PadLabelMode::Auto { max_pads: 1 },
             ..SvgOptions::default()
         };
-        assert!(!pads_group(&render_svg(&b2, None, None, None, &opts_auto_1)).contains("<text "));
+        let svg2_auto_1 = render_svg(&b2, None, None, None, &opts_auto_1);
+        assert!(pad_labels_group(&svg2_auto_1).is_none());
+        assert!(!svg2_auto_1.contains(">PAD_0</text>"));
         let opts_auto_2 = SvgOptions {
             pad_labels: PadLabelMode::Auto { max_pads: 2 },
             ..SvgOptions::default()
         };
         assert!(
-            pads_group(&render_svg(&b2, None, None, None, &opts_auto_2)).contains(">PAD_1</text>")
+            pad_labels_group(&render_svg(&b2, None, None, None, &opts_auto_2))
+                .expect("expected pad-labels at max_pads=2")
+                .contains(">PAD_1</text>")
         );
     }
 
@@ -1226,6 +1310,359 @@ mod tests {
                 r#"><title>{sig} on F.Cu (0.250mm)</title></line>"#
             )),
             "expected standard title on full-width SIG track"
+        );
+    }
+
+    #[test]
+    fn renders_copper_layers_bottom_to_top_with_per_layer_pads_and_post_copper_overlays() {
+        use pcb_core::{FilledPolygon, FilledZone, FilledZoneKind, Via};
+        use pcb_drc::{DrcViolation, RouteMetrics, ViolationKind};
+
+        let mut b = Board::builder("zorder_4l", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(4);
+        let n1 = b.add_net("N1");
+        let gnd = b.add_net("GND");
+
+        // SMD pad on B.Cu (L3)
+        b.add_smd_circle_pad(
+            "B_SMD",
+            Point::mm(4.0, 4.0),
+            Nm::from_mm(1.2),
+            LayerId(3),
+            Some(n1),
+        );
+        // SMD pad on F.Cu (L0)
+        b.add_smd_circle_pad(
+            "F_SMD",
+            Point::mm(26.0, 4.0),
+            Nm::from_mm(1.2),
+            LayerId(0),
+            Some(n1),
+        );
+        // Partial-layer drilled pad present on In1.Cu (L1) and F.Cu (L0) only
+        b.add_pad(
+            "PARTIAL_DRILL",
+            Point::mm(10.0, 10.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.6),
+            },
+            0,
+            LayerSet::Some(vec![LayerId(0), LayerId(1)]),
+            Some(n1),
+            Some(Nm::from_mm(0.8)),
+        );
+        // Through-Hole Pad (THT) spanning all copper layers
+        b.add_tht_pad(
+            "THT1",
+            Point::mm(18.0, 10.0),
+            Nm::from_mm(1.8),
+            Nm::from_mm(0.9),
+            Some(gnd),
+        );
+        // Non-Plated Through-Hole (NPTH): unconnected LayerSet::All with drill == diameter
+        b.add_pad(
+            "NPTH1",
+            Point::mm(24.0, 16.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(3.0),
+            },
+            0,
+            LayerSet::All,
+            None,
+            Some(Nm::from_mm(3.0)),
+        );
+        let board = b.build();
+
+        let make_zone = |layer: LayerId| FilledZone {
+            net: gnd,
+            layer,
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                2.0, 2.0, 28.0, 18.0,
+            )))],
+        };
+        let make_track = |layer: LayerId, y: f64| Track {
+            net: n1,
+            layer,
+            start: Point::mm(4.0, y),
+            end: Point::mm(26.0, y),
+            width: board.rules.trace_width,
+        };
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                make_track(LayerId(0), 6.0),
+                make_track(LayerId(1), 8.0),
+                make_track(LayerId(2), 12.0),
+                make_track(LayerId(3), 14.0),
+            ],
+            vias: vec![Via {
+                net: n1,
+                position: Point::mm(15.0, 6.0),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            }],
+            zones: vec![
+                make_zone(LayerId(0)),
+                make_zone(LayerId(1)),
+                make_zone(LayerId(2)),
+                make_zone(LayerId(3)),
+            ],
+        };
+
+        let report = DrcReport {
+            violations: vec![
+                DrcViolation {
+                    severity: Severity::Warning,
+                    kind: ViolationKind::BoardEdge {
+                        actual_nm: 250_000,
+                        required_nm: 500_000,
+                        layer: LayerId(3),
+                        item: "zone#0".into(),
+                    },
+                    location: Point::mm(5.0, 15.0),
+                    message: "synthetic warning".into(),
+                },
+                DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::BoardEdge {
+                        actual_nm: 0,
+                        required_nm: 500_000,
+                        layer: LayerId(0),
+                        item: "track#0".into(),
+                    },
+                    location: Point::mm(1.0, 1.0),
+                    message: "synthetic error".into(),
+                },
+            ],
+            ratsnest: vec![(n1, Point::mm(4.0, 4.0), Point::mm(26.0, 4.0))],
+            metrics: RouteMetrics::default(),
+        };
+
+        let svg = render_svg(
+            &board,
+            Some(&sol),
+            Some(&report),
+            None,
+            &SvgOptions::default(),
+        );
+
+        let group_slice = |id: &str| -> &str {
+            let needle = format!(r#"<g id="{id}""#);
+            let start = svg
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing group {id} in SVG:\n{svg}"));
+            let rest = &svg[start..];
+            let end = rest
+                .find("  </g>")
+                .unwrap_or_else(|| panic!("unclosed group {id}"));
+            &rest[..end]
+        };
+
+        // 1. Strict bottom-to-top copper layer ordering, followed by post-copper overlays.
+        let ordered_ids = [
+            "zones-B.Cu",
+            "tracks-B.Cu",
+            "pads-B.Cu",
+            "zones-In2.Cu",
+            "tracks-In2.Cu",
+            "zones-In1.Cu",
+            "tracks-In1.Cu",
+            "pads-In1.Cu",
+            "zones-F.Cu",
+            "tracks-F.Cu",
+            "pads-F.Cu",
+            "pads-tht",
+            "pad-drills",
+            "pad-labels",
+            "vias",
+            "ratsnest",
+            "drc-warnings",
+            "drc-violations",
+        ];
+        let mut prev_pos = 0usize;
+        for id in ordered_ids {
+            let needle = format!(r#"<g id="{id}""#);
+            let pos = svg
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing group {id} in SVG:\n{svg}"));
+            assert!(
+                pos > prev_pos,
+                "expected <g id=\"{id}\"> (offset {pos}) after previous group (offset {prev_pos})"
+            );
+            prev_pos = pos;
+        }
+
+        // In2.Cu has no SMD or partial-layer pads, so no empty pads-In2.Cu group is emitted.
+        assert!(!svg.contains(r#"<g id="pads-In2.Cu""#));
+
+        // 2. Per-layer pad membership and stackup layer colors.
+        let pads_b = group_slice("pads-B.Cu");
+        assert!(pads_b.contains(r##"fill="#3b82f6""##));
+        assert!(pads_b.contains("<title>B_SMD (N1)</title>"));
+        assert!(!pads_b.contains("PARTIAL_DRILL"));
+        assert!(!pads_b.contains("THT1"));
+
+        let pads_in1 = group_slice("pads-In1.Cu");
+        assert!(pads_in1.contains(r##"fill="#eab308""##));
+        assert!(pads_in1.contains("<title>PARTIAL_DRILL (N1)</title>"));
+        assert!(!pads_in1.contains("B_SMD"));
+        assert!(!pads_in1.contains("F_SMD"));
+
+        let pads_f = group_slice("pads-F.Cu");
+        assert!(pads_f.contains(r##"fill="#ef4444""##));
+        assert!(pads_f.contains("<title>F_SMD (N1)</title>"));
+        assert!(pads_f.contains("<title>PARTIAL_DRILL (N1)</title>"));
+        assert!(!pads_f.contains("B_SMD"));
+        assert!(!pads_f.contains("THT1"));
+
+        // 3. THT + NPTH annular rings live in pads-tht in gold; drills live in pad-drills.
+        let pads_tht = group_slice("pads-tht");
+        assert!(pads_tht.contains(r##"fill="#d4a017""##));
+        assert!(pads_tht.contains("<title>THT1 (GND)</title>"));
+        assert!(pads_tht.contains("<title>NPTH1 (NC)</title>"));
+        assert!(!pads_tht.contains("PARTIAL_DRILL"));
+        assert!(!pads_tht.contains("B_SMD"));
+
+        let pad_drills = group_slice("pad-drills");
+        assert_eq!(
+            pad_drills.matches(r##"fill="#0f172a"/>"##).count(),
+            3,
+            "expected drills for PARTIAL_DRILL, THT1, and NPTH1 in pad-drills:\n{pad_drills}"
+        );
+
+        // 4. Pad labels are emitted once per pad after all copper and drills.
+        let pad_labels = group_slice("pad-labels");
+        for name in ["B_SMD", "F_SMD", "PARTIAL_DRILL", "THT1", "NPTH1"] {
+            assert_eq!(
+                pad_labels.matches(&format!(">{name}</text>")).count(),
+                1,
+                "expected exactly one label for {name} in pad-labels:\n{pad_labels}"
+            );
+        }
+    }
+
+    #[test]
+    fn switches_to_stacked_two_row_header_on_narrow_boards_when_text_would_collide() {
+        use pcb_drc::RouteMetrics;
+
+        fn header_group(svg: &str) -> &str {
+            let start = svg.find(r#"<g id="header""#).expect("missing header group");
+            let rest = &svg[start..];
+            let end = rest.find("  </g>").expect("unclosed header group");
+            &rest[..end]
+        }
+
+        // Narrow tall Eurorack-style board (20mm x 100mm): auto-scales so svg_w clamps to 420.0.
+        let narrow = Board::builder("envelope_follower", Rect::from_mm(0.0, 0.0, 20.0, 100.0))
+            .layers(2)
+            .build();
+        let drc = DrcReport {
+            violations: vec![],
+            ratsnest: vec![],
+            metrics: RouteMetrics {
+                total_nets: 12,
+                routed_nets: 12,
+                total_wirelength_mm: 140.0,
+                via_count: 4,
+                ..RouteMetrics::default()
+            },
+        };
+
+        // 1. Short title without DRC on narrow board fits in single row (34.0 px).
+        let short_opts = SvgOptions {
+            title: Some("ef".to_string()),
+            ..SvgOptions::default()
+        };
+        let svg_single = render_svg(&narrow, None, None, None, &short_opts);
+        let hdr_single = header_group(&svg_single);
+        assert!(
+            hdr_single.contains(r#"width="420.00" height="34.00""#),
+            "expected 34.00px single-row header:\n{hdr_single}"
+        );
+        assert!(hdr_single.contains(r#"x="12" y="22""#));
+        assert!(hdr_single.contains(r#"x="408.00" y="22""#));
+        assert!(hdr_single.contains(r#"text-anchor="end""#));
+        assert!(
+            svg_single.contains(r#"viewBox="0 0 420.00 1234.00""#),
+            "expected single-row viewBox height 1234.00:\n{svg_single}"
+        );
+
+        // 2. Long title + DRC status badge on narrow board exceeds svg_w - 32.0 -> 52.0px stacked header.
+        let long_opts = SvgOptions {
+            title: Some("pour-pipeline(shape-router) :: envelope_follower".to_string()),
+            ..SvgOptions::default()
+        };
+        let svg_stacked = render_svg(&narrow, None, Some(&drc), None, &long_opts);
+        let hdr_stacked = header_group(&svg_stacked);
+        assert!(
+            hdr_stacked.contains(r#"width="420.00" height="52.00""#),
+            "expected 52.00px two-row stacked header:\n{hdr_stacked}"
+        );
+        assert!(
+            hdr_stacked.contains(
+                r##"<text x="12" y="20" fill="#f8fafc" font-size="13" font-weight="600">pour-pipeline(shape-router) :: envelope_follower</text>"##
+            ),
+            "expected title on row 1:\n{hdr_stacked}"
+        );
+        assert!(
+            hdr_stacked.contains(
+                r##"<text x="12" y="40" fill="#4ade80" font-size="12">PASS | nets 12/12 | len 140.00mm | vias 4</text>"##
+            ),
+            "expected left-aligned status badge on row 2:\n{hdr_stacked}"
+        );
+        assert!(
+            !hdr_stacked.contains(r#"text-anchor="end""#),
+            "stacked status badge must be left-aligned, not right-anchored:\n{hdr_stacked}"
+        );
+        // Total height and board Y origin both shift down by +18.0px (52.0 - 34.0).
+        assert!(
+            svg_stacked.contains(r#"viewBox="0 0 420.00 1252.00""#),
+            "expected stacked viewBox height 1252.00:\n{svg_stacked}"
+        );
+        // Board top Y = margin * scale + header_px = 2 * (1200/104) + 52 = 75.08 (vs 57.08 single-row).
+        assert!(
+            svg_single.contains(r#"<rect x="23.08" y="57.08""#),
+            "expected single-row board rect at y=57.08"
+        );
+        assert!(
+            svg_stacked.contains(r#"<rect x="23.08" y="75.08""#),
+            "expected stacked board rect shifted to y=75.08"
+        );
+
+        // 3. Same long title + DRC badge on a wide board (60mm x 30mm -> svg_w = 1200.0) stays single-row.
+        let wide = Board::builder("wide_board", Rect::from_mm(0.0, 0.0, 60.0, 30.0))
+            .layers(2)
+            .build();
+        let svg_wide = render_svg(&wide, None, Some(&drc), None, &long_opts);
+        let hdr_wide = header_group(&svg_wide);
+        assert!(
+            hdr_wide.contains(r#"width="1200.00" height="34.00""#),
+            "wide board should keep 34.00px single-row header:\n{hdr_wide}"
+        );
+        assert!(hdr_wide.contains(r#"text-anchor="end""#));
+
+        // 4. Exact threshold crossing on narrow board (svg_w = 420.0, threshold = 388.0):
+        // Badge "2 layers | 0 nets | 0 pads" is 26 chars (~192.4px); 24-char title fits, 25-char stacks.
+        let fit_opts = SvgOptions {
+            title: Some("a".repeat(24)),
+            ..SvgOptions::default()
+        };
+        let overflow_opts = SvgOptions {
+            title: Some("a".repeat(25)),
+            ..SvgOptions::default()
+        };
+        assert!(
+            header_group(&render_svg(&narrow, None, None, None, &fit_opts))
+                .contains(r#"height="34.00""#),
+            "24-char title + 26-char badge should fit on one row at svg_w=420"
+        );
+        assert!(
+            header_group(&render_svg(&narrow, None, None, None, &overflow_opts))
+                .contains(r#"height="52.00""#),
+            "25-char title + 26-char badge should stack to two rows at svg_w=420"
         );
     }
 }
