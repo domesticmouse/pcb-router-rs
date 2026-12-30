@@ -71,6 +71,13 @@ pub fn circumscribed_radius(radius_nm: i64, sides: usize) -> i64 {
     r_circ.saturating_add(ROUNDING_MARGIN_NM)
 }
 
+/// Safe `ceil(v / 2)` for non-negative nanometer dimensions (`0` for `v <= 0`), without
+/// overflowing `i64::MAX`.
+#[inline]
+pub(crate) const fn ceil_half_i64(v: i64) -> i64 {
+    if v <= 0 { 0 } else { v / 2 + (v % 2) }
+}
+
 /// Convert a [`Point`] to an `i_overlay` [`IntPoint<i64>`].
 #[inline]
 pub const fn to_int_point(p: Point) -> IntPoint<i64> {
@@ -146,37 +153,38 @@ pub fn validate_board_coordinates(
     tracks: &[Track],
     vias: &[Via],
 ) -> Result<(), PourError> {
-    let mut max_expand: i128 = i128::from(board.rules.clearance.0.abs())
-        .max(i128::from(board.rules.effective_min_clearance().0.abs()))
-        .max(i128::from(board.rules.edge_clearance.0.abs()));
+    let mut max_expand: i128 = i128::from(board.rules.clearance.0)
+        .abs()
+        .max(i128::from(board.rules.effective_min_clearance().0).abs())
+        .max(i128::from(board.rules.edge_clearance.0).abs());
 
     for net in &board.nets {
         if let Some(c) = net.clearance {
-            max_expand = max_expand.max(i128::from(c.0.abs()));
+            max_expand = max_expand.max(i128::from(c.0).abs());
         }
     }
     for zone in &board.zones {
         max_expand = max_expand
-            .max(i128::from(zone.clearance.0.abs()))
-            .max(i128::from(zone.min_thickness.0.abs()))
-            .max(i128::from(zone.thermal_gap.0.abs()))
-            .max(i128::from(zone.thermal_bridge_width.0.abs()));
+            .max(i128::from(zone.clearance.0).abs())
+            .max(i128::from(zone.min_thickness.0).abs())
+            .max(i128::from(zone.thermal_gap.0).abs())
+            .max(i128::from(zone.thermal_bridge_width.0).abs());
     }
 
     let mut max_feature_radius: i128 = 0;
     for pad in &board.pads {
-        max_feature_radius = max_feature_radius.max(i128::from(pad.shape.max_extent().0.abs()));
+        max_feature_radius = max_feature_radius.max(i128::from(pad.shape.max_extent().0).abs());
         if let Some(d) = pad.drill {
-            max_feature_radius = max_feature_radius.max(i128::from(d.0.abs()));
+            max_feature_radius = max_feature_radius.max(i128::from(d.0).abs());
         }
     }
     for track in tracks {
-        max_feature_radius = max_feature_radius.max(i128::from(track.width.0.abs()));
+        max_feature_radius = max_feature_radius.max(i128::from(track.width.0).abs());
     }
     for via in vias {
         max_feature_radius = max_feature_radius
-            .max(i128::from(via.diameter.0.abs()))
-            .max(i128::from(via.drill.0.abs()));
+            .max(i128::from(via.diameter.0).abs())
+            .max(i128::from(via.drill.0).abs());
     }
 
     // Conservative expansion budget (2x for circumscribed factor + rounding + spoke reach).
@@ -943,12 +951,12 @@ pub fn board_substrate_inset_by(
     } else {
         let shrunk = Rect {
             min: Point::nm(
-                board.outline.min.x.0 + edge_clr,
-                board.outline.min.y.0 + edge_clr,
+                board.outline.min.x.0.saturating_add(edge_clr),
+                board.outline.min.y.0.saturating_add(edge_clr),
             ),
             max: Point::nm(
-                board.outline.max.x.0 - edge_clr,
-                board.outline.max.y.0 - edge_clr,
+                board.outline.max.x.0.saturating_sub(edge_clr),
+                board.outline.max.y.0.saturating_sub(edge_clr),
             ),
         };
         match rect_to_ccw_contour(shrunk) {
@@ -1057,6 +1065,9 @@ pub fn thermal_spokes_for_pad(
             ((width.0 as f64) * 0.5, (height.0 as f64) * 0.5)
         }
     };
+    let drill_r = pad.drill.map_or(0.0, |d| ceil_half_i64(d.0) as f64);
+    let pad_hx = pad_hx.max(drill_r);
+    let pad_hy = pad_hy.max(drill_r);
 
     let gap_circ = circumscribed_radius(thermal_gap.0.max(0), CIRCLE_SIDES) as f64;
     // Extend past the thermal void by at least half the min_thickness + 50 um so the spoke
@@ -1179,12 +1190,22 @@ pub fn max_margin_interior_point(shapes: &IntShapes<i64>) -> Option<(Point, f64)
 }
 
 fn max_margin_interior_point_for_shape(shape: &IntShape<i64>) -> Option<(Point, f64)> {
+    max_margin_interior_point_for_shape_with_stats(shape).0
+}
+
+fn max_margin_interior_point_for_shape_with_stats(
+    shape: &IntShape<i64>,
+) -> (Option<(Point, f64)>, usize, usize, usize) {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
 
-    let filled = int_shape_to_filled_polygon(shape)?;
+    let Some(filled) = int_shape_to_filled_polygon(shape) else {
+        return (None, 0, 0, 0);
+    };
     let indexed = pcb_core::spatial::IndexedFilledPolygon::new(&filled);
-    let bb = indexed.bbox()?;
+    let Some(bb) = indexed.bbox() else {
+        return (None, 0, 0, 0);
+    };
     let min_x = bb.min.x.0;
     let min_y = bb.min.y.0;
     let max_x = bb.max.x.0;
@@ -1193,10 +1214,10 @@ fn max_margin_interior_point_for_shape(shape: &IntShape<i64>) -> Option<(Point, 
     let width = max_x.saturating_sub(min_x);
     let height = max_y.saturating_sub(min_y);
     if width <= 0 {
-        return None;
+        return (None, 0, 0, 0);
     }
     if height <= 0 {
-        return None;
+        return (None, 0, 0, 0);
     }
     let bbox_diag = ((width as f64).hypot(height as f64).ceil() as i64).max(1);
 
@@ -1228,26 +1249,57 @@ fn max_margin_interior_point_for_shape(shape: &IntShape<i64>) -> Option<(Point, 
     };
 
     let side = width.max(height).max(2);
-    let root_h = (side / 2).max(1);
-    let (root, root_dist) = eval_cell(
-        min_x.saturating_add(root_h),
-        min_y.saturating_add(root_h),
-        root_h,
-        root_h,
-    );
-    let mut best_pt = Point::nm(root.cx.0, root.cy.0);
-    let mut best_dist = root_dist;
+    let cell_size = width.min(height).max(side / 16).max(2);
+    let init_h = cell_size / 2;
 
+    let mut best_pt = Point::nm(min_x, min_y);
+    let mut best_dist = f64::NEG_INFINITY;
     let mut heap = BinaryHeap::new();
-    heap.push(root);
 
-    const MAX_POPS: usize = 400;
-    for _ in 0..MAX_POPS {
-        let Some(cell) = heap.pop() else {
-            break;
-        };
-        if (cell.max_dist_nm as f64) <= best_dist {
-            break;
+    let nx = (width as u64).div_ceil(cell_size as u64) as i64;
+    let ny = (height as u64).div_ceil(cell_size as u64) as i64;
+    for ix in 0..nx {
+        let cx = min_x
+            .saturating_add(ix.saturating_mul(cell_size))
+            .saturating_add(init_h);
+        for iy in 0..ny {
+            let cy = min_y
+                .saturating_add(iy.saturating_mul(cell_size))
+                .saturating_add(init_h);
+            let (cell, dist) = eval_cell(cx, cy, init_h, init_h);
+            if dist > best_dist {
+                best_dist = dist;
+                best_pt = Point::nm(cx, cy);
+            }
+            heap.push(cell);
+        }
+    }
+    let seed_cells = heap.len();
+
+    const PRECISION_NM: f64 = 50_000.0;
+    const MAX_DISCOVERY_POPS: usize = 4_000;
+    const MAX_REFINEMENT_POPS: usize = 400;
+
+    let mut discovery_pops = 0usize;
+    let mut refinement_pops = 0usize;
+
+    while let Some(cell) = heap.pop() {
+        if best_dist > 0.0 {
+            if (cell.max_dist_nm as f64) <= best_dist + PRECISION_NM {
+                break;
+            }
+            if refinement_pops == MAX_REFINEMENT_POPS {
+                break;
+            }
+            refinement_pops += 1;
+        } else {
+            if (cell.max_dist_nm as f64) <= 0.0 {
+                break;
+            }
+            if discovery_pops == MAX_DISCOVERY_POPS {
+                break;
+            }
+            discovery_pops += 1;
         }
 
         let nh = cell.h / 2;
@@ -1270,11 +1322,12 @@ fn max_margin_interior_point_for_shape(shape: &IntShape<i64>) -> Option<(Point, 
         }
     }
 
-    if best_dist > 0.0 {
+    let result = if best_dist > 0.0 {
         Some((best_pt, best_dist))
     } else {
         None
-    }
+    };
+    (result, seed_cells, discovery_pops, refinement_pops)
 }
 
 #[cfg(test)]
@@ -1685,8 +1738,8 @@ mod tests {
         ]];
         let (cp_pt, cp_m) = max_margin_interior_point_for_shape(&corner_pocket).unwrap();
         assert!(
-            cp_m > 195_000.0,
-            "expected SW 200k pocket, got {cp_m} at {cp_pt:?}"
+            cp_m > 180_000.0 && (200_000.0 - cp_m) <= 50_000.0,
+            "expected SW 200k pocket within 50um precision, got {cp_m} at {cp_pt:?}"
         );
         assert!(cp_pt.x.0 < 500_000 && cp_pt.y.0 < 500_000);
 
@@ -1697,7 +1750,10 @@ mod tests {
         );
         let (pt, margin) = max_margin_interior_point_for_shape(&sym_holed).unwrap();
         let expected_corner_margin = 1_000_000.0 / (1.0 + std::f64::consts::FRAC_1_SQRT_2);
-        assert!((margin - expected_corner_margin).abs() < 5_000.0);
+        assert!(
+            margin > 550_000.0 && (margin - expected_corner_margin).abs() <= 50_000.0,
+            "expected corner margin within 50um of {expected_corner_margin}, got {margin}"
+        );
         assert!(pt.x.0 < 1_000_000 && pt.y.0 < 1_000_000);
 
         // Asymmetrically shifted holes forcing the unique maximum into each of the 4 quadrants.
@@ -1999,5 +2055,245 @@ mod tests {
         assert_eq!(batched_polys, iterative_polys);
         let total_area: u128 = batched_polys.iter().map(|p| p.area_nm2()).sum();
         assert_eq!(total_area, 6_000 * 4_000 - 1_000 * 1_000 + 2_000 * 2_000);
+    }
+
+    #[test]
+    fn ceil_half_i64_tht_drill_spoke_reach_and_overflow_guards() {
+        assert_eq!(ceil_half_i64(-5), 0);
+        assert_eq!(ceil_half_i64(0), 0);
+        assert_eq!(ceil_half_i64(1), 1);
+        assert_eq!(ceil_half_i64(2), 1);
+        assert_eq!(ceil_half_i64(3), 2);
+        assert_eq!(ceil_half_i64(i64::MAX), i64::MAX / 2 + 1);
+
+        // Flashed THT pad with odd drill > pad.shape: spoke reach uses ceil(drill / 2).
+        let mut tht_pad = make_pad(
+            Point::nm(0, 0),
+            PadShape::Circle {
+                diameter: Nm(400_000),
+            },
+            0,
+        );
+        tht_pad.drill = Some(Nm(1_000_001));
+        let spokes = thermal_spokes_for_pad(&tht_pad, Nm(200_000), Nm(300_000), Nm(200_000));
+        let gap_circ = circumscribed_radius(200_000, CIRCLE_SIDES);
+        // drill_r = ceil(1_000_001 / 2) = 500_001, overlap = max(100_000, 50_000) = 100_000
+        let expected_reach = 500_001 + gap_circ + 100_000;
+        let half_w = 150_000;
+        assert_eq!(
+            contour_bbox(&spokes[0]),
+            (-half_w, -half_w, expected_reach, half_w)
+        );
+        assert_eq!(
+            contour_bbox(&spokes[1]),
+            (-expected_reach, -half_w, half_w, half_w)
+        );
+        assert_eq!(
+            contour_bbox(&spokes[2]),
+            (-half_w, -half_w, half_w, expected_reach)
+        );
+        assert_eq!(
+            contour_bbox(&spokes[3]),
+            (-half_w, -expected_reach, half_w, half_w)
+        );
+
+        // i64::MIN in rules/net/zone/pad/track/via dimensions returns CoordinateOutOfRange without panicking.
+        let mut b_rules = minimal_board(Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        b_rules.rules.clearance = Nm(i64::MIN);
+        assert!(matches!(
+            validate_board_coordinates(&b_rules, &[], &[]),
+            Err(PourError::CoordinateOutOfRange { .. })
+        ));
+
+        let mut b_net = minimal_board(Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        b_net.nets.push(pcb_core::Net {
+            id: NetId(0),
+            name: "N".into(),
+            trace_width: None,
+            min_trace_width: None,
+            clearance: Some(Nm(i64::MIN)),
+        });
+        assert!(matches!(
+            validate_board_coordinates(&b_net, &[], &[]),
+            Err(PourError::CoordinateOutOfRange { .. })
+        ));
+
+        let mut b_pad = minimal_board(Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let mut bad_pad = make_pad(
+            Point::mm(5.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm(500_000),
+            },
+            0,
+        );
+        bad_pad.drill = Some(Nm(i64::MIN));
+        b_pad.pads.push(bad_pad);
+        assert!(matches!(
+            validate_board_coordinates(&b_pad, &[], &[]),
+            Err(PourError::CoordinateOutOfRange { .. })
+        ));
+
+        let b_ok = minimal_board(Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let bad_track = Track {
+            net: NetId(0),
+            layer: LayerId(0),
+            start: Point::mm(1.0, 1.0),
+            end: Point::mm(2.0, 1.0),
+            width: Nm(i64::MIN),
+        };
+        assert!(matches!(
+            validate_board_coordinates(&b_ok, &[bad_track], &[]),
+            Err(PourError::CoordinateOutOfRange { .. })
+        ));
+        let bad_via = Via {
+            net: NetId(0),
+            position: Point::mm(5.0, 5.0),
+            diameter: Nm(i64::MIN),
+            drill: Nm(300_000),
+            start_layer: LayerId(0),
+            end_layer: LayerId(0),
+        };
+        assert!(matches!(
+            validate_board_coordinates(&b_ok, &[], &[bad_via]),
+            Err(PourError::CoordinateOutOfRange { .. })
+        ));
+
+        // board_substrate_inset_by on extreme i64::MAX margin returns empty cleanly without overflow.
+        let inset_extreme = board_substrate_inset_by(&b_ok, i64::MAX).expect("no overflow");
+        assert!(inset_extreme.is_empty());
+    }
+
+    #[test]
+    fn polylabel_discovers_thin_perimeter_rings_and_high_aspect_channels() {
+        // Tied initial Polylabel grid cells (5 cells of 2x2mm along [0, 10mm] x [0, 2mm]):
+        // strict `dist > best_dist` keeps the first (smallest x) cell `(1mm, 1mm)`.
+        let rect_tied = square_shape(0, 0, 10_000_000, 2_000_000);
+        let (tied_res, tied_seeds, _, _) =
+            max_margin_interior_point_for_shape_with_stats(&rect_tied);
+        let (tied_pt, tied_m) = tied_res.unwrap();
+        assert_eq!(tied_seeds, 5);
+        assert_eq!(tied_pt, Point::nm(1_000_000, 1_000_000));
+        assert!((tied_m - 1_000_000.0).abs() < 1.0);
+
+        // 50 um precision early-out stops refinement well below the 400-pop cap on sym_holed.
+        let sym_holed = square_with_hole(
+            (0, 0, 4_000_000, 4_000_000),
+            (1_000_000, 1_000_000, 3_000_000, 3_000_000),
+        );
+        let (sym_res, sym_seeds, sym_disc, sym_ref) =
+            max_margin_interior_point_for_shape_with_stats(&sym_holed);
+        assert!(sym_res.is_some());
+        assert_eq!(sym_seeds, 1);
+        assert!(sym_disc > 0);
+        assert!(
+            sym_ref < 40,
+            "50um precision early-out should stop well below 400 pops, got {sym_ref}"
+        );
+
+        // Boundary-only shape with initial best_dist == 0.0 must stay in discovery mode (not
+        // treat best_dist == 0.0 as interior).
+        let split_holed = vec![
+            vec![
+                IntPoint::new(0, 0),
+                IntPoint::new(4, 0),
+                IntPoint::new(4, 4),
+                IntPoint::new(0, 4),
+            ],
+            vec![
+                IntPoint::new(0, 0),
+                IntPoint::new(0, 4),
+                IntPoint::new(2, 4),
+                IntPoint::new(2, 0),
+            ],
+            vec![
+                IntPoint::new(2, 0),
+                IntPoint::new(2, 4),
+                IntPoint::new(4, 4),
+                IntPoint::new(4, 0),
+            ],
+        ];
+        let (split_res, _, split_disc, split_ref) =
+            max_margin_interior_point_for_shape_with_stats(&split_holed);
+        assert!(split_res.is_none());
+        assert!(split_disc > 0 && split_ref == 0);
+
+        // 100 x 100 mm thin 0.25 mm perimeter ring: requires >400 discovery pops before finding
+        // an interior point (previously exhausted the 400-pop cap and returned None), then hits
+        // the 400-pop refinement cap.
+        let thin_ring = square_with_hole(
+            (0, 0, 100_000_000, 100_000_000),
+            (250_000, 250_000, 99_750_000, 99_750_000),
+        );
+        let filled_ring = int_shape_to_filled_polygon(&thin_ring).unwrap();
+        let (ring_res, _, ring_disc, ring_ref) =
+            max_margin_interior_point_for_shape_with_stats(&thin_ring);
+        let (ring_pt, ring_margin) = ring_res.expect("must find interior of ring");
+        assert!(filled_ring.contains_point(ring_pt));
+        assert!(
+            ring_disc > 400,
+            "expected >400 discovery pops, got {ring_disc}"
+        );
+        assert_eq!(ring_ref, 400, "expected exact 400-pop refinement budget");
+        assert!(
+            ring_margin > 70_000.0,
+            "expected positive interior margin in 0.25mm ring, got {ring_margin}"
+        );
+
+        // Hairline 100 x 100 mm, 20 nm rim exhausts the exact 4_000-pop discovery cap cleanly.
+        let hairline_ring = square_with_hole(
+            (0, 0, 100_000_000, 100_000_000),
+            (20, 20, 99_999_980, 99_999_980),
+        );
+        let (hair_res, _, hair_disc, hair_ref) =
+            max_margin_interior_point_for_shape_with_stats(&hairline_ring);
+        assert!(hair_res.is_none());
+        assert_eq!(
+            hair_disc, 4_000,
+            "expected exact 4_000-pop discovery budget"
+        );
+        assert_eq!(hair_ref, 0);
+
+        // 10 x 10 mm, 0.5 mm ring converges within the documented 50 um precision bound.
+        let med_ring = square_with_hole(
+            (0, 0, 10_000_000, 10_000_000),
+            (500_000, 500_000, 9_500_000, 9_500_000),
+        );
+        let filled_med = int_shape_to_filled_polygon(&med_ring).unwrap();
+        let (med_pt, med_margin) = max_margin_interior_point_for_shape(&med_ring)
+            .expect("must find interior of 10mm ring");
+        assert!(filled_med.contains_point(med_pt));
+        let expected_med_corner = 500_000.0 / (1.0 + std::f64::consts::FRAC_1_SQRT_2);
+        assert!(
+            (med_margin - expected_med_corner).abs() <= 50_000.0,
+            "10mm ring margin {med_margin} not within 50um of {expected_med_corner}"
+        );
+
+        // Even thinner 100 x 100 mm, 0.15 mm ring exercises the 4_000 discovery pop budget.
+        let ultra_thin_ring = square_with_hole(
+            (0, 0, 100_000_000, 100_000_000),
+            (150_000, 150_000, 99_850_000, 99_850_000),
+        );
+        let filled_ultra = int_shape_to_filled_polygon(&ultra_thin_ring).unwrap();
+        let (ultra_pt, ultra_margin) = max_margin_interior_point_for_shape(&ultra_thin_ring)
+            .expect("must find interior of 0.15mm ring");
+        assert!(filled_ultra.contains_point(ultra_pt));
+        assert!(ultra_margin > 30_000.0, "got {ultra_margin}");
+
+        // High-aspect horizontal strip (100 x 0.5 mm) and vertical strip (0.5 x 100 mm):
+        // seeded by Polylabel grid of cell size `width.min(height).max(side / 16)` (16 cells).
+        for strip in [
+            square_shape(0, 0, 100_000_000, 500_000),
+            square_shape(0, 0, 500_000, 100_000_000),
+        ] {
+            let filled = int_shape_to_filled_polygon(&strip).unwrap();
+            let (res, seeds, _, _) = max_margin_interior_point_for_shape_with_stats(&strip);
+            assert_eq!(seeds, 16, "expected 16 Polylabel seed cells (side / 16)");
+            let (pt, margin) = res.expect("must find interior of strip");
+            assert!(filled.contains_point(pt));
+            assert!(
+                (200_000.0..=250_001.0).contains(&margin),
+                "expected strip margin in [200um, 250um], got {margin} at {pt:?}"
+            );
+        }
     }
 }

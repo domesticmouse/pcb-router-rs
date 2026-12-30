@@ -208,12 +208,16 @@ pub(crate) fn recover_tier1_dogbone(
     let via_d = board.rules.via_diameter.0;
     let via_r = (via_d + 1) / 2;
     let track_w = board.effective_trace_width(net_id);
+    let board_diag = (board.outline.width().0.max(0) as f64)
+        .hypot(board.outline.height().0.max(0) as f64)
+        .ceil() as i64;
     let max_radius = resolve_escape_max_radius_nm(
         config.dogbone_max_radius_nm,
         board.rules.via_diameter,
         track_w,
         eff_clr,
-    );
+    )
+    .min(board_diag);
 
     const RING_STEP_NM: i64 = 125_000; // 0.125 mm
     const NUM_ANGLES: usize = 16; // includes all 8 octilinear directions
@@ -275,8 +279,16 @@ pub(crate) fn recover_tier1_dogbone(
             while r <= max_radius {
                 for k in 0..NUM_ANGLES {
                     let angle = (k as f64) * (2.0 * PI / (NUM_ANGLES as f64));
-                    let cx = pad.position.x.0 + ((r as f64) * angle.cos()).round() as i64;
-                    let cy = pad.position.y.0 + ((r as f64) * angle.sin()).round() as i64;
+                    let cx = pad
+                        .position
+                        .x
+                        .0
+                        .saturating_add(((r as f64) * angle.cos()).round() as i64);
+                    let cy = pad
+                        .position
+                        .y
+                        .0
+                        .saturating_add(((r as f64) * angle.sin()).round() as i64);
                     let pt = Point::nm(cx, cy);
 
                     // Check direct same-layer stub to live pour (no via needed!).
@@ -332,7 +344,10 @@ pub(crate) fn recover_tier1_dogbone(
                 if best_stub_only.is_some() || best_via_candidate.is_some() {
                     break;
                 }
-                r = r.saturating_add(RING_STEP_NM);
+                let Some(next_r) = r.checked_add(RING_STEP_NM) else {
+                    break;
+                };
+                r = next_r;
             }
 
             if let Some((_, pt, hit_comp)) = best_stub_only {
@@ -2931,5 +2946,79 @@ mod tests {
             Err(RouteError::Cancelled)
         );
         assert_eq!(obs3.events_seen.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn tier1_dogbone_terminates_cleanly_on_i64_max_radius() {
+        let mut b = Board::builder("tier1_max_radius", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let gnd = b.add_net("GND");
+        b.add_pad(
+            "G1",
+            Point::mm(2.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(0.8),
+                height: Nm::from_mm(0.8),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+        b.add_pad(
+            "G2",
+            Point::mm(8.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(0.8),
+                height: Nm::from_mm(0.8),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+        // Full-board Keepout prevents any dog-bone stub or via from being legal,
+        // forcing the ring search loop all the way to its upper bound.
+        b.add_keepout(
+            "block_all",
+            Rect::from_mm(0.0, 0.0, 10.0, 10.0),
+            LayerSet::All,
+        );
+        let board = b.build();
+
+        let pour = PourResult {
+            zones: vec![pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId::TOP,
+                polygons: vec![pcb_core::FilledPolygon::solid(Polygon::from_rect(
+                    Rect::from_mm(7.0, 4.0, 9.0, 6.0),
+                ))],
+                clearance: None,
+                kind: pcb_core::FilledZoneKind::Pour,
+            }],
+            dead_copper: Vec::new(),
+        };
+
+        let legality = StaticLegalityIndex::new(&board);
+        let mut tracks = Vec::new();
+        let mut vias = Vec::new();
+        let mut stats = RecoveryStats::default();
+        let cfg = PourPipelineConfig {
+            dogbone_max_radius_nm: Some(i64::MAX),
+            ..PourPipelineConfig::default()
+        };
+
+        super::recover_tier1_dogbone(
+            &board,
+            gnd,
+            &pour,
+            &legality,
+            &mut tracks,
+            &mut vias,
+            &cfg,
+            &mut stats,
+        );
+        assert!(!stats.modified);
+        assert!(tracks.is_empty());
+        assert!(vias.is_empty());
     }
 }

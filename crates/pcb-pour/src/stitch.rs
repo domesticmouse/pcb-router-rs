@@ -38,9 +38,14 @@ pub(crate) struct StitchOutcome {
 
 /// Construct a full-stackup **Through-Via** for `net_id` at `position` using the board's
 /// **Routing Target** via dimensions (`board.rules.via_diameter`, `board.rules.via_drill`).
+///
+/// Returns `None` on 1-layer (or empty-stackup) boards where `start_layer == end_layer`.
 pub(crate) fn make_through_via(board: &Board, net_id: NetId, position: Point) -> Option<Via> {
     let start_layer = board.top_layer()?;
     let end_layer = board.bottom_layer()?;
+    if start_layer == end_layer {
+        return None;
+    }
     Some(Via {
         net: net_id,
         position,
@@ -234,9 +239,15 @@ pub(crate) fn legal_via_region(
     vias: &[Via],
 ) -> Result<IntShapes<i64>, PourError> {
     let copper_d = board.rules.via_diameter.max(board.rules.via_drill).0;
-    let via_r = (copper_d + 1) / 2;
-    let drill_r = (board.rules.via_drill.0 + 1) / 2;
-    let edge_margin = board.rules.edge_clearance.0.max(0).saturating_add(via_r);
+    let via_r = crate::geom::ceil_half_i64(copper_d);
+    let drill_r = crate::geom::ceil_half_i64(board.rules.via_drill.0);
+    let edge_margin = board
+        .rules
+        .edge_clearance
+        .0
+        .max(0)
+        .saturating_add(via_r)
+        .saturating_add(crate::legality::LEGAL_SAFETY_EPS_NM.ceil() as i64);
 
     let mut region = crate::geom::board_substrate_inset_by(board, edge_margin)?;
     if region.is_empty() {
@@ -484,6 +495,7 @@ pub(crate) fn stitch_net_pours(
 
             #[derive(Clone)]
             struct BridgeEdge {
+                raw_idx: usize,
                 comp_a: usize,
                 comp_b: usize,
                 point: Point,
@@ -492,10 +504,11 @@ pub(crate) fn stitch_net_pours(
 
             let mut edges: Vec<BridgeEdge> = Vec::new();
             if !phase_a_legal.is_empty() {
-                for ro in &raw_overlaps {
+                for (raw_idx, ro) in raw_overlaps.iter().enumerate() {
                     let legal_overlap = intersect_shapes(&ro.overlap, &phase_a_legal);
                     if let Some((pt, margin)) = max_margin_interior_point(&legal_overlap) {
                         edges.push(BridgeEdge {
+                            raw_idx,
                             comp_a: ro.comp_a,
                             comp_b: ro.comp_b,
                             point: pt,
@@ -515,7 +528,11 @@ pub(crate) fn stitch_net_pours(
 
             // Stepping-stone BFS merges (handles both 1-hop direct bridges and multi-hop
             // stepping-stone paths through padless islands, preferring fewer hops then wider margin).
-            loop {
+            let max_phase_a_rounds = raw_overlaps
+                .len()
+                .saturating_add(1)
+                .saturating_mul(analysis.component_count.saturating_add(1));
+            for _ in 0..max_phase_a_rounds {
                 let mut live_roots: Vec<usize> = Vec::new();
                 for c in 0..analysis.component_count {
                     let r = comp_uf.find(c);
@@ -590,20 +607,54 @@ pub(crate) fn stitch_net_pours(
                 let Some((_, _, path_edges)) = best_path else {
                     break;
                 };
-                let mut any_placed = false;
+                let mut failed_edges: Vec<usize> = Vec::new();
                 for ei in path_edges {
-                    if place_stitch_via(
+                    if !place_stitch_via(
                         edges[ei].point,
                         vias,
                         &mut comp_uf,
                         &mut comp_is_live,
                         &mut outcome,
                     ) {
-                        any_placed = true;
+                        failed_edges.push(ei);
                     }
                 }
-                if !any_placed {
-                    break;
+                if !failed_edges.is_empty() {
+                    let mut to_remove: Vec<usize> = Vec::new();
+                    for ei in failed_edges {
+                        let raw_idx = edges[ei].raw_idx;
+                        let recomputed = legal_via_region_for_area(
+                            board,
+                            net_id,
+                            &raw_overlaps[raw_idx].overlap,
+                            &ctx.via_substrate,
+                            &ctx.legality,
+                            tracks,
+                            vias,
+                        )?;
+                        if let Some((pt, margin)) = max_margin_interior_point(&recomputed)
+                            && ctx
+                                .legality
+                                .is_via_legal(board, net_id, pt, tracks, vias, 0)
+                            && make_through_via(board, net_id, pt).is_some()
+                        {
+                            edges[ei].point = pt;
+                            edges[ei].margin = margin;
+                        } else {
+                            to_remove.push(ei);
+                        }
+                    }
+                    to_remove.sort_unstable_by(|a, b| b.cmp(a));
+                    to_remove.dedup();
+                    for ei in to_remove {
+                        edges.remove(ei);
+                    }
+                    edges.sort_by(|a, b| {
+                        b.margin
+                            .total_cmp(&a.margin)
+                            .then_with(|| a.point.x.cmp(&b.point.x))
+                            .then_with(|| a.point.y.cmp(&b.point.y))
+                    });
                 }
             }
         }
@@ -627,73 +678,82 @@ pub(crate) fn stitch_net_pours(
 
     let spacing = config.island_stitch_spacing_nm.max(drill_overlap_r);
 
-    for i in dead_indices {
-        let r = comp_uf.find(analysis.island_comp[i]);
-        if comp_is_live[r] {
-            continue;
-        }
-        let (Some(sh_dead), Some(bb_dead)) = (&island_shapes[i], island_bboxes[i]) else {
-            continue;
-        };
+    for _ in 0..dead_indices.len() {
+        let mut rescued_in_pass = 0usize;
 
-        // Batch-union all live islands on opposite layers that overlap this dead island's bbox.
-        let mut live_overlaps: Vec<IntShapes<i64>> = Vec::new();
-        for j in 0..islands.len() {
-            if islands[j].layer == islands[i].layer {
+        for &i in &dead_indices {
+            let r = comp_uf.find(analysis.island_comp[i]);
+            if comp_is_live[r] {
                 continue;
             }
-            let rj = comp_uf.find(analysis.island_comp[j]);
-            if !comp_is_live[rj] {
-                continue;
-            }
-            let (Some(sh_live), Some(bb_live)) = (&island_shapes[j], island_bboxes[j]) else {
+            let (Some(sh_dead), Some(bb_dead)) = (&island_shapes[i], island_bboxes[i]) else {
                 continue;
             };
-            if !bb_dead.intersects(bb_live) {
+
+            // Batch-union all live islands on opposite layers that overlap this dead island's bbox.
+            let mut live_overlaps: Vec<IntShapes<i64>> = Vec::new();
+            for j in 0..islands.len() {
+                if islands[j].layer == islands[i].layer {
+                    continue;
+                }
+                let rj = comp_uf.find(analysis.island_comp[j]);
+                if !comp_is_live[rj] {
+                    continue;
+                }
+                let (Some(sh_live), Some(bb_live)) = (&island_shapes[j], island_bboxes[j]) else {
+                    continue;
+                };
+                if !bb_dead.intersects(bb_live) {
+                    continue;
+                }
+                let ov = intersect_shapes(sh_dead, sh_live);
+                if !ov.is_empty() {
+                    live_overlaps.push(ov);
+                }
+            }
+
+            if live_overlaps.is_empty() {
                 continue;
             }
-            let ov = intersect_shapes(sh_dead, sh_live);
-            if !ov.is_empty() {
-                live_overlaps.push(ov);
+
+            let live_opposite = union_all_shapes(&live_overlaps);
+            if live_opposite.is_empty() {
+                continue;
+            }
+
+            let mut candidate_region = legal_via_region_for_area(
+                board,
+                net_id,
+                &live_opposite,
+                &ctx.via_substrate,
+                &ctx.legality,
+                tracks,
+                vias,
+            )?;
+            let mut vias_for_island = 0usize;
+
+            while let Some((pt, _margin)) = max_margin_interior_point(&candidate_region) {
+                if !place_stitch_via(pt, vias, &mut comp_uf, &mut comp_is_live, &mut outcome) {
+                    break;
+                }
+                vias_for_island += 1;
+                // Enforce `island_stitch_spacing_nm` minimum spacing between multi-stitch vias
+                // inside this rescued island (if only 1 legal site fits, loop ends with 1 via).
+                let spacing_disk = circumscribed_circle(pt, spacing);
+                candidate_region = difference_with_contours(&candidate_region, &[spacing_disk]);
+                if candidate_region.is_empty() {
+                    break;
+                }
+            }
+
+            if vias_for_island > 0 {
+                outcome.rescued_islands += 1;
+                rescued_in_pass += 1;
             }
         }
 
-        if live_overlaps.is_empty() {
-            continue;
-        }
-
-        let live_opposite = union_all_shapes(&live_overlaps);
-        if live_opposite.is_empty() {
-            continue;
-        }
-
-        let mut candidate_region = legal_via_region_for_area(
-            board,
-            net_id,
-            &live_opposite,
-            &ctx.via_substrate,
-            &ctx.legality,
-            tracks,
-            vias,
-        )?;
-        let mut vias_for_island = 0usize;
-
-        while let Some((pt, _margin)) = max_margin_interior_point(&candidate_region) {
-            if !place_stitch_via(pt, vias, &mut comp_uf, &mut comp_is_live, &mut outcome) {
-                break;
-            }
-            vias_for_island += 1;
-            // Enforce `island_stitch_spacing_nm` minimum spacing between multi-stitch vias
-            // inside this rescued island (if only 1 legal site fits, loop ends with 1 via).
-            let spacing_disk = circumscribed_circle(pt, spacing);
-            candidate_region = difference_with_contours(&candidate_region, &[spacing_disk]);
-            if candidate_region.is_empty() {
-                break;
-            }
-        }
-
-        if vias_for_island > 0 {
-            outcome.rescued_islands += 1;
+        if rescued_in_pass == 0 {
+            break;
         }
     }
 
@@ -1318,14 +1378,14 @@ mod tests {
         board.rules.via_diameter = Nm(600_001);
         board.rules.via_drill = Nm(300_001);
 
-        // Check exact edge inset: 500_000 + 300_001 = 800_001.
+        // Check exact edge inset: 500_000 + 300_001 + 16 (LEGAL_SAFETY_EPS_NM) = 800_017.
         let base_region = legal_via_region(&board, gnd, &[], &[]).expect("legal region");
         let min_x = base_region
             .iter()
             .flat_map(|s| s[0].iter().map(|p| p.x))
             .min()
             .unwrap();
-        assert_eq!(min_x, 800_001);
+        assert_eq!(min_x, 800_017);
 
         // Add keepouts: tracks-only (must NOT subtract) and vias (must subtract).
         board.keepouts.push(Keepout {
@@ -2027,5 +2087,299 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn make_through_via_returns_none_on_single_layer_board() {
+        let mut board = Board::builder("one_layer", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).build();
+        board.layers = vec![Layer {
+            id: LayerId(0),
+            name: "F.Cu".into(),
+            role: LayerRole::Signal,
+        }];
+        assert!(make_through_via(&board, NetId(0), Point::mm(5.0, 5.0)).is_none());
+
+        // 2-layer board produces a valid Through-Via with distinct start/end layers.
+        let (board2, gnd, _) = make_base_board();
+        let via = make_through_via(&board2, gnd, Point::mm(5.0, 5.0)).expect("2-layer via");
+        assert_ne!(via.start_layer, via.end_layer);
+    }
+
+    #[test]
+    fn stitch_phase_a_recomputes_or_removes_stale_edges_and_continues() {
+        let (mut board, gnd, _sig) = make_base_board();
+        board.rules.via_diameter = Nm(600_000);
+        board.rules.via_drill = Nm(400_000);
+        board.rules.edge_clearance = Nm(300_000);
+        board.rules.allow_via_in_pad = false;
+
+        // C0 on TOP spans the board; three disconnected BOTTOM components C1, C2, C3 sit
+        // right next to each other so placing C1's stitch via blocks C2's and C3's initial
+        // precomputed sites via Drill Overlap (< 400_000 nm).
+        // - C1: 0.36 x 0.36 mm square [4.90..5.26, 4.90..5.26] (margin ~0.18 mm, placed FIRST
+        //   at ~(5.08, 5.08)), connected to pad P1 far from the bridge pocket.
+        // - C3: small 0.26 x 0.26 mm square [4.60..4.86, 4.95..5.21] (center ~(4.73, 5.08),
+        //   dist 0.35 mm < 0.40 mm drill overlap -> ENTIRE overlap blocked by C1's via, must be
+        //   REMOVED cleanly without aborting Phase A!).
+        // - C2: 0.30 x 0.30 mm pocket [5.30..5.60, 4.95..5.25] (center ~(5.45, 5.10), dist
+        //   0.37 mm < 0.40 mm drill overlap -> initial site blocked by C1's via) PLUS a
+        //   secondary arm [5.60..9.00, 4.98..5.22] so recomputation finds a fresh legal site!
+        push_circle_pad(
+            &mut board,
+            "P0",
+            Point::mm(2.5, 2.5),
+            400_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+        push_circle_pad(
+            &mut board,
+            "P1",
+            Point::mm(3.0, 5.08),
+            400_000,
+            LayerSet::Single(LayerId::BOTTOM),
+            Some(gnd),
+            None,
+        );
+        push_circle_pad(
+            &mut board,
+            "P2",
+            Point::mm(8.6, 5.10),
+            400_000,
+            LayerSet::Single(LayerId::BOTTOM),
+            Some(gnd),
+            None,
+        );
+        push_circle_pad(
+            &mut board,
+            "P3",
+            Point::mm(4.73, 7.5),
+            400_000,
+            LayerSet::Single(LayerId::BOTTOM),
+            Some(gnd),
+            None,
+        );
+
+        // C0 on TOP: anchored by P0 at (2.5, 2.5) and spanning [2..10, 4.5..5.5].
+        let c0_poly = FilledPolygon::solid(Polygon::new(vec![
+            Point::mm(2.0, 2.0),
+            Point::mm(3.0, 2.0),
+            Point::mm(3.0, 4.5),
+            Point::mm(10.0, 4.5),
+            Point::mm(10.0, 5.5),
+            Point::mm(2.0, 5.5),
+        ]));
+
+        // C1 on BOTTOM: arm from P1 (3.0, 5.08) into wider square [4.90..5.26, 4.90..5.26].
+        let c1_poly = FilledPolygon::solid(Polygon::new(vec![
+            Point::mm(2.7, 5.02),
+            Point::mm(4.90, 5.02),
+            Point::mm(4.90, 4.90),
+            Point::mm(5.26, 4.90),
+            Point::mm(5.26, 5.26),
+            Point::mm(4.90, 5.26),
+            Point::mm(4.90, 5.14),
+            Point::mm(2.7, 5.14),
+        ]));
+
+        // C2 on BOTTOM: pocket [5.30..5.60, 4.95..5.25] + long arm [5.60..9.00, 4.98..5.22].
+        let c2_poly = FilledPolygon::solid(Polygon::new(vec![
+            Point::mm(5.30, 4.95),
+            Point::mm(5.60, 4.95),
+            Point::mm(5.60, 4.98),
+            Point::mm(9.00, 4.98),
+            Point::mm(9.00, 5.22),
+            Point::mm(5.60, 5.22),
+            Point::mm(5.60, 5.25),
+            Point::mm(5.30, 5.25),
+        ]));
+
+        // C3 on BOTTOM: pocket [4.74..4.86, 4.95..5.21] (entirely within 0.34 mm < 0.40 mm
+        // drill overlap of C1's via at ~(5.08, 5.08)) + stem going north to P3 at (4.73, 7.5).
+        // A via Keepout over y in [5.22, 5.60] ensures C3's stem has no legal via site.
+        let c3_poly = FilledPolygon::solid(Polygon::new(vec![
+            Point::mm(4.74, 4.95),
+            Point::mm(4.86, 4.95),
+            Point::mm(4.86, 5.21),
+            Point::mm(4.80, 5.21),
+            Point::mm(4.80, 7.80),
+            Point::mm(4.66, 7.80),
+            Point::mm(4.66, 5.52),
+            Point::mm(4.74, 5.52),
+        ]));
+        board.keepouts.push(Keepout {
+            name: "block_c3_stem".into(),
+            rect: Rect::from_mm(4.50, 5.22, 4.88, 5.60),
+            polygon: None,
+            layers: LayerSet::All,
+            restrictions: KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        });
+
+        let pour = PourResult {
+            zones: vec![
+                FilledZone {
+                    net: gnd,
+                    layer: LayerId::TOP,
+                    polygons: vec![c0_poly],
+                    clearance: None,
+                    kind: FilledZoneKind::Pour,
+                },
+                FilledZone {
+                    net: gnd,
+                    layer: LayerId::BOTTOM,
+                    polygons: vec![c1_poly, c2_poly, c3_poly],
+                    clearance: None,
+                    kind: FilledZoneKind::Pour,
+                },
+            ],
+            dead_copper: Vec::new(),
+        };
+
+        let mut vias = Vec::new();
+        let outcome = stitch_net_pours(
+            &board,
+            gnd,
+            &pour,
+            &[],
+            &mut vias,
+            &PourPipelineConfig::default(),
+        )
+        .expect("stitch_net_pours");
+
+        // C1 placed first, C3's stale edge removed, C2's stale edge recomputed and placed!
+        assert_eq!(
+            outcome.placed_vias, 2,
+            "expected vias for C1 and recomputed C2"
+        );
+        assert_eq!(vias.len(), 2);
+        // Every placed via must be DRC-legal against all earlier vias (no Drill Overlap!).
+        for i in 0..vias.len() {
+            let prior = &vias[..i];
+            assert!(
+                is_via_legal(&board, gnd, vias[i].position, &[], prior),
+                "via {i} at {:?} violates legality against prior vias",
+                vias[i].position
+            );
+        }
+        // Verify C0, C1, and C2 are all electrically connected after stitching.
+        let islands: Vec<NetIslandRef<'_>> = pour
+            .zones
+            .iter()
+            .flat_map(|z| {
+                z.polygons.iter().map(|p| NetIslandRef {
+                    layer: z.layer,
+                    polygon: p,
+                    area_nm2: p.area_nm2(),
+                })
+            })
+            .collect();
+        let after = analyze_net_components(&board, gnd, &[], &vias, &islands);
+        assert_eq!(
+            after.pad_comp[0], after.pad_comp[1],
+            "P0 and P1 must be unified"
+        );
+        assert_eq!(
+            after.pad_comp[0], after.pad_comp[2],
+            "P0 and P2 must be unified via recomputed stale BridgeEdge"
+        );
+    }
+
+    #[test]
+    fn stitch_phase_b_cascades_rescues_across_multiple_passes() {
+        let (mut board, gnd, _sig) = make_base_board();
+        board.rules.via_diameter = Nm(600_000);
+        board.rules.via_drill = Nm(300_000);
+        board.rules.edge_clearance = Nm(300_000);
+
+        // L0 (TOP): [2..7, 2..12] anchored by SMD pad P0 at (3.0, 3.0).
+        // D1 (BOTTOM): [5..11, 2..5] (18 mm² >= 10 mm²), overlaps L0 on [5..7, 2..5] AND D2 on [9..11, 2..5].
+        // D2 (TOP): [9..18, 2..8] (54 mm² > 18 mm² -> sorted BEFORE D1 in dead_indices!),
+        //           overlaps ONLY D1 (not L0).
+        // Single-pass Phase B visits D2 first (no live opposite overlap -> skipped) and rescues
+        // only D1; the fixpoint loop must run a second pass to cascade-rescue D2!
+        push_circle_pad(
+            &mut board,
+            "P0",
+            Point::mm(3.0, 3.0),
+            600_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+
+        let l0 = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(2.0, 2.0, 7.0, 12.0)));
+        let d1 = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(5.0, 2.0, 11.0, 5.0)));
+        let d2 = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(9.0, 2.0, 18.0, 8.0)));
+        let d1_area = d1.area_nm2();
+        let d2_area = d2.area_nm2();
+        assert!(d2_area > d1_area && d1_area >= 10_000_000_000_000);
+
+        let pour = PourResult {
+            zones: vec![FilledZone {
+                net: gnd,
+                layer: LayerId::TOP,
+                polygons: vec![l0],
+                clearance: None,
+                kind: FilledZoneKind::Pour,
+            }],
+            dead_copper: vec![
+                DeadCopperIsland {
+                    net: gnd,
+                    layer: LayerId::BOTTOM,
+                    polygon: d1,
+                    area_nm2: d1_area,
+                    pruned: true,
+                },
+                DeadCopperIsland {
+                    net: gnd,
+                    layer: LayerId::TOP,
+                    polygon: d2,
+                    area_nm2: d2_area,
+                    pruned: true,
+                },
+            ],
+        };
+
+        let mut vias = Vec::new();
+        let outcome = stitch_net_pours(
+            &board,
+            gnd,
+            &pour,
+            &[],
+            &mut vias,
+            &PourPipelineConfig::default(),
+        )
+        .expect("stitch_net_pours");
+
+        assert_eq!(
+            outcome.rescued_islands, 2,
+            "Phase B fixpoint loop must cascade-rescue both D1 and D2"
+        );
+        assert!(outcome.placed_vias >= 2);
+        for i in 0..vias.len() {
+            assert!(is_via_legal(&board, gnd, vias[i].position, &[], &vias[..i]));
+        }
+
+        // Verify all 3 islands (L0, D1, D2) now belong to a single live connected component.
+        let mut islands: Vec<NetIslandRef<'_>> = vec![NetIslandRef {
+            layer: LayerId::TOP,
+            polygon: &pour.zones[0].polygons[0],
+            area_nm2: pour.zones[0].polygons[0].area_nm2(),
+        }];
+        for dc in &pour.dead_copper {
+            islands.push(NetIslandRef {
+                layer: dc.layer,
+                polygon: &dc.polygon,
+                area_nm2: dc.area_nm2,
+            });
+        }
+        let after = analyze_net_components(&board, gnd, &[], &vias, &islands);
+        assert_eq!(after.island_comp[0], after.island_comp[1]);
+        assert_eq!(after.island_comp[0], after.island_comp[2]);
     }
 }
