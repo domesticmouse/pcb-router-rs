@@ -9,7 +9,7 @@ use super::{build_merged_overlay, classify_poured_nets};
 use crate::config::PourPipelineConfig;
 use crate::emi::{EmiStitchOutcome, run_emi_stitching_tagged};
 use crate::filler::PourContext;
-use crate::recovery::{RecoveryStats, recover_tier1_dogbone};
+use crate::recovery::{RecoveryContext, RecoveryStats, recover_tier1_dogbone};
 use crate::stitch::stitch_net_pours;
 
 /// Composable post-route pour and stitching wrapper for any plain [`Router`] (ADR-0012).
@@ -133,14 +133,13 @@ impl<R: Router> Router for PostPourRouter<R> {
             let mut rec_stats = RecoveryStats::default();
             let tracks_before_t1 = tracks.len();
             let vias_before_t1 = vias.len();
+            let rcx = RecoveryContext::new(board, &ctx, &self.config, None);
             let _ = recover_tier1_dogbone(
-                board,
+                &rcx,
                 net_id,
                 &state.result,
-                &ctx.legality,
                 &mut tracks,
                 &mut vias,
-                &self.config,
                 &mut rec_stats,
             );
             total_tier1_tracks += rec_stats.tier1_tracks;
