@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use pcb_core::{DesignRules, Layer, Net, Nm, Track, Via};
+use pcb_core::{DesignRules, Layer, Net, NetId, Nm, Track, Via};
 use serde::Deserialize;
 
 use crate::sexpr::{SExpr, find_child_in};
@@ -97,6 +97,7 @@ pub(super) fn resolve_design_rules(
     tracks: &[Track],
     vias: &[Via],
     nets: &mut [Net],
+    net_name_map: &HashMap<String, NetId>,
     warnings: &mut Vec<String>,
 ) -> (DesignRules, RuleSource) {
     let mut rules = DesignRules::default();
@@ -106,22 +107,28 @@ pub(super) fn resolve_design_rules(
     // 1. Legacy .kicad_pcb `(setup ...)` block.
     if let Some(setup) = root.find_child("setup") {
         let mut found_any = false;
-        if let Some(v) = find_child_in(setup, "trace_min").and_then(|x| x.get(1)?.as_f64())
-            && v > 0.0
+        if let Some(v) = find_child_in(setup, "trace_min")
+            .and_then(|x| x.get(1)?.as_f64())
+            .map(Nm::from_mm)
+            .filter(|&w| w > Nm::ZERO)
         {
-            rules.trace_width = Nm::from_mm(v);
+            rules.trace_width = v;
             found_any = true;
         }
-        if let Some(v) = find_child_in(setup, "via_min_size").and_then(|x| x.get(1)?.as_f64())
-            && v > 0.0
+        if let Some(v) = find_child_in(setup, "via_min_size")
+            .and_then(|x| x.get(1)?.as_f64())
+            .map(Nm::from_mm)
+            .filter(|&d| d > Nm::ZERO)
         {
-            rules.via_diameter = Nm::from_mm(v);
+            rules.via_diameter = v;
             found_any = true;
         }
-        if let Some(v) = find_child_in(setup, "via_min_drill").and_then(|x| x.get(1)?.as_f64())
-            && v > 0.0
+        if let Some(v) = find_child_in(setup, "via_min_drill")
+            .and_then(|x| x.get(1)?.as_f64())
+            .map(Nm::from_mm)
+            .filter(|&d| d > Nm::ZERO)
         {
-            rules.via_drill = Nm::from_mm(v);
+            rules.via_drill = v;
             found_any = true;
         }
         if let Some(flag) =
@@ -270,7 +277,11 @@ pub(super) fn resolve_design_rules(
 
     // Per-net overrides merged field-by-field on top of `.kicad_pro` netclasses.
     for (net_name, net_ov) in &overrides.nets {
-        let Some(net) = nets.iter_mut().find(|n| n.name == *net_name) else {
+        let Some(net) = net_name_map
+            .get(net_name.as_str())
+            .and_then(|id| id.0.checked_sub(1))
+            .and_then(|idx| nets.get_mut(idx as usize))
+        else {
             warnings.push(format!(
                 "per-net rule override references unknown net '{net_name}'"
             ));
@@ -298,14 +309,14 @@ pub(super) fn resolve_design_rules(
     // Keep via drill strictly smaller than via diameter (both targets and effective floors)
     // so Board::validate() always passes on real-world boards.
     if rules.via_drill >= rules.via_diameter {
-        rules.via_drill = Nm((rules.via_diameter.0 / 2).max(10_000));
+        rules.via_drill = fallback_via_drill(rules.via_diameter);
         if let Some(min_vdr) = rules.min_via_drill {
             rules.min_via_drill = Some(min_vdr.min(rules.via_drill));
         }
     }
     let eff_min_vd = rules.effective_min_via_diameter();
     if rules.effective_min_via_drill() >= eff_min_vd {
-        rules.min_via_drill = Some(Nm((eff_min_vd.0 / 2).max(10_000)));
+        rules.min_via_drill = Some(fallback_via_drill(eff_min_vd));
     }
     // Clamp imported annular ring floor if target via overrides narrowed the target annular ring.
     if (overrides.via_diameter.is_some() || overrides.via_drill.is_some())
@@ -317,6 +328,11 @@ pub(super) fn resolve_design_rules(
     }
 
     (rules, source)
+}
+
+/// Compute a fallback via drill strictly smaller than `diam` when `diam >= 2 nm`.
+fn fallback_via_drill(diam: Nm) -> Nm {
+    Nm((diam.0 / 2).max(1).min(diam.0.saturating_sub(1)))
 }
 
 fn apply_target_and_floor(
@@ -403,16 +419,20 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
             rules.min_clearance = Some(Nm::from_mm(v));
             applied = true;
         }
-        if let Some(v) = dr.min_via_diameter
-            && v > 0.0
+        if let Some(v) = dr
+            .min_via_diameter
+            .map(Nm::from_mm)
+            .filter(|&d| d > Nm::ZERO)
         {
-            rules.min_via_diameter = Some(Nm::from_mm(v));
+            rules.min_via_diameter = Some(v);
             applied = true;
         }
-        if let Some(v) = dr.min_through_hole_diameter
-            && v > 0.0
+        if let Some(v) = dr
+            .min_through_hole_diameter
+            .map(Nm::from_mm)
+            .filter(|&d| d > Nm::ZERO)
         {
-            rules.min_via_drill = Some(Nm::from_mm(v));
+            rules.min_via_drill = Some(v);
             applied = true;
         }
         if let Some(v) = dr.min_via_annular_width
@@ -447,10 +467,10 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
             let Some(name) = cls.name.as_deref() else {
                 continue;
             };
-            let tw = cls.track_width.filter(|&v| v > 0.0).map(Nm::from_mm);
+            let tw = cls.track_width.map(Nm::from_mm).filter(|&v| v > Nm::ZERO);
             let clr = cls.clearance.filter(|&v| v >= 0.0).map(Nm::from_mm);
-            let vd = cls.via_diameter.filter(|&v| v > 0.0).map(Nm::from_mm);
-            let vdr = cls.via_drill.filter(|&v| v > 0.0).map(Nm::from_mm);
+            let vd = cls.via_diameter.map(Nm::from_mm).filter(|&v| v > Nm::ZERO);
+            let vdr = cls.via_drill.map(Nm::from_mm).filter(|&v| v > Nm::ZERO);
 
             if name == "Default" {
                 if let Some(w) = tw {
@@ -595,38 +615,42 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
     applied
 }
 
-/// Match a KiCad `netclass_patterns` wildcard pattern (`*` = 0+ chars, `?` = 1 char).
+/// Match a KiCad `netclass_patterns` wildcard pattern (`*` = 0+ chars, `?` = 1 char)
+/// without heap allocation.
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let p_chars: Vec<char> = pattern.chars().collect();
-    let t_chars: Vec<char> = text.chars().collect();
-    let mut p = p_chars.as_slice();
-    let mut t = t_chars.as_slice();
-    let mut star: Option<(&[char], &[char])> = None;
+    let mut p = pattern.chars();
+    let mut t = text.chars();
+    let mut star: Option<(std::str::Chars<'_>, std::str::Chars<'_>)> = None;
 
-    while let Some((&tc, t_rest)) = t.split_first() {
-        match p.split_first() {
-            Some((&'*', p_rest)) => {
-                star = Some((p_rest, t));
-                p = p_rest;
+    loop {
+        let t_prev = t.clone();
+        let Some(tc) = t.next() else {
+            break;
+        };
+        let mut p_next = p.clone();
+        match p_next.next() {
+            Some('*') => {
+                star = Some((p_next.clone(), t_prev.clone()));
+                p = p_next;
+                t = t_prev;
             }
-            Some((&pc, p_rest)) if pc == '?' || pc == tc => {
-                p = p_rest;
-                t = t_rest;
+            Some(pc) if pc == '?' || pc == tc => {
+                p = p_next;
             }
             _ => {
-                if let Some((star_p, star_t)) = star
-                    && let Some((_, next_t)) = star_t.split_first()
+                if let Some((star_p, mut star_t)) = star.clone()
+                    && star_t.next().is_some()
                 {
-                    star = Some((star_p, next_t));
+                    star = Some((star_p.clone(), star_t.clone()));
                     p = star_p;
-                    t = next_t;
+                    t = star_t;
                 } else {
                     return false;
                 }
             }
         }
     }
-    p.iter().all(|&c| c == '*')
+    p.all(|c| c == '*')
 }
 
 #[cfg(test)]
@@ -689,5 +713,33 @@ mod tests {
         assert!(has_override);
         assert_eq!(net_target, None);
         assert_eq!(net_floor, Some(Nm::from_mm(0.25)));
+    }
+
+    #[test]
+    fn fallback_via_drill_stays_strictly_below_small_diameters() {
+        assert_eq!(fallback_via_drill(Nm::from_mm(0.6)), Nm::from_mm(0.3));
+        assert_eq!(fallback_via_drill(Nm(10_000)), Nm(5_000));
+        assert_eq!(fallback_via_drill(Nm(3)), Nm(1));
+        assert_eq!(fallback_via_drill(Nm(2)), Nm(1));
+        assert_eq!(fallback_via_drill(Nm(1)), Nm(0));
+    }
+
+    #[test]
+    fn glob_match_handles_wildcards_backtracking_and_utf8() {
+        assert!(glob_match("", ""));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("***", "anything"));
+        assert!(!glob_match("", "a"));
+        assert!(!glob_match("?", ""));
+        assert!(glob_match("?", "a"));
+        assert!(glob_match("a*b", "ab"));
+        assert!(glob_match("a*b", "axxxb"));
+        assert!(!glob_match("a*b", "axxxbc"));
+        assert!(glob_match("a*b*", "axxxbc"));
+        assert!(glob_match("*GND*", "+3V3_GND_REF"));
+        assert!(glob_match("CLK_?", "CLK_1"));
+        assert!(!glob_match("CLK_?", "CLK_12"));
+        assert!(glob_match("?é*Ω", "xé_net_Ω"));
+        assert!(!glob_match("?é*Ω", "xé_net_A"));
     }
 }

@@ -83,12 +83,17 @@ pub(super) fn is_teardrop_zone(zone: &[SExpr<'_>]) -> bool {
         .is_some()
 }
 
+/// Maximum number of per-pad diagnostic warnings (approximated pad shapes and
+/// unsupported per-pad thermal relief overrides) emitted per imported board.
+pub(super) const MAX_PAD_WARNINGS: usize = 16;
+
 pub(super) fn parse_keepout_zone(
     zone: &[SExpr<'_>],
     fallback_name: String,
     layer_map: &HashMap<String, LayerId>,
     total_layers: usize,
     arc_tol: f64,
+    arc_cap_hits: &mut usize,
 ) -> Option<RawKeepout> {
     let ko = find_child_in(zone, "keepout")?;
     let zone_layer_set = parse_zone_layers(zone, layer_map, total_layers)?;
@@ -113,7 +118,7 @@ pub(super) fn parse_keepout_zone(
     }
     let poly_expr = find_child_in(zone, "polygon")?;
     let pts_expr = find_child_in(poly_expr, "pts")?;
-    let pts = parse_pts_mm(pts_expr, arc_tol);
+    let pts = parse_pts_mm(pts_expr, arc_tol, arc_cap_hits);
     let name = find_child_in(zone, "name")
         .and_then(|n| n.get(1)?.as_atom())
         .filter(|s| !s.is_empty())
@@ -232,7 +237,7 @@ pub(super) fn parse_zone_pour_rules(
     let default_mt = ZoneOutline::DEFAULT_MIN_THICKNESS.as_mm();
     let min_thickness_mm =
         match find_child_in(zone, "min_thickness").and_then(|m| m.get(1)?.as_f64()) {
-            Some(mt) if mt > 0.0 => mt,
+            Some(mt) if Nm::from_mm(mt) > Nm::ZERO => mt,
             Some(mt) => {
                 warnings.push(format!(
                     "{zone_desc} has non-positive min_thickness {mt}; defaulting to {default_mt}mm"
@@ -279,7 +284,7 @@ pub(super) fn parse_zone_pour_rules(
         if let Some(tbw) =
             find_child_in(fill, "thermal_bridge_width").and_then(|w| w.get(1)?.as_f64())
         {
-            if tbw > 0.0 {
+            if Nm::from_mm(tbw) > Nm::ZERO {
                 thermal_bridge_width_mm = tbw;
             } else {
                 warnings.push(format!(
@@ -525,6 +530,7 @@ pub(super) fn parse_raw_pad(
     layer_map: &HashMap<String, LayerId>,
     total_layers: usize,
     net_registry: &mut NetRegistry<'_>,
+    pad_warnings: &mut usize,
     warnings: &mut Vec<String>,
 ) -> Option<RawPad> {
     let pad_num = pad.get(1).and_then(SExpr::as_atom).unwrap_or("");
@@ -546,11 +552,10 @@ pub(super) fn parse_raw_pad(
     // Non-plated through-holes (mounting holes) have no copper, but their drill hole
     // still acts as an all-layer mechanical obstacle.
     if pad_type == "np_thru_hole" {
-        let d_mm = drill_mm.unwrap_or(w_mm.max(h_mm));
-        if d_mm <= 0.0 {
+        let d = Nm::from_mm(drill_mm.unwrap_or(w_mm.max(h_mm)));
+        if d <= Nm::ZERO {
             return None;
         }
-        let d = Nm::from_mm(d_mm);
         let name = if pad_num.is_empty() {
             format!("{refdes}.NPTH")
         } else {
@@ -613,11 +618,11 @@ pub(super) fn parse_raw_pad(
             }
         }
         other => {
-            if other == "custom" || other == "trapezoid" {
-                let msg = format!("approximated '{other}' pad {refdes}.{pad_num} as bounding rect");
-                if warnings.len() < 16 {
-                    warnings.push(msg);
-                }
+            if (other == "custom" || other == "trapezoid") && *pad_warnings < MAX_PAD_WARNINGS {
+                *pad_warnings += 1;
+                warnings.push(format!(
+                    "approximated '{other}' pad {refdes}.{pad_num} as bounding rect"
+                ));
             }
             PadShape::Rect {
                 width: Nm::from_mm(w_mm),
@@ -627,7 +632,7 @@ pub(super) fn parse_raw_pad(
     };
 
     let drill = if pad_type == "thru_hole" {
-        drill_mm.filter(|&d| d > 0.0).map(Nm::from_mm)
+        drill_mm.map(Nm::from_mm).filter(|&d| d > Nm::ZERO)
     } else {
         None
     };
@@ -647,8 +652,9 @@ pub(super) fn parse_raw_pad(
     if (find_child_in(pad, "thermal_gap").is_some()
         || find_child_in(pad, "thermal_bridge_width").is_some()
         || find_child_in(pad, "thermal_bridge_angle").is_some())
-        && warnings.len() < 16
+        && *pad_warnings < MAX_PAD_WARNINGS
     {
+        *pad_warnings += 1;
         warnings.push(format!(
             "pad '{name}' has unsupported per-pad thermal relief override; using zone settings"
         ));

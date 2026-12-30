@@ -984,8 +984,10 @@ impl Board {
     ///   `min_* <= target` (permitting `0` for `min_trace_width`, `min_clearance`,
     ///   and `min_via_annular_ring`), `effective_min_via_drill() < effective_min_via_diameter()`,
     ///   and `(via_diameter - via_drill) / 2 >= effective_min_via_annular_ring()`;
-    ///   unique `NetId`s with positive optional `trace_width`, non-negative optional
-    ///   `min_trace_width <= net_target`, and non-negative optional `clearance`.
+    ///   unique `NetId`s with positive optional `trace_width`, effective **DRC Floor**
+    ///   `effective_min_trace_width(net.id) <= net_target` (requiring non-negative explicit
+    ///   `min_trace_width <= net_target`, and `trace_width >= rules.min_trace_width` when
+    ///   `net.min_trace_width` is `None`), and non-negative optional `clearance`.
     /// - **Pads**: unique `PadId`s, valid `net` and non-empty `layers` references,
     ///   positive shape dimensions (with `0 <= corner_radius <= min(w, h) / 2` for
     ///   `RoundRect`), positive optional `drill` (allowing NPTH `drill == diameter`),
@@ -1172,14 +1174,24 @@ impl Board {
                 });
             }
             let net_target_width = net.trace_width.unwrap_or(self.rules.trace_width);
-            if let Some(min_w) = net.min_trace_width
-                && (min_w < Nm::ZERO || min_w > net_target_width)
+            if let Some(min_w) = net.min_trace_width {
+                if min_w < Nm::ZERO || min_w > net_target_width {
+                    return Err(BoardValidationError::InvalidNetRule {
+                        net: net.id,
+                        net_name: net.name.clone(),
+                        field: "min_trace_width",
+                        value: min_w,
+                    });
+                }
+            } else if let Some(w) = net.trace_width
+                && let Some(board_floor) = self.rules.min_trace_width
+                && w < board_floor
             {
                 return Err(BoardValidationError::InvalidNetRule {
                     net: net.id,
                     net_name: net.name.clone(),
-                    field: "min_trace_width",
-                    value: min_w,
+                    field: "trace_width",
+                    value: w,
                 });
             }
             if let Some(c) = net.clearance
@@ -3428,5 +3440,74 @@ mod tests {
             board.neckdown_width_ladder(narrow, pad(pad_narrow)),
             vec![Nm::from_mm(0.20)]
         );
+    }
+
+    #[test]
+    fn validate_rejects_net_trace_width_below_inherited_board_min_trace_width() {
+        let mut b = Board::builder("inherited_floor", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(
+            DesignRules {
+                trace_width: Nm::from_mm(0.25),
+                min_trace_width: Some(Nm::from_mm(0.15)),
+                ..DesignRules::default()
+            },
+        );
+        let n1 = b.add_net_with_rules("NARROW", Some(Nm::from_mm(0.10)), None);
+        let pad_id = b.add_pad(
+            "U1.1",
+            Point::mm(5.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(0.50),
+                height: Nm::from_mm(0.20),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n1),
+            None,
+        );
+        let mut board = b.build();
+
+        // Inherited board floor (0.15mm) > net target (0.10mm) with net.min_trace_width == None -> rejected.
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidNetRule {
+                net: n1,
+                net_name: "NARROW".to_string(),
+                field: "trace_width",
+                value: Nm::from_mm(0.10),
+            })
+        );
+
+        // Defensive clamp in neckdown_width_ladder still works on an unvalidated board.
+        let pad = board.pads.iter().find(|p| p.id == pad_id).unwrap();
+        assert_eq!(
+            board.neckdown_width_ladder(n1, pad),
+            vec![Nm::from_mm(0.10)]
+        );
+
+        // Exact boundary equality (net.trace_width == board_floor) is valid.
+        board.nets[0].trace_width = Some(Nm::from_mm(0.15));
+        assert_eq!(board.validate(), Ok(()));
+
+        // Explicit per-net floor below board_floor is valid when net.min_trace_width <= net.trace_width.
+        board.nets[0].trace_width = Some(Nm::from_mm(0.10));
+        board.nets[0].min_trace_width = Some(Nm::from_mm(0.10));
+        assert_eq!(board.validate(), Ok(()));
+
+        // Explicit per-net floor exceeding net target still reports field = "min_trace_width".
+        board.nets[0].min_trace_width = Some(Nm::from_mm(0.12));
+        assert_eq!(
+            board.validate(),
+            Err(BoardValidationError::InvalidNetRule {
+                net: n1,
+                net_name: "NARROW".to_string(),
+                field: "min_trace_width",
+                value: Nm::from_mm(0.12),
+            })
+        );
+
+        // When rules.min_trace_width is None, a narrow per-net trace_width is valid.
+        board.rules.min_trace_width = None;
+        board.nets[0].min_trace_width = None;
+        assert_eq!(board.validate(), Ok(()));
     }
 }
