@@ -6,8 +6,9 @@ use crate::spatial::{IndexedFilledPolygon, IndexedPolygon};
 use crate::units::Nm;
 
 use super::polygon::{
-    MAX_SAFE_EXPAND_NM, expand_rect_by_nm, point_to_indexed_polygon_boundary_closest_nm,
-    point_to_polygon_boundary_closest_nm, point_to_polygon_boundary_distance_nm,
+    IndexedPolygonLike, expand_rect_by_nm, inset_rect_strict_nm,
+    point_to_indexed_polygon_boundary_closest_nm, point_to_polygon_boundary_closest_nm,
+    point_to_polygon_boundary_distance_nm,
 };
 use super::segment::{
     point_to_rect_closest_nm, point_to_rect_distance_nm, segment_to_segment_closest_nm,
@@ -242,15 +243,13 @@ pub fn polygon_to_board_margin_nm(poly: &Polygon, board: &Board) -> f64 {
 
     let poly_bbox = poly.bbox().unwrap_or_default();
     for bpoly in board.outline_polygon.iter().chain(&board.cutouts) {
-        if let Some(bb) = bpoly.bbox() {
-            let pad = Nm(margin.ceil() as i64 + 2);
-            if !poly_bbox.expand(pad).intersects(bb) {
-                continue;
-            }
+        if let Some(bb) = bpoly.bbox()
+            && !expand_rect_by_nm(poly_bbox, margin).intersects(bb)
+        {
+            continue;
         }
         for pe in poly.edges() {
-            let pad = Nm(margin.ceil() as i64 + 2);
-            let pe_bb = pe.bbox().expand(pad);
+            let pe_bb = expand_rect_by_nm(pe.bbox(), margin);
             for be in bpoly.edges() {
                 if !pe_bb.intersects(be.bbox()) {
                     continue;
@@ -320,15 +319,13 @@ pub fn polygon_to_board_margin_closest_nm(poly: &Polygon, board: &Board) -> Sign
 
     let poly_bbox = poly.bbox().unwrap_or_default();
     for bpoly in board.outline_polygon.iter().chain(&board.cutouts) {
-        if let Some(bb) = bpoly.bbox() {
-            let pad = Nm(best.margin_nm.ceil() as i64 + 2);
-            if !poly_bbox.expand(pad).intersects(bb) {
-                continue;
-            }
+        if let Some(bb) = bpoly.bbox()
+            && !expand_rect_by_nm(poly_bbox, best.margin_nm).intersects(bb)
+        {
+            continue;
         }
         for pe in poly.edges() {
-            let pad = Nm(best.margin_nm.ceil() as i64 + 2);
-            let pe_bb = pe.bbox().expand(pad);
+            let pe_bb = expand_rect_by_nm(pe.bbox(), best.margin_nm);
             for be in bpoly.edges() {
                 if !pe_bb.intersects(be.bbox()) {
                     continue;
@@ -396,6 +393,65 @@ pub fn point_to_indexed_board_margin_closest_nm(
     best
 }
 
+/// Signed margin from segment `seg` to `board`'s substrate using pre-indexed outline/cutout polygons.
+///
+/// Bit-for-bit equivalent to [`segment_to_board_margin_closest_nm`].
+pub fn segment_to_indexed_board_margin_closest_nm(
+    seg: Segment,
+    board: &Board,
+    outline_indexed: Option<&IndexedPolygon<'_>>,
+    cutouts_indexed: &[IndexedPolygon<'_>],
+) -> SignedMargin {
+    if outline_indexed.is_none() && cutouts_indexed.is_empty() {
+        return segment_to_outline_margin_closest_nm(seg, board.outline);
+    }
+
+    let ma = point_to_indexed_board_margin_closest_nm(
+        seg.start,
+        board,
+        outline_indexed,
+        cutouts_indexed,
+    );
+    let mb =
+        point_to_indexed_board_margin_closest_nm(seg.end, board, outline_indexed, cutouts_indexed);
+    let mut best = if ma.margin_nm <= mb.margin_nm { ma } else { mb };
+
+    // Boundary segment distances are always >= 0.0, so they can never strictly improve a <= 0.0 margin.
+    if best.margin_nm <= 0.0 {
+        return best;
+    }
+
+    let seg_bb = seg.bbox();
+    let mut best_edge_key: Option<(usize, usize)> = None;
+    for (bpoly_idx, bpoly) in outline_indexed
+        .into_iter()
+        .chain(cutouts_indexed.iter())
+        .enumerate()
+    {
+        let q = expand_rect_by_nm(seg_bb, best.margin_nm);
+        let _ = bpoly.query_edge_indices_while(q, |edge_idx, edge| {
+            let cp = segment_to_segment_closest_nm(seg, edge);
+            let better = match best_edge_key {
+                None => cp.distance_nm < best.margin_nm,
+                Some(cur_key) => {
+                    cp.distance_nm < best.margin_nm
+                        || (cp.distance_nm == best.margin_nm && (bpoly_idx, edge_idx) < cur_key)
+                }
+            };
+            if better {
+                best = SignedMargin {
+                    margin_nm: cp.distance_nm,
+                    feature_point: cp.point_a,
+                    boundary_point: cp.point_b,
+                };
+                best_edge_key = Some((bpoly_idx, edge_idx));
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    best
+}
+
 /// Collect indices of vertices of `ipoly` that lie outside `inner` (`!inner.contains_point(v)`),
 /// using BVH strip queries when `ipoly` is indexed.
 fn collect_outside_inner_vertex_indices(
@@ -440,314 +496,79 @@ fn collect_outside_inner_vertex_indices(
     out.dedup();
 }
 
-/// Jordan-complete signed margin from filled [`IndexedPolygon`] `ipoly` to `board`'s
-/// substrate, returning `Some` iff `margin_nm <= max_margin_nm`.
-///
-/// Uses BVH acceleration over `ipoly`, `outline_indexed`, and `cutouts_indexed` with
-/// deterministic tie-breaking for bit-for-bit parity with
-/// [`polygon_to_board_margin_closest_nm`] and zero `O(V)` scan on passing zones.
 #[inline]
 fn board_inner_rect(outline: Rect, margin_nm: f64) -> Option<Rect> {
-    if margin_nm <= MAX_SAFE_EXPAND_NM {
-        let inset_nm = (margin_nm.floor() as i64).max(0).saturating_add(1);
-        outline.inset(Nm(inset_nm))
-    } else {
-        None
-    }
+    inset_rect_strict_nm(outline, margin_nm)
 }
 
-/// Compute the **Signed Board Margin** from an indexed polygon `ipoly` to `board`
-/// (outer boundary and cutouts), returning `Some(SignedMargin)` only when the margin
-/// is strictly within `max_margin_nm` (or `None` when safely farther inside the **Board Substrate**).
-pub fn indexed_polygon_to_board_margin_closest_within_nm(
-    ipoly: &IndexedPolygon<'_>,
+/// Monomorphized Jordan-complete **Signed Board Margin** kernel shared by [`IndexedPolygon`]
+/// and [`IndexedFilledPolygon`].
+fn indexed_to_board_margin_closest_within_impl<P: IndexedPolygonLike>(
+    ipoly: &P,
     board: &Board,
     outline_indexed: Option<&IndexedPolygon<'_>>,
     cutouts_indexed: &[IndexedPolygon<'_>],
     max_margin_nm: f64,
 ) -> Option<SignedMargin> {
-    let poly = ipoly.polygon();
-    if poly.vertices.is_empty() {
-        return None;
-    }
+    ipoly.first_vertex()?;
     let poly_bbox = ipoly.bbox()?;
 
     // Fast path: rectangular board with no cutouts.
     if board.outline_polygon.is_none() && board.cutouts.is_empty() {
         let inner = board_inner_rect(board.outline, max_margin_nm);
         if let Some(inner_rect) = inner
-            && inner_rect.contains_rect(poly_bbox)
+            && (0..ipoly.ring_count()).all(|ri| {
+                ipoly
+                    .ring(ri)
+                    .bbox()
+                    .is_none_or(|r_bb| inner_rect.contains_rect(r_bb))
+            })
         {
             return None;
         }
-        let best = if let Some(inner_rect) = inner
-            && ipoly.is_indexed()
-        {
-            let mut cand_verts = Vec::new();
-            collect_outside_inner_vertex_indices(ipoly, poly_bbox, inner_rect, &mut cand_verts);
-            let mut best: Option<SignedMargin> = None;
-            for idx in cand_verts {
-                let cand = point_to_outline_margin_closest_nm(poly.vertices[idx], board.outline);
-                if best.is_none_or(|b| cand.margin_nm < b.margin_nm) {
-                    best = Some(cand);
+        let mut best: Option<SignedMargin> = None;
+        let mut cand_verts = Vec::new();
+        for ring_idx in 0..ipoly.ring_count() {
+            let ring = ipoly.ring(ring_idx);
+            let verts = &ring.polygon().vertices;
+            if verts.is_empty() {
+                continue;
+            }
+            if let Some(inner_rect) = inner
+                && ring.is_indexed()
+            {
+                let Some(r_bb) = ring.bbox() else {
+                    continue;
+                };
+                if inner_rect.contains_rect(r_bb) {
+                    continue;
                 }
-            }
-            best?
-        } else {
-            let mut best = point_to_outline_margin_closest_nm(poly.vertices[0], board.outline);
-            for &v in &poly.vertices[1..] {
-                let cand = point_to_outline_margin_closest_nm(v, board.outline);
-                if cand.margin_nm < best.margin_nm {
-                    best = cand;
-                }
-            }
-            best
-        };
-        return (best.margin_nm <= max_margin_nm).then_some(best);
-    }
-
-    let search_dist = max_margin_nm.max(0.0);
-    let v0 = poly.vertices[0];
-    let v0_in_outline = match outline_indexed {
-        Some(oi) => oi.contains_point(v0),
-        None => board.outline.contains_point(v0),
-    };
-    let v0_in_cutout = cutouts_indexed.iter().any(|ci| ci.contains_point(v0));
-
-    let enclosed_cutout_pt = cutouts_indexed.iter().find_map(|ci| {
-        let &cv = ci.polygon().vertices.first()?;
-        if !poly_bbox.contains_point(cv) {
-            return None;
-        }
-        ipoly.contains_point(cv).then_some(cv)
-    });
-
-    // If outer boundary is rectangular (outline_polygon is None), collect vertices near/outside it.
-    let mut rect_cand_verts = Vec::new();
-    let mut rect_all_verts = false;
-    if outline_indexed.is_none() {
-        let inner = board_inner_rect(board.outline, search_dist);
-        match inner {
-            Some(inner_rect) => {
-                if !inner_rect.contains_rect(poly_bbox) {
-                    collect_outside_inner_vertex_indices(
-                        ipoly,
-                        poly_bbox,
-                        inner_rect,
-                        &mut rect_cand_verts,
-                    );
-                }
-            }
-            None => {
-                rect_all_verts = true;
-            }
-        }
-    }
-
-    // Collect boundary edge-to-edge pairs within `search_dist` across outline_polygon + cutouts.
-    struct EdgeHit {
-        bpoly_idx: usize,
-        pe_idx: usize,
-        be_idx: usize,
-        cp: ClosestPoints,
-    }
-    let mut edge_hits: Vec<EdgeHit> = Vec::new();
-    let poly_exp = expand_rect_by_nm(poly_bbox, search_dist);
-
-    let mut collect_bpoly_hits = |bpoly_idx: usize, bpoly: &IndexedPolygon<'_>| {
-        let Some(b_bb) = bpoly.bbox() else {
-            return;
-        };
-        if !poly_exp.intersects(b_bb) {
-            return;
-        }
-        let b_exp = expand_rect_by_nm(b_bb, search_dist);
-        let overlap = Rect {
-            min: Point::new(
-                poly_exp.min.x.max(b_exp.min.x),
-                poly_exp.min.y.max(b_exp.min.y),
-            ),
-            max: Point::new(
-                poly_exp.max.x.min(b_exp.max.x),
-                poly_exp.max.y.min(b_exp.max.y),
-            ),
-        };
-        if poly
-            .vertices
-            .len()
-            .cmp(&bpoly.polygon().vertices.len())
-            .is_le()
-        {
-            let _ = ipoly.query_edge_indices_while(overlap, |pe_idx, pe| {
-                let q = expand_rect_by_nm(pe.bbox(), search_dist);
-                let _ = bpoly.query_edge_indices_while(q, |be_idx, be| {
-                    let cp = segment_to_segment_closest_nm(pe, be);
-                    if cp.distance_nm <= search_dist {
-                        edge_hits.push(EdgeHit {
-                            bpoly_idx,
-                            pe_idx,
-                            be_idx,
-                            cp,
-                        });
+                cand_verts.clear();
+                collect_outside_inner_vertex_indices(ring, r_bb, inner_rect, &mut cand_verts);
+                for &idx in &cand_verts {
+                    let cand = point_to_outline_margin_closest_nm(verts[idx], board.outline);
+                    if best.is_none_or(|b| cand.margin_nm < b.margin_nm) {
+                        best = Some(cand);
                     }
-                    ControlFlow::Continue(())
-                });
-                ControlFlow::Continue(())
-            });
-        } else {
-            let _ = bpoly.query_edge_indices_while(overlap, |be_idx, be| {
-                let q = expand_rect_by_nm(be.bbox(), search_dist);
-                let _ = ipoly.query_edge_indices_while(q, |pe_idx, pe| {
-                    let cp = segment_to_segment_closest_nm(pe, be);
-                    if cp.distance_nm <= search_dist {
-                        edge_hits.push(EdgeHit {
-                            bpoly_idx,
-                            pe_idx,
-                            be_idx,
-                            cp,
-                        });
+                }
+            } else {
+                for &v in verts {
+                    let cand = point_to_outline_margin_closest_nm(v, board.outline);
+                    if best.is_none_or(|b| cand.margin_nm < b.margin_nm) {
+                        best = Some(cand);
                     }
-                    ControlFlow::Continue(())
-                });
-                ControlFlow::Continue(())
-            });
-        }
-    };
-
-    let mut bpoly_idx = 0usize;
-    if let Some(oi) = outline_indexed {
-        collect_bpoly_hits(bpoly_idx, oi);
-        bpoly_idx += 1;
-    }
-    for ci in cutouts_indexed {
-        collect_bpoly_hits(bpoly_idx, ci);
-        bpoly_idx += 1;
-    }
-
-    // Fast exit: v0 strictly inside substrate, no enclosed cutout, no near/crossing boundary edges.
-    if v0_in_outline
-        && !v0_in_cutout
-        && enclosed_cutout_pt.is_none()
-        && !rect_all_verts
-        && rect_cand_verts.is_empty()
-        && edge_hits.is_empty()
-    {
-        return None;
-    }
-
-    let may_have_outside_vertex = !v0_in_outline
-        || v0_in_cutout
-        || rect_all_verts
-        || edge_hits.iter().any(|h| h.cp.distance_nm == 0.0);
-
-    let mut best: Option<SignedMargin> = None;
-
-    if !may_have_outside_vertex {
-        // All vertices lie strictly inside the substrate; only endpoints of candidate edges
-        // or vertices near the rectangular outline can attain margin <= search_dist.
-        let n = poly.vertices.len();
-        let mut cand_verts = rect_cand_verts;
-        for h in &edge_hits {
-            cand_verts.push(h.pe_idx);
-            let next = if h.pe_idx + 1 == n { 0 } else { h.pe_idx + 1 };
-            cand_verts.push(next);
-        }
-        cand_verts.sort_unstable();
-        cand_verts.dedup();
-        for idx in cand_verts {
-            let cand = point_to_indexed_board_margin_closest_nm(
-                poly.vertices[idx],
-                board,
-                outline_indexed,
-                cutouts_indexed,
-            );
-            if best.is_none_or(|b| cand.margin_nm < b.margin_nm) {
-                best = Some(cand);
+                }
             }
         }
-    } else {
-        let mut b = point_to_indexed_board_margin_closest_nm(
-            poly.vertices[0],
-            board,
-            outline_indexed,
-            cutouts_indexed,
-        );
-        for &v in &poly.vertices[1..] {
-            let cand = point_to_indexed_board_margin_closest_nm(
-                v,
-                board,
-                outline_indexed,
-                cutouts_indexed,
-            );
-            if cand.margin_nm < b.margin_nm {
-                b = cand;
-            }
-        }
-        best = Some(b);
+        return best.filter(|b| b.margin_nm <= max_margin_nm);
     }
 
-    // Jordan-complete check: a pour enclosing a cutout covers the cutout boundary (`margin == 0.0`).
-    if best.is_none_or(|b| b.margin_nm > 0.0)
-        && let Some(cv) = enclosed_cutout_pt
-    {
-        let zero = SignedMargin {
-            margin_nm: 0.0,
-            feature_point: cv,
-            boundary_point: cv,
-        };
-        return (0.0 <= max_margin_nm).then_some(zero);
-    }
-
-    if let Some(b) = best
-        && b.margin_nm <= 0.0
-    {
-        return (b.margin_nm <= max_margin_nm).then_some(b);
-    }
-
-    edge_hits.sort_unstable_by_key(|h| (h.bpoly_idx, h.pe_idx, h.be_idx));
-    for h in edge_hits {
-        if best.is_none_or(|b| h.cp.distance_nm < b.margin_nm) {
-            best = Some(SignedMargin {
-                margin_nm: h.cp.distance_nm,
-                feature_point: h.cp.point_a,
-                boundary_point: h.cp.point_b,
-            });
-        }
-    }
-
-    best.filter(|b| b.margin_nm <= max_margin_nm)
-}
-
-/// Hole-aware **Signed Board Margin** from [`IndexedFilledPolygon`] `fp` (`outer \ union(holes)`)
-/// to `board` (outer boundary and cutouts), returning `Some(SignedMargin)` only when the margin
-/// is `<= max_margin_nm`.
-///
-/// Delegates directly to [`indexed_polygon_to_board_margin_closest_within_nm`] when `fp.holes()`
-/// is empty (preserving legacy **Keyhole Seam** behavior).
-pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
-    fp: &IndexedFilledPolygon<'_>,
-    board: &Board,
-    outline_indexed: Option<&IndexedPolygon<'_>>,
-    cutouts_indexed: &[IndexedPolygon<'_>],
-    max_margin_nm: f64,
-) -> Option<SignedMargin> {
-    if fp.holes().is_empty() {
-        return indexed_polygon_to_board_margin_closest_within_nm(
-            fp.outer(),
-            board,
-            outline_indexed,
-            cutouts_indexed,
-            max_margin_nm,
-        );
-    }
-
-    let poly_bbox = fp.bbox()?;
     let search_dist = max_margin_nm.max(0.0);
 
     // Check ring seed vertices (outer + every hole) against board outline and cutouts.
     let mut all_seeds_inside_substrate = true;
-    for ring in std::iter::once(fp.outer()).chain(fp.holes().iter()) {
-        let Some(&v0) = ring.polygon().vertices.first() else {
+    for ring_idx in 0..ipoly.ring_count() {
+        let Some(&v0) = ipoly.ring(ring_idx).polygon().vertices.first() else {
             continue;
         };
         let in_outline = match outline_indexed {
@@ -761,30 +582,38 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
         }
     }
 
-    // Hole-aware Jordan check: a cutout sitting inside a hole of `fp` is NOT enclosed by copper.
+    // Hole-aware Jordan check: a cutout sitting inside a hole of `ipoly` is NOT enclosed by copper.
     let enclosed_cutout_pt = cutouts_indexed.iter().find_map(|ci| {
         let &cv = ci.polygon().vertices.first()?;
         if !poly_bbox.contains_point(cv) {
             return None;
         }
-        fp.contains_point(cv).then_some(cv)
+        ipoly.contains_point(cv).then_some(cv)
     });
 
+    // If outer boundary is rectangular (`outline_indexed` is `None`), collect vertices near/outside it.
     let mut rect_cand_verts: Vec<(usize, usize)> = Vec::new();
     let mut rect_all_verts = false;
     if outline_indexed.is_none() {
         let inner = board_inner_rect(board.outline, search_dist);
         match inner {
             Some(inner_rect) => {
-                if !inner_rect.contains_rect(poly_bbox) {
-                    let mut outer_cands = Vec::new();
-                    collect_outside_inner_vertex_indices(
-                        fp.outer(),
-                        poly_bbox,
-                        inner_rect,
-                        &mut outer_cands,
-                    );
-                    rect_cand_verts.extend(outer_cands.into_iter().map(|idx| (0usize, idx)));
+                let mut ring_cands = Vec::new();
+                for ring_idx in 0..ipoly.ring_count() {
+                    let ring = ipoly.ring(ring_idx);
+                    let Some(r_bb) = ring.bbox() else {
+                        continue;
+                    };
+                    if !inner_rect.contains_rect(r_bb) {
+                        ring_cands.clear();
+                        collect_outside_inner_vertex_indices(
+                            ring,
+                            r_bb,
+                            inner_rect,
+                            &mut ring_cands,
+                        );
+                        rect_cand_verts.extend(ring_cands.iter().map(|&idx| (ring_idx, idx)));
+                    }
                 }
             }
             None => {
@@ -793,6 +622,7 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
         }
     }
 
+    // Collect boundary edge-to-edge pairs within `search_dist` across outline_polygon + cutouts.
     struct EdgeHit {
         bpoly_idx: usize,
         ring_idx: usize,
@@ -802,6 +632,7 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
     }
     let mut edge_hits: Vec<EdgeHit> = Vec::new();
     let poly_exp = expand_rect_by_nm(poly_bbox, search_dist);
+    let poly_edge_count = ipoly.total_edge_count();
 
     let mut collect_bpoly_hits = |bpoly_idx: usize, bpoly: &IndexedPolygon<'_>| {
         let Some(b_bb) = bpoly.bbox() else {
@@ -821,23 +652,43 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
                 poly_exp.max.y.min(b_exp.max.y),
             ),
         };
-        let _ = fp.query_all_ring_edges_while(overlap, |ring_idx, pe_idx, pe| {
-            let q = expand_rect_by_nm(pe.bbox(), search_dist);
-            let _ = bpoly.query_edge_indices_while(q, |be_idx, be| {
-                let cp = segment_to_segment_closest_nm(pe, be);
-                if cp.distance_nm <= search_dist {
-                    edge_hits.push(EdgeHit {
-                        bpoly_idx,
-                        ring_idx,
-                        pe_idx,
-                        be_idx,
-                        cp,
-                    });
-                }
+        if poly_edge_count <= bpoly.polygon().vertices.len() {
+            let _ = ipoly.query_ring_edges_while(overlap, |ring_idx, pe_idx, pe| {
+                let q = expand_rect_by_nm(pe.bbox(), search_dist);
+                let _ = bpoly.query_edge_indices_while(q, |be_idx, be| {
+                    let cp = segment_to_segment_closest_nm(pe, be);
+                    if cp.distance_nm <= search_dist {
+                        edge_hits.push(EdgeHit {
+                            bpoly_idx,
+                            ring_idx,
+                            pe_idx,
+                            be_idx,
+                            cp,
+                        });
+                    }
+                    ControlFlow::Continue(())
+                });
                 ControlFlow::Continue(())
             });
-            ControlFlow::Continue(())
-        });
+        } else {
+            let _ = bpoly.query_edge_indices_while(overlap, |be_idx, be| {
+                let q = expand_rect_by_nm(be.bbox(), search_dist);
+                let _ = ipoly.query_ring_edges_while(q, |ring_idx, pe_idx, pe| {
+                    let cp = segment_to_segment_closest_nm(pe, be);
+                    if cp.distance_nm <= search_dist {
+                        edge_hits.push(EdgeHit {
+                            bpoly_idx,
+                            ring_idx,
+                            pe_idx,
+                            be_idx,
+                            cp,
+                        });
+                    }
+                    ControlFlow::Continue(())
+                });
+                ControlFlow::Continue(())
+            });
+        }
     };
 
     let mut bpoly_idx = 0usize;
@@ -850,6 +701,7 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
         bpoly_idx += 1;
     }
 
+    // Fast exit: all ring seeds strictly inside substrate, no enclosed cutout, no near/crossing edges.
     if all_seeds_inside_substrate
         && enclosed_cutout_pt.is_none()
         && !rect_all_verts
@@ -863,25 +715,22 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
         || rect_all_verts
         || edge_hits.iter().any(|h| h.cp.distance_nm == 0.0);
 
-    let ring_poly = |ring_idx: usize| -> &Polygon {
-        if ring_idx == 0 {
-            fp.outer().polygon()
-        } else {
-            fp.holes()[ring_idx - 1].polygon()
-        }
-    };
-
     let mut best: Option<SignedMargin> = None;
 
     if !may_have_outside_vertex {
+        // All vertices lie strictly inside the substrate; only endpoints of candidate edges
+        // or vertices near the rectangular outline can attain margin <= search_dist.
         let mut cand_verts = rect_cand_verts;
         for h in &edge_hits {
+            let n = ipoly.ring(h.ring_idx).polygon().vertices.len();
             cand_verts.push((h.ring_idx, h.pe_idx));
+            let next = if h.pe_idx + 1 == n { 0 } else { h.pe_idx + 1 };
+            cand_verts.push((h.ring_idx, next));
         }
         cand_verts.sort_unstable();
         cand_verts.dedup();
         for (ring_idx, v_idx) in cand_verts {
-            let v = ring_poly(ring_idx).vertices[v_idx];
+            let v = ipoly.ring(ring_idx).polygon().vertices[v_idx];
             let cand = point_to_indexed_board_margin_closest_nm(
                 v,
                 board,
@@ -893,8 +742,8 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
             }
         }
     } else {
-        for ring in std::iter::once(fp.outer()).chain(fp.holes().iter()) {
-            for &v in &ring.polygon().vertices {
+        for ring_idx in 0..ipoly.ring_count() {
+            for &v in &ipoly.ring(ring_idx).polygon().vertices {
                 let cand = point_to_indexed_board_margin_closest_nm(
                     v,
                     board,
@@ -908,6 +757,7 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
         }
     }
 
+    // Jordan-complete check: a pour enclosing a cutout covers the cutout boundary (`margin == 0.0`).
     if best.is_none_or(|b| b.margin_nm > 0.0)
         && let Some(cv) = enclosed_cutout_pt
     {
@@ -939,9 +789,65 @@ pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
     best.filter(|b| b.margin_nm <= max_margin_nm)
 }
 
+/// Compute the **Signed Board Margin** from an indexed polygon `ipoly` to `board`
+/// (outer boundary and cutouts), returning `Some(SignedMargin)` only when the margin
+/// is `<= max_margin_nm` (or `None` when safely farther inside the **Board Substrate**).
+#[inline]
+pub fn indexed_polygon_to_board_margin_closest_within_nm(
+    ipoly: &IndexedPolygon<'_>,
+    board: &Board,
+    outline_indexed: Option<&IndexedPolygon<'_>>,
+    cutouts_indexed: &[IndexedPolygon<'_>],
+    max_margin_nm: f64,
+) -> Option<SignedMargin> {
+    indexed_to_board_margin_closest_within_impl(
+        ipoly,
+        board,
+        outline_indexed,
+        cutouts_indexed,
+        max_margin_nm,
+    )
+}
+
+/// Hole-aware **Signed Board Margin** from [`IndexedFilledPolygon`] `fp` (`outer \ union(holes)`)
+/// to `board` (outer boundary and cutouts), returning `Some(SignedMargin)` only when the margin
+/// is `<= max_margin_nm`.
+///
+/// Delegates directly to [`indexed_polygon_to_board_margin_closest_within_nm`] when `fp.holes()`
+/// is empty (preserving legacy **Keyhole Seam** behavior).
+#[inline]
+pub fn indexed_filled_polygon_to_board_margin_closest_within_nm(
+    fp: &IndexedFilledPolygon<'_>,
+    board: &Board,
+    outline_indexed: Option<&IndexedPolygon<'_>>,
+    cutouts_indexed: &[IndexedPolygon<'_>],
+    max_margin_nm: f64,
+) -> Option<SignedMargin> {
+    if fp.holes().is_empty() {
+        indexed_to_board_margin_closest_within_impl(
+            fp.outer(),
+            board,
+            outline_indexed,
+            cutouts_indexed,
+            max_margin_nm,
+        )
+    } else {
+        indexed_to_board_margin_closest_within_impl(
+            fp,
+            board,
+            outline_indexed,
+            cutouts_indexed,
+            max_margin_nm,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::polygon::MAX_SAFE_EXPAND_NM;
     use super::*;
+    use crate::board::BoardBuilder;
+    use crate::solution::FilledPolygon;
 
     #[test]
     fn board_inner_rect_handles_finite_negative_and_non_finite_margins() {
@@ -954,5 +860,107 @@ mod tests {
         assert_eq!(board_inner_rect(outline, f64::INFINITY), None);
         assert_eq!(board_inner_rect(outline, f64::NAN), None);
         assert_eq!(board_inner_rect(outline, MAX_SAFE_EXPAND_NM * 2.0), None);
+    }
+
+    #[test]
+    fn segment_to_indexed_board_margin_matches_unindexed_parity() {
+        // High-vertex circular board outline (> 64 vertices so BVH is active) + rectangular cutout.
+        let mut outline_verts = Vec::with_capacity(96);
+        for i in 0..96 {
+            let theta = std::f64::consts::TAU * (i as f64) / 96.0;
+            outline_verts.push(Point::mm(
+                20.0 + 18.0 * theta.cos(),
+                20.0 + 18.0 * theta.sin(),
+            ));
+        }
+        let cutout = Polygon::from_rect(Rect::from_mm(16.0, 16.0, 24.0, 24.0));
+        let mut builder = BoardBuilder::new("circular", Rect::from_mm(0.0, 0.0, 40.0, 40.0))
+            .outline_polygon(Polygon::new(outline_verts));
+        builder.add_cutout(cutout);
+        let board = builder.build();
+
+        let outline_indexed = board.outline_polygon.as_ref().map(IndexedPolygon::new);
+        let cutouts_indexed: Vec<IndexedPolygon<'_>> =
+            board.cutouts.iter().map(IndexedPolygon::new).collect();
+
+        let test_segments = [
+            // Strictly inside substrate near outer edge
+            Segment::new(Point::mm(10.0, 20.0), Point::mm(10.0, 25.0)),
+            // Strictly inside substrate grazing the cutout corner via interior of segment
+            Segment::new(Point::mm(14.0, 26.0), Point::mm(26.0, 26.0)),
+            // Crossing the cutout with both endpoints inside substrate (margin == 0.0)
+            Segment::new(Point::mm(12.0, 20.0), Point::mm(28.0, 20.0)),
+            // One endpoint inside the cutout (margin < 0.0)
+            Segment::new(Point::mm(12.0, 20.0), Point::mm(20.0, 20.0)),
+            // Outside the circular outline (margin < 0.0)
+            Segment::new(Point::mm(1.0, 1.0), Point::mm(5.0, 1.0)),
+        ];
+
+        for seg in test_segments {
+            let unindexed = segment_to_board_margin_closest_nm(seg, &board);
+            let indexed = segment_to_indexed_board_margin_closest_nm(
+                seg,
+                &board,
+                outline_indexed.as_ref(),
+                &cutouts_indexed,
+            );
+            assert_eq!(indexed, unindexed, "mismatch for segment {seg:?}");
+        }
+
+        // Rectangular board with no cutouts fast path parity.
+        let rect_board = BoardBuilder::new("rect", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+        let seg = Segment::new(Point::mm(2.0, 5.0), Point::mm(18.0, 19.0));
+        assert_eq!(
+            segment_to_indexed_board_margin_closest_nm(seg, &rect_board, None, &[]),
+            segment_to_board_margin_closest_nm(seg, &rect_board)
+        );
+    }
+
+    #[test]
+    fn indexed_filled_polygon_board_margin_checks_both_edge_endpoints_and_rect_fast_path() {
+        // 1. Rectangular board fast path with holes: strictly inside vs near edge.
+        let rect_board = BoardBuilder::new("rect", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+        let fp = FilledPolygon::new(
+            Polygon::from_rect(Rect::from_mm(3.0, 3.0, 17.0, 17.0)),
+            vec![Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0))],
+        );
+        let ifp = IndexedFilledPolygon::new(&fp);
+        assert!(
+            indexed_filled_polygon_to_board_margin_closest_within_nm(
+                &ifp,
+                &rect_board,
+                None,
+                &[],
+                2_000_000.0
+            )
+            .is_none()
+        );
+        let hit = indexed_filled_polygon_to_board_margin_closest_within_nm(
+            &ifp,
+            &rect_board,
+            None,
+            &[],
+            3_500_000.0,
+        )
+        .expect("should hit at 3.0 mm margin");
+        assert!((hit.margin_nm - 3_000_000.0).abs() < 1e-6);
+
+        // 2. Non-rectangular cutout where the end vertex `(pe_idx + 1) % n` of a hole edge is
+        //    closer to the cutout than `pe_idx` itself (reconciled behavior #3).
+        let cutout = Polygon::from_rect(Rect::from_mm(9.0, 9.0, 11.0, 11.0));
+        let mut builder = BoardBuilder::new("cutout", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        builder.add_cutout(cutout);
+        let board = builder.build();
+        let cutouts_indexed: Vec<IndexedPolygon<'_>> =
+            board.cutouts.iter().map(IndexedPolygon::new).collect();
+        let margin = indexed_filled_polygon_to_board_margin_closest_within_nm(
+            &ifp,
+            &board,
+            None,
+            &cutouts_indexed,
+            1_500_000.0,
+        )
+        .expect("hole boundary is 1.0 mm from cutout");
+        assert!((margin.margin_nm - 1_000_000.0).abs() < 1e-6);
     }
 }

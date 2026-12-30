@@ -40,8 +40,8 @@ impl Point {
     /// Exact squared Euclidean distance in `nm²` using `i128` to prevent overflow.
     #[inline]
     pub const fn distance_sq_i128(self, other: Self) -> i128 {
-        let dx = (self.x.0 - other.x.0) as i128;
-        let dy = (self.y.0 - other.y.0) as i128;
+        let dx = self.x.0 as i128 - other.x.0 as i128;
+        let dy = self.y.0 as i128 - other.y.0 as i128;
         dx * dx + dy * dy
     }
 
@@ -89,12 +89,22 @@ impl Rect {
     }
 
     /// Construct a rectangle centered on `center` with the given `width` and `height`.
+    ///
+    /// Odd dimensions round outward symmetrically by `+0.5 nm` per side using overflow-safe
+    /// ceiling half-extents (`unsigned_abs().div_ceil(2)`), preserving `rect.center() == center`
+    /// while remaining exact for all even dimensions.
     pub fn from_center_size(center: Point, width: Nm, height: Nm) -> Self {
-        let hw = width.abs().half();
-        let hh = height.abs().half();
+        let hw = Nm(width.0.unsigned_abs().div_ceil(2) as i64);
+        let hh = Nm(height.0.unsigned_abs().div_ceil(2) as i64);
         Self {
-            min: Point::new(center.x - hw, center.y - hh),
-            max: Point::new(center.x + hw, center.y + hh),
+            min: Point::new(
+                Nm(center.x.0.saturating_sub(hw.0)),
+                Nm(center.y.0.saturating_sub(hh.0)),
+            ),
+            max: Point::new(
+                Nm(center.x.0.saturating_add(hw.0)),
+                Nm(center.y.0.saturating_add(hh.0)),
+            ),
         }
     }
 
@@ -114,8 +124,8 @@ impl Rect {
     #[inline]
     pub const fn center(&self) -> Point {
         Point::new(
-            Nm(self.min.x.0 + (self.max.x.0 - self.min.x.0) / 2),
-            Nm(self.min.y.0 + (self.max.y.0 - self.min.y.0) / 2),
+            Nm((self.min.x.0 as i128 + (self.max.x.0 as i128 - self.min.x.0 as i128) / 2) as i64),
+            Nm((self.min.y.0 as i128 + (self.max.y.0 as i128 - self.min.y.0 as i128) / 2) as i64),
         )
     }
 
@@ -143,6 +153,21 @@ impl Rect {
         Self {
             min: Point::new(Nm(self.min.x.0 - margin.0), Nm(self.min.y.0 - margin.0)),
             max: Point::new(Nm(self.max.x.0 + margin.0), Nm(self.max.y.0 + margin.0)),
+        }
+    }
+
+    /// Expand rectangle outward by `margin` on all four sides using saturating `i64` arithmetic.
+    #[inline]
+    pub const fn expand_saturating(self, margin: Nm) -> Self {
+        Self {
+            min: Point::new(
+                Nm(self.min.x.0.saturating_sub(margin.0)),
+                Nm(self.min.y.0.saturating_sub(margin.0)),
+            ),
+            max: Point::new(
+                Nm(self.max.x.0.saturating_add(margin.0)),
+                Nm(self.max.y.0.saturating_add(margin.0)),
+            ),
         }
     }
 
@@ -637,5 +662,78 @@ mod tests {
         ]);
         assert!(perturbed.is_axis_aligned_rect(0).is_none());
         assert!(perturbed.is_axis_aligned_rect(1).is_some());
+    }
+
+    #[test]
+    fn distance_sq_i128_widens_operands_before_subtraction() {
+        // Difference 10e18 exceeds i64::MAX (~9.22e18), so i64 subtraction would overflow.
+        let a = Point::nm(5_000_000_000_000_000_000, -5_000_000_000_000_000_000);
+        let b = Point::nm(-5_000_000_000_000_000_000, -5_000_000_000_000_000_000);
+        assert_eq!(
+            a.distance_sq_i128(b),
+            100_000_000_000_000_000_000_000_000_000_000_000_000i128
+        );
+        assert_eq!(a.distance_sq_i128(b), b.distance_sq_i128(a));
+
+        // Vertical axis widening check as well.
+        let c = Point::nm(0, 6_000_000_000_000_000_000);
+        let d = Point::nm(0, -6_000_000_000_000_000_000);
+        assert_eq!(
+            c.distance_sq_i128(d),
+            144_000_000_000_000_000_000_000_000_000_000_000_000i128
+        );
+    }
+
+    #[test]
+    fn rect_from_center_size_rounds_odd_dimensions_outward_symmetrically() {
+        let center = Point::nm(100, 200);
+
+        // Even sizes remain exact.
+        let even = Rect::from_center_size(center, Nm(40), Nm(60));
+        assert_eq!(even, Rect::new(Point::nm(80, 170), Point::nm(120, 230)));
+        assert_eq!(even.width(), Nm(40));
+        assert_eq!(even.height(), Nm(60));
+        assert_eq!(even.center(), center);
+
+        // Odd sizes round outward by +0.5 nm/side while preserving center.
+        let odd = Rect::from_center_size(center, Nm(41), Nm(1));
+        assert_eq!(odd, Rect::new(Point::nm(79, 199), Point::nm(121, 201)));
+        assert_eq!(odd.width(), Nm(42));
+        assert_eq!(odd.height(), Nm(2));
+        assert_eq!(odd.center(), center);
+
+        // Negative odd sizes behave identically via unsigned_abs().
+        let neg_odd = Rect::from_center_size(center, Nm(-41), Nm(-1));
+        assert_eq!(neg_odd, odd);
+
+        // Zero size produces degenerate point rect at center.
+        let zero = Rect::from_center_size(center, Nm::ZERO, Nm::ZERO);
+        assert_eq!(zero, Rect::new(center, center));
+        assert_eq!(zero.center(), center);
+
+        // i64::MIN size must not panic on abs/div_ceil.
+        let extreme = Rect::from_center_size(Point::nm(0, 0), Nm(i64::MIN), Nm(i64::MIN));
+        let half_extreme = 4_611_686_018_427_387_904i64;
+        assert_eq!(extreme.min, Point::nm(-half_extreme, -half_extreme));
+        assert_eq!(extreme.max, Point::nm(half_extreme, half_extreme));
+        assert_eq!(extreme.center(), Point::nm(0, 0));
+    }
+
+    #[test]
+    fn rect_expand_saturating_clamps_without_overflow() {
+        let r = Rect::new(Point::nm(10, 20), Point::nm(30, 40));
+        assert_eq!(
+            r.expand_saturating(Nm(5)),
+            Rect::new(Point::nm(5, 15), Point::nm(35, 45))
+        );
+
+        let edge = Rect::new(
+            Point::nm(i64::MIN + 10, i64::MIN + 5),
+            Point::nm(i64::MAX - 10, i64::MAX - 5),
+        );
+        assert_eq!(
+            edge.expand_saturating(Nm(100)),
+            Rect::new(Point::nm(i64::MIN, i64::MIN), Point::nm(i64::MAX, i64::MAX))
+        );
     }
 }

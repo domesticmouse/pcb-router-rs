@@ -158,7 +158,8 @@ impl PadShape {
 
     /// Rotated axis-aligned bounding rectangle centered on `pos` for CCW `rotation_mdeg`.
     pub fn rotated_bbox(&self, pos: Point, rotation_mdeg: i32) -> Rect {
-        if rotation_mdeg % 360_000 == 0 {
+        let norm = rotation_mdeg.rem_euclid(360_000);
+        if norm == 0 || norm == 180_000 {
             return self.bbox(pos);
         }
         match *self {
@@ -166,7 +167,10 @@ impl PadShape {
             Self::Rect { width, height }
             | Self::Oval { width, height }
             | Self::RoundRect { width, height, .. } => {
-                let rad = (rotation_mdeg as f64 / 1000.0).to_radians();
+                if norm == 90_000 || norm == 270_000 {
+                    return Rect::from_center_size(pos, height, width);
+                }
+                let rad = (norm as f64 / 1000.0).to_radians();
                 let c = rad.cos().abs();
                 let s = rad.sin().abs();
                 let w = width.0 as f64;

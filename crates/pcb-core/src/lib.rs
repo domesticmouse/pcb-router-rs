@@ -6,6 +6,8 @@
 pub mod board;
 /// Canonical KiCad-inspired copper stackup layer color palette.
 pub mod color;
+/// Disjoint-set union (`UnionFind`) and minimum spanning tree (`Prim`) graph primitives.
+pub mod connectivity;
 pub mod distance;
 /// 2D integer geometry primitives (`Point`, `Rect`, `Segment`, `Polygon`).
 pub mod geom;
@@ -34,6 +36,7 @@ pub use color::{
     LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, LAYER_COLOR_UNKNOWN, layer_color,
     stackup_layer_color,
 };
+pub use connectivity::{UnionFind, prim_mst_edges, prim_mst_order};
 pub use geom::{Point, Polygon, Rect, Segment};
 pub use ids::{LayerId, NetId, PadId};
 pub use observe::{RouteEvent, RouteObserver, RoutePhase};

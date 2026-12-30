@@ -78,6 +78,17 @@ impl Nm {
         Self(self.0 / 2)
     }
 
+    /// Half of this length, rounding toward `+∞` (`ceil(self / 2)`).
+    ///
+    /// Overflow-free across all `i64` values (`Nm(0) -> Nm(0)`, `Nm(1) -> Nm(1)`,
+    /// `Nm(2) -> Nm(1)`, `Nm(3) -> Nm(2)`, `Nm(-1) -> Nm(0)`, `Nm(-3) -> Nm(-1)`).
+    #[inline]
+    pub const fn half_ceil(self) -> Self {
+        let q = self.0 / 2;
+        let r = self.0 % 2;
+        Self(if r > 0 { q + 1 } else { q })
+    }
+
     /// Half of this length in nanometers as `f64` (without integer truncation).
     #[inline]
     pub fn half_f64(self) -> f64 {
@@ -177,5 +188,20 @@ mod tests {
         assert_eq!(x, Nm(13));
         x -= Nm(4);
         assert_eq!(x, Nm(9));
+    }
+
+    #[test]
+    fn nm_half_ceil_rounds_toward_positive_infinity_without_overflow() {
+        assert_eq!(Nm(0).half_ceil(), Nm(0));
+        assert_eq!(Nm(1).half_ceil(), Nm(1));
+        assert_eq!(Nm(2).half_ceil(), Nm(1));
+        assert_eq!(Nm(3).half_ceil(), Nm(2));
+        assert_eq!(Nm(100).half_ceil(), Nm(50));
+        assert_eq!(Nm(101).half_ceil(), Nm(51));
+        assert_eq!(Nm(-1).half_ceil(), Nm(0));
+        assert_eq!(Nm(-2).half_ceil(), Nm(-1));
+        assert_eq!(Nm(-3).half_ceil(), Nm(-1));
+        assert_eq!(Nm(i64::MAX).half_ceil(), Nm(4_611_686_018_427_387_904));
+        assert_eq!(Nm(i64::MIN).half_ceil(), Nm(-4_611_686_018_427_387_904));
     }
 }
