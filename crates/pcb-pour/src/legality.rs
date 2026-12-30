@@ -13,9 +13,242 @@ use pcb_core::spatial::{AabbEntry, AabbTree};
 use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, Segment, Track, Via};
 use rustc_hash::FxHashMap;
 
+use crate::geom::ceil_half_i64;
+
 /// Extra safety margin (in nm) added to exact DRC checks so floating-point rounding never
 /// produces a hairline violation.
 pub(crate) const LEGAL_SAFETY_EPS_NM: f64 = 16.0;
+
+/// Minimum append-only tail length before [`DynamicCopperIndex`] considers rebuilding a BVH.
+const DYNAMIC_REBUILD_MIN_TAIL: usize = 64;
+
+/// Maximum append-only tail length before [`DynamicCopperIndex`] unconditionally rebuilds a BVH.
+const DYNAMIC_REBUILD_MAX_TAIL: usize = 256;
+
+/// Static [`AabbTree`] paired with an amortized-rebuild append-only tail for dynamically
+/// inserted copper features.
+struct DynamicAabbSet {
+    tree: AabbTree,
+    indexed_len: usize,
+    entries: Vec<AabbEntry>,
+}
+
+impl DynamicAabbSet {
+    fn new(entries: Vec<AabbEntry>) -> Self {
+        let indexed_len = entries.len();
+        let tree = AabbTree::build(entries.clone());
+        Self {
+            tree,
+            indexed_len,
+            entries,
+        }
+    }
+
+    fn push(&mut self, entry: AabbEntry) {
+        self.entries.push(entry);
+        let tail_len = self.entries.len() - self.indexed_len;
+        if tail_len >= DYNAMIC_REBUILD_MIN_TAIL
+            && (tail_len >= self.indexed_len / 4 || tail_len >= DYNAMIC_REBUILD_MAX_TAIL)
+        {
+            self.tree = AabbTree::build(self.entries.clone());
+            self.indexed_len = self.entries.len();
+        }
+    }
+
+    fn query_while(
+        &self,
+        rect: Rect,
+        mut visit: impl FnMut(u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.tree.query_while(rect, &mut visit)?;
+        for entry in &self.entries[self.indexed_len..] {
+            if entry.bbox.intersects(rect) {
+                visit(entry.index)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize) {
+        (self.indexed_len, self.entries.len() - self.indexed_len)
+    }
+}
+
+#[inline]
+fn track_copper_bbox(track: &Track) -> Rect {
+    let half_w = Nm(ceil_half_i64(track.width.0.max(0)));
+    Rect::new(track.start, track.end).expand(half_w)
+}
+
+#[inline]
+fn via_copper_bbox(via: &Via) -> Rect {
+    let copper_r = Nm(ceil_half_i64(via.diameter.max(via.drill).0.max(0)));
+    Rect::new(via.position, via.position).expand(copper_r)
+}
+
+/// Ephemeral spatial index over dynamically placed tracks (per stackup layer) and vias,
+/// pairing `pcb_core::spatial::AabbTree` with a bounded amortized-rebuild append tail.
+///
+/// Constructed per pass in `emi.rs`, `fanout.rs`, Tier 1 `recovery.rs`, and `stitch.rs` so
+/// [`StaticLegalityIndex`] remains immutable and `Sync` on `PourContext`.
+pub(crate) struct DynamicCopperIndex {
+    layer_ids: Vec<LayerId>,
+    tracks_by_layer: Vec<DynamicAabbSet>,
+    extra_layer_tracks: DynamicAabbSet,
+    vias: DynamicAabbSet,
+    max_track_half_w: i64,
+    max_via_copper_r: i64,
+}
+
+impl DynamicCopperIndex {
+    /// Build per-layer track BVHs and a via BVH from existing `tracks` and `vias`.
+    pub(crate) fn new(board: &Board, tracks: &[Track], vias: &[Via]) -> Self {
+        let layer_ids: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
+        let mut per_layer_entries: Vec<Vec<AabbEntry>> =
+            (0..layer_ids.len()).map(|_| Vec::new()).collect();
+        let mut extra_entries: Vec<AabbEntry> = Vec::new();
+        let mut max_track_half_w = 0i64;
+
+        for (i, tr) in tracks.iter().enumerate() {
+            let half_w = ceil_half_i64(tr.width.0.max(0));
+            max_track_half_w = max_track_half_w.max(half_w);
+            let entry = AabbEntry {
+                bbox: track_copper_bbox(tr),
+                index: i as u32,
+            };
+            if let Some(li) = layer_ids.iter().position(|&id| id == tr.layer) {
+                per_layer_entries[li].push(entry);
+            } else {
+                extra_entries.push(entry);
+            }
+        }
+
+        let mut via_entries = Vec::with_capacity(vias.len());
+        let mut max_via_copper_r = 0i64;
+        for (i, v) in vias.iter().enumerate() {
+            let copper_r = ceil_half_i64(v.diameter.max(v.drill).0.max(0));
+            max_via_copper_r = max_via_copper_r.max(copper_r);
+            via_entries.push(AabbEntry {
+                bbox: via_copper_bbox(v),
+                index: i as u32,
+            });
+        }
+
+        Self {
+            layer_ids,
+            tracks_by_layer: per_layer_entries
+                .into_iter()
+                .map(DynamicAabbSet::new)
+                .collect(),
+            extra_layer_tracks: DynamicAabbSet::new(extra_entries),
+            vias: DynamicAabbSet::new(via_entries),
+            max_track_half_w,
+            max_via_copper_r,
+        }
+    }
+
+    /// Record a newly appended track at slice index `track_idx`.
+    pub(crate) fn push_track(&mut self, track_idx: usize, track: &Track) {
+        let half_w = ceil_half_i64(track.width.0.max(0));
+        self.max_track_half_w = self.max_track_half_w.max(half_w);
+        let entry = AabbEntry {
+            bbox: track_copper_bbox(track),
+            index: track_idx as u32,
+        };
+        if let Some(li) = self.layer_ids.iter().position(|&id| id == track.layer) {
+            self.tracks_by_layer[li].push(entry);
+        } else {
+            self.extra_layer_tracks.push(entry);
+        }
+    }
+
+    /// Record a newly appended via at slice index `via_idx`.
+    pub(crate) fn push_via(&mut self, via_idx: usize, via: &Via) {
+        let copper_r = ceil_half_i64(via.diameter.max(via.drill).0.max(0));
+        self.max_via_copper_r = self.max_via_copper_r.max(copper_r);
+        self.vias.push(AabbEntry {
+            bbox: via_copper_bbox(via),
+            index: via_idx as u32,
+        });
+    }
+
+    /// Maximum `ceil(width / 2)` across all indexed tracks.
+    #[inline]
+    pub(crate) fn max_track_half_w(&self) -> i64 {
+        self.max_track_half_w
+    }
+
+    /// Maximum `ceil(max(diameter, drill) / 2)` across all indexed vias.
+    #[inline]
+    pub(crate) fn max_via_copper_r(&self) -> i64 {
+        self.max_via_copper_r
+    }
+
+    /// Visit track indices on `layer` whose copper bbox intersects `rect`, stopping on `Break`.
+    pub(crate) fn query_tracks_on_layer_while(
+        &self,
+        layer: LayerId,
+        rect: Rect,
+        visit: impl FnMut(u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        if let Some(li) = self.layer_ids.iter().position(|&id| id == layer) {
+            self.tracks_by_layer[li].query_while(rect, visit)
+        } else {
+            self.extra_layer_tracks.query_while(rect, visit)
+        }
+    }
+
+    /// Visit track indices on any layer whose copper bbox intersects `rect`, stopping on `Break`.
+    pub(crate) fn query_all_tracks_while(
+        &self,
+        rect: Rect,
+        mut visit: impl FnMut(u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for bucket in &self.tracks_by_layer {
+            bucket.query_while(rect, &mut visit)?;
+        }
+        self.extra_layer_tracks.query_while(rect, visit)
+    }
+
+    /// Visit all track indices on any layer whose copper bbox intersects `rect`.
+    pub(crate) fn query_all_tracks(&self, rect: Rect, mut visit: impl FnMut(u32)) {
+        let _ = self.query_all_tracks_while(rect, |idx| {
+            visit(idx);
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Visit via indices whose copper bbox intersects `rect`, stopping on `Break`.
+    pub(crate) fn query_vias_while(
+        &self,
+        rect: Rect,
+        visit: impl FnMut(u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.vias.query_while(rect, visit)
+    }
+
+    /// Visit all via indices whose copper bbox intersects `rect`.
+    pub(crate) fn query_vias(&self, rect: Rect, mut visit: impl FnMut(u32)) {
+        let _ = self.query_vias_while(rect, |idx| {
+            visit(idx);
+            ControlFlow::Continue(())
+        });
+    }
+
+    #[cfg(test)]
+    fn track_bucket_stats(&self, layer: LayerId) -> Option<(usize, usize)> {
+        self.layer_ids
+            .iter()
+            .position(|&id| id == layer)
+            .map(|li| self.tracks_by_layer[li].stats())
+    }
+
+    #[cfg(test)]
+    fn via_bucket_stats(&self) -> (usize, usize) {
+        self.vias.stats()
+    }
+}
 
 /// Fast net-clearance resolver matching `pcb-drc::spatial::NetIndex`.
 pub(crate) struct NetClearanceLookup {
@@ -166,23 +399,16 @@ impl StaticLegalityIndex {
         self.pad_tree.heap_bytes() + self.ko_tree.heap_bytes() + self.net_clearances.heap_bytes()
     }
 
-    /// Exact DRC-matching legality check for placing a full-stackup **Through-Via** of `net_id`
-    /// at `pos` with **Routing Target** dimensions (`via_diameter`, `via_drill`), optionally
-    /// adding `extra_clearance_nm` (used by EMI stitching; pass `0` for standard stitching,
-    /// fanout, and recovery).
-    pub(crate) fn is_via_legal(
+    #[inline]
+    fn is_via_static_legal(
         &self,
         board: &Board,
         net_id: NetId,
         pos: Point,
-        tracks: &[Track],
-        vias: &[Via],
-        extra_clearance_nm: i64,
+        copper_r: f64,
+        drill_r: f64,
+        extra_nm: i64,
     ) -> bool {
-        let via_r = board.rules.via_diameter.half_f64();
-        let drill_r = board.rules.via_drill.half_f64();
-        let copper_r = via_r.max(drill_r);
-        let extra_nm = extra_clearance_nm.max(0);
         let extra = extra_nm as f64;
         let eps_i64 = LEGAL_SAFETY_EPS_NM.ceil() as i64;
         let copper_r_i64 = copper_r.ceil() as i64;
@@ -221,8 +447,7 @@ impl StaticLegalityIndex {
             .saturating_add(extra_nm)
             .saturating_add(eps_i64));
         let pad_query = Rect::new(pos, pos).expand(pad_margin);
-        if self
-            .pad_tree
+        self.pad_tree
             .query_while(pad_query, |pi| {
                 let pad = &board.pads[pi as usize];
                 if pad.net == Some(net_id) {
@@ -254,67 +479,163 @@ impl StaticLegalityIndex {
                 }
                 ControlFlow::Continue(())
             })
+            .is_continue()
+    }
+
+    #[inline]
+    fn via_conflicts_with_track(
+        &self,
+        net_id: NetId,
+        pos: Point,
+        copper_r: f64,
+        extra: f64,
+        track: &Track,
+    ) -> bool {
+        if track.net == net_id {
+            return false;
+        }
+        let clr = self
+            .net_clearances
+            .effective_clearance(Some(net_id), Some(track.net))
+            .0 as f64
+            + extra;
+        let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
+        point_to_segment_distance_nm(pos, track.segment()) < req
+    }
+
+    #[inline]
+    fn via_conflicts_with_via(
+        &self,
+        net_id: NetId,
+        pos: Point,
+        copper_r: f64,
+        drill_r: f64,
+        extra: f64,
+        via: &Via,
+    ) -> bool {
+        let dist = pos.distance_nm(via.position);
+        if via.net == net_id {
+            let min_drill = drill_r + via.drill.half_f64() + LEGAL_SAFETY_EPS_NM;
+            dist < min_drill
+        } else {
+            let clr = self
+                .net_clearances
+                .effective_clearance(Some(net_id), Some(via.net))
+                .0 as f64
+                + extra;
+            let other_r = via.diameter.max(via.drill).half_f64();
+            let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
+            dist < req
+        }
+    }
+
+    /// Exact DRC-matching legality check for placing a full-stackup **Through-Via** of `net_id`
+    /// at `pos` with **Routing Target** dimensions (`via_diameter`, `via_drill`), optionally
+    /// adding `extra_clearance_nm` (used by EMI stitching; pass `0` for standard stitching,
+    /// fanout, and recovery).
+    #[cfg(test)]
+    pub(crate) fn is_via_legal(
+        &self,
+        board: &Board,
+        net_id: NetId,
+        pos: Point,
+        tracks: &[Track],
+        vias: &[Via],
+        extra_clearance_nm: i64,
+    ) -> bool {
+        let via_r = board.rules.via_diameter.half_f64();
+        let drill_r = board.rules.via_drill.half_f64();
+        let copper_r = via_r.max(drill_r);
+        let extra_nm = extra_clearance_nm.max(0);
+        let extra = extra_nm as f64;
+
+        if !self.is_via_static_legal(board, net_id, pos, copper_r, drill_r, extra_nm) {
+            return false;
+        }
+        if tracks
+            .iter()
+            .any(|tr| self.via_conflicts_with_track(net_id, pos, copper_r, extra, tr))
+        {
+            return false;
+        }
+        !vias
+            .iter()
+            .any(|v| self.via_conflicts_with_via(net_id, pos, copper_r, drill_r, extra, v))
+    }
+
+    /// Spatially indexed equivalent of [`Self::is_via_legal`] querying `dynamic` instead of
+    /// linearly scanning `tracks` and `vias`.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn is_via_legal_indexed(
+        &self,
+        board: &Board,
+        net_id: NetId,
+        pos: Point,
+        tracks: &[Track],
+        vias: &[Via],
+        dynamic: &DynamicCopperIndex,
+        extra_clearance_nm: i64,
+    ) -> bool {
+        let via_r = board.rules.via_diameter.half_f64();
+        let drill_r = board.rules.via_drill.half_f64();
+        let copper_r = via_r.max(drill_r);
+        let extra_nm = extra_clearance_nm.max(0);
+        let extra = extra_nm as f64;
+
+        if !self.is_via_static_legal(board, net_id, pos, copper_r, drill_r, extra_nm) {
+            return false;
+        }
+
+        let eps_i64 = LEGAL_SAFETY_EPS_NM.ceil() as i64;
+        let copper_r_i64 = copper_r.ceil() as i64;
+        let dyn_margin = Nm(copper_r_i64
+            .saturating_add(self.max_board_clr)
+            .saturating_add(extra_nm)
+            .saturating_add(eps_i64));
+        let dyn_query = Rect::new(pos, pos).expand(dyn_margin);
+
+        if dynamic
+            .query_all_tracks_while(dyn_query, |ti| {
+                if self.via_conflicts_with_track(net_id, pos, copper_r, extra, &tracks[ti as usize])
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
             .is_break()
         {
             return false;
         }
 
-        // 4. Foreign tracks on any layer.
-        for track in tracks {
-            if track.net == net_id {
-                continue;
-            }
-            let clr = self
-                .net_clearances
-                .effective_clearance(Some(net_id), Some(track.net))
-                .0 as f64
-                + extra;
-            let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-            if point_to_segment_distance_nm(pos, track.segment()) < req {
-                return false;
-            }
-        }
-
-        // 5. Existing vias (foreign clearance + extra; same-net drill overlap).
-        for via in vias {
-            let dist = pos.distance_nm(via.position);
-            if via.net == net_id {
-                let min_drill = drill_r + via.drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-                if dist < min_drill {
-                    return false;
+        dynamic
+            .query_vias_while(dyn_query, |vi| {
+                if self.via_conflicts_with_via(
+                    net_id,
+                    pos,
+                    copper_r,
+                    drill_r,
+                    extra,
+                    &vias[vi as usize],
+                ) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
-            } else {
-                let clr = self
-                    .net_clearances
-                    .effective_clearance(Some(net_id), Some(via.net))
-                    .0 as f64
-                    + extra;
-                let other_r = via.diameter.max(via.drill).half_f64();
-                let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
-                if dist < req {
-                    return false;
-                }
-            }
-        }
-
-        true
+            })
+            .is_continue()
     }
 
-    /// Exact DRC-matching legality check for placing a straight track segment on `layer`.
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn is_track_legal(
+    #[inline]
+    fn is_track_static_legal(
         &self,
         board: &Board,
         net_id: NetId,
         layer: LayerId,
-        start: Point,
-        end: Point,
-        width: Nm,
-        tracks: &[Track],
-        vias: &[Via],
+        seg: Segment,
+        seg_bbox: Rect,
+        half_w: f64,
     ) -> bool {
-        let seg = Segment::new(start, end);
-        let half_w = width.half_f64();
         let half_w_i64 = half_w.ceil() as i64;
         let eps_i64 = LEGAL_SAFETY_EPS_NM.ceil() as i64;
 
@@ -323,8 +644,6 @@ impl StaticLegalityIndex {
         if segment_to_board_margin_nm(seg, board) < edge_req {
             return false;
         }
-
-        let seg_bbox = Rect::new(start, end);
 
         // 2. Track keepouts on `layer`.
         let ko_margin = Nm(half_w_i64.saturating_add(eps_i64));
@@ -353,8 +672,7 @@ impl StaticLegalityIndex {
             .saturating_add(self.max_board_clr)
             .saturating_add(eps_i64));
         let pad_query = seg_bbox.expand(pad_margin);
-        if self
-            .pad_tree
+        self.pad_tree
             .query_while(pad_query, |pi| {
                 let pad = &board.pads[pi as usize];
                 if pad.net == Some(net_id) {
@@ -381,43 +699,135 @@ impl StaticLegalityIndex {
                 }
                 ControlFlow::Continue(())
             })
+            .is_continue()
+    }
+
+    #[inline]
+    fn track_conflicts_with_track(
+        &self,
+        net_id: NetId,
+        layer: LayerId,
+        seg: Segment,
+        half_w: f64,
+        track: &Track,
+    ) -> bool {
+        if track.layer != layer || track.net == net_id {
+            return false;
+        }
+        let clr = self
+            .net_clearances
+            .effective_clearance(Some(net_id), Some(track.net))
+            .0 as f64;
+        let req = half_w + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
+        segment_to_segment_distance_nm(seg, track.segment()) < req
+    }
+
+    #[inline]
+    fn track_conflicts_with_via(
+        &self,
+        net_id: NetId,
+        layer: LayerId,
+        seg: Segment,
+        half_w: f64,
+        via: &Via,
+    ) -> bool {
+        if !via.spans_layer(layer) || via.net == net_id {
+            return false;
+        }
+        let clr = self
+            .net_clearances
+            .effective_clearance(Some(net_id), Some(via.net))
+            .0 as f64;
+        let other_r = via.diameter.max(via.drill).half_f64();
+        let req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
+        point_to_segment_distance_nm(via.position, seg) < req
+    }
+
+    /// Exact DRC-matching legality check for placing a straight track segment on `layer`.
+    #[cfg(test)]
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn is_track_legal(
+        &self,
+        board: &Board,
+        net_id: NetId,
+        layer: LayerId,
+        start: Point,
+        end: Point,
+        width: Nm,
+        tracks: &[Track],
+        vias: &[Via],
+    ) -> bool {
+        let seg = Segment::new(start, end);
+        let seg_bbox = Rect::new(start, end);
+        let half_w = width.half_f64();
+
+        if !self.is_track_static_legal(board, net_id, layer, seg, seg_bbox, half_w) {
+            return false;
+        }
+        if tracks
+            .iter()
+            .any(|tr| self.track_conflicts_with_track(net_id, layer, seg, half_w, tr))
+        {
+            return false;
+        }
+        !vias
+            .iter()
+            .any(|v| self.track_conflicts_with_via(net_id, layer, seg, half_w, v))
+    }
+
+    /// Spatially indexed equivalent of [`Self::is_track_legal`] querying only `layer`'s track
+    /// BVH + tail and the via BVH + tail in `dynamic`.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn is_track_legal_indexed(
+        &self,
+        board: &Board,
+        net_id: NetId,
+        layer: LayerId,
+        start: Point,
+        end: Point,
+        width: Nm,
+        tracks: &[Track],
+        vias: &[Via],
+        dynamic: &DynamicCopperIndex,
+    ) -> bool {
+        let seg = Segment::new(start, end);
+        let seg_bbox = Rect::new(start, end);
+        let half_w = width.half_f64();
+
+        if !self.is_track_static_legal(board, net_id, layer, seg, seg_bbox, half_w) {
+            return false;
+        }
+
+        let half_w_i64 = half_w.ceil() as i64;
+        let eps_i64 = LEGAL_SAFETY_EPS_NM.ceil() as i64;
+        let dyn_margin = Nm(half_w_i64
+            .saturating_add(self.max_board_clr)
+            .saturating_add(eps_i64));
+        let dyn_query = seg_bbox.expand(dyn_margin);
+
+        if dynamic
+            .query_tracks_on_layer_while(layer, dyn_query, |ti| {
+                if self.track_conflicts_with_track(net_id, layer, seg, half_w, &tracks[ti as usize])
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
             .is_break()
         {
             return false;
         }
 
-        // 4. Foreign tracks on `layer`.
-        for track in tracks {
-            if track.layer != layer || track.net == net_id {
-                continue;
-            }
-            let clr = self
-                .net_clearances
-                .effective_clearance(Some(net_id), Some(track.net))
-                .0 as f64;
-            let req = half_w + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-            if segment_to_segment_distance_nm(seg, track.segment()) < req {
-                return false;
-            }
-        }
-
-        // 5. Foreign vias spanning `layer`.
-        for via in vias {
-            if !via.spans_layer(layer) || via.net == net_id {
-                continue;
-            }
-            let clr = self
-                .net_clearances
-                .effective_clearance(Some(net_id), Some(via.net))
-                .0 as f64;
-            let other_r = via.diameter.max(via.drill).half_f64();
-            let req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
-            if point_to_segment_distance_nm(via.position, seg) < req {
-                return false;
-            }
-        }
-
-        true
+        dynamic
+            .query_vias_while(dyn_query, |vi| {
+                if self.track_conflicts_with_via(net_id, layer, seg, half_w, &vias[vi as usize]) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_continue()
     }
 }
 
@@ -836,5 +1246,241 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dynamic_copper_index_matches_linear_oracle_across_static_tail_and_rebuilds() {
+        let mut b = Board::builder("dyn_parity", Rect::from_mm(0.0, 0.0, 40.0, 40.0));
+        let gnd = b.add_net("GND");
+        let hv = b.add_net("HV");
+        let sig = b.add_net("SIG");
+        let mut board = b.build();
+        board.layers = vec![
+            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+        ];
+        board.rules.edge_clearance = Nm(300_000);
+        board.rules.clearance = Nm(200_000);
+        board.rules.via_diameter = Nm(600_001); // odd diameter exercises ceil_half_i64
+        board.rules.via_drill = Nm(300_001);
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == hv)
+            .unwrap()
+            .clearance = Some(Nm(500_000));
+
+        // Initial static copper (including an odd-width track and an extra-layer track).
+        let mut tracks = vec![
+            Track {
+                net: hv,
+                layer: LayerId(0),
+                start: Point::mm(4.0, 4.0),
+                end: Point::mm(8.0, 4.0),
+                width: Nm(250_001),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(2),
+                start: Point::mm(4.0, 8.0),
+                end: Point::mm(8.0, 8.0),
+                width: Nm(300_000),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(99), // unknown layer exercises extra_layer_tracks fallback
+                start: Point::mm(30.0, 30.0),
+                end: Point::mm(32.0, 30.0),
+                width: Nm(200_000),
+            },
+        ];
+        let mut vias = vec![
+            Via {
+                net: gnd,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm(600_001),
+                drill: Nm(300_001),
+                start_layer: LayerId(0),
+                end_layer: LayerId(2),
+            },
+            Via {
+                net: hv,
+                position: Point::mm(14.0, 10.0),
+                diameter: Nm(700_001),
+                drill: Nm(350_000),
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            },
+        ];
+
+        let legality = StaticLegalityIndex::new(&board);
+        let mut dynamic = DynamicCopperIndex::new(&board, &tracks, &vias);
+        assert_eq!(dynamic.max_track_half_w(), 150_000);
+        assert_eq!(dynamic.max_via_copper_r(), 350_001);
+
+        // Append tracks and vias into the tail (below rebuild threshold) AND across the rebuild
+        // threshold (64 pushes), checking exact parity with linear oracles at both stages.
+        for phase in 0..2 {
+            let count = if phase == 0 { 15 } else { 60 };
+            for i in 0..count {
+                let id = phase * 100 + i;
+                let x = 2_000_000 + ((id % 12) as i64) * 3_000_000;
+                let y = 12_000_000 + ((id / 12) as i64) * 3_000_000;
+                let layer = match id % 3 {
+                    0 => LayerId(0),
+                    1 => LayerId(1),
+                    _ => LayerId(2),
+                };
+                let net = if id % 4 == 0 {
+                    gnd
+                } else if id % 2 == 0 {
+                    hv
+                } else {
+                    sig
+                };
+                let tr = Track {
+                    net,
+                    layer,
+                    start: Point::nm(x, y),
+                    end: Point::nm(x + 1_200_000, y + 400_000),
+                    width: Nm(250_001 + (id as i64 % 3) * 50_000),
+                };
+                let ti = tracks.len();
+                tracks.push(tr);
+                dynamic.push_track(ti, &tracks[ti]);
+
+                let v = Via {
+                    net,
+                    position: Point::nm(x + 600_000, y + 1_500_000),
+                    diameter: Nm(600_001 + (id as i64 % 2) * 200_000),
+                    drill: Nm(300_001),
+                    start_layer: LayerId(0),
+                    end_layer: if id % 5 == 0 { LayerId(1) } else { LayerId(2) },
+                };
+                let vi = vias.len();
+                vias.push(v);
+                dynamic.push_via(vi, &vias[vi]);
+            }
+
+            if phase == 0 {
+                // 2 initial vias + 15 appended -> still in append tail, no rebuild yet.
+                assert_eq!(dynamic.via_bucket_stats(), (2, 15));
+            } else {
+                // 2 initial vias + 75 appended -> passed 64-item rebuild threshold!
+                let (indexed, tail) = dynamic.via_bucket_stats();
+                assert!(
+                    indexed >= 66 && tail < 64,
+                    "expected via BVH rebuild: ({indexed}, {tail})"
+                );
+            }
+
+            // Dense via parity grid (including extra clearance = 0 and 350_000).
+            for extra in [0i64, 350_000] {
+                for ix in 0..=20 {
+                    for iy in 0..=20 {
+                        let p = Point::nm(ix * 2_000_000, iy * 2_000_000);
+                        assert_eq!(
+                            legality.is_via_legal_indexed(
+                                &board, gnd, p, &tracks, &vias, &dynamic, extra
+                            ),
+                            linear_is_via_legal(&board, gnd, p, &tracks, &vias, extra),
+                            "indexed via parity mismatch at {p:?} extra={extra} phase={phase}"
+                        );
+                    }
+                }
+            }
+
+            // Exact track boundary parity across all 3 stackup layers + unknown layer.
+            for layer in [LayerId(0), LayerId(1), LayerId(2), LayerId(99)] {
+                for ix in 0..=15 {
+                    for iy in 0..=15 {
+                        let s = Point::nm(ix * 2_500_000, iy * 2_500_000);
+                        let e = Point::nm(ix * 2_500_000 + 1_500_000, iy * 2_500_000 + 500_000);
+                        assert_eq!(
+                            legality.is_track_legal_indexed(
+                                &board,
+                                gnd,
+                                layer,
+                                s,
+                                e,
+                                Nm(250_001),
+                                &tracks,
+                                &vias,
+                                &dynamic
+                            ),
+                            linear_is_track_legal(
+                                &board,
+                                gnd,
+                                layer,
+                                s,
+                                e,
+                                Nm(250_001),
+                                &tracks,
+                                &vias
+                            ),
+                            "indexed track parity mismatch on {layer:?} {s:?}->{e:?} phase={phase}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_copper_index_enforces_exact_amortized_rebuild_thresholds() {
+        let mut b = Board::builder("dyn_thresh", Rect::from_mm(0.0, 0.0, 100.0, 100.0));
+        let gnd = b.add_net("GND");
+        let board = b.build();
+
+        let mk_via = |i: usize| Via {
+            net: gnd,
+            position: Point::nm((i as i64) * 100_000, 1_000_000),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+        };
+        let mk_track = |i: usize| Track {
+            net: gnd,
+            layer: LayerId::TOP,
+            start: Point::nm((i as i64) * 100_000, 2_000_000),
+            end: Point::nm((i as i64) * 100_000 + 50_000, 2_000_000),
+            width: Nm(200_000),
+        };
+
+        // 1. Empty initial index: rebuild triggers at exact tail_len == 64 (not 63).
+        let mut dyn_empty = DynamicCopperIndex::new(&board, &[], &[]);
+        for i in 0..63 {
+            dyn_empty.push_via(i, &mk_via(i));
+            dyn_empty.push_track(i, &mk_track(i));
+        }
+        assert_eq!(dyn_empty.via_bucket_stats(), (0, 63));
+        assert_eq!(dyn_empty.track_bucket_stats(LayerId::TOP), Some((0, 63)));
+        dyn_empty.push_via(63, &mk_via(63));
+        dyn_empty.push_track(63, &mk_track(63));
+        assert_eq!(dyn_empty.via_bucket_stats(), (64, 0));
+        assert_eq!(dyn_empty.track_bucket_stats(LayerId::TOP), Some((64, 0)));
+
+        // 2. Medium initial index (400 items -> indexed_len / 4 == 100): rebuild at 100 (not 99).
+        let base_400: Vec<Via> = (0..400).map(mk_via).collect();
+        let mut dyn_400 = DynamicCopperIndex::new(&board, &[], &base_400);
+        assert_eq!(dyn_400.via_bucket_stats(), (400, 0));
+        for i in 0..99 {
+            dyn_400.push_via(400 + i, &mk_via(400 + i));
+        }
+        assert_eq!(dyn_400.via_bucket_stats(), (400, 99));
+        dyn_400.push_via(499, &mk_via(499));
+        assert_eq!(dyn_400.via_bucket_stats(), (500, 0));
+
+        // 3. Large initial index (1200 items -> indexed_len / 4 == 300 > 256): rebuild at 256 (not 255).
+        let base_1200: Vec<Via> = (0..1200).map(mk_via).collect();
+        let mut dyn_1200 = DynamicCopperIndex::new(&board, &[], &base_1200);
+        for i in 0..255 {
+            dyn_1200.push_via(1200 + i, &mk_via(1200 + i));
+        }
+        assert_eq!(dyn_1200.via_bucket_stats(), (1200, 255));
+        dyn_1200.push_via(1455, &mk_via(1455));
+        assert_eq!(dyn_1200.via_bucket_stats(), (1456, 0));
     }
 }

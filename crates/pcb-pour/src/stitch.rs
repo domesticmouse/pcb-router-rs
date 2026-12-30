@@ -24,7 +24,7 @@ use crate::geom::{
     offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
     union_all_shapes,
 };
-use crate::legality::StaticLegalityIndex;
+use crate::legality::{DynamicCopperIndex, StaticLegalityIndex};
 use crate::{PourError, PourResult};
 
 /// Outcome of running Phase A + Phase B stitching on a single poured net.
@@ -63,12 +63,14 @@ pub(crate) fn make_through_via(board: &Board, net_id: NetId, position: Point) ->
 /// against the expanded `region` bounding box (`circumscribed_radius(feature_half_r + req,
 /// CIRCLE_SIDES) + 1`), producing exact parity with full-board `legal_via_region ∩ candidate_area`
 /// while avoiding full-board `i_overlay` sweeps.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn legal_via_region_for_area(
     board: &Board,
     net_id: NetId,
     candidate_area: &IntShapes<i64>,
     via_substrate: &IntShapes<i64>,
     legality: &StaticLegalityIndex,
+    dynamic: &DynamicCopperIndex,
     tracks: &[Track],
     vias: &[Via],
 ) -> Result<IntShapes<i64>, PourError> {
@@ -127,9 +129,23 @@ pub(crate) fn legal_via_region_for_area(
     // 2. Collect obstacle halos for tracks, vias, and pads intersecting the expanded area bbox.
     let mut obstacles: Vec<IntContour<i64>> = Vec::new();
 
-    for track in tracks {
+    let track_query_expand = circumscribed_radius(
+        dynamic
+            .max_track_half_w()
+            .saturating_add(legality.max_board_clr())
+            .saturating_add(via_r),
+        CIRCLE_SIDES,
+    )
+    .saturating_add(2);
+    let track_query_bb = area_bb.expand(track_query_expand);
+    let track_query = Rect::new(
+        Point::nm(track_query_bb.min_x, track_query_bb.min_y),
+        Point::nm(track_query_bb.max_x, track_query_bb.max_y),
+    );
+    dynamic.query_all_tracks(track_query, |ti| {
+        let track = &tracks[ti as usize];
         if track.net == net_id {
-            continue;
+            return;
         }
         let req = net_clearances
             .effective_clearance(Some(net_id), Some(track.net))
@@ -149,9 +165,23 @@ pub(crate) fn legal_via_region_for_area(
         if tr_bb.expand(cull_r).intersects(area_bb) {
             obstacles.push(circumscribed_track_halo(track, req));
         }
-    }
+    });
 
-    for via in vias {
+    let via_query_expand = circumscribed_radius(
+        dynamic
+            .max_via_copper_r()
+            .saturating_add(legality.max_board_clr())
+            .saturating_add(via_r),
+        CIRCLE_SIDES,
+    )
+    .saturating_add(2);
+    let via_query_bb = area_bb.expand(via_query_expand);
+    let via_query = Rect::new(
+        Point::nm(via_query_bb.min_x, via_query_bb.min_y),
+        Point::nm(via_query_bb.max_x, via_query_bb.max_y),
+    );
+    dynamic.query_vias(via_query, |vi| {
+        let via = &vias[vi as usize];
         if via.net == net_id {
             let min_drill = drill_r.saturating_add((via.drill.0 + 1) / 2);
             let cull_r = circumscribed_radius(min_drill, CIRCLE_SIDES).saturating_add(1);
@@ -185,7 +215,7 @@ pub(crate) fn legal_via_region_for_area(
                 obstacles.push(circumscribed_via_halo(via, req));
             }
         }
-    }
+    });
 
     // Query `pad_tree` with conservative expansion covering circumscribed pad/drill radii + max clearance.
     let pad_query_expand = circumscribed_radius(
@@ -399,26 +429,30 @@ pub(crate) fn stitch_net_pours(
     let drill_overlap_r = board.rules.via_drill.0.max(1);
     let mut comp_uf = UnionFind::new(analysis.component_count);
     let mut comp_is_live: Vec<bool> = analysis.comp_has_pad.clone();
+    let mut dynamic = DynamicCopperIndex::new(board, tracks, vias);
 
     let mut outcome = StitchOutcome::default();
 
     // Helper: record a newly placed stitching via and merge all components whose islands contain `pt`.
     let place_stitch_via = |pt: Point,
                             vias: &mut Vec<Via>,
+                            dynamic: &mut DynamicCopperIndex,
                             comp_uf: &mut UnionFind,
                             comp_is_live: &mut [bool],
                             outcome: &mut StitchOutcome|
      -> bool {
         if !ctx
             .legality
-            .is_via_legal(board, net_id, pt, tracks, vias, 0)
+            .is_via_legal_indexed(board, net_id, pt, tracks, vias, dynamic, 0)
         {
             return false;
         }
         let Some(via) = make_through_via(board, net_id, pt) else {
             return false;
         };
+        let vi = vias.len();
         vias.push(via);
+        dynamic.push_via(vi, &vias[vi]);
         outcome.placed_vias += 1;
 
         // Merge every component whose island contains `pt` (handles N-layer simultaneously).
@@ -489,6 +523,7 @@ pub(crate) fn stitch_net_pours(
                 &phase_a_area,
                 &ctx.via_substrate,
                 &ctx.legality,
+                &dynamic,
                 tracks,
                 vias,
             )?;
@@ -612,6 +647,7 @@ pub(crate) fn stitch_net_pours(
                     if !place_stitch_via(
                         edges[ei].point,
                         vias,
+                        &mut dynamic,
                         &mut comp_uf,
                         &mut comp_is_live,
                         &mut outcome,
@@ -629,13 +665,14 @@ pub(crate) fn stitch_net_pours(
                             &raw_overlaps[raw_idx].overlap,
                             &ctx.via_substrate,
                             &ctx.legality,
+                            &dynamic,
                             tracks,
                             vias,
                         )?;
                         if let Some((pt, margin)) = max_margin_interior_point(&recomputed)
                             && ctx
                                 .legality
-                                .is_via_legal(board, net_id, pt, tracks, vias, 0)
+                                .is_via_legal_indexed(board, net_id, pt, tracks, vias, &dynamic, 0)
                             && make_through_via(board, net_id, pt).is_some()
                         {
                             edges[ei].point = pt;
@@ -727,13 +764,21 @@ pub(crate) fn stitch_net_pours(
                 &live_opposite,
                 &ctx.via_substrate,
                 &ctx.legality,
+                &dynamic,
                 tracks,
                 vias,
             )?;
             let mut vias_for_island = 0usize;
 
             while let Some((pt, _margin)) = max_margin_interior_point(&candidate_region) {
-                if !place_stitch_via(pt, vias, &mut comp_uf, &mut comp_is_live, &mut outcome) {
+                if !place_stitch_via(
+                    pt,
+                    vias,
+                    &mut dynamic,
+                    &mut comp_uf,
+                    &mut comp_is_live,
+                    &mut outcome,
+                ) {
                     break;
                 }
                 vias_for_island += 1;
@@ -2046,12 +2091,14 @@ mod tests {
         for allow_vip in [false, true] {
             board.rules.allow_via_in_pad = allow_vip;
             let ctx = PourContext::new(&board).unwrap();
+            let dynamic = DynamicCopperIndex::new(&board, &tracks, &vias);
             let scoped = legal_via_region_for_area(
                 &board,
                 gnd,
                 &candidate_area,
                 &ctx.via_substrate,
                 &ctx.legality,
+                &dynamic,
                 &tracks,
                 &vias,
             )
@@ -2073,6 +2120,7 @@ mod tests {
 
         // Empty candidate area short-circuits to empty.
         let ctx = PourContext::new(&board).unwrap();
+        let dynamic = DynamicCopperIndex::new(&board, &tracks, &vias);
         let empty_area: IntShapes<i64> = Vec::new();
         assert!(
             legal_via_region_for_area(
@@ -2081,6 +2129,7 @@ mod tests {
                 &empty_area,
                 &ctx.via_substrate,
                 &ctx.legality,
+                &dynamic,
                 &tracks,
                 &vias,
             )

@@ -7,6 +7,10 @@
 //! `ZoneOutline::island_removal`).
 
 use pcb_core::connectivity::build_net_connectivity;
+pub(crate) use pcb_core::connectivity::{
+    CONTACT_EPS_NM, pad_connectivity_bbox, pad_touches_zone_poly, via_connectivity_bbox,
+    via_touches_zone_poly,
+};
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
     Board, FilledPolygon, FilledZone, FilledZoneKind, IslandRemoval, LayerId, NetId, Nm, Pad,
@@ -32,15 +36,15 @@ pub(crate) struct CandidateZone {
 /// When executing inside a multi-threaded caller Rayon pool, builds [`IndexedFilledPolygon`]s
 /// and runs per-net connectivity analysis in parallel while collecting results in deterministic
 /// candidate/polygon and first-seen `zone_nets` order.
-pub(crate) fn extract_and_prune_dead_copper(
+pub(crate) fn extract_and_prune_dead_copper<S: AsRef<[CandidateZone]>>(
     board: &Board,
     tracks: &[Track],
     vias: &[Via],
-    candidates_by_layer: &[Vec<CandidateZone>],
+    candidates_by_layer: &[S],
 ) -> PourResult {
     let candidates: Vec<&CandidateZone> = candidates_by_layer
         .iter()
-        .flat_map(|layer_cands| layer_cands.iter())
+        .flat_map(|layer_cands| layer_cands.as_ref().iter())
         .collect();
     if candidates.is_empty() {
         return PourResult::default();

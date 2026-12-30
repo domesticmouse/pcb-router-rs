@@ -23,7 +23,7 @@ use crate::PourResult;
 use crate::config::{PourPipelineConfig, resolve_escape_max_radius_nm};
 use crate::connectivity::{NetIslandRef, analyze_net_components};
 use crate::filler::{PourContext, PourState};
-use crate::legality::StaticLegalityIndex;
+use crate::legality::{DynamicCopperIndex, StaticLegalityIndex};
 use crate::pipeline::pour_err_to_route_err;
 use crate::stitch::{make_through_via, stitch_net_pours};
 
@@ -229,6 +229,7 @@ pub(crate) fn recover_tier1_dogbone(
 
     // Track component merges as dog-bones are placed.
     let mut comp_uf = UnionFind::new(analysis.component_count);
+    let mut dynamic = DynamicCopperIndex::new(board, tracks, vias);
 
     // Identify the largest pad-bearing component (preferring most pads, then largest pour area).
     let mut comp_pad_count = vec![0usize; analysis.component_count];
@@ -292,11 +293,13 @@ pub(crate) fn recover_tier1_dogbone(
         // 1. Direct via-in-pad when permitted.
         if board.rules.allow_via_in_pad
             && pad.drill.is_none()
-            && legality.is_via_legal(board, net_id, pad.position, tracks, vias, 0)
+            && legality.is_via_legal_indexed(board, net_id, pad.position, tracks, vias, &dynamic, 0)
             && let Some(hit_comp) = via_hits_other_comp(pad.position, &mut comp_uf)
             && let Some(via) = make_through_via(board, net_id, pad.position)
         {
+            let vi = vias.len();
             vias.push(via);
+            dynamic.push_via(vi, &vias[vi]);
             stats.tier1_vias += 1;
             stats.modified = true;
             comp_uf.union(analysis.pad_comp[pi], hit_comp);
@@ -352,7 +355,7 @@ pub(crate) fn recover_tier1_dogbone(
                                 }
                             }
                             if let Some(hit_comp) = same_layer_hit
-                                && legality.is_track_legal(
+                                && legality.is_track_legal_indexed(
                                     board,
                                     net_id,
                                     pad_layer,
@@ -361,6 +364,7 @@ pub(crate) fn recover_tier1_dogbone(
                                     w,
                                     tracks,
                                     vias,
+                                    &dynamic,
                                 )
                             {
                                 best_stub_only = Some((pad_layer, pt, hit_comp));
@@ -371,8 +375,9 @@ pub(crate) fn recover_tier1_dogbone(
                         if r >= min_via_r
                             && best_via_candidate.is_none()
                             && let Some(hit_comp) = via_hits_other_comp(pt, &mut comp_uf)
-                            && legality.is_via_legal(board, net_id, pt, tracks, vias, 0)
-                            && legality.is_track_legal(
+                            && legality
+                                .is_via_legal_indexed(board, net_id, pt, tracks, vias, &dynamic, 0)
+                            && legality.is_track_legal_indexed(
                                 board,
                                 net_id,
                                 pad_layer,
@@ -381,6 +386,7 @@ pub(crate) fn recover_tier1_dogbone(
                                 w,
                                 tracks,
                                 vias,
+                                &dynamic,
                             )
                         {
                             best_via_candidate = Some((pad_layer, pt, hit_comp));
@@ -398,6 +404,7 @@ pub(crate) fn recover_tier1_dogbone(
             }
 
             if let Some((pad_layer, pt, hit_comp)) = best_stub_only {
+                let ti = tracks.len();
                 tracks.push(Track {
                     net: net_id,
                     layer: pad_layer,
@@ -405,6 +412,7 @@ pub(crate) fn recover_tier1_dogbone(
                     end: pt,
                     width: w,
                 });
+                dynamic.push_track(ti, &tracks[ti]);
                 stats.tier1_tracks += 1;
                 stats.modified = true;
                 comp_uf.union(analysis.pad_comp[pi], hit_comp);
@@ -412,6 +420,7 @@ pub(crate) fn recover_tier1_dogbone(
             } else if let Some((pad_layer, pt, hit_comp)) = best_via_candidate
                 && let Some(via) = make_through_via(board, net_id, pt)
             {
+                let ti = tracks.len();
                 tracks.push(Track {
                     net: net_id,
                     layer: pad_layer,
@@ -419,7 +428,10 @@ pub(crate) fn recover_tier1_dogbone(
                     end: pt,
                     width: w,
                 });
+                dynamic.push_track(ti, &tracks[ti]);
+                let vi = vias.len();
                 vias.push(via);
+                dynamic.push_via(vi, &vias[vi]);
                 stats.tier1_tracks += 1;
                 stats.tier1_vias += 1;
                 stats.modified = true;
@@ -944,7 +956,7 @@ mod tests {
         let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
         let mut state = if board.zones.is_empty() {
             PourState {
-                candidates_by_layer: vec![Vec::new(); board.layers.len()],
+                candidates_by_layer: vec![std::sync::Arc::from([]); board.layers.len()],
                 result: pour.clone(),
             }
         } else {
@@ -985,7 +997,7 @@ mod tests {
         let ctx = PourContext::new(board).map_err(pour_err_to_route_err)?;
         let mut state = if board.zones.is_empty() {
             PourState {
-                candidates_by_layer: vec![Vec::new(); board.layers.len()],
+                candidates_by_layer: vec![std::sync::Arc::from([]); board.layers.len()],
                 result: pour.clone(),
             }
         } else {
@@ -3982,7 +3994,7 @@ mod tests {
             blk_sig_via.clone(),
         ];
         let mut state = PourState {
-            candidates_by_layer: vec![Vec::new(); board.layers.len()],
+            candidates_by_layer: vec![std::sync::Arc::from([]); board.layers.len()],
             result: PourResult::default(),
         };
         let mut stats = RecoveryStats::default();
