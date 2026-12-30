@@ -3,6 +3,7 @@
 use std::ops::ControlFlow;
 
 use crate::ids::NetId;
+use crate::router::RouteError;
 use crate::solution::{FilledZone, Track, Via};
 
 /// High-level execution stage emitted during a routing or pour-pipeline run.
@@ -94,6 +95,70 @@ pub trait RouteObserver {
     fn is_cancelled(&self) -> bool {
         false
     }
+}
+
+/// Return `Err(RouteError::Cancelled)` when `observer` has requested cooperative cancellation.
+#[inline]
+pub fn check_cancelled(observer: &Option<&mut (dyn RouteObserver + '_)>) -> Result<(), RouteError> {
+    if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Return `true` when `observer` is present and wants incremental [`RouteEvent`]s constructed.
+#[inline]
+pub fn wants_events(observer: &Option<&mut (dyn RouteObserver + '_)>) -> bool {
+    observer.as_deref().is_some_and(RouteObserver::wants_events)
+}
+
+/// Deliver `event` to `observer` when present, translating [`ControlFlow::Break`] into
+/// [`RouteError::Cancelled`].
+#[inline]
+pub fn emit_event(
+    observer: &mut Option<&mut (dyn RouteObserver + '_)>,
+    event: RouteEvent,
+) -> Result<(), RouteError> {
+    if let Some(obs) = observer.as_deref_mut()
+        && obs.on_event(event).is_break()
+    {
+        return Err(RouteError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Exact multiset key for diffing emitted [`Track`] copper across incremental observer updates.
+pub type TrackMultiKey = (u32, u8, i64, i64, i64, i64, i64);
+
+/// Exact multiset key for diffing emitted [`Via`] copper across incremental observer updates.
+pub type ViaMultiKey = (u32, i64, i64, i64, i64, u8, u8);
+
+/// Build the exact [`TrackMultiKey`] identifying `track` for multiset locked-copper diffing.
+#[inline]
+pub const fn track_multi_key(track: &Track) -> TrackMultiKey {
+    (
+        track.net.0,
+        track.layer.0,
+        track.start.x.0,
+        track.start.y.0,
+        track.end.x.0,
+        track.end.y.0,
+        track.width.0,
+    )
+}
+
+/// Build the exact [`ViaMultiKey`] identifying `via` for multiset locked-copper diffing.
+#[inline]
+pub const fn via_multi_key(via: &Via) -> ViaMultiKey {
+    (
+        via.net.0,
+        via.position.x.0,
+        via.position.y.0,
+        via.diameter.0,
+        via.drill.0,
+        via.start_layer.0,
+        via.end_layer.0,
+    )
 }
 
 #[cfg(test)]
@@ -251,5 +316,90 @@ mod tests {
         );
         assert!(obs.is_cancelled());
         assert_eq!(obs.events.len(), 2);
+    }
+
+    #[test]
+    fn observer_helpers_cover_none_silent_and_cancellation() {
+        let mut none_obs: Option<&mut (dyn RouteObserver + '_)> = None;
+        assert!(check_cancelled(&none_obs).is_ok());
+        assert!(!wants_events(&none_obs));
+        assert!(
+            emit_event(
+                &mut none_obs,
+                RouteEvent::PhaseStarted {
+                    phase: RoutePhase::SignalRouting,
+                },
+            )
+            .is_ok()
+        );
+
+        struct SilentObserver {
+            cancelled: bool,
+        }
+        impl RouteObserver for SilentObserver {
+            fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
+                ControlFlow::Continue(())
+            }
+            fn wants_events(&self) -> bool {
+                false
+            }
+            fn is_cancelled(&self) -> bool {
+                self.cancelled
+            }
+        }
+
+        let mut silent = SilentObserver { cancelled: false };
+        {
+            let obs: Option<&mut (dyn RouteObserver + '_)> = Some(&mut silent);
+            assert!(!wants_events(&obs));
+            assert!(check_cancelled(&obs).is_ok());
+        }
+        silent.cancelled = true;
+        {
+            let obs: Option<&mut (dyn RouteObserver + '_)> = Some(&mut silent);
+            assert_eq!(check_cancelled(&obs), Err(RouteError::Cancelled));
+        }
+
+        let mut canceling = TestObserver::new(1);
+        {
+            let mut obs: Option<&mut (dyn RouteObserver + '_)> = Some(&mut canceling);
+            assert!(wants_events(&obs));
+            assert!(check_cancelled(&obs).is_ok());
+            assert_eq!(
+                emit_event(
+                    &mut obs,
+                    RouteEvent::PhaseStarted {
+                        phase: RoutePhase::PostOpt,
+                    },
+                ),
+                Err(RouteError::Cancelled)
+            );
+            assert_eq!(check_cancelled(&obs), Err(RouteError::Cancelled));
+        }
+        assert_eq!(canceling.events.len(), 1);
+    }
+
+    #[test]
+    fn track_and_via_multi_keys_distinguish_all_fields() {
+        let track = Track {
+            net: NetId(3),
+            layer: LayerId(1),
+            start: Point::nm(10, 20),
+            end: Point::nm(30, 40),
+            width: Nm(250_000),
+        };
+        let expected_track: TrackMultiKey = (3, 1, 10, 20, 30, 40, 250_000);
+        assert_eq!(track_multi_key(&track), expected_track);
+
+        let via = Via {
+            net: NetId(4),
+            position: Point::nm(100, 200),
+            diameter: Nm(600_000),
+            drill: Nm(300_000),
+            start_layer: LayerId(0),
+            end_layer: LayerId(3),
+        };
+        let expected_via: ViaMultiKey = (4, 100, 200, 600_000, 300_000, 0, 3);
+        assert_eq!(via_multi_key(&via), expected_via);
     }
 }

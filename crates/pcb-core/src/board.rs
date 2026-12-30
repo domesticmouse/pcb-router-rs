@@ -158,7 +158,8 @@ impl PadShape {
 
     /// Rotated axis-aligned bounding rectangle centered on `pos` for CCW `rotation_mdeg`.
     pub fn rotated_bbox(&self, pos: Point, rotation_mdeg: i32) -> Rect {
-        if rotation_mdeg % 360_000 == 0 {
+        let norm = rotation_mdeg.rem_euclid(360_000);
+        if norm == 0 || norm == 180_000 {
             return self.bbox(pos);
         }
         match *self {
@@ -166,7 +167,10 @@ impl PadShape {
             Self::Rect { width, height }
             | Self::Oval { width, height }
             | Self::RoundRect { width, height, .. } => {
-                let rad = (rotation_mdeg as f64 / 1000.0).to_radians();
+                if norm == 90_000 || norm == 270_000 {
+                    return Rect::from_center_size(pos, height, width);
+                }
+                let rad = (norm as f64 / 1000.0).to_radians();
                 let c = rad.cos().abs();
                 let s = rad.sin().abs();
                 let w = width.0 as f64;
@@ -2814,10 +2818,19 @@ mod tests {
             rect_shape.bbox(center),
             Rect::from_mm(8.0, 19.0, 12.0, 21.0)
         );
-        // 90 deg rotation swaps width and height.
+        // 90 deg and 270 deg rotations swap width and height exactly.
         assert_eq!(
             rect_shape.rotated_bbox(center, 90_000),
             Rect::from_mm(9.0, 18.0, 11.0, 22.0)
+        );
+        assert_eq!(
+            rect_shape.rotated_bbox(center, 270_000),
+            Rect::from_mm(9.0, 18.0, 11.0, 22.0)
+        );
+        // 180 deg rotation preserves exact unrotated bbox without cos/sin rounding noise.
+        assert_eq!(
+            rect_shape.rotated_bbox(center, 180_000),
+            rect_shape.bbox(center)
         );
         // 30 deg rotation: w*cos(30) + h*sin(30) = 4*0.8660254 + 2*0.5 = 4.4641016mm,
         // w*sin(30) + h*cos(30) = 4*0.5 + 2*0.8660254 = 3.7320508mm.
