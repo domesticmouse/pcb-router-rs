@@ -2818,10 +2818,19 @@ mod tests {
             rect_shape.bbox(center),
             Rect::from_mm(8.0, 19.0, 12.0, 21.0)
         );
-        // 90 deg rotation swaps width and height.
+        // 90 deg and 270 deg rotations swap width and height exactly.
         assert_eq!(
             rect_shape.rotated_bbox(center, 90_000),
             Rect::from_mm(9.0, 18.0, 11.0, 22.0)
+        );
+        assert_eq!(
+            rect_shape.rotated_bbox(center, 270_000),
+            Rect::from_mm(9.0, 18.0, 11.0, 22.0)
+        );
+        // 180 deg rotation preserves exact unrotated bbox without cos/sin rounding noise.
+        assert_eq!(
+            rect_shape.rotated_bbox(center, 180_000),
+            rect_shape.bbox(center)
         );
         // 30 deg rotation: w*cos(30) + h*sin(30) = 4*0.8660254 + 2*0.5 = 4.4641016mm,
         // w*sin(30) + h*cos(30) = 4*0.5 + 2*0.8660254 = 3.7320508mm.

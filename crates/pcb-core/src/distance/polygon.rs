@@ -34,6 +34,13 @@ pub(super) fn expand_rect_by_nm(rect: Rect, max_dist_nm: f64) -> Rect {
     }
 }
 
+/// Prefer driving dual-BVH edge queries from the left-hand polygon when it has no more
+/// boundary edges than the right-hand polygon.
+#[inline]
+pub(super) fn prefer_lhs_driver(lhs_edges: usize, rhs_edges: usize) -> bool {
+    lhs_edges <= rhs_edges
+}
+
 /// Strictly inset `rect` by `floor(margin_nm.max(0.0)) + 1` nm, returning `None` when
 /// `margin_nm` is non-finite, exceeds [`MAX_SAFE_EXPAND_NM`], overflows, or inverts `rect`.
 #[inline]
@@ -907,7 +914,7 @@ fn indexed_to_indexed_closest_within_impl<A: IndexedPolygonLike, B: IndexedPolyg
     };
 
     let mut best: Option<(ClosestPoints, usize, usize, usize, usize)> = None;
-    let a_drives = a.total_edge_count() <= b.total_edge_count();
+    let a_drives = prefer_lhs_driver(a.total_edge_count(), b.total_edge_count());
 
     let mut consider =
         |ra: usize, ia: usize, ea: Segment, rb: usize, ib: usize, eb: Segment| -> ControlFlow<()> {
@@ -968,7 +975,7 @@ fn indexed_within_distance_impl<A: IndexedPolygonLike, B: IndexedPolygonLike>(
         min: Point::new(a_exp.min.x.max(b_exp.min.x), a_exp.min.y.max(b_exp.min.y)),
         max: Point::new(a_exp.max.x.min(b_exp.max.x), a_exp.max.y.min(b_exp.max.y)),
     };
-    if a.total_edge_count() <= b.total_edge_count() {
+    if prefer_lhs_driver(a.total_edge_count(), b.total_edge_count()) {
         a.query_edges_while(overlap, |es| {
             let q = expand_rect_by_nm(es.bbox(), max_dist_nm);
             b.query_edges_while(q, |el| {
@@ -1345,5 +1352,79 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn inset_rect_strict_nm_checks_axis_collapse_and_inversion() {
+        // Exact X collapse (min_x == max_x) is still valid; 1 nm further inverts X only -> None.
+        let wide = Rect::new(Point::nm(0, 0), Point::nm(10, 20));
+        assert_eq!(
+            inset_rect_strict_nm(wide, 4.0),
+            Some(Rect::new(Point::nm(5, 5), Point::nm(5, 15)))
+        );
+        assert_eq!(inset_rect_strict_nm(wide, 5.0), None);
+
+        // Exact Y collapse (min_y == max_y) is still valid; 1 nm further inverts Y only -> None.
+        let tall = Rect::new(Point::nm(0, 0), Point::nm(20, 10));
+        assert_eq!(
+            inset_rect_strict_nm(tall, 4.0),
+            Some(Rect::new(Point::nm(5, 5), Point::nm(15, 5)))
+        );
+        assert_eq!(inset_rect_strict_nm(tall, 5.0), None);
+
+        // Overflowing min_x + inset_nm returns None cleanly.
+        let near_max = Rect::new(Point::nm(i64::MAX - 2, 0), Point::nm(i64::MAX, 10));
+        assert_eq!(inset_rect_strict_nm(near_max, 5.0), None);
+    }
+
+    #[test]
+    fn indexed_polygon_like_trait_methods_and_driver_heuristic() {
+        assert!(prefer_lhs_driver(4, 10));
+        assert!(prefer_lhs_driver(4, 4));
+        assert!(!prefer_lhs_driver(10, 4));
+
+        // Degenerate (< 3 vertices) polygon inside keepout must return None via is_valid() == false.
+        let rect_ko = Keepout {
+            name: String::new(),
+            rect: Rect::from_mm(0.0, 0.0, 10.0, 10.0),
+            polygon: None,
+            layers: crate::board::LayerSet::All,
+            restrictions: crate::board::KeepoutRestrictions::ALL,
+        };
+        let degen_outer = Polygon::new(vec![Point::mm(2.0, 2.0), Point::mm(8.0, 8.0)]);
+        let ipoly_degen = IndexedPolygon::new(&degen_outer);
+        assert!(!IndexedPolygonLike::is_valid(&ipoly_degen));
+        assert_eq!(
+            indexed_polygon_overlaps_keepout_nm(&ipoly_degen, &rect_ko, 0.0),
+            None
+        );
+
+        let hole_a = Polygon::from_rect(Rect::from_mm(2.0, 2.0, 3.0, 3.0));
+        let hole_b = Polygon::from_rect(Rect::from_mm(6.0, 6.0, 7.0, 7.0));
+        let degen_fp = FilledPolygon::new(degen_outer, vec![hole_a.clone()]);
+        let ifp_degen = IndexedFilledPolygon::new(&degen_fp);
+        assert!(!IndexedPolygonLike::is_valid(&ifp_degen));
+        assert_eq!(
+            indexed_filled_polygon_overlaps_keepout_nm(&ifp_degen, &rect_ko, 0.0),
+            None
+        );
+
+        // Valid polygons report exact edge and ring counts.
+        let outer = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let ipoly = IndexedPolygon::new(&outer);
+        assert!(IndexedPolygonLike::is_valid(&ipoly));
+        assert_eq!(IndexedPolygonLike::total_edge_count(&ipoly), 4);
+        assert_eq!(IndexedPolygonLike::ring_count(&ipoly), 1);
+
+        let fp_one_hole = FilledPolygon::new(outer.clone(), vec![hole_a.clone()]);
+        let ifp_one = IndexedFilledPolygon::new(&fp_one_hole);
+        assert_eq!(IndexedPolygonLike::total_edge_count(&ifp_one), 8);
+        assert_eq!(IndexedPolygonLike::ring_count(&ifp_one), 2);
+
+        let fp_two_holes = FilledPolygon::new(outer, vec![hole_a, hole_b]);
+        let ifp_two = IndexedFilledPolygon::new(&fp_two_holes);
+        assert!(IndexedPolygonLike::is_valid(&ifp_two));
+        assert_eq!(IndexedPolygonLike::total_edge_count(&ifp_two), 12);
+        assert_eq!(IndexedPolygonLike::ring_count(&ifp_two), 3);
     }
 }

@@ -29,8 +29,12 @@ impl UnionFind {
     /// Find the canonical root of `x`, applying iterative path halving.
     #[inline]
     pub fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            let grand = self.parent[self.parent[x]];
+        for _ in 0..self.parent.len() {
+            let p = self.parent[x];
+            if p == x {
+                return x;
+            }
+            let grand = self.parent[p];
             self.parent[x] = grand;
             x = grand;
         }

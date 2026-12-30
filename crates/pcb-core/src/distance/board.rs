@@ -8,7 +8,7 @@ use crate::units::Nm;
 use super::polygon::{
     IndexedPolygonLike, expand_rect_by_nm, inset_rect_strict_nm,
     point_to_indexed_polygon_boundary_closest_nm, point_to_polygon_boundary_closest_nm,
-    point_to_polygon_boundary_distance_nm,
+    point_to_polygon_boundary_distance_nm, prefer_lhs_driver,
 };
 use super::segment::{
     point_to_rect_closest_nm, point_to_rect_distance_nm, segment_to_segment_closest_nm,
@@ -433,10 +433,11 @@ pub fn segment_to_indexed_board_margin_closest_nm(
             let cp = segment_to_segment_closest_nm(seg, edge);
             let better = match best_edge_key {
                 None => cp.distance_nm < best.margin_nm,
-                Some(cur_key) => {
-                    cp.distance_nm < best.margin_nm
-                        || (cp.distance_nm == best.margin_nm && (bpoly_idx, edge_idx) < cur_key)
-                }
+                Some(cur_key) => cp
+                    .distance_nm
+                    .total_cmp(&best.margin_nm)
+                    .then_with(|| (bpoly_idx, edge_idx).cmp(&cur_key))
+                    .is_lt(),
             };
             if better {
                 best = SignedMargin {
@@ -499,6 +500,22 @@ fn collect_outside_inner_vertex_indices(
 #[inline]
 fn board_inner_rect(outline: Rect, margin_nm: f64) -> Option<Rect> {
     inset_rect_strict_nm(outline, margin_nm)
+}
+
+#[inline]
+fn push_edge_endpoints(
+    out: &mut Vec<(usize, usize)>,
+    ring_idx: usize,
+    edge_idx: usize,
+    ring_len: usize,
+) {
+    out.push((ring_idx, edge_idx));
+    let next = if edge_idx + 1 == ring_len {
+        0
+    } else {
+        edge_idx + 1
+    };
+    out.push((ring_idx, next));
 }
 
 /// Monomorphized Jordan-complete **Signed Board Margin** kernel shared by [`IndexedPolygon`]
@@ -652,7 +669,7 @@ fn indexed_to_board_margin_closest_within_impl<P: IndexedPolygonLike>(
                 poly_exp.max.y.min(b_exp.max.y),
             ),
         };
-        if poly_edge_count <= bpoly.polygon().vertices.len() {
+        if prefer_lhs_driver(poly_edge_count, bpoly.polygon().vertices.len()) {
             let _ = ipoly.query_ring_edges_while(overlap, |ring_idx, pe_idx, pe| {
                 let q = expand_rect_by_nm(pe.bbox(), search_dist);
                 let _ = bpoly.query_edge_indices_while(q, |be_idx, be| {
@@ -723,9 +740,7 @@ fn indexed_to_board_margin_closest_within_impl<P: IndexedPolygonLike>(
         let mut cand_verts = rect_cand_verts;
         for h in &edge_hits {
             let n = ipoly.ring(h.ring_idx).polygon().vertices.len();
-            cand_verts.push((h.ring_idx, h.pe_idx));
-            let next = if h.pe_idx + 1 == n { 0 } else { h.pe_idx + 1 };
-            cand_verts.push((h.ring_idx, next));
+            push_edge_endpoints(&mut cand_verts, h.ring_idx, h.pe_idx, n);
         }
         cand_verts.sort_unstable();
         cand_verts.dedup();
@@ -962,5 +977,137 @@ mod tests {
         )
         .expect("hole boundary is 1.0 mm from cutout");
         assert!((margin.margin_nm - 1_000_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn polygon_to_board_margin_nm_finds_interior_edge_approach_to_cutout() {
+        // Square polygon [2, 2]..[18, 18] has all 4 vertices >= 2 mm from the outer board and
+        // far from the thin centered cutout [9, 1.5]..[11, 1.8] below its bottom edge; wait:
+        // place the cutout at [9, 1.5]..[11, 1.8] so its top edge y = 1.8 is only 0.2 mm from
+        // the interior of the polygon's bottom edge y = 2.0, while every polygon vertex is
+        // >= 2.0 mm away from all board edges and cutouts.
+        let mut builder = BoardBuilder::new("cutout_edge", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        builder.add_cutout(Polygon::from_rect(Rect::from_mm(9.0, 1.5, 11.0, 1.8)));
+        let board = builder.build();
+        let poly = Polygon::from_rect(Rect::from_mm(2.0, 2.0, 18.0, 18.0));
+
+        let m = polygon_to_board_margin_nm(&poly, &board);
+        assert!((m - 200_000.0).abs() < 1e-6, "got {m}");
+        let mc = polygon_to_board_margin_closest_nm(&poly, &board);
+        assert!(
+            (mc.margin_nm - 200_000.0).abs() < 1e-6,
+            "got {}",
+            mc.margin_nm
+        );
+    }
+
+    #[test]
+    fn segment_to_indexed_board_margin_covers_single_boundary_kinds_and_edge_ties() {
+        // 1. Rectangular outline + single cutout (`outline_indexed: None`, `cutouts_indexed` non-empty).
+        let mut b1 = BoardBuilder::new("rect_cutout", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        b1.add_cutout(Polygon::from_rect(Rect::from_mm(9.0, 11.0, 11.0, 13.0)));
+        let board1 = b1.build();
+        let cutouts1: Vec<IndexedPolygon<'_>> =
+            board1.cutouts.iter().map(IndexedPolygon::new).collect();
+        let seg1 = Segment::new(Point::mm(4.0, 10.0), Point::mm(16.0, 10.0));
+        assert_eq!(
+            segment_to_indexed_board_margin_closest_nm(seg1, &board1, None, &cutouts1),
+            segment_to_board_margin_closest_nm(seg1, &board1)
+        );
+        assert!(
+            (segment_to_indexed_board_margin_closest_nm(seg1, &board1, None, &cutouts1).margin_nm
+                - 1_000_000.0)
+                .abs()
+                < 1e-6
+        );
+
+        // 2. Non-rectangular outline + no cutouts (`outline_indexed: Some`, `cutouts_indexed` empty).
+        let outline_poly = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 20.0),
+            Point::mm(10.0, 11.0), // inward V-notch at (10, 11)
+            Point::mm(0.0, 20.0),
+        ]);
+        let board2 = BoardBuilder::new("notch", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .outline_polygon(outline_poly)
+            .build();
+        let oi2 = board2.outline_polygon.as_ref().map(IndexedPolygon::new);
+        assert_eq!(
+            segment_to_indexed_board_margin_closest_nm(seg1, &board2, oi2.as_ref(), &[]),
+            segment_to_board_margin_closest_nm(seg1, &board2)
+        );
+
+        // 3. Two cutouts at decreasing distances (2 mm then 1 mm) + symmetric 1 mm tie:
+        //    verifies strict improvement after `Some(cur_key)` and lowest `(bpoly_idx, edge_idx)` tie-breaking.
+        let mut b3 = BoardBuilder::new("multi_cutout", Rect::from_mm(0.0, 0.0, 30.0, 30.0));
+        b3.add_cutout(Polygon::from_rect(Rect::from_mm(14.0, 17.0, 16.0, 19.0))); // 2 mm above y=15
+        b3.add_cutout(Polygon::from_rect(Rect::from_mm(14.0, 16.0, 16.0, 16.5))); // 1 mm above y=15
+        b3.add_cutout(Polygon::from_rect(Rect::from_mm(14.0, 13.5, 16.0, 14.0))); // 1 mm below y=15 (tie with cutout 1)
+        let board3 = b3.build();
+        let cutouts3: Vec<IndexedPolygon<'_>> =
+            board3.cutouts.iter().map(IndexedPolygon::new).collect();
+        let seg3 = Segment::new(Point::mm(5.0, 15.0), Point::mm(25.0, 15.0));
+        let got3 = segment_to_indexed_board_margin_closest_nm(seg3, &board3, None, &cutouts3);
+        let expected3 = segment_to_board_margin_closest_nm(seg3, &board3);
+        assert_eq!(got3, expected3);
+        assert!((got3.margin_nm - 1_000_000.0).abs() < 1e-6);
+
+        // 4. Endpoint tied with interior edge: endpoint witness must win (strict `<` when `best_edge_key` is `None`).
+        let mut b4 = BoardBuilder::new("endpoint_tie", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        b4.add_cutout(Polygon::from_rect(Rect::from_mm(9.0, 12.0, 11.0, 14.0))); // 2 mm from seg y=10
+        let board4 = b4.build();
+        let cutouts4: Vec<IndexedPolygon<'_>> =
+            board4.cutouts.iter().map(IndexedPolygon::new).collect();
+        let seg4 = Segment::new(Point::mm(2.0, 10.0), Point::mm(18.0, 10.0)); // start at x=2 -> 2 mm from left wall
+        let got4 = segment_to_indexed_board_margin_closest_nm(seg4, &board4, None, &cutouts4);
+        assert_eq!(got4, segment_to_board_margin_closest_nm(seg4, &board4));
+        assert_eq!(got4.feature_point, Point::mm(2.0, 10.0));
+    }
+
+    #[test]
+    fn indexed_rect_fast_path_preserves_lowest_vertex_tie_break_and_push_edge_endpoints() {
+        // Build a 68-vertex (>= 64 so BVH is active) rectangular polygon with multiple vertices
+        // tied at exact 1.0 mm margin from the left board edge (x = 1.0 mm).
+        let mut verts = Vec::with_capacity(68);
+        for i in 0..17 {
+            verts.push(Point::mm(1.0 + i as f64, 2.0));
+        }
+        for i in 0..17 {
+            verts.push(Point::mm(18.0, 2.0 + i as f64));
+        }
+        for i in 0..17 {
+            verts.push(Point::mm(18.0 - i as f64, 18.0));
+        }
+        for i in 0..17 {
+            verts.push(Point::mm(1.0, 18.0 - i as f64));
+        }
+        let poly = Polygon::new(verts);
+        let ipoly = IndexedPolygon::new(&poly);
+        assert!(ipoly.is_indexed());
+
+        let board = BoardBuilder::new("rect_tie", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+        let indexed = indexed_polygon_to_board_margin_closest_within_nm(
+            &ipoly,
+            &board,
+            None,
+            &[],
+            2_000_000.0,
+        )
+        .expect("margin 1.0 mm <= 2.0 mm");
+        let unindexed = polygon_to_board_margin_closest_nm(&poly, &board);
+        assert_eq!(indexed, unindexed);
+        assert_eq!(indexed.feature_point, Point::mm(1.0, 2.0));
+
+        // Direct check on `push_edge_endpoints` for non-wrap and wrap-around indices.
+        let mut out = Vec::new();
+        push_edge_endpoints(&mut out, 0, 0, 4);
+        assert_eq!(out, vec![(0, 0), (0, 1)]);
+        out.clear();
+        push_edge_endpoints(&mut out, 1, 2, 4);
+        assert_eq!(out, vec![(1, 2), (1, 3)]);
+        out.clear();
+        push_edge_endpoints(&mut out, 1, 3, 4);
+        assert_eq!(out, vec![(1, 3), (1, 0)]);
     }
 }
