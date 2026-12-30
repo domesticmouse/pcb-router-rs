@@ -42,6 +42,8 @@ fn fallback_event_meta(index: usize) -> EventMeta {
         phase: RoutePhase::SignalRouting,
         iteration: None,
         net: None,
+        conflicting_nets: None,
+        unrouted_nets: None,
         kind: EventKind::PhaseStarted,
     }
 }
