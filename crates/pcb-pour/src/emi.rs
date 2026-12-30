@@ -943,8 +943,14 @@ fn build_fence_loops(
         }
     } else {
         let shrunk = Rect {
-            min: Point::nm(board.outline.min.x.0 + inset, board.outline.min.y.0 + inset),
-            max: Point::nm(board.outline.max.x.0 - inset, board.outline.max.y.0 - inset),
+            min: Point::nm(
+                board.outline.min.x.0.saturating_add(inset),
+                board.outline.min.y.0.saturating_add(inset),
+            ),
+            max: Point::nm(
+                board.outline.max.x.0.saturating_sub(inset),
+                board.outline.max.y.0.saturating_sub(inset),
+            ),
         };
         match rect_to_ccw_contour(shrunk) {
             Some(c) => vec![vec![c]],
@@ -3167,5 +3173,20 @@ mod tests {
             vias_half.iter().all(|v| v.position.x.0 <= 10_000_000),
             "fence must not place vias where only 1 layer has pour coverage"
         );
+    }
+
+    #[test]
+    fn build_fence_loops_handles_extreme_perimeter_offset_without_overflow() {
+        let mut b = Board::builder("fence_overflow", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let _ = b.add_net("GND");
+        let board = b.build();
+
+        let emi_cfg = EmiStitchingConfig::default();
+        let fence_cfg = ViaFenceConfig {
+            perimeter_offset_nm: Some(i64::MAX),
+            ..ViaFenceConfig::default()
+        };
+        let loops = build_fence_loops(&board, &emi_cfg, &fence_cfg).expect("no overflow");
+        assert!(loops.is_empty());
     }
 }

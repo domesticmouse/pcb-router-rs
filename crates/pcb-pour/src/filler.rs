@@ -13,14 +13,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::connectivity::{CandidateZone, extract_and_prune_dead_copper};
 use crate::geom::{
-    IntBbox, board_substrate_inset, board_substrate_inset_by, circumscribed_circle,
+    IntBbox, board_substrate_inset, board_substrate_inset_by, ceil_half_i64, circumscribed_circle,
     circumscribed_pad_halo, circumscribed_track_halo, circumscribed_via_halo, difference_shapes,
     difference_with_contours, int_shapes_to_filled_polygons, intersect_shapes,
     morphological_opening, offset_shapes_outward_conservative, polygon_to_ccw_contour,
-    rect_to_ccw_contour, thermal_spokes_for_pad, union_contours, union_shapes_and_contours,
+    rect_to_ccw_contour, thermal_spokes_for_pad, union_contours, union_shapes,
     validate_board_coordinates,
 };
-use crate::legality::{NetClearanceLookup, StaticLegalityIndex};
+use crate::legality::{LEGAL_SAFETY_EPS_NM, NetClearanceLookup, StaticLegalityIndex};
 use crate::{DeadCopperIsland, PourError, PourResult, par_try_map};
 
 /// Fill all declared **Zone Outlines** (`board.zones`) against the board's substrate,
@@ -245,8 +245,14 @@ impl PourContext {
 
         let legal_substrate = board_substrate_inset(board)?;
         let copper_d = board.rules.via_diameter.max(board.rules.via_drill).0;
-        let via_r = (copper_d + 1) / 2;
-        let edge_margin = board.rules.edge_clearance.0.max(0).saturating_add(via_r);
+        let via_r = ceil_half_i64(copper_d);
+        let edge_margin = board
+            .rules
+            .edge_clearance
+            .0
+            .max(0)
+            .saturating_add(via_r)
+            .saturating_add(LEGAL_SAFETY_EPS_NM.ceil() as i64);
         let via_substrate = board_substrate_inset_by(board, edge_margin)?;
         let legality = StaticLegalityIndex::new(board);
 
@@ -746,14 +752,19 @@ fn fill_layer_zones(
             continue;
         }
 
-        // Cut thermal-relief air-gap voids for same-net Thermal pads.
+        // Cut thermal-relief air-gap voids for same-net Thermal pads (using `pad.shape ∪ drill`
+        // when flashed THT).
         let mut main_pour = if thermal_pads.is_empty() {
             legal_region.clone()
         } else {
-            let thermal_voids: Vec<IntContour<i64>> = thermal_pads
-                .iter()
-                .map(|pad| circumscribed_pad_halo(pad, group.thermal_gap.0))
-                .collect();
+            let mut thermal_voids: Vec<IntContour<i64>> = Vec::with_capacity(thermal_pads.len());
+            for pad in &thermal_pads {
+                thermal_voids.push(circumscribed_pad_halo(pad, group.thermal_gap.0));
+                if let Some(drill) = pad.drill {
+                    let r = ceil_half_i64(drill.0).saturating_add(group.thermal_gap.0.max(0));
+                    thermal_voids.push(circumscribed_circle(pad.position, r));
+                }
+            }
             difference_with_contours(&legal_region, &thermal_voids)
         };
 
@@ -801,7 +812,7 @@ fn fill_layer_zones(
                 }
             }
 
-            let mut valid_spoke_contours: Vec<IntContour<i64>> = Vec::new();
+            let mut valid_spoke_shapes: IntShapes<i64> = Vec::new();
             if !pad_box_contours.is_empty() {
                 let pad_window = union_contours(&pad_box_contours);
                 let local_legal = intersect_shapes(&legal_region, &pad_window);
@@ -843,8 +854,16 @@ fn fill_layer_zones(
                                 continue;
                             };
                             let single: IntShapes<i64> = vec![piece];
-                            let core = pad_core
-                                .get_or_insert_with(|| vec![vec![circumscribed_pad_halo(pad, 0)]]);
+                            let core = pad_core.get_or_insert_with(|| {
+                                if let Some(drill) = pad.drill {
+                                    union_contours(&[
+                                        circumscribed_pad_halo(pad, 0),
+                                        circumscribed_circle(pad.position, ceil_half_i64(drill.0)),
+                                    ])
+                                } else {
+                                    vec![vec![circumscribed_pad_halo(pad, 0)]]
+                                }
+                            });
                             if intersect_shapes(&single, core).is_empty() {
                                 continue;
                             }
@@ -857,20 +876,17 @@ fn fill_layer_zones(
                             if nearby_pour.is_empty() {
                                 continue;
                             }
-                            if !intersect_shapes(&single, &nearby_pour).is_empty()
-                                && let Some(outer) =
-                                    single.into_iter().next().and_then(|s| s.into_iter().next())
-                            {
-                                valid_spoke_contours.push(outer);
+                            if !intersect_shapes(&single, &nearby_pour).is_empty() {
+                                valid_spoke_shapes.extend(single);
                             }
                         }
                     }
                 }
             }
-            if valid_spoke_contours.is_empty() {
+            if valid_spoke_shapes.is_empty() {
                 main_pour
             } else {
-                union_shapes_and_contours(&main_pour, &valid_spoke_contours)
+                union_shapes(&main_pour, &valid_spoke_shapes)
             }
         };
 
@@ -1550,5 +1566,276 @@ mod tests {
             assert_eq!(parallel_res.0, state0.result);
             assert_eq!(parallel_res.1, state2.result);
         }
+    }
+
+    #[test]
+    fn thermal_spoke_preserves_enclosed_interior_holes() {
+        let (mut board, gnd, sig) = base_board();
+        board.rules.clearance = Nm(150_000);
+        board.rules.min_clearance = Some(Nm(150_000));
+        board.rules.edge_clearance = Nm(300_000);
+        for net in &mut board.nets {
+            net.clearance = Some(Nm(150_000));
+        }
+
+        // Two GND pads: P1 uses wide Thermal Relief spokes; P2 anchors the main pour.
+        board.pads.push(Pad {
+            id: PadId(0),
+            name: "G1".into(),
+            position: Point::mm(8.0, 10.0),
+            shape: PadShape::Rect {
+                width: Nm(2_000_000),
+                height: Nm(2_000_000),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::Thermal),
+        });
+        board.pads.push(Pad {
+            id: PadId(1),
+            name: "G2".into(),
+            position: Point::mm(17.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::Solid),
+        });
+
+        // Block -X, +Y, and -Y spokes with copper-pour Keepouts so ONLY the wide +X spoke
+        // bridges G1 into the surrounding pour.
+        for (name, rect) in [
+            ("blk_nx", Rect::from_mm(4.0, 7.5, 7.0, 12.5)),
+            ("blk_py", Rect::from_mm(5.5, 11.0, 10.5, 14.0)),
+            ("blk_ny", Rect::from_mm(5.5, 6.0, 10.5, 9.0)),
+        ] {
+            board.keepouts.push(pcb_core::Keepout {
+                name: name.into(),
+                rect,
+                polygon: None,
+                layers: LayerSet::Single(LayerId::TOP),
+                restrictions: pcb_core::KeepoutRestrictions {
+                    tracks: false,
+                    vias: false,
+                    copper_pours: true,
+                },
+            });
+        }
+
+        // Small copper-pour Keepout strictly inside the wide +X spoke [8.0..12.6, 8.0..12.0].
+        let inner_ko_center = Point::mm(10.0, 9.2);
+        board.keepouts.push(pcb_core::Keepout {
+            name: "spoke_hole_ko".into(),
+            rect: Rect::from_mm(9.8, 9.0, 10.2, 9.4),
+            polygon: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+
+        // DRC-legal foreign SIG via (0.6 mm diam / 0.3 mm drill) strictly inside the same wide
+        // +X spoke at (10.0, 10.6): clearance to G1 right edge (x = 9.0) is 1.0 - 0.3 = 0.7 mm
+        // (> 0.15 mm), and its Anti-Pad (r = 0.45 mm) lies completely inside the 4.0 mm wide spoke.
+        let foreign_via = Via {
+            net: sig,
+            position: Point::mm(10.0, 10.6),
+            diameter: board.rules.via_diameter,
+            drill: board.rules.via_drill,
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+        };
+
+        // Wide thermal spoke (4.0 mm) spanning thermal_gap (2.0 mm) completely surrounds both
+        // interior obstacles on the +X side of G1.
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId::TOP,
+            outline: Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+            priority: 0,
+            clearance: Nm(150_000),
+            pad_connection: PadConnection::Thermal,
+            min_thickness: Nm(200_000),
+            thermal_gap: Nm(2_000_000),
+            thermal_bridge_width: Nm(4_000_000),
+            island_removal: IslandRemoval::Always,
+        });
+
+        let pour = fill_zones(&board, &[], std::slice::from_ref(&foreign_via)).expect("fill_zones");
+        assert!(!pour.zones.is_empty());
+
+        // Neither enclosed obstacle center may be flooded over by the unioned spoke!
+        for z in &pour.zones {
+            for poly in &z.polygons {
+                assert!(
+                    !poly.contains_point(foreign_via.position),
+                    "clipped thermal spoke flooded over enclosed foreign via Anti-Pad"
+                );
+                assert!(
+                    !poly.contains_point(inner_ko_center),
+                    "clipped thermal spoke flooded over enclosed copper-pour Keepout"
+                );
+            }
+        }
+
+        // Full DRC + connectivity check: 0 violations AND G1 stays connected through the holed spoke.
+        let sol = pcb_core::RoutingSolution {
+            tracks: Vec::new(),
+            vias: vec![foreign_via],
+            zones: pour.zones,
+        };
+        let drc = pcb_drc::check_drc(&board, &sol);
+        assert_eq!(
+            drc.error_count(),
+            0,
+            "holed thermal spoke must be DRC-clean, got: {:?}",
+            drc.violations
+        );
+        assert!(
+            drc.ratsnest.is_empty(),
+            "G1 must remain connected to G2 through the holed +X spoke: {:?}",
+            drc.ratsnest
+        );
+    }
+
+    #[test]
+    fn flashed_tht_pad_with_drill_larger_than_shape_uses_union_for_void_spokes_and_core() {
+        let (mut board, gnd, _sig) = base_board();
+        board.rules.clearance = Nm(150_000);
+        board.rules.min_clearance = Some(Nm(150_000));
+        board.rules.edge_clearance = Nm(300_000);
+
+        // Flashed THT pad whose drill (1.2 mm, r = 0.6 mm) is strictly larger than pad.shape
+        // (0.4 mm circle, r = 0.2 mm).
+        let p1_pos = Point::mm(10.0, 10.0);
+        board.pads.push(Pad {
+            id: PadId(0),
+            name: "THT1".into(),
+            position: p1_pos,
+            shape: PadShape::Circle {
+                diameter: Nm(400_000),
+            },
+            rotation_mdeg: 0,
+            drill: Some(Nm(1_200_000)),
+            layers: LayerSet::All,
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::Thermal),
+        });
+        board.pads.push(Pad {
+            id: PadId(1),
+            name: "G2".into(),
+            position: Point::mm(16.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::Solid),
+        });
+
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId::TOP,
+            outline: Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+            priority: 0,
+            clearance: Nm(150_000),
+            pad_connection: PadConnection::Thermal,
+            min_thickness: Nm(200_000),
+            thermal_gap: Nm(300_000),
+            thermal_bridge_width: Nm(250_000),
+            island_removal: IslandRemoval::Always,
+        });
+
+        let pour = fill_zones(&board, &[], &[]).expect("fill_zones");
+        let top_zone = pour
+            .zones
+            .iter()
+            .find(|z| z.net == gnd && z.layer == LayerId::TOP)
+            .expect("top GND zone");
+
+        // 1. Thermal air-gap void must clear around the 0.6 mm drill barrel + 0.3 mm gap = 0.9 mm.
+        //    Along the 45-degree diagonal at r = 0.75 mm (> pad.shape 0.2 + 0.3 = 0.5 mm, but
+        //    < drill_r 0.6 + 0.3 = 0.9 mm), there must be NO copper.
+        let diag_pt = Point::nm(
+            p1_pos.x.0 + (750_000.0 * std::f64::consts::FRAC_1_SQRT_2) as i64,
+            p1_pos.y.0 + (750_000.0 * std::f64::consts::FRAC_1_SQRT_2) as i64,
+        );
+        assert!(
+            !top_zone.polygons.iter().any(|p| p.contains_point(diag_pt)),
+            "thermal void must use drill barrel radius, not smaller pad.shape"
+        );
+
+        // 2. Spoke reach must bridge across [0.6 mm, 0.9 mm] along +X.
+        let spoke_pt = Point::nm(p1_pos.x.0 + 750_000, p1_pos.y.0);
+        assert!(
+            top_zone.polygons.iter().any(|p| p.contains_point(spoke_pt)),
+            "thermal spoke must reach past drill+gap"
+        );
+
+        // 3. DRC & connectivity: THT1 connects cleanly to G2 with 0 violations.
+        let sol = pcb_core::RoutingSolution {
+            tracks: Vec::new(),
+            vias: Vec::new(),
+            zones: pour.zones,
+        };
+        let drc = pcb_drc::check_drc(&board, &sol);
+        assert_eq!(drc.error_count(), 0, "DRC errors: {:?}", drc.violations);
+        assert!(
+            drc.ratsnest.is_empty(),
+            "THT1 should connect to G2 through thermal spokes: {:?}",
+            drc.ratsnest
+        );
+
+        // 4. `pad_core` contact check: add a copper-pour Keepout covering `pad.shape` (r = 0.2 mm)
+        //    inside the drill barrel (r = 0.6 mm) so clipped spokes ONLY intersect the drill barrel,
+        //    NEVER `pad.shape`. Spokes must STILL be retained via `pad_core = pad.shape ∪ drill`!
+        board.keepouts.push(pcb_core::Keepout {
+            name: "cover_small_shape".into(),
+            rect: Rect::from_mm(9.75, 9.75, 10.25, 10.25),
+            polygon: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+        let pour_ko = fill_zones(&board, &[], &[]).expect("fill_zones with core keepout");
+        let top_ko = pour_ko
+            .zones
+            .iter()
+            .find(|z| z.net == gnd && z.layer == LayerId::TOP)
+            .expect("top GND zone with core keepout");
+        assert!(
+            top_ko.polygons.iter().any(|p| p.contains_point(spoke_pt)),
+            "spoke touching drill barrel (outside pad.shape) must pass pad_core union check"
+        );
+    }
+
+    #[test]
+    fn pour_context_via_substrate_includes_legal_safety_eps() {
+        let (mut board, _gnd, _sig) = base_board();
+        board.rules.edge_clearance = Nm(500_000);
+        board.rules.via_diameter = Nm(600_001);
+        board.rules.via_drill = Nm(300_001);
+
+        let ctx = PourContext::new(&board).expect("PourContext::new");
+        let min_x = ctx
+            .via_substrate
+            .iter()
+            .flat_map(|s| s[0].iter().map(|p| p.x))
+            .min()
+            .expect("non-empty via_substrate");
+        // edge_clearance (500_000) + ceil(via_diameter / 2) (300_001) + LEGAL_SAFETY_EPS_NM (16)
+        assert_eq!(min_x, 800_017);
     }
 }
