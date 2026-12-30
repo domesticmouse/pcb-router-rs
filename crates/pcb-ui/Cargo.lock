@@ -4990,7 +4990,6 @@ dependencies = [
  "pcb-pour",
  "pcb-router-grid",
  "pcb-router-shape",
- "pcb-svg",
  "pcb-trace",
  "tempfile",
 ]

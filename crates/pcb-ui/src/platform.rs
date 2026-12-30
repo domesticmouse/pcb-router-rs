@@ -21,7 +21,7 @@ use pcb_harness::{
 use pcb_pour::PourPipeline;
 use pcb_router_grid::GridRouter;
 use pcb_router_shape::ShapeRouter;
-use pcb_trace::TimelineStore;
+use pcb_trace::{TimelineLimits, TimelineStore};
 
 use crate::state::{EngineMode, RunStatus};
 
@@ -71,8 +71,10 @@ pub struct RunHandle {
     pub run_id: u64,
     /// Shared indexed timeline populated by the worker thread.
     pub store: Arc<RwLock<TimelineStore>>,
-    /// Lock-free event-count watermark bumped after each `TimelineStore` write.
+    /// Lock-free retained window event count bumped after each `TimelineStore` write.
     pub event_count: Arc<AtomicUsize>,
+    /// Lock-free cumulative evicted event count bumped on rolling-window compaction.
+    pub evicted_count: Arc<AtomicUsize>,
     /// Current lifecycle status of this run.
     pub status: Arc<Mutex<RunStatus>>,
     /// Most recent active [`RoutePhase`] emitted by this run.
@@ -86,9 +88,14 @@ pub struct RunHandle {
 }
 
 impl RunHandle {
-    /// Read the current event count without locking [`TimelineStore`].
+    /// Read the current retained window event count without locking [`TimelineStore`].
     pub fn event_count(&self) -> usize {
         self.event_count.load(Ordering::Acquire)
+    }
+
+    /// Read the cumulative evicted event count without locking [`TimelineStore`].
+    pub fn evicted_count(&self) -> usize {
+        self.evicted_count.load(Ordering::Acquire)
     }
 
     /// Read a snapshot of the current [`RunStatus`].
@@ -121,9 +128,10 @@ impl RunHandle {
         }
     }
 
-    /// Request cooperative cancellation of this run.
+    /// Request cooperative cancellation of this run, transitioning [`RunStatus::Running`] to
+    /// [`RunStatus::Stopping`] without ever overwriting a terminal status.
     pub fn cancel(&self) {
-        self.cancel_flag.store(true, Ordering::Release);
+        request_cancel(&self.cancel_flag, &self.status);
     }
 }
 
@@ -132,6 +140,7 @@ struct RunRequest {
     mode: EngineMode,
     store: Arc<RwLock<TimelineStore>>,
     event_count: Arc<AtomicUsize>,
+    evicted_count: Arc<AtomicUsize>,
     status: Arc<Mutex<RunStatus>>,
     current_phase: Arc<Mutex<Option<RoutePhase>>>,
     started_at: Instant,
@@ -139,9 +148,17 @@ struct RunRequest {
     cancel_flag: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct ActiveRunControl {
+    cancel_flag: Arc<AtomicBool>,
+    status: Arc<Mutex<RunStatus>>,
+}
+
 struct MailboxState {
     pending: Option<RunRequest>,
+    active: Option<ActiveRunControl>,
     shutdown: bool,
+    shutdown_attempted: bool,
     worker_exited: bool,
     worker_busy: bool,
 }
@@ -154,7 +171,6 @@ pub struct RunController {
     next_run_id: AtomicU64,
     mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
     shutdown_flag: Arc<AtomicBool>,
-    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -170,7 +186,9 @@ impl RunController {
         let mailbox = Arc::new((
             Mutex::new(MailboxState {
                 pending: None,
+                active: None,
                 shutdown: false,
+                shutdown_attempted: false,
                 worker_exited: false,
                 worker_busy: false,
             }),
@@ -190,7 +208,6 @@ impl RunController {
             next_run_id: AtomicU64::new(1),
             mailbox,
             shutdown_flag,
-            active_cancel: Mutex::new(None),
             worker: Mutex::new(Some(handle)),
         }
     }
@@ -202,19 +219,18 @@ impl RunController {
     }
 
     /// Cancel any active or queued run without starting a replacement.
+    ///
+    /// Transitions an active [`RunStatus::Running`] run to [`RunStatus::Stopping`] without
+    /// overwriting terminal statuses, and marks any unstarted pending run [`RunStatus::Cancelled`].
     pub fn cancel_active(&self) {
-        if let Some(flag) = self
-            .active_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            flag.store(true, Ordering::Release);
-        }
+        let (active, dropped) = {
+            let (lock, _cv) = &*self.mailbox;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.active.clone(), guard.pending.take())
+        };
 
-        let (lock, _cv) = &*self.mailbox;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dropped) = guard.pending.take() {
+        if let Some(dropped) = dropped {
+            dropped.cancel_flag.store(true, Ordering::Release);
             mark_terminal(
                 &dropped.status,
                 &dropped.finished_elapsed,
@@ -222,31 +238,77 @@ impl RunController {
                 RunStatus::Cancelled,
             );
         }
+        if let Some(active) = active {
+            request_cancel(&active.cancel_flag, &active.status);
+        }
     }
 
     /// Cancel any active run and enqueue `board` under `mode` in the 1-slot mailbox.
     ///
-    /// Any previously queued unstarted request is superseded and marked [`RunStatus::Cancelled`].
-    pub fn start_run(&self, board: Arc<Board>, mode: EngineMode) -> RunHandle {
-        let run_id = self.next_run_id();
-        let store = Arc::new(RwLock::new(TimelineStore::new(&board)));
-        let event_count = Arc::new(AtomicUsize::new(0));
-        let current_phase = Arc::new(Mutex::new(None));
-        let started_at = Instant::now();
-        let finished_elapsed = Arc::new(Mutex::new(None));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-
-        // Cancel the previous run (if any) and register this run's cancel flag as active.
-        {
-            let mut active = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = active.replace(Arc::clone(&cancel_flag)) {
-                prev.store(true, Ordering::Release);
-            }
-        }
-
+    /// Returns `None` once shutdown has been requested or the worker has exited rather than
+    /// enqueuing work onto a dead worker. Any previously queued unstarted request is superseded
+    /// and marked [`RunStatus::Cancelled`].
+    pub fn start_run(&self, board: Arc<Board>, mode: EngineMode) -> Option<RunHandle> {
         let (lock, cv) = &*self.mailbox;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(superseded) = guard.pending.take() {
+        let (prev_active, superseded, handle) = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown || guard.worker_exited {
+                return None;
+            }
+
+            let run_id = self.next_run_id();
+            let store = Arc::new(RwLock::new(TimelineStore::with_limits(
+                &board,
+                TimelineLimits::DESKTOP,
+            )));
+            let event_count = Arc::new(AtomicUsize::new(0));
+            let evicted_count = Arc::new(AtomicUsize::new(0));
+            let current_phase = Arc::new(Mutex::new(None));
+            let started_at = Instant::now();
+            let finished_elapsed = Arc::new(Mutex::new(None));
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+
+            let initial_status = if guard.worker_busy {
+                RunStatus::Stopping
+            } else {
+                RunStatus::Running
+            };
+            let status = Arc::new(Mutex::new(initial_status));
+
+            let prev_active = guard.active.replace(ActiveRunControl {
+                cancel_flag: Arc::clone(&cancel_flag),
+                status: Arc::clone(&status),
+            });
+            let superseded = guard.pending.replace(RunRequest {
+                board,
+                mode,
+                store: Arc::clone(&store),
+                event_count: Arc::clone(&event_count),
+                evicted_count: Arc::clone(&evicted_count),
+                status: Arc::clone(&status),
+                current_phase: Arc::clone(&current_phase),
+                started_at,
+                finished_elapsed: Arc::clone(&finished_elapsed),
+                cancel_flag: Arc::clone(&cancel_flag),
+            });
+            cv.notify_one();
+
+            let handle = RunHandle {
+                run_id,
+                store,
+                event_count,
+                evicted_count,
+                status,
+                current_phase,
+                started_at,
+                finished_elapsed,
+                cancel_flag,
+            };
+            (prev_active, superseded, handle)
+        };
+
+        if let Some(superseded) = superseded {
+            superseded.cancel_flag.store(true, Ordering::Release);
             mark_terminal(
                 &superseded.status,
                 &superseded.finished_elapsed,
@@ -254,76 +316,61 @@ impl RunController {
                 RunStatus::Cancelled,
             );
         }
-
-        let initial_status = if guard.worker_busy {
-            RunStatus::Stopping
-        } else {
-            RunStatus::Running
-        };
-        let status = Arc::new(Mutex::new(initial_status));
-
-        guard.pending = Some(RunRequest {
-            board,
-            mode,
-            store: Arc::clone(&store),
-            event_count: Arc::clone(&event_count),
-            status: Arc::clone(&status),
-            current_phase: Arc::clone(&current_phase),
-            started_at,
-            finished_elapsed: Arc::clone(&finished_elapsed),
-            cancel_flag: Arc::clone(&cancel_flag),
-        });
-        cv.notify_one();
-
-        RunHandle {
-            run_id,
-            store,
-            event_count,
-            status,
-            current_phase,
-            started_at,
-            finished_elapsed,
-            cancel_flag,
+        if let Some(prev) = prev_active {
+            request_cancel(&prev.cancel_flag, &prev.status);
         }
+
+        Some(handle)
     }
 
     /// Signal worker shutdown, cancel any active run, and wait at most `timeout` for exit.
     ///
-    /// Returns `true` if the worker exited within `timeout`, or `false` if the wait timed out.
+    /// Repeated calls (e.g. `Quit` -> `on_window_closed` -> `Drop`) still signal shutdown and
+    /// cancel active/pending runs, but wait on the condvar at most once (`shutdown_attempted`).
+    ///
+    /// Returns `true` if the worker has exited, or `false` if it has not yet exited.
     pub fn shutdown(&self, timeout: Duration) -> bool {
         self.shutdown_flag.store(true, Ordering::Release);
         self.cancel_active();
 
         let (lock, cv) = &*self.mailbox;
-        let deadline = Instant::now() + timeout;
-        let exited = {
+        let (dropped, exited) = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutdown = true;
-            if let Some(dropped) = guard.pending.take() {
-                mark_terminal(
-                    &dropped.status,
-                    &dropped.finished_elapsed,
-                    dropped.started_at,
-                    RunStatus::Cancelled,
-                );
+            let dropped = guard.pending.take();
+            if let Some(ref dropped) = dropped {
+                dropped.cancel_flag.store(true, Ordering::Release);
             }
             cv.notify_all();
 
-            while !guard.worker_exited {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (next_guard, wait_res) = cv
-                    .wait_timeout(guard, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next_guard;
-                if wait_res.timed_out() {
-                    break;
+            if !guard.shutdown_attempted {
+                guard.shutdown_attempted = true;
+                let deadline = Instant::now() + timeout;
+                while !guard.worker_exited {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next_guard, wait_res) = cv
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    if wait_res.timed_out() {
+                        break;
+                    }
                 }
             }
-            guard.worker_exited
+            (dropped, guard.worker_exited)
         };
+
+        if let Some(dropped) = dropped {
+            mark_terminal(
+                &dropped.status,
+                &dropped.finished_elapsed,
+                dropped.started_at,
+                RunStatus::Cancelled,
+            );
+        }
 
         if exited && let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
         {
@@ -336,6 +383,14 @@ impl RunController {
 impl Drop for RunController {
     fn drop(&mut self) {
         let _ = self.shutdown(SHUTDOWN_WAIT_LIMIT);
+    }
+}
+
+fn request_cancel(cancel_flag: &AtomicBool, status: &Mutex<RunStatus>) {
+    cancel_flag.store(true, Ordering::Release);
+    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*st, RunStatus::Running) {
+        *st = RunStatus::Stopping;
     }
 }
 
@@ -368,6 +423,7 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 struct WorkerObserver {
     store: Arc<RwLock<TimelineStore>>,
     event_count: Arc<AtomicUsize>,
+    evicted_count: Arc<AtomicUsize>,
     current_phase: Arc<Mutex<Option<RoutePhase>>>,
     cancel_flag: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
@@ -402,22 +458,23 @@ impl RouteObserver for WorkerObserver {
             *p = Some(*phase);
         }
 
-        let new_len = match event {
+        let (new_len, new_evicted) = match event {
             RouteEvent::PoursUpdated { zones } => {
                 // Deduplicate unchanged FilledZones on the worker thread *before* acquiring the
                 // TimelineStore write lock.
                 let deduped = self.dedup_pours(zones);
                 let mut store = self.store.write().unwrap_or_else(|e| e.into_inner());
                 store.push_deduped_pours(deduped);
-                store.len()
+                (store.len(), store.evicted_count())
             }
             other => {
                 let mut store = self.store.write().unwrap_or_else(|e| e.into_inner());
                 store.push(other);
-                store.len()
+                (store.len(), store.evicted_count())
             }
         };
 
+        self.evicted_count.store(new_evicted, Ordering::Release);
         self.event_count.store(new_len, Ordering::Release);
 
         if self.is_cancelled() {
@@ -455,7 +512,16 @@ fn worker_loop(mailbox: Arc<(Mutex<MailboxState>, Condvar)>, shutdown_flag: Arc<
             continue;
         };
 
-        if req.cancel_flag.load(Ordering::Acquire) {
+        let already_cancelled = {
+            let mut st = req.status.lock().unwrap_or_else(|e| e.into_inner());
+            if req.cancel_flag.load(Ordering::Acquire) || shutdown_flag.load(Ordering::Acquire) {
+                true
+            } else {
+                *st = RunStatus::Running;
+                false
+            }
+        };
+        if already_cancelled {
             mark_terminal(
                 &req.status,
                 &req.finished_elapsed,
@@ -465,14 +531,10 @@ fn worker_loop(mailbox: Arc<(Mutex<MailboxState>, Condvar)>, shutdown_flag: Arc<
             continue;
         }
 
-        {
-            let mut st = req.status.lock().unwrap_or_else(|e| e.into_inner());
-            *st = RunStatus::Running;
-        }
-
         let mut observer = WorkerObserver {
             store: Arc::clone(&req.store),
             event_count: Arc::clone(&req.event_count),
+            evicted_count: Arc::clone(&req.evicted_count),
             current_phase: Arc::clone(&req.current_phase),
             cancel_flag: Arc::clone(&req.cancel_flag),
             shutdown_flag: Arc::clone(&shutdown_flag),
@@ -589,12 +651,20 @@ mod tests {
     fn run_controller_runs_tiny_board_and_records_events() {
         let controller = RunController::new();
         let board = tiny_two_pad_board("tiny_grid");
-        let handle = controller.start_run(board, EngineMode::GridRouter);
+        let handle = controller
+            .start_run(board, EngineMode::GridRouter)
+            .expect("active controller should accept runs");
+
+        assert_eq!(
+            handle.store.read().unwrap().limits(),
+            TimelineLimits::DESKTOP
+        );
 
         let status = wait_for_terminal(&handle, Duration::from_secs(5));
         assert_eq!(status, RunStatus::Finished);
         assert!(handle.event_count() > 0);
         assert_eq!(handle.store.read().unwrap().len(), handle.event_count());
+        assert_eq!(handle.evicted_count(), 0);
         assert_eq!(handle.current_phase(), Some(RoutePhase::SignalRouting));
         assert!(handle.elapsed() > Duration::ZERO);
         assert!(controller.shutdown(SHUTDOWN_WAIT_LIMIT));
@@ -606,24 +676,205 @@ mod tests {
     fn run_handle_and_controller_cancel_and_drop_signal_flags() {
         let controller = RunController::new();
         let board = tiny_two_pad_board("cancel_flags");
-        let handle = controller.start_run(board, EngineMode::GridRouter);
+        let handle = controller
+            .start_run(board, EngineMode::GridRouter)
+            .expect("start_run");
         let _ = wait_for_terminal(&handle, Duration::from_secs(5));
 
         assert!(!handle.cancel_flag.load(Ordering::Acquire));
         handle.cancel();
         assert!(handle.cancel_flag.load(Ordering::Acquire));
+        assert_eq!(handle.status(), RunStatus::Finished);
 
         let board2 = tiny_two_pad_board("cancel_active_flag");
-        let handle2 = controller.start_run(board2, EngineMode::GridRouter);
+        let handle2 = controller
+            .start_run(board2, EngineMode::GridRouter)
+            .expect("start_run");
         let _ = wait_for_terminal(&handle2, Duration::from_secs(5));
         assert!(!handle2.cancel_flag.load(Ordering::Acquire));
         controller.cancel_active();
         assert!(handle2.cancel_flag.load(Ordering::Acquire));
+        assert_eq!(handle2.status(), RunStatus::Finished);
 
         let shutdown_flag = Arc::clone(&controller.shutdown_flag);
         assert!(!shutdown_flag.load(Ordering::Acquire));
         drop(controller);
         assert!(shutdown_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn request_cancel_transitions_only_running_and_preserves_terminal_statuses() {
+        let board = tiny_two_pad_board("cancel_transition");
+        let make_handle = |initial: RunStatus| RunHandle {
+            run_id: 1,
+            store: Arc::new(RwLock::new(TimelineStore::with_limits(
+                &board,
+                TimelineLimits::DESKTOP,
+            ))),
+            event_count: Arc::new(AtomicUsize::new(0)),
+            evicted_count: Arc::new(AtomicUsize::new(0)),
+            status: Arc::new(Mutex::new(initial)),
+            current_phase: Arc::new(Mutex::new(None)),
+            started_at: Instant::now(),
+            finished_elapsed: Arc::new(Mutex::new(None)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+
+        let running_handle = make_handle(RunStatus::Running);
+        running_handle.cancel();
+        assert!(running_handle.cancel_flag.load(Ordering::Acquire));
+        assert_eq!(running_handle.status(), RunStatus::Stopping);
+
+        for terminal in [
+            RunStatus::Finished,
+            RunStatus::Cancelled,
+            RunStatus::Error("router failed".into()),
+            RunStatus::Idle,
+            RunStatus::Stopping,
+        ] {
+            let handle = make_handle(terminal.clone());
+            handle.cancel();
+            assert!(handle.cancel_flag.load(Ordering::Acquire));
+            assert_eq!(handle.status(), terminal);
+        }
+
+        // RunController::cancel_active also transitions an active Running run to Stopping without
+        // overwriting terminal runs.
+        let active_status = Arc::new(Mutex::new(RunStatus::Running));
+        let active_flag = Arc::new(AtomicBool::new(false));
+        let mailbox = Arc::new((
+            Mutex::new(MailboxState {
+                pending: None,
+                active: Some(ActiveRunControl {
+                    cancel_flag: Arc::clone(&active_flag),
+                    status: Arc::clone(&active_status),
+                }),
+                shutdown: false,
+                shutdown_attempted: true,
+                worker_exited: true,
+                worker_busy: true,
+            }),
+            Condvar::new(),
+        ));
+        let controller = RunController {
+            next_run_id: AtomicU64::new(1),
+            mailbox,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+        };
+        controller.cancel_active();
+        assert!(active_flag.load(Ordering::Acquire));
+        assert_eq!(*active_status.lock().unwrap(), RunStatus::Stopping);
+
+        *active_status.lock().unwrap() = RunStatus::Error("fatal".into());
+        controller.cancel_active();
+        assert_eq!(
+            *active_status.lock().unwrap(),
+            RunStatus::Error("fatal".into())
+        );
+    }
+
+    #[test]
+    fn start_run_returns_none_after_shutdown_or_worker_exit() {
+        let controller = RunController::new();
+        assert!(controller.shutdown(SHUTDOWN_WAIT_LIMIT));
+
+        let board = tiny_two_pad_board("after_shutdown");
+        assert!(
+            controller
+                .start_run(Arc::clone(&board), EngineMode::GridRouter)
+                .is_none()
+        );
+
+        // Even if shutdown were somehow false while worker_exited is true, start_run rejects it.
+        {
+            let (lock, _) = &*controller.mailbox;
+            let mut guard = lock.lock().unwrap();
+            guard.shutdown = false;
+            guard.worker_exited = true;
+        }
+        assert!(
+            controller
+                .start_run(board, EngineMode::ShapeRouter)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shutdown_waits_at_most_once_across_repeated_calls() {
+        // Construct a RunController whose worker never sets `worker_exited` so the first
+        // shutdown hits the timeout, and subsequent calls (Quit -> on_window_closed -> Drop)
+        // must return immediately without waiting again.
+        let mailbox = Arc::new((
+            Mutex::new(MailboxState {
+                pending: None,
+                active: None,
+                shutdown: false,
+                shutdown_attempted: false,
+                worker_exited: false,
+                worker_busy: true,
+            }),
+            Condvar::new(),
+        ));
+        let controller = RunController {
+            next_run_id: AtomicU64::new(1),
+            mailbox,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+        };
+
+        let first_wait = Duration::from_millis(35);
+        let t0 = Instant::now();
+        assert!(!controller.shutdown(first_wait));
+        let first_elapsed = t0.elapsed();
+        assert!(
+            first_elapsed >= Duration::from_millis(25),
+            "first shutdown should wait for timeout, got {first_elapsed:?}"
+        );
+
+        let t1 = Instant::now();
+        assert!(!controller.shutdown(Duration::from_millis(200)));
+        assert!(!controller.shutdown(Duration::from_millis(200)));
+        let repeat_elapsed = t1.elapsed();
+        assert!(
+            repeat_elapsed < Duration::from_millis(50),
+            "repeated shutdown calls should not wait again, got {repeat_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn worker_observer_updates_evicted_count_on_bounded_compaction() {
+        let board = tiny_two_pad_board("bounded_obs");
+        let store = Arc::new(RwLock::new(TimelineStore::with_limits(
+            &board,
+            TimelineLimits { max_events: 4 },
+        )));
+        let event_count = Arc::new(AtomicUsize::new(0));
+        let evicted_count = Arc::new(AtomicUsize::new(0));
+        let mut obs = WorkerObserver {
+            store: Arc::clone(&store),
+            event_count: Arc::clone(&event_count),
+            evicted_count: Arc::clone(&evicted_count),
+            current_phase: Arc::new(Mutex::new(None)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            last_pours: Vec::new(),
+        };
+
+        for _ in 0..6 {
+            assert_eq!(
+                obs.on_event(RouteEvent::PhaseStarted {
+                    phase: RoutePhase::SignalRouting,
+                }),
+                ControlFlow::Continue(())
+            );
+        }
+
+        let guard = store.read().unwrap();
+        assert!(guard.evicted_count() > 0);
+        assert_eq!(evicted_count.load(Ordering::Acquire), guard.evicted_count());
+        assert_eq!(event_count.load(Ordering::Acquire), guard.len());
+        assert_eq!(guard.total_events(), 6);
     }
 
     #[test]
@@ -653,6 +904,7 @@ mod tests {
         let mut obs = WorkerObserver {
             store: Arc::clone(&store),
             event_count: Arc::clone(&event_count),
+            evicted_count: Arc::new(AtomicUsize::new(0)),
             current_phase: Arc::clone(&current_phase),
             cancel_flag: Arc::clone(&cancel_flag),
             shutdown_flag: Arc::clone(&shutdown_flag),
@@ -728,9 +980,15 @@ mod tests {
         let controller = RunController::new();
         let board = tiny_two_pad_board("coalesce_test");
 
-        let h1 = controller.start_run(Arc::clone(&board), EngineMode::GridRouter);
-        let h2 = controller.start_run(Arc::clone(&board), EngineMode::ShapeRouter);
-        let h3 = controller.start_run(board, EngineMode::GridRouter);
+        let h1 = controller
+            .start_run(Arc::clone(&board), EngineMode::GridRouter)
+            .expect("h1");
+        let h2 = controller
+            .start_run(Arc::clone(&board), EngineMode::ShapeRouter)
+            .expect("h2");
+        let h3 = controller
+            .start_run(board, EngineMode::GridRouter)
+            .expect("h3");
 
         assert!(h1.run_id < h2.run_id && h2.run_id < h3.run_id);
 
