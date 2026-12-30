@@ -17,7 +17,6 @@ use crate::grid::{
     Cell, FIXED_EDGE_NEARBY, GridEngine, GridGeom, NeckedStubCheck, NetRoute, PAD_EDGE_NEARBY,
     ResolvedPadEntry, StubSegment, net_bbox_perimeter,
 };
-use crate::seed::FixedTrackOverride;
 
 // 8 planar octilinear directions: E, NE, N, NW, W, SW, S, SE
 const DIRS: [(i32, i32); 8] = [
@@ -395,14 +394,14 @@ impl<'a> GridEngine<'a> {
                         None => unrouted_nets += 1,
                         Some(existing) => {
                             let rule_idx = self.rule_index_for_net(net_id);
-                            let exceeds_base = self.exceeds_base_rule(rule_idx);
-                            if exceeds_base {
+                            let needs_delta = self.needs_pairwise_delta(rule_idx);
+                            if needs_delta {
                                 self.apply_annular_net_deltas(&routes, ni, rule_idx);
                             }
                             if self.has_conflict(existing, &routes, ni) {
                                 conflicting_nets += 1;
                             }
-                            if exceeds_base {
+                            if needs_delta {
                                 self.rollback_annular_net_deltas();
                             }
                         }
@@ -425,8 +424,8 @@ impl<'a> GridEngine<'a> {
             for (ni, &net_id) in net_order.iter().enumerate() {
                 check_cancelled(&observer)?;
                 let rule_idx = self.rule_index_for_net(net_id);
-                let exceeds_base = self.exceeds_base_rule(rule_idx);
-                if exceeds_base {
+                let needs_delta = self.needs_pairwise_delta(rule_idx);
+                if needs_delta {
                     self.apply_annular_net_deltas(&routes, ni, rule_idx);
                 }
 
@@ -435,7 +434,7 @@ impl<'a> GridEngine<'a> {
                     Some(existing) => self.has_conflict(existing, &routes, ni),
                 };
                 if !needs_route {
-                    if exceeds_base {
+                    if needs_delta {
                         self.rollback_annular_net_deltas();
                     }
                     continue;
@@ -449,7 +448,7 @@ impl<'a> GridEngine<'a> {
                         && let Err(err) =
                             emit_event(&mut observer, RouteEvent::NetRippedUp { net: net_id })
                     {
-                        if exceeds_base {
+                        if needs_delta {
                             self.rollback_annular_net_deltas();
                         }
                         return Err(err);
@@ -457,7 +456,7 @@ impl<'a> GridEngine<'a> {
                 }
 
                 let routed_res = self.route_net(net_id, present_penalty, observer.as_deref());
-                if exceeds_base {
+                if needs_delta {
                     self.rollback_annular_net_deltas();
                 }
                 let routed = routed_res?;
@@ -489,8 +488,8 @@ impl<'a> GridEngine<'a> {
                 let Some(rule_idx) = routes[slot].as_ref().map(|r| r.rule_idx) else {
                     continue;
                 };
-                let exceeds_base = self.exceeds_base_rule(rule_idx);
-                if exceeds_base {
+                let needs_delta = self.needs_pairwise_delta(rule_idx);
+                if needs_delta {
                     self.apply_annular_net_deltas(&routes, slot, rule_idx);
                 }
                 if let Some(route) = &routes[slot] {
@@ -506,7 +505,7 @@ impl<'a> GridEngine<'a> {
                     );
                     self.collect_necked_stub_conflicts(route, &routes, slot, &mut congested_cells);
                 }
-                if exceeds_base {
+                if needs_delta {
                     self.rollback_annular_net_deltas();
                 }
             }
@@ -642,18 +641,15 @@ impl<'a> GridEngine<'a> {
             return Ok(empty_route());
         }
 
-        let neckdown_track_mask = self
-            .pad_obstacles
+        self.pad_obstacles
             .begin_net(self.geom, self.board, net_id)?;
-        let fixed_track_override = self.fixed_copper.begin_net(self.geom, self.board, net_id);
+        self.fixed_copper.begin_net(self.geom, self.board, net_id);
         let res = self.route_net_components(
             net_id,
             rule_idx,
             &pad_indices,
             &pads,
             &components,
-            neckdown_track_mask.as_deref(),
-            fixed_track_override.as_ref(),
             present_penalty,
             observer,
         );
@@ -680,8 +676,6 @@ impl<'a> GridEngine<'a> {
         pad_indices: &[usize],
         pads: &[&Pad],
         components: &[SeededComponent],
-        track_override: Option<&[bool]>,
-        fixed_override: Option<&FixedTrackOverride>,
         present_penalty: u32,
         observer: Option<&dyn RouteObserver>,
     ) -> Result<NetRoute, RouteError> {
@@ -709,8 +703,6 @@ impl<'a> GridEngine<'a> {
             active_clr,
             pad_indices,
             &components[order[0]],
-            track_override,
-            fixed_override,
             &mut pad_entries,
         );
         for &id in &start_cells {
@@ -718,9 +710,9 @@ impl<'a> GridEngine<'a> {
         }
         self.stamp_component_seeded_targets(
             &components[order[0]],
+            net_id,
             active_w,
-            track_override,
-            fixed_override,
+            active_clr,
             tree_epoch,
             &mut tree_bboxes[..nl_usize],
         );
@@ -741,8 +733,6 @@ impl<'a> GridEngine<'a> {
                 active_clr,
                 pad_indices,
                 &components[comp_idx],
-                track_override,
-                fixed_override,
                 &mut pad_entries,
             );
             // Reversed A*: seed heap only with `comp_cells` (~1–12 cells) and stop in `O(1)`
@@ -757,8 +747,6 @@ impl<'a> GridEngine<'a> {
                 &tier3_tree_cells,
                 active_w,
                 active_clr,
-                track_override,
-                fixed_override,
                 present_penalty,
                 observer,
             )?;
@@ -781,8 +769,19 @@ impl<'a> GridEngine<'a> {
                     for sl in merged_lo..=merged_hi {
                         let sidx = self.idx(a.x, a.y, sl);
                         if !self.is_track_cell_statically_blocked(a.x, a.y, sl, sidx, active_w)
-                            && !self.pad_obstacles.is_track_blocked(sidx, track_override)
-                            && !self.fixed_copper.is_track_blocked(sidx, fixed_override)
+                            && !self.pad_obstacles.is_track_blocked(
+                                self.geom,
+                                self.board,
+                                &self.pad_trees,
+                                self.max_clr,
+                                sidx,
+                                net_id,
+                                active_w,
+                                active_clr,
+                            )
+                            && !self.fixed_copper.is_track_blocked(
+                                self.geom, self.board, sidx, net_id, active_w, active_clr,
+                            )
                         {
                             self.stamp_tree_cell(sidx, tree_epoch, &mut tree_bboxes[..nl_usize]);
                         }
@@ -831,9 +830,9 @@ impl<'a> GridEngine<'a> {
             }
             self.stamp_component_seeded_targets(
                 &components[comp_idx],
+                net_id,
                 active_w,
-                track_override,
-                fixed_override,
+                active_clr,
                 tree_epoch,
                 &mut tree_bboxes[..nl_usize],
             );
@@ -876,9 +875,9 @@ impl<'a> GridEngine<'a> {
     fn stamp_component_seeded_targets(
         &mut self,
         comp: &SeededComponent,
+        active_net: NetId,
         active_w: Nm,
-        track_override: Option<&[bool]>,
-        fixed_override: Option<&FixedTrackOverride>,
+        active_clr: Nm,
         tree_epoch: u32,
         tree_bboxes: &mut [LayerBbox],
     ) {
@@ -899,8 +898,19 @@ impl<'a> GridEngine<'a> {
                     if point_to_segment_distance_nm(pt, seg) <= reach + CONTACT_EPS_NM {
                         let id = self.idx(x, y, l);
                         if !self.is_track_cell_statically_blocked(x, y, l, id, active_w)
-                            && !self.pad_obstacles.is_track_blocked(id, track_override)
-                            && !self.fixed_copper.is_track_blocked(id, fixed_override)
+                            && !self.pad_obstacles.is_track_blocked(
+                                self.geom,
+                                self.board,
+                                &self.pad_trees,
+                                self.max_clr,
+                                id,
+                                active_net,
+                                active_w,
+                                active_clr,
+                            )
+                            && !self.fixed_copper.is_track_blocked(
+                                self.geom, self.board, id, active_net, active_w, active_clr,
+                            )
                         {
                             self.stamp_tree_cell(id, tree_epoch, tree_bboxes);
                         }
@@ -925,8 +935,19 @@ impl<'a> GridEngine<'a> {
                             }
                             let id = self.idx(x, y, l);
                             if !self.is_track_cell_statically_blocked(x, y, l, id, active_w)
-                                && !self.pad_obstacles.is_track_blocked(id, track_override)
-                                && !self.fixed_copper.is_track_blocked(id, fixed_override)
+                                && !self.pad_obstacles.is_track_blocked(
+                                    self.geom,
+                                    self.board,
+                                    &self.pad_trees,
+                                    self.max_clr,
+                                    id,
+                                    active_net,
+                                    active_w,
+                                    active_clr,
+                                )
+                                && !self.fixed_copper.is_track_blocked(
+                                    self.geom, self.board, id, active_net, active_w, active_clr,
+                                )
                             {
                                 self.stamp_tree_cell(id, tree_epoch, tree_bboxes);
                             }
@@ -958,20 +979,51 @@ impl<'a> GridEngine<'a> {
                         let id = self.idx(x, y, trunk_l);
                         let via_ok = if allow_bb {
                             !self.is_static_via_blocked(id)
-                                && !self.pad_obstacles.is_via_blocked(id)
-                                && !self.fixed_copper.is_via_blocked(id)
+                                && !self.pad_obstacles.is_via_blocked(
+                                    self.geom,
+                                    self.board,
+                                    &self.pad_trees,
+                                    self.max_clr,
+                                    id,
+                                    active_net,
+                                    active_clr,
+                                )
+                                && !self.fixed_copper.is_via_blocked(
+                                    self.geom, self.board, id, active_net, active_clr,
+                                )
                         } else {
                             (0..nl).all(|sl| {
                                 let sid = self.idx(x, y, sl);
                                 !self.is_static_via_blocked(sid)
-                                    && !self.pad_obstacles.is_via_blocked(sid)
-                                    && !self.fixed_copper.is_via_blocked(sid)
+                                    && !self.pad_obstacles.is_via_blocked(
+                                        self.geom,
+                                        self.board,
+                                        &self.pad_trees,
+                                        self.max_clr,
+                                        sid,
+                                        active_net,
+                                        active_clr,
+                                    )
+                                    && !self.fixed_copper.is_via_blocked(
+                                        self.geom, self.board, sid, active_net, active_clr,
+                                    )
                             })
                         };
                         let track_ok = trunk_track_allowed
                             && !self.is_track_cell_statically_blocked(x, y, trunk_l, id, active_w)
-                            && !self.pad_obstacles.is_track_blocked(id, track_override)
-                            && !self.fixed_copper.is_track_blocked(id, fixed_override);
+                            && !self.pad_obstacles.is_track_blocked(
+                                self.geom,
+                                self.board,
+                                &self.pad_trees,
+                                self.max_clr,
+                                id,
+                                active_net,
+                                active_w,
+                                active_clr,
+                            )
+                            && !self.fixed_copper.is_track_blocked(
+                                self.geom, self.board, id, active_net, active_w, active_clr,
+                            );
                         if !via_ok && !track_ok {
                             continue;
                         }
@@ -990,7 +1042,6 @@ impl<'a> GridEngine<'a> {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn resolve_component_entries(
         &self,
         net_id: NetId,
@@ -998,22 +1049,12 @@ impl<'a> GridEngine<'a> {
         active_clr: Nm,
         pad_indices: &[usize],
         component: &SeededComponent,
-        track_override: Option<&[bool]>,
-        fixed_override: Option<&FixedTrackOverride>,
         all_entries: &mut Vec<ResolvedPadEntry>,
     ) -> (Vec<usize>, Vec<usize>) {
         let start = all_entries.len();
         for &local_idx in &component.local_pads {
             let pad_idx = pad_indices[local_idx];
-            self.resolve_pad_entries_for_pad(
-                net_id,
-                active_w,
-                active_clr,
-                pad_idx,
-                track_override,
-                fixed_override,
-                all_entries,
-            );
+            self.resolve_pad_entries_for_pad(net_id, active_w, active_clr, pad_idx, all_entries);
         }
         let mut cells: Vec<usize> = all_entries[start..].iter().map(|e| e.cell_idx).collect();
         cells.sort_unstable();
@@ -1043,15 +1084,12 @@ impl<'a> GridEngine<'a> {
     /// 3. **Tier 3 (only if even `floor` finds no full-`active_w`-legal handoff cell across all
     ///    routable layers):** Nearest snapped cell `(gx, gy, l)` marked `is_tier3 = true` with
     ///    `stub_width = floor` to preserve routability on pinched or overhanging pads (ADR-0001).
-    #[expect(clippy::too_many_arguments)]
     fn resolve_pad_entries_for_pad(
         &self,
         net_id: NetId,
         active_w: Nm,
         active_clr: Nm,
         pad_idx: usize,
-        track_override: Option<&[bool]>,
-        fixed_override: Option<&FixedTrackOverride>,
         out: &mut Vec<ResolvedPadEntry>,
     ) {
         let pad = &self.board.pads[pad_idx];
@@ -1087,10 +1125,19 @@ impl<'a> GridEngine<'a> {
                 for x in t1_x0..=t1_x1 {
                     let cell_idx = self.idx(x, y, l);
                     if self.is_track_cell_statically_blocked(x, y, l, cell_idx, active_w)
-                        || self
-                            .pad_obstacles
-                            .is_track_blocked(cell_idx, track_override)
-                        || self.fixed_copper.is_track_blocked(cell_idx, fixed_override)
+                        || self.pad_obstacles.is_track_blocked(
+                            self.geom,
+                            self.board,
+                            &self.pad_trees,
+                            self.max_clr,
+                            cell_idx,
+                            net_id,
+                            active_w,
+                            active_clr,
+                        )
+                        || self.fixed_copper.is_track_blocked(
+                            self.geom, self.board, cell_idx, net_id, active_w, active_clr,
+                        )
                     {
                         continue;
                     }
@@ -1142,8 +1189,6 @@ impl<'a> GridEngine<'a> {
                 Cell { x: gx, y: gy, l },
                 tier2_radius,
                 max_neck_f,
-                track_override,
-                fixed_override,
                 &mut tier2_candidates,
                 out,
             );
@@ -1171,8 +1216,6 @@ impl<'a> GridEngine<'a> {
                         Cell { x: gx, y: gy, l },
                         tier2_radius,
                         max_neck_f,
-                        track_override,
-                        fixed_override,
                         &mut tier2_candidates,
                         out,
                     );
@@ -1228,8 +1271,6 @@ impl<'a> GridEngine<'a> {
         center: Cell,
         tier2_radius: i32,
         max_neck_f: f64,
-        track_override: Option<&[bool]>,
-        fixed_override: Option<&FixedTrackOverride>,
         candidates: &mut Vec<(f64, usize)>,
         out: &mut Vec<ResolvedPadEntry>,
     ) {
@@ -1244,10 +1285,19 @@ impl<'a> GridEngine<'a> {
                 };
                 let cell_idx = self.idx(nx, ny, center.l);
                 if self.is_track_cell_statically_blocked(nx, ny, center.l, cell_idx, active_w)
-                    || self
-                        .pad_obstacles
-                        .is_track_blocked(cell_idx, track_override)
-                    || self.fixed_copper.is_track_blocked(cell_idx, fixed_override)
+                    || self.pad_obstacles.is_track_blocked(
+                        self.geom,
+                        self.board,
+                        &self.pad_trees,
+                        self.max_clr,
+                        cell_idx,
+                        net_id,
+                        active_w,
+                        active_clr,
+                    )
+                    || self.fixed_copper.is_track_blocked(
+                        self.geom, self.board, cell_idx, net_id, active_w, active_clr,
+                    )
                 {
                     continue;
                 }
@@ -1376,8 +1426,6 @@ impl<'a> GridEngine<'a> {
         tier3_tree_cells: &[u32],
         active_w: Nm,
         active_clr: Nm,
-        track_override: Option<&[bool]>,
-        fixed_override: Option<&FixedTrackOverride>,
         present_penalty: u32,
         observer: Option<&dyn RouteObserver>,
     ) -> Result<Vec<Cell>, RouteError> {
@@ -1471,8 +1519,19 @@ impl<'a> GridEngine<'a> {
                         && tier3_tree_cells.contains(&(nidx as u32));
                     let blocked = self
                         .is_track_cell_statically_blocked(nx, ny, c.l, nidx, active_w)
-                        || self.pad_obstacles.is_track_blocked(nidx, track_override)
-                        || self.fixed_copper.is_track_blocked(nidx, fixed_override);
+                        || self.pad_obstacles.is_track_blocked(
+                            self.geom,
+                            self.board,
+                            &self.pad_trees,
+                            self.max_clr,
+                            nidx,
+                            active_net,
+                            active_w,
+                            active_clr,
+                        )
+                        || self.fixed_copper.is_track_blocked(
+                            self.geom, self.board, nidx, active_net, active_w, active_clr,
+                        );
                     if blocked && !is_tier3_target {
                         continue;
                     }
@@ -1635,6 +1694,7 @@ impl<'a> GridEngine<'a> {
                         0,
                         self.geom.nl - 1,
                         active_net,
+                        active_clr,
                         present_penalty,
                     )
                     .map(ViaMode::Through)
@@ -1653,8 +1713,19 @@ impl<'a> GridEngine<'a> {
                         if self.tree_gen[nidx] != tree_epoch
                             && (self
                                 .is_track_cell_statically_blocked(c.x, c.y, next_l, nidx, active_w)
-                                || self.pad_obstacles.is_track_blocked(nidx, track_override)
-                                || self.fixed_copper.is_track_blocked(nidx, fixed_override))
+                                || self.pad_obstacles.is_track_blocked(
+                                    self.geom,
+                                    self.board,
+                                    &self.pad_trees,
+                                    self.max_clr,
+                                    nidx,
+                                    active_net,
+                                    active_w,
+                                    active_clr,
+                                )
+                                || self.fixed_copper.is_track_blocked(
+                                    self.geom, self.board, nidx, active_net, active_w, active_clr,
+                                ))
                         {
                             continue;
                         }
@@ -1669,6 +1740,7 @@ impl<'a> GridEngine<'a> {
                                     lo,
                                     hi,
                                     active_net,
+                                    active_clr,
                                     present_penalty,
                                 ) else {
                                     continue;
@@ -1723,7 +1795,6 @@ impl<'a> GridEngine<'a> {
     }
 
     #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
     fn astar_search(
         &mut self,
         active_net: NetId,
@@ -1731,7 +1802,6 @@ impl<'a> GridEngine<'a> {
         targets: &[usize],
         tier3_targets: &[usize],
         active_w: Nm,
-        track_override: Option<&[bool]>,
         present_penalty: u32,
     ) -> Result<Vec<Cell>, RouteError> {
         let tree_epoch = self.next_tree_epoch();
@@ -1741,7 +1811,9 @@ impl<'a> GridEngine<'a> {
             self.stamp_tree_cell(t, tree_epoch, &mut tree_bboxes[..nl_usize]);
         }
         let tier3_u32: Vec<u32> = tier3_targets.iter().map(|&id| id as u32).collect();
-        let active_clr = self.board.effective_clearance(Some(active_net), None);
+        let active_clr = self
+            .board
+            .effective_clearance(Some(active_net), Some(active_net));
         self.astar_search_to_tree(
             active_net,
             sources,
@@ -1751,8 +1823,6 @@ impl<'a> GridEngine<'a> {
             &tier3_u32,
             active_w,
             active_clr,
-            track_override,
-            None,
             present_penalty,
             None,
         )
@@ -1763,6 +1833,7 @@ impl<'a> GridEngine<'a> {
     /// at grid column `(x, y)`.
     /// Returns `None` if any spanned layer is blocked for vias.
     #[inline]
+    #[expect(clippy::too_many_arguments)]
     fn evaluate_via_span(
         &self,
         x: u32,
@@ -1770,14 +1841,25 @@ impl<'a> GridEngine<'a> {
         lo: u8,
         hi: u8,
         active_net: NetId,
+        active_clr: Nm,
         present_penalty: u32,
     ) -> Option<u32> {
         let mut via_congestion = 0u32;
         for sl in lo..=hi {
             let sidx = self.idx(x, y, sl);
             if self.is_static_via_blocked(sidx)
-                || self.pad_obstacles.is_via_blocked(sidx)
-                || self.fixed_copper.is_via_blocked(sidx)
+                || self.pad_obstacles.is_via_blocked(
+                    self.geom,
+                    self.board,
+                    &self.pad_trees,
+                    self.max_clr,
+                    sidx,
+                    active_net,
+                    active_clr,
+                )
+                || self
+                    .fixed_copper
+                    .is_via_blocked(self.geom, self.board, sidx, active_net, active_clr)
             {
                 return None;
             }
@@ -1883,7 +1965,7 @@ mod tests {
         let board_a = b.build();
 
         let mut engine_a = GridEngine::new(&board_a, &cfg).expect("engine_a");
-        let track_override = engine_a
+        engine_a
             .pad_obstacles
             .begin_net(engine_a.geom, &board_a, sig)
             .expect("begin_net");
@@ -1900,7 +1982,6 @@ mod tests {
                 &[engine_a.idx(ox, oy, 1)],
                 &[],
                 base_w,
-                track_override.as_deref(),
                 400,
             )
             .expect("open source cell must allow vertical via");
@@ -1920,7 +2001,6 @@ mod tests {
                     &[engine_a.idx(tx, ty, 1)],
                     &[],
                     base_w,
-                    track_override.as_deref(),
                     400,
                 ),
                 Err(RouteError::RoutingFailed(_))
@@ -1939,7 +2019,6 @@ mod tests {
                     &[engine_a.idx(fx, fy, 1)],
                     &[],
                     base_w,
-                    track_override.as_deref(),
                     400,
                 ),
                 Err(RouteError::RoutingFailed(_))
@@ -1973,7 +2052,6 @@ mod tests {
                     &[engine_a.idx(hx, hy, 1)],
                     &[],
                     base_w,
-                    track_override.as_deref(),
                     400,
                 ),
                 Err(RouteError::RoutingFailed(_))
@@ -1996,7 +2074,7 @@ mod tests {
         let board_b = b2.build();
         assert!(!board_b.rules.allow_via_in_pad);
         let mut engine_b = GridEngine::new(&board_b, &cfg).expect("engine_b");
-        let track_override_b = engine_b
+        engine_b
             .pad_obstacles
             .begin_net(engine_b.geom, &board_b, sig2)
             .expect("begin_net");
@@ -2010,7 +2088,6 @@ mod tests {
                     &[engine_b.idx(sx, sy, 1)],
                     &[],
                     board_b.rules.trace_width,
-                    track_override_b.as_deref(),
                     400,
                 ),
                 Err(RouteError::RoutingFailed(_))
@@ -2055,7 +2132,7 @@ mod tests {
         let cfg = GridConfig::default();
         let mut engine = GridEngine::new(&board, &cfg).expect("engine init");
         let pad_indices = engine.pad_obstacles.pad_indices(sig).to_vec();
-        let track_override = engine
+        engine
             .pad_obstacles
             .begin_net(engine.geom, &board, sig)
             .expect("begin_net");
@@ -2072,8 +2149,6 @@ mod tests {
             board.rules.clearance,
             &pad_indices,
             &comp0,
-            track_override.as_deref(),
-            None,
             &mut all_entries,
         );
         assert!(comp0_tier3.is_empty(), "open pads must resolve in Tier 1");
@@ -2094,7 +2169,6 @@ mod tests {
                 &[dst, dst],
                 &[],
                 board.rules.trace_width,
-                track_override.as_deref(),
                 400,
             )
             .expect("duplicate sources/targets must still route cleanly");
@@ -2111,29 +2185,13 @@ mod tests {
         engine.static_flags[dst] |= crate::grid::STATIC_TRACK_BLOCKED;
         assert!(
             matches!(
-                engine.astar_search(
-                    sig,
-                    &[src],
-                    &[dst],
-                    &[],
-                    board.rules.trace_width,
-                    track_override.as_deref(),
-                    400,
-                ),
+                engine.astar_search(sig, &[src], &[dst], &[], board.rules.trace_width, 400),
                 Err(RouteError::RoutingFailed(_))
             ),
             "non-Tier-3 blocked target must NOT bypass static obstacles"
         );
         let tier3_path = engine
-            .astar_search(
-                sig,
-                &[src],
-                &[dst],
-                &[dst],
-                board.rules.trace_width,
-                track_override.as_deref(),
-                400,
-            )
+            .astar_search(sig, &[src], &[dst], &[dst], board.rules.trace_width, 400)
             .expect("Tier-3 target cell must allow scoped obstacle bypass");
         assert_eq!(tier3_path.last().copied(), Some(engine.cell_of(dst)));
         engine.pad_obstacles.end_net(engine.geom, &board, sig);
@@ -2219,8 +2277,6 @@ mod tests {
                 &[],
                 board.rules.trace_width,
                 board.rules.clearance,
-                None,
-                None,
                 400,
                 None,
             )
@@ -2249,7 +2305,7 @@ mod tests {
 
         let mut wrap_bboxes = [LayerBbox::EMPTY; 256];
         engine.stamp_tree_cell(real_goal, wrapped, &mut wrap_bboxes[..nl]);
-        let track_override = engine
+        engine
             .pad_obstacles
             .begin_net(engine.geom, &board, gnd)
             .expect("begin_net");
@@ -2263,8 +2319,6 @@ mod tests {
                 &[],
                 board.rules.trace_width,
                 board.rules.clearance,
-                track_override.as_deref(),
-                None,
                 400,
                 None,
             )
@@ -2283,7 +2337,7 @@ mod tests {
         let c_free = engine.idx(11, 16, 0);
         engine.occ_track[c_near] = 1;
         engine.history[c_near] = 500;
-        let track_override = engine
+        engine
             .pad_obstacles
             .begin_net(engine.geom, &board, gnd)
             .expect("begin_net");
@@ -2297,8 +2351,6 @@ mod tests {
                 &[],
                 board.rules.trace_width,
                 board.rules.clearance,
-                track_override.as_deref(),
-                None,
                 400,
                 None,
             )
@@ -2624,12 +2676,11 @@ mod tests {
         let edge_t = board2.rules.edge_clearance.0 as f64 + w.half_f64(); // 0.5mm
 
         // Tier-1b test on P_T1B (pad_idx=1): only cell (12, 12) = (6.0, 6.0) is Tier-1b; no Tier-1a!
-        let ov = eng2
-            .pad_obstacles
+        eng2.pad_obstacles
             .begin_net(eng2.geom, &board2, na)
             .unwrap();
         let mut entries = Vec::new();
-        eng2.resolve_pad_entries_for_pad(na, w, clr, 1, ov.as_deref(), None, &mut entries);
+        eng2.resolve_pad_entries_for_pad(na, w, clr, 1, &mut entries);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].cell_idx, eng2.idx(12, 12, 0));
         assert!(!entries[0].is_tier3);
@@ -2637,7 +2688,7 @@ mod tests {
         // Tier-1b stub-blocked test on P_T1B_BLK (pad_idx=3): cell (12, 6) has d <= half_t,
         // is statically unblocked, yet is_stub_clear is false -> must NOT be accepted as non-tier3!
         entries.clear();
-        eng2.resolve_pad_entries_for_pad(na, w, clr, 3, ov.as_deref(), None, &mut entries);
+        eng2.resolve_pad_entries_for_pad(na, w, clr, 3, &mut entries);
         let c12_6 = eng2.idx(12, 6, 0);
         assert!(
             !entries.iter().any(|e| e.cell_idx == c12_6 && !e.is_tier3),
@@ -2648,12 +2699,12 @@ mod tests {
         // like (5,6), (6,5), (5,5) are clear! (5,6) and (6,5) are ~0.55mm; (4,4) is ~1.48mm > min_dist + 0.25mm -> excluded!
         let c66 = eng2.idx(6, 6, 0);
         eng2.static_flags[c66] |= crate::grid::STATIC_TRACK_BLOCKED;
-        // Also pad-block (6,5) via track_override to test pad_obstacles check in Tier-2 (`||` vs `&&`)
+        // Also pad-block (6,5) via pad_occ_track to test pad_obstacles check in Tier-2 (`||` vs `&&`)
         let c65 = eng2.idx(6, 5, 0);
-        let mut t2_ov = vec![false; eng2.geom.total_cells()];
-        t2_ov[c65] = true;
+        eng2.pad_obstacles.adjust_test_track_occ(c65, true);
         entries.clear();
-        eng2.resolve_pad_entries_for_pad(na, w, clr, 0, Some(&t2_ov), None, &mut entries);
+        eng2.resolve_pad_entries_for_pad(na, w, clr, 0, &mut entries);
+        eng2.pad_obstacles.adjust_test_track_occ(c65, false);
         eng2.static_flags[c66] &= !crate::grid::STATIC_TRACK_BLOCKED;
         let resolved_cells: Vec<usize> = entries.iter().map(|e| e.cell_idx).collect();
         assert!(resolved_cells.contains(&eng2.idx(5, 6, 0)));
@@ -2740,8 +2791,6 @@ mod tests {
                 &[],
                 w,
                 clr,
-                None,
-                None,
                 400,
                 None,
             )
@@ -2760,8 +2809,6 @@ mod tests {
                 &[],
                 w,
                 clr,
-                None,
-                None,
                 400,
                 None,
             )
@@ -2785,8 +2832,6 @@ mod tests {
                 &[],
                 w,
                 clr,
-                None,
-                None,
                 400,
                 None,
             )
@@ -2809,8 +2854,6 @@ mod tests {
                 &[],
                 w,
                 clr,
-                None,
-                None,
                 400,
                 None,
             )
@@ -2834,8 +2877,6 @@ mod tests {
                 &[],
                 w,
                 clr,
-                None,
-                None,
                 400,
                 None,
             )
@@ -2859,8 +2900,6 @@ mod tests {
                 &[],
                 board1.rules.trace_width,
                 clr,
-                None,
-                None,
                 400,
                 None,
             )
@@ -3037,19 +3076,28 @@ mod tests {
         let mut eng3 = GridEngine::new(&board3, &cfg).expect("eng3");
         let route_main = eng3.route_net(n_main, 400, None).expect("route_main");
         assert_eq!(route_main.vias, vec![(6, 12, 0, 2)]);
-        let ov3 = eng3
-            .pad_obstacles
+        eng3.pad_obstacles
             .begin_net(eng3.geom, &board3, n_main)
             .expect("begin_net");
         let (vx, vy, _, _) = route_main.vias[0];
         let barrel_l1 = eng3.idx(vx, vy, 1);
+        let main_w = Nm::from_mm(1.0);
+        let main_clr = board3.effective_clearance(Some(n_main), Some(n_main));
         assert!(
-            !eng3.is_track_cell_statically_blocked(vx, vy, 1, barrel_l1, Nm::from_mm(1.0)),
+            !eng3.is_track_cell_statically_blocked(vx, vy, 1, barrel_l1, main_w),
             "barrel L1 cell must be statically unblocked"
         );
         assert!(
-            eng3.pad_obstacles
-                .is_track_blocked(barrel_l1, ov3.as_deref()),
+            eng3.pad_obstacles.is_track_blocked(
+                eng3.geom,
+                &board3,
+                &eng3.pad_trees,
+                eng3.max_clr,
+                barrel_l1,
+                n_main,
+                main_w,
+                main_clr,
+            ),
             "barrel L1 cell must be pad-blocked for wide trace"
         );
         assert_ne!(
@@ -3583,9 +3631,9 @@ mod tests {
         let cfg = GridConfig::default();
         let mut eng = GridEngine::new_seeded(&board, &cfg, &seed).unwrap();
         let active_w = board.effective_trace_width(n1);
-        let active_clr = board.effective_clearance(Some(n1), None);
-        let track_ov = eng.pad_obstacles.begin_net(eng.geom, &board, n1).unwrap();
-        let fixed_ov = eng.fixed_copper.begin_net(eng.geom, &board, n1);
+        let active_clr = board.effective_clearance(Some(n1), Some(n1));
+        eng.pad_obstacles.begin_net(eng.geom, &board, n1).unwrap();
+        eng.fixed_copper.begin_net(eng.geom, &board, n1);
 
         let comp = SeededComponent {
             local_pads: Vec::new(),
@@ -3596,14 +3644,7 @@ mod tests {
         let mut bboxes = vec![LayerBbox::EMPTY; eng.geom.nl as usize];
         eng.tree_epoch += 1;
         let ep = eng.tree_epoch;
-        eng.stamp_component_seeded_targets(
-            &comp,
-            active_w,
-            track_ov.as_deref(),
-            fixed_ov.as_ref(),
-            ep,
-            &mut bboxes,
-        );
+        eng.stamp_component_seeded_targets(&comp, n1, active_w, active_clr, ep, &mut bboxes);
 
         let is_stamped = |eng: &GridEngine, x: f64, y: f64, l: u8| {
             let (gx, gy) = eng.snap_point(Point::mm(x, y));
@@ -3696,15 +3737,7 @@ mod tests {
         let idx_smd_pwr = board.pads.iter().position(|p| p.name == "SMD_PWR").unwrap();
 
         let mut entries = Vec::new();
-        eng.resolve_pad_entries_for_pad(
-            n1,
-            active_w,
-            active_clr,
-            idx_tht_clear,
-            track_ov.as_deref(),
-            fixed_ov.as_ref(),
-            &mut entries,
-        );
+        eng.resolve_pad_entries_for_pad(n1, active_w, active_clr, idx_tht_clear, &mut entries);
         assert!(!entries.is_empty());
         assert!(
             entries.iter().all(|e| eng.cell_of(e.cell_idx).l != 1),
@@ -3712,15 +3745,7 @@ mod tests {
         );
 
         entries.clear();
-        eng.resolve_pad_entries_for_pad(
-            n1,
-            active_w,
-            active_clr,
-            idx_tht_t3,
-            track_ov.as_deref(),
-            fixed_ov.as_ref(),
-            &mut entries,
-        );
+        eng.resolve_pad_entries_for_pad(n1, active_w, active_clr, idx_tht_t3, &mut entries);
         assert!(!entries.is_empty());
         assert!(entries.iter().all(|e| e.is_tier3));
         assert!(
@@ -3729,15 +3754,7 @@ mod tests {
         );
 
         entries.clear();
-        eng.resolve_pad_entries_for_pad(
-            n1,
-            active_w,
-            active_clr,
-            idx_smd_pwr,
-            track_ov.as_deref(),
-            fixed_ov.as_ref(),
-            &mut entries,
-        );
+        eng.resolve_pad_entries_for_pad(n1, active_w, active_clr, idx_smd_pwr, &mut entries);
         assert_eq!(entries.len(), 1);
         assert!(entries[0].is_tier3);
         assert_eq!(eng.cell_of(entries[0].cell_idx).l, 1);
@@ -3752,24 +3769,26 @@ mod tests {
         let (fx, fy) = eng.snap_point(Point::mm(18.25, 12.0));
         let fixed_blk_cell = eng.idx(fx, fy, 0);
         assert!(!eng.is_track_cell_statically_blocked(fx, fy, 0, fixed_blk_cell, active_w));
-        assert!(
-            !eng.pad_obstacles
-                .is_track_blocked(fixed_blk_cell, track_ov.as_deref())
-        );
-        assert!(
-            eng.fixed_copper
-                .is_track_blocked(fixed_blk_cell, fixed_ov.as_ref())
-        );
-        entries.clear();
-        eng.resolve_pad_entries_for_pad(
+        assert!(!eng.pad_obstacles.is_track_blocked(
+            eng.geom,
+            &board,
+            &eng.pad_trees,
+            eng.max_clr,
+            fixed_blk_cell,
             n1,
             active_w,
             active_clr,
-            idx_smd_fix,
-            track_ov.as_deref(),
-            fixed_ov.as_ref(),
-            &mut entries,
-        );
+        ));
+        assert!(eng.fixed_copper.is_track_blocked(
+            eng.geom,
+            &board,
+            fixed_blk_cell,
+            n1,
+            active_w,
+            active_clr,
+        ));
+        entries.clear();
+        eng.resolve_pad_entries_for_pad(n1, active_w, active_clr, idx_smd_fix, &mut entries);
         assert!(!entries.is_empty());
         assert!(
             entries.iter().all(|e| e.cell_idx != fixed_blk_cell),
@@ -3783,11 +3802,11 @@ mod tests {
         let (board_bb, n1_bb, n_for_bb) = build_board(true);
         let seed_bb = make_seed(n1_bb, n_for_bb);
         let mut eng_bb = GridEngine::new_seeded(&board_bb, &cfg, &seed_bb).unwrap();
-        let track_ov_bb = eng_bb
+        eng_bb
             .pad_obstacles
             .begin_net(eng_bb.geom, &board_bb, n1_bb)
             .unwrap();
-        let fixed_ov_bb = eng_bb.fixed_copper.begin_net(eng_bb.geom, &board_bb, n1_bb);
+        eng_bb.fixed_copper.begin_net(eng_bb.geom, &board_bb, n1_bb);
         let comp_bb = SeededComponent {
             local_pads: Vec::new(),
             fixed_track_indices: Vec::new(),
@@ -3799,9 +3818,9 @@ mod tests {
         let ep_bb = eng_bb.tree_epoch;
         eng_bb.stamp_component_seeded_targets(
             &comp_bb,
+            n1_bb,
             active_w,
-            track_ov_bb.as_deref(),
-            fixed_ov_bb.as_ref(),
+            active_clr,
             ep_bb,
             &mut bboxes_bb,
         );
@@ -3856,7 +3875,7 @@ mod tests {
         };
         let mut eng = GridEngine::new(&board, &cfg).unwrap();
         let active_w = board.effective_trace_width(n1);
-        let ov = eng.pad_obstacles.begin_net(eng.geom, &board, n1).unwrap();
+        eng.pad_obstacles.begin_net(eng.geom, &board, n1).unwrap();
 
         // 1. Diagonal exact pad BVH check via `PAD_EDGE_NEARBY`:
         //    From (5.0, 5.0) to (5.5, 5.5) on L0: both endpoints are clear, yet the diagonal
@@ -3870,7 +3889,6 @@ mod tests {
                 &[eng.idx(tx, ty, 0)],
                 &[],
                 active_w,
-                ov.as_deref(),
                 400,
             )
             .unwrap();
@@ -3884,16 +3902,8 @@ mod tests {
         let (bx, by) = eng.snap_point(Point::mm(2.0, 2.0));
         let src_b = eng.idx(bx, by, 0);
         let dst_straight = eng.idx(bx + 2, by, 0);
-        eng.astar_search(
-            n1,
-            &[src_b],
-            &[dst_straight],
-            &[],
-            active_w,
-            ov.as_deref(),
-            400,
-        )
-        .unwrap();
+        eng.astar_search(n1, &[src_b], &[dst_straight], &[], active_w, 400)
+            .unwrap();
         assert_eq!(eng.g_score[dst_straight], 200);
 
         // 3. Forced bend on L0: from (2.0, 2.0) to (2.5, 2.5) with high diag_cost so it takes
@@ -3903,21 +3913,13 @@ mod tests {
             ..cfg
         };
         let mut eng_bend = GridEngine::new(&board, &cfg_bend).unwrap();
-        let ov_b = eng_bend
+        eng_bend
             .pad_obstacles
             .begin_net(eng_bend.geom, &board, n1)
             .unwrap();
         let dst_bend = eng_bend.idx(bx + 1, by + 1, 0);
         eng_bend
-            .astar_search(
-                n1,
-                &[src_b],
-                &[dst_bend],
-                &[],
-                active_w,
-                ov_b.as_deref(),
-                400,
-            )
+            .astar_search(n1, &[src_b], &[dst_bend], &[], active_w, 400)
             .unwrap();
         assert_eq!(eng_bend.g_score[dst_bend], 270);
         eng_bend.pad_obstacles.end_net(eng_bend.geom, &board, n1);
@@ -3925,23 +3927,15 @@ mod tests {
         // 4. Vertical move on odd layer L1 (preferred direction -> NO layer_bias_cost):
         let src_l1 = eng.idx(bx, by, 1);
         let dst_l1_v = eng.idx(bx, by + 1, 1);
-        eng.astar_search(
-            n1,
-            &[src_l1],
-            &[dst_l1_v],
-            &[],
-            active_w,
-            ov.as_deref(),
-            400,
-        )
-        .unwrap();
+        eng.astar_search(n1, &[src_l1], &[dst_l1_v], &[], active_w, 400)
+            .unwrap();
         assert_eq!(eng.g_score[dst_l1_v], 100);
 
         // 5. History / 4 cost when occ == 0 (history = 12 -> +3, killing > -> >=, / -> %, / -> *):
         let dst_hist = eng.idx(bx + 1, by, 0);
         eng.occ_track[dst_hist] = 0;
         eng.history[dst_hist] = 12;
-        eng.astar_search(n1, &[src_b], &[dst_hist], &[], active_w, ov.as_deref(), 400)
+        eng.astar_search(n1, &[src_b], &[dst_hist], &[], active_w, 400)
             .unwrap();
         assert_eq!(eng.g_score[dst_hist], 103);
 
@@ -3993,8 +3987,8 @@ mod tests {
         };
         let mut eng = GridEngine::new(&board, &cfg).unwrap();
         let active_w = board.effective_trace_width(n_wide);
-        let ov = eng
-            .pad_obstacles
+        let active_clr = board.effective_clearance(Some(n_wide), Some(n_wide));
+        eng.pad_obstacles
             .begin_net(eng.geom, &board, n_wide)
             .unwrap();
 
@@ -4004,32 +3998,120 @@ mod tests {
         let dst_l1 = eng.idx(cx, cy - 4, 1); // (5.0, 4.0) on L1
 
         assert!(
-            !eng.pad_obstacles.is_via_blocked(landing_l1),
+            !eng.pad_obstacles.is_via_blocked(
+                eng.geom,
+                &board,
+                &eng.pad_trees,
+                eng.max_clr,
+                landing_l1,
+                n_wide,
+                active_clr,
+            ),
             "landing cell must be via-legal to exercise the wide-trace via-landing bug"
         );
         assert!(
-            eng.pad_obstacles
-                .is_track_blocked(landing_l1, ov.as_deref()),
+            eng.pad_obstacles.is_track_blocked(
+                eng.geom,
+                &board,
+                &eng.pad_trees,
+                eng.max_clr,
+                landing_l1,
+                n_wide,
+                active_w,
+                active_clr,
+            ),
             "landing cell must be track-blocked at active_w = 0.80mm"
         );
 
         let path = eng
-            .astar_search(
-                n_wide,
-                &[src_l0],
-                &[dst_l1],
-                &[],
-                active_w,
-                ov.as_deref(),
-                400,
-            )
+            .astar_search(n_wide, &[src_l0], &[dst_l1], &[], active_w, 400)
             .unwrap();
         assert!(
             !path.contains(&Cell { x: cx, y: cy, l: 1 }),
             "A* must not drop a via onto a track-blocked non-target cell on L1; got path={path:?}"
         );
-
         eng.pad_obstacles.end_net(eng.geom, &board, n_wide);
+
+        // Isolate L0 source `(cx, cy, 0)` so the ONLY path to L1 is an in-place via at `(cx, cy)`:
+        // 1. Landing cell blocked ONLY by foreign pad (statically & fixed clear) -> MUST fail!
+        //    (Kills `|| -> &&` on `static || pad_obstacles` at via landing!)
+        let mut eng_pad_iso = GridEngine::new(&board, &cfg).unwrap();
+        for &(dx, dy) in &DIRS {
+            if let Some((nx, ny)) = eng_pad_iso.offset_xy(cx, cy, dx, dy) {
+                let id = eng_pad_iso.idx(nx, ny, 0);
+                eng_pad_iso.static_flags[id] |= crate::grid::STATIC_TRACK_BLOCKED;
+            }
+        }
+        eng_pad_iso
+            .pad_obstacles
+            .begin_net(eng_pad_iso.geom, &board, n_wide)
+            .unwrap();
+        assert!(
+            matches!(
+                eng_pad_iso.astar_search(n_wide, &[src_l0], &[dst_l1], &[], active_w, 400),
+                Err(RouteError::RoutingFailed(_))
+            ),
+            "isolated L0 source must refuse via landing on pad-track-blocked non-target cell"
+        );
+        assert_ne!(
+            eng_pad_iso.seen_gen[landing_l1], eng_pad_iso.cur_gen,
+            "pad-track-blocked via landing cell must be pruned before A* expansion"
+        );
+        eng_pad_iso
+            .pad_obstacles
+            .end_net(eng_pad_iso.geom, &board, n_wide);
+
+        // 2. Landing cell blocked ONLY by foreign fixed track (statically & pad clear, via-legal) -> MUST fail!
+        //    (Kills `|| -> &&` on `... || fixed_copper` at via landing!)
+        let mut b_fix = Board::builder("wide_via_fix", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(2)
+            .rules(pcb_core::DesignRules {
+                trace_width: Nm::from_mm(0.25),
+                clearance: Nm::from_mm(0.20),
+                via_diameter: Nm::from_mm(0.60),
+                via_drill: Nm::from_mm(0.30),
+                edge_clearance: Nm::from_mm(0.30),
+                ..pcb_core::DesignRules::default()
+            });
+        let n_wf = b_fix.add_net_with_rules("PWR", Some(Nm::from_mm(0.80)), None);
+        let n_ff = b_fix.add_net("SIG");
+        let board_fix = b_fix.build();
+        // Foreign fixed track on L1 along y = 5.65 (w=0.20 -> hw=0.10):
+        // Distance to (5.0, 5.0) is 0.65mm:
+        //   via req = 0.10 + 0.30 + 0.20 = 0.60mm -> VIA LEGAL!
+        //   track req = 0.10 + 0.40 + 0.20 = 0.70mm -> TRACK BLOCKED!
+        let seed_fix = pcb_core::RouteSeed {
+            locked_tracks: vec![Track {
+                start: Point::mm(4.5, 5.65),
+                end: Point::mm(5.5, 5.65),
+                width: Nm::from_mm(0.20),
+                layer: LayerId(1),
+                net: n_ff,
+            }],
+            ..Default::default()
+        };
+        let mut eng_fix = GridEngine::new_seeded(&board_fix, &cfg, &seed_fix).unwrap();
+        for &(dx, dy) in &DIRS {
+            if let Some((nx, ny)) = eng_fix.offset_xy(cx, cy, dx, dy) {
+                let id = eng_fix.idx(nx, ny, 0);
+                eng_fix.static_flags[id] |= crate::grid::STATIC_TRACK_BLOCKED;
+            }
+        }
+        eng_fix
+            .fixed_copper
+            .begin_net(eng_fix.geom, &board_fix, n_wf);
+        assert!(
+            matches!(
+                eng_fix.astar_search(n_wf, &[src_l0], &[dst_l1], &[], active_w, 400),
+                Err(RouteError::RoutingFailed(_))
+            ),
+            "isolated L0 source must refuse via landing on fixed-copper-track-blocked non-target cell"
+        );
+        assert_ne!(
+            eng_fix.seen_gen[landing_l1], eng_fix.cur_gen,
+            "fixed-copper-track-blocked via landing cell must be pruned before A* expansion"
+        );
+        eng_fix.fixed_copper.end_net(eng_fix.geom, &board_fix, n_wf);
     }
 
     #[test]
@@ -4163,43 +4245,32 @@ mod tests {
             max_neckdown_length: Nm::from_mm(1.50),
             ..Default::default()
         };
-        let eng = GridEngine::new(&board, &cfg).unwrap();
+        let mut eng = GridEngine::new(&board, &cfg).unwrap();
         let active_w = Nm::from_mm(0.60);
         let active_clr = Nm::from_mm(0.15);
 
         // Block all cells on L0 except (gx + 4, gy) = (6.0mm, 5.0mm), 4 pitches (1.00mm) away.
         // Real req_r = 4 finds it as Tier-2; `-`, `+ 1 -> * 1`, and `/ -> %` all give radius <= 3 -> Tier-3!
         let (gx, gy) = eng.snap_point(Point::mm(5.0, 5.0));
-        let mut mask = vec![true; eng.geom.total_cells()];
-        mask[eng.idx(gx + 4, gy, 0)] = false;
+        let c4 = eng.idx(gx + 4, gy, 0);
+        let c5 = eng.idx(gx + 5, gy, 0);
+        let saved_flags = eng.static_flags.clone();
+        for f in &mut eng.static_flags {
+            *f |= crate::grid::STATIC_TRACK_BLOCKED;
+        }
+        eng.static_flags[c4] = saved_flags[c4];
         let mut entries = Vec::new();
-        eng.resolve_pad_entries_for_pad(
-            pwr,
-            active_w,
-            active_clr,
-            0,
-            Some(&mask),
-            None,
-            &mut entries,
-        );
+        eng.resolve_pad_entries_for_pad(pwr, active_w, active_clr, 0, &mut entries);
         assert_eq!(entries.len(), 1);
         assert!(!entries[0].is_tier3);
-        assert_eq!(entries[0].cell_idx, eng.idx(gx + 4, gy, 0));
+        assert_eq!(entries[0].cell_idx, c4);
 
         // Now unblock ONLY (gx + 5, gy) = 5 pitches (1.25mm <= 1.50mm max_neckdown_length):
         // Real req_r = 4 must NOT reach 5 pitches -> Tier-3! (`+ -> *` gives cap_r = 6 -> finds Tier-2!)
-        mask[eng.idx(gx + 4, gy, 0)] = true;
-        mask[eng.idx(gx + 5, gy, 0)] = false;
+        eng.static_flags[c4] |= crate::grid::STATIC_TRACK_BLOCKED;
+        eng.static_flags[c5] = saved_flags[c5];
         entries.clear();
-        eng.resolve_pad_entries_for_pad(
-            pwr,
-            active_w,
-            active_clr,
-            0,
-            Some(&mask),
-            None,
-            &mut entries,
-        );
+        eng.resolve_pad_entries_for_pad(pwr, active_w, active_clr, 0, &mut entries);
         assert!(
             entries.iter().all(|e| e.is_tier3),
             "5-pitch cell exceeds req_r=4 and must fall back to Tier-3"
@@ -4212,19 +4283,15 @@ mod tests {
             max_neckdown_length: Nm::from_mm(1.00),
             ..Default::default()
         };
-        let eng_exact = GridEngine::new(&board, &cfg_exact).unwrap();
-        mask[eng.idx(gx + 5, gy, 0)] = true;
-        mask[eng.idx(gx + 4, gy, 0)] = false;
+        let mut eng_exact = GridEngine::new(&board, &cfg_exact).unwrap();
+        let c4_exact = eng_exact.idx(gx + 4, gy, 0);
+        let saved_exact = eng_exact.static_flags.clone();
+        for f in &mut eng_exact.static_flags {
+            *f |= crate::grid::STATIC_TRACK_BLOCKED;
+        }
+        eng_exact.static_flags[c4_exact] = saved_exact[c4_exact];
         entries.clear();
-        eng_exact.resolve_pad_entries_for_pad(
-            pwr,
-            active_w,
-            active_clr,
-            0,
-            Some(&mask),
-            None,
-            &mut entries,
-        );
+        eng_exact.resolve_pad_entries_for_pad(pwr, active_w, active_clr, 0, &mut entries);
         assert_eq!(entries.len(), 1);
         assert!(
             !entries[0].is_tier3,
@@ -4256,20 +4323,16 @@ mod tests {
             max_neckdown_length: Nm::from_mm(0.70),
             ..Default::default()
         };
-        let eng_cap = GridEngine::new(&board_cap, &cfg_cap).unwrap();
+        let mut eng_cap = GridEngine::new(&board_cap, &cfg_cap).unwrap();
         let (cgx, cgy) = eng_cap.snap_point(Point::mm(5.10, 5.0));
-        let mut cap_mask = vec![true; eng_cap.geom.total_cells()];
-        cap_mask[eng_cap.idx(cgx + 3, cgy, 0)] = false;
+        let c_cap = eng_cap.idx(cgx + 3, cgy, 0);
+        let saved_cap = eng_cap.static_flags.clone();
+        for f in &mut eng_cap.static_flags {
+            *f |= crate::grid::STATIC_TRACK_BLOCKED;
+        }
+        eng_cap.static_flags[c_cap] = saved_cap[c_cap];
         entries.clear();
-        eng_cap.resolve_pad_entries_for_pad(
-            p_cap,
-            active_w,
-            active_clr,
-            0,
-            Some(&cap_mask),
-            None,
-            &mut entries,
-        );
+        eng_cap.resolve_pad_entries_for_pad(p_cap, active_w, active_clr, 0, &mut entries);
         assert!(
             entries.iter().all(|e| e.is_tier3),
             "dx=3 must be outside cap_r=2"
@@ -4286,23 +4349,24 @@ mod tests {
             max_neckdown_length: Nm::from_mm(2.0),
             ..Default::default()
         };
-        let eng_cut = GridEngine::new(&board_cap, &cfg_cut).unwrap();
+        let mut eng_cut = GridEngine::new(&board_cap, &cfg_cut).unwrap();
         let (kgx, kgy) = eng_cut.snap_point(Point::mm(5.10, 5.0));
-        let mut cut_mask = vec![true; eng_cut.geom.total_cells()];
+        let saved_cut = eng_cut.static_flags.clone();
+        for f in &mut eng_cut.static_flags {
+            *f |= crate::grid::STATIC_TRACK_BLOCKED;
+        }
         let c_min = eng_cut.idx(kgx + 1, kgy, 0);
         let c_mid = eng_cut.idx(kgx - 1, kgy, 0);
         let c_far = eng_cut.idx(kgx + 2, kgy, 0);
-        cut_mask[c_min] = false;
-        cut_mask[c_mid] = false;
-        cut_mask[c_far] = false;
+        eng_cut.static_flags[c_min] = saved_cut[c_min];
+        eng_cut.static_flags[c_mid] = saved_cut[c_mid];
+        eng_cut.static_flags[c_far] = saved_cut[c_far];
         entries.clear();
         eng_cut.resolve_pad_entries_for_pad(
             p_cap,
             Nm::from_mm(0.20),
             Nm::from_mm(0.15),
             0,
-            Some(&cut_mask),
-            None,
             &mut entries,
         );
         let got_cells: Vec<usize> = entries.iter().map(|e| e.cell_idx).collect();
@@ -4375,7 +4439,7 @@ mod tests {
         let board_p2 = b_p2.build();
         let cfg_p2 = GridConfig::default();
         let mut eng_p2 = GridEngine::new(&board_p2, &cfg_p2).unwrap();
-        let ov_p2 = eng_p2
+        eng_p2
             .pad_obstacles
             .begin_net(eng_p2.geom, &board_p2, p2_net)
             .unwrap();
@@ -4387,8 +4451,6 @@ mod tests {
             Nm::from_mm(0.80),
             Nm::from_mm(0.15),
             0,
-            ov_p2.as_deref(),
-            None,
             &mut entries,
         );
         assert!(!entries.is_empty());
@@ -4406,8 +4468,6 @@ mod tests {
             Nm::from_mm(0.80),
             Nm::from_mm(0.15),
             3,
-            ov_p2.as_deref(),
-            None,
             &mut entries,
         );
         assert!(!entries.is_empty());
@@ -4529,9 +4589,9 @@ mod tests {
         );
 
         // 3. resolve_pad_entries_for_pad on SELF_THT (flashed on L0 & L3 only) stays flashed-only!
-        let ov = eng.pad_obstacles.begin_net(eng.geom, &board, n1).unwrap();
+        eng.pad_obstacles.begin_net(eng.geom, &board, n1).unwrap();
         let mut entries = Vec::new();
-        eng.resolve_pad_entries_for_pad(n1, w, clr, 0, ov.as_deref(), None, &mut entries);
+        eng.resolve_pad_entries_for_pad(n1, w, clr, 0, &mut entries);
         assert!(!entries.is_empty());
         assert!(
             entries.iter().all(|e| {
@@ -4726,15 +4786,7 @@ mod tests {
         let src = eng.idx(4, 4, 0);
         let dst_one = eng.idx(4, 5, 0); // wrong-dir vertical on even L0: ortho + layer_bias = 2.5B
         let path = eng
-            .astar_search(
-                n1,
-                &[src],
-                &[dst_one],
-                &[],
-                board.rules.trace_width,
-                None,
-                400,
-            )
+            .astar_search(n1, &[src], &[dst_one], &[], board.rules.trace_width, 400)
             .expect("saturating A* must not overflow");
         assert_eq!(path.last().copied(), Some(Cell { x: 4, y: 5, l: 0 }));
         assert_eq!(eng.g_score[dst_one], 2_500_000_000);
@@ -4755,7 +4807,6 @@ mod tests {
             &[eng_max.idx(5, 5, 0)],
             &[],
             board.rules.trace_width,
-            None,
             u32::MAX,
         );
     }
@@ -4855,12 +4906,11 @@ mod tests {
         let nl = eng.geom.nl as usize;
 
         // 1. Narrow net: both pad-adjacent (16, 18) = (4.0, 4.5) and fixed-track-adjacent
-        //    (32, 18) = (8.0, 4.5) MUST be stamped into tree_gen (previously over-blocked by `None`).
-        let ov_pad = eng
-            .pad_obstacles
+        //    (32, 18) = (8.0, 4.5) MUST be stamped into tree_gen via lazy exact BVH queries.
+        eng.pad_obstacles
             .begin_net(eng.geom, &board, n_narrow)
             .unwrap();
-        let ov_fix = eng.fixed_copper.begin_net(eng.geom, &board, n_narrow);
+        eng.fixed_copper.begin_net(eng.geom, &board, n_narrow);
         let ep1 = eng.next_tree_epoch();
         let mut bb1 = [LayerBbox::EMPTY; 256];
         let comp_narrow = SeededComponent {
@@ -4871,29 +4921,29 @@ mod tests {
         };
         eng.stamp_component_seeded_targets(
             &comp_narrow,
+            n_narrow,
             Nm::from_mm(0.15),
-            ov_pad.as_deref(),
-            ov_fix.as_ref(),
+            board.effective_clearance(Some(n_narrow), Some(n_narrow)),
             ep1,
             &mut bb1[..nl],
         );
         assert_eq!(
             eng.tree_gen[eng.idx(16, 18, 0)],
             ep1,
-            "narrow PlaneTrunk cell clear under track_override must be stamped"
+            "narrow PlaneTrunk cell clear under pad lazy BVH must be stamped"
         );
         assert_eq!(
             eng.tree_gen[eng.idx(32, 18, 0)],
             ep1,
-            "narrow PlaneTrunk cell clear under fixed_override must be stamped"
+            "narrow PlaneTrunk cell clear under fixed lazy BVH must be stamped"
         );
         eng.fixed_copper.end_net(eng.geom, &board, n_narrow);
         eng.pad_obstacles.end_net(eng.geom, &board, n_narrow);
 
         // 2. Elevated-clearance HV net: cell (32, 35) = (8.0, 8.75) (0.55mm from F_PAD_HV)
         //    must NOT be stamped into tree_gen (blocked at HV req 0.60mm).
-        let ov_pad_hv = eng.pad_obstacles.begin_net(eng.geom, &board, n_hv).unwrap();
-        let ov_fix_hv = eng.fixed_copper.begin_net(eng.geom, &board, n_hv);
+        eng.pad_obstacles.begin_net(eng.geom, &board, n_hv).unwrap();
+        eng.fixed_copper.begin_net(eng.geom, &board, n_hv);
         let ep2 = eng.next_tree_epoch();
         let mut bb2 = [LayerBbox::EMPTY; 256];
         let comp_hv = SeededComponent {
@@ -4904,9 +4954,9 @@ mod tests {
         };
         eng.stamp_component_seeded_targets(
             &comp_hv,
+            n_hv,
             Nm::from_mm(0.40),
-            ov_pad_hv.as_deref(),
-            ov_fix_hv.as_ref(),
+            board.effective_clearance(Some(n_hv), Some(n_hv)),
             ep2,
             &mut bb2[..nl],
         );
@@ -5308,7 +5358,7 @@ mod tests {
         // 1a. Set PAD_EDGE_NEARBY ONLY on c10 (clear on c11): OR must still run BVH and detour!
         eng.static_flags[c11] &= !PAD_EDGE_NEARBY;
         let p_one_end = eng
-            .astar_search(n1, &[c10], &[c11], &[], w, None, 400)
+            .astar_search(n1, &[c10], &[c11], &[], w, 400)
             .expect("detour");
         assert!(
             p_one_end.len() > 2,
@@ -5318,7 +5368,7 @@ mod tests {
         // 1b. Clear PAD_EDGE_NEARBY on BOTH c10 & c11: fast-path must skip pad BVH -> direct 2-cell step!
         eng.static_flags[c10] &= !PAD_EDGE_NEARBY;
         let p_pad_skip = eng
-            .astar_search(n1, &[c10], &[c11], &[], w, None, 400)
+            .astar_search(n1, &[c10], &[c11], &[], w, 400)
             .expect("direct skip");
         assert_eq!(
             p_pad_skip.len(),
@@ -5336,14 +5386,14 @@ mod tests {
         assert_ne!(saved_c16 & FIXED_EDGE_NEARBY, 0);
         // With FIXED_EDGE_NEARBY intact -> detours (> 2 cells).
         let p_fix_detour = eng
-            .astar_search(n1, &[c16], &[c17], &[], w, None, 400)
+            .astar_search(n1, &[c16], &[c17], &[], w, 400)
             .expect("fixed detour");
         assert!(p_fix_detour.len() > 2);
         // Clearing FIXED_EDGE_NEARBY on both endpoints skips fixed BVH -> direct 2-cell step!
         eng.static_flags[c16] &= !FIXED_EDGE_NEARBY;
         eng.static_flags[c17] &= !FIXED_EDGE_NEARBY;
         let p_fix_skip = eng
-            .astar_search(n1, &[c16], &[c17], &[], w, None, 400)
+            .astar_search(n1, &[c16], &[c17], &[], w, 400)
             .expect("fixed skip");
         assert_eq!(
             p_fix_skip.len(),
@@ -5359,7 +5409,7 @@ mod tests {
         assert_ne!(eng.static_flags[corr_src] & FIXED_EDGE_NEARBY, 0);
         assert_ne!(eng.static_flags[corr_dst] & FIXED_EDGE_NEARBY, 0);
         let p_corr = eng
-            .astar_search(n1, &[corr_src], &[corr_dst], &[], w, None, 400)
+            .astar_search(n1, &[corr_src], &[corr_dst], &[], w, 400)
             .expect("legal FIXED_EDGE_NEARBY corridor must remain passable");
         assert_eq!(
             p_corr.len(),
@@ -5373,13 +5423,25 @@ mod tests {
         let t3_east = eng.idx(5, 4, 0);
         let t3_west = eng.idx(3, 4, 0);
         assert!(eng.is_static_ortho_blocked(t3_src, true));
-        assert!(eng.fixed_copper.is_track_blocked(t3_west, None));
+        assert!(
+            eng.fixed_copper
+                .is_track_blocked(eng.geom, &board, t3_west, n1, w, clr)
+        );
         assert!(!eng.is_static_track_blocked(t3_west));
-        assert!(!eng.pad_obstacles.is_track_blocked(t3_west, None));
+        assert!(!eng.pad_obstacles.is_track_blocked(
+            eng.geom,
+            &board,
+            &eng.pad_trees,
+            eng.max_clr,
+            t3_west,
+            n1,
+            w,
+            clr,
+        ));
 
         // Without Tier-3 source: direct East step (4,4)->(5,4) is blocked by STATIC_ORTHO_E_BLOCKED (> 2 cells).
         let p_no_t3 = eng
-            .astar_search(n1, &[t3_src], &[t3_east], &[], w, None, 400)
+            .astar_search(n1, &[t3_src], &[t3_east], &[], w, 400)
             .expect("detour around KO_T3");
         assert!(p_no_t3.len() > 2);
 
@@ -5397,8 +5459,6 @@ mod tests {
                 &[],
                 w,
                 clr,
-                None,
-                None,
                 400,
                 None,
             )
@@ -5418,8 +5478,6 @@ mod tests {
             &[],
             w,
             clr,
-            None,
-            None,
             400,
             None,
         );
