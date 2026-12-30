@@ -6,7 +6,7 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 
 ## Subdirectories & System Boundaries
 
-- `crates`: [./crates/README.md](./crates/README.md) - All 11 workspace crates (plus the excluded `pcb-ui` macOS desktop viewer) implementing the domain model, routing timeline, DRC verifier, KiCad I/O, SVG renderer, copper-pour pipeline, grid and shape-based routers, test harness, benchmark site generator, and Criterion microbenchmarks:
+- `crates`: [./crates/README.md](./crates/README.md) - All 11 workspace crates (plus the excluded `pcb-ui` macOS desktop viewer and `pcb-wasm` WebAssembly bridge) implementing the domain model, routing timeline, DRC verifier, KiCad I/O, SVG renderer, copper-pour pipeline, grid and shape-based routers, test harness, benchmark site generator, and Criterion microbenchmarks:
   - `crates/pcb-core`: [./crates/pcb-core/README.md](./crates/pcb-core/README.md) - Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), BVH spatial indices, distance/margin kernels, `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, opt-in `RouteObserver`/`RouteEvent`/`RoutePhase` observation seam, seeding helpers, and pluggable `Router` / `SeededRouter` traits (`Send + Sync`).
   - `crates/pcb-trace`: [./crates/pcb-trace/README.md](./crates/pcb-trace/README.md) - `std`-only in-memory indexed routing timeline (`TimelineStore`), owned `FrameSnapshot` random-access seeking, per-zone pour deduplication, and `RecordingObserver`.
   - `crates/pcb-drc`: [./crates/pcb-drc/README.md](./crates/pcb-drc/README.md) - Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), dead-copper & stitching-via classification, ratsnest generation, and routing metrics.
@@ -19,6 +19,8 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
   - `crates/pcb-bench`: [./crates/pcb-bench/README.md](./crates/pcb-bench/README.md) - Static evidence site generator CLI producing a side-by-side comparison dashboard (`index.html`), `metrics.json`, `.nojekyll`, canonical scenario galleries, and KiCad fixture comparisons against existing routed copper for GitHub Pages.
   - `crates/pcb-microbench`: [./crates/pcb-microbench/README.md](./crates/pcb-microbench/README.md) - Isolated Tier 3 Criterion microbenchmarks for DRC, grid routing, shape routing/kernels, copper pours, and spatial queries.
   - `crates/pcb-ui` (excluded from workspace): [./crates/pcb-ui/README.md](./crates/pcb-ui/README.md) - Interactive GPUI-Kit desktop PCB viewer and live scrubbable routing timeline (`macos-latest` CI via [`.github/workflows/ui.yml`](.github/workflows/ui.yml)).
+  - `crates/pcb-wasm` (excluded from workspace): [./crates/pcb-wasm/README.md](./crates/pcb-wasm/README.md) - WebAssembly (`wasm-bindgen`) Web Worker bridge providing KiCad board parsing, `earcutr` polygon triangulation, `serde`-free WebGL2 SDF/mesh binary encoding, and throttled live routing sessions for `web/` (`ubuntu-latest` CI via [`.github/workflows/web.yml`](.github/workflows/web.yml)).
+- `web`: [./web/](./web/) - Self-contained Svelte 5 + TypeScript + Vite 8 + WebGL2 interactive browser PCB viewer (see [ADR-0016](docs/adr/0016-web-frontend-stack-and-js-dependency-policy.md)), built by [`.github/actions/build-web/action.yml`](.github/actions/build-web/action.yml) and published alongside the evidence site at `./viewer/` on GitHub Pages.
 
 ### Planned Crates
 
@@ -48,12 +50,13 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 
 - Run: `cargo test`
 
-### Running Tests, Desktop Viewer & Generating the Evidence Site
+### Running Tests, Viewers & Generating the Evidence Site
 
 ```bash
 cargo test --workspace -- --nocapture
 cargo run --release -p pcb-bench -- --out target/pcb-pages
 cargo run --release --manifest-path crates/pcb-ui/Cargo.toml
+pnpm --dir web install --frozen-lockfile && pnpm --dir web run dev
 ```
 
 Every harness test run emits standalone SVGs under `target/pcb-svg/<router-name>/index.html` (override with `PCB_SVG_DIR`). Running `pcb-bench` builds the full comparison dashboard at `target/pcb-pages/index.html` along with `metrics.json`.
@@ -84,11 +87,33 @@ PCB_FIXTURES_DIR=/path/to/fixtures cargo run --release --manifest-path crates/pc
   - `1`–`9` — Toggle copper layers 1–9
   - `Cmd+Q` — Cancel any active run and quit cleanly
 
+### Interactive Web Viewer (`crates/pcb-wasm`, `web/`, & `./viewer/`)
+
+`web/` is a self-contained Svelte 5 + TypeScript + Vite 8 + WebGL2 browser viewer backed by the excluded `crates/pcb-wasm` Web Worker bridge (`wasm-bindgen` + `earcutr` + `pcb-pour` with `default-features = false`). It runs `GridRouter` and `ShapeRouter` (wrapped in `PourPipeline`) directly in the browser over bundled KiCad fixtures with pan/zoom, layer toggles, and live timeline scrubbing.
+
+Run locally (requires Node.js 22+, `pnpm`, `rustup target add wasm32-unknown-unknown`, and `wasm-bindgen-cli` matching `crates/pcb-wasm/Cargo.lock`):
+
+```bash
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web run dev
+```
+
+Verify `pcb-wasm` and `web/` locally (mirroring [`.github/workflows/web.yml`](.github/workflows/web.yml)):
+
+```bash
+cargo test --manifest-path crates/pcb-wasm/Cargo.toml -- --nocapture
+cargo deny --manifest-path crates/pcb-wasm/Cargo.toml check licenses
+pnpm --dir web run build
+pnpm --dir web run check && pnpm --dir web run lint && pnpm --dir web run format:check && pnpm --dir web run licenses && pnpm --dir web run test
+```
+
+On GitHub Pages, the production web bundle is mounted at `./viewer/` (`https://domesticmouse.github.io/pcb-router-rs/viewer/`) alongside the evidence dashboard, which deep-links directly to `./viewer/` in the header and `./viewer/?fixture=<id>&mode=<reference|grid|shape>` on each KiCad fixture row.
+
 ### Adding KiCad `.kicad_pcb` Fixtures
 
 Drop routed KiCad 6–10 `.kicad_pcb` files (and optional sibling `.kicad_pro` files) into [`fixtures/kicad/`](fixtures/kicad/README.md). They are automatically discovered by both `cargo test` and `pcb-bench`, which evaluate your existing routing as a `kicad-reference` baseline and compare every router on pass/fail, wirelength (`mm` / `%`), via delta, DRC count, solve time, and side-by-side SVGs.
 
-On every push to `main`, [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `cargo test`, `cargo clippy`, generates the evidence site with `pcb-bench`, and publishes it to GitHub Pages (`https://domesticmouse.github.io/pcb-router-rs/`). Pull requests also upload the rendered evidence site as a workflow artifact.
+On every push to `main`, [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `cargo test`, `cargo clippy`, generates the evidence site with `pcb-bench --strict`, builds the `pcb-wasm` + `web/` bundle mounted at `./viewer/`, and publishes the combined site to GitHub Pages (`https://domesticmouse.github.io/pcb-router-rs/`). Pull requests also upload the rendered evidence site as a workflow artifact.
 
 ### Mutation Testing
 
@@ -109,7 +134,7 @@ cargo mutants --package pcb-core
 
 ### Git Pre-Commit Hook
 
-Enable the repository's pre-commit formatting hook (`cargo fmt --all -- --check`) once per clone:
+Enable the repository's pre-commit formatting hook (`cargo fmt --all -- --check` plus excluded crates `crates/pcb-ui` and `crates/pcb-wasm`) once per clone:
 
 ```bash
 git config core.hooksPath .githooks

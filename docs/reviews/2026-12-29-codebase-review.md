@@ -2,6 +2,7 @@
 
 - **Commit reviewed:** `5772e40` (`main`, post-PR #239)
 - **Scope:** Full repository (~119.4k LOC across all 11 workspace crates, 3 excluded crates `pcb-ui`/`pcb-ui-egui`/`pcb-wasm`, `web/`, CI workflows, and scripts)
+- **Remediation tracking:** Archival point-in-time snapshot; planning map in [#242](https://github.com/domesticmouse/pcb-router-rs/issues/242), implementation tracked in [#259](https://github.com/domesticmouse/pcb-router-rs/issues/259) (`Codebase Review Remediation (2026-12-29) — Implementation`).
 
 ## Verification Baseline
 

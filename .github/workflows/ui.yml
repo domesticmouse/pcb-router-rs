@@ -13,6 +13,8 @@ on:
       - "crates/pcb-svg/**"
       - "crates/pcb-drc/**"
       - "crates/pcb-harness/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/ui.yml"
   pull_request:
     branches: ["main"]
@@ -26,6 +28,8 @@ on:
       - "crates/pcb-svg/**"
       - "crates/pcb-drc/**"
       - "crates/pcb-harness/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/ui.yml"
   workflow_dispatch:
 
@@ -41,17 +45,23 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/pcb-ui
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
+        with:
+          tool: cargo-deny
 
       - name: Check formatting
         run: cargo fmt --manifest-path crates/pcb-ui/Cargo.toml -- --check
@@ -61,3 +71,6 @@ jobs:
 
       - name: Run tests
         run: cargo test --manifest-path crates/pcb-ui/Cargo.toml -- --nocapture
+
+      - name: Check pcb-ui licenses with cargo-deny
+        run: cargo deny --manifest-path crates/pcb-ui/Cargo.toml check licenses
