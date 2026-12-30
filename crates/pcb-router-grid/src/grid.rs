@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::ControlFlow;
 
@@ -27,6 +28,19 @@ pub(crate) const STATIC_TRACK_BLOCKED: u8 = 0x01;
 pub(crate) const STATIC_VIA_BLOCKED: u8 = 0x02;
 pub(crate) const STATIC_DIAG_SLASH_BLOCKED: u8 = 0x04;
 pub(crate) const STATIC_DIAG_BSLASH_BLOCKED: u8 = 0x08;
+pub(crate) const STATIC_ORTHO_E_BLOCKED: u8 = 0x10;
+pub(crate) const STATIC_ORTHO_N_BLOCKED: u8 = 0x20;
+pub(crate) const PAD_EDGE_NEARBY: u8 = 0x40;
+pub(crate) const FIXED_EDGE_NEARBY: u8 = 0x80;
+
+/// Conservative integer-nanometer reach `(max_trace_w / 2 + max_clr) + ceil(pitch / sqrt(2))`
+/// used to stamp [`PAD_EDGE_NEARBY`] and [`FIXED_EDGE_NEARBY`] around pad and fixed-copper edges.
+#[inline]
+pub(crate) fn edge_nearby_reach_nm(max_trace_w: Nm, max_clr: Nm, pitch: i64) -> f64 {
+    max_trace_w.half_f64()
+        + max_clr.0 as f64
+        + ((pitch as f64) * std::f64::consts::FRAC_1_SQRT_2).ceil()
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cell {
@@ -508,6 +522,7 @@ impl<'a> GridEngine<'a> {
         // Minimum-base anchor across all nets so every net satisfies w_A >= base_w, c_A >= base_c.
         let mut base_w = board.rules.trace_width;
         let mut base_c = board.rules.clearance;
+        let mut max_w = board.rules.trace_width;
         let mut max_clr = board.rules.clearance;
         let mut distinct_rules: Vec<(Nm, Nm)> =
             vec![(board.rules.trace_width, board.rules.clearance)];
@@ -516,6 +531,7 @@ impl<'a> GridEngine<'a> {
             let c = board.effective_clearance(Some(net.id), None);
             base_w = base_w.min(w);
             base_c = base_c.min(c);
+            max_w = max_w.max(w);
             max_clr = max_clr.max(c);
             if !distinct_rules.contains(&(w, c)) {
                 distinct_rules.push((w, c));
@@ -735,11 +751,18 @@ impl<'a> GridEngine<'a> {
             total_astar_heap_seeds: 0,
         };
 
-        // Populate static_flags at base `board.rules.trace_width` (not global max_trace_w).
-        engine.populate_static_obstacles(board.rules.trace_width, via_d);
+        // Populate static_flags at base `board.rules.trace_width` (not global max_trace_w),
+        // plus `PAD_EDGE_NEARBY` / `FIXED_EDGE_NEARBY` proximity bits at `(max_w, max_clr)`.
+        engine.populate_static_obstacles(board.rules.trace_width, via_d, max_w, max_clr);
         engine.fixed_copper.stamp_drill_overlap_static_flags(
             engine.geom,
             engine.board,
+            &mut engine.static_flags,
+        );
+        engine.fixed_copper.stamp_edge_nearby_static_flags(
+            engine.geom,
+            max_w,
+            max_clr,
             &mut engine.static_flags,
         );
         Ok(engine)
@@ -789,6 +812,16 @@ impl<'a> GridEngine<'a> {
             STATIC_DIAG_BSLASH_BLOCKED
         };
         (self.static_flags[sq] & mask) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_static_ortho_blocked(&self, edge_idx: usize, is_east: bool) -> bool {
+        let mask = if is_east {
+            STATIC_ORTHO_E_BLOCKED
+        } else {
+            STATIC_ORTHO_N_BLOCKED
+        };
+        (self.static_flags[edge_idx] & mask) != 0
     }
 
     /// Per-net static track-cell blocking check (board edges/cutouts + `tracks`-blocking keepouts).
@@ -888,7 +921,59 @@ impl<'a> GridEngine<'a> {
         {
             return true;
         }
-        let q = seg.bbox().expand(Nm(active_w.half().0 + 4));
+        let q = seg
+            .bbox()
+            .expand_saturating(Nm(active_w.half_ceil().0.saturating_add(4)));
+        self.track_keepout_trees[l as usize]
+            .query_while(q, |ki| {
+                let ko = &self.board.keepouts[ki as usize];
+                if segment_to_keepout_distance_nm(seg, ko) < half_t {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+    }
+
+    /// Per-net static orthogonal-edge blocking check (non-rectangular board edges/cutouts +
+    /// `tracks`-blocking keepouts), mirroring [`Self::is_diag_statically_blocked`].
+    #[inline]
+    pub(crate) fn is_ortho_statically_blocked(
+        &self,
+        ex: u32,
+        ey: u32,
+        l: u8,
+        edge_idx: usize,
+        is_east: bool,
+        active_w: Nm,
+    ) -> bool {
+        if self.layer_track_disallowed[l as usize] {
+            return true;
+        }
+        let base_flag = self.is_static_ortho_blocked(edge_idx, is_east);
+        let base_w = self.board.rules.trace_width;
+        match active_w.cmp(&base_w) {
+            Ordering::Equal => return base_flag,
+            Ordering::Greater if base_flag => return true,
+            Ordering::Less if !base_flag => return false,
+            _ => {}
+        }
+        let seg = if is_east {
+            Segment::new(self.cell_point(ex, ey), self.cell_point(ex + 1, ey))
+        } else {
+            Segment::new(self.cell_point(ex, ey), self.cell_point(ex, ey + 1))
+        };
+        let half_t = active_w.half_f64();
+        let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
+        if (self.outline_indexed.is_some() || !self.cutouts_indexed.is_empty())
+            && !self.is_segment_board_margin_at_least(seg, edge_t)
+        {
+            return true;
+        }
+        let q = seg
+            .bbox()
+            .expand_saturating(Nm(active_w.half_ceil().0.saturating_add(4)));
         self.track_keepout_trees[l as usize]
             .query_while(q, |ki| {
                 let ko = &self.board.keepouts[ki as usize];
@@ -1447,14 +1532,23 @@ fn collect_route_halo_cells(
     }
 
     // Stamp exact continuous clearance halos around emitted off-grid Tier-2/Tier-3 pad stubs
-    // using each stub's actual width so necked stubs do not over-inflate foreign clearance halos.
+    // and ripupable seeded tracks using each segment's actual width (shrinking for necked stubs
+    // and expanding for ripupable seeded tracks wider than `route_active_w`).
     let (in_tt, out_tt, in_tv, out_tv) = stub_radii;
     for stub in &route.stub_segments {
-        let shrink = (route_active_w.half_f64() - stub.width.half_f64()).max(0.0);
-        let eff_in_tt = (in_tt - shrink).max(0.0);
-        let eff_out_tt = (out_tt - shrink).max(0.0);
-        let eff_in_tv = (in_tv - shrink).max(0.0);
-        let eff_out_tv = (out_tv - shrink).max(0.0);
+        let delta = stub.width.half_f64() - route_active_w.half_f64();
+        let eff_in_tt = if in_tt > 0.0 {
+            (in_tt + delta).max(0.0)
+        } else {
+            0.0
+        };
+        let eff_out_tt = (out_tt + delta).max(0.0);
+        let eff_in_tv = if in_tv > 0.0 {
+            (in_tv + delta).max(0.0)
+        } else {
+            0.0
+        };
+        let eff_out_tv = (out_tv + delta).max(0.0);
         let max_stub_r = eff_out_tt.max(eff_out_tv);
         let seg = stub.seg;
         let l = stub.layer;
@@ -3205,5 +3299,323 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn collect_route_halo_cells_expands_wider_ripupable_seeded_track_halos() {
+        let geom = GridGeom {
+            nx: 15,
+            ny: 15,
+            nl: 1,
+            origin_x: 0,
+            origin_y: 0,
+            pitch: 250_000, // 0.25 mm
+        };
+        let empty_table =
+            HaloTable::from_annuli((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0), 250_000.0);
+        let active_w = Nm::from_um(200); // half = 100 um
+        let wide_stub_w = Nm::from_um(800); // half = 400 um -> delta = +300 um
+        let route = NetRoute {
+            net_id: NetId(1),
+            rule_idx: 0,
+            paths: Vec::new(),
+            track_cells: Vec::new(),
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: Vec::new(),
+            stub_segments: vec![StubSegment {
+                seg: Segment::new(Point::mm(1.5, 1.5), Point::mm(2.0, 1.5)),
+                layer: 0,
+                width: wide_stub_w,
+            }],
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+        let (mut st, mut sv, mut ss, mut sb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+        // 1. Base stamp (in = 0.0): eff_in must stay 0.0 (no unstamped centerline hole), while
+        //    eff_out expands by +delta (+300 um): tt 400 -> 700 um, tv 600 -> 900 um.
+        collect_route_halo_cells(
+            geom,
+            &route,
+            &empty_table,
+            false,
+            active_w,
+            (0.0, 400_000.0, 0.0, 600_000.0),
+            (0.0, 0.0, 0.0, 0.0),
+            Nm::from_um(600),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        // Centerline (6, 6) at d=0 must be stamped in both track & via halos.
+        assert!(st.contains(&(geom.idx(6, 6, 0) as u32)));
+        assert!(sv.contains(&(geom.idx(6, 6, 0) as u32)));
+        // (6, 8) at dy=500 um (in [400, 700) um) must be stamped in expanded track halo.
+        assert!(st.contains(&(geom.idx(6, 8, 0) as u32)));
+        // (6, 9) at dy=750 um (>= 700 um, < 900 um): outside track halo, inside via halo.
+        assert!(!st.contains(&(geom.idx(6, 9, 0) as u32)));
+        assert!(sv.contains(&(geom.idx(6, 9, 0) as u32)));
+        // (6, 10) at dy=1000 um (>= 900 um): outside via halo.
+        assert!(!sv.contains(&(geom.idx(6, 10, 0) as u32)));
+
+        // 2. Annular stamp (in > 0.0): shifts both inner and outer bounds by +delta (+300 um):
+        //    tt [400, 600) -> [700, 900) um; tv [600, 800) -> [900, 1100) um.
+        collect_route_halo_cells(
+            geom,
+            &route,
+            &empty_table,
+            false,
+            active_w,
+            (400_000.0, 600_000.0, 600_000.0, 800_000.0),
+            (0.0, 0.0, 0.0, 0.0),
+            Nm::from_um(600),
+            &mut st,
+            &mut sv,
+            &mut ss,
+            &mut sb,
+        );
+        assert!(!st.contains(&(geom.idx(6, 8, 0) as u32))); // 500 < 700
+        assert!(st.contains(&(geom.idx(6, 9, 0) as u32))); // 750 in [700, 900)
+        assert!(!st.contains(&(geom.idx(6, 10, 0) as u32))); // 1000 >= 900
+        assert!(!sv.contains(&(geom.idx(6, 9, 0) as u32))); // 750 < 900
+        assert!(sv.contains(&(geom.idx(6, 10, 0) as u32))); // 1000 in [900, 1100)
+        assert!(!sv.contains(&(geom.idx(6, 11, 0) as u32))); // 1250 >= 1100
+    }
+
+    #[test]
+    fn ortho_static_flags_and_monotonicity_for_cutout_keepout_and_pad_nearby() {
+        use pcb_core::{DesignRules, Layer, LayerId, LayerRole, LayerSet, PadShape, Polygon};
+
+        let mut b = Board::builder("ortho_static", Rect::from_mm(0.0, 0.0, 12.0, 12.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "B.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(2), "J.Cu", LayerRole::Jumper),
+            ])
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.25),
+                clearance: Nm::from_mm(0.20),
+                edge_clearance: Nm::from_mm(0.30),
+                ..Default::default()
+            });
+        let n_wide = b.add_net_with_rules("WIDE", Some(Nm::from_mm(0.50)), None);
+        let n_obs = b.add_net("OBS");
+
+        // Diamond cutout centered at (5.25, 5.25), tips at +-0.35mm:
+        // - East edge (10,12)->(11,12) = (5.0,6.0)->(5.5,6.0): midpoint dist=0.40mm < edge_t=0.425mm,
+        //   endpoints dist=0.4717mm >= 0.425mm!
+        // - North edge (12,10)->(12,11) = (6.0,5.0)->(6.0,5.5): midpoint dist=0.40mm < 0.425mm,
+        //   endpoints dist=0.4717mm >= 0.425mm!
+        b.add_cutout(Polygon::new(vec![
+            Point::mm(5.25, 4.90),
+            Point::mm(5.60, 5.25),
+            Point::mm(5.25, 5.60),
+            Point::mm(4.90, 5.25),
+        ]));
+
+        // Thin L0-only keepout at midpoint of East edge (16,6)->(17,6) = (8.0,3.0)->(8.5,3.0)
+        // and another at midpoint of North edge (18,16)->(18,17) = (9.0,8.0)->(9.0,8.5).
+        b.add_keepout(
+            "KO_E",
+            Rect::from_mm(8.20, 2.95, 8.30, 3.05),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "KO_N",
+            Rect::from_mm(8.95, 8.20, 9.05, 8.30),
+            LayerSet::Single(LayerId(0)),
+        );
+        // Keepout overlapping ONLY the right half (x in [2.25, 2.50]) of East edge (4,17)->(5,17)
+        // at y=8.5 (offset 0.15mm north: clear at base 0.25mm, blocked at wide 0.50mm), and
+        // symmetrically a North-edge wide-only keepout overlapping ONLY y in [2.25, 2.50] of
+        // North edge (17,4)->(17,5) at x=8.5.
+        b.add_keepout(
+            "KO_WIDE_E",
+            Rect::from_mm(2.25, 8.65, 2.50, 8.85),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "KO_WIDE_N",
+            Rect::from_mm(8.65, 2.25, 8.85, 2.50),
+            LayerSet::Single(LayerId(0)),
+        );
+
+        // Partial-layer THT pad flashed only on L0 (shape d=1.0mm, drill=0.4mm) at (2.0, 2.0):
+        // verifies PAD_EDGE_NEARBY on flashed L0 and unflashed barrel L1.
+        b.add_pad(
+            "P_THT",
+            Point::mm(2.0, 2.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_obs),
+            Some(Nm::from_mm(0.4)),
+        );
+        let _ = n_wide;
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.5),
+            ..Default::default()
+        };
+        let mut eng = GridEngine::new(&board, &cfg).expect("engine");
+        let base_w = board.rules.trace_width;
+        let narrow_w = Nm::from_mm(0.15); // edge_t = 0.375mm < 0.40mm
+        let wide_w = Nm::from_mm(0.50); // half_t = 0.25mm > 0.15mm
+
+        // 1. Cutout East & North sagitta edges: both endpoints clear, edge blocked at base_w!
+        let e_cut = eng.idx(10, 12, 0);
+        let e_cut_end = eng.idx(11, 12, 0);
+        assert!(!eng.is_static_track_blocked(e_cut));
+        assert!(!eng.is_static_track_blocked(e_cut_end));
+        assert!(eng.is_static_ortho_blocked(e_cut, true));
+        assert!(!eng.is_static_ortho_blocked(e_cut, false));
+        assert!(eng.is_ortho_statically_blocked(10, 12, 0, e_cut, true, base_w));
+        assert!(!eng.is_ortho_statically_blocked(10, 12, 0, e_cut, true, narrow_w));
+        assert!(eng.is_ortho_statically_blocked(10, 12, 0, e_cut, true, wide_w));
+
+        let n_cut = eng.idx(12, 10, 0);
+        let n_cut_end = eng.idx(12, 11, 0);
+        assert!(!eng.is_static_track_blocked(n_cut));
+        assert!(!eng.is_static_track_blocked(n_cut_end));
+        assert!(eng.is_static_ortho_blocked(n_cut, false));
+        assert!(!eng.is_static_ortho_blocked(n_cut, true));
+        assert!(eng.is_ortho_statically_blocked(12, 10, 0, n_cut, false, base_w));
+        assert!(!eng.is_ortho_statically_blocked(12, 10, 0, n_cut, false, narrow_w));
+
+        // 2. Keepout East & North sagitta edges on L0 only (L1 clear, Jumper L2 disallowed).
+        //    Also verify `active_w < base_w` with `base_flag == true` still returns `true` when
+        //    the narrower trace STILL intersects the keepout (kills `Less if !base_flag` mutant!).
+        let ko_e_l0 = eng.idx(16, 6, 0);
+        let ko_e_l1 = eng.idx(16, 6, 1);
+        assert!(!eng.is_static_track_blocked(ko_e_l0));
+        assert!(!eng.is_static_track_blocked(eng.idx(17, 6, 0)));
+        assert!(eng.is_ortho_statically_blocked(16, 6, 0, ko_e_l0, true, base_w));
+        assert!(eng.is_ortho_statically_blocked(16, 6, 0, ko_e_l0, true, narrow_w));
+        assert!(!eng.is_ortho_statically_blocked(16, 6, 1, ko_e_l1, true, base_w));
+        assert!(eng.is_ortho_statically_blocked(16, 6, 2, eng.idx(16, 6, 2), true, base_w));
+
+        let ko_n_l0 = eng.idx(18, 16, 0);
+        let ko_n_l1 = eng.idx(18, 16, 1);
+        assert!(!eng.is_static_track_blocked(ko_n_l0));
+        assert!(!eng.is_static_track_blocked(eng.idx(18, 17, 0)));
+        assert!(eng.is_ortho_statically_blocked(18, 16, 0, ko_n_l0, false, base_w));
+        assert!(eng.is_ortho_statically_blocked(18, 16, 0, ko_n_l0, false, narrow_w));
+        assert!(!eng.is_ortho_statically_blocked(18, 16, 1, ko_n_l1, false, base_w));
+
+        // 3. Monotonicity on KO_WIDE_E & KO_WIDE_N: base_flag == false at 0.25mm, true at 0.50mm,
+        //    false at 0.15mm (kills `ex + 1 -> ex - 1 / ex * 1` and `ey + 1 -> ey - 1 / ey * 1`!).
+        let kwe_idx = eng.idx(4, 17, 0);
+        assert!(!eng.is_static_ortho_blocked(kwe_idx, true));
+        assert!(!eng.is_ortho_statically_blocked(4, 17, 0, kwe_idx, true, base_w));
+        assert!(!eng.is_ortho_statically_blocked(4, 17, 0, kwe_idx, true, narrow_w));
+        assert!(eng.is_ortho_statically_blocked(4, 17, 0, kwe_idx, true, wide_w));
+
+        let kwn_idx = eng.idx(17, 4, 0);
+        assert!(!eng.is_static_ortho_blocked(kwn_idx, false));
+        assert!(!eng.is_ortho_statically_blocked(17, 4, 0, kwn_idx, false, base_w));
+        assert!(!eng.is_ortho_statically_blocked(17, 4, 0, kwn_idx, false, narrow_w));
+        assert!(eng.is_ortho_statically_blocked(17, 4, 0, kwn_idx, false, wide_w));
+
+        // 3b. Wide trace board-margin check on cutout-only board (outline_indexed=None) and
+        //     non-rect-outline-only board (cutouts_indexed empty) kills `edge_clearance + half_t`,
+        //     `outline_indexed.is_some() || !cutouts_indexed.is_empty()` mutants.
+        // Cutout top vertex is at (5.25, 5.60): edge (10,12)->(11,12) at y=6.0 has d=0.40mm.
+        // Make a second wide trace test on an edge at y=6.1? With pitch=0.5, let's test wide_w=0.60
+        // on a non-rect outline (chamfered corner) with NO cutouts, and cutout with NO outline_polygon!
+        let mut b_cut_only = Board::builder("cut_only", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(1)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.20),
+                edge_clearance: Nm::from_mm(0.30),
+                ..Default::default()
+            });
+        // Cutout top at y=4.55 -> East edge (8,10)->(9,10) at y=5.0 has margin 0.45mm:
+        // base_edge_t = 0.30 + 0.10 = 0.40mm (clear!), wide (0.40mm) edge_t = 0.30 + 0.20 = 0.50mm (blocked!)
+        b_cut_only.add_cutout(Polygon::new(vec![
+            Point::mm(4.25, 4.0),
+            Point::mm(4.60, 4.25),
+            Point::mm(4.25, 4.55),
+            Point::mm(3.90, 4.25),
+        ]));
+        let board_cut = b_cut_only.build();
+        let eng_cut = GridEngine::new(&board_cut, &cfg).expect("eng_cut");
+        let e_cut_wide = eng_cut.idx(8, 10, 0);
+        assert!(!eng_cut.is_static_ortho_blocked(e_cut_wide, true));
+        assert!(eng_cut.is_ortho_statically_blocked(8, 10, 0, e_cut_wide, true, Nm::from_mm(0.40)));
+
+        // 5-vertex non-rectangular outer polygon spanning [0..10, 0..10] with a recessed bottom
+        // notch at y = 0.05 across x in [1.0, 9.0]: East edge (4,1)->(5,1) at y=0.50 has exact
+        // margin = 0.45mm -> clear at base_edge_t=0.40mm, blocked at wide (0.40mm) edge_t=0.50mm!
+        let b_poly_only = Board::builder("poly_only", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(1)
+            .rules(DesignRules {
+                trace_width: Nm::from_mm(0.20),
+                edge_clearance: Nm::from_mm(0.30),
+                ..Default::default()
+            })
+            .outline_polygon(Polygon::new(vec![
+                Point::mm(0.0, 0.0),
+                Point::mm(1.0, 0.0),
+                Point::mm(1.0, 0.05),
+                Point::mm(9.0, 0.05),
+                Point::mm(9.0, 0.0),
+                Point::mm(10.0, 0.0),
+                Point::mm(10.0, 10.0),
+                Point::mm(0.0, 10.0),
+            ]));
+        let board_poly = b_poly_only.build();
+        let eng_poly = GridEngine::new(&board_poly, &cfg).expect("eng_poly");
+        let e_poly_wide = eng_poly.idx(4, 1, 0);
+        assert!(!eng_poly.is_static_ortho_blocked(e_poly_wide, true));
+        assert!(eng_poly.is_ortho_statically_blocked(
+            4,
+            1,
+            0,
+            e_poly_wide,
+            true,
+            Nm::from_mm(0.40)
+        ));
+
+        // 4. Exact edge_nearby_reach_nm arithmetic (kills `+ -> - / *` and `* -> + / /` mutants).
+        assert_eq!(
+            edge_nearby_reach_nm(Nm(200_000), Nm(150_000), 500_000),
+            100_000.0 + 150_000.0 + 353_554.0
+        );
+
+        // 4. PAD_EDGE_NEARBY: max_w=0.50 -> half=0.25, max_clr=0.20, pitch/sqrt(2)=0.3536 -> reach=0.8036mm
+        //    Flashed L0 (r=0.50mm): total center reach = 1.3036mm -> (6,4) dx=1.0mm stamped, (7,4) dx=1.5mm clear.
+        //    Unflashed L1 (drill r=0.20mm): total center reach = 1.0036mm -> (6,4) dx=1.0mm stamped, (7,4) dx=1.5mm clear.
+        assert_ne!(eng.static_flags[eng.idx(6, 4, 0)] & PAD_EDGE_NEARBY, 0);
+        assert_eq!(eng.static_flags[eng.idx(7, 4, 0)] & PAD_EDGE_NEARBY, 0);
+        assert_ne!(eng.static_flags[eng.idx(6, 4, 1)] & PAD_EDGE_NEARBY, 0);
+        assert_eq!(eng.static_flags[eng.idx(7, 4, 1)] & PAD_EDGE_NEARBY, 0);
+        // Far open cell has neither proximity bit set.
+        assert_eq!(
+            eng.static_flags[eng.idx(20, 20, 0)] & (PAD_EDGE_NEARBY | FIXED_EDGE_NEARBY),
+            0
+        );
+
+        // 5. Monotonicity fast-path cache short-circuits in `is_ortho_statically_blocked`:
+        //    Synthetically diverge `STATIC_ORTHO_E_BLOCKED` from exact geometry so each
+        //    `Ordering::{Equal, Greater if base_flag, Less if !base_flag}` branch is proven active.
+        let open_e = eng.idx(20, 20, 0);
+        // Clear open cell with `base_flag == false`: `active_w > base_w` must NOT short-circuit to true.
+        assert!(!eng.is_ortho_statically_blocked(20, 20, 0, open_e, true, wide_w));
+        // Set synthetic flag on open cell (`base_flag == true`, exact geometry == false):
+        eng.static_flags[open_e] |= STATIC_ORTHO_E_BLOCKED;
+        assert!(eng.is_ortho_statically_blocked(20, 20, 0, open_e, true, base_w));
+        assert!(eng.is_ortho_statically_blocked(20, 20, 0, open_e, true, wide_w));
+        assert!(!eng.is_ortho_statically_blocked(20, 20, 0, open_e, true, narrow_w));
+        eng.static_flags[open_e] &= !STATIC_ORTHO_E_BLOCKED;
+        // Clear synthetic flag on keepout-blocked edge (`base_flag == false`, exact geometry == true):
+        eng.static_flags[ko_e_l0] &= !STATIC_ORTHO_E_BLOCKED;
+        assert!(!eng.is_ortho_statically_blocked(16, 6, 0, ko_e_l0, true, base_w));
+        assert!(!eng.is_ortho_statically_blocked(16, 6, 0, ko_e_l0, true, narrow_w));
     }
 }

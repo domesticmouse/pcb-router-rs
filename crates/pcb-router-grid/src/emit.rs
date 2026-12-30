@@ -254,7 +254,9 @@ impl<'a> GridEngine<'a> {
     pub(crate) fn build_debug_overlay(&self) -> DebugOverlay {
         let mut overlay = DebugOverlay::new();
         let max_hist = self.history.iter().copied().max().unwrap_or(0);
-        if max_hist == 0 {
+        let max_hist_diag = self.history_diag.iter().copied().max().unwrap_or(0);
+        let max_all = max_hist.max(max_hist_diag);
+        if max_all == 0 {
             return overlay;
         }
 
@@ -268,7 +270,7 @@ impl<'a> GridEngine<'a> {
                 }
                 if cell_h > 0 {
                     let pt = self.cell_point(x, y);
-                    let intensity = (cell_h as f32 / max_hist as f32).clamp(0.15, 0.75);
+                    let intensity = (cell_h as f32 / max_all as f32).clamp(0.15, 0.75);
                     layer.primitives.push(DebugPrimitive::Rect {
                         rect: Rect::new(
                             Point::new(pt.x - half, pt.y - half),
@@ -277,6 +279,22 @@ impl<'a> GridEngine<'a> {
                         fill: "#f59e0b".to_string(),
                         opacity: intensity * 0.5,
                     });
+                }
+                if x + 1 < self.geom.nx && y + 1 < self.geom.ny {
+                    let mut diag_h = 0u32;
+                    for l in 0..self.geom.nl {
+                        diag_h = diag_h.max(self.history_diag[self.idx(x, y, l)]);
+                    }
+                    if diag_h > 0 {
+                        let p00 = self.cell_point(x, y);
+                        let p11 = self.cell_point(x + 1, y + 1);
+                        let intensity = (diag_h as f32 / max_all as f32).clamp(0.15, 0.75);
+                        layer.primitives.push(DebugPrimitive::Rect {
+                            rect: Rect::new(p00, p11),
+                            fill: "#f59e0b".to_string(),
+                            opacity: intensity * 0.5,
+                        });
+                    }
                 }
             }
         }
@@ -478,5 +496,89 @@ mod tests {
                 engine.idx(6, 6, 0),
             ]
         );
+    }
+
+    #[test]
+    fn build_debug_overlay_folds_history_diag_half_cell_rects_and_normalizes() {
+        use pcb_core::DebugPrimitive;
+
+        let b = Board::builder("debug_diag", Rect::from_mm(0.0, 0.0, 4.0, 4.0)).layers(2);
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_mm(0.5),
+            ..Default::default()
+        };
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine");
+
+        // 1. All-zero history & history_diag -> empty overlay.
+        assert!(engine.build_debug_overlay().layers.is_empty());
+
+        // 2. Non-zero history_diag ONLY on layer 1 at (2, 3): emits half-cell-offset rect
+        //    Rect::new((1.0, 1.5), (1.5, 2.0)) centered at (2.5, 3.5) * pitch.
+        let diag_idx = engine.idx(2, 3, 1);
+        engine.history_diag[diag_idx] = 400;
+        let ov_diag_only = engine.build_debug_overlay();
+        assert_eq!(ov_diag_only.layers.len(), 1);
+        assert_eq!(ov_diag_only.layers[0].name, "pathfinder-congestion");
+        assert_eq!(ov_diag_only.layers[0].primitives.len(), 1);
+        match &ov_diag_only.layers[0].primitives[0] {
+            DebugPrimitive::Rect {
+                rect,
+                fill,
+                opacity,
+            } => {
+                assert_eq!(
+                    *rect,
+                    Rect::new(engine.cell_point(2, 3), engine.cell_point(3, 4))
+                );
+                assert_eq!(fill, "#f59e0b");
+                assert!((*opacity - 0.375).abs() < 1e-6, "got opacity {opacity}");
+            }
+            other => panic!("expected Rect primitive, got {other:?}"),
+        }
+
+        // 3. Combined history (100 at (1, 1, 0)) + history_diag (400 at (2, 3, 1)) normalizes
+        //    both against max(100, 400) = 400; border history_diag at x=nx-1 / y=ny-1 is skipped.
+        let cell_idx = engine.idx(1, 1, 0);
+        engine.history[cell_idx] = 100;
+        let bx = engine.geom.nx - 1;
+        let by = engine.geom.ny - 1;
+        let bx_idx = engine.idx(bx, 2, 0);
+        let by_idx = engine.idx(2, by, 0);
+        engine.history_diag[bx_idx] = 200;
+        engine.history_diag[by_idx] = 200;
+        let ov_both = engine.build_debug_overlay();
+        assert_eq!(ov_both.layers.len(), 1);
+        assert_eq!(
+            ov_both.layers[0].primitives.len(),
+            2,
+            "border diagonal entries must not emit out-of-bounds rects"
+        );
+        let half = Nm(engine.geom.pitch / 2);
+        let pt11 = engine.cell_point(1, 1);
+        let expected_cell_rect = Rect::new(
+            Point::new(pt11.x - half, pt11.y - half),
+            Point::new(pt11.x + half, pt11.y + half),
+        );
+        match &ov_both.layers[0].primitives[0] {
+            DebugPrimitive::Rect { rect, opacity, .. } => {
+                assert_eq!(*rect, expected_cell_rect);
+                assert!(
+                    (*opacity - 0.125).abs() < 1e-6,
+                    "cell history must normalize against max(max_hist, max_hist_diag)=400, got {opacity}"
+                );
+            }
+            other => panic!("expected cell Rect, got {other:?}"),
+        }
+        match &ov_both.layers[0].primitives[1] {
+            DebugPrimitive::Rect { rect, opacity, .. } => {
+                assert_eq!(
+                    *rect,
+                    Rect::new(engine.cell_point(2, 3), engine.cell_point(3, 4))
+                );
+                assert!((*opacity - 0.375).abs() < 1e-6, "got opacity {opacity}");
+            }
+            other => panic!("expected diag Rect, got {other:?}"),
+        }
     }
 }

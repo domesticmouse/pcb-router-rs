@@ -1913,3 +1913,170 @@ fn wide_trace_via_landing_respects_active_width_pad_clearance() {
         outcome.drc.violations
     );
 }
+
+#[test]
+fn ortho_sagitta_cutout_keepout_pad_and_small_pad_diagonal_tunneling_pass_drc() {
+    use pcb_core::Polygon;
+
+    // 1. Orthogonal chord-sagitta across a cutout tip, thin keepout, and foreign pad circle:
+    //    All grid endpoints along the straight corridor are unblocked, yet the midpoint of the
+    //    orthogonal edge dips inside the clearance radius. The router must detour with 0 DRC errors.
+    let mut b1 = Board::builder("ortho_sagitta_e2e", Rect::from_mm(0.0, 0.0, 16.0, 10.0))
+        .layers(1)
+        .rules(DesignRules {
+            trace_width: Nm::from_mm(0.25),
+            clearance: Nm::from_mm(0.20),
+            edge_clearance: Nm::from_mm(0.30),
+            ..Default::default()
+        });
+    let sig = b1.add_net("SIG");
+    let foreign = b1.add_net("FOREIGN");
+
+    // SIG runs along y = 5.0 mm from x = 1.5 mm to x = 14.5 mm (pitch = 0.5 mm).
+    b1.add_smd_circle_pad(
+        "S1",
+        Point::mm(1.5, 5.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig),
+    );
+    b1.add_smd_circle_pad(
+        "S2",
+        Point::mm(14.5, 5.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig),
+    );
+    // (a) Diamond cutout whose top vertex (4.25, 4.60) dips 25 um inside edge_t=0.425mm at the
+    //     midpoint (4.25, 5.0) of East edge (4.0, 5.0)->(4.5, 5.0), while endpoints are at 0.472mm!
+    b1.add_cutout(Polygon::new(vec![
+        Point::mm(4.25, 3.90),
+        Point::mm(4.60, 4.25),
+        Point::mm(4.25, 4.60),
+        Point::mm(3.90, 4.25),
+    ]));
+    // (b) Thin tracks-blocking keepout at midpoint (7.75, 5.0) of East edge (7.5, 5.0)->(8.0, 5.0),
+    //     endpoints at 0.20mm >= half_t=0.125mm!
+    b1.add_keepout(
+        "KO_MID",
+        Rect::from_mm(7.70, 4.95, 7.80, 5.05),
+        LayerSet::Single(LayerId(0)),
+    );
+    // (c) Foreign SMD circle pad (d=0.40mm, r=0.20mm) at (11.25, 4.50):
+    //     midpoint (11.25, 5.0) edge dist = 0.30mm < req=0.325mm (25 um sagitta!),
+    //     endpoints (11.0, 5.0) & (11.5, 5.0) edge dist = 0.359mm >= 0.325mm!
+    b1.add_smd_circle_pad(
+        "F_SAGITTA",
+        Point::mm(11.25, 4.50),
+        Nm::from_mm(0.40),
+        LayerId(0),
+        Some(foreign),
+    );
+
+    let router_500 = GridRouter::new(GridConfig {
+        pitch: Nm::from_mm(0.50),
+        ..Default::default()
+    });
+    let out1 = run_scenario(
+        &router_500,
+        &Scenario {
+            id: "ortho_sagitta_e2e",
+            description: "orthogonal chord-sagitta across cutout, keepout, and foreign pad",
+            board: b1.build(),
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out1.error.is_none(), "route error: {:?}", out1.error);
+    assert!(
+        out1.drc.is_clean(),
+        "expected 0 DRC violations on orthogonal sagitta board, got: {:?}",
+        out1.drc.violations
+    );
+
+    // 2. Small-pad diagonal tunneling (both small SMD pad and unflashed inner-layer THT barrel):
+    //    pitch = 0.50 mm -> pitch/sqrt(2) = 0.3536 mm.
+    //    With trace_width = 0.10 mm, clearance = 0.10 mm, and a 0.15 mm circle pad/barrel
+    //    centered at (x + 0.5, y + 0.5) * pitch: r + half_t + clr = 0.225 mm < 0.3536 mm, so
+    //    ALL FOUR corners of the unit square are unblocked! PAD_EDGE_NEARBY + pad_trees BVH must
+    //    prevent the diagonal from tunneling through the pad/barrel on both layers.
+    let mut b2 = Board::builder("small_pad_diag_tunnel", Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+        .layers(3)
+        .rules(DesignRules {
+            trace_width: Nm::from_mm(0.10),
+            clearance: Nm::from_mm(0.10),
+            via_diameter: Nm::from_mm(0.40),
+            via_drill: Nm::from_mm(0.20),
+            edge_clearance: Nm::from_mm(0.25),
+            ..Default::default()
+        });
+    let n_smd = b2.add_net("N_SMD");
+    let n_tht = b2.add_net("N_THT");
+    let n_small_obs = b2.add_net("OBS");
+
+    // Diagonal route on L0 from (4.0, 4.0) to (6.0, 6.0) passes directly across (5.25, 5.25).
+    b2.add_smd_circle_pad(
+        "A1",
+        Point::mm(4.0, 4.0),
+        Nm::from_mm(0.30),
+        LayerId(0),
+        Some(n_smd),
+    );
+    b2.add_smd_circle_pad(
+        "A2",
+        Point::mm(6.0, 6.0),
+        Nm::from_mm(0.30),
+        LayerId(0),
+        Some(n_smd),
+    );
+    b2.add_smd_circle_pad(
+        "TINY_SMD",
+        Point::mm(5.25, 5.25),
+        Nm::from_mm(0.15),
+        LayerId(0),
+        Some(n_small_obs),
+    );
+
+    // Diagonal route on inner L1 from (4.0, 4.0) to (6.0, 6.0) passes directly across (4.75, 4.75),
+    // where a partial-layer THT pad (flashed on L0 & L2 only, drill = 0.15 mm) pierces L1!
+    b2.add_smd_circle_pad(
+        "B1",
+        Point::mm(4.0, 4.0),
+        Nm::from_mm(0.30),
+        LayerId(1),
+        Some(n_tht),
+    );
+    b2.add_smd_circle_pad(
+        "B2",
+        Point::mm(6.0, 6.0),
+        Nm::from_mm(0.30),
+        LayerId(1),
+        Some(n_tht),
+    );
+    b2.add_pad(
+        "TINY_THT",
+        Point::mm(4.75, 4.75),
+        PadShape::Circle {
+            diameter: Nm::from_mm(0.30),
+        },
+        0,
+        LayerSet::Some(vec![LayerId(0), LayerId(2)]),
+        Some(n_small_obs),
+        Some(Nm::from_mm(0.15)),
+    );
+
+    let out2 = run_scenario(
+        &router_500,
+        &Scenario {
+            id: "small_pad_diag_tunnel",
+            description: "small SMD pad and unflashed THT barrel must block diagonal tunneling",
+            board: b2.build(),
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out2.error.is_none(), "route error: {:?}", out2.error);
+    assert!(
+        out2.drc.is_clean(),
+        "expected 0 DRC violations on small-pad diagonal tunneling board, got: {:?}",
+        out2.drc.violations
+    );
+}

@@ -9,6 +9,7 @@ mod obstacles;
 mod pour_penalties;
 mod seed;
 
+use pcb_core::observe::check_cancelled;
 use pcb_core::time::ElapsedTimer;
 use pcb_core::{
     Board, Nm, PhaseTiming, RouteError, RouteObserver, RouteOutput, RouteSeed, RouteStats, Router,
@@ -110,9 +111,8 @@ impl SeededRouter for GridRouter {
     ) -> Result<RouteOutput, RouteError> {
         let start = ElapsedTimer::start();
         board.validate()?;
-        if observer.as_deref().is_some_and(RouteObserver::is_cancelled) {
-            return Err(RouteError::Cancelled);
-        }
+        seed.validate_layers(board)?;
+        check_cancelled(&observer)?;
 
         let init_start = ElapsedTimer::start();
         let mut engine = GridEngine::new_seeded(board, &self.config, seed)?;

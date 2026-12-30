@@ -5,8 +5,9 @@ use pcb_core::distance::{
 use pcb_core::{Board, NetId, Nm, Pad, Point, Rect, RouteError, Segment};
 
 use crate::grid::{
-    GridEngine, GridGeom, STATIC_DIAG_BSLASH_BLOCKED, STATIC_DIAG_SLASH_BLOCKED,
-    STATIC_TRACK_BLOCKED, STATIC_VIA_BLOCKED,
+    GridEngine, GridGeom, PAD_EDGE_NEARBY, STATIC_DIAG_BSLASH_BLOCKED, STATIC_DIAG_SLASH_BLOCKED,
+    STATIC_ORTHO_E_BLOCKED, STATIC_ORTHO_N_BLOCKED, STATIC_TRACK_BLOCKED, STATIC_VIA_BLOCKED,
+    edge_nearby_reach_nm,
 };
 
 #[inline]
@@ -623,7 +624,13 @@ impl PadObstacleGrid {
 }
 
 impl<'a> GridEngine<'a> {
-    pub(crate) fn populate_static_obstacles(&mut self, base_trace_w: Nm, via_d: Nm) {
+    pub(crate) fn populate_static_obstacles(
+        &mut self,
+        base_trace_w: Nm,
+        via_d: Nm,
+        max_trace_w: Nm,
+        max_clr: Nm,
+    ) {
         let half_t = base_trace_w.half_f64();
         let half_v = via_d.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
@@ -652,31 +659,54 @@ impl<'a> GridEngine<'a> {
             }
         }
 
-        // Stamp diagonal clearance flags around non-rectangular board outline and cutout edges.
-        let diag_nx = self.geom.nx.saturating_sub(1);
-        let diag_ny = self.geom.ny.saturating_sub(1);
+        // Stamp orthogonal & diagonal clearance flags around non-rectangular board outline and
+        // cutout edges.
+        let max_ex = self.geom.nx.saturating_sub(1);
+        let max_ey = self.geom.ny.saturating_sub(1);
         for bpoly in self.outline_indexed.iter().chain(&self.cutouts_indexed) {
             for edge in bpoly.polygon().edges() {
                 let (x0, x1, y0, y1) = self.geom.bbox_cell_range(edge.bbox(), edge_t);
-                let x_end = x1.saturating_add(1).min(diag_nx);
-                let y_end = y1.saturating_add(1).min(diag_ny);
-                for y in y0..y_end {
-                    for x in x0..x_end {
+                for y in y0..=y1 {
+                    let can_n = y < max_ey;
+                    for x in x0..=x1 {
+                        let can_e = x < max_ex;
                         let p00 = self.cell_point(x, y);
-                        let p11 = self.cell_point(x + 1, y + 1);
-                        let p10 = self.cell_point(x + 1, y);
-                        let p01 = self.cell_point(x, y + 1);
-                        let mut dflags = 0u8;
-                        if segment_to_board_margin_nm(Segment::new(p00, p11), self.board) < edge_t {
-                            dflags |= STATIC_DIAG_SLASH_BLOCKED;
+                        let mut eflags = 0u8;
+                        if can_e {
+                            let p10 = self.cell_point(x + 1, y);
+                            if segment_to_board_margin_nm(Segment::new(p00, p10), self.board)
+                                < edge_t
+                            {
+                                eflags |= STATIC_ORTHO_E_BLOCKED;
+                            }
                         }
-                        if segment_to_board_margin_nm(Segment::new(p10, p01), self.board) < edge_t {
-                            dflags |= STATIC_DIAG_BSLASH_BLOCKED;
+                        if can_n {
+                            let p01 = self.cell_point(x, y + 1);
+                            if segment_to_board_margin_nm(Segment::new(p00, p01), self.board)
+                                < edge_t
+                            {
+                                eflags |= STATIC_ORTHO_N_BLOCKED;
+                            }
                         }
-                        if dflags != 0 {
+                        if can_e && can_n {
+                            let p11 = self.cell_point(x + 1, y + 1);
+                            let p10 = self.cell_point(x + 1, y);
+                            let p01 = self.cell_point(x, y + 1);
+                            if segment_to_board_margin_nm(Segment::new(p00, p11), self.board)
+                                < edge_t
+                            {
+                                eflags |= STATIC_DIAG_SLASH_BLOCKED;
+                            }
+                            if segment_to_board_margin_nm(Segment::new(p10, p01), self.board)
+                                < edge_t
+                            {
+                                eflags |= STATIC_DIAG_BSLASH_BLOCKED;
+                            }
+                        }
+                        if eflags != 0 {
                             for l in 0..self.geom.nl {
                                 let id = self.idx(x, y, l);
-                                self.static_flags[id] |= dflags;
+                                self.static_flags[id] |= eflags;
                             }
                         }
                     }
@@ -724,25 +754,105 @@ impl<'a> GridEngine<'a> {
                 }
             }
             if ko.restrictions.tracks {
-                let x_end = x1.saturating_add(1).min(diag_nx);
-                let y_end = y1.saturating_add(1).min(diag_ny);
-                for y in y0..y_end {
-                    for x in x0..x_end {
+                for y in y0..=y1 {
+                    let can_n = y < max_ey;
+                    for x in x0..=x1 {
+                        let can_e = x < max_ex;
                         let p00 = self.cell_point(x, y);
-                        let p11 = self.cell_point(x + 1, y + 1);
-                        let p10 = self.cell_point(x + 1, y);
-                        let p01 = self.cell_point(x, y + 1);
-                        let mut dflags = 0u8;
-                        if segment_to_keepout_distance_nm(Segment::new(p00, p11), ko) < half_t {
-                            dflags |= STATIC_DIAG_SLASH_BLOCKED;
+                        let mut eflags = 0u8;
+                        if can_e {
+                            let p10 = self.cell_point(x + 1, y);
+                            if segment_to_keepout_distance_nm(Segment::new(p00, p10), ko) < half_t {
+                                eflags |= STATIC_ORTHO_E_BLOCKED;
+                            }
                         }
-                        if segment_to_keepout_distance_nm(Segment::new(p10, p01), ko) < half_t {
-                            dflags |= STATIC_DIAG_BSLASH_BLOCKED;
+                        if can_n {
+                            let p01 = self.cell_point(x, y + 1);
+                            if segment_to_keepout_distance_nm(Segment::new(p00, p01), ko) < half_t {
+                                eflags |= STATIC_ORTHO_N_BLOCKED;
+                            }
                         }
-                        if dflags != 0 {
+                        if can_e && can_n {
+                            let p11 = self.cell_point(x + 1, y + 1);
+                            let p10 = self.cell_point(x + 1, y);
+                            let p01 = self.cell_point(x, y + 1);
+                            if segment_to_keepout_distance_nm(Segment::new(p00, p11), ko) < half_t {
+                                eflags |= STATIC_DIAG_SLASH_BLOCKED;
+                            }
+                            if segment_to_keepout_distance_nm(Segment::new(p10, p01), ko) < half_t {
+                                eflags |= STATIC_DIAG_BSLASH_BLOCKED;
+                            }
+                        }
+                        if eflags != 0 {
                             for &l in &ko_layers[..ko_layer_count] {
                                 let id = self.idx(x, y, l);
-                                self.static_flags[id] |= dflags;
+                                self.static_flags[id] |= eflags;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stamp `PAD_EDGE_NEARBY` within `(max_trace_w / 2 + max_clr) + ceil(pitch / sqrt(2))` of
+        // every pad (including unflashed THT barrels using `pad.drill / 2`), gating lazy exact
+        // BVH segment queries against `pad_trees` in A*.
+        let pad_edge_reach = edge_nearby_reach_nm(max_trace_w, max_clr, self.geom.pitch);
+        let mut flashed_layers = [0u8; 256];
+        let mut unflashed_layers = [0u8; 256];
+        for pad in &self.board.pads {
+            let (flashed_count, unflashed_count) = pad_flashed_and_unflashed_layers(
+                self.geom,
+                self.board,
+                pad,
+                &mut flashed_layers,
+                &mut unflashed_layers,
+            );
+            let flashed = &flashed_layers[..flashed_count];
+            let unflashed = &unflashed_layers[..unflashed_count];
+            if !flashed.is_empty() {
+                let (x0, x1, y0, y1) = self
+                    .geom
+                    .bbox_cell_range(pad_flashed_bbox(pad), pad_edge_reach);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        if flashed
+                            .iter()
+                            .all(|&l| (self.static_flags[self.idx(x, y, l)] & PAD_EDGE_NEARBY) != 0)
+                        {
+                            continue;
+                        }
+                        let pt = self.cell_point(x, y);
+                        if point_to_pad_flashed_distance_nm(pt, pad) < pad_edge_reach {
+                            for &l in flashed {
+                                let id = self.idx(x, y, l);
+                                self.static_flags[id] |= PAD_EDGE_NEARBY;
+                            }
+                        }
+                    }
+                }
+            }
+            if !unflashed.is_empty()
+                && let Some(drill) = pad.drill
+            {
+                let barrel_reach = drill.half_f64() + pad_edge_reach;
+                let (x0, x1, y0, y1) = self.geom.bbox_cell_range(
+                    Rect::from_center_size(pad.position, drill, drill),
+                    pad_edge_reach,
+                );
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        if unflashed
+                            .iter()
+                            .all(|&l| (self.static_flags[self.idx(x, y, l)] & PAD_EDGE_NEARBY) != 0)
+                        {
+                            continue;
+                        }
+                        let pt = self.cell_point(x, y);
+                        if pt.distance_nm(pad.position) < barrel_reach {
+                            for &l in unflashed {
+                                let id = self.idx(x, y, l);
+                                self.static_flags[id] |= PAD_EDGE_NEARBY;
                             }
                         }
                     }
@@ -1429,7 +1539,9 @@ mod tests {
         let snap_via = engine.pad_obstacles.pad_occ_via.clone();
 
         for net_id in [n_ok_normal, n_ok_wide, n_ok_neck] {
-            let route = engine.route_net(net_id, 400).expect("expected Ok route");
+            let route = engine
+                .route_net(net_id, 400, None)
+                .expect("expected Ok route");
             assert!(!route.vias.is_empty(), "expected via placement on {net_id}");
             assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track);
             assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via);
@@ -1440,7 +1552,7 @@ mod tests {
 
         for net_id in [n_err_multi, n_err_neck] {
             let err = engine
-                .route_net(net_id, 400)
+                .route_net(net_id, 400, None)
                 .expect_err("expected RoutingFailed");
             assert!(
                 matches!(err, RouteError::RoutingFailed(_)),
@@ -1549,7 +1661,7 @@ mod tests {
         assert!(engine.pad_obstacles.temp_override_via.is_empty());
 
         let err = engine
-            .route_net(n_wide, 400)
+            .route_net(n_wide, 400, None)
             .expect_err("expected route_net to propagate mid-ring overflow");
         assert!(matches!(err, RouteError::Unsupported(_)));
         assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track);
@@ -1933,5 +2045,124 @@ mod tests {
             }
             engine.pad_obstacles.end_net(engine.geom, &board, net_id);
         }
+    }
+
+    #[test]
+    fn populate_static_obstacles_exact_edge_boundaries_and_grid_borders() {
+        use pcb_core::{DesignRules, Polygon};
+
+        // 5.0 x 5.0 mm board, 2 layers, pitch = 0.5 mm (nx = 11, ny = 11; max_ex = 10, max_ey = 10).
+        // base_w = 0.20mm (half_t = 100k), clearance = 0.20mm (200k), edge_clearance = 0.30mm (300k).
+        // edge_t = 400k; pad_edge_reach = 100k + 200k + ceil(500k / sqrt(2)) = 653_554 nm!
+        // Non-rectangular outline spanning [0..5, 0..5] with recessed bottom/left steps at 0.60mm
+        // across [1.0..4.0] (leaving exact margin == edge_t = 0.40mm on East edge (2,2)->(3,2) at
+        // y=1.0 and North edge (2,2)->(2,3) at x=1.0) while touching the top-right corner (5.0, 5.0)!
+        let mut b = Board::builder("exact_static_edges", Rect::from_mm(0.0, 0.0, 5.0, 5.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(200),
+                edge_clearance: Nm::from_um(300),
+                ..Default::default()
+            })
+            .outline_polygon(Polygon::new(vec![
+                Point::mm(0.0, 0.0),
+                Point::mm(0.60, 0.0),
+                Point::mm(0.60, 0.60),
+                Point::mm(5.0, 0.60),
+                Point::mm(5.0, 5.0),
+                Point::mm(0.60, 5.0),
+                Point::mm(0.60, 0.60),
+                Point::mm(0.0, 0.60),
+            ]));
+        // Keepout touching the top-right border [4.5..5.0, 4.5..5.0] AND another keepout at exact
+        // distance == half_t (0.10mm) from East edge (4,5)->(5,5) (y=2.5, keepout y=[2.60..2.80])
+        // and North edge (5,4)->(5,5) (x=2.5, keepout x=[2.60..2.80]).
+        b.add_keepout(
+            "KO_BORDER",
+            Rect::from_mm(4.5, 4.5, 5.0, 5.0),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "KO_EXACT_E",
+            Rect::from_mm(2.0, 2.60, 2.5, 2.80),
+            LayerSet::Single(LayerId(0)),
+        );
+        b.add_keepout(
+            "KO_EXACT_N",
+            Rect::from_mm(2.60, 2.0, 2.80, 2.5),
+            LayerSet::Single(LayerId(0)),
+        );
+        // Partial-layer THT pad flashed on L0 only, circle d=0.40mm (r=200k), drill=0.20mm (r=100k):
+        // Place center at (3_000_000 - (200_000 + 653_554), 1_500_000) so cell (6, 3, L0) at
+        // x=3_000_000 has exact flashed edge dist == pad_edge_reach (653_554 nm)!
+        // And place a second THT pad at (3_000_000 - (100_000 + 653_554), 3_500_000) so cell
+        // (6, 7, L1) at x=3_000_000 has exact unflashed barrel dist == barrel_reach!
+        let n_obs = b.add_net("OBS");
+        b.add_pad(
+            "P_FLASH_EXACT",
+            Point::nm(3_000_000 - 853_554, 1_500_000),
+            PadShape::Circle {
+                diameter: Nm::from_um(400),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_obs),
+            None,
+        );
+        b.add_pad(
+            "P_BARREL_EXACT",
+            Point::nm(3_000_000 - 753_554, 3_500_000),
+            PadShape::Circle {
+                diameter: Nm::from_um(200),
+            },
+            0,
+            LayerSet::Single(LayerId(0)),
+            Some(n_obs),
+            Some(Nm::from_um(200)),
+        );
+
+        let board = b.build();
+        let cfg = GridConfig {
+            pitch: Nm::from_um(500),
+            ..Default::default()
+        };
+        let eng = GridEngine::new(&board, &cfg).expect("eng");
+        let mx = eng.geom.nx - 1;
+        let my = eng.geom.ny - 1;
+
+        // 1. Border cells x==max_ex / y==max_ey must never stamp out-of-bounds edges (kills
+        //    `can_e`/`can_n` `< -> <=` and `can_e && can_n -> ||` on BOTH outline and keepout!).
+        for l in 0..2u8 {
+            let corner = eng.idx(mx, my, l);
+            assert!(!eng.is_static_ortho_blocked(corner, true));
+            assert!(!eng.is_static_ortho_blocked(corner, false));
+            assert!(!eng.is_static_diag_blocked(corner, true));
+            assert!(!eng.is_static_diag_blocked(corner, false));
+
+            let right_edge = eng.idx(mx, my - 1, l);
+            assert!(!eng.is_static_ortho_blocked(right_edge, true));
+            assert!(eng.is_static_ortho_blocked(right_edge, false));
+            assert!(!eng.is_static_diag_blocked(right_edge, true));
+            assert!(!eng.is_static_diag_blocked(right_edge, false));
+
+            let top_edge = eng.idx(mx - 1, my, l);
+            assert!(eng.is_static_ortho_blocked(top_edge, true));
+            assert!(!eng.is_static_ortho_blocked(top_edge, false));
+            assert!(!eng.is_static_diag_blocked(top_edge, true));
+            assert!(!eng.is_static_diag_blocked(top_edge, false));
+        }
+
+        // 2. Exact `<` vs `<=` on outline margin == edge_t (0.40 mm) and keepout dist == half_t (0.10 mm).
+        assert!(!eng.is_static_ortho_blocked(eng.idx(2, 2, 0), true));
+        assert!(!eng.is_static_ortho_blocked(eng.idx(2, 2, 0), false));
+        assert!(!eng.is_static_ortho_blocked(eng.idx(4, 5, 0), true));
+        assert!(!eng.is_static_ortho_blocked(eng.idx(5, 4, 0), false));
+
+        // 3. Exact `<` vs `<=` on PAD_EDGE_NEARBY (flashed L0 & unflashed THT barrel L1).
+        assert_eq!(eng.static_flags[eng.idx(6, 3, 0)] & PAD_EDGE_NEARBY, 0);
+        assert_ne!(eng.static_flags[eng.idx(5, 3, 0)] & PAD_EDGE_NEARBY, 0);
+        assert_eq!(eng.static_flags[eng.idx(6, 7, 1)] & PAD_EDGE_NEARBY, 0);
+        assert_ne!(eng.static_flags[eng.idx(5, 7, 1)] & PAD_EDGE_NEARBY, 0);
     }
 }
