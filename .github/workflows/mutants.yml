@@ -4,17 +4,6 @@ on:
   pull_request:
     branches: ["main"]
     types: [opened, synchronize, reopened, labeled, unlabeled]
-    paths:
-      - "crates/**"
-      - "!crates/pcb-ui/**"
-      - "!crates/pcb-wasm/**"
-      - "!crates/pcb-bench/**"
-      - "!crates/pcb-svg/**"
-      - "!crates/pcb-harness/**"
-      - "!crates/pcb-microbench/**"
-      - "Cargo.toml"
-      - ".cargo/mutants.toml"
-      - ".github/workflows/mutants.yml"
   schedule:
     # Weekly full sweep every Sunday at 03:00 UTC.
     - cron: "0 3 * * 0"
@@ -64,20 +53,40 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Rust toolchain
+      - name: Detect mutation-scoped path changes
+        id: paths
         if: env.SKIP_MUTANTS != 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only -z "${BASE_SHA}...HEAD" > changed.lst
+          matched=false
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              crates/pcb-ui/*|crates/pcb-wasm/*|crates/pcb-bench/*|crates/pcb-svg/*|crates/pcb-harness/*|crates/pcb-microbench/*)
+                ;;
+              crates/*|Cargo.toml|.cargo/mutants.toml|.github/workflows/mutants.yml)
+                matched=true
+                break
+                ;;
+            esac
+          done < changed.lst
+          echo "matched=${matched}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        if: env.SKIP_MUTANTS != 'true' && steps.paths.outputs.matched == 'true'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
       - name: Cache Cargo registry and build artifacts
-        if: env.SKIP_MUTANTS != 'true'
+        if: env.SKIP_MUTANTS != 'true' && steps.paths.outputs.matched == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: false
 
       - name: Install cargo-mutants
-        if: env.SKIP_MUTANTS != 'true'
+        if: env.SKIP_MUTANTS != 'true' && steps.paths.outputs.matched == 'true'
         uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
         with:
           tool: cargo-mutants
@@ -86,12 +95,27 @@ jobs:
         id: plan
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PATH_MATCHED: ${{ steps.paths.outputs.matched }}
         run: |
           if [ "${SKIP_MUTANTS}" = "true" ]; then
             echo "skipped=true" >> "$GITHUB_OUTPUT"
             echo "mutant_count=0" >> "$GITHUB_OUTPUT"
             echo "total_shards=0" >> "$GITHUB_OUTPUT"
             echo "shards=[0]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${PATH_MATCHED}" != "true" ]; then
+            echo "No mutation-scoped paths changed in PR diff; skipping shard execution."
+            echo "skipped=false" >> "$GITHUB_OUTPUT"
+            echo "mutant_count=0" >> "$GITHUB_OUTPUT"
+            echo "total_shards=0" >> "$GITHUB_OUTPUT"
+            echo "shards=[0]" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Mutation Testing Plan (PR \`--in-diff\`)"
+              echo ""
+              echo "_Skipped: no mutation-scoped paths changed in this pull request._"
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
