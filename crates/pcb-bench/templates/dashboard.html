@@ -235,6 +235,12 @@
     padding-left: 18px;
     color: #fca5a5;
   }
+  details.drc-list.drc-warn summary {
+    color: var(--warn);
+  }
+  details.drc-list.drc-warn ul {
+    color: #fde68a;
+  }
   dialog#lightbox {
     background: #0f172a;
     color: var(--text);
@@ -311,13 +317,14 @@
           <tr>
             <th>Engine</th>
             <th>Description</th>
-            <th class="num">Passed</th>
-            <th class="num">Total Length</th>
-            <th class="num">Total Vias</th>
-            <th class="num">DRC Violations</th>
-            <th class="num">Total Time</th>
-            <th class="num">Total DRC Time</th>
-            <th class="num">Peak Heap</th>
+            <th class="num">Scenarios Passed</th>
+            <th class="num">Scenario Length</th>
+            <th class="num">Scenario Vias</th>
+            <th class="num">Scenario DRC</th>
+            <th class="num">Scenario Time</th>
+            <th class="num">Scenario DRC Time</th>
+            <th class="num">Scenario Peak Heap</th>
+            <th class="num">All-Suite Peak Heap</th>
             <th>Gallery</th>
           </tr>
         </thead>
@@ -332,6 +339,7 @@
             <td class="num">{{ eng.total_drc }}</td>
             <td class="num">{{ eng.total_ms_fmt }} ms</td>
             <td class="num">{{ eng.total_drc_ms_fmt }} ms</td>
+            <td class="num">{% match eng.scenario_peak_heap %}{% when Some with (heap) %}{{ heap }}{% when None %}&mdash;{% endmatch %}</td>
             <td class="num">{% match eng.peak_heap %}{% when Some with (heap) %}{{ heap }}{% when None %}&mdash;{% endmatch %}</td>
             <td>{% if eng.has_gallery %}<a href="{{ eng.slug }}/index.html">Open gallery &rarr;</a>{% else %}&mdash;{% endif %}</td>
           </tr>
