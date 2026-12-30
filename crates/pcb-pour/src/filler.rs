@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::mem::size_of;
+use std::sync::Arc;
 
 use i_overlay::i_float::int::point::IntPoint;
 use i_overlay::i_shape::int::shape::{IntContour, IntShape, IntShapes};
@@ -175,7 +176,10 @@ pub(crate) fn fill_candidate_zones_for_layers(
 /// candidates can be dropped immediately without mutable rollback state.
 pub(crate) struct PourState {
     /// Candidate zones indexed by board stackup layer position (`0..board.layers.len()`).
-    pub(crate) candidates_by_layer: Vec<Vec<CandidateZone>>,
+    ///
+    /// Wrapped in `Arc<[CandidateZone]>` so clean layers share polygon buffers in `O(1)` across
+    /// `PourContext::refill_for_changes` without cloning untouched `FilledPolygon`s.
+    pub(crate) candidates_by_layer: Vec<Arc<[CandidateZone]>>,
     /// Live zones and dead-copper islands extracted from `candidates_by_layer`.
     pub(crate) result: PourResult,
 }
@@ -192,12 +196,12 @@ impl PourState {
                     .sum::<usize>()
         };
         let cand_bytes: usize = self.candidates_by_layer.capacity()
-            * size_of::<Vec<CandidateZone>>()
+            * size_of::<Arc<[CandidateZone]>>()
             + self
                 .candidates_by_layer
                 .iter()
                 .map(|layer| {
-                    layer.capacity() * size_of::<CandidateZone>()
+                    layer.len() * size_of::<CandidateZone>()
                         + layer
                             .iter()
                             .map(|c| {
@@ -282,14 +286,14 @@ impl PourContext {
     ) -> Result<PourState, PourError> {
         if board.zones.is_empty() {
             return Ok(PourState {
-                candidates_by_layer: vec![Vec::new(); board.layers.len()],
+                candidates_by_layer: vec![Arc::from([]); board.layers.len()],
                 result: PourResult::default(),
             });
         }
         validate_board_coordinates(board, tracks, vias)?;
         if self.legal_substrate.is_empty() {
             return Ok(PourState {
-                candidates_by_layer: vec![Vec::new(); board.layers.len()],
+                candidates_by_layer: vec![Arc::from([]); board.layers.len()],
                 result: PourResult::default(),
             });
         }
@@ -442,11 +446,11 @@ impl PourContext {
     fn fill_selected_layers(
         &self,
         board: &Board,
-        prev_by_layer: Option<&[Vec<CandidateZone>]>,
+        prev_by_layer: Option<&[Arc<[CandidateZone]>]>,
         dirty_layers: &[bool],
         tracks: &[Track],
         vias: &[Via],
-    ) -> Result<Vec<Vec<CandidateZone>>, PourError> {
+    ) -> Result<Vec<Arc<[CandidateZone]>>, PourError> {
         let ctx = LayerFillContext {
             board,
             legal_substrate: &self.legal_substrate,
@@ -479,20 +483,22 @@ impl PourContext {
                 Ok((*li, out))
             })?;
 
-        let mut next: Vec<Vec<CandidateZone>> = match prev_by_layer {
+        let empty_layer: Arc<[CandidateZone]> = Arc::from([]);
+        let mut next: Vec<Arc<[CandidateZone]>> = match prev_by_layer {
             Some(prev) => (0..board.layers.len())
                 .map(|li| {
                     if dirty_layers.get(li).copied().unwrap_or(false) {
-                        Vec::new()
+                        Arc::clone(&empty_layer)
                     } else {
-                        prev.get(li).cloned().unwrap_or_default()
+                        prev.get(li)
+                            .map_or_else(|| Arc::clone(&empty_layer), Arc::clone)
                     }
                 })
                 .collect(),
-            None => (0..board.layers.len()).map(|_| Vec::new()).collect(),
+            None => vec![Arc::clone(&empty_layer); board.layers.len()],
         };
         for (li, layer_cands) in computed {
-            next[li] = layer_cands;
+            next[li] = Arc::from(layer_cands);
         }
         Ok(next)
     }
@@ -1837,5 +1843,103 @@ mod tests {
             .expect("non-empty via_substrate");
         // edge_clearance (500_000) + ceil(via_diameter / 2) (300_001) + LEGAL_SAFETY_EPS_NM (16)
         assert_eq!(min_x, 800_017);
+    }
+
+    #[test]
+    fn refill_for_changes_shares_clean_layers_via_arc_without_cloning() {
+        let (mut board, gnd, sig) = base_board();
+        let rect = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0));
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId::TOP,
+            outline: rect.clone(),
+            priority: 0,
+            clearance: Nm(200_000),
+            pad_connection: PadConnection::Solid,
+            min_thickness: Nm(100_000),
+            thermal_gap: Nm(200_000),
+            thermal_bridge_width: Nm(300_000),
+            island_removal: IslandRemoval::Always,
+        });
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId::BOTTOM,
+            outline: rect,
+            priority: 0,
+            clearance: Nm(200_000),
+            pad_connection: PadConnection::Solid,
+            min_thickness: Nm(100_000),
+            thermal_gap: Nm(200_000),
+            thermal_bridge_width: Nm(300_000),
+            island_removal: IslandRemoval::Always,
+        });
+        board.pads.push(Pad {
+            id: PadId(0),
+            name: "G1".into(),
+            position: Point::mm(3.0, 3.0),
+            shape: PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            rotation_mdeg: 0,
+            drill: Some(Nm(500_000)),
+            layers: LayerSet::All,
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::Solid),
+        });
+
+        let ctx = PourContext::new(&board).expect("PourContext::new");
+        let initial = ctx.fill_initial(&board, &[], &[]).expect("fill_initial");
+        assert_eq!(initial.candidates_by_layer.len(), 2);
+        assert!(initial.heap_bytes() > 0);
+
+        // 1. Clean `re_extract_only` fast path shares BOTH layer Arcs with zero cloning.
+        let (re_extracted, did_fill) = ctx
+            .refill_for_changes(&board, &initial, &[false, false], &[], &[])
+            .expect("re_extract_only");
+        assert!(!did_fill);
+        assert!(Arc::ptr_eq(
+            &initial.candidates_by_layer[0],
+            &re_extracted.candidates_by_layer[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &initial.candidates_by_layer[1],
+            &re_extracted.candidates_by_layer[1]
+        ));
+
+        // 2. Dirtying only TOP (layer 0) via a foreign track rebuilds TOP Arc and shares BOTTOM Arc.
+        let foreign_track = Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(8.0, 8.0),
+            end: Point::mm(12.0, 8.0),
+            width: Nm(300_000),
+        };
+        let dirty = ctx.dirty_layers_for_copper(&board, std::slice::from_ref(&foreign_track), &[]);
+        assert_eq!(dirty, vec![true, false]);
+        let (partial, did_fill) = ctx
+            .refill_for_changes(
+                &board,
+                &initial,
+                &dirty,
+                std::slice::from_ref(&foreign_track),
+                &[],
+            )
+            .expect("partial refill");
+        assert!(did_fill);
+        assert!(
+            !Arc::ptr_eq(
+                &initial.candidates_by_layer[0],
+                &partial.candidates_by_layer[0]
+            ),
+            "dirty TOP layer must allocate fresh Arc<[CandidateZone]>"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &initial.candidates_by_layer[1],
+                &partial.candidates_by_layer[1]
+            ),
+            "clean BOTTOM layer must be shared in O(1) via Arc::clone"
+        );
+        assert!(partial.heap_bytes() > 0);
     }
 }

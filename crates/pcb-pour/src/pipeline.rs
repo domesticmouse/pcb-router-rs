@@ -10,21 +10,25 @@ use pcb_core::observe::{
 use pcb_core::time::ElapsedTimer;
 use pcb_core::{
     Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection,
-    PhaseTiming, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase, RouteSeed,
+    PhaseTiming, Rect, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase, RouteSeed,
     RouteStats, Router, SeededRouter, Track, Via, ZoneOutline,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::PourPipelineConfig;
-use crate::emi::{EmiStitchOutcome, run_emi_stitching};
+use crate::emi::{EmiStitchOutcome, TaggedEmiVia, run_emi_stitching_tagged};
 use crate::fanout::run_plane_fanout;
-use crate::filler::PourContext;
+use crate::filler::{PourContext, PourState};
+use crate::geom::{CIRCLE_SIDES, ceil_half_i64, circumscribed_radius};
 use crate::recovery::{
     RecoveryStats, missing_pad_connections, recover_tier1_dogbone, recover_tier2_pour_aware,
     recover_tier3_bounded_ripup,
 };
 use crate::stitch::stitch_net_pours;
 use crate::{PourError, PourResult};
+
+/// Maximum additional `refill_for_changes` evaluations during Stage 3b suspect-via bisection.
+const MAX_EMI_BISECT_REFILLS: usize = 8;
 
 /// Composable poured-board routing pipeline wrapping any [`SeededRouter`] (ADR-0012).
 ///
@@ -284,6 +288,340 @@ fn classify_poured_nets(board: &Board) -> (Vec<NetId>, Vec<NetId>) {
     }
 
     (ordered_nets, deferred_nets)
+}
+
+/// Partition newly placed EMI vias into `(innocent, suspects)` where a suspect is foreign to
+/// at least one net in `regressed_nets` and its circumscribed **Anti-Pad** bounding box
+/// intersects that net's pre-Stage-3b pour/zone on a dirty layer spanned by the via.
+fn partition_emi_suspects(
+    board: &Board,
+    ctx: &PourContext,
+    baseline_state: &PourState,
+    placed: &[TaggedEmiVia],
+    batch_dirty: &[bool],
+    regressed_nets: &[NetId],
+) -> (Vec<TaggedEmiVia>, Vec<TaggedEmiVia>) {
+    let dirty_layers: FxHashSet<LayerId> = board
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|&(li, _)| batch_dirty.get(li).copied().unwrap_or(false))
+        .map(|(_, l)| l.id)
+        .collect();
+    let regressed_set: FxHashSet<NetId> = regressed_nets.iter().copied().collect();
+
+    let mut zone_clr_by_net_layer: FxHashMap<(NetId, LayerId), i64> = FxHashMap::default();
+    for zo in &board.zones {
+        zone_clr_by_net_layer
+            .entry((zo.net, zo.layer))
+            .and_modify(|c| *c = (*c).max(zo.clearance.0.max(0)))
+            .or_insert(zo.clearance.0.max(0));
+    }
+
+    let mut regressed_records: Vec<(NetId, LayerId, Rect, i64)> = Vec::new();
+    let mut covered_net_layers: FxHashSet<(NetId, LayerId)> = FxHashSet::default();
+    for fz in &baseline_state.result.zones {
+        if !regressed_set.contains(&fz.net) || !dirty_layers.contains(&fz.layer) {
+            continue;
+        }
+        let clr = zone_clr_by_net_layer
+            .get(&(fz.net, fz.layer))
+            .copied()
+            .unwrap_or_else(|| fz.clearance.map_or(0, |c| c.0.max(0)));
+        for poly in &fz.polygons {
+            if let Some(bb) = poly.bbox() {
+                regressed_records.push((fz.net, fz.layer, bb, clr));
+                covered_net_layers.insert((fz.net, fz.layer));
+            }
+        }
+    }
+    // Fallback to declared ZoneOutline bboxes if a regressed net had no pre-Stage-3b polygons on a dirty layer.
+    for zo in &board.zones {
+        if regressed_set.contains(&zo.net)
+            && dirty_layers.contains(&zo.layer)
+            && !covered_net_layers.contains(&(zo.net, zo.layer))
+            && let Some(bb) = zo.outline.bbox()
+        {
+            let clr = zone_clr_by_net_layer
+                .get(&(zo.net, zo.layer))
+                .copied()
+                .unwrap_or(zo.clearance.0.max(0));
+            regressed_records.push((zo.net, zo.layer, bb, clr));
+        }
+    }
+
+    let mut innocent = Vec::new();
+    let mut suspects = Vec::new();
+    for tv in placed {
+        let via_copper_r = ceil_half_i64(tv.via.diameter.max(tv.via.drill).0.max(0));
+        let is_suspect = regressed_records
+            .iter()
+            .any(|&(rn, layer, poly_bb, zone_clr)| {
+                if tv.via.net == rn || !tv.via.spans_layer(layer) {
+                    return false;
+                }
+                let eff_clr = ctx
+                    .legality
+                    .net_clearances()
+                    .effective_clearance(Some(rn), Some(tv.via.net))
+                    .0
+                    .max(zone_clr);
+                let antipad_r =
+                    circumscribed_radius(via_copper_r.saturating_add(eff_clr), CIRCLE_SIDES);
+                let antipad_bb = Rect::new(tv.via.position, tv.via.position).expand(Nm(antipad_r));
+                antipad_bb.intersects(poly_bb)
+            });
+        if is_suspect {
+            suspects.push(tv.clone());
+        } else {
+            innocent.push(tv.clone());
+        }
+    }
+    (innocent, suspects)
+}
+
+struct EmiEvalResult {
+    vias: Vec<Via>,
+    state: PourState,
+    regressed_nets: Vec<NetId>,
+    dirty_layers: Vec<bool>,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn evaluate_emi_subset(
+    board: &Board,
+    ctx: &PourContext,
+    base_state: &PourState,
+    tracks: &[Track],
+    base_vias: &[Via],
+    subset: &[TaggedEmiVia],
+    before_missing: &[(NetId, usize)],
+    fill_calls: &mut u32,
+    observer: &Option<&mut (dyn RouteObserver + '_)>,
+) -> Result<EmiEvalResult, RouteError> {
+    check_cancelled(observer)?;
+    let mut cand_vias = Vec::with_capacity(base_vias.len() + subset.len());
+    cand_vias.extend_from_slice(base_vias);
+    cand_vias.extend(subset.iter().map(|t| t.via.clone()));
+    let dirty_layers = ctx.dirty_layers_for_copper(board, &[], &cand_vias[base_vias.len()..]);
+    let (cand_state, did_fill) = ctx
+        .refill_for_changes(board, base_state, &dirty_layers, tracks, &cand_vias)
+        .map_err(pour_err_to_route_err)?;
+    if did_fill {
+        *fill_calls += 1;
+    }
+    let regressed_nets: Vec<NetId> = before_missing
+        .iter()
+        .filter_map(|&(n, prev)| {
+            (missing_pad_connections(board, n, tracks, &cand_vias, &cand_state.result) > prev)
+                .then_some(n)
+        })
+        .collect();
+    Ok(EmiEvalResult {
+        vias: cand_vias,
+        state: cand_state,
+        regressed_nets,
+        dirty_layers,
+    })
+}
+
+/// Gate newly placed Stage 3b EMI vias against per-net `missing_pad_connections` across all
+/// poured nets (`ordered_poured`), running bounded suspect-via `ddmin` bisection (capped at
+/// [`MAX_EMI_BISECT_REFILLS`]) on regression and deferring `LockedCopperAdded` / `PoursUpdated`
+/// emission until after the verified subset is committed.
+#[expect(clippy::too_many_arguments)]
+fn gate_and_commit_emi_vias(
+    board: &Board,
+    ctx: &PourContext,
+    ordered_poured: &[NetId],
+    tracks: &[Track],
+    vias: &mut Vec<Via>,
+    state: &mut PourState,
+    placed_tagged: Vec<TaggedEmiVia>,
+    fill_calls: &mut u32,
+    mut emitted_locked: Option<&mut EmittedLockedCopper>,
+    observer: &mut Option<&mut (dyn RouteObserver + '_)>,
+) -> Result<EmiStitchOutcome, RouteError> {
+    if placed_tagged.is_empty() {
+        return Ok(EmiStitchOutcome::default());
+    }
+
+    let before_missing: Vec<(NetId, usize)> = ordered_poured
+        .iter()
+        .map(|&n| {
+            (
+                n,
+                missing_pad_connections(board, n, tracks, vias, &state.result),
+            )
+        })
+        .collect();
+
+    // Fast path: evaluate the full Stage 3b batch first.
+    let batch = evaluate_emi_subset(
+        board,
+        ctx,
+        state,
+        tracks,
+        vias,
+        &placed_tagged,
+        &before_missing,
+        fill_calls,
+        observer,
+    )?;
+
+    let committed: Option<(Vec<TaggedEmiVia>, Vec<Via>, PourState)> =
+        if batch.regressed_nets.is_empty() {
+            Some((placed_tagged, batch.vias, batch.state))
+        } else {
+            let batch_regressed = batch.regressed_nets;
+            let batch_dirty = batch.dirty_layers;
+            drop(batch.vias);
+            drop(batch.state);
+
+            let (mut innocent, mut suspects) = partition_emi_suspects(
+                board,
+                ctx,
+                state,
+                &placed_tagged,
+                &batch_dirty,
+                &batch_regressed,
+            );
+            if suspects.is_empty() {
+                innocent.clear();
+                suspects = placed_tagged.clone();
+            }
+
+            let mut bisect_refills_left = MAX_EMI_BISECT_REFILLS;
+            let mut best_verified: Option<(Vec<TaggedEmiVia>, Vec<Via>, PourState)> = None;
+            let mut kept: Vec<TaggedEmiVia> = Vec::new();
+
+            // Verify `innocent` alone when non-empty; fall back to all placed vias if it still regresses.
+            if !innocent.is_empty() {
+                bisect_refills_left -= 1;
+                let inn = evaluate_emi_subset(
+                    board,
+                    ctx,
+                    state,
+                    tracks,
+                    vias,
+                    &innocent,
+                    &before_missing,
+                    fill_calls,
+                    observer,
+                )?;
+                if inn.regressed_nets.is_empty() {
+                    kept = innocent;
+                    best_verified = Some((kept.clone(), inn.vias, inn.state));
+                } else {
+                    suspects = placed_tagged;
+                }
+            }
+
+            // Bounded ddmin binary bisection over `suspects` on top of verified-clean `kept`.
+            let mut work: Vec<(Vec<TaggedEmiVia>, bool)> = vec![(suspects, true)];
+            while let Some((chunk, known_failing)) = work.pop() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if known_failing {
+                    if chunk.len() == 1 {
+                        continue;
+                    }
+                    if bisect_refills_left == 0 {
+                        break;
+                    }
+                    let mid = chunk.len() / 2;
+                    let mut left = chunk;
+                    let right = left.split_off(mid);
+
+                    let mut trial = kept.clone();
+                    trial.extend(left.iter().cloned());
+                    bisect_refills_left -= 1;
+                    let eval = evaluate_emi_subset(
+                        board,
+                        ctx,
+                        state,
+                        tracks,
+                        vias,
+                        &trial,
+                        &before_missing,
+                        fill_calls,
+                        observer,
+                    )?;
+                    if eval.regressed_nets.is_empty() {
+                        kept = trial;
+                        best_verified = Some((kept.clone(), eval.vias, eval.state));
+                        work.push((right, true));
+                    } else {
+                        work.push((right, false));
+                        work.push((left, true));
+                    }
+                } else {
+                    if bisect_refills_left == 0 {
+                        break;
+                    }
+                    let mut trial = kept.clone();
+                    trial.extend(chunk.iter().cloned());
+                    bisect_refills_left -= 1;
+                    let eval = evaluate_emi_subset(
+                        board,
+                        ctx,
+                        state,
+                        tracks,
+                        vias,
+                        &trial,
+                        &before_missing,
+                        fill_calls,
+                        observer,
+                    )?;
+                    if eval.regressed_nets.is_empty() {
+                        kept = trial;
+                        best_verified = Some((kept.clone(), eval.vias, eval.state));
+                    } else {
+                        work.push((chunk, true));
+                    }
+                }
+            }
+
+            best_verified
+        };
+
+    let Some((kept_tagged, kept_vias, kept_state)) = committed else {
+        return Ok(EmiStitchOutcome::default());
+    };
+    if kept_tagged.is_empty() {
+        return Ok(EmiStitchOutcome::default());
+    }
+
+    *vias = kept_vias;
+    *state = kept_state;
+    if wants_events(observer) {
+        let added_vias: Vec<Via> = kept_tagged.iter().map(|t| t.via.clone()).collect();
+        if let Some(ref mut emitted) = emitted_locked {
+            emitted.record(&[], &added_vias);
+        }
+        emit_event(
+            observer,
+            RouteEvent::PhaseStarted {
+                phase: RoutePhase::PourStitch,
+            },
+        )?;
+        emit_event(
+            observer,
+            RouteEvent::LockedCopperAdded {
+                tracks: Vec::new(),
+                vias: added_vias,
+            },
+        )?;
+        emit_event(
+            observer,
+            RouteEvent::PoursUpdated {
+                zones: state.result.zones.clone(),
+            },
+        )?;
+    }
+
+    Ok(EmiStitchOutcome::from_tagged(&kept_tagged))
 }
 
 /// Build the merged [`DebugOverlay`] from inner router layers and pipeline diagnostics
@@ -675,58 +1013,34 @@ impl<R: SeededRouter> PourPipeline<R> {
         }
         let stage3_ms = stage3_start.elapsed_ms();
 
-        // Stage 3b: Optional EMI and return-path Stitching Via policies (ADR-0010).
+        // Stage 3b: Optional EMI and return-path Stitching Via policies (ADR-0010), gated by
+        // per-net connectivity non-regression across all poured nets.
         // Completely skipped when `config.emi` has all sub-policies disabled (default).
         let mut emi_out = EmiStitchOutcome::default();
         let stage3b_ms = if self.config.emi.is_enabled() {
             check_cancelled(&observer)?;
             let stage3b_start = ElapsedTimer::start();
-            let vias_before_emi = vias.len();
-            emi_out = run_emi_stitching(
+            let placed_tagged = run_emi_stitching_tagged(
                 board,
                 &state.result,
                 &tracks,
-                &mut vias,
+                &vias,
                 &self.config.emi,
                 &ctx.legality,
             )
             .map_err(pour_err_to_route_err)?;
-            if emi_out.total_placed() != 0 {
-                if wants_events(&observer) {
-                    let added_vias = vias[vias_before_emi..].to_vec();
-                    emitted_locked.record(&[], &added_vias);
-                    emit_event(
-                        &mut observer,
-                        RouteEvent::PhaseStarted {
-                            phase: RoutePhase::PourStitch,
-                        },
-                    )?;
-                    emit_event(
-                        &mut observer,
-                        RouteEvent::LockedCopperAdded {
-                            tracks: Vec::new(),
-                            vias: added_vias,
-                        },
-                    )?;
-                }
-                check_cancelled(&observer)?;
-                let dirty = ctx.dirty_layers_for_copper(board, &[], &vias[vias_before_emi..]);
-                let (next_state, did_fill) = ctx
-                    .refill_for_changes(board, &state, &dirty, &tracks, &vias)
-                    .map_err(pour_err_to_route_err)?;
-                state = next_state;
-                if did_fill {
-                    fill_calls += 1;
-                }
-                if wants_events(&observer) {
-                    emit_event(
-                        &mut observer,
-                        RouteEvent::PoursUpdated {
-                            zones: state.result.zones.clone(),
-                        },
-                    )?;
-                }
-            }
+            emi_out = gate_and_commit_emi_vias(
+                board,
+                &ctx,
+                &ordered_poured,
+                &tracks,
+                &mut vias,
+                &mut state,
+                placed_tagged,
+                &mut fill_calls,
+                Some(&mut emitted_locked),
+                &mut observer,
+            )?;
             Some(stage3b_start.elapsed_ms())
         } else {
             None
@@ -936,26 +1250,28 @@ impl<R: Router> Router for PostPourRouter<R> {
         let mut emi_out = EmiStitchOutcome::default();
         let stage3b_ms = if self.config.emi.is_enabled() {
             let stage3b_start = ElapsedTimer::start();
-            let vias_before_emi = vias.len();
-            emi_out = run_emi_stitching(
+            let placed_tagged = run_emi_stitching_tagged(
                 board,
                 &state.result,
                 &tracks,
-                &mut vias,
+                &vias,
                 &self.config.emi,
                 &ctx.legality,
             )
             .map_err(pour_err_to_route_err)?;
-            if emi_out.total_placed() != 0 {
-                let dirty = ctx.dirty_layers_for_copper(board, &[], &vias[vias_before_emi..]);
-                let (next_state, did_fill) = ctx
-                    .refill_for_changes(board, &state, &dirty, &tracks, &vias)
-                    .map_err(pour_err_to_route_err)?;
-                state = next_state;
-                if did_fill {
-                    fill_calls += 1;
-                }
-            }
+            let mut no_observer: Option<&mut (dyn RouteObserver + '_)> = None;
+            emi_out = gate_and_commit_emi_vias(
+                board,
+                &ctx,
+                &ordered_poured,
+                &tracks,
+                &mut vias,
+                &mut state,
+                placed_tagged,
+                &mut fill_calls,
+                None,
+                &mut no_observer,
+            )?;
             Some(stage3b_start.elapsed_ms())
         } else {
             None
@@ -2621,6 +2937,480 @@ mod tests {
         assert!(
             sol_vias.is_empty(),
             "ripped-up Tier 1 via must be gone from both solution and observer"
+        );
+    }
+
+    struct RecordingObserver(Vec<RouteEvent>);
+
+    impl RouteObserver for RecordingObserver {
+        fn on_event(&mut self, event: RouteEvent) -> std::ops::ControlFlow<()> {
+            self.0.push(event);
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+
+    fn make_stage3b_narrow_neck_board() -> (Board, NetId, NetId) {
+        // 3-layer board: F.Cu(0, Signal) full GND pour, In1.Cu(1, Signal) narrow VCC strip
+        // (y = 9.0..11.0, width 2.0 mm) connecting two VCC pads at (3, 10) and (27, 10),
+        // B.Cu(2, Signal) full GND pour.
+        // Because In1.Cu has LayerRole::Signal (not Power), ForeignPowerZoneIndex does not block
+        // GND EMI vias on y=10.0, so a GND via placed at y=10.0 with Anti-Pad r≈0.82 mm + 0.3 mm
+        // min_thickness completely severs the 2.0 mm VCC neck unless Stage 3b's gate catches it.
+        let mut b = Board::builder("stage3b_neck", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .custom_layers(vec![
+                pcb_core::Layer::with_role(LayerId(0), "F.Cu", pcb_core::LayerRole::Signal),
+                pcb_core::Layer::with_role(LayerId(1), "In1.Cu", pcb_core::LayerRole::Signal),
+                pcb_core::Layer::with_role(LayerId(2), "B.Cu", pcb_core::LayerRole::Signal),
+            ]);
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+
+        b.add_tht_pad(
+            "G1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+        b.add_tht_pad(
+            "G2",
+            Point::mm(28.0, 18.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "V1",
+            Point::mm(3.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(vcc),
+        );
+        b.add_smd_circle_pad(
+            "V2",
+            Point::mm(27.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(vcc),
+        );
+
+        let full = Polygon::from_rect(Rect::from_mm(0.4, 0.4, 29.6, 19.6));
+        b.add_zone(gnd, LayerId(0), full.clone(), Nm::from_um(250));
+        b.add_zone(gnd, LayerId(2), full, Nm::from_um(250));
+
+        let mut z_vcc = ZoneOutline::new(
+            vcc,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(2.0, 9.0, 28.0, 11.0)),
+            Nm::from_um(400),
+        );
+        z_vcc.pad_connection = PadConnection::Solid;
+        z_vcc.min_thickness = Nm::from_um(300);
+        b.add_zone_outline(z_vcc);
+
+        let mut board = b.build();
+        board.rules.via_diameter = Nm::from_um(800);
+        board.rules.via_drill = Nm::from_um(400);
+        (board, gnd, vcc)
+    }
+
+    #[test]
+    fn stage3b_emi_gate_bisects_offending_via_on_foreign_signal_pour_in_pipeline_and_post_pour() {
+        let (board, gnd, vcc) = make_stage3b_narrow_neck_board();
+
+        let emi_cfg = crate::config::EmiStitchingConfig {
+            grid: Some(crate::config::StitchGridConfig {
+                pitch_nm: 5_000_000,
+                pattern: crate::config::GridPattern::Orthogonal,
+                max_vias: None,
+            }),
+            ..crate::config::EmiStitchingConfig::default()
+        };
+        let cfg = PourPipelineConfig {
+            emi: emi_cfg,
+            ..PourPipelineConfig::default()
+        };
+
+        // 1. PourPipeline with observer: must drop y=10.0 severing vias, keep y=5.0/15.0 vias,
+        //    keep VCC connected (0 missing, 0 DRC errors), and emit LockedCopperAdded ONLY for
+        //    the verified committed subset after refill!
+        let pipe = PourPipeline::with_config(MockRouter::new("mock"), cfg.clone());
+        let mut log = RecordingObserver(Vec::new());
+        let out = pipe
+            .route_observed(&board, Some(&mut log))
+            .expect("pipeline succeeds");
+
+        let drc = pcb_drc::check_drc(&board, &out.solution);
+        assert_eq!(drc.error_count(), 0, "DRC errors: {:?}", drc.violations);
+        assert!(
+            drc.ratsnest.is_empty(),
+            "Stage 3b must preserve VCC connectivity: {:?}",
+            drc.ratsnest
+        );
+
+        let gnd_vias: Vec<&Via> = out.solution.vias.iter().filter(|v| v.net == gnd).collect();
+        assert!(
+            !gnd_vias.is_empty(),
+            "innocent GND grid vias at y=5mm / y=15mm must be retained"
+        );
+        assert!(
+            gnd_vias.iter().all(|v| v.position.y != Nm::from_mm(10.0)),
+            "severing GND vias on y=10mm must be pruned by Stage 3b gate; got {:?}",
+            gnd_vias
+        );
+
+        // Verify observer emitted LockedCopperAdded with the exact final committed EMI vias,
+        // followed by PoursUpdated (never prematurely before refill).
+        let locked_events: Vec<&Vec<Via>> = log
+            .0
+            .iter()
+            .filter_map(|ev| match ev {
+                RouteEvent::LockedCopperAdded { vias, .. } => Some(vias),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(locked_events.len(), 1);
+        assert_eq!(locked_events[0].len(), gnd_vias.len());
+        assert!(
+            locked_events[0]
+                .iter()
+                .all(|v| v.position.y != Nm::from_mm(10.0)),
+            "observer must never receive rolled-back offending vias"
+        );
+        let locked_pos = log
+            .0
+            .iter()
+            .rposition(|ev| matches!(ev, RouteEvent::LockedCopperAdded { .. }))
+            .unwrap();
+        let pour_pos = log
+            .0
+            .iter()
+            .rposition(|ev| matches!(ev, RouteEvent::PoursUpdated { .. }))
+            .unwrap();
+        assert!(
+            pour_pos > locked_pos,
+            "PoursUpdated must follow committed LockedCopperAdded"
+        );
+
+        // 2. PostPourRouter must enforce the identical Stage 3b non-regression gate!
+        let post = PostPourRouter::with_config(MockRouter::new("mock_post"), cfg);
+        let post_out = post.route(&board).expect("post-pour succeeds");
+        let post_drc = pcb_drc::check_drc(&board, &post_out.solution);
+        assert_eq!(
+            post_drc.error_count(),
+            0,
+            "PostPourRouter DRC errors: {:?}",
+            post_drc.violations
+        );
+        assert!(
+            post_drc.ratsnest.is_empty(),
+            "PostPourRouter Stage 3b must preserve VCC connectivity: {:?}",
+            post_drc.ratsnest
+        );
+        let post_gnd_vias: Vec<&Via> = post_out
+            .solution
+            .vias
+            .iter()
+            .filter(|v| v.net == gnd)
+            .collect();
+        assert_eq!(post_gnd_vias.len(), gnd_vias.len());
+        let _ = vcc;
+    }
+
+    #[test]
+    fn stage3b_emi_gate_bisection_handles_mixed_suspects_cap_full_rollback_and_cancel() {
+        use crate::emi::{EmiPassKind, TaggedEmiVia};
+        use crate::stitch::make_through_via;
+
+        let (board, gnd, vcc) = make_stage3b_narrow_neck_board();
+        let ctx = PourContext::new(&board).expect("ctx");
+        let base_state = ctx.fill_initial(&board, &[], &[]).expect("fill");
+        let ordered_poured = vec![gnd, vcc];
+        assert_eq!(
+            missing_pad_connections(&board, vcc, &[], &[], &base_state.result),
+            0
+        );
+
+        let mk_tagged = |x_mm: f64, y_mm: f64, pass: EmiPassKind| TaggedEmiVia {
+            via: make_through_via(&board, gnd, Point::mm(x_mm, y_mm)).unwrap(),
+            pass,
+        };
+
+        // Case A: 2 innocent vias (y=4.0), 3 non-offending vias at y=8.3 (whose Anti-Pad r≈0.804mm
+        // reaches y=9.104 > 9.0 so they ARE classified as suspects on the y=9..11 strip, yet carve
+        // only 0.1 mm and do NOT sever the neck!), and 2 severing vias right at y=10.0!
+        // Bisection must keep all 2 innocent + 3 benign suspects and drop ONLY the 2 severers,
+        // with exact per-pass EmiStitchOutcome counts!
+        let mixed = vec![
+            mk_tagged(6.0, 4.0, EmiPassKind::ReturnPath), // innocent
+            mk_tagged(24.0, 4.0, EmiPassKind::Fence),     // innocent
+            mk_tagged(8.0, 8.3, EmiPassKind::Fence),      // benign suspect (touches strip bbox)
+            mk_tagged(12.0, 10.0, EmiPassKind::Grid),     // OFFENDER 1 (severs VCC)
+            mk_tagged(16.0, 8.3, EmiPassKind::ReturnPath), // benign suspect
+            mk_tagged(20.0, 10.0, EmiPassKind::Grid),     // OFFENDER 2 (severs VCC)
+            mk_tagged(24.0, 8.3, EmiPassKind::Grid),      // benign suspect
+        ];
+        let mut vias_a = Vec::new();
+        let mut state_a = ctx.fill_initial(&board, &[], &[]).expect("fill");
+        let mut fills_a = 0u32;
+        let mut no_obs: Option<&mut (dyn RouteObserver + '_)> = None;
+        let out_a = gate_and_commit_emi_vias(
+            &board,
+            &ctx,
+            &ordered_poured,
+            &[],
+            &mut vias_a,
+            &mut state_a,
+            mixed,
+            &mut fills_a,
+            None,
+            &mut no_obs,
+        )
+        .expect("case A");
+        assert_eq!(out_a.return_path_vias, 2);
+        assert_eq!(out_a.fence_vias, 2);
+        assert_eq!(out_a.grid_vias, 1);
+        assert_eq!(vias_a.len(), 5);
+        assert_eq!(
+            missing_pad_connections(&board, vcc, &[], &vias_a, &state_a.result),
+            0
+        );
+
+        // Case B: Single offending via with 0 innocent vias -> full Stage 3b rollback with
+        // zeroed outcome, untouched vias/state, 0 extra bisect refills, and NO observer events!
+        let mut vias_b = Vec::new();
+        let mut state_b = ctx.fill_initial(&board, &[], &[]).expect("fill");
+        let mut fills_b = 0u32;
+        let mut log_b = RecordingObserver(Vec::new());
+        let mut obs_b: Option<&mut (dyn RouteObserver + '_)> = Some(&mut log_b);
+        let out_b = gate_and_commit_emi_vias(
+            &board,
+            &ctx,
+            &ordered_poured,
+            &[],
+            &mut vias_b,
+            &mut state_b,
+            vec![mk_tagged(15.0, 10.0, EmiPassKind::Grid)],
+            &mut fills_b,
+            None,
+            &mut obs_b,
+        )
+        .expect("case B");
+        assert_eq!(out_b, EmiStitchOutcome::default());
+        assert!(vias_b.is_empty());
+        assert_eq!(
+            fills_b, 1,
+            "single proven offender needs 0 extra bisect refills beyond initial batch"
+        );
+        assert!(
+            log_b.0.is_empty(),
+            "full Stage 3b rollback must emit zero observer events"
+        );
+
+        // Case C: Budget cap MAX_EMI_BISECT_REFILLS = 8 with 1 innocent via + 16 offending
+        // suspects -> innocent verification consumes 1 of the 8 bisect refills, leaving 7 for
+        // bisection (total fills == 1 + MAX_EMI_BISECT_REFILLS == 9), falling back cleanly to
+        // the verified innocent via!
+        let mut mixed_cap: Vec<TaggedEmiVia> = vec![mk_tagged(6.0, 4.0, EmiPassKind::Fence)];
+        mixed_cap
+            .extend((0..16).map(|i| mk_tagged(6.0 + (i as f64) * 1.1, 10.0, EmiPassKind::Grid)));
+        let mut vias_c = Vec::new();
+        let mut state_c = ctx.fill_initial(&board, &[], &[]).expect("fill");
+        let mut fills_c = 0u32;
+        let out_c = gate_and_commit_emi_vias(
+            &board,
+            &ctx,
+            &ordered_poured,
+            &[],
+            &mut vias_c,
+            &mut state_c,
+            mixed_cap,
+            &mut fills_c,
+            None,
+            &mut no_obs,
+        )
+        .expect("case C");
+        assert_eq!(out_c.fence_vias, 1);
+        assert_eq!(out_c.grid_vias, 0);
+        assert_eq!(vias_c.len(), 1);
+        assert_eq!(
+            fills_c,
+            1 + MAX_EMI_BISECT_REFILLS as u32,
+            "bisection must strictly respect MAX_EMI_BISECT_REFILLS={MAX_EMI_BISECT_REFILLS} (counting innocent check)"
+        );
+
+        // Case D: Cooperative cancellation mid-bisection returns RouteError::Cancelled!
+        struct CountingCancelObserver {
+            calls: AtomicUsize,
+            cancel_on_call: usize,
+        }
+        impl RouteObserver for CountingCancelObserver {
+            fn on_event(&mut self, _event: RouteEvent) -> std::ops::ControlFlow<()> {
+                std::ops::ControlFlow::Continue(())
+            }
+            fn is_cancelled(&self) -> bool {
+                self.calls.fetch_add(1, Ordering::Relaxed) >= self.cancel_on_call
+            }
+        }
+        let mut cancel_obs = CountingCancelObserver {
+            calls: AtomicUsize::new(0),
+            cancel_on_call: 1, // allow initial batch (call 0), cancel on 1st bisect step (call 1)
+        };
+        let mut obs_d: Option<&mut (dyn RouteObserver + '_)> = Some(&mut cancel_obs);
+        let mut vias_d = Vec::new();
+        let mut state_d = ctx.fill_initial(&board, &[], &[]).expect("fill");
+        let mut fills_d = 0u32;
+        let res_d = gate_and_commit_emi_vias(
+            &board,
+            &ctx,
+            &ordered_poured,
+            &[],
+            &mut vias_d,
+            &mut state_d,
+            vec![
+                mk_tagged(10.0, 10.0, EmiPassKind::Grid),
+                mk_tagged(20.0, 10.0, EmiPassKind::Grid),
+            ],
+            &mut fills_d,
+            None,
+            &mut obs_d,
+        );
+        assert_eq!(res_d, Err(RouteError::Cancelled));
+        assert!(vias_d.is_empty());
+        assert_eq!(fills_d, 1);
+    }
+
+    #[test]
+    fn partition_emi_suspects_classifies_foreign_dirty_layer_intersections_accurately() {
+        use crate::emi::{EmiPassKind, TaggedEmiVia};
+
+        let mut b = Board::builder("part_suspects", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .custom_layers(vec![
+                pcb_core::Layer::with_role(LayerId(0), "F.Cu", pcb_core::LayerRole::Signal),
+                pcb_core::Layer::with_role(LayerId(1), "In1.Cu", pcb_core::LayerRole::Signal),
+                pcb_core::Layer::with_role(LayerId(2), "B.Cu", pcb_core::LayerRole::Signal),
+            ]);
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        let aux = b.add_net("AUX");
+        b.add_smd_circle_pad(
+            "V0",
+            Point::mm(3.5, 3.5),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(vcc),
+        );
+        b.add_smd_circle_pad(
+            "V1",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(vcc),
+        );
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(3.5, 16.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(gnd),
+        );
+        // Clean-layer VCC zone on L0 (clean in dirty mask below) with huge clearance 2mm.
+        let mut z_vcc_l0 = ZoneOutline::new(
+            vcc,
+            LayerId(0),
+            Polygon::from_rect(Rect::from_mm(1.0, 1.0, 6.0, 6.0)),
+            Nm::from_mm(2.0),
+        );
+        z_vcc_l0.pad_connection = PadConnection::Solid;
+        b.add_zone_outline(z_vcc_l0);
+        // Dirty-layer VCC zone on L1: outline covers x=8..22, y=8..12, but a copper_pours keepout
+        // on x=16..22 trims the filled polygon to x=8..16, y=8..12 (testing !covered_net_layers!).
+        let mut z_vcc_l1 = ZoneOutline::new(
+            vcc,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(8.0, 8.0, 22.0, 12.0)),
+            Nm::from_mm(1.0), // > default 200um clearance
+        );
+        z_vcc_l1.pad_connection = PadConnection::Solid;
+        b.add_zone_outline(z_vcc_l1);
+        b.add_keepout_with_restrictions(
+            "TRIM_VCC_L1",
+            Rect::from_mm(16.0, 7.0, 23.0, 13.0),
+            pcb_core::LayerSet::Single(LayerId(1)),
+            pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        );
+        // Dirty-layer AUX zone on L2 with NO pads -> pruned, so 0 pre-Stage-3b polygons (tests
+        // ZoneOutline fallback for regressed nets lacking pre-Stage-3b polygons on dirty layers!).
+        let z_aux_l2 = ZoneOutline::new(
+            aux,
+            LayerId(2),
+            Polygon::from_rect(Rect::from_mm(22.0, 14.0, 28.0, 18.0)),
+            Nm::from_um(300),
+        );
+        b.add_zone_outline(z_aux_l2);
+        // Non-regressed GND zone on L1.
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(1.0, 14.0, 6.0, 18.0)),
+            Nm::from_um(250),
+        );
+
+        let mut board = b.build();
+        board.rules.via_diameter = Nm::from_um(800);
+        board.rules.via_drill = Nm::from_um(400);
+        let ctx = PourContext::new(&board).expect("ctx");
+        let base_state = ctx.fill_initial(&board, &[], &[]).expect("fill");
+        // Manually clear AUX polygons from base_state so AUX exercises the ZoneOutline fallback.
+        let mut trimmed_state = base_state;
+        trimmed_state.result.zones.retain(|z| z.net != aux);
+
+        let mk_via = |net: NetId, x: f64, y: f64, s: LayerId, e: LayerId| TaggedEmiVia {
+            via: Via {
+                net,
+                position: Point::mm(x, y),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: s,
+                end_layer: e,
+            },
+            pass: EmiPassKind::Grid,
+        };
+
+        let placed = vec![
+            // 0: GND via inside VCC's L1 zone clearance (1.0mm + 0.4mm = 1.4mm > dist 1.0mm from y=8) -> SUSPECT
+            mk_via(gnd, 12.0, 7.0, LayerId(0), LayerId(2)),
+            // 1: GND via touching AUX's L2 fallback ZoneOutline -> SUSPECT
+            mk_via(gnd, 25.0, 16.0, LayerId(0), LayerId(2)),
+            // 2: Same-net VCC via on top of VCC's L1 pour -> INNOCENT (tv.via.net == rn)
+            mk_via(vcc, 12.0, 10.0, LayerId(0), LayerId(2)),
+            // 3: Blind GND via spanning L0..L0 on top of VCC's L1 pour -> INNOCENT (!spans_layer(L1))
+            mk_via(gnd, 12.0, 10.0, LayerId(0), LayerId(0)),
+            // 4: GND via on clean L0 VCC zone (batch_dirty[0] == false) -> INNOCENT
+            mk_via(gnd, 3.5, 3.5, LayerId(0), LayerId(2)),
+            // 5: GND via inside trimmed-off right half of VCC L1 outline (x=20, 4mm from filled x=16) -> INNOCENT
+            mk_via(gnd, 20.0, 10.0, LayerId(0), LayerId(2)),
+            // 6: GND via on non-regressed GND L1 zone -> INNOCENT
+            mk_via(gnd, 3.5, 16.0, LayerId(0), LayerId(2)),
+        ];
+
+        let dirty = [false, true, true];
+        let (innocent, suspects) =
+            partition_emi_suspects(&board, &ctx, &trimmed_state, &placed, &dirty, &[vcc, aux]);
+        assert_eq!(suspects, vec![placed[0].clone(), placed[1].clone()]);
+        assert_eq!(
+            innocent,
+            vec![
+                placed[2].clone(),
+                placed[3].clone(),
+                placed[4].clone(),
+                placed[5].clone(),
+                placed[6].clone(),
+            ]
         );
     }
 }

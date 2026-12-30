@@ -21,6 +21,7 @@
 
 use std::cmp::Reverse;
 use std::f64::consts::PI;
+use std::ops::ControlFlow;
 
 use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
@@ -32,7 +33,7 @@ use rustc_hash::FxHashMap;
 use crate::PourError;
 use crate::config::{PourPipelineConfig, resolve_escape_max_radius_nm};
 use crate::filler::fill_candidate_zones_for_layers;
-use crate::legality::{LEGAL_SAFETY_EPS_NM, StaticLegalityIndex};
+use crate::legality::{DynamicCopperIndex, LEGAL_SAFETY_EPS_NM, StaticLegalityIndex};
 use crate::stitch::make_through_via;
 
 /// Radial ring step (0.1 mm) for concentric escape-via search.
@@ -297,13 +298,15 @@ pub(crate) fn run_plane_fanout(
         )
     });
 
-    // Build stage-local immutable static legality index (dropped before Stage 1 begins).
+    // Build stage-local immutable static legality index + ephemeral dynamic copper index.
     let legality = StaticLegalityIndex::new(board);
+    let mut dynamic = DynamicCopperIndex::new(board, &[], &[]);
 
     let mut out = PlaneFanoutOutput {
         fill_calls: 1,
         ..PlaneFanoutOutput::default()
     };
+    let eps_i64 = LEGAL_SAFETY_EPS_NM.ceil() as i64;
 
     for task in &tasks {
         let pad = &board.pads[task.pad_idx];
@@ -323,7 +326,7 @@ pub(crate) fn run_plane_fanout(
         let pad_layer_trackable =
             layer_allows_tracks(board, pad_layer, config.allow_power_layer_tracks);
 
-        let hits_target = |pt: Point, placed_vias: &[Via]| -> bool {
+        let hits_target = |pt: Point, placed_vias: &[Via], dyn_idx: &DynamicCopperIndex| -> bool {
             task.target_layers.iter().any(|&l| {
                 let in_pre_poly = indexed_inner_polys
                     .get(&(net_id, l))
@@ -333,30 +336,52 @@ pub(crate) fn run_plane_fanout(
                 }
                 let zone_clr =
                     winning_zone_at(&sorted_layer_zones, l, pt).map_or(Nm::ZERO, |z| z.clearance);
+                let query_margin = Nm(legality
+                    .max_board_clr()
+                    .max(zone_clr.0.max(0))
+                    .saturating_add(eps_i64));
+                let query_rect = Rect::new(pt, pt).expand(query_margin);
                 // Reject points falling inside an already-placed foreign fanout via's effective
                 // Anti-Pad on layer `l` (every Stage 0 fanout via is a full-stackup Through-Via).
-                !placed_vias.iter().any(|v| {
-                    if v.net == net_id {
-                        return false;
-                    }
-                    let foreign_via_r = v.diameter.max(v.drill).half_f64();
-                    let clr = legality
-                        .net_clearances()
-                        .effective_clearance(Some(net_id), Some(v.net))
-                        .max(zone_clr)
-                        .0 as f64;
-                    pt.distance_nm(v.position) < foreign_via_r + clr + LEGAL_SAFETY_EPS_NM
-                })
+                dyn_idx
+                    .query_vias_while(query_rect, |vi| {
+                        let v = &placed_vias[vi as usize];
+                        if v.net == net_id {
+                            return ControlFlow::Continue(());
+                        }
+                        let foreign_via_r = v.diameter.max(v.drill).half_f64();
+                        let clr = legality
+                            .net_clearances()
+                            .effective_clearance(Some(net_id), Some(v.net))
+                            .max(zone_clr)
+                            .0 as f64;
+                        if pt.distance_nm(v.position) < foreign_via_r + clr + LEGAL_SAFETY_EPS_NM {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .is_continue()
             })
         };
 
         // Priority 1: Via-in-pad when `allow_via_in_pad == true`.
         if board.rules.allow_via_in_pad
-            && hits_target(pad.position, &out.vias)
-            && legality.is_via_legal(board, net_id, pad.position, &out.tracks, &out.vias, 0)
+            && hits_target(pad.position, &out.vias, &dynamic)
+            && legality.is_via_legal_indexed(
+                board,
+                net_id,
+                pad.position,
+                &out.tracks,
+                &out.vias,
+                &dynamic,
+                0,
+            )
             && let Some(via) = make_through_via(board, net_id, pad.position)
         {
+            let vi = out.vias.len();
             out.vias.push(via);
+            dynamic.push_via(vi, &out.vias[vi]);
             out.dedicated_count += 1;
             continue;
         }
@@ -377,15 +402,18 @@ pub(crate) fn run_plane_fanout(
             let mut share_targets: Vec<(f64, Point)> = Vec::new();
 
             // Nearby already-placed same-net fanout vias that hit our target inner layer(s).
-            for v in &out.vias {
+            let via_share_query =
+                Rect::new(pad.position, pad.position).expand(Nm(max_radius.saturating_add(1)));
+            dynamic.query_vias(via_share_query, |vi| {
+                let v = &out.vias[vi as usize];
                 if v.net != net_id {
-                    continue;
+                    return;
                 }
                 let d = pad.position.distance_nm(v.position);
-                if d <= max_r_f64 && hits_target(v.position, &out.vias) {
+                if d <= max_r_f64 && hits_target(v.position, &out.vias, &dynamic) {
                     share_targets.push((d, v.position));
                 }
-            }
+            });
 
             // Nearby same-net THT pads piercing our target inner layer(s).
             let query_margin = Nm(max_radius
@@ -403,7 +431,7 @@ pub(crate) fn run_plane_fanout(
                     return;
                 }
                 let d = pad.position.distance_nm(other.position);
-                if d <= max_r_f64 && hits_target(other.position, &out.vias) {
+                if d <= max_r_f64 && hits_target(other.position, &out.vias, &dynamic) {
                     share_targets.push((d, other.position));
                 }
             });
@@ -421,13 +449,21 @@ pub(crate) fn run_plane_fanout(
                         let cx = pad.position.x.0 + ((r as f64) * angle.cos()).round() as i64;
                         let cy = pad.position.y.0 + ((r as f64) * angle.sin()).round() as i64;
                         let pt = Point::nm(cx, cy);
-                        if !hits_target(pt, &out.vias) {
+                        if !hits_target(pt, &out.vias, &dynamic) {
                             continue;
                         }
-                        if !legality.is_via_legal(board, net_id, pt, &out.tracks, &out.vias, 0) {
+                        if !legality.is_via_legal_indexed(
+                            board,
+                            net_id,
+                            pt,
+                            &out.tracks,
+                            &out.vias,
+                            &dynamic,
+                            0,
+                        ) {
                             continue;
                         }
-                        if !legality.is_track_legal(
+                        if !legality.is_track_legal_indexed(
                             board,
                             net_id,
                             pad_layer,
@@ -436,10 +472,12 @@ pub(crate) fn run_plane_fanout(
                             w,
                             &out.tracks,
                             &out.vias,
+                            &dynamic,
                         ) {
                             continue;
                         }
                         if let Some(via) = make_through_via(board, net_id, pt) {
+                            let ti = out.tracks.len();
                             out.tracks.push(Track {
                                 net: net_id,
                                 layer: pad_layer,
@@ -447,7 +485,10 @@ pub(crate) fn run_plane_fanout(
                                 end: pt,
                                 width: w,
                             });
+                            dynamic.push_track(ti, &out.tracks[ti]);
+                            let vi = out.vias.len();
                             out.vias.push(via);
+                            dynamic.push_via(vi, &out.vias[vi]);
                             out.dedicated_count += 1;
                             placed = true;
                             break 'width;
@@ -457,7 +498,7 @@ pub(crate) fn run_plane_fanout(
 
                 // Priority 3: Fallback to sharing a nearby same-net fanout via or THT pad at `w`.
                 for &(_, target_pt) in &share_targets {
-                    if legality.is_track_legal(
+                    if legality.is_track_legal_indexed(
                         board,
                         net_id,
                         pad_layer,
@@ -466,7 +507,9 @@ pub(crate) fn run_plane_fanout(
                         w,
                         &out.tracks,
                         &out.vias,
+                        &dynamic,
                     ) {
+                        let ti = out.tracks.len();
                         out.tracks.push(Track {
                             net: net_id,
                             layer: pad_layer,
@@ -474,6 +517,7 @@ pub(crate) fn run_plane_fanout(
                             end: target_pt,
                             width: w,
                         });
+                        dynamic.push_track(ti, &out.tracks[ti]);
                         out.shared_count += 1;
                         placed = true;
                         break 'width;
@@ -791,6 +835,77 @@ mod tests {
         assert_eq!(res.unfanned_count, 1);
         assert!(res.vias.is_empty());
         assert!(res.tracks.is_empty());
+    }
+
+    #[test]
+    fn priority3_share_via_enforces_euclidean_max_radius_not_bbox_corners() {
+        // Place pad1 at (8, 8) (fans out a dedicated via near (8.9, 8.9)? Better: allow_via_in_pad
+        // places pad1's via at exact (8.0, 8.0), and pad2 is at (9.6, 9.6) with a via-only keepout
+        // around pad2 and fanout_max_radius_nm = Some(2.0 mm):
+        // dx = 1.6 mm <= 2.0 mm and dy = 1.6 mm <= 2.0 mm (so pad1's via lies INSIDE pad2's square
+        // `via_share_query` bbox!), yet Euclidean dist = 1.6*sqrt(2) = 2.263 mm > 2.0 mm!
+        // Therefore pad2 must NOT share pad1's via.
+        let mut b = Board::builder("share_euclid", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .custom_layers(four_layer_stackup(LayerRole::Power, LayerRole::Signal));
+        let gnd = b.add_net("GND");
+        b.add_smd_circle_pad(
+            "G1",
+            Point::mm(8.0, 8.0),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "G2",
+            Point::mm(9.6, 9.6),
+            Nm::from_mm(0.8),
+            LayerId(0),
+            Some(gnd),
+        );
+        // Two via-only keepouts covering `x >= 8.35` and `y >= 8.35`: with via_r = 0.3 mm,
+        // any via with `x > 8.05` or `y > 8.05` is blocked (and every point with `x <= 8.05` AND
+        // `y <= 8.05` is >= 1.55*sqrt(2) = 2.19 mm > 2.0 mm from G2), while G1 at (8.0, 8.0) has
+        // 0.35 mm > 0.300016 mm clearance!
+        b.add_keepout_with_restrictions(
+            "NO_VIA_G2_R",
+            Rect::from_mm(8.35, 7.0, 12.5, 12.5),
+            LayerSet::All,
+            pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        b.add_keepout_with_restrictions(
+            "NO_VIA_G2_T",
+            Rect::from_mm(7.0, 8.35, 12.5, 12.5),
+            LayerSet::All,
+            pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        );
+        b.add_zone(
+            gnd,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.5, 0.5, 19.5, 19.5)),
+            Nm::from_um(250),
+        );
+        let mut board = b.build();
+        board.rules.allow_via_in_pad = true;
+
+        let cfg = PourPipelineConfig {
+            fanout_max_radius_nm: Some(2_000_000),
+            ..PourPipelineConfig::default()
+        };
+        let res = run_plane_fanout(&board, &cfg).expect("fanout");
+        assert_eq!(res.dedicated_count, 1);
+        assert_eq!(
+            res.shared_count, 0,
+            "via inside square query bbox but beyond Euclidean max_radius must not be shared"
+        );
+        assert_eq!(res.unfanned_count, 1);
     }
 
     #[test]

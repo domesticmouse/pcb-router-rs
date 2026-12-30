@@ -27,11 +27,15 @@ use crate::config::{
     DEFAULT_VIA_FENCE_EXTRA_INSET_NM, EmiStitchingConfig, GridPattern, ReturnPathStitchConfig,
     StitchGridConfig, ViaFenceConfig,
 };
+use crate::connectivity::{
+    CONTACT_EPS_NM, pad_connectivity_bbox, pad_touches_zone_poly, via_connectivity_bbox,
+    via_touches_zone_poly,
+};
 use crate::geom::{
     CIRCLE_SIDES, circumscribed_radius, offset_shapes_inward_conservative,
     offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
 };
-use crate::legality::{LEGAL_SAFETY_EPS_NM, StaticLegalityIndex};
+use crate::legality::{DynamicCopperIndex, LEGAL_SAFETY_EPS_NM, StaticLegalityIndex};
 use crate::stitch::make_through_via;
 use crate::{PourError, PourResult};
 
@@ -47,6 +51,21 @@ const RETURN_PATH_ANGLE_SAMPLES: usize = 32;
 /// Number of bounded slide steps in each direction (`±spacing / 4`) along a **Via Fence** contour.
 const FENCE_SLIDE_STEPS: usize = 8;
 
+/// Originating EMI pass for a placed **Stitching Via** so post-pruning telemetry stays exact.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EmiPassKind {
+    ReturnPath,
+    Fence,
+    Grid,
+}
+
+/// Newly placed EMI **Stitching Via** tagged with its originating pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TaggedEmiVia {
+    pub(crate) via: Via,
+    pub(crate) pass: EmiPassKind,
+}
+
 /// Outcome of running optional EMI and return-path stitching passes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EmiStitchOutcome {
@@ -60,33 +79,189 @@ pub(crate) struct EmiStitchOutcome {
 
 impl EmiStitchOutcome {
     /// Total EMI **Stitching Vias** placed across all enabled passes.
+    #[cfg(test)]
     pub(crate) const fn total_placed(&self) -> usize {
         self.return_path_vias + self.fence_vias + self.grid_vias
+    }
+
+    /// Tally per-pass counts from a final committed slice of [`TaggedEmiVia`]s.
+    pub(crate) fn from_tagged(placed: &[TaggedEmiVia]) -> Self {
+        let mut out = Self::default();
+        for item in placed {
+            match item.pass {
+                EmiPassKind::ReturnPath => out.return_path_vias += 1,
+                EmiPassKind::Fence => out.fence_vias += 1,
+                EmiPassKind::Grid => out.grid_vias += 1,
+            }
+        }
+        out
+    }
+}
+
+/// Compact copper-layer bitset indexed by board stackup position (`0..board.layers.len()`).
+///
+/// Stores layers `0..64` inline with zero heap allocation and falls back to `high` words for
+/// boards with more than 64 copper layers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LayerMask {
+    low: u64,
+    high: Vec<u64>,
+}
+
+impl LayerMask {
+    #[inline]
+    fn insert(&mut self, layer_idx: usize) {
+        if layer_idx < 64 {
+            self.low |= 1u64 << layer_idx;
+        } else {
+            let bit_idx = layer_idx - 64;
+            let word = bit_idx / 64;
+            let bit = bit_idx % 64;
+            if self.high.len() <= word {
+                self.high.resize(word + 1, 0);
+            }
+            self.high[word] |= 1u64 << bit;
+        }
+    }
+
+    #[inline]
+    fn count(&self) -> usize {
+        self.low.count_ones() as usize
+            + self
+                .high
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum::<usize>()
+    }
+
+    #[inline]
+    fn intersects(&self, other: &Self) -> bool {
+        if (self.low & other.low) != 0 {
+            return true;
+        }
+        self.high
+            .iter()
+            .zip(other.high.iter())
+            .any(|(&a, &b)| (a & b) != 0)
+    }
+
+    #[inline]
+    fn contains_all(&self, required: &Self) -> bool {
+        if (self.low & required.low) != required.low {
+            return false;
+        }
+        for (i, &req_w) in required.high.iter().enumerate() {
+            if (self.high.get(i).copied().unwrap_or(0) & req_w) != req_w {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Precomputed live-pour **Electrical Contact** layer masks for baseline + newly placed vias and
+/// baseline **Through-Hole Pads (THT)**.
+struct ContactMaskTable {
+    via_masks: Vec<LayerMask>,
+    pad_masks: Vec<LayerMask>,
+}
+
+impl ContactMaskTable {
+    fn build(board: &Board, base_vias: &[Via], pour_index: &NetPourIndex<'_>) -> Self {
+        let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
+
+        let mut via_masks = Vec::with_capacity(base_vias.len());
+        for via in base_vias {
+            let mut mask = LayerMask::default();
+            if pour_index.is_valid_layer(via.start_layer)
+                && pour_index.is_valid_layer(via.end_layer)
+                && let Some(layers) = pour_index.by_net.get(&via.net)
+            {
+                let via_bb = via_connectivity_bbox(via, eps);
+                for (&layer_id, layer_polys) in layers {
+                    if !via.spans_layer(layer_id) {
+                        continue;
+                    }
+                    if layer_polys.polys.iter().any(|(ipoly, bb)| {
+                        bb.expand(eps).intersects(via_bb)
+                            && via_touches_zone_poly(via, via_bb, layer_id, ipoly)
+                    }) {
+                        mask.insert(layer_polys.layer_idx);
+                    }
+                }
+            }
+            via_masks.push(mask);
+        }
+
+        let mut pad_masks = Vec::with_capacity(board.pads.len());
+        for pad in &board.pads {
+            let mut mask = LayerMask::default();
+            if pad.drill.is_some()
+                && let Some(net_id) = pad.net
+                && let Some(layers) = pour_index.by_net.get(&net_id)
+            {
+                let pad_bb = pad_connectivity_bbox(pad, eps);
+                for (&layer_id, layer_polys) in layers {
+                    if layer_polys.polys.iter().any(|(ipoly, bb)| {
+                        bb.expand(eps).intersects(pad_bb)
+                            && pad_touches_zone_poly(pad, pad_bb, layer_id, ipoly)
+                    }) {
+                        mask.insert(layer_polys.layer_idx);
+                    }
+                }
+            }
+            pad_masks.push(mask);
+        }
+
+        Self {
+            via_masks,
+            pad_masks,
+        }
+    }
+}
+
+/// Mutable state threaded through the three sequential EMI stitching passes.
+struct EmiPassState {
+    vias: Vec<Via>,
+    base_vias_len: usize,
+    dynamic: DynamicCopperIndex,
+    contact_masks: ContactMaskTable,
+    newly_placed: Vec<TaggedEmiVia>,
+}
+
+impl EmiPassState {
+    fn record_via(&mut self, via: Via, covered_mask: LayerMask, pass: EmiPassKind) {
+        let vi = self.vias.len();
+        self.vias.push(via.clone());
+        self.dynamic.push_via(vi, &self.vias[vi]);
+        self.contact_masks.via_masks.push(covered_mask);
+        self.newly_placed.push(TaggedEmiVia { via, pass });
     }
 }
 
 /// Run all enabled optional EMI stitching passes in fixed ADR-0010 order:
 /// (1) **Return-Path Vias** → (2) **Via Fence** → (3) Periodic stitching grid.
 ///
-/// Newly placed full-stackup **Through-Vias** are appended directly to `vias`.
-pub(crate) fn run_emi_stitching(
+/// Leaves `base_vias` unmodified and returns newly placed full-stackup **Through-Vias** tagged
+/// with their originating pass so callers can gate connectivity before committing.
+pub(crate) fn run_emi_stitching_tagged(
     board: &Board,
     pour: &PourResult,
     tracks: &[Track],
-    vias: &mut Vec<Via>,
+    base_vias: &[Via],
     config: &EmiStitchingConfig,
     legality: &StaticLegalityIndex,
-) -> Result<EmiStitchOutcome, PourError> {
+) -> Result<Vec<TaggedEmiVia>, PourError> {
     if !config.is_enabled() {
-        return Ok(EmiStitchOutcome::default());
+        return Ok(Vec::new());
     }
     if config.max_vias == Some(0) {
-        return Ok(EmiStitchOutcome::default());
+        return Ok(Vec::new());
     }
 
     let target_nets = resolve_target_nets(board, pour, config);
     if target_nets.is_empty() {
-        return Ok(EmiStitchOutcome::default());
+        return Ok(Vec::new());
     }
 
     let pour_index = NetPourIndex::build(board, pour, &target_nets);
@@ -100,50 +275,37 @@ pub(crate) fn run_emi_stitching(
         legality,
         config,
     };
-    let mut newly_placed: Vec<Via> = Vec::new();
-    let mut outcome = EmiStitchOutcome::default();
+
+    let contact_masks = ContactMaskTable::build(board, base_vias, &pour_index);
+    let dynamic = DynamicCopperIndex::new(board, tracks, base_vias);
+    let mut pass_state = EmiPassState {
+        vias: base_vias.to_vec(),
+        base_vias_len: base_vias.len(),
+        dynamic,
+        contact_masks,
+        newly_placed: Vec::new(),
+    };
 
     // Pass 1: Return-Path Vias
     if let Some(ref rp_cfg) = config.return_path {
-        let placed = run_return_path_pass(
-            &ctx,
-            rp_cfg,
-            vias,
-            &mut newly_placed,
-            outcome.total_placed(),
-        );
-        outcome.return_path_vias = placed;
+        run_return_path_pass(&ctx, rp_cfg, &mut pass_state);
     }
 
     // Pass 2: Outer-perimeter Via Fence (optionally including cutouts)
     if let Some(ref fence_cfg) = config.edge_fence
-        && !budget_exhausted(outcome.total_placed(), config.max_vias)
+        && !budget_exhausted(pass_state.newly_placed.len(), config.max_vias)
     {
-        let placed = run_via_fence_pass(
-            &ctx,
-            fence_cfg,
-            vias,
-            &mut newly_placed,
-            outcome.total_placed(),
-        )?;
-        outcome.fence_vias = placed;
+        run_via_fence_pass(&ctx, fence_cfg, &mut pass_state)?;
     }
 
     // Pass 3: Periodic stitching grid
     if let Some(ref grid_cfg) = config.grid
-        && !budget_exhausted(outcome.total_placed(), config.max_vias)
+        && !budget_exhausted(pass_state.newly_placed.len(), config.max_vias)
     {
-        let placed = run_stitch_grid_pass(
-            &ctx,
-            grid_cfg,
-            vias,
-            &mut newly_placed,
-            outcome.total_placed(),
-        );
-        outcome.grid_vias = placed;
+        run_stitch_grid_pass(&ctx, grid_cfg, &mut pass_state);
     }
 
-    Ok(outcome)
+    Ok(pass_state.newly_placed)
 }
 
 /// Shared read-only context for the three sequential EMI stitching passes.
@@ -222,27 +384,38 @@ fn resolve_target_nets(
     eligible
 }
 
+/// Indexed polygons on a single poured layer alongside its stackup position.
+struct LayerPourPolys<'a> {
+    layer_idx: usize,
+    polys: Vec<(IndexedFilledPolygon<'a>, Rect)>,
+}
+
 /// Indexed poured **Filled Copper Zones** per target net and layer for fast containment
 /// and neighborhood queries.
 struct NetPourIndex<'a> {
+    /// Stackup index lookup for valid board layers.
+    layer_idx_map: FxHashMap<LayerId, usize>,
     /// `by_net[net_id]` maps `LayerId` -> indexed polygons + bounding boxes on that layer.
-    by_net: FxHashMap<NetId, FxHashMap<LayerId, Vec<(IndexedFilledPolygon<'a>, Rect)>>>,
+    by_net: FxHashMap<NetId, FxHashMap<LayerId, LayerPourPolys<'a>>>,
 }
 
 impl<'a> NetPourIndex<'a> {
     fn build(board: &Board, pour: &'a PourResult, target_nets: &[NetId]) -> Self {
-        let valid_layers: FxHashSet<LayerId> = board.layers.iter().map(|l| l.id).collect();
+        let layer_idx_map: FxHashMap<LayerId, usize> = board
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.id, i))
+            .collect();
         let target_set: FxHashSet<NetId> = target_nets.iter().copied().collect();
-        let mut by_net: FxHashMap<
-            NetId,
-            FxHashMap<LayerId, Vec<(IndexedFilledPolygon<'a>, Rect)>>,
-        > = FxHashMap::default();
+        let mut by_net: FxHashMap<NetId, FxHashMap<LayerId, LayerPourPolys<'a>>> =
+            FxHashMap::default();
 
         for zone in &pour.zones {
-            if zone.kind != FilledZoneKind::Pour
-                || !valid_layers.contains(&zone.layer)
-                || !target_set.contains(&zone.net)
-            {
+            let Some(&layer_idx) = layer_idx_map.get(&zone.layer) else {
+                continue;
+            };
+            if zone.kind != FilledZoneKind::Pour || !target_set.contains(&zone.net) {
                 continue;
             }
             for poly in &zone.polygons {
@@ -255,44 +428,70 @@ impl<'a> NetPourIndex<'a> {
                         .entry(zone.net)
                         .or_default()
                         .entry(zone.layer)
-                        .or_default()
+                        .or_insert_with(|| LayerPourPolys {
+                            layer_idx,
+                            polys: Vec::new(),
+                        })
+                        .polys
                         .push((ipoly, bb));
                 }
             }
         }
 
-        Self { by_net }
+        Self {
+            layer_idx_map,
+            by_net,
+        }
+    }
+
+    #[inline]
+    fn is_valid_layer(&self, layer: LayerId) -> bool {
+        self.layer_idx_map.contains_key(&layer)
+    }
+
+    #[inline]
+    fn layer_index(&self, layer: LayerId) -> Option<usize> {
+        self.layer_idx_map.get(&layer).copied()
     }
 
     /// Returns `true` if `net_id` has a poured polygon on `layer` containing `pt`.
+    #[cfg(test)]
     fn contains_on_layer(&self, net_id: NetId, layer: LayerId, pt: Point) -> bool {
         let Some(layers) = self.by_net.get(&net_id) else {
             return false;
         };
-        let Some(polys) = layers.get(&layer) else {
+        let Some(layer_polys) = layers.get(&layer) else {
             return false;
         };
-        polys
+        layer_polys
+            .polys
             .iter()
             .any(|(ipoly, bb)| bb.contains_point(pt) && ipoly.contains_point(pt))
     }
 
-    /// Returns the number of distinct layers on which `net_id` has a poured polygon
-    /// containing `pt`.
-    fn covered_layer_count(&self, net_id: NetId, pt: Point) -> usize {
+    /// Returns the bitset of stackup layers on which `net_id` has a poured polygon containing `pt`.
+    fn covered_layer_mask(&self, net_id: NetId, pt: Point) -> LayerMask {
+        let mut mask = LayerMask::default();
         let Some(layers) = self.by_net.get(&net_id) else {
-            return 0;
+            return mask;
         };
-        let mut count = 0usize;
-        for polys in layers.values() {
-            if polys
+        for layer_polys in layers.values() {
+            if layer_polys
+                .polys
                 .iter()
                 .any(|(ipoly, bb)| bb.contains_point(pt) && ipoly.contains_point(pt))
             {
-                count += 1;
+                mask.insert(layer_polys.layer_idx);
             }
         }
-        count
+        mask
+    }
+
+    /// Returns the number of distinct layers on which `net_id` has a poured polygon
+    /// containing `pt`.
+    #[cfg(test)]
+    fn covered_layer_count(&self, net_id: NetId, pt: Point) -> usize {
+        self.covered_layer_mask(net_id, pt).count()
     }
 
     /// Returns `true` if `net_id` has any poured polygon on `layer` whose bounding box
@@ -307,11 +506,14 @@ impl<'a> NetPourIndex<'a> {
         let Some(layers) = self.by_net.get(&net_id) else {
             return false;
         };
-        let Some(polys) = layers.get(&layer) else {
+        let Some(layer_polys) = layers.get(&layer) else {
             return false;
         };
         let m = Nm(margin_nm.max(0));
-        polys.iter().any(|(_, bb)| bb.expand(m).contains_point(pt))
+        layer_polys
+            .polys
+            .iter()
+            .any(|(_, bb)| bb.expand(m).contains_point(pt))
     }
 }
 
@@ -401,12 +603,16 @@ impl<'a> ForeignPowerZoneIndex<'a> {
     /// `foreign_zone.min_thickness` of copper web against any existing foreign **Anti-Pad**,
     /// boundary, or earlier newly-placed EMI via **Anti-Pad** on any foreign
     /// `LayerRole::Power` zone.
+    #[expect(clippy::too_many_arguments)]
     fn is_safe(
         &self,
         board: &Board,
         cand_net: NetId,
         pos: Point,
-        newly_placed_emi_vias: &[Via],
+        vias: &[Via],
+        base_vias_len: usize,
+        legality: &StaticLegalityIndex,
+        dynamic: &DynamicCopperIndex,
     ) -> bool {
         if self.zones.is_empty() {
             return true;
@@ -419,7 +625,8 @@ impl<'a> ForeignPowerZoneIndex<'a> {
                 continue;
             }
 
-            let eff_clr = board
+            let eff_clr = legality
+                .net_clearances()
                 .effective_clearance(Some(pz.net), Some(cand_net))
                 .0
                 .max(pz.clearance_nm);
@@ -477,25 +684,50 @@ impl<'a> ForeignPowerZoneIndex<'a> {
             }
 
             // Also enforce the `min_thickness` web check against every earlier newly-placed
-            // EMI via (which has not yet been punched into `pour.zones`).
+            // EMI via (which has not yet been punched into `pour.zones`), queried via
+            // `DynamicCopperIndex` filtered to `via_idx >= base_vias_len`.
             if interacts_with_zone {
-                for other in newly_placed_emi_vias {
-                    if other.net == pz.net || !other.spans_layer(pz.layer) {
-                        continue;
-                    }
-                    let other_copper_r = (other.diameter.max(other.drill).0 + 1) / 2;
-                    let other_clr = board
-                        .effective_clearance(Some(pz.net), Some(other.net))
-                        .0
-                        .max(pz.clearance_nm);
-                    let other_antipad_r = circumscribed_radius(
-                        other_copper_r.saturating_add(other_clr),
-                        CIRCLE_SIDES,
-                    ) as f64;
-                    let req_dist = cand_antipad_r + other_antipad_r + min_web + LEGAL_SAFETY_EPS_NM;
-                    if pos.distance_nm(other.position) < req_dist {
-                        return false;
-                    }
+                let max_other_clr = legality.max_board_clr().max(pz.clearance_nm);
+                let max_other_antipad_r = circumscribed_radius(
+                    dynamic.max_via_copper_r().saturating_add(max_other_clr),
+                    CIRCLE_SIDES,
+                );
+                let via_query_r = cand_antipad_r_nm
+                    .saturating_add(max_other_antipad_r)
+                    .saturating_add(pz.min_thickness_nm)
+                    .saturating_add(LEGAL_SAFETY_EPS_NM.ceil() as i64);
+                let via_query = Rect::new(pos, pos).expand(Nm(via_query_r));
+                let pinched = dynamic
+                    .query_vias_while(via_query, |vi| {
+                        let idx = vi as usize;
+                        if idx < base_vias_len {
+                            return ControlFlow::Continue(());
+                        }
+                        let other = &vias[idx];
+                        if other.net == pz.net || !other.spans_layer(pz.layer) {
+                            return ControlFlow::Continue(());
+                        }
+                        let other_copper_r = (other.diameter.max(other.drill).0 + 1) / 2;
+                        let other_clr = legality
+                            .net_clearances()
+                            .effective_clearance(Some(pz.net), Some(other.net))
+                            .0
+                            .max(pz.clearance_nm);
+                        let other_antipad_r = circumscribed_radius(
+                            other_copper_r.saturating_add(other_clr),
+                            CIRCLE_SIDES,
+                        ) as f64;
+                        let req_dist =
+                            cand_antipad_r + other_antipad_r + min_web + LEGAL_SAFETY_EPS_NM;
+                        if pos.distance_nm(other.position) < req_dist {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .is_break();
+                if pinched {
+                    return false;
                 }
             }
         }
@@ -505,28 +737,59 @@ impl<'a> ForeignPowerZoneIndex<'a> {
 }
 
 /// Returns `true` if any existing same-net (`net_id`) via or **Through-Hole Pad (THT)**
-/// lies strictly within `dedup_radius_nm` **Centerline Distance** of `pos`.
-fn has_same_net_via_or_tht_within(
+/// lies strictly within `dedup_radius_nm` **Centerline Distance** of `pos` AND its precomputed
+/// live-pour **Electrical Contact** `LayerMask` satisfies `predicate`.
+#[expect(clippy::too_many_arguments)]
+fn has_same_net_contact_within(
     board: &Board,
     net_id: NetId,
     pos: Point,
     vias: &[Via],
+    legality: &StaticLegalityIndex,
+    dynamic: &DynamicCopperIndex,
+    contact_masks: &ContactMaskTable,
     dedup_radius_nm: f64,
+    predicate: impl Fn(&LayerMask) -> bool,
 ) -> bool {
-    for via in vias {
-        if via.net == net_id && pos.distance_nm(via.position) < dedup_radius_nm {
-            return true;
-        }
+    if dedup_radius_nm <= 0.0 || !dedup_radius_nm.is_finite() {
+        return false;
     }
-    for pad in &board.pads {
-        if pad.net == Some(net_id)
-            && pad.drill.is_some()
-            && pos.distance_nm(pad.position) < dedup_radius_nm
-        {
-            return true;
-        }
+    let query = Rect::new(pos, pos).expand(Nm(dedup_radius_nm.ceil() as i64));
+
+    if dynamic
+        .query_vias_while(query, |vi| {
+            let idx = vi as usize;
+            let via = &vias[idx];
+            if via.net == net_id
+                && pos.distance_nm(via.position) < dedup_radius_nm
+                && predicate(&contact_masks.via_masks[idx])
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    {
+        return true;
     }
-    false
+
+    legality
+        .pad_tree()
+        .query_while(query, |pi| {
+            let idx = pi as usize;
+            let pad = &board.pads[idx];
+            if pad.net == Some(net_id)
+                && pad.drill.is_some()
+                && pos.distance_nm(pad.position) < dedup_radius_nm
+                && predicate(&contact_masks.pad_masks[idx])
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
 }
 
 // =============================================================================
@@ -593,10 +856,8 @@ fn adjacent_reference_layers(
 fn run_return_path_pass(
     ctx: &EmiContext<'_>,
     rp_cfg: &ReturnPathStitchConfig,
-    vias: &mut Vec<Via>,
-    newly_placed: &mut Vec<Via>,
-    global_placed_before: usize,
-) -> usize {
+    pass_state: &mut EmiPassState,
+) {
     let EmiContext {
         board,
         tracks,
@@ -607,15 +868,8 @@ fn run_return_path_pass(
         config: emi_cfg,
     } = *ctx;
     let (Some(top_layer), Some(bottom_layer)) = (board.top_layer(), board.bottom_layer()) else {
-        return 0;
+        return;
     };
-
-    let layer_idx_map: FxHashMap<LayerId, usize> = board
-        .layers
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (l.id, i))
-        .collect();
 
     // Index tracks by net for fast lookup of tracks touching each signal Through-Via.
     let mut tracks_by_net: FxHashMap<NetId, Vec<&Track>> = FxHashMap::default();
@@ -628,17 +882,17 @@ fn run_return_path_pass(
         sig_net: NetId,
         sig_copper_r: i64,
         ref_net: NetId,
-        ref_layers_a: Vec<LayerId>,
-        ref_layers_b: Vec<LayerId>,
+        ref_mask_a: LayerMask,
+        ref_mask_b: LayerMask,
     }
 
     let mut tasks: Vec<ReturnPathTask> = Vec::new();
     let max_dist = rp_cfg.max_distance_nm;
 
     // Examine all baseline signal Through-Vias (before EMI vias are added).
-    for via in vias.iter() {
-        // Must be a full-stackup Through-Via.
-        if via.start_layer != top_layer || via.end_layer != bottom_layer {
+    for via in &pass_state.vias[..pass_state.base_vias_len] {
+        // Must be a full-stackup Through-Via (normalizing reversed start_layer = bottom spans).
+        if !via.is_through(top_layer, bottom_layer) {
             continue;
         }
         let Some(net_tracks) = tracks_by_net.get(&via.net) else {
@@ -648,6 +902,9 @@ fn run_return_path_pass(
         let via_r = via.diameter.max(via.drill).half_f64();
         let mut connected_layers: Vec<LayerId> = Vec::new();
         for tr in net_tracks {
+            if !via.spans_layer(tr.layer) {
+                continue;
+            }
             let contact_r = via_r + tr.width.half_f64() + TRACK_VIA_CONTACT_EPS_NM;
             if point_to_segment_distance_nm(via.position, tr.segment()) <= contact_r
                 && !connected_layers.contains(&tr.layer)
@@ -667,7 +924,7 @@ fn run_return_path_pass(
             let mut remaining = connected_layers.as_slice();
             'pairs: while let Some((&layer_a, rest)) = remaining.split_first() {
                 remaining = rest;
-                let Some(&idx_a) = layer_idx_map.get(&layer_a) else {
+                let Some(idx_a) = pour_index.layer_index(layer_a) else {
                     continue;
                 };
                 let refs_a = adjacent_reference_layers(
@@ -682,7 +939,7 @@ fn run_return_path_pass(
                     continue;
                 }
                 for &layer_b in rest {
-                    let Some(&idx_b) = layer_idx_map.get(&layer_b) else {
+                    let Some(idx_b) = pour_index.layer_index(layer_b) else {
                         continue;
                     };
                     let refs_b = adjacent_reference_layers(
@@ -705,13 +962,25 @@ fn run_return_path_pass(
             }
 
             if let Some((ref_layers_a, ref_layers_b)) = found_pair {
+                let mut ref_mask_a = LayerMask::default();
+                for l in ref_layers_a {
+                    if let Some(idx) = pour_index.layer_index(l) {
+                        ref_mask_a.insert(idx);
+                    }
+                }
+                let mut ref_mask_b = LayerMask::default();
+                for l in ref_layers_b {
+                    if let Some(idx) = pour_index.layer_index(l) {
+                        ref_mask_b.insert(idx);
+                    }
+                }
                 tasks.push(ReturnPathTask {
                     sig_pos: via.position,
                     sig_net: via.net,
                     sig_copper_r,
                     ref_net,
-                    ref_layers_a,
-                    ref_layers_b,
+                    ref_mask_a,
+                    ref_mask_b,
                 });
             }
         }
@@ -727,19 +996,30 @@ fn run_return_path_pass(
 
     for task in tasks {
         if budget_exhausted(placed, rp_cfg.max_vias)
-            || budget_exhausted(global_placed_before + placed, emi_cfg.max_vias)
+            || budget_exhausted(pass_state.newly_placed.len(), emi_cfg.max_vias)
         {
             break;
         }
 
-        // Greedy cluster sharing & deduplication: if any already-placed same-net Through-Via
-        // or THT pad lies within `max_distance_nm` of this signal via, it is already satisfied.
-        if has_same_net_via_or_tht_within(board, task.ref_net, task.sig_pos, vias, max_dist_f + 1.0)
-        {
+        // Greedy cluster sharing & deduplication: satisfied only if a nearby same-net via or THT
+        // pad makes live-pour Electrical Contact with >= 1 layer in `ref_mask_a` AND >= 1 in
+        // `ref_mask_b`.
+        if has_same_net_contact_within(
+            board,
+            task.ref_net,
+            task.sig_pos,
+            &pass_state.vias,
+            legality,
+            &pass_state.dynamic,
+            &pass_state.contact_masks,
+            max_dist_f + 1.0,
+            |m| m.intersects(&task.ref_mask_a) && m.intersects(&task.ref_mask_b),
+        ) {
             continue;
         }
 
-        let eff_clr = board
+        let eff_clr = legality
+            .net_clearances()
             .effective_clearance(Some(task.ref_net), Some(task.sig_net))
             .0
             .max(0);
@@ -755,7 +1035,7 @@ fn run_return_path_pass(
         }
 
         // Concentric ring search from `r_min` to `max_dist` for the closest legal companion via.
-        let mut best_pt: Option<(Point, f64)> = None;
+        let mut best_pt: Option<(Point, f64, LayerMask)> = None;
         let mut radii: Vec<i64> = (r_min..max_dist)
             .step_by(RETURN_PATH_RING_STEP_NM as usize)
             .collect();
@@ -780,38 +1060,44 @@ fn run_return_path_pass(
                 }
 
                 // Must stitch at least one layer from `ref_layers_a` and one from `ref_layers_b`.
-                let touches_a = task
-                    .ref_layers_a
-                    .iter()
-                    .any(|&l| pour_index.contains_on_layer(task.ref_net, l, pt));
-                if !touches_a {
-                    continue;
-                }
-                let touches_b = task
-                    .ref_layers_b
-                    .iter()
-                    .any(|&l| pour_index.contains_on_layer(task.ref_net, l, pt));
-                if !touches_b {
+                let pt_mask = pour_index.covered_layer_mask(task.ref_net, pt);
+                if !pt_mask.intersects(&task.ref_mask_a) || !pt_mask.intersects(&task.ref_mask_b) {
                     continue;
                 }
 
-                if !legality.is_via_legal(board, task.ref_net, pt, tracks, vias, extra) {
+                if !legality.is_via_legal_indexed(
+                    board,
+                    task.ref_net,
+                    pt,
+                    tracks,
+                    &pass_state.vias,
+                    &pass_state.dynamic,
+                    extra,
+                ) {
                     continue;
                 }
-                if !power_web_index.is_safe(board, task.ref_net, pt, newly_placed) {
+                if !power_web_index.is_safe(
+                    board,
+                    task.ref_net,
+                    pt,
+                    &pass_state.vias,
+                    pass_state.base_vias_len,
+                    legality,
+                    &pass_state.dynamic,
+                ) {
                     continue;
                 }
 
                 let is_better = match best_pt {
                     None => true,
-                    Some((bp, bd)) => {
+                    Some((bp, bd, _)) => {
                         d.total_cmp(&bd)
                             .then_with(|| (pt.x, pt.y).cmp(&(bp.x, bp.y)))
                             == std::cmp::Ordering::Less
                     }
                 };
                 if is_better {
-                    best_pt = Some((pt, d));
+                    best_pt = Some((pt, d, pt_mask));
                 }
             }
 
@@ -820,16 +1106,13 @@ fn run_return_path_pass(
             }
         }
 
-        if let Some((pt, _)) = best_pt
+        if let Some((pt, _, pt_mask)) = best_pt
             && let Some(via) = make_through_via(board, task.ref_net, pt)
         {
-            vias.push(via.clone());
-            newly_placed.push(via);
+            pass_state.record_via(via, pt_mask, EmiPassKind::ReturnPath);
             placed += 1;
         }
     }
-
-    placed
 }
 
 // =============================================================================
@@ -989,13 +1272,44 @@ fn build_fence_loops(
     Ok(loops)
 }
 
+/// Compute uniform closed-loop subdivision `(station_count, effective_step, max_slide, dedup_r)`
+/// for a **Via Fence** perimeter of length `total_len` and target spacing `spacing_f`.
+fn fence_loop_subdivision(total_len: f64, spacing_f: f64) -> Option<(usize, f64, f64, f64)> {
+    let raw_n = (total_len / spacing_f).ceil();
+    if !raw_n.is_finite() || raw_n <= 0.0 || raw_n >= (usize::MAX as f64) {
+        return None;
+    }
+    let n = (raw_n as usize).max(1);
+    let effective_step = total_len / (n as f64);
+    debug_assert!(
+        n == 1 || effective_step > spacing_f * 0.5,
+        "uniform ceil subdivision invariant violated: n={n} eff={effective_step} spacing={spacing_f}"
+    );
+    let max_slide = effective_step * 0.25;
+    let dedup_r = if n == 1 {
+        spacing_f * 0.5
+    } else {
+        effective_step * 0.5
+    };
+    Some((n, effective_step, max_slide, dedup_r))
+}
+
+/// Deterministic perimeter slide offsets: `0, +step, -step, +2*step, -2*step, ...` up to `±max_slide`.
+fn fence_slide_deltas(max_slide: f64) -> [f64; 1 + 2 * FENCE_SLIDE_STEPS] {
+    let mut slide_deltas = [0.0f64; 1 + 2 * FENCE_SLIDE_STEPS];
+    for step in 1..=FENCE_SLIDE_STEPS {
+        let d = max_slide * (step as f64) / (FENCE_SLIDE_STEPS as f64);
+        slide_deltas[2 * step - 1] = d;
+        slide_deltas[2 * step] = -d;
+    }
+    slide_deltas
+}
+
 fn run_via_fence_pass(
     ctx: &EmiContext<'_>,
     fence_cfg: &ViaFenceConfig,
-    vias: &mut Vec<Via>,
-    newly_placed: &mut Vec<Via>,
-    global_placed_before: usize,
-) -> Result<usize, PourError> {
+    pass_state: &mut EmiPassState,
+) -> Result<(), PourError> {
     let EmiContext {
         board,
         tracks,
@@ -1005,80 +1319,125 @@ fn run_via_fence_pass(
         legality,
         config: emi_cfg,
     } = *ctx;
-    if fence_cfg.spacing_nm <= 0 || fence_cfg.max_vias == Some(0) {
-        return Ok(0);
+    if fence_cfg.spacing_nm <= 0 {
+        return Ok(());
     }
 
     let loops = build_fence_loops(board, emi_cfg, fence_cfg)?;
     if loops.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
 
     let spacing_f = fence_cfg.spacing_nm as f64;
-    let dedup_r = spacing_f * 0.5;
-    let max_slide = spacing_f * 0.25;
     let extra = emi_cfg.extra_clearance_nm.max(0);
     let mut placed = 0usize;
 
-    // Precompute deterministic slide offsets: `0, +step, -step, +2*step, -2*step, ...`
-    let mut slide_deltas = Vec::with_capacity(1 + 2 * FENCE_SLIDE_STEPS);
-    slide_deltas.push(0.0);
-    for step in 1..=FENCE_SLIDE_STEPS {
-        let d = max_slide * (step as f64) / (FENCE_SLIDE_STEPS as f64);
-        slide_deltas.push(d);
-        slide_deltas.push(-d);
-    }
-
-    let Ok(spacing_step) = usize::try_from(fence_cfg.spacing_nm) else {
-        return Ok(0);
-    };
     'outer: for &net_id in target_nets {
         for lp in &loops {
-            let max_s_nm = (lp.total_len.floor() as i64)
-                .saturating_sub(fence_cfg.spacing_nm)
-                .max(0);
-            for s_nm in (0..=max_s_nm).step_by(spacing_step) {
+            let Some((n, effective_step, max_slide, dedup_r)) =
+                fence_loop_subdivision(lp.total_len, spacing_f)
+            else {
+                continue;
+            };
+
+            let slide_deltas = fence_slide_deltas(max_slide);
+
+            for k in 0..n {
                 if budget_exhausted(placed, fence_cfg.max_vias)
-                    || budget_exhausted(global_placed_before + placed, emi_cfg.max_vias)
+                    || budget_exhausted(pass_state.newly_placed.len(), emi_cfg.max_vias)
                 {
                     break 'outer;
                 }
 
-                let s_nom = s_nm as f64;
+                let s_nom = (k as f64) * effective_step;
                 let nominal_pt = lp.sample(s_nom);
+                let nom_mask = pour_index.covered_layer_mask(net_id, nominal_pt);
 
-                // If nominal station is already covered within `spacing / 2` by an existing
-                // same-net via or THT pad, skip without sliding.
-                if has_same_net_via_or_tht_within(board, net_id, nominal_pt, vias, dedup_r) {
+                // If nominal station is already satisfied within `dedup_r` by an existing same-net
+                // via or THT pad (covering all poured layers at `nominal_pt` when >= 2, or >= 2
+                // poured layers when `nominal_pt` sits in a local gap), skip without sliding.
+                let nom_satisfied = if nom_mask.count() >= 2 {
+                    has_same_net_contact_within(
+                        board,
+                        net_id,
+                        nominal_pt,
+                        &pass_state.vias,
+                        legality,
+                        &pass_state.dynamic,
+                        &pass_state.contact_masks,
+                        dedup_r,
+                        |m| m.contains_all(&nom_mask),
+                    )
+                } else {
+                    has_same_net_contact_within(
+                        board,
+                        net_id,
+                        nominal_pt,
+                        &pass_state.vias,
+                        legality,
+                        &pass_state.dynamic,
+                        &pass_state.contact_masks,
+                        dedup_r,
+                        |m| m.count() >= 2,
+                    )
+                };
+                if nom_satisfied {
                     continue;
                 }
 
-                // Try nominal position, then bounded `±spacing / 4` local slide along the perimeter.
+                // Try nominal position, then bounded `±effective_step / 4` local slide along the
+                // perimeter.
                 for &delta in &slide_deltas {
-                    let pt = if delta == 0.0 {
-                        nominal_pt
+                    let (pt, pt_mask) = if delta == 0.0 {
+                        (nominal_pt, nom_mask.clone())
                     } else {
-                        lp.sample(s_nom + delta)
+                        let p = lp.sample(s_nom + delta);
+                        (p, pour_index.covered_layer_mask(net_id, p))
                     };
 
+                    if pt_mask.count() < 2 {
+                        continue;
+                    }
                     if delta != 0.0
-                        && has_same_net_via_or_tht_within(board, net_id, pt, vias, dedup_r)
+                        && has_same_net_contact_within(
+                            board,
+                            net_id,
+                            pt,
+                            &pass_state.vias,
+                            legality,
+                            &pass_state.dynamic,
+                            &pass_state.contact_masks,
+                            dedup_r,
+                            |m| m.contains_all(&pt_mask),
+                        )
                     {
                         continue;
                     }
-                    if pour_index.covered_layer_count(net_id, pt) < 2 {
+                    if !legality.is_via_legal_indexed(
+                        board,
+                        net_id,
+                        pt,
+                        tracks,
+                        &pass_state.vias,
+                        &pass_state.dynamic,
+                        extra,
+                    ) {
                         continue;
                     }
-                    if !legality.is_via_legal(board, net_id, pt, tracks, vias, extra) {
-                        continue;
-                    }
-                    if !power_web_index.is_safe(board, net_id, pt, newly_placed) {
+                    if !power_web_index.is_safe(
+                        board,
+                        net_id,
+                        pt,
+                        &pass_state.vias,
+                        pass_state.base_vias_len,
+                        legality,
+                        &pass_state.dynamic,
+                    ) {
                         continue;
                     }
 
                     if let Some(via) = make_through_via(board, net_id, pt) {
-                        vias.push(via.clone());
-                        newly_placed.push(via);
+                        pass_state.record_via(via, pt_mask, EmiPassKind::Fence);
                         placed += 1;
                     }
                     break;
@@ -1087,7 +1446,7 @@ fn run_via_fence_pass(
         }
     }
 
-    Ok(placed)
+    Ok(())
 }
 
 // =============================================================================
@@ -1097,10 +1456,8 @@ fn run_via_fence_pass(
 fn run_stitch_grid_pass(
     ctx: &EmiContext<'_>,
     grid_cfg: &StitchGridConfig,
-    vias: &mut Vec<Via>,
-    newly_placed: &mut Vec<Via>,
-    global_placed_before: usize,
-) -> usize {
+    pass_state: &mut EmiPassState,
+) {
     let EmiContext {
         board,
         tracks,
@@ -1111,7 +1468,7 @@ fn run_stitch_grid_pass(
         config: emi_cfg,
     } = *ctx;
     if grid_cfg.pitch_nm <= 0 || grid_cfg.max_vias == Some(0) {
-        return 0;
+        return;
     }
 
     let pitch = grid_cfg.pitch_nm;
@@ -1126,7 +1483,7 @@ fn run_stitch_grid_pass(
     let mut placed = 0usize;
 
     let Ok(pitch_step) = usize::try_from(pitch) else {
-        return 0;
+        return;
     };
     'outer: for &net_id in target_nets {
         for (row, y) in (oy..=max_y).step_by(pitch_step).enumerate() {
@@ -1138,28 +1495,52 @@ fn run_stitch_grid_pass(
             let start_x = ox.saturating_add(x_offset);
             for x in (start_x..=max_x).step_by(pitch_step) {
                 if budget_exhausted(placed, grid_cfg.max_vias)
-                    || budget_exhausted(global_placed_before + placed, emi_cfg.max_vias)
+                    || budget_exhausted(pass_state.newly_placed.len(), emi_cfg.max_vias)
                 {
                     break 'outer;
                 }
 
                 let pt = Point::nm(x, y);
+                let pt_mask = pour_index.covered_layer_mask(net_id, pt);
                 // Strict skip on blocked lattice points (no sliding).
-                if pour_index.covered_layer_count(net_id, pt) >= 2
-                    && !has_same_net_via_or_tht_within(board, net_id, pt, vias, dedup_r)
-                    && legality.is_via_legal(board, net_id, pt, tracks, vias, extra)
-                    && power_web_index.is_safe(board, net_id, pt, newly_placed)
+                if pt_mask.count() >= 2
+                    && !has_same_net_contact_within(
+                        board,
+                        net_id,
+                        pt,
+                        &pass_state.vias,
+                        legality,
+                        &pass_state.dynamic,
+                        &pass_state.contact_masks,
+                        dedup_r,
+                        |m| m.contains_all(&pt_mask),
+                    )
+                    && legality.is_via_legal_indexed(
+                        board,
+                        net_id,
+                        pt,
+                        tracks,
+                        &pass_state.vias,
+                        &pass_state.dynamic,
+                        extra,
+                    )
+                    && power_web_index.is_safe(
+                        board,
+                        net_id,
+                        pt,
+                        &pass_state.vias,
+                        pass_state.base_vias_len,
+                        legality,
+                        &pass_state.dynamic,
+                    )
                     && let Some(via) = make_through_via(board, net_id, pt)
                 {
-                    vias.push(via.clone());
-                    newly_placed.push(via);
+                    pass_state.record_via(via, pt_mask, EmiPassKind::Grid);
                     placed += 1;
                 }
             }
         }
     }
-
-    placed
 }
 
 #[cfg(test)]
@@ -1178,7 +1559,51 @@ mod tests {
         config: &EmiStitchingConfig,
     ) -> Result<EmiStitchOutcome, PourError> {
         let legality = StaticLegalityIndex::new(board);
-        super::run_emi_stitching(board, pour, tracks, vias, config, &legality)
+        let tagged = run_emi_stitching_tagged(board, pour, tracks, vias, config, &legality)?;
+        let out = EmiStitchOutcome::from_tagged(&tagged);
+        vias.extend(tagged.into_iter().map(|t| t.via));
+        Ok(out)
+    }
+
+    fn web_idx_is_safe(
+        web_idx: &ForeignPowerZoneIndex<'_>,
+        board: &Board,
+        cand_net: NetId,
+        pos: Point,
+        newly_placed: &[Via],
+    ) -> bool {
+        let legality = StaticLegalityIndex::new(board);
+        let dynamic = DynamicCopperIndex::new(board, &[], newly_placed);
+        web_idx.is_safe(board, cand_net, pos, newly_placed, 0, &legality, &dynamic)
+    }
+
+    fn has_same_net_via_or_tht_within(
+        board: &Board,
+        net_id: NetId,
+        pos: Point,
+        vias: &[Via],
+        dedup_radius_nm: f64,
+    ) -> bool {
+        let legality = StaticLegalityIndex::new(board);
+        let dynamic = DynamicCopperIndex::new(board, &[], vias);
+        let mut all_mask = LayerMask::default();
+        all_mask.insert(0);
+        all_mask.insert(1);
+        let contact_masks = ContactMaskTable {
+            via_masks: vec![all_mask.clone(); vias.len()],
+            pad_masks: vec![all_mask; board.pads.len()],
+        };
+        has_same_net_contact_within(
+            board,
+            net_id,
+            pos,
+            vias,
+            &legality,
+            &dynamic,
+            &contact_masks,
+            dedup_radius_nm,
+            |m| m.count() >= 2,
+        )
     }
 
     fn is_emi_via_legal(
@@ -1476,7 +1901,12 @@ mod tests {
             run_emi_stitching(&board, &pour, &[], &mut vias_outer_only, &cfg_outer).expect("emi");
         assert!(out_outer.fence_vias >= 12);
 
-        // Every placed via must respect edge clearance (clamping worked) and spacing/2 dedup.
+        // Every placed via must respect edge clearance (clamping worked) and effective_step/2 dedup.
+        let loops_outer =
+            build_fence_loops(&board, &cfg_outer, cfg_outer.edge_fence.as_ref().unwrap())
+                .expect("loops");
+        let (_, _, _, dedup_r_outer) =
+            fence_loop_subdivision(loops_outer[0].total_len, 3_000_000.0).expect("subdiv");
         let min_edge_req =
             board.rules.edge_clearance.0 as f64 + board.rules.via_diameter.half_f64();
         for (i, v) in vias_outer_only.iter().enumerate() {
@@ -1486,8 +1916,8 @@ mod tests {
             );
             for (j, other) in vias_outer_only.iter().enumerate().skip(i + 1) {
                 assert!(
-                    v.position.distance_nm(other.position) >= 1_499_000.0,
-                    "fence vias {i} and {j} violated spacing/2 deduplication"
+                    v.position.distance_nm(other.position) >= dedup_r_outer - 1_000.0,
+                    "fence vias {i} and {j} violated effective_step/2 deduplication"
                 );
             }
         }
@@ -1727,19 +2157,20 @@ mod tests {
 
         // Center of strip at (10.0, 10.0): distance to top/bottom edge is 1.1 mm > 0.66 + 0.25 = 0.91 mm -> SAFE.
         assert!(
-            web_idx.is_safe(&board, gnd, Point::mm(10.0, 10.0), &[]),
+            web_idx_is_safe(&web_idx, &board, gnd, Point::mm(10.0, 10.0), &[]),
             "center of 2.2 mm strip should leave >= 0.25 mm web"
         );
         // Near edge of strip at (10.0, 10.5): distance to top edge is 0.6 mm < 0.91 mm -> REJECTED!
         assert!(
-            !web_idx.is_safe(&board, gnd, Point::mm(10.0, 10.5), &[]),
+            !web_idx_is_safe(&web_idx, &board, gnd, Point::mm(10.0, 10.5), &[]),
             "candidate leaving < min_thickness web to foreign Power Layer boundary must be rejected"
         );
         // Second EMI via 1.5 mm away at (11.5, 10.0) when (10.0, 10.0) was already placed:
         // web between Anti-Pads is 1.5 - 2*0.66 = 0.18 mm < 0.25 mm -> REJECTED!
         let first_via = make_through_via(&board, gnd, Point::mm(10.0, 10.0)).unwrap();
         assert!(
-            !web_idx.is_safe(
+            !web_idx_is_safe(
+                &web_idx,
                 &board,
                 gnd,
                 Point::mm(11.5, 10.0),
@@ -1749,11 +2180,17 @@ mod tests {
         );
         // Second EMI via 2.0 mm away at (12.0, 10.0): web is 2.0 - 2*0.66 = 0.68 mm >= 0.25 mm -> SAFE!
         assert!(
-            web_idx.is_safe(&board, gnd, Point::mm(12.0, 10.0), &[first_via]),
+            web_idx_is_safe(&web_idx, &board, gnd, Point::mm(12.0, 10.0), &[first_via]),
             "candidate leaving >= min_thickness web between Anti-Pads should be allowed"
         );
         // Far outside the +3V3 strip at (10.0, 4.0): does not touch +3V3 at all -> SAFE!
-        assert!(web_idx.is_safe(&board, gnd, Point::mm(10.0, 4.0), &[]));
+        assert!(web_idx_is_safe(
+            &web_idx,
+            &board,
+            gnd,
+            Point::mm(10.0, 4.0),
+            &[]
+        ));
     }
 
     #[test]
@@ -1840,12 +2277,15 @@ mod tests {
             edge_fence: Some(ViaFenceConfig::default()),
             ..EmiStitchingConfig::default()
         };
-        let loops = build_fence_loops(&board_probe, &emi_cfg, emi_cfg.edge_fence.as_ref().unwrap())
-            .expect("loops");
-        let blocked_nom = loops[0].sample(3_000_000.0);
+        let fence_cfg = emi_cfg.edge_fence.as_ref().unwrap();
+        let loops = build_fence_loops(&board_probe, &emi_cfg, fence_cfg).expect("loops");
+        let (_, effective_step, max_slide, _) =
+            fence_loop_subdivision(loops[0].total_len, fence_cfg.spacing_nm as f64)
+                .expect("subdiv");
+        let blocked_nom = loops[0].sample(effective_step);
 
         // Place a small foreign SMD pad right on `blocked_nom` so delta=0 is illegal,
-        // while sliding along the perimeter within ±0.75 mm is legal!
+        // while sliding along the perimeter within ±effective_step/4 is legal!
         board_probe.pads.push(pcb_core::Pad {
             id: pcb_core::PadId(99),
             name: "BLK".to_string(),
@@ -1867,14 +2307,15 @@ mod tests {
         assert!(out.fence_vias >= 12);
 
         // Verify a fence via was slid near `blocked_nom` (not at exact `blocked_nom`, but
-        // within ±spacing/4 = 0.75 mm).
+        // within ±effective_step/4).
         let nearest = vias
             .iter()
             .map(|v| v.position.distance_nm(blocked_nom))
             .fold(f64::INFINITY, f64::min);
         assert!(
-            nearest > 100_000.0 && nearest <= 750_000.0 + 5_000.0,
-            "expected slid fence via within (0.1 mm, 0.75 mm] of blocked station, got {:.3} mm",
+            nearest > 100_000.0 && nearest <= max_slide + 5_000.0,
+            "expected slid fence via within (0.1 mm, {:.3} mm] of blocked station, got {:.3} mm",
+            max_slide / 1_000_000.0,
             nearest / 1_000_000.0
         );
     }
@@ -2047,7 +2488,13 @@ mod tests {
         let web_idx = ForeignPowerZoneIndex::build(&board, &pour);
 
         // Signal-layer foreign zone (+5V on In2.Cu) must be ignored -> safe right on its edge (10, 1.1)!
-        assert!(web_idx.is_safe(&board, gnd, Point::mm(10.0, 1.1), &[]));
+        assert!(web_idx_is_safe(
+            &web_idx,
+            &board,
+            gnd,
+            Point::mm(10.0, 1.1),
+            &[]
+        ));
 
         // Compute exact thresholds for +3V3 Power zone (top edge at y = 14_000_000, bottom edge at y = 8_000_000):
         // cand_copper_r = (800_001 + 1) / 2 = 400_001
@@ -2057,13 +2504,15 @@ mod tests {
         let outside_req = cand_antipad_r + 16;
 
         // Inside +3V3 near top edge y=14_000_000:
-        assert!(web_idx.is_safe(
+        assert!(web_idx_is_safe(
+            &web_idx,
             &board,
             gnd,
             Point::nm(10_000_000, 14_000_000 - inside_req),
             &[]
         ));
-        assert!(!web_idx.is_safe(
+        assert!(!web_idx_is_safe(
+            &web_idx,
             &board,
             gnd,
             Point::nm(10_000_000, 14_000_000 - inside_req + 1),
@@ -2071,13 +2520,15 @@ mod tests {
         ));
 
         // Outside +3V3 above top edge y=14_000_000:
-        assert!(web_idx.is_safe(
+        assert!(web_idx_is_safe(
+            &web_idx,
             &board,
             gnd,
             Point::nm(10_000_000, 14_000_000 + outside_req),
             &[]
         ));
-        assert!(!web_idx.is_safe(
+        assert!(!web_idx_is_safe(
+            &web_idx,
             &board,
             gnd,
             Point::nm(10_000_000, 14_000_000 + outside_req - 1),
@@ -2104,7 +2555,13 @@ mod tests {
             start_layer: LayerId(2),
             end_layer: LayerId(3),
         };
-        assert!(web_idx.is_safe(&board, gnd, base_pt, &[same_as_power, foreign_non_spanning]));
+        assert!(web_idx_is_safe(
+            &web_idx,
+            &board,
+            gnd,
+            base_pt,
+            &[same_as_power, foreign_non_spanning]
+        ));
 
         // Foreign spanning via with odd diameter 800_001: req_dist = 2*cand_antipad_r + 400_000 + 16
         let foreign_spanning = Via {
@@ -2116,18 +2573,51 @@ mod tests {
             end_layer: LayerId(3),
         };
         let req_dist = cand_antipad_r * 2 + 400_000 + 16;
-        assert!(web_idx.is_safe(
+        assert!(web_idx_is_safe(
+            &web_idx,
             &board,
             gnd,
             Point::nm(base_pt.x.0 + req_dist, base_pt.y.0),
             std::slice::from_ref(&foreign_spanning)
         ));
-        assert!(!web_idx.is_safe(
+        assert!(!web_idx_is_safe(
+            &web_idx,
             &board,
             gnd,
             Point::nm(base_pt.x.0 + req_dist - 1, base_pt.y.0),
-            &[foreign_spanning]
+            std::slice::from_ref(&foreign_spanning)
         ));
+
+        // Explicit `base_vias_len` filter check: baseline via at index 0 (< base_vias_len=1)
+        // right on top of `base_pt` must be ignored, whereas newly-placed via at index 1
+        // (>= base_vias_len=1) must enforce the web check!
+        let legality = StaticLegalityIndex::new(&board);
+        let base_only = vec![foreign_spanning.clone()];
+        let dyn_base = DynamicCopperIndex::new(&board, &[], &base_only);
+        assert!(
+            web_idx.is_safe(&board, gnd, base_pt, &base_only, 1, &legality, &dyn_base),
+            "baseline via with idx < base_vias_len must be skipped by is_safe"
+        );
+        let base_plus_new = vec![
+            foreign_spanning.clone(),
+            Via {
+                position: Point::nm(base_pt.x.0 + req_dist - 1, base_pt.y.0),
+                ..foreign_spanning
+            },
+        ];
+        let dyn_both = DynamicCopperIndex::new(&board, &[], &base_plus_new);
+        assert!(
+            !web_idx.is_safe(
+                &board,
+                gnd,
+                base_pt,
+                &base_plus_new,
+                1,
+                &legality,
+                &dyn_both
+            ),
+            "newly placed EMI via with idx >= base_vias_len must be checked by is_safe"
+        );
     }
 
     #[test]
@@ -2234,7 +2724,28 @@ mod tests {
             extra
         ));
 
-        // Dedup helper on THT pad: strict `<`
+        // Dedup helper on THT pad: strict `<` plus <= 0.0 and non-finite guards
+        assert!(!has_same_net_via_or_tht_within(
+            &board,
+            gnd,
+            Point::nm(10_000_000, 10_000_000),
+            &[],
+            0.0
+        ));
+        assert!(!has_same_net_via_or_tht_within(
+            &board,
+            gnd,
+            Point::nm(10_000_000, 10_000_000),
+            &[],
+            f64::NAN
+        ));
+        assert!(!has_same_net_via_or_tht_within(
+            &board,
+            gnd,
+            Point::nm(10_000_000, 10_000_000),
+            &[],
+            f64::INFINITY
+        ));
         assert!(!has_same_net_via_or_tht_within(
             &board,
             gnd,
@@ -3002,12 +3513,9 @@ mod tests {
         assert_eq!(o_combo.fence_vias, 2);
         assert_eq!(o_combo.grid_vias, 1);
 
-        // Fence negative slide & slid-point dedup:
-        // Block nominal station k=1 (s=3mm) AND all +delta up to +0.75mm with a foreign pad,
+        // Fence negative slide & slid-point dedup using uniform closed-loop subdivision:
+        // Block nominal station k=1 AND all +delta up to +max_slide with a foreign track,
         // so fence MUST slide in the NEGATIVE (-delta) direction!
-        // Also place an existing same-net via at s=3mm + 1.8mm (dist = 0.6 * spacing > 0.5 * spacing)
-        // to kill dedup_r = spacing * 0.5 -> spacing + 0.5, AND another same-net via at s=6mm + 1.7mm
-        // while blocking s=6mm so +delta at s=6mm is deduped by the via at s=6mm + 1.7mm!
         let fence_cfg = ViaFenceConfig {
             spacing_nm: 3_000_000,
             perimeter_offset_nm: None,
@@ -3019,8 +3527,11 @@ mod tests {
             ..EmiStitchingConfig::default()
         };
         let loops = build_fence_loops(&board, &emi_cfg, &fence_cfg).expect("loops");
-        let nom_k1 = loops[0].sample(3_000_000.0);
-        let pos_k1 = loops[0].sample(3_400_000.0);
+        let (_, effective_step, max_slide, dedup_r) =
+            fence_loop_subdivision(loops[0].total_len, fence_cfg.spacing_nm as f64)
+                .expect("subdiv");
+        let nom_k1 = loops[0].sample(effective_step);
+        let pos_k1 = loops[0].sample(effective_step + 400_000.0);
         // Foreign track covering [nom_k1, nom_k1 + 0.8mm] blocks delta=0 and all +delta!
         let blocker = vec![Track {
             net: sig,
@@ -3029,9 +3540,9 @@ mod tests {
             end: Point::nm(pos_k1.x.0 + 400_000, pos_k1.y.0),
             width: Nm(200_000),
         }];
-        // Existing same-net via at s=3mm - 1.8mm? No, at s=9mm + 1.8mm (dist 1.8mm > 1.5mm dedup_r from s=9mm)
-        let nom_k3 = loops[0].sample(9_000_000.0);
-        let nearby_ok = loops[0].sample(10_800_000.0);
+        // Existing same-net via at s = 3*effective_step + 0.6*effective_step (> dedup_r)
+        let nom_k3 = loops[0].sample(3.0 * effective_step);
+        let nearby_ok = loops[0].sample(3.6 * effective_step);
         let mut vias_slide = vec![Via {
             net: gnd,
             position: nearby_ok,
@@ -3043,27 +3554,27 @@ mod tests {
         let _ =
             run_emi_stitching(&board, &pour, &blocker, &mut vias_slide, &emi_cfg).expect("slide");
 
-        // Must have placed a via in the NEGATIVE (-X) direction from nom_k1, within 0.75mm!
+        // Must have placed a via in the NEGATIVE (-X) direction from nom_k1, within max_slide!
         assert!(
             vias_slide.iter().any(|v| {
                 v.position.y == nom_k1.y
                     && v.position.x.0 < nom_k1.x.0
-                    && (nom_k1.x.0 - v.position.x.0) <= 750_000
+                    && ((nom_k1.x.0 - v.position.x.0) as f64) <= max_slide + 1.0
             }),
-            "expected fence via slid in negative direction within spacing/4 of nom_k1"
+            "expected fence via slid in negative direction within effective_step/4 of nom_k1"
         );
-        // Must have placed a via at exact nom_k3 (1.8mm from nearby_ok, NOT deduped since 1.8mm > 1.5mm)
+        // Must have placed a via at exact nom_k3 (0.6*effective_step > dedup_r from nearby_ok)
         assert!(
             vias_slide.iter().any(|v| v.position == nom_k3),
-            "station 1.8mm from existing via must NOT be deduped when spacing/2 = 1.5mm"
+            "station 0.6*effective_step from existing via must NOT be deduped when dedup_r = 0.5*effective_step"
         );
 
-        // Also test slid-point dedup (delta != 0.0 && has_same_net_via_or_tht_within):
-        // Block exact nom_k2 (s=6mm) with a tiny foreign pad, and put an existing same-net via
-        // at s=6mm + 1.6mm (so nom_k2 is 1.6mm away -> NOT deduped at delta=0, while +delta
-        // moves closer than 1.5mm -> MUST be deduped so it slides to -delta instead!).
-        let nom_k2 = loops[0].sample(6_000_000.0);
-        let dedup_v_pos = loops[0].sample(7_600_000.0);
+        // Also test slid-point dedup (delta != 0.0 && has_same_net_contact_within):
+        // Block exact nom_k2 with a tiny foreign pad, and put an existing same-net via at
+        // s = 2*effective_step + dedup_r + 100um (so nom_k2 is NOT deduped at delta=0, while
+        // +delta moves closer than dedup_r -> MUST be deduped so it slides to -delta instead!).
+        let nom_k2 = loops[0].sample(2.0 * effective_step);
+        let dedup_v_pos = loops[0].sample(2.0 * effective_step + dedup_r + 100_000.0);
         board.pads.push(pcb_core::Pad {
             id: pcb_core::PadId(99),
             name: "TINY".into(),
@@ -3087,19 +3598,19 @@ mod tests {
             end_layer: LayerId::BOTTOM,
         }];
         let _ = run_emi_stitching(&board, &pour2, &[], &mut vias_sd, &emi_cfg).expect("slid dedup");
-        // Every placed via near nom_k2 must respect 1.5mm dedup from dedup_v_pos!
+        // Every placed via must respect dedup_r from dedup_v_pos!
         for placed_v in &vias_sd[1..] {
             assert!(
-                placed_v.position.distance_nm(dedup_v_pos) >= 1_500_000.0,
-                "slid fence via must respect spacing/2 dedup against existing same-net via"
+                placed_v.position.distance_nm(dedup_v_pos) >= dedup_r - 1.0,
+                "slid fence via must respect effective_step/2 dedup against existing same-net via"
             );
         }
 
-        // Positive-slide preference (+delta before -delta), intermediate slide step (< 0.75mm),
-        // and max_slide = spacing * 0.25 cap (wide blocker > ±0.75mm must NOT slide out to ±1.2mm):
-        let nom_k4 = loops[0].sample(12_000_000.0);
+        // Positive-slide preference (+delta before -delta), intermediate slide step (< max_slide),
+        // and max_slide = effective_step * 0.25 cap (wide blocker > ±max_slide must NOT slide past):
+        let nom_k4 = loops[0].sample(4.0 * effective_step);
         let wide_blk = vec![
-            // Wide blocker centered on nom_k4 covering [-0.8mm, +0.8mm] -> blocks entire ±spacing/4!
+            // Wide blocker centered on nom_k4 covering [-0.8mm, +0.8mm] -> blocks entire ±max_slide!
             Track {
                 net: sig,
                 layer: LayerId::TOP,
@@ -3109,7 +3620,7 @@ mod tests {
             },
         ];
         // Tiny 100um pad on nom_k2 (already in `board.pads`) has NO dedup via now ->
-        // both +delta and -delta are legal, and +delta MUST win at step 6 (562_500 nm < 650_000 nm)!
+        // both +delta and -delta are legal, and +delta MUST win at an intermediate step < 650um!
         let mut vias_pref = Vec::new();
         let _ =
             run_emi_stitching(&board, &pour2, &wide_blk, &mut vias_pref, &emi_cfg).expect("pref");
@@ -3130,14 +3641,14 @@ mod tests {
         let slid_k2_dist = slid_k2.position.distance_nm(nom_k2);
         assert!(
             slid_k2_dist < 650_000.0,
-            "intermediate slide step must place closer than max_slide=750um, got {slid_k2_dist}"
+            "intermediate slide step must place closer than max_slide={max_slide}, got {slid_k2_dist}"
         );
         // Wide blocker at nom_k4 must prevent ANY via within 1.4mm of nom_k4 (kills max_slide * 0.25 -> + 0.25!)
         assert!(
             vias_pref
                 .iter()
                 .all(|v| v.position.distance_nm(nom_k4) > 1_400_000.0),
-            "wide ±0.8mm blocker must not be bypassed by sliding past spacing/4=0.75mm"
+            "wide ±0.8mm blocker must not be bypassed by sliding past effective_step/4={max_slide}"
         );
 
         // Single-layer coverage rejection in run_via_fence_pass (kills covered_layer_count < 2 -> > 2):
@@ -3188,5 +3699,669 @@ mod tests {
         };
         let loops = build_fence_loops(&board, &emi_cfg, &fence_cfg).expect("no overflow");
         assert!(loops.is_empty());
+    }
+
+    #[test]
+    fn return_path_accepts_reversed_through_via_and_ignores_invalid_track_layers() {
+        let (board, gnd) = make_dual_gnd_board(24.0, 20.0);
+        let sig = NetId(55);
+        let sig_pos = Point::mm(12.0, 10.0);
+        let tracks = vec![
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(9.0, 10.0),
+                end: sig_pos,
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: sig,
+                layer: LayerId::BOTTOM,
+                start: sig_pos,
+                end: Point::mm(15.0, 10.0),
+                width: Nm::from_um(250),
+            },
+            // Invalid layer track should be ignored cleanly.
+            Track {
+                net: sig,
+                layer: LayerId(99),
+                start: sig_pos,
+                end: Point::mm(12.0, 13.0),
+                width: Nm::from_um(250),
+            },
+        ];
+        // Reversed Through-Via: start_layer = BOTTOM, end_layer = TOP!
+        let mut vias = vec![Via {
+            net: sig,
+            position: sig_pos,
+            diameter: board.rules.via_diameter,
+            drill: board.rules.via_drill,
+            start_layer: LayerId::BOTTOM,
+            end_layer: LayerId::TOP,
+        }];
+        let pour = fill_zones(&board, &tracks, &vias).expect("fill");
+        let cfg = EmiStitchingConfig {
+            return_path: Some(ReturnPathStitchConfig::default()),
+            ..EmiStitchingConfig::default()
+        };
+        let out = run_emi_stitching(&board, &pour, &tracks, &mut vias, &cfg).expect("emi");
+        assert_eq!(
+            out.return_path_vias, 1,
+            "reversed Through-Via (start=BOTTOM, end=TOP) must receive a Return-Path Via"
+        );
+        let gnd_via = vias.iter().find(|v| v.net == gnd).expect("placed GND via");
+        assert!(gnd_via.position.distance_nm(sig_pos) <= 2_000_000.0);
+    }
+
+    #[test]
+    fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes() {
+        // 4-layer stackup: L0(F.Cu) GND, L1(In1.Cu) GND, L2(In2.Cu) Signal, L3(B.Cu) GND
+        // Tests:
+        // 1. THT pad with PadConnection::None does NOT contact live pours -> MUST NOT deduplicate
+        //    Pass 1 (Return-Path), Pass 2 (Fence), or Pass 3 (Grid)!
+        // 2. Blind GND via spanning L0..L1 only contacts {L0, L1}, NOT L3 -> MUST NOT deduplicate
+        //    a Pass 1 jump between L1 and L3, nor Pass 3 grid site covering {L0, L1, L3}!
+        // 3. Unflashed THT pad solid-flooded on L0/L1/L3 DOES make Electrical Contact -> DOES deduplicate!
+        // 4. THT pad with Thermal spokes completely clipped on L3 (via copper-pour keepout) contacts
+        //    only {L0, L1} -> MUST NOT deduplicate a Pass 3 site covering {L0, L1, L3}!
+        let mut b = Board::builder("dedup_sound", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+            ]);
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+
+        // Anchor live THT pad far at (2, 2) so all 3 GND pours are live.
+        b.add_tht_pad(
+            "G_ANCHOR",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+
+        let full = Polygon::from_rect(Rect::from_mm(0.4, 0.4, 29.6, 19.6));
+        for layer in [LayerId(0), LayerId(1), LayerId(3)] {
+            let mut zo = pcb_core::ZoneOutline::new(gnd, layer, full.clone(), Nm::from_um(250));
+            zo.pad_connection = pcb_core::PadConnection::Solid;
+            b.add_zone_outline(zo);
+        }
+        let mut board = b.build();
+
+        // Pad A at (10, 10): GND THT with PadConnection::None (Anti-Pad carved on all 3 layers!).
+        board.pads.push(pcb_core::Pad {
+            id: pcb_core::PadId(10),
+            name: "G_NONE".into(),
+            position: Point::mm(10.0, 10.0),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 0,
+            drill: Some(Nm::from_mm(0.5)),
+            layers: pcb_core::LayerSet::All,
+            net: Some(gnd),
+            zone_connect: Some(pcb_core::PadConnection::None),
+        });
+
+        // Pad B at (20, 10): Unflashed GND THT (flashed on L0 only, drill pierces L1 & L3 with Solid flood!).
+        board.pads.push(pcb_core::Pad {
+            id: pcb_core::PadId(11),
+            name: "G_UNFLASHED".into(),
+            position: Point::mm(20.0, 10.0),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 0,
+            drill: Some(Nm::from_mm(0.5)),
+            layers: pcb_core::LayerSet::Single(LayerId(0)),
+            net: Some(gnd),
+            zone_connect: Some(pcb_core::PadConnection::Solid),
+        });
+
+        // Pad C at (25, 10): GND THT with Thermal spokes clipped on L3 by a local copper_pours keepout.
+        board.pads.push(pcb_core::Pad {
+            id: pcb_core::PadId(12),
+            name: "G_CLIPPED".into(),
+            position: Point::mm(25.0, 10.0),
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 0,
+            drill: Some(Nm::from_mm(0.5)),
+            layers: pcb_core::LayerSet::All,
+            net: Some(gnd),
+            zone_connect: Some(pcb_core::PadConnection::Thermal),
+        });
+        board.keepouts.push(pcb_core::Keepout {
+            name: "CLIP_L3".into(),
+            rect: Rect::from_mm(24.2, 9.2, 25.8, 10.8),
+            polygon: None,
+            layers: pcb_core::LayerSet::Single(LayerId(3)),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+
+        // Signal Through-Via at (10.0, 11.4) near G_NONE (dist 1.4 mm < 2.0 mm): jumps F.Cu(0)->B.Cu(3).
+        let sig_pos = Point::mm(10.0, 11.4);
+        // Blind GND via at (15.0, 10.0) spanning L0..L1 ONLY (misses L3!).
+        let blind_pos = Point::mm(15.0, 10.0);
+        let tracks = vec![
+            Track {
+                net: sig,
+                layer: LayerId(0),
+                start: Point::mm(8.0, 11.4),
+                end: sig_pos,
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(3),
+                start: sig_pos,
+                end: Point::mm(12.0, 11.4),
+                width: Nm::from_um(250),
+            },
+        ];
+        let base_vias = vec![
+            Via {
+                net: sig,
+                position: sig_pos,
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+            Via {
+                net: gnd,
+                position: blind_pos,
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            },
+        ];
+        let pour = fill_zones(&board, &tracks, &base_vias).expect("fill");
+
+        // Verify ContactMaskTable precomputation directly:
+        let pour_index = NetPourIndex::build(&board, &pour, &[gnd]);
+        let masks = ContactMaskTable::build(&board, &base_vias, &pour_index);
+        // Blind via contacts L0 & L1 only (count == 2, does NOT contact L3).
+        let mut mask_all3 = LayerMask::default();
+        mask_all3.insert(0);
+        mask_all3.insert(1);
+        mask_all3.insert(3);
+        assert_eq!(masks.via_masks[1].count(), 2);
+        assert!(!masks.via_masks[1].contains_all(&mask_all3));
+        // Pad A (G_NONE) has 0 live-pour contacts!
+        let idx_none = board.pads.iter().position(|p| p.name == "G_NONE").unwrap();
+        assert_eq!(masks.pad_masks[idx_none].count(), 0);
+        // Pad B (G_UNFLASHED) contacts all 3 layers via solid-flood barrel!
+        let idx_unfl = board
+            .pads
+            .iter()
+            .position(|p| p.name == "G_UNFLASHED")
+            .unwrap();
+        assert!(masks.pad_masks[idx_unfl].contains_all(&mask_all3));
+        // Pad C (G_CLIPPED) contacts L0 & L1 only (L3 clipped by keepout)!
+        let idx_clip = board
+            .pads
+            .iter()
+            .position(|p| p.name == "G_CLIPPED")
+            .unwrap();
+        assert_eq!(masks.pad_masks[idx_clip].count(), 2);
+        assert!(!masks.pad_masks[idx_clip].contains_all(&mask_all3));
+
+        // Pass 1 (Return-Path): G_NONE is 1.4 mm from sig_pos, but has 0 contacts -> MUST still place!
+        let mut vias_rp = base_vias.clone();
+        let out_rp = run_emi_stitching(
+            &board,
+            &pour,
+            &tracks,
+            &mut vias_rp,
+            &EmiStitchingConfig {
+                return_path: Some(ReturnPathStitchConfig::default()),
+                ..EmiStitchingConfig::default()
+            },
+        )
+        .expect("rp");
+        assert_eq!(
+            out_rp.return_path_vias, 1,
+            "PadConnection::None THT pad must not deduplicate Return-Path Via"
+        );
+
+        // Pass 3 (Orthogonal 5mm grid):
+        // - Site (15, 10) is offset to (15, 11)? Check lattice (15, 10) vs (15, 5):
+        //   Put blind via at (15.0, 11.2) (1.2 mm from lattice (15, 10), < 2.5 mm dedup_r):
+        //   blind via only covers {L0, L1} while (15, 10) covers {L0, L1, L3} -> (15, 10) MUST be placed!
+        // - Unflashed THT at (20, 10) covers {L0, L1, L3} -> lattice (20, 10) is deduped (and drill-occupied),
+        //   and if we shift G_UNFLASHED to (20.0, 11.2), lattice (20, 10) IS deduplicated!
+        let mut board_grid = board.clone();
+        board_grid
+            .pads
+            .iter_mut()
+            .find(|p| p.name == "G_NONE")
+            .unwrap()
+            .position = Point::mm(10.0, 11.2);
+        board_grid
+            .pads
+            .iter_mut()
+            .find(|p| p.name == "G_UNFLASHED")
+            .unwrap()
+            .position = Point::mm(20.0, 11.2);
+        board_grid
+            .pads
+            .iter_mut()
+            .find(|p| p.name == "G_CLIPPED")
+            .unwrap()
+            .position = Point::mm(25.0, 11.2);
+        board_grid.keepouts[0].rect = Rect::from_mm(24.2, 10.4, 25.8, 12.0);
+        let base_grid_vias = vec![Via {
+            net: gnd,
+            position: Point::mm(15.0, 11.2),
+            diameter: board.rules.via_diameter,
+            drill: board.rules.via_drill,
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+        }];
+        let pour_grid = fill_zones(&board_grid, &[], &base_grid_vias).expect("fill grid");
+        let mut vias_grid = base_grid_vias;
+        let _ = run_emi_stitching(
+            &board_grid,
+            &pour_grid,
+            &[],
+            &mut vias_grid,
+            &EmiStitchingConfig {
+                grid: Some(StitchGridConfig {
+                    pitch_nm: 5_000_000,
+                    pattern: GridPattern::Orthogonal,
+                    max_vias: None,
+                }),
+                ..EmiStitchingConfig::default()
+            },
+        )
+        .expect("grid");
+        assert!(
+            vias_grid
+                .iter()
+                .any(|v| v.position == Point::mm(10.0, 10.0)),
+            "PadConnection::None THT pad 1.2mm away must NOT dedup lattice (10, 10)"
+        );
+        assert!(
+            vias_grid
+                .iter()
+                .any(|v| v.position == Point::mm(15.0, 10.0)),
+            "blind via missing L3 1.2mm away must NOT dedup lattice (15, 10)"
+        );
+        assert!(
+            !vias_grid
+                .iter()
+                .any(|v| v.position == Point::mm(20.0, 10.0)),
+            "unflashed THT solid-flooded on all 3 layers 1.2mm away MUST dedup lattice (20, 10)"
+        );
+        assert!(
+            vias_grid
+                .iter()
+                .any(|v| v.position == Point::mm(25.0, 10.0)),
+            "clipped-spoke THT missing L3 1.2mm away must NOT dedup lattice (25, 10)"
+        );
+    }
+
+    #[test]
+    fn via_fence_uniform_subdivision_closes_seam_gap_and_handles_single_station_loop() {
+        // 1. Seam gap closure on an unobstructed 20x20 mm dual-GND perimeter with spacing = 3.0 mm:
+        //    Place the live anchor THT pad at the center (10, 10) so no perimeter station is
+        //    deduplicated by a nearby pad. Every consecutive pair of fence vias around the
+        //    perimeter (including wrap-around between last and first!) must have Euclidean
+        //    distance <= spacing_nm + 1 um!
+        let mut b = Board::builder("seam_closure", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let gnd = b.add_net("GND");
+        b.add_tht_pad(
+            "G_CENTER",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+        let zone_poly = Polygon::from_rect(Rect::from_mm(0.4, 0.4, 19.6, 19.6));
+        b.add_zone(gnd, LayerId::TOP, zone_poly.clone(), Nm::from_um(250));
+        b.add_zone(gnd, LayerId::BOTTOM, zone_poly, Nm::from_um(250));
+        let board = b.build();
+
+        let pour = fill_zones(&board, &[], &[]).expect("fill");
+        let fence_cfg = ViaFenceConfig {
+            spacing_nm: 3_000_000,
+            perimeter_offset_nm: None,
+            include_cutouts: false,
+            max_vias: None,
+        };
+        let emi_cfg = EmiStitchingConfig {
+            edge_fence: Some(fence_cfg.clone()),
+            ..EmiStitchingConfig::default()
+        };
+        let loops = build_fence_loops(&board, &emi_cfg, &fence_cfg).expect("loops");
+        let (n, eff_step, _, _) =
+            fence_loop_subdivision(loops[0].total_len, 3_000_000.0).expect("subdiv");
+        assert!(n >= 24 && eff_step <= 3_000_000.0);
+
+        let mut vias = Vec::new();
+        let out = run_emi_stitching(&board, &pour, &[], &mut vias, &emi_cfg).expect("fence");
+        assert_eq!(
+            out.fence_vias, n,
+            "unobstructed uniform closed loop must place all {n} stations with zero seam gap"
+        );
+        for i in 0..vias.len() {
+            let next = (i + 1) % vias.len();
+            let d = vias[i].position.distance_nm(vias[next].position);
+            assert!(
+                d <= 3_000_000.0 + 1_000.0,
+                "wrap-around/adjacent fence gap between via {i} and {next} exceeded spacing_nm: {:.3} mm",
+                d / 1_000_000.0
+            );
+        }
+
+        // 2. Single-station tiny loop (n == 1) uses dedup_r = spacing / 2:
+        let (n1, eff1, slide1, dedup1) =
+            fence_loop_subdivision(1_200_000.0, 3_000_000.0).expect("n==1");
+        assert_eq!(n1, 1);
+        assert!((eff1 - 1_200_000.0).abs() < 1e-6);
+        assert!((slide1 - 300_000.0).abs() < 1e-6);
+        assert!((dedup1 - 1_500_000.0).abs() < 1e-6);
+        assert!(fence_loop_subdivision(f64::NAN, 3_000_000.0).is_none());
+        assert!(fence_loop_subdivision(0.0, 3_000_000.0).is_none());
+        assert!(fence_loop_subdivision(usize::MAX as f64, 1.0).is_none());
+        assert!(fence_loop_subdivision(1e30, 1.0).is_none());
+
+        // 3. Exact alternating slide deltas order: 0, +1/8, -1/8, +2/8, -2/8, ..., +1, -1
+        let deltas = fence_slide_deltas(800_000.0);
+        assert_eq!(deltas[0], 0.0);
+        for step in 1..=FENCE_SLIDE_STEPS {
+            let expected = 100_000.0 * (step as f64);
+            assert!((deltas[2 * step - 1] - expected).abs() < 1e-6);
+            assert!((deltas[2 * step] + expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn layer_mask_supports_more_than_64_layers() {
+        let mut a = LayerMask::default();
+        a.insert(0);
+        a.insert(63);
+        a.insert(64); // bit_idx=0 -> word=0, bit=0
+        a.insert(65); // bit_idx=1 -> word=0, bit=1 (kills / -> % and / -> *)
+        a.insert(130); // bit_idx=66 -> word=1, bit=2 (kills - -> +)
+        assert_eq!(a.count(), 5);
+        assert_eq!(a.low, 1u64 | (1u64 << 63));
+        assert_eq!(a.high, vec![0b11u64, 1u64 << 2]);
+
+        let mut req = LayerMask::default();
+        req.insert(63);
+        req.insert(130);
+        assert!(a.contains_all(&req));
+        assert!(a.intersects(&req));
+
+        req.insert(131);
+        assert!(!a.contains_all(&req));
+        assert!(a.intersects(&req));
+
+        let mut disjoint = LayerMask::default();
+        disjoint.insert(66);
+        disjoint.insert(131);
+        assert!(!a.intersects(&disjoint));
+    }
+
+    #[test]
+    fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
+        // 1. ContactMaskTable::build: invalid via layer & inside-bbox-but-outside-L-notch via
+        //    must both produce empty contact masks.
+        let (board2, gnd2) = make_dual_gnd_board(20.0, 20.0);
+        let l_shape = pcb_core::FilledPolygon::new(
+            Polygon::new(vec![
+                Point::mm(2.0, 2.0),
+                Point::mm(10.0, 2.0),
+                Point::mm(10.0, 6.0),
+                Point::mm(6.0, 6.0),
+                Point::mm(6.0, 10.0),
+                Point::mm(2.0, 10.0),
+            ]),
+            Vec::new(),
+        );
+        let synth_pour = PourResult {
+            zones: vec![
+                pcb_core::FilledZone {
+                    net: gnd2,
+                    layer: LayerId::TOP,
+                    polygons: vec![l_shape.clone()],
+                    clearance: None,
+                    kind: FilledZoneKind::Pour,
+                },
+                pcb_core::FilledZone {
+                    net: gnd2,
+                    layer: LayerId::BOTTOM,
+                    polygons: vec![l_shape],
+                    clearance: None,
+                    kind: FilledZoneKind::Pour,
+                },
+            ],
+            ..PourResult::default()
+        };
+        let pidx = NetPourIndex::build(&board2, &synth_pour, &[gnd2]);
+        let test_vias = vec![
+            // Inside L-shape bbox (2..10, 2..10) but in the empty notch at (8, 8):
+            Via {
+                net: gnd2,
+                position: Point::mm(8.0, 8.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+            // Invalid layer LayerId(99) at (4, 4) inside L-shape:
+            Via {
+                net: gnd2,
+                position: Point::mm(4.0, 4.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId(99),
+            },
+        ];
+        let masks = ContactMaskTable::build(&board2, &test_vias, &pidx);
+        assert_eq!(
+            masks.via_masks[0].count(),
+            0,
+            "via inside polygon bbox notch must not count as contacting"
+        );
+        assert_eq!(
+            masks.via_masks[1].count(),
+            0,
+            "via with invalid end_layer must not count as contacting"
+        );
+
+        // 2. Pass 1 dedup (`intersects(a) && intersects(b)`) & candidate site check
+        //    (`!intersects(a) || !intersects(b)`):
+        //    4-layer board: L0(Signal), L1(Power GND full), L2(Signal), L3(Signal GND right-half x>=10.6).
+        //    Signal via at (10.0, 10.0) jumps L0->L3 (ref_a={L1}, ref_b={L3}).
+        //    - Blind GND via at (10.0, 11.2) spans L0..L1 ONLY (touches ref_a={L1}, NOT ref_b={L3}):
+        //      must NOT deduplicate the Return-Path Via!
+        //    - Candidate points on the left (x < 10.6) touch ONLY ref_a={L1}, NOT ref_b={L3}, so
+        //      the placed Return-Path Via MUST land on the right (x >= 10.6) where BOTH layers exist!
+        let mut b4 =
+            Board::builder("rp_asym", Rect::from_mm(0.0, 0.0, 24.0, 20.0)).custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+            ]);
+        let gnd4 = b4.add_net("GND");
+        let sig4 = b4.add_net("SIG");
+        b4.add_tht_pad(
+            "G1",
+            Point::mm(18.0, 10.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd4),
+        );
+        b4.add_zone(
+            gnd4,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.4, 0.4, 23.6, 19.6)),
+            Nm::from_um(250),
+        );
+        b4.add_zone(
+            gnd4,
+            LayerId(3),
+            Polygon::from_rect(Rect::from_mm(10.6, 0.4, 23.6, 19.6)),
+            Nm::from_um(250),
+        );
+        let board4 = b4.build();
+        let sig_pt = Point::mm(10.0, 10.0);
+        let tracks4 = vec![
+            Track {
+                net: sig4,
+                layer: LayerId(0),
+                start: Point::mm(7.0, 10.0),
+                end: sig_pt,
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: sig4,
+                layer: LayerId(3),
+                start: sig_pt,
+                end: Point::mm(10.0, 13.0),
+                width: Nm::from_um(250),
+            },
+        ];
+        let mut vias4 = vec![
+            Via {
+                net: sig4,
+                position: sig_pt,
+                diameter: board4.rules.via_diameter,
+                drill: board4.rules.via_drill,
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+            // Blind GND via 1.2mm away touching L1 ONLY (not L3!):
+            Via {
+                net: gnd4,
+                position: Point::mm(10.0, 8.8),
+                diameter: board4.rules.via_diameter,
+                drill: board4.rules.via_drill,
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            },
+        ];
+        let pour4 = fill_zones(&board4, &tracks4, &vias4).expect("fill4");
+        let out4 = run_emi_stitching(
+            &board4,
+            &pour4,
+            &tracks4,
+            &mut vias4,
+            &EmiStitchingConfig {
+                return_path: Some(ReturnPathStitchConfig::default()),
+                ..EmiStitchingConfig::default()
+            },
+        )
+        .expect("rp4");
+        assert_eq!(
+            out4.return_path_vias, 1,
+            "blind via touching only ref_mask_a must NOT dedup Pass 1"
+        );
+        let placed_rp = vias4.last().unwrap();
+        assert!(
+            placed_rp.position.x >= Nm::from_mm(10.6),
+            "Return-Path Via must touch BOTH ref_mask_a and ref_mask_b, got {:?}",
+            placed_rp.position
+        );
+
+        // 3. Pass 2 nominal_pt branch checks (`nom_mask.count() >= 2` vs local gap `m.count() >= 2`):
+        //    3-layer board (L0, L1, L2 all GND pours).
+        //    - Near station k=1 (3-layer pour), place a blind L0..L1 via 0.8mm away:
+        //      nom_mask has 3 layers, blind via only has 2 -> MUST NOT dedup station k=1!
+        //    - On station k=3, place a tiny copper_pours keepout so nominal_pt sits in a 0-layer
+        //      local gap (`nom_mask.count() == 0 < 2`), while a full 3-layer GND via sits 0.9mm away
+        //      from nominal_pt (within dedup_r): `m.count() >= 2` is true so station k=3 MUST skip
+        //      sliding (placing NO via within 1.4mm of nominal_pt)!
+        let mut b3 = Board::builder("fence_masks", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+            ]);
+        let gnd3 = b3.add_net("GND");
+        b3.add_tht_pad(
+            "G_CTR",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd3),
+        );
+        let full3 = Polygon::from_rect(Rect::from_mm(0.4, 0.4, 19.6, 19.6));
+        for lid in [LayerId(0), LayerId(1), LayerId(2)] {
+            b3.add_zone(gnd3, lid, full3.clone(), Nm::from_um(250));
+        }
+        let mut board3 = b3.build();
+        let fence_cfg3 = ViaFenceConfig::default();
+        let emi_cfg3 = EmiStitchingConfig {
+            edge_fence: Some(fence_cfg3.clone()),
+            ..EmiStitchingConfig::default()
+        };
+        let loops3 = build_fence_loops(&board3, &emi_cfg3, &fence_cfg3).expect("loops3");
+        let (_, eff3, _, _) =
+            fence_loop_subdivision(loops3[0].total_len, fence_cfg3.spacing_nm as f64)
+                .expect("subdiv3");
+        let nom1 = loops3[0].sample(eff3);
+        let nom3 = loops3[0].sample(3.0 * eff3);
+
+        // Local copper-pour-only keepout right on nom3 (0.3mm wide -> slides within ±0.73mm still land in copper!)
+        board3.keepouts.push(pcb_core::Keepout {
+            name: "GAP_NOM3".into(),
+            rect: Rect::from_center_size(nom3, Nm::from_um(300), Nm::from_um(300)),
+            polygon: None,
+            layers: pcb_core::LayerSet::All,
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+
+        let blind_near_nom1 = Via {
+            net: gnd3,
+            position: Point::nm(nom1.x.0, nom1.y.0 + 800_000),
+            diameter: board3.rules.via_diameter,
+            drill: board3.rules.via_drill,
+            start_layer: LayerId(0),
+            end_layer: LayerId(1), // misses LayerId(2)!
+        };
+        // Place `full_near_nom3` at 1.3 mm along -X from `nom3` (< dedup_r ≈ 1.472 mm so `nom3`
+        // is satisfied, while sliding +X by +0.5 mm moves to 1.8 mm > dedup_r!). Thus if the
+        // local-gap `m.count() >= 2` predicate fails, station k=3 slides +X and places a via!
+        let full_near_nom3 = Via {
+            net: gnd3,
+            position: Point::nm(nom3.x.0 - 1_300_000, nom3.y.0),
+            diameter: board3.rules.via_diameter,
+            drill: board3.rules.via_drill,
+            start_layer: LayerId(0),
+            end_layer: LayerId(2), // covers all 3 layers!
+        };
+        let mut vias3 = vec![blind_near_nom1, full_near_nom3];
+        let pour3 = fill_zones(&board3, &[], &vias3).expect("fill3");
+        let _ = run_emi_stitching(&board3, &pour3, &[], &mut vias3, &emi_cfg3).expect("fence3");
+        let added3 = &vias3[2..];
+        assert!(
+            added3.iter().any(|v| v.position == nom1),
+            "2-layer blind via near 3-layer nom1 must NOT dedup station k=1"
+        );
+        assert!(
+            added3
+                .iter()
+                .all(|v| v.position.distance_nm(nom3) > 1_200_000.0),
+            "full 3-layer via within dedup_r of local-gap nom3 MUST skip sliding at station k=3"
+        );
     }
 }
