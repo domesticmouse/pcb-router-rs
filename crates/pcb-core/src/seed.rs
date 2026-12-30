@@ -4,20 +4,20 @@
 use std::cmp::Reverse;
 
 use crate::board::{Board, LayerRole, Pad, PadConnection};
+pub use crate::connectivity::CONTACT_EPS_NM;
+use crate::connectivity::{
+    UnionFind, pad_connectivity_bbox, pad_touches_pad, pad_touches_track, track_connectivity_bbox,
+    track_touches_track, track_touches_via, via_connectivity_bbox, via_touches_via,
+};
 use crate::distance::{
-    pad_to_pad_distance_nm, pad_to_polygon_distance_nm, point_to_filled_polygon_distance_nm,
-    point_to_pad_distance_nm, point_to_segment_distance_nm, segment_to_pad_distance_nm,
-    segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
+    pad_to_polygon_distance_nm, point_to_filled_polygon_distance_nm, point_to_pad_distance_nm,
+    segment_to_pad_distance_nm, segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
 };
 use crate::geom::Rect;
 use crate::ids::{LayerId, NetId};
 use crate::router::{PlaneTrunk, RouteError};
 use crate::solution::{FilledPolygon, Track, Via};
 use crate::units::Nm;
-
-/// Canonical **Electrical Contact** tolerance (`10 nm`) shared across routers, pour connectivity,
-/// and DRC for same-net copper-to-copper touch checks.
-pub const CONTACT_EPS_NM: f64 = 10.0;
 
 /// Resolve a [`LayerId`] to its stackup index in `board.layers`.
 pub fn resolve_layer_index(board: &Board, layer_id: LayerId) -> Result<u8, RouteError> {
@@ -165,37 +165,18 @@ pub fn build_net_components(
     let ev_off = et_off + et_count;
     let total_nodes = ev_off + ev_count;
 
-    let mut parent: Vec<usize> = (0..total_nodes).collect();
-    let find = |parent: &mut [usize], mut x: usize| -> usize {
-        for _ in 0..parent.len() {
-            let p = parent[x];
-            if p == x {
-                return x;
-            }
-            parent[x] = parent[p];
-            x = p;
-        }
-        x
-    };
-    let union = |parent: &mut [usize], a: usize, b: usize| {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            parent[rb] = ra;
-        }
-    };
-
+    let mut uf = UnionFind::new(total_nodes);
+    let layer_ids: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
     let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
-    let pad_bboxes: Vec<Rect> = pads.iter().map(|p| p.bbox().expand(eps)).collect();
+    let pad_bboxes: Vec<Rect> = pads.iter().map(|p| pad_connectivity_bbox(p, eps)).collect();
 
     // 1. Pad <-> Pad
     for i in 0..p_count {
         for j in 0..i {
             if pad_bboxes[i].intersects(pad_bboxes[j])
-                && pads[i].layers.intersects(&pads[j].layers, &board.layers)
-                && pad_to_pad_distance_nm(pads[i], pads[j]) <= CONTACT_EPS_NM
+                && pad_touches_pad(pads[i], pads[j], &layer_ids)
             {
-                union(&mut parent, i, j);
+                uf.union(i, j);
             }
         }
     }
@@ -226,15 +207,10 @@ pub fn build_net_components(
 
     // 2. Pad <-> Track
     for &(tr, tn) in &all_tracks {
-        let seg = tr.segment();
-        let half_w = tr.width.half_f64();
-        let tbox = seg.bbox().expand(tr.width.half() + eps);
+        let tbox = track_connectivity_bbox(tr, eps);
         for pi in 0..p_count {
-            if pad_bboxes[pi].intersects(tbox)
-                && pads[pi].layers.contains(tr.layer)
-                && segment_to_pad_distance_nm(seg, pads[pi]) - half_w <= CONTACT_EPS_NM
-            {
-                union(&mut parent, pi, tn);
+            if pad_bboxes[pi].intersects(tbox) && pad_touches_track(pads[pi], tr) {
+                uf.union(pi, tn);
             }
         }
     }
@@ -242,18 +218,17 @@ pub fn build_net_components(
     // 3. Pad <-> Via
     for &(v, vn) in &all_vias {
         let half_v = v.diameter.half_f64();
-        let vbox = Rect::from_center_size(v.position, v.diameter, v.diameter).expand(eps);
+        let vbox = via_connectivity_bbox(v, eps);
         for pi in 0..p_count {
             let shared_layer = pads[pi].drill.is_some()
-                || board
-                    .layers
+                || layer_ids
                     .iter()
-                    .any(|l| pads[pi].layers.contains(l.id) && v.spans_layer(l.id));
+                    .any(|&lid| pads[pi].layers.contains(lid) && v.spans_layer(lid));
             if shared_layer
                 && pad_bboxes[pi].intersects(vbox)
                 && point_to_pad_distance_nm(v.position, pads[pi]) - half_v <= CONTACT_EPS_NM
             {
-                union(&mut parent, pi, vn);
+                uf.union(pi, vn);
             }
         }
     }
@@ -261,31 +236,18 @@ pub fn build_net_components(
     // 4. Track <-> Track
     for i in 0..all_tracks.len() {
         let (ta, na) = all_tracks[i];
-        let sa = ta.segment();
-        let ha = ta.width.half_f64();
         for &(tb, nb) in &all_tracks[..i] {
-            if ta.layer != tb.layer {
-                continue;
-            }
-            let sb = tb.segment();
-            if segment_to_segment_distance_nm(sa, sb) - ha - tb.width.half_f64() <= CONTACT_EPS_NM {
-                union(&mut parent, na, nb);
+            if track_touches_track(ta, tb) {
+                uf.union(na, nb);
             }
         }
     }
 
     // 5. Track <-> Via
     for &(tr, tn) in &all_tracks {
-        let seg = tr.segment();
-        let hw = tr.width.half_f64();
         for &(v, vn) in &all_vias {
-            if !v.spans_layer(tr.layer) {
-                continue;
-            }
-            if point_to_segment_distance_nm(v.position, seg) - hw - v.diameter.half_f64()
-                <= CONTACT_EPS_NM
-            {
-                union(&mut parent, tn, vn);
+            if track_touches_via(tr, v) {
+                uf.union(tn, vn);
             }
         }
     }
@@ -294,13 +256,8 @@ pub fn build_net_components(
     for i in 0..all_vias.len() {
         let (va, na) = all_vias[i];
         for &(vb, nb) in &all_vias[..i] {
-            if va.spans_overlap(vb)
-                && va.position.distance_nm(vb.position)
-                    - va.diameter.half_f64()
-                    - vb.diameter.half_f64()
-                    <= CONTACT_EPS_NM
-            {
-                union(&mut parent, na, nb);
+            if via_touches_via(va, vb, &layer_ids) {
+                uf.union(na, nb);
             }
         }
     }
@@ -322,7 +279,7 @@ pub fn build_net_components(
                 .iter()
                 .any(|fp| pad_contacts_filled_polygon(pad, fp))
             {
-                union(&mut parent, pi, tn);
+                uf.union(pi, tn);
             }
         }
         for &(tr, tr_node) in &all_tracks {
@@ -332,7 +289,7 @@ pub fn build_net_components(
                     .iter()
                     .any(|fp| track_contacts_filled_polygon(tr, fp))
             {
-                union(&mut parent, tr_node, tn);
+                uf.union(tr_node, tn);
             }
         }
         for &(v, v_node) in &all_vias {
@@ -342,7 +299,7 @@ pub fn build_net_components(
                     .iter()
                     .any(|fp| via_contacts_filled_polygon(v, fp))
             {
-                union(&mut parent, v_node, tn);
+                uf.union(v_node, tn);
             }
         }
     }
@@ -350,7 +307,7 @@ pub fn build_net_components(
     // Group into components containing at least one pad.
     let mut root_to_comp: Vec<(usize, SeededComponent)> = Vec::new();
     for pi in 0..p_count {
-        let r = find(&mut parent, pi);
+        let r = uf.find(pi);
         if let Some((_, comp)) = root_to_comp.iter_mut().find(|(root, _)| *root == r) {
             comp.local_pads.push(pi);
         } else {
@@ -367,19 +324,19 @@ pub fn build_net_components(
     }
 
     for (local_i, &global_i) in net_ft.iter().enumerate() {
-        let r = find(&mut parent, ft_off + local_i);
+        let r = uf.find(ft_off + local_i);
         if let Some((_, comp)) = root_to_comp.iter_mut().find(|(root, _)| *root == r) {
             comp.fixed_track_indices.push(global_i);
         }
     }
     for (local_i, &global_i) in net_fv.iter().enumerate() {
-        let r = find(&mut parent, fv_off + local_i);
+        let r = uf.find(fv_off + local_i);
         if let Some((_, comp)) = root_to_comp.iter_mut().find(|(root, _)| *root == r) {
             comp.fixed_via_indices.push(global_i);
         }
     }
     for (local_i, &global_i) in net_trunks.iter().enumerate() {
-        let r = find(&mut parent, tr_off + local_i);
+        let r = uf.find(tr_off + local_i);
         if let Some((_, comp)) = root_to_comp.iter_mut().find(|(root, _)| *root == r) {
             comp.trunk_indices.push(global_i);
         }

@@ -345,7 +345,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
     let track_bboxes: Vec<Rect> = solution
         .tracks
         .iter()
-        .map(|t| Rect::new(t.start, t.end).expand(Nm(t.width.half().0 + 1)))
+        .map(|t| Rect::new(t.start, t.end).expand(t.width.half_ceil()))
         .collect();
     let via_bboxes: Vec<Rect> = solution
         .vias

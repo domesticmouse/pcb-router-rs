@@ -6,7 +6,8 @@
 pub mod board;
 /// Canonical KiCad-inspired copper stackup layer color palette.
 pub mod color;
-/// Disjoint-set union (`UnionFind`) and minimum spanning tree (`Prim`) graph primitives.
+/// Canonical single-net **Electrical Contact** engine, disjoint-set union (`UnionFind`),
+/// and minimum spanning tree (`Prim`) graph primitives.
 pub mod connectivity;
 pub mod distance;
 /// 2D integer geometry primitives (`Point`, `Rect`, `Segment`, `Polygon`).
@@ -36,16 +37,20 @@ pub use color::{
     LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, LAYER_COLOR_UNKNOWN, layer_color,
     stackup_layer_color,
 };
-pub use connectivity::{UnionFind, prim_mst_edges, prim_mst_order};
+pub use connectivity::{
+    CONTACT_EPS_NM, NetConnectivityGraph, UnionFind, build_net_connectivity, pad_connectivity_bbox,
+    pad_touches_pad, pad_touches_track, pad_touches_via, pad_touches_zone_poly, prim_mst_edges,
+    prim_mst_order, track_connectivity_bbox, track_touches_track, track_touches_via,
+    track_touches_zone_poly, via_connectivity_bbox, via_touches_via, via_touches_zone_poly,
+};
 pub use geom::{Point, Polygon, Rect, Segment};
 pub use ids::{LayerId, NetId, PadId};
 pub use observe::{RouteEvent, RouteObserver, RoutePhase};
 pub use router::{PlaneTrunk, RouteError, RouteSeed, Router, SeededRouter};
 pub use seed::{
-    CONTACT_EPS_NM, IndexedPlaneTrunk, IndexedTrack, IndexedVia, SeededComponent,
-    build_net_components, pad_contacts_filled_polygon, penalized_pour_zone_flags,
-    resolve_layer_index, resolve_via_span_indices, track_contacts_filled_polygon,
-    via_contacts_filled_polygon,
+    IndexedPlaneTrunk, IndexedTrack, IndexedVia, SeededComponent, build_net_components,
+    pad_contacts_filled_polygon, penalized_pour_zone_flags, resolve_layer_index,
+    resolve_via_span_indices, track_contacts_filled_polygon, via_contacts_filled_polygon,
 };
 pub use solution::{
     DebugLayer, DebugOverlay, DebugPrimitive, FilledPolygon, FilledZone, FilledZoneKind,
