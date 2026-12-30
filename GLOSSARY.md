@@ -14,6 +14,10 @@ _Avoid_: Board Substrate, outer polygon
 The physical PCB area lying inside the outer board boundary and outside all interior cutouts.
 _Avoid_: Board Outline, bounding box
 
+**Copper Graphic**:
+A fixed, netless copper primitive (such as a stroked line, arc, or filled polygon) placed on a copper layer that acts as a foreign copper obstacle for **Edge-to-Edge Clearance**, **Hole-to-Copper Clearance**, and **Anti-Pads**, distinct from a **Keepout** or **Filled Copper Zone**.
+_Avoid_: Copper keepout, silkscreen graphic, graphic obstacle
+
 ### Geometric Distances
 
 **Centerline Distance**:
@@ -69,6 +73,10 @@ _Avoid_: Full via, THT via
 **Blind/Buried Via**:
 A plated via whose **Via Span** connects an outer layer to an inner layer (blind) or strictly between inner layers (buried) without piercing the full stackup.
 _Avoid_: Partial via, inner via
+
+**Microvia**:
+A small-diameter plated laser-drilled via whose **Via Span** connects two adjacent copper layers and is governed by dedicated microvia **DRC Floors**.
+_Avoid_: uVia, HDI via, mini via
 
 **Drill Overlap**:
 A physical mechanical collision between two drilled barrels (same-net or different-net) with intersecting vertical spans — such as a via and a **Through-Hole Pad (THT)** or **Non-Plated Through-Hole (NPTH)**, or two vias with overlapping **Via Spans** — whose **Centerline Distance** is smaller than the sum of their drill radii (negative **Hole-to-Hole Clearance**).
