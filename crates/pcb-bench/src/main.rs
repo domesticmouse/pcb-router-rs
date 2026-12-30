@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use pcb_drc::RouteMetrics;
 use pcb_harness::{
     FixtureSuiteReport, HarnessConfig, KicadFixture, Scenario, SuiteReport, default_fixtures_dir,
     load_kicad_fixtures_filtered, run_kicad_suite, run_suite, sanitize_path_segment, scenarios,
-    write_reference_svg,
+    try_write_reference_svg,
 };
 use pcb_pour::{EmiStitchingConfig, PourPipeline, PourPipelineConfig};
 use pcb_router_grid::GridRouter;
@@ -26,7 +27,7 @@ use dashboard::render_dashboard_html;
 const DEFAULT_REPO: &str = "domesticmouse/pcb-router-rs";
 
 fn parse_non_empty_string(s: &str) -> std::result::Result<String, String> {
-    if s.is_empty() {
+    if s.trim().is_empty() {
         Err("value must be non-empty".to_string())
     } else {
         Ok(s.to_string())
@@ -34,7 +35,7 @@ fn parse_non_empty_string(s: &str) -> std::result::Result<String, String> {
 }
 
 fn parse_non_empty_path(s: &str) -> std::result::Result<PathBuf, String> {
-    if s.is_empty() {
+    if s.trim().is_empty() {
         Err("path must be non-empty".to_string())
     } else {
         Ok(PathBuf::from(s))
@@ -48,11 +49,21 @@ fn parse_non_empty_path(s: &str) -> std::result::Result<PathBuf, String> {
 )]
 pub(crate) struct CliArgs {
     /// Output directory for the generated dashboard site.
-    #[arg(long = "out", value_name = "DIR", default_value = "target/pcb-pages")]
+    #[arg(
+        long = "out",
+        value_name = "DIR",
+        default_value = "target/pcb-pages",
+        value_parser = parse_non_empty_path,
+    )]
     out_dir: PathBuf,
 
     /// Directory containing KiCad `.kicad_pcb` benchmark fixtures.
-    #[arg(long = "fixtures", value_name = "DIR", conflicts_with = "no_fixtures")]
+    #[arg(
+        long = "fixtures",
+        value_name = "DIR",
+        value_parser = parse_non_empty_path,
+        conflicts_with = "no_fixtures",
+    )]
     fixtures: Option<PathBuf>,
 
     /// Skip KiCad `.kicad_pcb` fixture benchmarks.
@@ -113,7 +124,11 @@ pub(crate) struct CliArgs {
     #[arg(long, env = "GITHUB_REPOSITORY", value_name = "OWNER/REPO")]
     repo: Option<String>,
 
-    /// Exit non-zero if any non-baseline engine fails DRC or fixture expectations.
+    /// Explicit Unix timestamp in seconds (overrides `SOURCE_DATE_EPOCH` and wall-clock time).
+    #[arg(long, value_name = "UNIX_SECS")]
+    timestamp: Option<i64>,
+
+    /// Exit non-zero if any non-baseline engine fails DRC, pour-scenario warning checks, or fixture expectations.
     #[arg(long)]
     strict: bool,
 
@@ -231,11 +246,17 @@ impl EngineRun {
         }
     }
 
-    pub(crate) fn peak_heap_bytes(&self) -> Option<u64> {
+    pub(crate) fn scenario_peak_heap_bytes(&self) -> Option<u64> {
         self.report
             .outcomes
             .iter()
             .filter_map(|o| o.stats.estimated_heap_bytes)
+            .max()
+    }
+
+    pub(crate) fn peak_heap_bytes(&self) -> Option<u64> {
+        self.scenario_peak_heap_bytes()
+            .into_iter()
             .chain(
                 self.fixture_report
                     .outcomes
@@ -292,12 +313,33 @@ fn format_unix_timestamp(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-fn format_utc_timestamp() -> String {
-    let secs = SystemTime::now()
+fn current_unix_timestamp() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    format_unix_timestamp(secs)
+        .unwrap_or(0)
+}
+
+/// Resolve the build timestamp in Unix seconds with precedence:
+/// `--timestamp <unix_secs>` -> `SOURCE_DATE_EPOCH` -> `now()` (`SystemTime::now()`).
+fn resolve_build_timestamp(
+    cli_timestamp: Option<i64>,
+    source_date_epoch: Option<&str>,
+    now: impl FnOnce() -> i64,
+) -> Result<i64> {
+    if let Some(secs) = cli_timestamp {
+        return Ok(secs);
+    }
+    if let Some(raw) = source_date_epoch {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let secs = trimmed.parse::<i64>().with_context(|| {
+                format!("invalid SOURCE_DATE_EPOCH value {raw:?}: expected integer Unix seconds")
+            })?;
+            return Ok(secs);
+        }
+    }
+    Ok(now())
 }
 
 /// Load the effective [`PourPipelineConfig`] from CLI flags (`None` when `--no-pour` is set).
@@ -428,6 +470,7 @@ struct MetricsEngine<'a> {
     total_drc_violations: usize,
     total_elapsed_ms: f64,
     total_drc_elapsed_ms: f64,
+    scenario_peak_heap_bytes: Option<u64>,
     peak_heap_bytes: Option<u64>,
     outcomes: Vec<MetricsScenarioOutcome<'a>>,
 }
@@ -483,6 +526,7 @@ struct MetricsScenarioOutcome<'a> {
     notes: &'a [String],
     phases: Vec<MetricsPhaseTiming<'a>>,
     svg: Option<String>,
+    error: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -529,6 +573,7 @@ struct MetricsKicadResult<'a> {
     engine: &'a str,
     slug: &'a str,
     is_baseline: bool,
+    expect_pass: bool,
     passed: bool,
     status: &'a str,
     routed_nets: usize,
@@ -628,6 +673,7 @@ fn render_metrics_json(
                     svg: args
                         .write_svgs()
                         .then(|| format!("{}/{}.svg", run.slug, o.scenario_id)),
+                    error: o.error.as_deref(),
                 })
                 .collect();
 
@@ -643,6 +689,7 @@ fn render_metrics_json(
                 total_drc_violations: totals.total_drc_violations,
                 total_elapsed_ms: round_decimals(totals.total_elapsed_ms, 3),
                 total_drc_elapsed_ms: round_decimals(totals.total_drc_elapsed_ms, 3),
+                scenario_peak_heap_bytes: run.scenario_peak_heap_bytes(),
                 peak_heap_bytes: run.peak_heap_bytes(),
                 outcomes,
             }
@@ -666,6 +713,7 @@ fn render_metrics_json(
                         engine: &run.report.router_name,
                         slug: &run.slug,
                         is_baseline: run.is_baseline,
+                        expect_pass: o.expect_pass,
                         passed: o.passed(),
                         status: o.status(args.strict).label(),
                         routed_nets: o.drc.metrics.routed_nets,
@@ -782,9 +830,70 @@ fn write_file(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Evaluate whether a non-baseline engine satisfies `--strict` requirements:
+/// - All synthetic scenarios must pass DRC cleanly (`error.is_none() && drc.is_clean()`).
+/// - All `pour_scenarios()` outcomes must additionally have `0` DRC warnings
+///   (matching `pcb_harness::assert_pour_suite_clean`).
+/// - All KiCad fixtures must satisfy strict expectations.
+fn engine_passes_strict(
+    report: &SuiteReport,
+    pour_scenario_ids: &HashSet<&str>,
+    fixture_report: &FixtureSuiteReport,
+) -> bool {
+    let scenarios_ok = report.outcomes.iter().all(|o| {
+        o.passed()
+            && (!pour_scenario_ids.contains(o.scenario_id.as_str()) || o.drc.warning_count() == 0)
+    });
+    scenarios_ok && fixture_report.meets_expectations(true)
+}
+
+/// Ensure every expected SVG and gallery artifact was written to disk when SVG output is enabled,
+/// preventing broken links in `metrics.json` and `index.html`.
+fn verify_svg_outputs(
+    args: &CliArgs,
+    report: &SuiteReport,
+    fixture_report: &FixtureSuiteReport,
+) -> Result<()> {
+    if !args.write_svgs() {
+        return Ok(());
+    }
+    if !report.outcomes.is_empty() && report.gallery_path.is_none() {
+        bail!(
+            "failed to write SVG gallery index.html for engine '{}'",
+            report.router_name
+        );
+    }
+    for outcome in &report.outcomes {
+        if outcome.svg_path.is_none() {
+            bail!(
+                "failed to write scenario SVG for engine '{}' scenario '{}'",
+                outcome.router_name,
+                outcome.scenario_id
+            );
+        }
+    }
+    for outcome in &fixture_report.outcomes {
+        if outcome.svg_path.is_none() {
+            bail!(
+                "failed to write KiCad fixture SVG for engine '{}' fixture '{}'",
+                outcome.router_name,
+                outcome.fixture_id
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = CliArgs::parse();
     args.resolve_git_metadata();
+
+    let build_unix_secs = resolve_build_timestamp(
+        args.timestamp,
+        std::env::var("SOURCE_DATE_EPOCH").ok().as_deref(),
+        current_unix_timestamp,
+    )?;
+    let generated_at = format_unix_timestamp(build_unix_secs);
 
     let pour_config = load_pour_config(&args)?;
     let engines = select_engines(registered_engines(pour_config), &args.engine_filters)?;
@@ -792,17 +901,26 @@ fn main() -> Result<()> {
     fs::create_dir_all(&args.out_dir)
         .with_context(|| format!("failed to create {}", args.out_dir.display()))?;
 
+    let pour_scenarios_list = scenarios::pour_scenarios();
+    let pour_scenario_ids: HashSet<&'static str> =
+        pour_scenarios_list.iter().map(|s| s.id).collect();
     let scenarios_list = if args.run_scenarios() {
         let mut list = scenarios::all_scenarios();
-        list.extend(scenarios::pour_scenarios());
+        list.extend(pour_scenarios_list);
         list
     } else {
         Vec::new()
     };
     let kicad_fixtures = match args.fixtures_dir() {
-        Some(dir) => load_kicad_fixtures_filtered(&dir, &args.fixture_filters)
-            .map_err(anyhow::Error::msg)
-            .with_context(|| format!("failed to load KiCad fixtures from {}", dir.display()))?,
+        Some(dir) => {
+            let loaded = load_kicad_fixtures_filtered(&dir, &args.fixture_filters)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("failed to load KiCad fixtures from {}", dir.display()))?;
+            if loaded.is_empty() {
+                bail!("no KiCad fixtures loaded from {}", dir.display());
+            }
+            loaded
+        }
         None => Vec::new(),
     };
 
@@ -815,7 +933,9 @@ fn main() -> Result<()> {
             jobs,
         };
         for fx in &kicad_fixtures {
-            let _ = write_reference_svg(fx, &cfg);
+            try_write_reference_svg(fx, &cfg).with_context(|| {
+                format!("failed to write reference SVG for fixture '{}'", fx.id)
+            })?;
         }
         HarnessConfig {
             write_reference_svgs: false,
@@ -851,8 +971,11 @@ fn main() -> Result<()> {
             println!("{}", fixture_report.summary_table(args.strict));
         }
 
+        verify_svg_outputs(&args, &report, &fixture_report)?;
+
         if !eng.is_baseline
-            && (!report.all_passed() || !fixture_report.meets_expectations(args.strict))
+            && args.strict
+            && !engine_passes_strict(&report, &pour_scenario_ids, &fixture_report)
         {
             any_non_baseline_failed = true;
         }
@@ -866,7 +989,6 @@ fn main() -> Result<()> {
         });
     }
 
-    let generated_at = format_utc_timestamp();
     let metrics_json = render_metrics_json(
         &args,
         &generated_at,
@@ -1281,8 +1403,9 @@ pub(crate) mod tests {
             .estimated_heap_bytes = Some(7_864_320);
         let html_no_svg =
             render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        assert!(html_no_svg.contains("Total DRC Time"));
-        assert!(html_no_svg.contains("Peak Heap"));
+        assert!(html_no_svg.contains("Scenario DRC Time"));
+        assert!(html_no_svg.contains("Scenario Peak Heap"));
+        assert!(html_no_svg.contains("All-Suite Peak Heap"));
         assert!(html_no_svg.contains("4.0 MiB"));
         assert!(html_no_svg.contains("7.5 MiB"));
         assert!(html_no_svg.contains("drc 3.21ms"));
@@ -1545,6 +1668,7 @@ pub(crate) mod tests {
 
         let json_str = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["engines"][0]["scenario_peak_heap_bytes"], 524_288);
         assert_eq!(parsed["engines"][0]["peak_heap_bytes"], 12 * 1024 * 1024);
         assert_eq!(
             parsed["engines"][0]["outcomes"][0]["notes"][0],
@@ -2097,5 +2221,230 @@ pub(crate) mod tests {
             true,
         );
         assert!(!out_exact_via_fail.status.success());
+
+        // 8. Empty candidate fixture sets fail closed (no vacuous exit 0).
+        let out_empty_fixtures =
+            run_cmp("empty_fx.json", make_metrics(serde_json::json!([])), false);
+        assert!(
+            !out_empty_fixtures.status.success(),
+            "empty kicad_fixtures must fail closed"
+        );
+        let out_empty_results = run_cmp(
+            "empty_res.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": []
+            }])),
+            false,
+        );
+        assert!(
+            !out_empty_results.status.success(),
+            "fixture with empty results must fail closed"
+        );
+
+        // 9. Per-engine expect_pass overrides fixture-level expect_pass in both directions.
+        let mut override_relaxed = make_res(
+            "shape-pathfinder",
+            false,
+            10,
+            100.0,
+            5,
+            2,
+            1,
+            50.0,
+            30.0,
+            vec![],
+            None,
+        );
+        override_relaxed["expect_pass"] = serde_json::json!(false);
+        let out_override_false = run_cmp(
+            "override_false.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_pass",
+                "expect_pass": true,
+                "results": [override_relaxed]
+            }])),
+            false,
+        );
+        assert!(
+            out_override_false.status.success(),
+            "per-engine expect_pass=false should override fixture expect_pass=true, stderr={}",
+            String::from_utf8_lossy(&out_override_false.stderr)
+        );
+
+        let mut override_strict = make_res(
+            "shape-pathfinder",
+            false,
+            8,
+            80.0,
+            4,
+            2,
+            0,
+            35.0,
+            15.0,
+            vec![],
+            None,
+        );
+        override_strict["expect_pass"] = serde_json::json!(true);
+        let out_override_true = run_cmp(
+            "override_true.json",
+            make_metrics(serde_json::json!([{
+                "id": "fx_hard",
+                "expect_pass": false,
+                "results": [override_strict]
+            }])),
+            false,
+        );
+        assert!(
+            !out_override_true.status.success(),
+            "per-engine expect_pass=true must override fixture expect_pass=false and gate DRC"
+        );
+    }
+
+    #[test]
+    fn resolve_build_timestamp_precedence_and_cli_parsing() {
+        // 1. --timestamp overrides SOURCE_DATE_EPOCH and wall-clock time.
+        assert_eq!(
+            resolve_build_timestamp(Some(1_700_000_000), Some("not-a-number"), || 999).unwrap(),
+            1_700_000_000
+        );
+        // 2. SOURCE_DATE_EPOCH overrides wall-clock time when --timestamp is absent.
+        assert_eq!(
+            resolve_build_timestamp(None, Some(" 1709210096 "), || 999).unwrap(),
+            1_709_210_096
+        );
+        // 3. Empty or missing SOURCE_DATE_EPOCH falls back to SystemTime::now().
+        assert_eq!(resolve_build_timestamp(None, None, || 42).unwrap(), 42);
+        assert_eq!(resolve_build_timestamp(None, Some(""), || 42).unwrap(), 42);
+        assert_eq!(
+            resolve_build_timestamp(None, Some("   "), || 42).unwrap(),
+            42
+        );
+        // 4. Malformed SOURCE_DATE_EPOCH fails closed.
+        let err = resolve_build_timestamp(None, Some("bogus"), || 42).unwrap_err();
+        assert!(
+            err.to_string().contains("SOURCE_DATE_EPOCH"),
+            "unexpected error: {err}"
+        );
+
+        // 5. CLI flag parsing for --timestamp and empty path rejection on --fixtures/--out.
+        let args = parse_args_from(["--timestamp", "1709210096"]).unwrap();
+        assert_eq!(args.timestamp, Some(1_709_210_096));
+        assert_eq!(
+            parse_args_from(["--fixtures", ""]).unwrap_err().kind(),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            parse_args_from(["--out", "   "]).unwrap_err().kind(),
+            ErrorKind::ValueValidation
+        );
+    }
+
+    #[test]
+    fn render_metrics_emits_scenario_error_and_per_engine_expect_pass() {
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let mut fixture = fixtures.into_iter().next().unwrap();
+        fixture.expectation.expect_pass = true;
+        fixture.expectation.engines.insert(
+            "stub-router".to_string(),
+            pcb_harness::EngineFixtureOverride {
+                expect_pass: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+        };
+        let sc = vec![scenarios::direct_two_pad()];
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
+        report.outcomes[0].error = Some("simulated synthetic failure".to_string());
+        let fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
+        assert!(!fx_report.outcomes[0].expect_pass);
+
+        let runs = vec![EngineRun {
+            slug: "stub-router".into(),
+            tagline: "stub",
+            is_baseline: false,
+            report,
+            fixture_report: fx_report,
+        }];
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+
+        let json_str = render_metrics_json(
+            &args,
+            "2026-01-01T00:00:00Z",
+            &sc,
+            std::slice::from_ref(&fixture),
+            &runs,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(
+            parsed["engines"][0]["outcomes"][0]["error"],
+            "simulated synthetic failure"
+        );
+        assert_eq!(parsed["kicad_fixtures"][0]["expect_pass"], true);
+        assert_eq!(
+            parsed["kicad_fixtures"][0]["results"][0]["expect_pass"],
+            false
+        );
+    }
+
+    #[test]
+    fn strict_mode_fails_on_pour_scenario_drc_warnings_and_svg_verification_propagates_errors() {
+        use pcb_core::{LayerId, NetId, Point};
+        use pcb_drc::{DrcViolation, Severity, ViolationKind};
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+        };
+        let pour_sc = vec![scenarios::single_layer_pour_thermals()];
+        let pour_ids: HashSet<&str> = scenarios::pour_scenarios().iter().map(|s| s.id).collect();
+        let router = PourPipeline::new(GridRouter::default());
+        let mut report = run_suite(&router, &pour_sc, &cfg);
+        let empty_fx = FixtureSuiteReport {
+            router_name: router.name().to_string(),
+            outcomes: Vec::new(),
+        };
+
+        assert!(engine_passes_strict(&report, &pour_ids, &empty_fx));
+
+        // Inject a warning-only DRC entry on the pour scenario: passed() stays true,
+        // so non-strict remains warning-tolerant, while strict mode fails closed.
+        report.outcomes[0].drc.violations.push(DrcViolation {
+            severity: Severity::Warning,
+            kind: ViolationKind::LayerRoleViolation {
+                net: NetId(0),
+                layer: LayerId(1),
+                item: "track[0]".to_string(),
+            },
+            location: Point::mm(1.0, 1.0),
+            message: "advisory pour warning".to_string(),
+        });
+        assert!(report.all_passed(), "warnings must not fail passed()");
+        assert!(
+            !engine_passes_strict(&report, &pour_ids, &empty_fx),
+            "--strict must fail when any pour_scenarios() outcome has DRC warnings"
+        );
+
+        // SVG verification fails when write_svgs() is true and svg_path/gallery_path are None.
+        let args_with_svg = parse_args_from::<[&str; 0], &str>([]).unwrap();
+        assert!(verify_svg_outputs(&args_with_svg, &report, &empty_fx).is_err());
+
+        // SVG verification succeeds when --no-svg is enabled.
+        let args_no_svg = parse_args_from(["--no-svg"]).unwrap();
+        assert!(verify_svg_outputs(&args_no_svg, &report, &empty_fx).is_ok());
     }
 }

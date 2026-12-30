@@ -395,9 +395,16 @@ impl FixtureSuiteReport {
 }
 
 /// Default directory for `.kicad_pcb` fixtures (`PCB_FIXTURES_DIR` env var or `<workspace>/fixtures/kicad`).
+///
+/// Empty or whitespace-only `PCB_FIXTURES_DIR` values are ignored so callers fall back to the
+/// workspace fixture directory instead of silently scanning the current working directory.
 pub fn default_fixtures_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("PCB_FIXTURES_DIR") {
-        return PathBuf::from(dir);
+    resolve_fixtures_dir(std::env::var_os("PCB_FIXTURES_DIR").as_deref())
+}
+
+fn resolve_fixtures_dir(env_override: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(dir) = crate::non_empty_env_path(env_override) {
+        return dir;
     }
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
@@ -524,15 +531,21 @@ pub fn load_kicad_fixtures(dir: &Path) -> Result<Vec<KicadFixture>, String> {
 /// Discover and load `*.kicad_pcb` files in `dir` (sorted by filename), optionally filtering
 /// before parsing/DRC to only fixtures whose sanitized ID or filename stem matches `filter_ids`.
 ///
-/// When `filter_ids` is non-empty, returns an error if any requested ID does not match a
-/// discovered `.kicad_pcb` file.
+/// Fails closed if `dir` does not exist, contains no `.kicad_pcb` files, any requested filter ID
+/// is empty/whitespace, or any requested ID does not match a discovered `.kicad_pcb` file.
 pub fn load_kicad_fixtures_filtered(
     dir: &Path,
     filter_ids: &[String],
 ) -> Result<Vec<KicadFixture>, String> {
+    if filter_ids.iter().any(|id| id.trim().is_empty()) {
+        return Err("empty fixture filter ID is not allowed".to_string());
+    }
     if !dir.exists() {
         if filter_ids.is_empty() {
-            return Ok(Vec::new());
+            return Err(format!(
+                "fixtures directory {} does not exist",
+                dir.display()
+            ));
         }
         return Err(format!(
             "unknown fixture ID(s): {} (fixtures directory {} does not exist)",
@@ -545,6 +558,9 @@ pub fn load_kicad_fixtures_filtered(
     let discovered = discover_pcb_files(dir)?;
 
     let selected: Vec<(PathBuf, String, String, String)> = if filter_ids.is_empty() {
+        if discovered.is_empty() {
+            return Err(format!("no .kicad_pcb fixtures found in {}", dir.display()));
+        }
         discovered
     } else {
         let mut missing = Vec::new();
@@ -621,11 +637,16 @@ pub fn load_kicad_fixtures_filtered(
     Ok(fixtures)
 }
 
-/// Render and write the reference (existing KiCad routing) SVG for `fixture` if `cfg.output_dir` is set.
-pub fn write_reference_svg(fixture: &KicadFixture, cfg: &HarnessConfig) -> Option<PathBuf> {
-    let base_dir = cfg.output_dir.as_ref()?;
+/// Render and atomically write the reference (existing KiCad routing) SVG for `fixture` when
+/// `cfg.output_dir` is `Some`, returning any filesystem error instead of silently swallowing it.
+pub fn try_write_reference_svg(
+    fixture: &KicadFixture,
+    cfg: &HarnessConfig,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some(base_dir) = cfg.output_dir.as_ref() else {
+        return Ok(None);
+    };
     let dir = base_dir.join("kicad-reference");
-    fs::create_dir_all(&dir).ok()?;
 
     let mut svg_opts = cfg.svg_options.clone();
     svg_opts.title = Some(format!("kicad-reference :: {}", fixture.id));
@@ -637,8 +658,14 @@ pub fn write_reference_svg(fixture: &KicadFixture, cfg: &HarnessConfig) -> Optio
         &svg_opts,
     );
     let path = dir.join(format!("{}.svg", fixture.id));
-    fs::write(&path, svg).ok()?;
-    Some(path)
+    crate::write_file_atomic(&path, svg.as_bytes())?;
+    Ok(Some(path))
+}
+
+/// Render and atomically write the reference (existing KiCad routing) SVG for `fixture` if
+/// `cfg.output_dir` is set.
+pub fn write_reference_svg(fixture: &KicadFixture, cfg: &HarnessConfig) -> Option<PathBuf> {
+    try_write_reference_svg(fixture, cfg).ok().flatten()
 }
 
 /// Run a single `KicadFixture` on `router`, evaluate independent DRC, compare against
@@ -832,6 +859,11 @@ pub fn assert_kicad_fixtures<R: Router + ?Sized>(router: &R) -> FixtureSuiteRepo
             dir.display()
         )
     });
+    assert!(
+        !fixtures.is_empty(),
+        "no KiCad fixtures loaded from {}",
+        dir.display()
+    );
 
     let report = run_kicad_suite(router, &fixtures, &HarnessConfig::default());
     println!("{}", report.summary_table(strict));
@@ -855,6 +887,7 @@ struct FixtureManifest {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawFixtureManifest {
     #[serde(default)]
     defaults: RawManifestDefaults,
@@ -863,6 +896,7 @@ struct RawFixtureManifest {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawManifestDefaults {
     #[serde(default)]
     expect_pass: bool,
@@ -877,13 +911,14 @@ struct RawManifestDefaults {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawEngineFixtureOverride {
     #[serde(default)]
     expect_pass: Option<bool>,
     #[serde(default)]
     max_wirelength_ratio: Option<f64>,
     #[serde(default)]
-    max_via_delta: Option<f64>,
+    max_via_delta: Option<isize>,
     #[serde(default)]
     max_elapsed_ms: Option<f64>,
     #[serde(default)]
@@ -891,6 +926,7 @@ struct RawEngineFixtureOverride {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawFixtureEntry {
     #[serde(default)]
     description: Option<String>,
@@ -899,7 +935,7 @@ struct RawFixtureEntry {
     #[serde(default)]
     max_wirelength_ratio: Option<f64>,
     #[serde(default)]
-    max_via_delta: Option<f64>,
+    max_via_delta: Option<isize>,
     #[serde(default)]
     max_elapsed_ms: Option<f64>,
     #[serde(default)]
@@ -919,6 +955,7 @@ struct RawFixtureEntry {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawManifestNetRule {
     #[serde(default)]
     trace_width_mm: Option<f64>,
@@ -929,6 +966,7 @@ struct RawManifestNetRule {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawManifestRules {
     #[serde(default)]
     trace_width_mm: Option<f64>,
@@ -1000,7 +1038,7 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                     EngineFixtureOverride {
                         expect_pass: ov.expect_pass,
                         max_wirelength_ratio: ov.max_wirelength_ratio,
-                        max_via_delta: ov.max_via_delta.map(|v| v.round() as isize),
+                        max_via_delta: ov.max_via_delta,
                         max_elapsed_ms: ov.max_elapsed_ms,
                         max_heap_mib: ov.max_heap_mib,
                     },
@@ -1011,7 +1049,7 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
             description: val.description,
             expect_pass: val.expect_pass.unwrap_or(default_expect_pass),
             max_wirelength_ratio: val.max_wirelength_ratio,
-            max_via_delta: val.max_via_delta.map(|v| v.round() as isize),
+            max_via_delta: val.max_via_delta,
             max_elapsed_ms: val.max_elapsed_ms,
             max_heap_mib: val.max_heap_mib.or(default_max_heap_mib),
             max_drc_warnings: val.max_drc_warnings.or(default_max_drc_warnings),
@@ -1101,5 +1139,94 @@ mod tests {
         let err = load_fixture_board(&dir, "definitely_nonexistent_fixture")
             .expect_err("unknown fixture ID must return Err");
         assert!(err.contains("definitely_nonexistent_fixture"));
+    }
+
+    #[test]
+    fn resolve_fixtures_dir_ignores_empty_and_whitespace_env_values() {
+        let fallback = resolve_fixtures_dir(None);
+        assert_eq!(
+            resolve_fixtures_dir(Some(std::ffi::OsStr::new(""))),
+            fallback
+        );
+        assert_eq!(
+            resolve_fixtures_dir(Some(std::ffi::OsStr::new("   "))),
+            fallback
+        );
+        assert_eq!(
+            resolve_fixtures_dir(Some(std::ffi::OsStr::new("/tmp/custom-fixtures"))),
+            PathBuf::from("/tmp/custom-fixtures")
+        );
+    }
+
+    #[test]
+    fn manifest_denies_unknown_fields_and_requires_integer_max_via_delta() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let manifest_path = tmp.path().join("manifest.json");
+
+        // Every Raw* manifest struct rejects unknown fields.
+        let bad_manifests = [
+            (r#"{ "bogus_top": true }"#, "bogus_top"),
+            (r#"{ "defaults": { "bogus_default": 1 } }"#, "bogus_default"),
+            (
+                r#"{ "fixtures": { "fx": { "bogus_entry": 1 } } }"#,
+                "bogus_entry",
+            ),
+            (
+                r#"{ "fixtures": { "fx": { "engines": { "grid": { "bogus_engine": 1 } } } } }"#,
+                "bogus_engine",
+            ),
+            (
+                r#"{ "fixtures": { "fx": { "rules": { "bogus_rule": 0.2 } } } }"#,
+                "bogus_rule",
+            ),
+            (
+                r#"{ "fixtures": { "fx": { "rules": { "nets": { "GND": { "bogus_net": 0.2 } } } } } }"#,
+                "bogus_net",
+            ),
+        ];
+        for (json, field) in bad_manifests {
+            fs::write(&manifest_path, json).unwrap();
+            let err = load_manifest(tmp.path())
+                .err()
+                .expect("unknown field must fail manifest deserialization");
+            assert!(
+                err.contains(field),
+                "expected error mentioning {field:?}, got: {err}"
+            );
+        }
+
+        // Non-integer max_via_delta is rejected in both fixture entries and engine overrides.
+        for json in [
+            r#"{ "fixtures": { "fx": { "max_via_delta": 1.5 } } }"#,
+            r#"{ "fixtures": { "fx": { "engines": { "grid": { "max_via_delta": -2.25 } } } } }"#,
+        ] {
+            fs::write(&manifest_path, json).unwrap();
+            assert!(
+                load_manifest(tmp.path()).is_err(),
+                "floating-point max_via_delta must be rejected: {json}"
+            );
+        }
+
+        // Signed integer max_via_delta parses cleanly.
+        fs::write(
+            &manifest_path,
+            r#"{
+              "fixtures": {
+                "fx": {
+                  "max_via_delta": -400,
+                  "engines": {
+                    "grid-pathfinder": { "max_via_delta": 3 },
+                    "shape-pathfinder": { "max_via_delta": 0 }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let manifest = load_manifest(tmp.path()).expect("integer max_via_delta parses");
+        let fx = manifest.entries.get("fx").unwrap();
+        assert_eq!(fx.max_via_delta, Some(-400));
+        assert_eq!(fx.for_engine("grid-pathfinder").max_via_delta, Some(3));
+        assert_eq!(fx.for_engine("shape-pathfinder").max_via_delta, Some(0));
     }
 }

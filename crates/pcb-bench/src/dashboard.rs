@@ -1,5 +1,5 @@
 use askama::Template;
-use pcb_drc::RouteMetrics;
+use pcb_drc::{DrcReport, RouteMetrics};
 use pcb_harness::{FixtureStatus, KicadFixture, Scenario, format_heap_bytes};
 use pcb_svg::{LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP};
 
@@ -37,6 +37,7 @@ struct EngineSummaryView<'a> {
     total_drc: usize,
     total_ms_fmt: String,
     total_drc_ms_fmt: String,
+    scenario_peak_heap: Option<String>,
     peak_heap: Option<String>,
     has_gallery: bool,
 }
@@ -177,25 +178,47 @@ struct KicadOutcomeView<'a> {
 
 struct DrcDetailsView<'a> {
     open: bool,
+    css_class: &'static str,
     summary: String,
     items: Vec<&'a str>,
     remaining: usize,
 }
 
 impl<'a> DrcDetailsView<'a> {
-    fn from_messages(
-        messages: impl Iterator<Item = &'a str>,
-        total_count: usize,
-        suffix: &str,
-    ) -> Option<Self> {
+    fn from_report(drc: &'a DrcReport, suffix: &str) -> Option<Self> {
+        let total_count = drc.violations.len();
         if total_count == 0 {
             return None;
         }
-        let items = messages.take(MAX_DISPLAYED_DRC_VIOLATIONS).collect();
+        let error_count = drc.error_count();
+        let warning_count = drc.warning_count();
+        let (css_class, summary) = if error_count == 0 {
+            (
+                "drc-list drc-warn",
+                format!("{warning_count} DRC warning(s){suffix}"),
+            )
+        } else if warning_count == 0 {
+            (
+                "drc-list",
+                format!("{error_count} DRC violation(s){suffix}"),
+            )
+        } else {
+            (
+                "drc-list",
+                format!("{error_count} DRC violation(s), {warning_count} warning(s){suffix}"),
+            )
+        };
+        let items = drc
+            .violations
+            .iter()
+            .map(|v| v.message.as_str())
+            .take(MAX_DISPLAYED_DRC_VIOLATIONS)
+            .collect();
         let remaining = total_count.saturating_sub(MAX_DISPLAYED_DRC_VIOLATIONS);
         Some(Self {
             open: false,
-            summary: format!("{total_count} DRC violation(s){suffix}"),
+            css_class,
+            summary,
             items,
             remaining,
         })
@@ -204,6 +227,7 @@ impl<'a> DrcDetailsView<'a> {
     fn from_router_error(err: &'a str) -> Self {
         Self {
             open: true,
+            css_class: "drc-list",
             summary: "Router error".to_string(),
             items: vec![err],
             remaining: 0,
@@ -344,6 +368,7 @@ pub(crate) fn render_dashboard_html(
         .iter()
         .map(|run| {
             let totals = run.totals();
+            let scenario_peak_heap = run.scenario_peak_heap_bytes().map(format_heap_bytes);
             let peak_heap = run.peak_heap_bytes().map(format_heap_bytes);
 
             EngineSummaryView {
@@ -358,6 +383,7 @@ pub(crate) fn render_dashboard_html(
                 total_drc: totals.total_drc_violations,
                 total_ms_fmt: format!("{:.2}", totals.total_elapsed_ms),
                 total_drc_ms_fmt: format!("{:.2}", totals.total_drc_elapsed_ms),
+                scenario_peak_heap,
                 peak_heap,
                 has_gallery: run.report.gallery_path.is_some(),
             }
@@ -405,11 +431,10 @@ pub(crate) fn render_dashboard_html(
                         svg_rel: args
                             .write_svgs()
                             .then(|| format!("{}/{}.svg", run.slug, sc.id)),
-                        drc_details: DrcDetailsView::from_messages(
-                            o.drc.violations.iter().map(|v| v.message.as_str()),
-                            o.drc.violations.len(),
-                            "",
-                        ),
+                        drc_details: match &o.error {
+                            Some(err) => Some(DrcDetailsView::from_router_error(err)),
+                            None => DrcDetailsView::from_report(&o.drc, ""),
+                        },
                     }
                 })
                 .collect();
@@ -457,14 +482,7 @@ pub(crate) fn render_dashboard_html(
                 svg_rel: args
                     .write_svgs()
                     .then(|| format!("kicad-reference/{}.svg", fx.id)),
-                drc_details: DrcDetailsView::from_messages(
-                    fx.reference_drc
-                        .violations
-                        .iter()
-                        .map(|v| v.message.as_str()),
-                    fx.reference_drc.violations.len(),
-                    " on reference",
-                ),
+                drc_details: DrcDetailsView::from_report(&fx.reference_drc, " on reference"),
             };
 
             let outcomes = runs
@@ -485,11 +503,7 @@ pub(crate) fn render_dashboard_html(
                     };
                     let drc_details = match &o.error {
                         Some(err) => Some(DrcDetailsView::from_router_error(err)),
-                        None => DrcDetailsView::from_messages(
-                            o.drc.violations.iter().map(|v| v.message.as_str()),
-                            o.drc.violations.len(),
-                            "",
-                        ),
+                        None => DrcDetailsView::from_report(&o.drc, ""),
                     };
                     let max_heap_mib = fx
                         .expectation
@@ -927,5 +941,94 @@ mod tests {
         let synthetic_only_html =
             render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
         assert_eq!(synthetic_only_html.matches("./viewer/").count(), 1);
+    }
+
+    #[test]
+    fn scenario_outcome_renders_router_error_and_warning_only_drc_uses_warn_class() {
+        use pcb_core::{LayerId, Point};
+        use pcb_drc::{DrcViolation, Severity, ViolationKind};
+
+        let sc = vec![scenarios::direct_two_pad(), scenarios::obstacle_detour()];
+        let cfg = serial_no_output_cfg();
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
+
+        // Scenario 0: router error must render open Router error block (with HTML escaping).
+        report.outcomes[0].error = Some(r#"scenario boom <script>x</script>"#.to_string());
+
+        // Scenario 1: warning-only DRC list must use amber warning styling, not red error styling.
+        report.outcomes[1].drc.violations = vec![
+            DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::LayerRoleViolation {
+                    net: pcb_core::NetId(0),
+                    layer: LayerId(1),
+                    item: "track[0]".to_string(),
+                },
+                location: Point::mm(1.0, 1.0),
+                message: "signal track routed on Power layer".to_string(),
+            },
+            DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::LayerRoleViolation {
+                    net: pcb_core::NetId(0),
+                    layer: LayerId(1),
+                    item: "track[1]".to_string(),
+                },
+                location: Point::mm(2.0, 2.0),
+                message: "second advisory warning".to_string(),
+            },
+        ];
+        report.outcomes[1].drc.metrics.drc_warnings = 2;
+
+        let runs = vec![EngineRun {
+            slug: "stub-router".into(),
+            tagline: "stub",
+            is_baseline: false,
+            report,
+            fixture_report: pcb_harness::FixtureSuiteReport {
+                router_name: "stub-router".into(),
+                outcomes: Vec::new(),
+            },
+        }];
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ]);
+        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
+
+        // Scenario router error renders open details block with escaped message.
+        assert!(html.contains(r#"<details class="drc-list" open>"#));
+        assert!(html.contains("<summary>Router error</summary>"));
+        assert!(html.contains("<li>scenario boom &#60;script&#62;x&#60;/script&#62;</li>"));
+
+        // Warning-only DRC renders warning class and warning summary.
+        assert!(html.contains(r#"<details class="drc-list drc-warn">"#));
+        assert!(html.contains("<summary>2 DRC warning(s)</summary>"));
+        assert!(html.contains("details.drc-list.drc-warn summary"));
+
+        // Mixed error + warning report stays red (`drc-list`) and mentions both counts.
+        let mut mixed_drc = DrcReport::default();
+        mixed_drc.violations.push(DrcViolation {
+            severity: Severity::Error,
+            kind: ViolationKind::UnconnectedNet {
+                net: pcb_core::NetId(0),
+                net_name: "SIG".to_string(),
+                missing_connections: 1,
+            },
+            location: Point::mm(0.0, 0.0),
+            message: "net disconnected".to_string(),
+        });
+        mixed_drc.violations.push(DrcViolation {
+            severity: Severity::Warning,
+            kind: ViolationKind::LayerRoleViolation {
+                net: pcb_core::NetId(0),
+                layer: LayerId(1),
+                item: "track[0]".to_string(),
+            },
+            location: Point::mm(1.0, 1.0),
+            message: "advisory".to_string(),
+        });
+        let mixed_view = DrcDetailsView::from_report(&mixed_drc, "").unwrap();
+        assert_eq!(mixed_view.css_class, "drc-list");
+        assert_eq!(mixed_view.summary, "1 DRC violation(s), 1 warning(s)");
     }
 }

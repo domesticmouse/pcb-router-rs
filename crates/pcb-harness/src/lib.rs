@@ -2,11 +2,12 @@ pub mod fixtures;
 pub mod scenarios;
 
 use std::cmp::Reverse;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use pcb_core::{RouteOutput, RouteStats, Router, RoutingSolution};
@@ -18,7 +19,7 @@ pub use fixtures::{
     EngineFixtureOverride, FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport,
     FixtureSummary, KicadFixture, ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir,
     list_manifest_fixtures, load_fixture_board, load_kicad_fixtures, load_kicad_fixtures_filtered,
-    run_kicad_fixture, run_kicad_suite, write_reference_svg,
+    run_kicad_fixture, run_kicad_suite, try_write_reference_svg, write_reference_svg,
 };
 pub use scenarios::Scenario;
 
@@ -51,11 +52,36 @@ pub fn parse_jobs_env(raw: Option<&str>) -> Option<NonZeroUsize> {
     NonZeroUsize::new(n)
 }
 
+impl HarnessConfig {
+    /// Return a clone of this config whose `output_dir` (when `Some`) is nested under `subdir`
+    /// (for example `"scenarios"` or `"pour"`) so parallel test suites never overwrite one
+    /// another's SVG galleries.
+    pub fn with_suite_subdir(&self, subdir: &str) -> Self {
+        let mut cfg = self.clone();
+        if let Some(dir) = &mut cfg.output_dir {
+            *dir = dir.join(sanitize_path_segment(subdir));
+        }
+        cfg
+    }
+}
+
+/// Parse an optional environment-variable path, ignoring `None`, empty strings, and
+/// whitespace-only UTF-8 values.
+pub(crate) fn non_empty_env_path(raw: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = raw?;
+    if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn resolve_svg_output_dir(env_override: Option<&OsStr>) -> PathBuf {
+    non_empty_env_path(env_override).unwrap_or_else(default_svg_output_dir)
+}
+
 impl Default for HarnessConfig {
     fn default() -> Self {
-        let dir = std::env::var_os("PCB_SVG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_svg_output_dir);
+        let dir = resolve_svg_output_dir(std::env::var_os("PCB_SVG_DIR").as_deref());
         let jobs = parse_jobs_env(std::env::var("PCB_HARNESS_JOBS").ok().as_deref());
         Self {
             output_dir: Some(dir),
@@ -168,6 +194,30 @@ where
             .map(|slot| slot.expect("every LPT item produces one output"))
             .collect()
     })
+}
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `content` to `path` via a unique sibling temporary file followed by rename.
+pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let pid = std::process::id();
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+    if let Err(err) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn default_svg_output_dir() -> PathBuf {
@@ -394,13 +444,11 @@ pub fn run_suite<R: Router + ?Sized>(
 }
 
 /// Convenience assertion for router crate integration tests: runs all canonical
-/// scenarios, emits SVGs + gallery, and panics with a formatted report if any fail.
+/// scenarios, emits SVGs + gallery under `<base>/scenarios/<router>/`, and panics with a
+/// formatted report if any fail.
 pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
-    let report = run_suite(
-        router,
-        &scenarios::all_scenarios(),
-        &HarnessConfig::default(),
-    );
+    let cfg = HarnessConfig::default().with_suite_subdir("scenarios");
+    let report = run_suite(router, &scenarios::all_scenarios(), &cfg);
     assert!(
         report.all_passed(),
         "Routing suite failed:\n{}",
@@ -410,14 +458,11 @@ pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
 }
 
 /// Convenience assertion for poured-board router integration tests: runs all canonical
-/// `pour_scenarios()`, emits SVGs + gallery, and panics with a formatted report if any fail
-/// (requiring `0` DRC errors and `0` DRC warnings).
+/// `pour_scenarios()`, emits SVGs + gallery under `<base>/pour/<router>/`, and panics with a
+/// formatted report if any fail (requiring `0` DRC errors and `0` DRC warnings).
 pub fn assert_pour_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
-    let report = run_suite(
-        router,
-        &scenarios::pour_scenarios(),
-        &HarnessConfig::default(),
-    );
+    let cfg = HarnessConfig::default().with_suite_subdir("pour");
+    let report = run_suite(router, &scenarios::pour_scenarios(), &cfg);
     let all_clean = report
         .outcomes
         .iter()
@@ -564,11 +609,13 @@ mod tests {
 
     #[test]
     fn harness_verifies_stub_router_and_writes_svg_gallery() {
-        let report = run_suite(
-            &StubRouter,
-            &scenarios::all_scenarios(),
-            &HarnessConfig::default(),
-        );
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let cfg = HarnessConfig {
+            output_dir: Some(tmp_dir.path().to_path_buf()),
+            ..HarnessConfig::default()
+        }
+        .with_suite_subdir("scenarios");
+        let report = run_suite(&StubRouter, &scenarios::all_scenarios(), &cfg);
 
         let direct = report
             .outcomes
@@ -576,6 +623,14 @@ mod tests {
             .find(|o| o.scenario_id == "direct_two_pad")
             .unwrap();
         assert!(direct.passed(), "direct_two_pad should pass");
+        assert_eq!(
+            direct.svg_path.as_ref().unwrap(),
+            &tmp_dir
+                .path()
+                .join("scenarios")
+                .join("stub-router")
+                .join("direct_two_pad.svg")
+        );
         assert!(direct.svg_path.as_ref().unwrap().exists());
         assert!(direct.drc_elapsed_ms >= 0.0);
 
@@ -607,6 +662,14 @@ mod tests {
                 .any(|v| matches!(v.kind, ViolationKind::Clearance { .. }))
         );
 
+        assert_eq!(
+            report.gallery_path.as_ref().unwrap(),
+            &tmp_dir
+                .path()
+                .join("scenarios")
+                .join("stub-router")
+                .join("index.html")
+        );
         assert!(report.gallery_path.as_ref().unwrap().exists());
     }
 
@@ -828,17 +891,36 @@ mod tests {
         assert!(err.contains("does_not_exist"), "unexpected error: {err}");
         assert!(err.contains("sample_breakout"), "unexpected error: {err}");
 
-        // Non-existent directory with filter returns an error; without filter returns empty.
+        // Non-existent directory fails closed both with and without filters.
         let missing_dir = dir.join("__nonexistent_fixtures_dir__");
+        let missing_unfiltered = load_kicad_fixtures_filtered(&missing_dir, &[]).unwrap_err();
         assert!(
-            load_kicad_fixtures_filtered(&missing_dir, &[])
-                .unwrap()
-                .is_empty()
+            missing_unfiltered.contains("does not exist"),
+            "unexpected error: {missing_unfiltered}"
         );
         let missing_err =
             load_kicad_fixtures_filtered(&missing_dir, &["sample_breakout".to_string()])
                 .unwrap_err();
         assert!(missing_err.contains("sample_breakout"));
+        assert!(missing_err.contains("does not exist"));
+
+        // Empty directory with no .kicad_pcb files also fails closed.
+        let empty_dir = tempfile::TempDir::new().unwrap();
+        let empty_err = load_kicad_fixtures_filtered(empty_dir.path(), &[]).unwrap_err();
+        assert!(
+            empty_err.contains("no .kicad_pcb fixtures found"),
+            "unexpected error: {empty_err}"
+        );
+
+        // Empty or whitespace-only filter IDs fail closed.
+        for bad_filter in ["", "   "] {
+            let empty_filter_err =
+                load_kicad_fixtures_filtered(&dir, &[bad_filter.to_string()]).unwrap_err();
+            assert!(
+                empty_filter_err.contains("empty fixture filter"),
+                "unexpected error for {bad_filter:?}: {empty_filter_err}"
+            );
+        }
     }
 
     #[test]
@@ -1959,5 +2041,127 @@ mod tests {
             },
         );
         assert_eq!(single, vec![43]);
+    }
+
+    #[test]
+    fn env_path_helpers_ignore_empty_and_whitespace_values() {
+        assert_eq!(non_empty_env_path(None), None);
+        assert_eq!(non_empty_env_path(Some(OsStr::new(""))), None);
+        assert_eq!(non_empty_env_path(Some(OsStr::new("   "))), None);
+        assert_eq!(
+            non_empty_env_path(Some(OsStr::new("/tmp/custom-svg"))),
+            Some(PathBuf::from("/tmp/custom-svg"))
+        );
+
+        assert_eq!(resolve_svg_output_dir(None), default_svg_output_dir());
+        assert_eq!(
+            resolve_svg_output_dir(Some(OsStr::new(""))),
+            default_svg_output_dir()
+        );
+        assert_eq!(
+            resolve_svg_output_dir(Some(OsStr::new(" \t "))),
+            default_svg_output_dir()
+        );
+        assert_eq!(
+            resolve_svg_output_dir(Some(OsStr::new("/tmp/pcb-svg-override"))),
+            PathBuf::from("/tmp/pcb-svg-override")
+        );
+    }
+
+    #[test]
+    fn suite_subdir_isolates_scenarios_pour_and_kicad_galleries_and_atomic_ref_writes() {
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let base_cfg = HarnessConfig {
+            output_dir: Some(tmp_dir.path().to_path_buf()),
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: true,
+            jobs: NonZeroUsize::new(1),
+        };
+
+        let sc = vec![scenarios::direct_two_pad()];
+        let pour_sc = vec![scenarios::single_layer_pour_thermals()];
+        let fx = minimal_test_fixture("mini_board");
+
+        let sc_report = run_suite(&StubRouter, &sc, &base_cfg.with_suite_subdir("scenarios"));
+        let pour_report = run_suite(&StubRouter, &pour_sc, &base_cfg.with_suite_subdir("pour"));
+        let kicad_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fx), &base_cfg);
+
+        assert_eq!(
+            sc_report.gallery_path.as_ref().unwrap(),
+            &tmp_dir
+                .path()
+                .join("scenarios")
+                .join("stub-router")
+                .join("index.html")
+        );
+        assert_eq!(
+            pour_report.gallery_path.as_ref().unwrap(),
+            &tmp_dir
+                .path()
+                .join("pour")
+                .join("stub-router")
+                .join("index.html")
+        );
+        assert_eq!(
+            kicad_report.outcomes[0].svg_path.as_ref().unwrap(),
+            &tmp_dir
+                .path()
+                .join("kicad")
+                .join("stub-router")
+                .join("mini_board.svg")
+        );
+        let ref_svg = tmp_dir
+            .path()
+            .join("kicad-reference")
+            .join("mini_board.svg");
+        assert_eq!(
+            kicad_report.outcomes[0].reference_svg_path.as_ref(),
+            Some(&ref_svg)
+        );
+        assert!(ref_svg.exists());
+
+        // Atomic writes leave no leftover .tmp files in kicad-reference/.
+        let ref_entries: Vec<_> = fs::read_dir(ref_svg.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(ref_entries, vec!["mini_board.svg"]);
+
+        // with_suite_subdir preserves output_dir = None.
+        let none_cfg = HarnessConfig {
+            output_dir: None,
+            ..base_cfg.clone()
+        };
+        assert!(none_cfg.with_suite_subdir("scenarios").output_dir.is_none());
+
+        // Concurrent atomic reference SVG writes succeed cleanly without corruption or temp leftovers.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        let written = try_write_reference_svg(&fx, &base_cfg)
+                            .expect("atomic reference SVG write should succeed")
+                            .expect("output_dir is Some");
+                        let text = fs::read_to_string(&written).unwrap();
+                        assert!(text.starts_with("<svg "));
+                        assert!(text.ends_with("</svg>\n"));
+                    }
+                });
+            }
+        });
+        let post_entries: Vec<_> = fs::read_dir(ref_svg.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(post_entries, vec!["mini_board.svg"]);
+
+        // try_write_reference_svg propagates I/O errors when the target parent is a regular file.
+        let blocker_file = tmp_dir.path().join("not_a_dir");
+        fs::write(&blocker_file, "blocker").unwrap();
+        let bad_cfg = HarnessConfig {
+            output_dir: Some(blocker_file),
+            ..base_cfg
+        };
+        assert!(try_write_reference_svg(&fx, &bad_cfg).is_err());
     }
 }

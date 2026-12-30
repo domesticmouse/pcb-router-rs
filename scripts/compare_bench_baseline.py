@@ -36,10 +36,14 @@ def index_kicad_results(
     indexed: dict[tuple[str, str], tuple[bool, dict[str, Any]]] = {}
     for fixture in metrics.get("kicad_fixtures", []):
         fid = fixture["id"]
-        expect_pass = bool(fixture.get("expect_pass", False))
+        fixture_expect_pass = bool(fixture.get("expect_pass", False))
         for res in fixture.get("results", []):
             key = (fid, res["engine"])
             order.append(key)
+            if "expect_pass" in res and res["expect_pass"] is not None:
+                expect_pass = bool(res["expect_pass"])
+            else:
+                expect_pass = fixture_expect_pass
             indexed[key] = (expect_pass, res)
     return order, indexed
 
@@ -71,6 +75,10 @@ def compare_metrics(
 
     failures: list[str] = []
     lines: list[str] = []
+
+    if not cand_order:
+        failures.append("candidate metrics.json contains no kicad_fixtures results")
+        return lines, failures
 
     lines.append(
         f"{'fixture':<24} {'engine':<18} {'base_ms':>9} {'cand_ms':>9} {'speedup':>8} "

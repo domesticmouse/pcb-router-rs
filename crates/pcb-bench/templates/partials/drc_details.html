@@ -1,4 +1,4 @@
-          <details class="drc-list"{% if drc.open %} open{% endif %}>
+          <details class="{{ drc.css_class }}"{% if drc.open %} open{% endif %}>
             <summary>{{ drc.summary }}</summary>
             <ul>
 {%- for msg in drc.items %}

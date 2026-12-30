@@ -6,7 +6,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use pcb_core::Router;
 use pcb_drc::check_drc;
 use pcb_harness::scenarios::{four_layer_crossbar, four_layer_split_power_plane};
-use pcb_pour::fill_zones;
+use pcb_pour::PourPipeline;
 use pcb_router_grid::{GridConfig, GridRouter};
 
 fn bench_check_drc(c: &mut Criterion) {
@@ -22,17 +22,15 @@ fn bench_check_drc(c: &mut Criterion) {
         .solution;
 
     let poured_board = four_layer_split_power_plane().board;
-    let mut poured_solution = router
+    let pour_pipeline = PourPipeline::new(GridRouter::default());
+    let poured_solution = pour_pipeline
         .route(&poured_board)
-        .expect("four_layer_split_power_plane should route")
+        .expect("four_layer_split_power_plane should route and pour")
         .solution;
-    let pour_result = fill_zones(
-        &poured_board,
-        &poured_solution.tracks,
-        &poured_solution.vias,
-    )
-    .expect("four_layer_split_power_plane should pour");
-    poured_solution.zones = pour_result.zones;
+    assert!(
+        !poured_solution.zones.is_empty(),
+        "PourPipeline should emit filled copper zones for four_layer_split_power_plane"
+    );
 
     let mut group = c.benchmark_group("drc");
 

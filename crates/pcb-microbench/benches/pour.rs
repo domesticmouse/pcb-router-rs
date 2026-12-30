@@ -1,29 +1,39 @@
-//! Criterion microbenchmarks for `pcb-pour` (`fill_zones`).
+//! Criterion microbenchmarks for `pcb-pour` (`fill_zones` and end-to-end `PourPipeline`).
 
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use pcb_core::Router;
 use pcb_harness::scenarios::{four_layer_split_power_plane, single_layer_pour_thermals};
-use pcb_pour::fill_zones;
+use pcb_pour::{PourPipeline, PourPipelineConfig, fill_zones};
 use pcb_router_grid::{GridConfig, GridRouter};
 
+fn make_pour_pipeline() -> PourPipeline<GridRouter> {
+    PourPipeline::with_config(
+        GridRouter::new(GridConfig {
+            emit_debug_overlay: false,
+            ..GridConfig::default()
+        }),
+        PourPipelineConfig {
+            emit_debug_overlay: false,
+            ..PourPipelineConfig::default()
+        },
+    )
+}
+
 fn bench_fill_zones(c: &mut Criterion) {
-    let router = GridRouter::new(GridConfig {
-        emit_debug_overlay: false,
-        ..GridConfig::default()
-    });
+    let pipeline = make_pour_pipeline();
 
     let thermals_board = single_layer_pour_thermals().board;
-    let thermals_sol = router
+    let thermals_sol = pipeline
         .route(&thermals_board)
-        .expect("single_layer_pour_thermals should route")
+        .expect("single_layer_pour_thermals should route via PourPipeline")
         .solution;
 
     let split_board = four_layer_split_power_plane().board;
-    let split_sol = router
+    let split_sol = pipeline
         .route(&split_board)
-        .expect("four_layer_split_power_plane should route")
+        .expect("four_layer_split_power_plane should route via PourPipeline")
         .solution;
 
     let mut group = c.benchmark_group("pour");
@@ -55,5 +65,35 @@ fn bench_fill_zones(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_fill_zones);
+fn bench_pour_pipeline(c: &mut Criterion) {
+    let pipeline = make_pour_pipeline();
+
+    let thermals_board = single_layer_pour_thermals().board;
+    let split_board = four_layer_split_power_plane().board;
+
+    let mut group = c.benchmark_group("pour_pipeline");
+    group.sample_size(20);
+
+    group.bench_function("pour_pipeline_single_layer_thermals", |b| {
+        b.iter(|| {
+            let out = pipeline
+                .route(black_box(&thermals_board))
+                .expect("single_layer_pour_thermals should route and pour");
+            black_box(out.solution.zones.len())
+        });
+    });
+
+    group.bench_function("pour_pipeline_four_layer_split_power_plane", |b| {
+        b.iter(|| {
+            let out = pipeline
+                .route(black_box(&split_board))
+                .expect("four_layer_split_power_plane should route and pour");
+            black_box(out.solution.zones.len())
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_fill_zones, bench_pour_pipeline);
 criterion_main!(benches);
