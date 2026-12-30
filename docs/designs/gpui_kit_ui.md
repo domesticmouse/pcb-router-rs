@@ -293,7 +293,7 @@ Implementation is partitioned into two buildable, testable phases aligned with t
 #### 1. [`Cargo.toml`](../../Cargo.toml) (Modify)
 
 *   **Type / Scope:** Workspace Manifest
-*   **Proposed Changes:** Add `"crates/pcb-trace"` to `[workspace] members` and add `exclude = ["crates/pcb-ui"]` under `[workspace]` (later extended with `"crates/pcb-ui-egui"` and `"crates/pcb-wasm"`, so root [`Cargo.toml`](../../Cargo.toml) now sets `exclude = ["crates/pcb-ui", "crates/pcb-ui-egui", "crates/pcb-wasm"]`) so `ubuntu-latest` CI and `cargo-mutants` ignore GUI/WASM crates. (Workspace test dev-dependencies in Items 5–7 and `crates/pcb-ui` reference `pcb-trace` via relative path `{ path = "../pcb-trace" }`.)
+*   **Proposed Changes:** Add `"crates/pcb-trace"` to `[workspace] members` and add `exclude = ["crates/pcb-ui"]` under `[workspace]` (later extended with `"crates/pcb-wasm"`, so root [`Cargo.toml`](../../Cargo.toml) now sets `exclude = ["crates/pcb-ui", "crates/pcb-wasm"]`) so `ubuntu-latest` CI and `cargo-mutants` ignore GUI/WASM crates. (Workspace test dev-dependencies in Items 5–7 and `crates/pcb-ui` reference `pcb-trace` via relative path `{ path = "../pcb-trace" }`.)
 
 #### 2. [`crates/pcb-core/src/observe.rs`](../../crates/pcb-core/src/observe.rs) (Create)
 
