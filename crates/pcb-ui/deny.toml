@@ -1,0 +1,61 @@
+# ADR-0013 permissive Apache-2.0-compatible SPDX license allowlist.
+# See docs/adr/0013-workspace-dependency-policy.md.
+#
+# crates/pcb-ui is a macOS-only desktop viewer (.github/workflows/ui.yml), so
+# target evaluation is scoped to macOS targets (excluding Windows-only crates
+# such as `dwrote` from zed-font-kit).
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "Apache-2.0 WITH LLVM-exception",
+]
+unused-allowed-license = "allow"
+
+# Explicit crate-scoped exceptions for transitive dependencies pulled in by
+# gpui-kit (per #252, surfaced explicitly rather than widening the allowlist).
+
+# OSI-approved ultra-permissive (0BSD):
+# pcb-ui -> gpui-kit -> gpui-component -> enum-iterator
+[[licenses.exceptions]]
+allow = ["0BSD"]
+crate = "enum-iterator"
+
+# OSI-approved ultra-permissive (0BSD):
+# pcb-ui -> gpui-kit -> gpui-component -> enum-iterator -> enum-iterator-derive
+[[licenses.exceptions]]
+allow = ["0BSD"]
+crate = "enum-iterator-derive"
+
+# OSI-approved / FSF Free permissive Boost Software License 1.0 (BSL-1.0):
+# pcb-ui -> gpui-kit -> gpui-component -> notify -> xxhash-rust
+[[licenses.exceptions]]
+allow = ["BSL-1.0"]
+crate = "xxhash-rust"
+
+# Build-dependency only (MPL-2.0 weak file-level copyleft, not linked into binary):
+# pcb-ui -> gpui-kit -> gpui_platform -> gpui_platform_macos -> gpui_platform_apple (build) -> cbindgen
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cbindgen"
+
+# Transitive dependency (MPL-2.0 weak file-level copyleft):
+# pcb-ui -> gpui-kit -> gpui-kit-assets -> rust-embed -> shellexpand -> dirs -> dirs-sys -> option-ext
+# pcb-ui -> gpui-kit -> gpui_platform -> gpui_platform_macos -> gpui_platform_apple -> zed-font-kit -> dirs -> dirs-sys -> option-ext
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "option-ext"
