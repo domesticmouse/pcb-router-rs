@@ -11,7 +11,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 use pcb_core::geom::orient2d;
-use pcb_core::{Nm, Pad, PadShape, Point, Polygon, Rect, Segment};
+use pcb_core::{LayerId, Nm, Pad, PadShape, Point, Polygon, Rect, Segment};
 
 /// Eight canonical octilinear unit direction vectors (E, NE, N, NW, W, SW, S, SE).
 pub const DIRS8: [(i64, i64); 8] = [
@@ -103,11 +103,12 @@ impl OctEnvelope {
         let theta = pad.rotation_rad();
         let (sin_t, cos_t) = theta.sin_cos();
 
+        let drill_r = pad.drill.map_or(0.0, |d| d.abs().half_f64());
         let support = |nx: f64, ny: f64| -> f64 {
             // Rotate world normal into pad-local coordinates by -theta.
             let lx = (nx * cos_t + ny * sin_t).abs();
             let ly = (-nx * sin_t + ny * cos_t).abs();
-            match pad.shape {
+            let shape_s = match pad.shape {
                 PadShape::Circle { diameter } => diameter.abs().half_f64(),
                 PadShape::Rect { width, height } => {
                     lx * width.abs().half_f64() + ly * height.abs().half_f64()
@@ -132,7 +133,8 @@ impl OctEnvelope {
                     let ihh = (hh - r).max(0.0);
                     lx * ihw + ly * ihh + r
                 }
-            }
+            };
+            shape_s.max(drill_r)
         };
 
         let inf = inflate.0.max(0) as f64;
@@ -150,6 +152,22 @@ impl OctEnvelope {
             u_max: (cx + cy) + du_pos,
             v_min: (cx - cy) - dv_pos,
             v_max: (cx - cy) + dv_pos,
+        }
+    }
+
+    /// Exact 8-sided octilinear envelope of `pad` on copper `layer`, inflated outward by
+    /// `inflate`.
+    ///
+    /// On flashed layers (`pad.layers.contains(layer)`), returns [`Self::from_pad`] covering
+    /// `pad.shape ∪ pad.drill`. On unflashed layers of a drilled pad (`pad.drill.is_some()`),
+    /// returns [`Self::from_circle`] over the plated drill barrel (`drill.abs().half_ceil()`).
+    /// Returns `None` for an undrilled pad absent from `layer`.
+    pub fn from_pad_on_layer(pad: &Pad, layer: LayerId, inflate: Nm) -> Option<Self> {
+        if pad.layers.contains(layer) {
+            Some(Self::from_pad(pad, inflate))
+        } else {
+            pad.drill
+                .map(|drill| Self::from_circle(pad.position, drill.abs().half_ceil(), inflate))
         }
     }
 
@@ -1213,5 +1231,80 @@ mod tests {
             polygon_walkaround_vertices(&tiny_tri, Nm(0), OffsetSide::Inward),
             vec![Point::nm(1, 1)]
         );
+    }
+
+    #[test]
+    fn oct_envelope_from_pad_drill_gt_shape_and_from_pad_on_layer() {
+        let inflate = Nm::from_um(300);
+
+        // 1. Flashed pad with drill (1.0 mm) > shape (0.6 mm): from_pad must cover drill/2 + inflate.
+        let drill_gt_pad = Pad {
+            id: pcb_core::PadId(1),
+            name: "DRILL_GT".into(),
+            position: Point::mm(10.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(0.6),
+            },
+            rotation_mdeg: 0,
+            layers: pcb_core::LayerSet::All,
+            net: None,
+            drill: Some(Nm::from_mm(1.0)),
+            zone_connect: None,
+        };
+        let env_gt = OctEnvelope::from_pad(&drill_gt_pad, inflate);
+        for c in env_gt.corners() {
+            let d = c.distance_nm(drill_gt_pad.position);
+            assert!(
+                d >= 500_000.0 + inflate.0 as f64,
+                "corner {c:?} distance {d} < drill_r + inflate"
+            );
+        }
+        assert_eq!(env_gt.x_max, 10_000_000 + 800_000 + 1);
+
+        // 2. Partial-layer THT pad: flashed on L0 & L3 (shape=1.4mm, drill=0.8mm).
+        let partial_tht = Pad {
+            id: pcb_core::PadId(2),
+            name: "PARTIAL".into(),
+            position: Point::mm(10.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            rotation_mdeg: 0,
+            layers: pcb_core::LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            net: None,
+            drill: Some(Nm::from_mm(0.8)),
+            zone_connect: None,
+        };
+        let env_flashed = OctEnvelope::from_pad_on_layer(&partial_tht, LayerId(0), inflate)
+            .expect("flashed layer");
+        let env_unflashed = OctEnvelope::from_pad_on_layer(&partial_tht, LayerId(1), inflate)
+            .expect("unflashed drilled barrel");
+        assert_eq!(env_flashed, OctEnvelope::from_pad(&partial_tht, inflate));
+        assert_eq!(
+            env_unflashed,
+            OctEnvelope::from_circle(partial_tht.position, Nm::from_um(400), inflate)
+        );
+        // Unflashed envelope is strictly tighter than flashed annular-ring envelope.
+        assert!(env_unflashed.x_max < env_flashed.x_max);
+        for c in env_unflashed.corners() {
+            assert!(c.distance_nm(partial_tht.position) >= 400_000.0 + inflate.0 as f64);
+        }
+
+        // 3. Undrilled SMD pad absent from L1 returns None.
+        let smd = Pad {
+            id: pcb_core::PadId(3),
+            name: "SMD".into(),
+            position: Point::mm(5.0, 5.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 0,
+            layers: pcb_core::LayerSet::Single(LayerId(0)),
+            net: None,
+            drill: None,
+            zone_connect: None,
+        };
+        assert!(OctEnvelope::from_pad_on_layer(&smd, LayerId(0), inflate).is_some());
+        assert!(OctEnvelope::from_pad_on_layer(&smd, LayerId(1), inflate).is_none());
     }
 }

@@ -7,7 +7,7 @@ use pcb_core::distance::{
     point_to_indexed_filled_polygon_closest_within_nm,
     segment_to_indexed_filled_polygon_closest_within_nm,
 };
-use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
+use pcb_core::spatial::{AabbEntry, AabbTree};
 
 use crate::spatial::IndexedZonePoly;
 use crate::{
@@ -29,6 +29,8 @@ pub(crate) fn check_filled_zones(
         net_index,
         valid_layers,
         keepout_trees,
+        outline_indexed,
+        cutout_indexed,
         ..
     } = ctx;
     let board = *board;
@@ -56,10 +58,6 @@ pub(crate) fn check_filled_zones(
             .into_iter()
             .map(AabbTree::build)
             .collect();
-
-        let outline_indexed = board.outline_polygon.as_ref().map(IndexedPolygon::new);
-        let cutout_indexed: Vec<IndexedPolygon<'_>> =
-            board.cutouts.iter().map(IndexedPolygon::new).collect();
 
         let req_edge = board.rules.edge_clearance.0;
 
@@ -92,7 +90,7 @@ pub(crate) fn check_filled_zones(
                     &za.indexed,
                     board,
                     outline_indexed.as_ref(),
-                    &cutout_indexed,
+                    cutout_indexed,
                     req_edge as f64,
                 ) && margin.margin_nm + CLEARANCE_EPS_NM < req_edge as f64
                 {
@@ -198,7 +196,8 @@ pub(crate) fn check_filled_zones(
             flush_sorted_violations(&mut item_violations, violations);
         }
 
-        // 7c. Zone-to-Pad clearances (foreign, unconnected, and NPTH pads on same layer).
+        // 7c. Zone-to-Pad clearances (foreign, unconnected, and NPTH pads; flashed shape ∪ drill
+        //     on flashed layers and drilled barrel on unflashed layers).
         for za in indexed_zones {
             let z_clr = net_index.zone_clearance(za.net, za.clearance);
             let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
@@ -213,33 +212,62 @@ pub(crate) fn check_filled_zones(
                     .effective_clearance(Some(za.net), pad.net)
                     .max(za.clearance.unwrap_or(Nm::ZERO))
                     .0 as f64;
-                if let Some(cp) =
-                    pad_to_indexed_filled_polygon_closest_within_nm(pad, &za.indexed, req.max(0.0))
-                {
-                    let actual = cp.distance_nm;
-                    if actual + CLEARANCE_EPS_NM < req {
-                        item_violations.push((
-                            pi_u32,
-                            DrcViolation {
-                                severity: Severity::Error,
-                                kind: ViolationKind::Clearance {
-                                    actual_nm: actual.round() as i64,
-                                    required_nm: req.round() as i64,
-                                    layer: za.layer,
-                                    item_a: label.clone(),
-                                    item_b: format!("pad({})", pad.name),
-                                },
-                                location: cp.midpoint(),
-                                message: format!(
-                                    "{label} / pad {} clearance {:.3}mm < {:.3}mm on {}",
-                                    pad.name,
-                                    actual / 1e6,
-                                    req / 1e6,
-                                    za.layer
-                                ),
-                            },
-                        ));
+                let hit = if pad.layers.contains(za.layer) {
+                    let mut best = pad_to_indexed_filled_polygon_closest_within_nm(
+                        pad,
+                        &za.indexed,
+                        req.max(0.0),
+                    )
+                    .map(|cp| (cp.distance_nm, cp.midpoint()));
+                    if let Some(drill) = pad.drill {
+                        let drill_r = drill.half_f64();
+                        if let Some(dcp) = point_to_indexed_filled_polygon_closest_within_nm(
+                            pad.position,
+                            &za.indexed,
+                            (drill_r + req).max(0.0),
+                        ) {
+                            let drill_edge = (dcp.distance_nm - drill_r).max(0.0);
+                            if best.is_none_or(|(shape_d, _)| drill_edge < shape_d) {
+                                best = Some((dcp.distance_nm - drill_r, dcp.midpoint()));
+                            }
+                        }
                     }
+                    best
+                } else if let Some(drill) = pad.drill {
+                    let drill_r = drill.half_f64();
+                    point_to_indexed_filled_polygon_closest_within_nm(
+                        pad.position,
+                        &za.indexed,
+                        (drill_r + req).max(0.0),
+                    )
+                    .map(|cp| (cp.distance_nm - drill_r, cp.midpoint()))
+                } else {
+                    None
+                };
+                if let Some((actual, loc)) = hit
+                    && actual + CLEARANCE_EPS_NM < req
+                {
+                    item_violations.push((
+                        pi_u32,
+                        DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: req.round() as i64,
+                                layer: za.layer,
+                                item_a: label.clone(),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: loc,
+                            message: format!(
+                                "{label} / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                                pad.name,
+                                actual / 1e6,
+                                req / 1e6,
+                                za.layer
+                            ),
+                        },
+                    ));
                 }
             });
             flush_sorted_violations(&mut item_violations, violations);

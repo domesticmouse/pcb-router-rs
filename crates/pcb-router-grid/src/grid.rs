@@ -564,13 +564,33 @@ impl<'a> GridEngine<'a> {
 
         let mut pad_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl as usize];
         for (pi, pad) in board.pads.iter().enumerate() {
-            let entry = AabbEntry {
-                bbox: pad.bbox(),
+            let mut flashed_bb = pad.bbox();
+            let drill_entry = pad.drill.map(|drill| {
+                let dbb = Rect::from_center_size(pad.position, drill, drill);
+                flashed_bb = Rect {
+                    min: Point::new(
+                        flashed_bb.min.x.min(dbb.min.x),
+                        flashed_bb.min.y.min(dbb.min.y),
+                    ),
+                    max: Point::new(
+                        flashed_bb.max.x.max(dbb.max.x),
+                        flashed_bb.max.y.max(dbb.max.y),
+                    ),
+                };
+                AabbEntry {
+                    bbox: dbb,
+                    index: pi as u32,
+                }
+            });
+            let flashed_entry = AabbEntry {
+                bbox: flashed_bb,
                 index: pi as u32,
             };
             for l in 0..nl {
                 if pad.layers.contains(board.layers[l as usize].id) {
-                    pad_entries_by_layer[l as usize].push(entry);
+                    pad_entries_by_layer[l as usize].push(flashed_entry);
+                } else if let Some(de) = drill_entry {
+                    pad_entries_by_layer[l as usize].push(de);
                 }
             }
         }

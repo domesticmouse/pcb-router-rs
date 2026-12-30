@@ -378,6 +378,7 @@ pub(crate) fn run_plane_fanout(
                 let other = &board.pads[id as usize];
                 if other.net != Some(net_id)
                     || other.drill.is_none()
+                    || !other.layers.contains(pad_layer)
                     || other.zone_connect == Some(PadConnection::None)
                 {
                     return;
@@ -2162,5 +2163,69 @@ mod tests {
             "only inner Power layers (In1.Cu) may emit PlaneTrunks, got {:?}",
             res.plane_trunks.iter().map(|t| t.layer).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn plane_fanout_priority3_skips_unflashed_tht_on_smd_pad_layer() {
+        let make_board = |tht_layers: LayerSet| {
+            let mut b = Board::builder("fanout_p3_tht", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+                .custom_layers(vec![
+                    Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                    Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                    Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Signal),
+                    Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+                ]);
+            let gnd = b.add_net("GND");
+            // Outer-layer SMD pad on F.Cu
+            b.add_smd_circle_pad(
+                "SMD1",
+                Point::mm(8.0, 7.0),
+                Nm::from_mm(0.8),
+                LayerId(0),
+                Some(gnd),
+            );
+            // Nearby same-net THT pad at (9.2, 7.0) (1.2 mm <= 1.5 mm default max_radius) inside the inner GND plane.
+            b.add_pad(
+                "THT1",
+                Point::mm(9.2, 7.0),
+                pcb_core::PadShape::Circle {
+                    diameter: Nm::from_mm(1.2),
+                },
+                0,
+                tht_layers,
+                Some(gnd),
+                Some(Nm::from_mm(0.6)),
+            );
+            // Via-only keepout covering the entire search area around SMD1 so Priority 2 dedicated
+            // vias cannot be placed, forcing Priority 3 shared-THT fallback!
+            b.add_keepout_with_restrictions(
+                "NO_VIAS",
+                Rect::from_mm(2.0, 2.0, 18.0, 12.0),
+                LayerSet::All,
+                pcb_core::KeepoutRestrictions {
+                    tracks: false,
+                    vias: true,
+                    copper_pours: false,
+                },
+            );
+            let plane = Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 13.0));
+            b.add_zone(gnd, LayerId(1), plane, Nm::from_um(250));
+            b.build()
+        };
+
+        // 1. THT1 flashed ONLY on B.Cu (unflashed on F.Cu) -> Priority 3 MUST NOT share THT1!
+        let b_unflashed = make_board(LayerSet::Single(LayerId(3)));
+        let out_unflashed = run_plane_fanout(&b_unflashed, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(
+            out_unflashed.shared_count, 0,
+            "must not share a THT pad unflashed on the SMD pad's layer"
+        );
+        assert!(out_unflashed.tracks.is_empty());
+
+        // 2. Positive control: THT1 flashed on F.Cu -> Priority 3 DOES share THT1!
+        let b_flashed = make_board(LayerSet::Some(vec![LayerId(0), LayerId(3)]));
+        let out_flashed = run_plane_fanout(&b_flashed, &PourPipelineConfig::default()).unwrap();
+        assert_eq!(out_flashed.shared_count, 1);
+        assert_eq!(out_flashed.tracks.len(), 1);
     }
 }

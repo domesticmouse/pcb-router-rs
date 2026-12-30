@@ -687,26 +687,44 @@ impl<'a> StaticIndex<'a> {
     ) -> Result<Self, RouteError> {
         let nl = board.layers.len();
 
-        // 1. Pads (per-layer copper AABBs) and drilled pads (all-layer drill AABBs).
+        // 1. Pads (per-layer copper AABBs, plus unflashed drill-barrel AABBs on every layer)
+        //    and drilled pads (all-layer drill AABBs).
         let mut pad_entries: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl];
         let mut drill_entries: Vec<AabbEntry> = Vec::new();
         let mut max_pad_drill_nm = 0i64;
         for (pi, pad) in board.pads.iter().enumerate() {
-            let bb = pad.bbox();
+            let mut flashed_bb = pad.bbox();
+            let drill_bb = pad.drill.map(|drill| {
+                max_pad_drill_nm = max_pad_drill_nm.max(drill.0);
+                let dbb = Rect::from_center_size(pad.position, drill, drill);
+                flashed_bb = Rect {
+                    min: Point::new(
+                        flashed_bb.min.x.min(dbb.min.x),
+                        flashed_bb.min.y.min(dbb.min.y),
+                    ),
+                    max: Point::new(
+                        flashed_bb.max.x.max(dbb.max.x),
+                        flashed_bb.max.y.max(dbb.max.y),
+                    ),
+                };
+                drill_entries.push(AabbEntry {
+                    bbox: dbb,
+                    index: pi as u32,
+                });
+                dbb
+            });
             for (li, layer) in board.layers.iter().enumerate() {
                 if pad.layers.contains(layer.id) {
                     pad_entries[li].push(AabbEntry {
-                        bbox: bb,
+                        bbox: flashed_bb,
+                        index: pi as u32,
+                    });
+                } else if let Some(dbb) = drill_bb {
+                    pad_entries[li].push(AabbEntry {
+                        bbox: dbb,
                         index: pi as u32,
                     });
                 }
-            }
-            if let Some(drill) = pad.drill {
-                max_pad_drill_nm = max_pad_drill_nm.max(drill.0);
-                drill_entries.push(AabbEntry {
-                    bbox: Rect::from_center_size(pad.position, drill, drill),
-                    index: pi as u32,
-                });
             }
         }
         let pad_trees = pad_entries.into_iter().map(AabbTree::build).collect();

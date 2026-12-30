@@ -62,8 +62,8 @@ pub use inflation::{
 };
 pub use narrowphase::{
     NarrowphaseCounters, StaticBlocker, check_segment_static, check_segment_static_counted,
-    check_via_static, check_via_static_counted, has_same_net_tht_pad, is_segment_statically_legal,
-    is_via_statically_legal,
+    check_via_static, check_via_static_counted, has_same_net_tht_pad,
+    has_same_net_tht_pad_covering_layers, is_segment_statically_legal, is_via_statically_legal,
 };
 pub use post_opt::{
     NetRouteBundle, PostOptConfig, PostOptContext, PostOptStats, TRACE_SPREAD_MAX_CAP_NM,

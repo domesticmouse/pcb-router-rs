@@ -1342,6 +1342,7 @@ impl<'a> GridEngine<'a> {
         {
             return false;
         }
+        let lid = self.board.layers[l as usize].id;
         let pad_q = seg
             .bbox()
             .expand(Nm(active_w.half().0 + active_clr.max(self.max_clr).0 + 4));
@@ -1352,7 +1353,22 @@ impl<'a> GridEngine<'a> {
                     return ControlFlow::Continue(());
                 }
                 let req_clr = self.board.effective_clearance(Some(net_id), other.net).0 as f64;
-                if segment_to_pad_distance_nm(seg, other) < active_half_t + req_clr {
+                let dist = if other.layers.contains(lid) {
+                    let shape_d = segment_to_pad_distance_nm(seg, other);
+                    if let Some(drill) = other.drill {
+                        let drill_d = (point_to_segment_distance_nm(other.position, seg)
+                            - drill.half_f64())
+                        .max(0.0);
+                        shape_d.min(drill_d)
+                    } else {
+                        shape_d
+                    }
+                } else if let Some(drill) = other.drill {
+                    (point_to_segment_distance_nm(other.position, seg) - drill.half_f64()).max(0.0)
+                } else {
+                    return ControlFlow::Continue(());
+                };
+                if dist < active_half_t + req_clr {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -4283,5 +4299,149 @@ mod tests {
             "edge pad must skip 0.40mm (edge_t=0.50 > 0.45) and succeed at 0.20mm; got {entries:?}"
         );
         eng_p2.pad_obstacles.end_net(eng_p2.geom, &board_p2, p2_net);
+    }
+
+    #[test]
+    fn is_stub_clear_enforces_unflashed_barrel_and_entries_remain_flashed_only() {
+        let mut b =
+            Board::builder("grid_unflashed_stub", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(4);
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+
+        // Same-net partial-layer THT pad on N1 (flashed on L0 & L3 only).
+        b.add_pad(
+            "SELF_THT",
+            Point::mm(3.0, 6.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            0,
+            pcb_core::LayerSet::Some(vec![pcb_core::LayerId(0), pcb_core::LayerId(3)]),
+            Some(n1),
+            Some(Nm::from_mm(0.6)),
+        );
+        b.add_smd_circle_pad(
+            "N1_END",
+            Point::mm(17.0, 6.0),
+            Nm::from_mm(0.8),
+            pcb_core::LayerId(1),
+            Some(n1),
+        );
+        // Foreign partial-layer THT pad on N2 directly on the midline (flashed on L0 & L3 only,
+        // shape = 1.4 mm, drill = 0.8 mm).
+        b.add_pad(
+            "FOREIGN_THT",
+            Point::mm(10.0, 6.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            0,
+            pcb_core::LayerSet::Some(vec![pcb_core::LayerId(0), pcb_core::LayerId(3)]),
+            Some(n2),
+            Some(Nm::from_mm(0.8)),
+        );
+        // Foreign flashed THT pad with drill (1.0 mm) > shape (0.6 mm) at (14.0, 6.0).
+        b.add_pad(
+            "FOREIGN_DRILL_GT",
+            Point::mm(14.0, 6.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(0.6),
+            },
+            0,
+            pcb_core::LayerSet::All,
+            Some(n2),
+            Some(Nm::from_mm(1.0)),
+        );
+        let board = b.build();
+        let cfg = crate::GridConfig::default();
+        let mut eng = GridEngine::new(&board, &cfg).unwrap();
+
+        let w = board.rules.trace_width;
+        let clr = board.rules.clearance;
+        let edge_t = board.rules.edge_clearance.0 as f64 + w.half_f64();
+
+        // 1. Stub on unflashed L1 piercing FOREIGN_THT's 0.8 mm barrel -> BLOCKED!
+        assert!(
+            !eng.is_stub_clear(
+                Segment::new(Point::mm(8.0, 6.0), Point::mm(12.0, 6.0)),
+                1,
+                n1,
+                w,
+                clr,
+                edge_t
+            ),
+            "stub on unflashed L1 through foreign THT barrel must be rejected"
+        );
+        // Stub on unflashed L1 at y = 6.0 + 0.4 + 0.125 + 0.2 = 6.725 mm (inside outer shape 7.025 mm!) -> CLEAR!
+        assert!(
+            eng.is_stub_clear(
+                Segment::new(Point::mm(8.0, 6.725), Point::mm(12.0, 6.725)),
+                1,
+                n1,
+                w,
+                clr,
+                edge_t
+            ),
+            "stub on unflashed L1 at exact barrel clearance must be accepted"
+        );
+        // 2. Stub on flashed L0 near FOREIGN_DRILL_GT at y = 6.75 mm (outside shape clr 6.625,
+        //    inside drill clr 6.825) -> BLOCKED; at exact y = 6.825 mm (hits BVH, clear of drill) -> CLEAR!
+        assert!(
+            !eng.is_stub_clear(
+                Segment::new(Point::mm(12.5, 6.75), Point::mm(15.5, 6.75)),
+                0,
+                n1,
+                w,
+                clr,
+                edge_t
+            ),
+            "stub on flashed L0 violating drill > shape clearance must be rejected"
+        );
+        assert!(
+            eng.is_stub_clear(
+                Segment::new(Point::mm(12.5, 6.825), Point::mm(15.5, 6.825)),
+                0,
+                n1,
+                w,
+                clr,
+                edge_t
+            ),
+            "stub on flashed L0 at exact drill > shape clearance must be accepted"
+        );
+
+        // 3. resolve_pad_entries_for_pad on SELF_THT (flashed on L0 & L3 only) stays flashed-only!
+        let ov = eng.pad_obstacles.begin_net(eng.geom, &board, n1).unwrap();
+        let mut entries = Vec::new();
+        eng.resolve_pad_entries_for_pad(n1, w, clr, 0, ov.as_deref(), None, &mut entries);
+        assert!(!entries.is_empty());
+        assert!(
+            entries.iter().all(|e| {
+                let l = eng.cell_of(e.cell_idx).l;
+                l == 0 || l == 3
+            }),
+            "resolve_pad_entries_for_pad must remain flashed-only: {entries:?}"
+        );
+        eng.pad_obstacles.end_net(eng.geom, &board, n1);
+
+        // 4. End-to-end GridRouter route on N1 routes cleanly around FOREIGN_THT barrel with clean DRC!
+        let router = crate::GridRouter::new(cfg);
+        let scenario = pcb_harness::Scenario {
+            id: "grid_unflashed_stub",
+            description: "grid router clears unflashed THT barrel",
+            board,
+        };
+        let outcome = pcb_harness::run_scenario(
+            &router,
+            &scenario,
+            &pcb_harness::HarnessConfig {
+                output_dir: None,
+                ..Default::default()
+            },
+        );
+        assert!(
+            outcome.passed(),
+            "GridRouter must clear unflashed THT barrels: {:?}",
+            outcome.drc
+        );
     }
 }

@@ -6,12 +6,13 @@ use std::cmp::Reverse;
 use crate::board::{Board, LayerRole, Pad, PadConnection};
 pub use crate::connectivity::CONTACT_EPS_NM;
 use crate::connectivity::{
-    UnionFind, pad_connectivity_bbox, pad_touches_pad, pad_touches_track, track_connectivity_bbox,
-    track_touches_track, track_touches_via, via_connectivity_bbox, via_touches_via,
+    UnionFind, pad_connectivity_bbox, pad_touches_pad, pad_touches_track, pad_touches_via,
+    track_connectivity_bbox, track_touches_track, track_touches_via, via_connectivity_bbox,
+    via_touches_via,
 };
 use crate::distance::{
-    pad_to_polygon_distance_nm, point_to_filled_polygon_distance_nm, point_to_pad_distance_nm,
-    segment_to_pad_distance_nm, segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
+    pad_to_polygon_distance_nm, point_to_filled_polygon_distance_nm, segment_to_pad_distance_nm,
+    segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
 };
 use crate::geom::Rect;
 use crate::ids::{LayerId, NetId};
@@ -215,19 +216,11 @@ pub fn build_net_components(
         }
     }
 
-    // 3. Pad <-> Via
+    // 3. Pad <-> Via (requires a flashed shared copper layer, matching `pcb-core::connectivity`)
     for &(v, vn) in &all_vias {
-        let half_v = v.diameter.half_f64();
         let vbox = via_connectivity_bbox(v, eps);
         for pi in 0..p_count {
-            let shared_layer = pads[pi].drill.is_some()
-                || layer_ids
-                    .iter()
-                    .any(|&lid| pads[pi].layers.contains(lid) && v.spans_layer(lid));
-            if shared_layer
-                && pad_bboxes[pi].intersects(vbox)
-                && point_to_pad_distance_nm(v.position, pads[pi]) - half_v <= CONTACT_EPS_NM
-            {
+            if pad_bboxes[pi].intersects(vbox) && pad_touches_via(pads[pi], v, &layer_ids) {
                 uf.union(pi, vn);
             }
         }
@@ -271,14 +264,21 @@ pub fn build_net_components(
             if pad.zone_connect == Some(PadConnection::None) {
                 continue;
             }
-            if !(pad.layers.contains(trunk.layer) || pad.drill.is_some()) {
-                continue;
-            }
-            if trunk
-                .polygons
-                .iter()
-                .any(|fp| pad_contacts_filled_polygon(pad, fp))
-            {
+            let touches = if pad.layers.contains(trunk.layer) {
+                trunk
+                    .polygons
+                    .iter()
+                    .any(|fp| pad_contacts_filled_polygon(pad, fp))
+            } else if let Some(drill) = pad.drill {
+                let threshold = drill.half_f64() + CONTACT_EPS_NM;
+                trunk
+                    .polygons
+                    .iter()
+                    .any(|fp| point_to_filled_polygon_distance_nm(pad.position, fp) <= threshold)
+            } else {
+                false
+            };
+            if touches {
                 uf.union(pi, tn);
             }
         }
@@ -1306,5 +1306,155 @@ mod tests {
             Nm::from_um(500),
         ));
         assert_eq!(penalized_pour_zone_flags(&b3c.build()), vec![true, false]);
+    }
+
+    #[test]
+    fn build_net_components_unflashed_tht_via_flashed_only_and_trunk_uses_drill_radius() {
+        let board = make_4layer_board();
+        let net = NetId(1);
+
+        // Partial-layer THT pad: flashed on F.Cu & B.Cu only, shape diameter 1.6 mm (r=0.8 mm),
+        // drill diameter 0.6 mm (r=0.3 mm).
+        let mut pad_tht = make_tht_pad(Point::mm(10.0, 10.0), Nm::from_mm(1.6), net);
+        pad_tht.drill = Some(Nm::from_mm(0.6));
+        pad_tht.layers = LayerSet::Some(vec![F_CU, B_CU]);
+
+        let pad_remote = make_smd_pad(Point::mm(16.0, 10.0), Nm::from_mm(0.8), IN1_CU, net);
+
+        // 1. Same-net buried via on In1.Cu..=In2.Cu overlapping pad_tht's outer ring (and even its
+        //    drill center) shares NO flashed layer with pad_tht -> must NOT merge pad_tht and pad_remote.
+        let buried_via = IndexedVia {
+            via: make_via(
+                Point::mm(10.5, 10.0),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.3),
+                IN1_CU,
+                IN2_CU,
+                net,
+            ),
+            lo: 1,
+            hi: 2,
+        };
+        let track_to_remote = IndexedTrack {
+            track: make_track(
+                Point::mm(10.5, 10.0),
+                Point::mm(16.0, 10.0),
+                Nm::from_mm(0.2),
+                IN1_CU,
+                net,
+            ),
+            layer_idx: 1,
+        };
+        let comps_buried = build_net_components(
+            &board,
+            net,
+            &[&pad_tht, &pad_remote],
+            &[track_to_remote],
+            &[buried_via],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            comps_buried.len(),
+            2,
+            "buried via on unflashed inner layers must NOT connect to partial-layer THT: {comps_buried:?}"
+        );
+
+        // 2. PlaneTrunk on unflashed In1.Cu with a square hole [9.5..10.5, 9.5..10.5] (half-side 0.5 mm):
+        //    pad.shape (r=0.8 mm) overlaps the copper rim, but pad.drill (r=0.3 mm) stays strictly
+        //    inside the hole (0.2 mm gap > 10 nm) -> must NOT merge!
+        let trunk_hole_miss = IndexedPlaneTrunk {
+            trunk: PlaneTrunk {
+                net,
+                layer: IN1_CU,
+                polygons: vec![FilledPolygon::new(
+                    make_rect_poly(5_000_000, 5_000_000, 18_000_000, 15_000_000),
+                    vec![make_rect_poly(9_500_000, 9_500_000, 10_500_000, 10_500_000)],
+                )],
+            },
+            layer_idx: 1,
+        };
+        let comps_hole_miss = build_net_components(
+            &board,
+            net,
+            &[&pad_tht, &pad_remote],
+            &[],
+            &[],
+            &[trunk_hole_miss],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            comps_hole_miss.len(),
+            2,
+            "unflashed THT must measure PlaneTrunk contact against drill/2, not pad.shape: {comps_hole_miss:?}"
+        );
+
+        // 3. PlaneTrunk on unflashed In1.Cu whose hole edge is at exact drill/2 + 10 nm (0.300010 mm) ->
+        //    DOES merge; at drill/2 + 11 nm (0.300011 mm) -> does NOT merge.
+        let trunk_barrel_exact = IndexedPlaneTrunk {
+            trunk: PlaneTrunk {
+                net,
+                layer: IN1_CU,
+                polygons: vec![FilledPolygon::new(
+                    make_rect_poly(5_000_000, 5_000_000, 18_000_000, 15_000_000),
+                    vec![make_rect_poly(
+                        10_000_000 - 300_010,
+                        10_000_000 - 300_010,
+                        10_000_000 + 300_010,
+                        10_000_000 + 300_010,
+                    )],
+                )],
+            },
+            layer_idx: 1,
+        };
+        let comps_exact = build_net_components(
+            &board,
+            net,
+            &[&pad_tht, &pad_remote],
+            &[],
+            &[],
+            &[trunk_barrel_exact],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            comps_exact.len(),
+            1,
+            "expected drill/2 + 10nm contact to merge"
+        );
+
+        let trunk_barrel_just_out = IndexedPlaneTrunk {
+            trunk: PlaneTrunk {
+                net,
+                layer: IN1_CU,
+                polygons: vec![FilledPolygon::new(
+                    make_rect_poly(5_000_000, 5_000_000, 18_000_000, 15_000_000),
+                    vec![make_rect_poly(
+                        10_000_000 - 300_011,
+                        10_000_000 - 300_011,
+                        10_000_000 + 300_011,
+                        10_000_000 + 300_011,
+                    )],
+                )],
+            },
+            layer_idx: 1,
+        };
+        let comps_just_out = build_net_components(
+            &board,
+            net,
+            &[&pad_tht, &pad_remote],
+            &[],
+            &[],
+            &[trunk_barrel_just_out],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            comps_just_out.len(),
+            2,
+            "expected drill/2 + 11nm gap not to merge"
+        );
     }
 }

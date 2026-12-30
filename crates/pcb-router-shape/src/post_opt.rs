@@ -40,7 +40,9 @@ use crate::astar::{
     StrictDynamicEvaluator, run_hybrid_c2_astar,
 };
 use crate::inflation::{is_octilinear, octilinear_doglegs};
-use crate::narrowphase::{NarrowphaseCounters, check_segment_static_counted, has_same_net_tht_pad};
+use crate::narrowphase::{
+    NarrowphaseCounters, check_segment_static_counted, has_same_net_tht_pad_covering_layers,
+};
 use crate::pour_penalties::PourPenalties;
 use crate::rails::EscapeRails;
 use crate::spatial::{CoarseBinGrid, DynTrackId, DynViaId, DynamicSpatialIndex, StaticIndex};
@@ -860,10 +862,10 @@ fn via_has_fixed_contact(
     let board = static_idx.board();
     let pos = v.via.position;
     let via_r = v.via.diameter.half_f64();
-    if board
-        .pads_on_net(net)
-        .any(|pad| point_to_pad_distance_nm(pos, pad) <= via_r)
-    {
+    if board.pads_on_net(net).any(|pad| {
+        (v.lo_layer..=v.hi_layer).any(|li| pad.layers.contains(board.layers[li as usize].id))
+            && point_to_pad_distance_nm(pos, pad) <= via_r
+    }) {
         return true;
     }
     if static_idx.locked_tracks().iter().any(|lt| {
@@ -985,7 +987,8 @@ fn run_via_minimization(
             continue;
         }
         let touched = via_touched_layers(ctx.static_idx, net, v, edges);
-        let redundant_tht = has_same_net_tht_pad(ctx.static_idx, v.via.position, net);
+        let redundant_tht =
+            has_same_net_tht_pad_covering_layers(ctx.static_idx, v.via.position, net, &touched);
         if touched.len() <= 1 || redundant_tht {
             ctx.dyn_idx.remove_via(vid);
             v.vid = None;
@@ -5138,5 +5141,174 @@ mod mutation_tests {
                 assert_eq!(stats_a.spread_moves, 0);
             }
         }
+    }
+
+    #[test]
+    fn via_minimization_requires_tht_pad_layers_coverage_and_fixed_contact_shared_layer() {
+        let mut b = Board::builder("post_opt_partial_tht", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .layers(4)
+            .rules(test_rules());
+        let n1 = b.add_net("N1");
+        // Pad 0: Partial-layer THT flashed on L0 & L3 only.
+        b.add_pad(
+            "THT_PARTIAL",
+            Point::mm(10.0, 10.0),
+            pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            0,
+            pcb_core::LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+            Some(n1),
+            Some(Nm::from_mm(0.6)),
+        );
+        // Pad 1: Full-layer THT flashed on all layers.
+        b.add_tht_pad(
+            "THT_FULL",
+            Point::mm(20.0, 10.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(n1),
+        );
+        let board = b.build();
+
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let pp = PourPenalties::new(&board, &static_idx, 0.0, Nm::ZERO);
+        let rails = EscapeRails::build(&board);
+        let mut grid = CoarseBinGrid::with_default_bin_size(board.outline, 4);
+        let mut scratch = AstarScratch::new();
+        let mut counters = AstarCounters::default();
+        let (mut dc, mut dd) = (0, 0);
+        let w = Nm::from_um(200);
+
+        // Two tracks meeting at THT_PARTIAL on L0 and L1 (L1 is UNFLASHED on THT_PARTIAL!),
+        // and two tracks meeting at THT_FULL on L0 and L1 (both FLASHED on THT_FULL).
+        let tracks = vec![
+            make_track(
+                n1,
+                LayerId(0),
+                Point::mm(4.0, 10.0),
+                Point::mm(10.0, 10.0),
+                w,
+            ),
+            make_track(
+                n1,
+                LayerId(1),
+                Point::mm(10.0, 10.0),
+                Point::mm(15.0, 10.0),
+                w,
+            ),
+            make_track(
+                n1,
+                LayerId(0),
+                Point::mm(15.0, 10.0),
+                Point::mm(20.0, 10.0),
+                w,
+            ),
+            make_track(
+                n1,
+                LayerId(1),
+                Point::mm(20.0, 10.0),
+                Point::mm(26.0, 10.0),
+                w,
+            ),
+        ];
+        let vias_raw = vec![
+            make_through_via(&board, n1, Point::mm(10.0, 10.0)),
+            make_through_via(&board, n1, Point::mm(20.0, 10.0)),
+        ];
+        let mut edges: Vec<OptEdge> = tracks
+            .into_iter()
+            .map(|track| {
+                let layer_idx = track.layer.0;
+                let tid = grid.insert_track(track.segment(), track.width, layer_idx, track.net);
+                OptEdge {
+                    track,
+                    layer_idx,
+                    tid: Some(tid),
+                }
+            })
+            .collect();
+        let mut vias: Vec<OptVia> = vias_raw
+            .into_iter()
+            .map(|via| {
+                let vid = grid.insert_via(via.position, via.diameter, via.drill, 0, 3, via.net);
+                OptVia {
+                    via,
+                    lo_layer: 0,
+                    hi_layer: 3,
+                    vid: Some(vid),
+                }
+            })
+            .collect();
+
+        let routable = [0u8, 1, 2, 3];
+        let power_mask = [false, false, false, false];
+        let cfg = PostOptConfig {
+            routable_layers: &routable,
+            power_layer_mask: &power_mask,
+            via_cost_nm: 2_250_000,
+            bend_cost_nm: 50_000,
+            layer_bias_factor: 0.15,
+            power_layer_surcharge_factor: 0.5,
+            steiner_pitch_nm: 2_000_000,
+            local_steiner_pitch_nm: 500_000,
+            enable_via_minimization: true,
+            enable_trace_spreading: false,
+        };
+        let mut ctx = PostOptContext {
+            static_idx: &static_idx,
+            pour_penalties: &pp,
+            rails: &rails,
+            dyn_idx: &mut grid,
+            scratch: &mut scratch,
+            cfg: &cfg,
+            counters: &mut counters,
+            dyn_candidates: &mut dc,
+            dyn_dist_calls: &mut dd,
+        };
+        let mut stats = PostOptStats::default();
+        run_via_minimization(&mut ctx, n1, w, &[], &mut edges, &mut vias, &mut stats);
+
+        // Via at THT_FULL MUST be removed (pad covers L0 & L1), while via at THT_PARTIAL MUST stay
+        // because THT_PARTIAL is NOT flashed on L1!
+        assert_eq!(
+            vias.len(),
+            1,
+            "expected only THT_PARTIAL via to remain: {vias:?}"
+        );
+        assert_eq!(vias[0].via.position, Point::mm(10.0, 10.0));
+
+        // via_has_fixed_contact must require a shared flashed layer with same-net pads:
+        let buried_unflashed = OptVia {
+            via: Via {
+                net: n1,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(1),
+                end_layer: LayerId(2),
+            },
+            lo_layer: 1,
+            hi_layer: 2,
+            vid: None,
+        };
+        assert!(
+            !via_has_fixed_contact(&static_idx, n1, &buried_unflashed, &[]),
+            "buried via on unflashed L1..=L2 has no fixed pad contact with THT_PARTIAL ([L0, L3])"
+        );
+        let blind_flashed = OptVia {
+            via: Via {
+                net: n1,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+            },
+            lo_layer: 0,
+            hi_layer: 1,
+            vid: None,
+        };
+        assert!(via_has_fixed_contact(&static_idx, n1, &blind_flashed, &[]));
     }
 }

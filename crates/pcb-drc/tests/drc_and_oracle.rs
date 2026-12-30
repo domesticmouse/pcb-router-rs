@@ -500,20 +500,20 @@ fn same_net_via_to_tht_drill_overlap_ignores_allow_via_in_pad_and_layer_span() {
 }
 
 #[test]
-fn foreign_partial_layer_tht_reports_drill_overlap_without_double_reporting_clearance() {
+fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_overlap() {
     let mut b = Board::builder("foreign_tht", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(4);
     let n1 = b.add_net("N1");
     let n2 = b.add_net("N2");
     b.add_smd_circle_pad(
         "A1",
-        Point::mm(2.0, 5.0),
+        Point::mm(2.0, 2.0),
         Nm::from_mm(1.0),
         LayerId(0),
         Some(n1),
     );
     b.add_smd_circle_pad(
         "A2",
-        Point::mm(18.0, 5.0),
+        Point::mm(18.0, 2.0),
         Nm::from_mm(1.0),
         LayerId(0),
         Some(n1),
@@ -533,13 +533,14 @@ fn foreign_partial_layer_tht_reports_drill_overlap_without_double_reporting_clea
     let mut board = b.build();
     board.rules.allow_blind_buried_vias = true;
 
-    // Case 1: Buried via on L1..=L2 (no shared copper layer with F_THT) piercing F_THT's drill barrel -> DrillOverlap only.
+    // Case 1: Buried via on L1..=L2 (no shared flashed copper layer with F_THT) piercing F_THT's
+    // drill barrel -> unified Clearance on L1, zero DrillOverlap.
     let sol_buried = RoutingSolution {
         tracks: vec![Track {
             net: n1,
             layer: LayerId(0),
-            start: Point::mm(2.0, 5.0),
-            end: Point::mm(18.0, 5.0),
+            start: Point::mm(2.0, 2.0),
+            end: Point::mm(18.0, 2.0),
             width: board.rules.trace_width,
         }],
         vias: vec![Via {
@@ -558,30 +559,37 @@ fn foreign_partial_layer_tht_reports_drill_overlap_without_double_reporting_clea
         .iter()
         .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
         .count();
-    let via_pad_clr = rep_buried
+    let via_pad_clr: Vec<_> = rep_buried
         .violations
         .iter()
         .filter(|v| {
             matches!(
                 &v.kind,
-                ViolationKind::Clearance { item_a, item_b, .. }
-                    if item_a.starts_with("via#") && item_b == "pad(F_THT)"
+                ViolationKind::Clearance { item_a, item_b, layer, .. }
+                    if item_a.starts_with("via#") && item_b == "pad(F_THT)" && *layer == LayerId(1)
             )
         })
-        .count();
-    assert_eq!(via_pad_drill, 1, "violations: {:?}", rep_buried.violations);
+        .collect();
     assert_eq!(
-        via_pad_clr, 0,
-        "should not report copper clearance on disjoint layers"
+        via_pad_clr.len(),
+        1,
+        "expected unified Clearance on L1 for foreign buried via vs unflashed barrel, violations: {:?}",
+        rep_buried.violations
+    );
+    assert_eq!(
+        via_pad_drill, 0,
+        "foreign Via <-> Pad must not double-report DrillOverlap alongside Clearance: {:?}",
+        rep_buried.violations
     );
 
-    // Case 2: Through via on L0..=L3 (shares L0 and L3 with F_THT) -> Clearance only, no double-reporting.
+    // Case 2: Through via on L0..=L3 (shares L0 and L3 with F_THT) -> Clearance on L0 only,
+    // no double-reporting.
     let sol_through = RoutingSolution {
         tracks: vec![Track {
             net: n1,
-            layer: LayerId(1),
-            start: Point::mm(2.0, 5.0),
-            end: Point::mm(18.0, 5.0),
+            layer: LayerId(0),
+            start: Point::mm(2.0, 2.0),
+            end: Point::mm(18.0, 2.0),
             width: board.rules.trace_width,
         }],
         vias: vec![Via {
@@ -606,8 +614,8 @@ fn foreign_partial_layer_tht_reports_drill_overlap_without_double_reporting_clea
         .filter(|v| {
             matches!(
                 &v.kind,
-                ViolationKind::Clearance { item_a, item_b, .. }
-                    if item_a.starts_with("via#") && item_b == "pad(F_THT)"
+                ViolationKind::Clearance { item_a, item_b, layer, .. }
+                    if item_a.starts_with("via#") && item_b == "pad(F_THT)" && *layer == LayerId(0)
             )
         })
         .count();
@@ -617,19 +625,20 @@ fn foreign_partial_layer_tht_reports_drill_overlap_without_double_reporting_clea
         "should not double-report DrillOverlap alongside Clearance"
     );
 
-    // Case 3: Unconnected drilled pad (`net: None`) with no copper layers -> DrillOverlap only.
+    // Case 3: Unconnected drilled pad (`net: None`) with no copper layers -> unified Clearance
+    // without DrillOverlap.
     let mut b3 = Board::builder("unconnected_npth", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
     let n3 = b3.add_net("N3");
     b3.add_smd_circle_pad(
         "U1",
-        Point::mm(2.0, 5.0),
+        Point::mm(2.0, 2.0),
         Nm::from_mm(1.0),
         LayerId::TOP,
         Some(n3),
     );
     b3.add_smd_circle_pad(
         "U2",
-        Point::mm(18.0, 5.0),
+        Point::mm(18.0, 2.0),
         Nm::from_mm(1.0),
         LayerId::TOP,
         Some(n3),
@@ -650,8 +659,8 @@ fn foreign_partial_layer_tht_reports_drill_overlap_without_double_reporting_clea
         tracks: vec![Track {
             net: n3,
             layer: LayerId::TOP,
-            start: Point::mm(2.0, 5.0),
-            end: Point::mm(18.0, 5.0),
+            start: Point::mm(2.0, 2.0),
+            end: Point::mm(18.0, 2.0),
             width: board3.rules.trace_width,
         }],
         vias: vec![Via {
@@ -665,14 +674,26 @@ fn foreign_partial_layer_tht_reports_drill_overlap_without_double_reporting_clea
         zones: vec![],
     };
     let rep_npth = check_drc(&board3, &sol_npth);
+    let npth_clr = rep_npth
+        .violations
+        .iter()
+        .filter(|v| {
+            matches!(
+                &v.kind,
+                ViolationKind::Clearance { item_a, item_b, layer, .. }
+                    if item_a.starts_with("via#") && item_b == "pad(NPTH1)" && *layer == LayerId::TOP
+            )
+        })
+        .count();
+    let npth_drill = rep_npth
+        .violations
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
+        .count();
+    assert_eq!(npth_clr, 1, "violations: {:?}", rep_npth.violations);
     assert_eq!(
-        rep_npth
-            .violations
-            .iter()
-            .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
-            .count(),
-        1,
-        "violations: {:?}",
+        npth_drill, 0,
+        "foreign/unconnected NPTH Via <-> Pad must not emit DrillOverlap: {:?}",
         rep_npth.violations
     );
 }
@@ -1260,11 +1281,18 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
 
     for (vi, via) in solution.vias.iter().enumerate() {
         let label = format!("via#{vi}({})", via.net);
-        if !valid_layers.contains(&via.start_layer) || !valid_layers.contains(&via.end_layer) {
+        let start_invalid = !valid_layers.contains(&via.start_layer);
+        let end_invalid = !valid_layers.contains(&via.end_layer);
+        if start_invalid || end_invalid {
+            let invalid_layer = if start_invalid {
+                via.start_layer
+            } else {
+                via.end_layer
+            };
             violations.push(DrcViolation {
                 severity: Severity::Error,
                 kind: ViolationKind::InvalidLayer {
-                    layer: via.start_layer,
+                    layer: invalid_layer,
                     item: label.clone(),
                 },
                 location: via.position,
@@ -1420,13 +1448,34 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         if !track_valid[ti] {
             continue;
         }
+        let half_w = track.width.half_f64();
         for pad in &board.pads {
-            if pad.net == Some(track.net) || !pad.layers.contains(track.layer) {
+            if pad.net == Some(track.net) {
                 continue;
             }
+            let (actual, loc) = if pad.layers.contains(track.layer) {
+                let cp = segment_to_pad_closest_nm(track.segment(), pad);
+                let mut best_actual = cp.distance_nm - half_w;
+                let mut best_loc = cp.midpoint();
+                if let Some(drill) = pad.drill {
+                    let cp_drill = point_to_segment_closest_nm(pad.position, track.segment());
+                    let drill_edge = (cp_drill.distance_nm - drill.half_f64()).max(0.0);
+                    if drill_edge < cp.distance_nm {
+                        best_actual = drill_edge - half_w;
+                        best_loc = cp_drill.midpoint();
+                    }
+                }
+                (best_actual, best_loc)
+            } else if let Some(drill) = pad.drill {
+                let cp_drill = point_to_segment_closest_nm(pad.position, track.segment());
+                (
+                    cp_drill.distance_nm - half_w - drill.half_f64(),
+                    cp_drill.midpoint(),
+                )
+            } else {
+                continue;
+            };
             let req = board.effective_clearance(Some(track.net), pad.net).0 as f64;
-            let cp = segment_to_pad_closest_nm(track.segment(), pad);
-            let actual = cp.distance_nm - track.width.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
                     severity: Severity::Error,
@@ -1437,7 +1486,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                         item_a: format!("track#{ti}({})", track.net),
                         item_b: format!("pad({})", pad.name),
                     },
-                    location: cp.midpoint(),
+                    location: loc,
                     message: format!(
                         "track#{ti}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
                         track.net,
@@ -1493,37 +1542,33 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             continue;
         }
         for pad in &board.pads {
-            let mut check_pad_drill_overlap = |pad_drill: Nm| {
-                let center_dist = via.position.distance_nm(pad.position);
-                let min_drill_sep = via.drill.half_f64() + pad_drill.half_f64();
-                if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
-                    let loc = Point::nm(
-                        via.position.x.0.midpoint(pad.position.x.0),
-                        via.position.y.0.midpoint(pad.position.y.0),
-                    );
-                    violations.push(DrcViolation {
-                        severity: Severity::Error,
-                        kind: ViolationKind::DrillOverlap {
-                            item_a: format!("via#{vi}({})", via.net),
-                            item_b: format!("pad({})", pad.name),
-                            actual_nm: center_dist.round() as i64,
-                            required_nm: min_drill_sep.round() as i64,
-                        },
-                        location: loc,
-                        message: format!(
-                            "via#{vi}({}) / pad {} drills overlap ({:.3}mm < {:.3}mm)",
-                            via.net,
-                            pad.name,
-                            center_dist / 1e6,
-                            min_drill_sep / 1e6
-                        ),
-                    });
-                }
-            };
-
             if pad.net == Some(via.net) {
                 if let Some(pad_drill) = pad.drill {
-                    check_pad_drill_overlap(pad_drill);
+                    let center_dist = via.position.distance_nm(pad.position);
+                    let min_drill_sep = via.drill.half_f64() + pad_drill.half_f64();
+                    if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
+                        let loc = Point::nm(
+                            via.position.x.0.midpoint(pad.position.x.0),
+                            via.position.y.0.midpoint(pad.position.y.0),
+                        );
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::DrillOverlap {
+                                item_a: format!("via#{vi}({})", via.net),
+                                item_b: format!("pad({})", pad.name),
+                                actual_nm: center_dist.round() as i64,
+                                required_nm: min_drill_sep.round() as i64,
+                            },
+                            location: loc,
+                            message: format!(
+                                "via#{vi}({}) / pad {} drills overlap ({:.3}mm < {:.3}mm)",
+                                via.net,
+                                pad.name,
+                                center_dist / 1e6,
+                                min_drill_sep / 1e6
+                            ),
+                        });
+                    }
                 } else if !board.rules.allow_via_in_pad
                     && let Some(&shared_layer) = valid_layers
                         .iter()
@@ -1532,7 +1577,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                     let cp = point_to_pad_closest_nm(via.position, pad);
                     if cp.distance_nm + CLEARANCE_EPS_NM < via.diameter.half_f64() {
                         violations.push(DrcViolation {
-                severity: Severity::Error,
+                            severity: Severity::Error,
                             kind: ViolationKind::ViaInPad {
                                 layer: shared_layer,
                                 pad: pad.name.clone(),
@@ -1548,36 +1593,60 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                 }
                 continue;
             }
-            if let Some(&shared_layer) = valid_layers
+            let via_r = via.diameter.half_f64();
+            let req = board.effective_clearance(Some(via.net), pad.net).0 as f64;
+            let (report_layer, actual, loc) = if let Some(&shared_layer) = valid_layers
                 .iter()
                 .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
             {
-                let req = board.effective_clearance(Some(via.net), pad.net).0 as f64;
                 let cp = point_to_pad_closest_nm(via.position, pad);
-                let actual = cp.distance_nm - via.diameter.half_f64();
-                if actual + CLEARANCE_EPS_NM < req {
-                    violations.push(DrcViolation {
-                        severity: Severity::Error,
-                        kind: ViolationKind::Clearance {
-                            actual_nm: actual.round() as i64,
-                            required_nm: req.round() as i64,
-                            layer: shared_layer,
-                            item_a: format!("via#{vi}({})", via.net),
-                            item_b: format!("pad({})", pad.name),
-                        },
-                        location: cp.midpoint(),
-                        message: format!(
-                            "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
-                            via.net,
-                            pad.name,
-                            actual / 1e6,
-                            req / 1e6,
-                            shared_layer
-                        ),
-                    });
+                let mut best_actual = cp.distance_nm - via_r;
+                let mut best_loc = cp.midpoint();
+                if let Some(pad_drill) = pad.drill {
+                    let drill_edge =
+                        (via.position.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0);
+                    if drill_edge < cp.distance_nm {
+                        best_actual = drill_edge - via_r;
+                        best_loc = Point::nm(
+                            via.position.x.0.midpoint(pad.position.x.0),
+                            via.position.y.0.midpoint(pad.position.y.0),
+                        );
+                    }
                 }
-            } else if let Some(pad_drill) = pad.drill {
-                check_pad_drill_overlap(pad_drill);
+                (shared_layer, best_actual, best_loc)
+            } else if let Some(pad_drill) = pad.drill
+                && let Some(&via_layer) = valid_layers.iter().find(|&&l| via.spans_layer(l))
+            {
+                let center_dist = via.position.distance_nm(pad.position);
+                let actual = center_dist - via_r - pad_drill.half_f64();
+                let loc = Point::nm(
+                    via.position.x.0.midpoint(pad.position.x.0),
+                    via.position.y.0.midpoint(pad.position.y.0),
+                );
+                (via_layer, actual, loc)
+            } else {
+                continue;
+            };
+            if actual + CLEARANCE_EPS_NM < req {
+                violations.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::Clearance {
+                        actual_nm: actual.round() as i64,
+                        required_nm: req.round() as i64,
+                        layer: report_layer,
+                        item_a: format!("via#{vi}({})", via.net),
+                        item_b: format!("pad({})", pad.name),
+                    },
+                    location: loc,
+                    message: format!(
+                        "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                        via.net,
+                        pad.name,
+                        actual / 1e6,
+                        req / 1e6,
+                        report_layer
+                    ),
+                });
             }
         }
 
@@ -1768,15 +1837,33 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
     for &(zi, pi, znet, zlayer, zclr, zpoly) in &valid_zone_polys {
         let label = format!("zone#{zi}[{pi}]({znet})");
         for pad in &board.pads {
-            if pad.net == Some(znet) || !pad.layers.contains(zlayer) {
+            if pad.net == Some(znet) {
                 continue;
             }
+            let (actual, loc) = if pad.layers.contains(zlayer) {
+                let cp = pad_to_polygon_closest_nm(pad, zpoly);
+                let mut best_actual = cp.distance_nm;
+                let mut best_loc = cp.midpoint();
+                if let Some(drill) = pad.drill {
+                    let drill_r = drill.half_f64();
+                    let dcp = point_to_polygon_closest_nm(pad.position, zpoly);
+                    let drill_edge = (dcp.distance_nm - drill_r).max(0.0);
+                    if drill_edge < cp.distance_nm {
+                        best_actual = dcp.distance_nm - drill_r;
+                        best_loc = dcp.midpoint();
+                    }
+                }
+                (best_actual, best_loc)
+            } else if let Some(drill) = pad.drill {
+                let dcp = point_to_polygon_closest_nm(pad.position, zpoly);
+                (dcp.distance_nm - drill.half_f64(), dcp.midpoint())
+            } else {
+                continue;
+            };
             let req = board
                 .effective_clearance(Some(znet), pad.net)
                 .max(zclr.unwrap_or(Nm::ZERO))
                 .0 as f64;
-            let cp = pad_to_polygon_closest_nm(pad, zpoly);
-            let actual = cp.distance_nm;
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
                     severity: Severity::Error,
@@ -1787,7 +1874,7 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                         item_a: label.clone(),
                         item_b: format!("pad({})", pad.name),
                     },
-                    location: cp.midpoint(),
+                    location: loc,
                     message: format!(
                         "{label} / pad {} clearance {:.3}mm < {:.3}mm on {}",
                         pad.name,
@@ -2767,13 +2854,26 @@ fn oracle_parity_on_rotated_pads_and_multilayer_tht_npth() {
     let actual = check_drc(&board, &sol);
     let expected = brute_force_check_drc(&board, &sol);
     assert_eq!(actual, expected);
+    // Same-net Via 0 <-> THT_PARTIAL emits DrillOverlap; foreign Via 1 <-> NPTH emits Clearance.
     assert_eq!(
         actual
             .violations
             .iter()
             .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
             .count(),
-        2
+        1
+    );
+    assert_eq!(
+        actual
+            .violations
+            .iter()
+            .filter(|v| matches!(
+                &v.kind,
+                ViolationKind::Clearance { item_a, item_b, .. }
+                    if item_a == "via#1(N2)" && item_b == "pad(NPTH)"
+            ))
+            .count(),
+        1
     );
 }
 
@@ -5665,4 +5765,772 @@ fn route_metrics_width_fidelity_no_wide_nets_full_width_and_mixed_neckdown() {
         rep_mixed, oracle_mixed,
         "indexed DRC must match brute-force oracle 1:1"
     );
+}
+
+#[test]
+fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with_oracle_parity() {
+    let mut b = Board::builder("unflashed_barrel_drc", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+        .layers(4)
+        .rules(pcb_core::DesignRules {
+            trace_width: Nm::from_um(250),
+            clearance: Nm::from_um(200),
+            via_diameter: Nm::from_um(600),
+            via_drill: Nm::from_um(300),
+            allow_blind_buried_vias: true,
+            ..Default::default()
+        });
+    let n1 = b.add_net("N1");
+    let n2 = b.add_net("N2");
+
+    // Partial-layer THT pad on N2: flashed on L0 & L3 only, shape Circle(1.4 mm, r=0.7 mm),
+    // drill 0.8 mm (r=0.4 mm).
+    b.add_pad(
+        "F_THT",
+        Point::mm(10.0, 10.0),
+        pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(1.4),
+        },
+        0,
+        LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        Some(n2),
+        Some(Nm::from_mm(0.8)),
+    );
+    // Flashed THT pad on N2 where drill (0.8 mm, r=0.4 mm) > shape (Circle 0.6 mm, r=0.3 mm).
+    b.add_pad(
+        "DRILL_GT",
+        Point::mm(20.0, 10.0),
+        pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(0.6),
+        },
+        0,
+        LayerSet::All,
+        Some(n2),
+        Some(Nm::from_mm(0.8)),
+    );
+    // Unconnected flashed NPTH (shape == drill == 1.0 mm) to distinguish `<` vs `<=` tie-breaking.
+    b.add_pad(
+        "NPTH_EQ",
+        Point::mm(26.0, 10.0),
+        pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        0,
+        LayerSet::All,
+        None,
+        Some(Nm::from_mm(1.0)),
+    );
+    let board = b.build();
+
+    // 1. Foreign track on unflashed L1:
+    //    - Passing through F_THT center -> Clearance violation (actual = -0.525 mm)
+    //    - Just inside barrel clearance (y = 10 + 0.4 + 0.125 + 0.2 - 0.005 = 10.720 mm) -> Violation
+    //    - At exact barrel clearance (y = 10.725 mm, inside outer shape clearance 11.025 mm!) -> Clean!
+    //    - Flashed L0 track against DRILL_GT at y = 10.65 mm: outside shape clearance (0.3+0.125+0.2=0.625)
+    //      yet inside drill clearance (0.4+0.125+0.2=0.725) -> Violation!
+    //    - Flashed L0 track against NPTH_EQ at y = 10.75 mm -> Violation (shape == drill)
+    let sol_tracks = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: n1,
+                layer: LayerId(1),
+                start: Point::mm(6.0, 10.0),
+                end: Point::mm(14.0, 10.0),
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: n1,
+                layer: LayerId(1),
+                start: Point::mm(6.0, 10.720),
+                end: Point::mm(14.0, 10.720),
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: n1,
+                layer: LayerId(1),
+                start: Point::mm(6.0, 10.725),
+                end: Point::mm(14.0, 10.725),
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(17.0, 10.650),
+                end: Point::mm(23.0, 10.650),
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(24.0, 10.750),
+                end: Point::mm(28.0, 10.750),
+                width: Nm::from_um(250),
+            },
+        ],
+        vias: vec![],
+        zones: vec![],
+    };
+    let rep_tracks = check_drc(&board, &sol_tracks);
+    assert_eq!(rep_tracks, brute_force_check_drc(&board, &sol_tracks));
+    let track_clr_items: Vec<_> = rep_tracks
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::Clearance {
+                item_a,
+                item_b,
+                layer,
+                actual_nm,
+                ..
+            } => Some((item_a.as_str(), item_b.as_str(), *layer, *actual_nm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        track_clr_items,
+        vec![
+            ("track#0(N1)", "pad(F_THT)", LayerId(1), -525_000),
+            ("track#1(N1)", "pad(F_THT)", LayerId(1), 195_000),
+            ("track#3(N1)", "pad(DRILL_GT)", LayerId(0), 125_000),
+            ("track#4(N1)", "pad(NPTH_EQ)", LayerId(0), 125_000),
+        ]
+    );
+    // Verify NPTH_EQ tie-break preserves pad-edge midpoint (y = 10.625 mm, not center-midpoint 10.375 mm).
+    let npth_loc = rep_tracks
+        .violations
+        .iter()
+        .find(|v| matches!(&v.kind, ViolationKind::Clearance { item_b, .. } if item_b == "pad(NPTH_EQ)"))
+        .unwrap()
+        .location;
+    assert_eq!(npth_loc, Point::mm(26.0, 10.625));
+
+    // 2. Foreign Filled Copper Zones:
+    //    - Zone 0 on unflashed L1 stopping at x = 10.595 mm (0.4 + 0.2 - 0.005) -> Violation against F_THT barrel
+    //    - Zone 1 on unflashed L1 starting at x = 10.600 mm (inside outer shape clr 10.900 mm!) -> Clean!
+    //    - Zone 2 on flashed L0 near DRILL_GT stopping at x = 20.550 mm (outside shape clr 20.500, inside drill clr 20.600) -> Violation!
+    //    - Zone 3 on flashed L0 near NPTH_EQ stopping at x = 26.650 mm (dist 0.15 < 0.20) -> Violation (shape == drill)!
+    let sol_zones = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![
+            FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    10.595, 8.0, 13.0, 12.0,
+                )))],
+            },
+            FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    10.600, 13.0, 13.0, 15.0,
+                )))],
+            },
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    20.550, 8.0, 23.0, 12.0,
+                )))],
+            },
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    26.650, 8.0, 29.0, 12.0,
+                )))],
+            },
+        ],
+    };
+    let rep_zones = check_drc(&board, &sol_zones);
+    assert_eq!(rep_zones, brute_force_check_drc(&board, &sol_zones));
+    let zone_clr_items: Vec<_> = rep_zones
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::Clearance {
+                item_a,
+                item_b,
+                layer,
+                actual_nm,
+                ..
+            } => Some((item_a.as_str(), item_b.as_str(), *layer, *actual_nm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        zone_clr_items,
+        vec![
+            ("zone#0[0](N1)", "pad(F_THT)", LayerId(1), 195_000),
+            ("zone#2[0](N1)", "pad(DRILL_GT)", LayerId(0), 150_000),
+            ("zone#3[0](N1)", "pad(NPTH_EQ)", LayerId(0), 150_000),
+        ]
+    );
+    // Clean check for an unflashed L1 zone right at exact barrel clearance x = 10.600 mm:
+    let sol_zone_clean = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![FilledZone {
+            net: n1,
+            layer: LayerId(1),
+            kind: pcb_core::FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                10.600, 8.0, 13.0, 12.0,
+            )))],
+        }],
+    };
+    let rep_zone_clean = check_drc(&board, &sol_zone_clean);
+    assert_eq!(
+        rep_zone_clean,
+        brute_force_check_drc(&board, &sol_zone_clean)
+    );
+    assert!(
+        !rep_zone_clean
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::Clearance { .. })),
+        "exact barrel clearance 0.600 mm on unflashed L1 must pass: {:?}",
+        rep_zone_clean.violations
+    );
+
+    // 3. Foreign Blind/Buried Via outside drill overlap (> 0.55 mm) yet inside copper-to-barrel
+    //    clearance (< 0.90 mm) -> Clearance on L1, zero DrillOverlap!
+    //    And at exact 0.90 mm -> clean!
+    //    Plus foreign via on flashed L0 against DRILL_GT at x = 20.85 mm (outside shape clr 0.80,
+    //    inside drill clr 0.90) -> Clearance on L0!
+    //    Plus foreign via on flashed L0 against NPTH_EQ at x = 26.90 mm (dist = 0.90, shape == drill,
+    //    actual = 0.90 - 0.50 - 0.30 = 0.10 < 0.20) -> Clearance on L0 with pad-edge midpoint!
+    let sol_vias = RoutingSolution {
+        tracks: vec![],
+        vias: vec![
+            Via {
+                net: n1,
+                position: Point::mm(10.70, 10.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(1),
+                end_layer: LayerId(2),
+            },
+            Via {
+                net: n1,
+                position: Point::mm(10.0, 10.90),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(1),
+                end_layer: LayerId(2),
+            },
+            Via {
+                net: n1,
+                position: Point::mm(20.85, 10.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+            Via {
+                net: n1,
+                position: Point::mm(26.90, 10.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+            },
+        ],
+        zones: vec![],
+    };
+    let rep_vias = check_drc(&board, &sol_vias);
+    assert_eq!(rep_vias, brute_force_check_drc(&board, &sol_vias));
+    assert_eq!(
+        rep_vias
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
+            .count(),
+        0,
+        "foreign Via <-> Pad must emit zero DrillOverlap"
+    );
+    let via_clr_items: Vec<_> = rep_vias
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::Clearance {
+                item_a,
+                item_b,
+                layer,
+                actual_nm,
+                ..
+            } => Some((item_a.as_str(), item_b.as_str(), *layer, *actual_nm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        via_clr_items,
+        vec![
+            ("via#0(N1)", "pad(F_THT)", LayerId(1), 0),
+            ("via#2(N1)", "pad(DRILL_GT)", LayerId(0), 150_000),
+            ("via#3(N1)", "pad(NPTH_EQ)", LayerId(0), 100_000),
+        ]
+    );
+    let via_npth_loc = rep_vias
+        .violations
+        .iter()
+        .find(|v| matches!(&v.kind, ViolationKind::Clearance { item_b, .. } if item_b == "pad(NPTH_EQ)"))
+        .unwrap()
+        .location;
+    assert_eq!(via_npth_loc, Point::mm(26.70, 10.0));
+
+    // 4. Exact 1 nm CLEARANCE_EPS_NM boundary for same-net Via <-> THT DrillOverlap (550_000 nm)
+    //    and foreign Via <-> unflashed THT Clearance (900_000 nm):
+    //    - 1 nm short (actual + 1.0 == required) -> PASS
+    //    - 2 nm short (actual + 1.0 < required)  -> FAIL
+    let sol_via_eps = RoutingSolution {
+        tracks: vec![],
+        vias: vec![
+            // Same-net N2 vs F_THT (r_drill=400_000, via_drill_r=150_000 => min_sep=550_000):
+            Via {
+                net: n2,
+                position: Point::nm(10_000_000 + 549_999, 10_000_000),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(1),
+                end_layer: LayerId(2),
+            },
+            Via {
+                net: n2,
+                position: Point::nm(10_000_000 - 549_998, 10_000_000),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(1),
+                end_layer: LayerId(2),
+            },
+            // Foreign N1 vs F_THT on unflashed L1..=L2 (400_000 + 300_000 + 200_000 = 900_000):
+            Via {
+                net: n1,
+                position: Point::nm(10_000_000, 10_000_000 + 899_999),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(1),
+                end_layer: LayerId(2),
+            },
+            Via {
+                net: n1,
+                position: Point::nm(10_000_000, 10_000_000 - 899_998),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId(1),
+                end_layer: LayerId(2),
+            },
+        ],
+        zones: vec![],
+    };
+    let rep_via_eps = check_drc(&board, &sol_via_eps);
+    assert_eq!(rep_via_eps, brute_force_check_drc(&board, &sol_via_eps));
+    let drill_vias: Vec<_> = rep_via_eps
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::DrillOverlap { item_a, item_b, .. } => {
+                Some((item_a.as_str(), item_b.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drill_vias, vec![("via#1(N2)", "pad(F_THT)")]);
+    let foreign_via_pad_clrs: Vec<_> = rep_via_eps
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::Clearance { item_a, item_b, .. } if item_b == "pad(F_THT)" => {
+                Some(item_a.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(foreign_via_pad_clrs, vec!["via#3(N1)"]);
+
+    // 5. Flashed DRILL_GT zone where BOTH shape (d=150um < 200um) AND drill (d=50um < 150um)
+    //    are within req, verifying drill_edge < shape_d picks actual_nm = 50_000 (not 150_000).
+    let sol_zone_both = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![FilledZone {
+            net: n1,
+            layer: LayerId(0),
+            kind: pcb_core::FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                20.450, 8.0, 23.0, 12.0,
+            )))],
+        }],
+    };
+    let rep_zone_both = check_drc(&board, &sol_zone_both);
+    assert_eq!(rep_zone_both, brute_force_check_drc(&board, &sol_zone_both));
+    let both_actuals: Vec<_> = rep_zone_both
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::Clearance {
+                item_b, actual_nm, ..
+            } if item_b == "pad(DRILL_GT)" => Some(*actual_nm),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(both_actuals, vec![50_000]);
+
+    // 6. Zero-clearance (`req == 0`) zone penetrating both unflashed F_THT barrel and flashed
+    //    DRILL_GT barrel (outside shape r=0.3mm yet inside drill r=0.4mm at x=20.35mm).
+    let mut b_zero = board.clone();
+    b_zero.rules.clearance = Nm::ZERO;
+    b_zero.rules.min_clearance = Some(Nm::ZERO);
+    let sol_zone_zero = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: vec![
+            FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    10.350, 8.0, 13.0, 12.0,
+                )))],
+            },
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    20.350, 8.0, 23.0, 12.0,
+                )))],
+            },
+        ],
+    };
+    let rep_zone_zero = check_drc(&b_zero, &sol_zone_zero);
+    assert_eq!(
+        rep_zone_zero,
+        brute_force_check_drc(&b_zero, &sol_zone_zero)
+    );
+    let zero_clr_items: Vec<_> = rep_zone_zero
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::Clearance {
+                item_a,
+                item_b,
+                actual_nm,
+                ..
+            } => Some((item_a.as_str(), item_b.as_str(), *actual_nm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        zero_clr_items,
+        vec![
+            ("zone#0[0](N1)", "pad(F_THT)", -50_000),
+            ("zone#1[0](N1)", "pad(DRILL_GT)", -50_000),
+        ]
+    );
+}
+
+#[test]
+fn via_invalid_end_layer_reports_end_layer_and_indexed_board_margin_parity() {
+    let mut b = Board::builder("via_end_and_margin", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    b = b.outline_polygon(Polygon::new(vec![
+        Point::mm(0.0, 0.0),
+        Point::mm(20.0, 0.0),
+        Point::mm(20.0, 14.0),
+        Point::mm(14.0, 20.0),
+        Point::mm(0.0, 20.0),
+    ]));
+    b.add_cutout(Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 12.0)));
+    let n1 = b.add_net("N1");
+    b.add_smd_circle_pad(
+        "P1",
+        Point::mm(3.0, 3.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    b.add_smd_circle_pad(
+        "P2",
+        Point::mm(3.0, 17.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    let board = b.build();
+
+    let sol = RoutingSolution {
+        tracks: vec![
+            // Too close to interior cutout at x = 8.0 mm
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(7.7, 9.0),
+                end: Point::mm(7.7, 11.0),
+                width: board.rules.trace_width,
+            },
+            // Too close to chamfered outer outline
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(17.0, 17.0),
+                end: Point::mm(18.0, 16.0),
+                width: board.rules.trace_width,
+            },
+        ],
+        vias: vec![
+            // Valid start_layer, invalid end_layer -> must report LayerId(99)!
+            Via {
+                net: n1,
+                position: Point::mm(4.0, 10.0),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: LayerId::TOP,
+                end_layer: LayerId(99),
+            },
+            // Invalid start_layer, valid end_layer -> must report LayerId(88)!
+            Via {
+                net: n1,
+                position: Point::mm(5.0, 10.0),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: LayerId(88),
+                end_layer: LayerId::BOTTOM,
+            },
+            // Valid via violating cutout board edge margin
+            Via {
+                net: n1,
+                position: Point::mm(7.5, 10.0),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+            },
+        ],
+        zones: vec![FilledZone {
+            net: n1,
+            layer: LayerId::BOTTOM,
+            kind: pcb_core::FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                1.0, 1.0, 7.8, 19.0,
+            )))],
+        }],
+    };
+    let actual = check_drc(&board, &sol);
+    let expected = brute_force_check_drc(&board, &sol);
+    assert_eq!(actual, expected);
+
+    let invalid_layers: Vec<_> = actual
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::InvalidLayer { layer, item } => Some((item.as_str(), *layer)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        invalid_layers,
+        vec![("via#0(N1)", LayerId(99)), ("via#1(N1)", LayerId(88)),]
+    );
+    assert!(
+        actual
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::BoardEdge { .. }))
+            .count()
+            >= 4
+    );
+
+    // Verify shared outline_indexed / cutout_indexed are built when ONLY tracks, ONLY vias, or
+    // ONLY zones are present in the solution (exact parity with unindexed brute-force oracle).
+    let sol_tracks_only = RoutingSolution {
+        tracks: sol.tracks.clone(),
+        vias: vec![],
+        zones: vec![],
+    };
+    assert_eq!(
+        check_drc(&board, &sol_tracks_only),
+        brute_force_check_drc(&board, &sol_tracks_only)
+    );
+    let sol_vias_only = RoutingSolution {
+        tracks: vec![],
+        vias: sol.vias.clone(),
+        zones: vec![],
+    };
+    assert_eq!(
+        check_drc(&board, &sol_vias_only),
+        brute_force_check_drc(&board, &sol_vias_only)
+    );
+    let sol_zones_only = RoutingSolution {
+        tracks: vec![],
+        vias: vec![],
+        zones: sol.zones.clone(),
+    };
+    assert_eq!(
+        check_drc(&board, &sol_zones_only),
+        brute_force_check_drc(&board, &sol_zones_only)
+    );
+}
+
+#[test]
+fn seed_build_net_components_matches_drc_connectivity_for_unflashed_tht() {
+    let mut b = Board::builder("seed_drc_tht_parity", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .layers(4)
+        .rules(pcb_core::DesignRules {
+            allow_blind_buried_vias: true,
+            ..Default::default()
+        });
+    let n1 = b.add_net("N1");
+    b.add_pad(
+        "THT1",
+        Point::mm(8.0, 10.0),
+        pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(1.6),
+        },
+        0,
+        LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        Some(n1),
+        Some(Nm::from_mm(0.6)),
+    );
+    b.add_smd_circle_pad(
+        "S2",
+        Point::mm(15.0, 10.0),
+        Nm::from_mm(0.8),
+        LayerId(1),
+        Some(n1),
+    );
+    let board = b.build();
+    let pads: Vec<&pcb_core::Pad> = board.pads_on_net(n1).collect();
+
+    // Case A: Buried via on L1..=L2 touching THT1's outer ring + track to S2 -> disconnected in BOTH!
+    let buried_via = Via {
+        net: n1,
+        position: Point::mm(8.5, 10.0),
+        diameter: Nm::from_mm(0.6),
+        drill: Nm::from_mm(0.3),
+        start_layer: LayerId(1),
+        end_layer: LayerId(2),
+    };
+    let track = Track {
+        net: n1,
+        layer: LayerId(1),
+        start: Point::mm(8.5, 10.0),
+        end: Point::mm(15.0, 10.0),
+        width: Nm::from_mm(0.25),
+    };
+    let seed_comps_a = pcb_core::build_net_components(
+        &board,
+        n1,
+        &pads,
+        &[pcb_core::IndexedTrack {
+            track: track.clone(),
+            layer_idx: 1,
+        }],
+        &[pcb_core::IndexedVia {
+            via: buried_via.clone(),
+            lo: 1,
+            hi: 2,
+        }],
+        &[],
+        &[],
+        &[],
+    );
+    let drc_conn_a = pcb_drc::connectivity::check_connectivity(
+        &board,
+        &RoutingSolution {
+            tracks: vec![track],
+            vias: vec![buried_via],
+            zones: vec![],
+        },
+    );
+    assert_eq!(seed_comps_a.len(), 2);
+    assert_eq!(drc_conn_a[0].component_count, 2);
+
+    // Case B: Inner-layer L1 pour with hole around drill (half-side 0.5 mm: overlaps shape r=0.8 mm
+    // but misses drill r=0.3 mm) -> disconnected in BOTH!
+    let fp_miss = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(4.0, 6.0, 17.0, 14.0)),
+        vec![Polygon::from_rect(Rect::from_mm(7.5, 9.5, 8.5, 10.5))],
+    );
+    let seed_comps_b = pcb_core::build_net_components(
+        &board,
+        n1,
+        &pads,
+        &[],
+        &[],
+        &[pcb_core::IndexedPlaneTrunk {
+            trunk: pcb_core::PlaneTrunk {
+                net: n1,
+                layer: LayerId(1),
+                polygons: vec![fp_miss.clone()],
+            },
+            layer_idx: 1,
+        }],
+        &[],
+        &[],
+    );
+    let drc_conn_b = pcb_drc::connectivity::check_connectivity(
+        &board,
+        &RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![fp_miss],
+            }],
+        },
+    );
+    assert_eq!(seed_comps_b.len(), 2);
+    assert_eq!(drc_conn_b[0].component_count, 2);
+
+    // Case C: Inner-layer L1 solid-flooded pour covering THT1's barrel and S2 -> connected in BOTH!
+    let fp_hit = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(4.0, 6.0, 17.0, 14.0)));
+    let seed_comps_c = pcb_core::build_net_components(
+        &board,
+        n1,
+        &pads,
+        &[],
+        &[],
+        &[pcb_core::IndexedPlaneTrunk {
+            trunk: pcb_core::PlaneTrunk {
+                net: n1,
+                layer: LayerId(1),
+                polygons: vec![fp_hit.clone()],
+            },
+            layer_idx: 1,
+        }],
+        &[],
+        &[],
+    );
+    let drc_conn_c = pcb_drc::connectivity::check_connectivity(
+        &board,
+        &RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![FilledZone {
+                net: n1,
+                layer: LayerId(1),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![fp_hit],
+            }],
+        },
+    );
+    assert_eq!(seed_comps_c.len(), 1);
+    assert_eq!(drc_conn_c[0].component_count, 1);
 }
