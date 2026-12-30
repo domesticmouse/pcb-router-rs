@@ -26,8 +26,8 @@ use crate::emi::{EmiStitchOutcome, run_emi_stitching_tagged};
 use crate::fanout::run_plane_fanout;
 use crate::filler::PourContext;
 use crate::recovery::{
-    RecoveryStats, missing_pad_connections, recover_tier1_dogbone, recover_tier2_pour_aware,
-    recover_tier3_bounded_ripup,
+    RecoveryContext, RecoveryState, RecoveryStats, missing_pad_connections, recover_tier1_dogbone,
+    recover_tier2_pour_aware, recover_tier3_bounded_ripup,
 };
 use crate::stitch::stitch_net_pours;
 
@@ -397,16 +397,17 @@ impl<R: SeededRouter> PourPipeline<R> {
             } else {
                 None
             };
-            let mut missing = recover_tier1_dogbone(
-                board,
-                net_id,
-                &state.result,
-                &ctx.legality,
-                &mut tracks,
-                &mut vias,
-                &self.config,
-                &mut rec_stats,
-            );
+            let mut missing = {
+                let rcx = RecoveryContext::new(board, &ctx, &self.config, observer.as_deref());
+                recover_tier1_dogbone(
+                    &rcx,
+                    net_id,
+                    &state.result,
+                    &mut tracks,
+                    &mut vias,
+                    &mut rec_stats,
+                )
+            };
             if rec_stats.modified {
                 if let Some(before) = before_t1 {
                     emit_event(
@@ -450,19 +451,22 @@ impl<R: SeededRouter> PourPipeline<R> {
                 } else {
                     None
                 };
-                recover_tier2_pour_aware(
-                    &self.inner,
-                    board,
-                    net_id,
-                    &ctx,
-                    &mut state,
-                    &mut tracks,
-                    &mut vias,
-                    &higher_priority_nets,
-                    &self.config,
-                    &mut rec_stats,
-                    observer.as_deref(),
-                )?;
+                {
+                    let rcx = RecoveryContext::new(board, &ctx, &self.config, observer.as_deref());
+                    let mut rstate = RecoveryState {
+                        state: &mut state,
+                        tracks: &mut tracks,
+                        vias: &mut vias,
+                        stats: &mut rec_stats,
+                    };
+                    recover_tier2_pour_aware(
+                        &self.inner,
+                        &rcx,
+                        &mut rstate,
+                        net_id,
+                        &higher_priority_nets,
+                    )?;
+                }
                 if rec_stats.modified {
                     if let Some(before) = before_t2 {
                         emit_event(
@@ -492,21 +496,24 @@ impl<R: SeededRouter> PourPipeline<R> {
                 } else {
                     None
                 };
-                recover_tier3_bounded_ripup(
-                    &self.inner,
-                    board,
-                    net_id,
-                    &ctx,
-                    &mut state,
-                    &mut tracks,
-                    &mut vias,
-                    &locked_fanout_tracks,
-                    &locked_immutable_vias,
-                    &higher_priority_nets,
-                    &self.config,
-                    &mut rec_stats,
-                    observer.as_deref(),
-                )?;
+                {
+                    let rcx = RecoveryContext::new(board, &ctx, &self.config, observer.as_deref());
+                    let mut rstate = RecoveryState {
+                        state: &mut state,
+                        tracks: &mut tracks,
+                        vias: &mut vias,
+                        stats: &mut rec_stats,
+                    };
+                    recover_tier3_bounded_ripup(
+                        &self.inner,
+                        &rcx,
+                        &mut rstate,
+                        net_id,
+                        &locked_fanout_tracks,
+                        &locked_immutable_vias,
+                        &higher_priority_nets,
+                    )?;
+                }
                 if rec_stats.modified
                     && let Some(before) = before_t3
                 {
