@@ -13,7 +13,7 @@ members = [
     "crates/pcb-bench",
     "crates/pcb-microbench",
 ]
-exclude = ["crates/pcb-ui", "crates/pcb-ui-egui", "crates/pcb-wasm"]
+exclude = ["crates/pcb-ui", "crates/pcb-wasm"]
 
 [workspace.package]
 version = "0.1.0"

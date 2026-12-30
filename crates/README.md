@@ -2,7 +2,7 @@
 
 ## Overview
 
-Workspace crates for `pcb-router-rs`, organized into the core domain model, in-memory routing timeline, independent DRC verifier, KiCad I/O importer, SVG visualizer, copper-pour engine, grid and shape-based routing engines, TDD test harness, static evidence site generator, isolated Criterion microbenchmarks, and the excluded platform crates (`pcb-ui`, `pcb-ui-egui`, and `pcb-wasm`).
+Workspace crates for `pcb-router-rs`, organized into the core domain model, in-memory routing timeline, independent DRC verifier, KiCad I/O importer, SVG visualizer, copper-pour engine, grid and shape-based routing engines, TDD test harness, static evidence site generator, isolated Criterion microbenchmarks, and the excluded platform crates (`pcb-ui` and `pcb-wasm`).
 
 ## Subdirectories & Boundaries
 
@@ -18,5 +18,4 @@ Workspace crates for `pcb-router-rs`, organized into the core domain model, in-m
 - `pcb-bench`: [./pcb-bench/README.md](./pcb-bench/README.md) - Static evidence site generator CLI emitting `metrics.json`, Askama-rendered `index.html`, `.nojekyll`, and SVG comparisons for GitHub Pages.
 - `pcb-microbench`: [./pcb-microbench/README.md](./pcb-microbench/README.md) - Non-publishable crate hosting isolated Tier 3 Criterion microbenchmarks for DRC, grid routing, shape routing/kernels, copper pours, and spatial queries.
 - `pcb-ui` (excluded from workspace): [./pcb-ui/README.md](./pcb-ui/README.md) - Interactive GPUI-Kit macOS desktop PCB viewer and live scrubbable routing timeline (`cargo run --release --manifest-path crates/pcb-ui/Cargo.toml`).
-- `pcb-ui-egui` (excluded from workspace): [./pcb-ui-egui/README.md](./pcb-ui-egui/README.md) - Stock `eframe`/`egui` comparison macOS desktop PCB viewer and live scrubbable routing timeline (`cargo run --release --manifest-path crates/pcb-ui-egui/Cargo.toml`).
 - `pcb-wasm` (excluded from workspace): [./pcb-wasm/README.md](./pcb-wasm/README.md) - WebAssembly (`wasm-bindgen`) Web Worker bridge providing KiCad board parsing, `earcutr` polygon triangulation, `serde`-free WebGL2 SDF/mesh binary encoding, and throttled live routing sessions for `web/`.
