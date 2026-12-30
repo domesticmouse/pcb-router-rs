@@ -40,6 +40,12 @@ export interface MultiLayerInstanceRange {
   readonly count: number;
 }
 
+export interface PadDrillRanges {
+  readonly all: InstanceRange;
+  readonly byLayer: readonly LayerInstanceRange[];
+  readonly multiLayer: readonly MultiLayerInstanceRange[];
+}
+
 export interface StaticBoardScene {
   readonly boardName: string;
   readonly originNm: readonly [number, number];
@@ -57,7 +63,7 @@ export interface StaticBoardScene {
   readonly smdPadsByLayer: readonly LayerInstanceRange[];
   readonly thtPads: InstanceRange;
   readonly multiLayerPads: readonly MultiLayerInstanceRange[];
-  readonly padDrills: InstanceRange;
+  readonly padDrills: PadDrillRanges;
 }
 
 export interface PourMeshData {

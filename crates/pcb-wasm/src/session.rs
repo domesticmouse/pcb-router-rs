@@ -10,7 +10,7 @@ use pcb_io::{KicadLoadOptions, parse_kicad_pcb_str};
 use pcb_pour::PourPipeline;
 use pcb_router_grid::GridRouter;
 use pcb_router_shape::ShapeRouter;
-use pcb_trace::{EventKind, EventMeta, TimelineStore, format_phase};
+use pcb_trace::{EventKind, EventMeta, TimelineLimits, TimelineStore, format_phase};
 
 use crate::encode::{
     DynamicFrameData, StaticBoardData, encode_dynamic_frame, encode_event_meta_json,
@@ -60,15 +60,17 @@ pub struct FrameWithMeta {
 /// Progress payload pushed from [`ProgressObserver`] to the worker bridge during routing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressUpdate {
-    /// Total number of events recorded so far in the run's timeline.
+    /// Number of retained events in the rolling window (`0..total_events`).
     pub total_events: usize,
+    /// Cumulative number of oldest events compacted into the folded baseline.
+    pub evicted_count: usize,
     /// Human-readable active [`RoutePhase`] name.
     pub active_phase: &'static str,
     /// Elapsed milliseconds since run start.
     pub elapsed_ms: f64,
     /// Metadata for the latest recorded event.
     pub event_meta: EventMeta,
-    /// Serialized `{ totalEvents, activePhase, elapsedMs, eventMeta }` JSON.
+    /// Serialized `{ totalEvents, activePhase, elapsedMs, eventMeta, evictedCount }` JSON.
     pub meta_json: String,
     /// `pour_revision`-diffed dynamic frame for the latest event.
     pub frame: DynamicFrameData,
@@ -77,13 +79,15 @@ pub struct ProgressUpdate {
 /// Final result returned by [`Session::start_run`] once routing completes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunResultData {
-    /// Total number of events recorded in the completed run's timeline.
+    /// Number of retained events in the completed run's rolling window (`0..total_events`).
     pub total_events: usize,
+    /// Cumulative number of oldest events compacted into the folded baseline.
+    pub evicted_count: usize,
     /// Total elapsed milliseconds measured by the worker clock.
     pub elapsed_ms: f64,
     /// Metadata for the final event in the timeline.
     pub event_meta: EventMeta,
-    /// Serialized `{ totalEvents, elapsedMs, eventMeta }` JSON.
+    /// Serialized `{ totalEvents, elapsedMs, eventMeta, evictedCount }` JSON.
     pub meta_json: String,
     /// Final `pour_revision`-diffed dynamic frame.
     pub frame: DynamicFrameData,
@@ -168,15 +172,18 @@ where
             self.last_push_ms = Some(now_ms);
 
             let active_phase = format_phase(meta.phase);
+            let evicted_count = self.store.evicted_count();
             let meta_json = encode_progress_meta_json(
                 self.store.len(),
                 active_phase,
                 now_ms,
                 meta,
                 Some(self.board),
+                evicted_count,
             );
             (self.on_progress)(ProgressUpdate {
                 total_events: self.store.len(),
+                evicted_count,
                 active_phase,
                 elapsed_ms: now_ms,
                 event_meta: meta,
@@ -321,7 +328,7 @@ impl Session {
         };
         let route_mode = RouteMode::parse(mode)?;
 
-        let mut store = TimelineStore::new(board);
+        let mut store = TimelineStore::with_limits(board, TimelineLimits::WASM);
         let last_sent_pour_revision = {
             let mut observer = ProgressObserver::new(
                 board,
@@ -348,6 +355,7 @@ impl Session {
 
         let elapsed_ms = clock_ms();
         let total_events = store.len();
+        let evicted_count = store.evicted_count();
         let final_index = total_events.saturating_sub(1);
         let snapshot = store.frame_at(final_index);
         let final_meta = store
@@ -360,14 +368,20 @@ impl Session {
             self.origin_nm,
             last_sent_pour_revision,
         );
-        let meta_json =
-            encode_run_complete_meta_json(total_events, elapsed_ms, final_meta, Some(board));
+        let meta_json = encode_run_complete_meta_json(
+            total_events,
+            elapsed_ms,
+            final_meta,
+            Some(board),
+            evicted_count,
+        );
 
         self.timeline = Some(store);
         self.active_run_id = run_id;
 
         Ok(RunResultData {
             total_events,
+            evicted_count,
             elapsed_ms,
             event_meta: final_meta,
             meta_json,
@@ -477,7 +491,7 @@ mod tests {
         assert!(scene_no_pro.outline_strokes.count >= 4);
         assert!(!scene_no_pro.smd_pads_by_layer.is_empty());
         assert!(scene_no_pro.tht_pads.count > 0);
-        assert!(scene_no_pro.pad_drills.count > 0);
+        assert!(scene_no_pro.pad_drills.all.count > 0);
         let rules_no_pro = session.board().unwrap().rules;
 
         // 2. With .kicad_pro
@@ -689,10 +703,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(session.active_run_id(), 11);
+        assert_eq!(
+            session.timeline.as_ref().unwrap().limits(),
+            TimelineLimits::WASM
+        );
+        assert_eq!(TimelineLimits::WASM.max_events, 4_096);
         assert!(result.total_events > 0);
         assert!(progress_count > 0);
         assert!(result.meta_json.contains("\"totalEvents\":"));
         assert!(result.meta_json.contains("\"eventMeta\":"));
+        assert!(result.meta_json.contains("\"evictedCount\":"));
 
         // Stale run_id is rejected by get_frame
         assert!(session.get_frame(999, 0, None).is_err());
@@ -789,5 +809,120 @@ mod tests {
         let f_clamped = session.get_frame(42, 999, Some(1)).unwrap();
         assert_eq!(f_clamped.frame.frame_index, 2);
         assert_eq!(f_clamped.frame.pours, PourPayload::Unchanged);
+    }
+
+    #[test]
+    fn wasm_timeline_compaction_preserves_zero_based_window_and_folded_baseline() {
+        let mut builder = Board::builder("wasm_compact", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        builder.add_net("GND");
+        builder.add_net("SIG");
+        let board = builder.build();
+        let gnd = board.nets[0].id;
+        let sig = board.nets[1].id;
+        let origin = (10_000_000, 10_000_000);
+
+        let mut store = TimelineStore::with_limits(&board, TimelineLimits::WASM);
+        let now = Cell::new(0.0_f64);
+        let updates: RefCell<Vec<ProgressUpdate>> = RefCell::new(Vec::new());
+
+        {
+            let mut obs = ProgressObserver::new(
+                &board,
+                origin,
+                &mut store,
+                || now.get(),
+                |u| updates.borrow_mut().push(u),
+            );
+
+            // Seed early copper & pours that will be folded into the baseline upon compaction.
+            assert_eq!(
+                obs.on_event(RouteEvent::NetRouted {
+                    net: gnd,
+                    tracks: vec![Track {
+                        net: gnd,
+                        layer: LayerId::TOP,
+                        start: Point::mm(1.0, 1.0),
+                        end: Point::mm(6.0, 1.0),
+                        width: Nm::from_um(250),
+                    }],
+                    vias: Vec::new(),
+                }),
+                ControlFlow::Continue(())
+            );
+            assert_eq!(
+                obs.on_event(RouteEvent::PoursUpdated {
+                    zones: vec![FilledZone {
+                        net: gnd,
+                        layer: LayerId::BOTTOM,
+                        kind: FilledZoneKind::Pour,
+                        clearance: None,
+                        polygons: vec![FilledPolygon::solid(Polygon::new(vec![
+                            Point::mm(1.0, 1.0),
+                            Point::mm(19.0, 1.0),
+                            Point::mm(19.0, 19.0),
+                            Point::mm(1.0, 19.0),
+                        ]))],
+                    }],
+                }),
+                ControlFlow::Continue(())
+            );
+
+            // Exceed TimelineLimits::WASM (4_096) to force rolling-window compaction.
+            let extra_events = TimelineLimits::WASM.max_events + 50;
+            for i in 0..extra_events {
+                now.set(1_000.0 + i as f64);
+                assert_eq!(
+                    obs.on_event(RouteEvent::NetRouted {
+                        net: sig,
+                        tracks: vec![Track {
+                            net: sig,
+                            layer: LayerId::TOP,
+                            start: Point::mm(2.0, 4.0),
+                            end: Point::mm(8.0, 4.0),
+                            width: Nm::from_um(200),
+                        }],
+                        vias: Vec::new(),
+                    }),
+                    ControlFlow::Continue(())
+                );
+            }
+            // Flush a final PhaseStarted so the last emitted ProgressUpdate reflects the final
+            // post-compaction window state immediately.
+            assert_eq!(
+                obs.on_event(RouteEvent::PhaseStarted {
+                    phase: RoutePhase::PostOpt,
+                }),
+                ControlFlow::Continue(())
+            );
+        }
+
+        assert!(store.evicted_count() > 0);
+        assert!(store.len() <= TimelineLimits::WASM.max_events);
+        let last_update = updates.borrow().last().unwrap().clone();
+        assert_eq!(last_update.evicted_count, store.evicted_count());
+        assert_eq!(last_update.total_events, store.len());
+        assert_eq!(last_update.frame.frame_index as usize, store.len() - 1);
+        assert!(
+            last_update
+                .meta_json
+                .contains(&format!("\"evictedCount\":{}", store.evicted_count()))
+        );
+
+        let session = Session {
+            board: Some(board),
+            reference: None,
+            timeline: Some(store),
+            origin_nm: origin,
+            active_run_id: 99,
+        };
+
+        // Frame 0 in the compacted rolling window still contains folded baseline GND + SIG tracks
+        // and the folded baseline pour revision (1).
+        let f0 = session.get_frame(99, 0, None).unwrap();
+        assert_eq!(f0.frame.frame_index, 0);
+        assert_eq!(f0.frame.pour_revision, 1);
+        assert_eq!(f0.frame.track_ranges.len(), 1);
+        assert_eq!(f0.frame.track_ranges[0].count, 2);
+        assert!(matches!(f0.frame.pours, PourPayload::Updated { .. }));
     }
 }

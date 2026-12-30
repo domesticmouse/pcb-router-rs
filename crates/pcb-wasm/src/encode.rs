@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use pcb_core::{
@@ -77,6 +77,18 @@ pub struct MultiLayerInstanceRange {
     pub count: u32,
 }
 
+/// Per-[`LayerSet`] instance ranges for pad drill holes (`Pad::drill.is_some()` and `drill > 0`),
+/// mirroring copper pad buckets so `webgl2.ts` gates drill visibility identically to `pcb-ui`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PadDrillRanges {
+    /// Drill holes for `LayerSet::All` (**Through-Hole Pads (THT)** / **NPTH**).
+    pub all: InstanceRange,
+    /// Drill holes for `LayerSet::Single(layer)` pads, ordered by stackup layer.
+    pub by_layer: Vec<LayerInstanceRange>,
+    /// Drill holes for `LayerSet::Some(layers)` multi-layer pads.
+    pub multi_layer: Vec<MultiLayerInstanceRange>,
+}
+
 /// Copper stackup layer metadata for the frontend sidebar and renderer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerMeta {
@@ -126,8 +138,8 @@ pub struct StaticBoardData {
     pub tht_pads: InstanceRange,
     /// Per-layer-set instance ranges for `LayerSet::Some` multi-layer pads.
     pub multi_layer_pads: Vec<MultiLayerInstanceRange>,
-    /// Instance range for all pad drill holes (`Pad::drill.is_some()`).
-    pub pad_drills: InstanceRange,
+    /// Per-[`LayerSet`] instance ranges for pad drill holes (`Pad::drill.is_some()` and `drill > 0`).
+    pub pad_drills: PadDrillRanges,
 }
 
 /// Tri-state pour mesh payload in a [`DynamicFrameData`].
@@ -343,7 +355,7 @@ fn encode_poly_or_rect(
 /// Reference **Filled Copper Zones** are intentionally NOT triangulated here so lazy board
 /// re-hydration before a routed run never wastes work.
 pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardData {
-    let layers: Vec<LayerMeta> = board
+    let mut layers: Vec<LayerMeta> = board
         .layers
         .iter()
         .map(|l| LayerMeta {
@@ -353,6 +365,39 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
             color: pcb_core::layer_color(board, l.id),
         })
         .collect();
+
+    let known_layers: BTreeSet<LayerId> = board.layers.iter().map(|l| l.id).collect();
+    let mut extra_layers: BTreeSet<LayerId> = BTreeSet::new();
+    for pad in &board.pads {
+        match &pad.layers {
+            LayerSet::Single(layer) => {
+                if !known_layers.contains(layer) {
+                    extra_layers.insert(*layer);
+                }
+            }
+            LayerSet::Some(ids) => {
+                for &id in ids {
+                    if !known_layers.contains(&id) {
+                        extra_layers.insert(id);
+                    }
+                }
+            }
+            LayerSet::All => {}
+        }
+    }
+    for zone in &board.zones {
+        if !known_layers.contains(&zone.layer) {
+            extra_layers.insert(zone.layer);
+        }
+    }
+    for extra_id in extra_layers {
+        layers.push(LayerMeta {
+            id: extra_id.0,
+            name: format!("Layer {}", extra_id.0),
+            role: "signal",
+            color: pcb_core::layer_color(board, extra_id),
+        });
+    }
 
     let mut poly_vertices = Vec::new();
     let mut poly_indices = Vec::new();
@@ -424,29 +469,47 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
         count: instance_count(&sdf_instances) - keepout_stroke_start,
     };
 
-    // 4. Pads: bucket into SMD (by layer), THT/NPTH (All), multi-layer (Some), and drills.
+    // 4. Pads: bucket into SMD (by layer), THT/NPTH (All), multi-layer (Some), and drills
+    // bucketed by the same LayerSet semantics.
     let mut smd_buckets: BTreeMap<LayerId, Vec<&Pad>> = BTreeMap::new();
     let mut tht_list: Vec<&Pad> = Vec::new();
     let mut multi_buckets: BTreeMap<Vec<u8>, Vec<&Pad>> = BTreeMap::new();
-    let mut drill_list: Vec<(&Pad, i64)> = Vec::new();
+    let mut tht_drill_list: Vec<(&Pad, i64)> = Vec::new();
+    let mut smd_drill_buckets: BTreeMap<LayerId, Vec<(&Pad, i64)>> = BTreeMap::new();
+    let mut multi_drill_buckets: BTreeMap<Vec<u8>, Vec<(&Pad, i64)>> = BTreeMap::new();
 
     for pad in &board.pads {
+        let positive_drill = pad.drill.map(|d| d.0).filter(|&d| d > 0);
         match &pad.layers {
-            LayerSet::Single(layer) => smd_buckets.entry(*layer).or_default().push(pad),
-            LayerSet::All => tht_list.push(pad),
+            LayerSet::Single(layer) => {
+                smd_buckets.entry(*layer).or_default().push(pad);
+                if let Some(drill_nm) = positive_drill {
+                    smd_drill_buckets
+                        .entry(*layer)
+                        .or_default()
+                        .push((pad, drill_nm));
+                }
+            }
+            LayerSet::All => {
+                tht_list.push(pad);
+                if let Some(drill_nm) = positive_drill {
+                    tht_drill_list.push((pad, drill_nm));
+                }
+            }
             LayerSet::Some(ids) => {
                 let mut key: Vec<u8> = ids.iter().map(|id| id.0).collect();
                 key.sort_unstable();
                 key.dedup();
                 if !key.is_empty() {
+                    if let Some(drill_nm) = positive_drill {
+                        multi_drill_buckets
+                            .entry(key.clone())
+                            .or_default()
+                            .push((pad, drill_nm));
+                    }
                     multi_buckets.entry(key).or_default().push(pad);
                 }
             }
-        }
-        if let Some(drill) = pad.drill
-            && drill.0 > 0
-        {
-            drill_list.push((pad, drill.0));
         }
     }
 
@@ -493,15 +556,59 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
         }
     }
 
-    let drill_start = instance_count(&sdf_instances);
-    for (pad, drill_nm) in drill_list {
+    let drill_all_start = instance_count(&sdf_instances);
+    for (pad, drill_nm) in tht_drill_list {
         let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
         let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
         push_circle(&mut sdf_instances, cx, cy, nm_half_to_mm(drill_nm));
     }
-    let pad_drills = InstanceRange {
-        offset: drill_start,
-        count: instance_count(&sdf_instances) - drill_start,
+    let pad_drills_all = InstanceRange {
+        offset: drill_all_start,
+        count: instance_count(&sdf_instances) - drill_all_start,
+    };
+
+    let mut pad_drills_by_layer = Vec::with_capacity(smd_drill_buckets.len());
+    for layer_id in ordered_layer_ids(board, &smd_drill_buckets) {
+        if let Some(drills) = smd_drill_buckets.get(&layer_id) {
+            let start = instance_count(&sdf_instances);
+            for &(pad, drill_nm) in drills {
+                let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
+                let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
+                push_circle(&mut sdf_instances, cx, cy, nm_half_to_mm(drill_nm));
+            }
+            let count = instance_count(&sdf_instances) - start;
+            if count > 0 {
+                pad_drills_by_layer.push(LayerInstanceRange {
+                    layer_id: layer_id.0,
+                    offset: start,
+                    count,
+                });
+            }
+        }
+    }
+
+    let mut pad_drills_multi_layer = Vec::with_capacity(multi_drill_buckets.len());
+    for (layer_ids, drills) in multi_drill_buckets {
+        let start = instance_count(&sdf_instances);
+        for (pad, drill_nm) in drills {
+            let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
+            let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
+            push_circle(&mut sdf_instances, cx, cy, nm_half_to_mm(drill_nm));
+        }
+        let count = instance_count(&sdf_instances) - start;
+        if count > 0 {
+            pad_drills_multi_layer.push(MultiLayerInstanceRange {
+                layer_ids,
+                offset: start,
+                count,
+            });
+        }
+    }
+
+    let pad_drills = PadDrillRanges {
+        all: pad_drills_all,
+        by_layer: pad_drills_by_layer,
+        multi_layer: pad_drills_multi_layer,
     };
 
     StaticBoardData {
@@ -731,39 +838,42 @@ fn sanitize_elapsed_ms(elapsed_ms: f64) -> f64 {
     }
 }
 
-/// Serialize progress callback metadata (`{ totalEvents, activePhase, elapsedMs, eventMeta }`).
+/// Serialize progress callback metadata
+/// (`{ totalEvents, activePhase, elapsedMs, eventMeta, evictedCount }`).
 pub fn encode_progress_meta_json(
     total_events: usize,
     active_phase: &str,
     elapsed_ms: f64,
     meta: EventMeta,
     board: Option<&Board>,
+    evicted_count: usize,
 ) -> String {
     let elapsed = sanitize_elapsed_ms(elapsed_ms);
-    let mut out = String::with_capacity(192);
+    let mut out = String::with_capacity(224);
     let _ = write!(out, "{{\"totalEvents\":{total_events},\"activePhase\":");
     push_json_str(&mut out, active_phase);
     let _ = write!(out, ",\"elapsedMs\":{elapsed:.3},\"eventMeta\":");
     push_event_meta_json(&mut out, meta, board);
-    out.push('}');
+    let _ = write!(out, ",\"evictedCount\":{evicted_count}}}");
     out
 }
 
-/// Serialize `runComplete` metadata (`{ totalEvents, elapsedMs, eventMeta }`).
+/// Serialize `runComplete` metadata (`{ totalEvents, elapsedMs, eventMeta, evictedCount }`).
 pub fn encode_run_complete_meta_json(
     total_events: usize,
     elapsed_ms: f64,
     meta: EventMeta,
     board: Option<&Board>,
+    evicted_count: usize,
 ) -> String {
     let elapsed = sanitize_elapsed_ms(elapsed_ms);
-    let mut out = String::with_capacity(192);
+    let mut out = String::with_capacity(224);
     let _ = write!(
         out,
         "{{\"totalEvents\":{total_events},\"elapsedMs\":{elapsed:.3},\"eventMeta\":"
     );
     push_event_meta_json(&mut out, meta, board);
-    out.push('}');
+    let _ = write!(out, ",\"evictedCount\":{evicted_count}}}");
     out
 }
 
@@ -789,6 +899,28 @@ fn push_layer_instance_ranges_json(out: &mut String, ranges: &[LayerInstanceRang
             out,
             "{{\"layerId\":{},\"offset\":{},\"count\":{}}}",
             r.layer_id, r.offset, r.count
+        );
+    }
+    out.push(']');
+}
+
+fn push_multi_layer_instance_ranges_json(out: &mut String, ranges: &[MultiLayerInstanceRange]) {
+    out.push('[');
+    for (i, bucket) in ranges.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"layerIds\":[");
+        for (j, &id) in bucket.layer_ids.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{id}");
+        }
+        let _ = write!(
+            out,
+            "],\"offset\":{},\"count\":{}}}",
+            bucket.offset, bucket.count
         );
     }
     out.push(']');
@@ -845,28 +977,16 @@ impl StaticBoardData {
         out.push_str(",\"thtPads\":");
         push_instance_range_json(&mut out, self.tht_pads);
 
-        out.push_str(",\"multiLayerPads\":[");
-        for (i, bucket) in self.multi_layer_pads.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"layerIds\":[");
-            for (j, &id) in bucket.layer_ids.iter().enumerate() {
-                if j > 0 {
-                    out.push(',');
-                }
-                let _ = write!(out, "{id}");
-            }
-            let _ = write!(
-                out,
-                "],\"offset\":{},\"count\":{}}}",
-                bucket.offset, bucket.count
-            );
-        }
+        out.push_str(",\"multiLayerPads\":");
+        push_multi_layer_instance_ranges_json(&mut out, &self.multi_layer_pads);
 
-        out.push_str("],\"padDrills\":");
-        push_instance_range_json(&mut out, self.pad_drills);
-        out.push('}');
+        out.push_str(",\"padDrills\":{\"all\":");
+        push_instance_range_json(&mut out, self.pad_drills.all);
+        out.push_str(",\"byLayer\":");
+        push_layer_instance_ranges_json(&mut out, &self.pad_drills.by_layer);
+        out.push_str(",\"multiLayer\":");
+        push_multi_layer_instance_ranges_json(&mut out, &self.pad_drills.multi_layer);
+        out.push_str("}}");
         out
     }
 }
@@ -978,7 +1098,9 @@ mod tests {
         assert!(encoded.smd_pads_by_layer.is_empty());
         assert_eq!(encoded.tht_pads.count, 0);
         assert!(encoded.multi_layer_pads.is_empty());
-        assert_eq!(encoded.pad_drills.count, 0);
+        assert_eq!(encoded.pad_drills.all.count, 0);
+        assert!(encoded.pad_drills.by_layer.is_empty());
+        assert!(encoded.pad_drills.multi_layer.is_empty());
 
         let json = encoded.meta_json();
         assert!(json.contains("\"boardName\":\"empty\\\"board\\\\1\""));
@@ -1116,11 +1238,196 @@ mod tests {
         assert_f32_near(encoded.sdf_instances[ml_base + 4], 0.25);
         assert_f32_near(encoded.sdf_instances[ml_base + 6], SDF_TAG_ROUNDRECT);
 
-        // Pad drill: 1 CIRCLE with r = 0.4
-        assert_eq!(encoded.pad_drills.count, 1);
-        let drill_base = encoded.pad_drills.offset as usize * 8;
+        // Pad drill: 1 CIRCLE with r = 0.4 in pad_drills.all (LayerSet::All)
+        assert_eq!(encoded.pad_drills.all.count, 1);
+        assert!(encoded.pad_drills.by_layer.is_empty());
+        assert!(encoded.pad_drills.multi_layer.is_empty());
+        let drill_base = encoded.pad_drills.all.offset as usize * 8;
         assert_f32_near(encoded.sdf_instances[drill_base + 2], 0.4);
         assert_f32_near(encoded.sdf_instances[drill_base + 6], SDF_TAG_CIRCLE);
+    }
+
+    #[test]
+    fn pad_drills_are_bucketed_by_layer_set_all_single_and_some() {
+        let mut board = Board::builder("drill_buckets", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .layers(4)
+            .build();
+        let origin = (10_000_000, 10_000_000);
+
+        // LayerSet::All with drill
+        board.pads.push(Pad {
+            id: PadId(0),
+            name: "THT".into(),
+            position: Point::mm(10.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.6),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::All,
+            net: None,
+            drill: Some(Nm::from_mm(0.8)),
+            zone_connect: None,
+        });
+        // LayerSet::Single(1) with drill
+        board.pads.push(Pad {
+            id: PadId(1),
+            name: "SINGLE_DRILL".into(),
+            position: Point::mm(12.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.4),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Single(LayerId(1)),
+            net: None,
+            drill: Some(Nm::from_mm(0.6)),
+            zone_connect: None,
+        });
+        // LayerSet::Some([3, 0, 3]) with drill
+        board.pads.push(Pad {
+            id: PadId(2),
+            name: "MULTI_DRILL".into(),
+            position: Point::mm(14.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.8),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Some(vec![LayerId(3), LayerId(0), LayerId(3)]),
+            net: None,
+            drill: Some(Nm::from_mm(1.0)),
+            zone_connect: None,
+        });
+        // Zero-diameter drill and empty LayerSet::Some are ignored
+        board.pads.push(Pad {
+            id: PadId(3),
+            name: "ZERO_DRILL".into(),
+            position: Point::mm(16.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Single(LayerId(0)),
+            net: None,
+            drill: Some(Nm::ZERO),
+            zone_connect: None,
+        });
+        board.pads.push(Pad {
+            id: PadId(4),
+            name: "EMPTY_SOME".into(),
+            position: Point::mm(18.0, 10.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Some(Vec::new()),
+            net: None,
+            drill: Some(Nm::from_mm(0.5)),
+            zone_connect: None,
+        });
+
+        let encoded = encode_static_board(&board, origin);
+        assert_eq!(encoded.pad_drills.all.count, 1);
+        assert_eq!(encoded.pad_drills.by_layer.len(), 1);
+        assert_eq!(encoded.pad_drills.by_layer[0].layer_id, 1);
+        assert_eq!(encoded.pad_drills.by_layer[0].count, 1);
+        assert_eq!(encoded.pad_drills.multi_layer.len(), 1);
+        assert_eq!(encoded.pad_drills.multi_layer[0].layer_ids, vec![0, 3]);
+        assert_eq!(encoded.pad_drills.multi_layer[0].count, 1);
+
+        let all_base = encoded.pad_drills.all.offset as usize * SDF_INSTANCE_STRIDE;
+        assert_f32_near(encoded.sdf_instances[all_base + 2], 0.4);
+        let single_base = encoded.pad_drills.by_layer[0].offset as usize * SDF_INSTANCE_STRIDE;
+        assert_f32_near(encoded.sdf_instances[single_base + 2], 0.3);
+        let multi_base = encoded.pad_drills.multi_layer[0].offset as usize * SDF_INSTANCE_STRIDE;
+        assert_f32_near(encoded.sdf_instances[multi_base + 2], 0.5);
+
+        let json = encoded.meta_json();
+        assert!(json.contains("\"padDrills\":{\"all\":{"));
+        assert!(json.contains("\"byLayer\":[{\"layerId\":1,"));
+        assert!(json.contains("\"multiLayer\":[{\"layerIds\":[0,3],"));
+    }
+
+    #[test]
+    fn extra_layer_ids_outside_board_layers_emit_synthetic_layer_meta() {
+        let mut board = Board::builder("extra_layers", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .layers(2)
+            .build();
+        let origin = (10_000_000, 10_000_000);
+
+        // Extra LayerId(9) on an SMD pad + drill, extra LayerId(5) in LayerSet::Some,
+        // and extra LayerId(7) on a zone outline.
+        board.pads.push(Pad {
+            id: PadId(0),
+            name: "EXTRA_SMD".into(),
+            position: Point::mm(5.0, 5.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Single(LayerId(9)),
+            net: None,
+            drill: Some(Nm::from_mm(0.4)),
+            zone_connect: None,
+        });
+        board.pads.push(Pad {
+            id: PadId(1),
+            name: "EXTRA_SOME".into(),
+            position: Point::mm(8.0, 8.0),
+            shape: PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Some(vec![LayerId(0), LayerId(5)]),
+            net: None,
+            drill: None,
+            zone_connect: None,
+        });
+        board.zones.push(pcb_core::ZoneOutline::new(
+            NetId(1),
+            LayerId(7),
+            Polygon::new(vec![
+                Point::mm(1.0, 1.0),
+                Point::mm(10.0, 1.0),
+                Point::mm(10.0, 10.0),
+                Point::mm(1.0, 10.0),
+            ]),
+            pcb_core::ZoneOutline::DEFAULT_CLEARANCE,
+        ));
+
+        let encoded = encode_static_board(&board, origin);
+        assert_eq!(encoded.layers.len(), 5);
+        assert_eq!(encoded.layers[0].id, 0);
+        assert_eq!(encoded.layers[1].id, 1);
+        assert_eq!(
+            encoded.layers[2],
+            LayerMeta {
+                id: 5,
+                name: "Layer 5".to_string(),
+                role: "signal",
+                color: pcb_core::LAYER_COLOR_UNKNOWN,
+            }
+        );
+        assert_eq!(
+            encoded.layers[3],
+            LayerMeta {
+                id: 7,
+                name: "Layer 7".to_string(),
+                role: "signal",
+                color: pcb_core::LAYER_COLOR_UNKNOWN,
+            }
+        );
+        assert_eq!(
+            encoded.layers[4],
+            LayerMeta {
+                id: 9,
+                name: "Layer 9".to_string(),
+                role: "signal",
+                color: pcb_core::LAYER_COLOR_UNKNOWN,
+            }
+        );
+        assert_eq!(encoded.smd_pads_by_layer.len(), 1);
+        assert_eq!(encoded.smd_pads_by_layer[0].layer_id, 9);
+        assert_eq!(encoded.pad_drills.by_layer.len(), 1);
+        assert_eq!(encoded.pad_drills.by_layer[0].layer_id, 9);
     }
 
     #[test]
@@ -1251,12 +1558,14 @@ mod tests {
         );
 
         let progress_json =
-            encode_progress_meta_json(5, "Signal Routing", 42.5, meta, Some(&board));
+            encode_progress_meta_json(5, "Signal Routing", 42.5, meta, Some(&board), 1024);
         assert!(progress_json.starts_with(
             "{\"totalEvents\":5,\"activePhase\":\"Signal Routing\",\"elapsedMs\":42.500,\"eventMeta\":"
         ));
+        assert!(progress_json.ends_with(",\"evictedCount\":1024}"));
 
-        let complete_json = encode_run_complete_meta_json(5, f64::NAN, meta, Some(&board));
+        let complete_json = encode_run_complete_meta_json(5, f64::NAN, meta, Some(&board), 2048);
         assert!(complete_json.starts_with("{\"totalEvents\":5,\"elapsedMs\":0.000,\"eventMeta\":"));
+        assert!(complete_json.ends_with(",\"evictedCount\":2048}"));
     }
 }

@@ -79,7 +79,11 @@ function makeStubStaticScene(boardName = 'kick_drum'): StaticBoardScene {
     smdPadsByLayer: [],
     thtPads: { offset: 0, count: 0 },
     multiLayerPads: [],
-    padDrills: { offset: 0, count: 0 },
+    padDrills: {
+      all: { offset: 0, count: 0 },
+      byLayer: [],
+      multiLayer: [],
+    },
   };
 }
 
@@ -1295,6 +1299,180 @@ describe('WorkerController', () => {
       type: 'getFrame',
       runId: runReq.runId,
       frameIndex: 5,
+      knownPourRevision: 0,
+    });
+
+    controller.dispose();
+  });
+
+  it('resets telemetry to Loading when switching from Finished or Error to KiCad Reference', () => {
+    const { controller, workers, onTelemetry } = setupController();
+
+    controller.loadBoardStrings('kick_drum', '(kicad_pcb)', null, 'grid');
+    const worker1 = workers[0]!;
+    worker1.emit({ type: 'ready' });
+    const load1 = worker1.posted[1]!;
+    if (load1.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker1.emit({
+      type: 'boardLoaded',
+      requestId: load1.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const run1 = worker1.posted[2]!;
+    if (run1.type !== 'startRun') throw new Error('expected startRun');
+
+    // Complete run -> Finished with non-zero telemetry
+    worker1.emit({
+      type: 'runComplete',
+      runId: run1.runId,
+      totalEvents: 12,
+      elapsedMs: 123.4,
+      eventMeta: makeStubMeta(11, 'Pour Fill'),
+      frame: makeStubFrame(11, 1),
+    });
+    expect(controller.getStatus()).toBe('Finished');
+
+    // Finished -> KiCad Reference must immediately reset telemetry to Loading
+    controller.switchToReference();
+    expect(controller.getStatus()).toBe('Loading');
+    expect(onTelemetry).toHaveBeenLastCalledWith({
+      status: 'Loading',
+      activePhase: null,
+      elapsedMs: 0,
+      totalEvents: 0,
+      currentFrameIndex: 0,
+      scrubMode: 'FollowLive',
+      eventMeta: null,
+    });
+    const ref1 = worker1.posted.at(-1)!;
+    expect(ref1.type).toBe('loadReference');
+    if (ref1.type !== 'loadReference') throw new Error('expected loadReference');
+    worker1.emit({
+      type: 'frameData',
+      runId: ref1.runId,
+      eventMeta: makeStubMeta(0),
+      frame: makeStubFrame(0),
+    });
+    expect(controller.getStatus()).toBe('Idle');
+
+    // Non-fatal route error keeps worker2 alive in Error state
+    controller.startRun('shape');
+    const worker2 = workers[1]!;
+    worker2.emit({ type: 'ready' });
+    const load2 = worker2.posted.find((m) => m.type === 'loadBoard');
+    if (!load2 || load2.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker2.emit({
+      type: 'boardLoaded',
+      requestId: load2.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const run2 = worker2.posted.find((m) => m.type === 'startRun');
+    if (!run2 || run2.type !== 'startRun') throw new Error('expected startRun');
+    worker2.emit({
+      type: 'error',
+      runId: run2.runId,
+      fatal: false,
+      kind: 'route',
+      message: 'non-fatal routing error',
+    });
+    expect(controller.getStatus()).toBe('Error');
+    expect(worker2.terminated).toBe(false);
+
+    // Error -> KiCad Reference must also immediately reset telemetry to Loading
+    controller.switchToReference();
+    expect(controller.getStatus()).toBe('Loading');
+    expect(onTelemetry).toHaveBeenLastCalledWith({
+      status: 'Loading',
+      activePhase: null,
+      elapsedMs: 0,
+      totalEvents: 0,
+      currentFrameIndex: 0,
+      scrubMode: 'FollowLive',
+      eventMeta: null,
+    });
+    const ref2 = worker2.posted.at(-1)!;
+    expect(ref2.type).toBe('loadReference');
+    if (ref2.type !== 'loadReference') throw new Error('expected loadReference');
+    worker2.emit({
+      type: 'frameData',
+      runId: ref2.runId,
+      eventMeta: makeStubMeta(0),
+      frame: makeStubFrame(0),
+    });
+    expect(controller.getStatus()).toBe('Idle');
+
+    controller.dispose();
+  });
+
+  it('shifts Pinned currentFrameIndex by delta evictedCount across rolling-window compaction', () => {
+    const { controller, workers, onTelemetry } = setupController();
+
+    controller.loadBoardStrings('kick_drum', '(kicad_pcb)', null, 'grid');
+    const worker = workers[0]!;
+    worker.emit({ type: 'ready' });
+    const loadReq = worker.posted[1]!;
+    if (loadReq.type !== 'loadBoard') throw new Error('expected loadBoard');
+    worker.emit({
+      type: 'boardLoaded',
+      requestId: loadReq.requestId,
+      scene: makeStubStaticScene('kick_drum'),
+    });
+    const runReq = worker.posted[2]!;
+    if (runReq.type !== 'startRun') throw new Error('expected startRun');
+
+    // Render frame 100 before compaction, then pin
+    worker.emit({
+      type: 'progress',
+      runId: runReq.runId,
+      totalEvents: 101,
+      evictedCount: 0,
+      activePhase: 'Signal Routing',
+      elapsedMs: 50,
+      eventMeta: makeStubMeta(100, 'Signal Routing'),
+      frame: makeStubFrame(100, 0),
+    });
+    controller.setScrubMode('Pinned');
+    expect(controller.getCurrentFrameIndex()).toBe(100);
+
+    // Compaction evicts 60 events -> pinned window index shifts 100 -> 40
+    worker.emit({
+      type: 'progress',
+      runId: runReq.runId,
+      totalEvents: 3073,
+      evictedCount: 60,
+      activePhase: 'Signal Routing',
+      elapsedMs: 120,
+      eventMeta: makeStubMeta(3132, 'Signal Routing'),
+      frame: makeStubFrame(3072, 0),
+    });
+    expect(controller.getCurrentFrameIndex()).toBe(40);
+
+    // Further compaction evicts 30 more events (cumulative 90) by runComplete -> shifts 40 -> 10
+    worker.emit({
+      type: 'runComplete',
+      runId: runReq.runId,
+      totalEvents: 3073,
+      evictedCount: 90,
+      elapsedMs: 200,
+      eventMeta: makeStubMeta(3162, 'Pour Fill'),
+      frame: makeStubFrame(3072, 1),
+    });
+    expect(controller.getCurrentFrameIndex()).toBe(10);
+    expect(onTelemetry).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: 'Finished',
+        totalEvents: 3073,
+        currentFrameIndex: 10,
+        scrubMode: 'Pinned',
+      }),
+    );
+
+    // Stepping backward from the shifted pinned index requests window index 9
+    controller.stepFrame(-1);
+    expect(worker.posted.at(-1)).toEqual({
+      type: 'getFrame',
+      runId: runReq.runId,
+      frameIndex: 9,
       knownPourRevision: 0,
     });
 

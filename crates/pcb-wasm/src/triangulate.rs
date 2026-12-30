@@ -23,6 +23,39 @@ pub fn nm_half_to_mm(len_nm: i64) -> f32 {
     (len_nm as f64 * 0.5e-6) as f32
 }
 
+/// Validate that `base_vertex` and all local indices `0..added_vertices` fit in `u32`
+/// without overflow, returning `Some(base_u32)` when safe.
+fn checked_vertex_base(base_vertex: usize, added_vertices: usize) -> Option<u32> {
+    if added_vertices == 0 {
+        return None;
+    }
+    let last_vertex = base_vertex.checked_add(added_vertices - 1)?;
+    u32::try_from(last_vertex).ok()?;
+    u32::try_from(base_vertex).ok()
+}
+
+/// Validate `base_vertex`, `vert_count`, and every local triangle index against `u32` bounds,
+/// returning the mapped global `u32` triangle indices only when the entire batch is valid.
+fn checked_map_indices(
+    base_vertex: usize,
+    vert_count: usize,
+    local_indices: &[usize],
+) -> Option<Vec<u32>> {
+    if local_indices.len() < 3 || !local_indices.len().is_multiple_of(3) {
+        return None;
+    }
+    let base_u32 = checked_vertex_base(base_vertex, vert_count)?;
+    let mut mapped = Vec::with_capacity(local_indices.len());
+    for &idx in local_indices {
+        if idx >= vert_count {
+            return None;
+        }
+        let local_u32 = u32::try_from(idx).ok()?;
+        mapped.push(base_u32.checked_add(local_u32)?);
+    }
+    Some(mapped)
+}
+
 fn triangulate_rings(
     outer: &[Point],
     holes: &[pcb_core::Polygon],
@@ -41,13 +74,18 @@ fn triangulate_rings(
             .map(|h| h.vertices.len())
             .sum::<usize>();
 
+    let base_vertex = out_vertices.len() / 2;
+    if checked_vertex_base(base_vertex, total_verts).is_none() {
+        return;
+    }
+
     let mut flat_coords = Vec::with_capacity(total_verts * 2);
     let mut hole_indices = Vec::with_capacity(holes.len());
     let mut vert_count = 0usize;
 
     for &p in outer {
-        flat_coords.push((p.x.0 - origin_nm.0) as f64 * 1e-6);
-        flat_coords.push((p.y.0 - origin_nm.1) as f64 * 1e-6);
+        flat_coords.push((i128::from(p.x.0) - i128::from(origin_nm.0)) as f64 * 1e-6);
+        flat_coords.push((i128::from(p.y.0) - i128::from(origin_nm.1)) as f64 * 1e-6);
         vert_count += 1;
     }
 
@@ -57,8 +95,8 @@ fn triangulate_rings(
         }
         hole_indices.push(vert_count);
         for &p in &hole.vertices {
-            flat_coords.push((p.x.0 - origin_nm.0) as f64 * 1e-6);
-            flat_coords.push((p.y.0 - origin_nm.1) as f64 * 1e-6);
+            flat_coords.push((i128::from(p.x.0) - i128::from(origin_nm.0)) as f64 * 1e-6);
+            flat_coords.push((i128::from(p.y.0) - i128::from(origin_nm.1)) as f64 * 1e-6);
             vert_count += 1;
         }
     }
@@ -66,24 +104,13 @@ fn triangulate_rings(
     let Ok(indices) = earcutr::earcut(&flat_coords, &hole_indices, 2) else {
         return;
     };
-    if indices.len() < 3 || !indices.len().is_multiple_of(3) {
-        return;
-    }
-
-    let base_vertex = out_vertices.len() / 2;
-    let Ok(base_u32) = u32::try_from(base_vertex) else {
+    let Some(mapped_indices) = checked_map_indices(base_vertex, vert_count, &indices) else {
         return;
     };
 
     out_vertices.reserve(flat_coords.len());
     out_vertices.extend(flat_coords.iter().map(|&c| c as f32));
-
-    out_indices.reserve(indices.len());
-    for idx in indices {
-        if let Ok(local_u32) = u32::try_from(idx) {
-            out_indices.push(base_u32 + local_u32);
-        }
-    }
+    out_indices.extend(mapped_indices);
 }
 
 /// Triangulate a simple closed polygon ring (no holes) into `out_vertices` `(x, y)` in
@@ -134,7 +161,7 @@ pub fn triangulate_rect(
     }
 
     let base_vertex = out_vertices.len() / 2;
-    let Ok(base_u32) = u32::try_from(base_vertex) else {
+    let Some(base_u32) = checked_vertex_base(base_vertex, 4) else {
         return;
     };
 
@@ -314,5 +341,36 @@ mod tests {
             vec![-10.0, -10.0, 10.0, -10.0, 10.0, 10.0, -10.0, 10.0]
         );
         assert_eq!(indices, vec![0, 1, 2, 0, 2, 3]);
+    }
+
+    #[test]
+    fn checked_vertex_base_enforces_u32_upper_bound() {
+        let max_u32 = u32::MAX as usize;
+        assert_eq!(checked_vertex_base(0, 0), None);
+        assert_eq!(checked_vertex_base(0, 4), Some(0));
+        assert_eq!(checked_vertex_base(max_u32 - 3, 4), Some(u32::MAX - 3));
+        assert_eq!(checked_vertex_base(max_u32 - 2, 4), None);
+        assert_eq!(checked_vertex_base(max_u32, 1), Some(u32::MAX));
+        assert_eq!(checked_vertex_base(max_u32, 2), None);
+        assert_eq!(checked_vertex_base(usize::MAX, 1), None);
+    }
+
+    #[test]
+    fn checked_map_indices_rejects_overflow_oob_and_partial_triangles() {
+        let max_u32 = u32::MAX as usize;
+
+        // Exact fit at u32::MAX succeeds.
+        assert_eq!(
+            checked_map_indices(max_u32 - 2, 3, &[0, 1, 2]),
+            Some(vec![u32::MAX - 2, u32::MAX - 1, u32::MAX])
+        );
+        // Overflow by 1 vertex rejects the entire batch atomically.
+        assert_eq!(checked_map_indices(max_u32 - 1, 3, &[0, 1, 2]), None);
+        // Out-of-bounds local index rejects the entire batch.
+        assert_eq!(checked_map_indices(0, 3, &[0, 1, 3]), None);
+        // Empty or non-multiple-of-3 index counts are rejected.
+        assert_eq!(checked_map_indices(0, 3, &[]), None);
+        assert_eq!(checked_map_indices(0, 3, &[0, 1]), None);
+        assert_eq!(checked_map_indices(0, 4, &[0, 1, 2, 3]), None);
     }
 }

@@ -44,6 +44,7 @@ export type WorkerResponse =
       readonly type: 'progress';
       readonly runId: number;
       readonly totalEvents: number;
+      readonly evictedCount?: number;
       readonly activePhase: string;
       readonly elapsedMs: number;
       readonly eventMeta: EventMeta;
@@ -53,6 +54,7 @@ export type WorkerResponse =
       readonly type: 'runComplete';
       readonly runId: number;
       readonly totalEvents: number;
+      readonly evictedCount?: number;
       readonly elapsedMs: number;
       readonly eventMeta: EventMeta;
       readonly frame: DynamicFrameScene;

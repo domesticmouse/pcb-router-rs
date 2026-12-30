@@ -34,7 +34,9 @@ const ALPHA_POUR = 0x40 / 255;
 const ALPHA_TRACK = 0xe6 / 255;
 const ALPHA_PAD = 0xeb / 255;
 
-const SDF_STRIDE_BYTES = 8 * 4;
+const SDF_STRIDE_FLOATS = 8;
+const SDF_STRIDE_BYTES = SDF_STRIDE_FLOATS * 4;
+const MIN_VISIBLE_DRILL_RADIUS_PX = 0.5;
 const QUAD_VERTS = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
 
 export class WebGL2UnavailableError extends Error {
@@ -95,14 +97,27 @@ interface GlResources {
   pourPolyIbo: WebGLBuffer;
   tracksSdf: SdfBufferBinding;
   viasSdf: SdfBufferBinding;
-  msaaFbo: WebGLFramebuffer;
-  msaaRb: WebGLRenderbuffer;
+  msaaFbo: WebGLFramebuffer | null;
+  msaaRb: WebGLRenderbuffer | null;
   resolveFbo: WebGLFramebuffer;
   resolveTex: WebGLTexture;
   fboWidth: number;
   fboHeight: number;
   maxSamples: number;
   maxTextureSize: number;
+}
+
+function maxCircleRadiusMm(buffer: Float32Array, range: InstanceRange): number {
+  let maxR = 0;
+  const start = range.offset * SDF_STRIDE_FLOATS;
+  const end = Math.min(buffer.length, (range.offset + range.count) * SDF_STRIDE_FLOATS);
+  for (let i = start + 2; i < end; i += SDF_STRIDE_FLOATS) {
+    const r = buffer[i] ?? 0;
+    if (r > maxR) {
+      maxR = r;
+    }
+  }
+  return maxR;
 }
 
 function parseHexRgb(hex: string): readonly [number, number, number] {
@@ -274,10 +289,10 @@ export class WebGL2BoardRenderer implements BoardRenderer {
       this.render();
     };
 
+    this.initGlResources();
+
     canvas.addEventListener('webglcontextlost', this.onContextLostHandler);
     canvas.addEventListener('webglcontextrestored', this.onContextRestoredHandler);
-
-    this.initGlResources();
   }
 
   setStaticBoard(scene: StaticBoardScene | null): void {
@@ -394,7 +409,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
     // ── Stage 2: Filled Copper Zones (bottom-to-top, 4x MSAA FBO composite) ──
     if (vis.pours && this.activePours && this.activePours.ranges.length > 0) {
-      for (const layerId of this.bottomToTopLayerIds) {
+      for (const layerId of this.orderedRenderLayerIds(this.activePours.ranges)) {
         if (!this.isLayerVisible(layerId)) continue;
         const pourRange = this.activePours.ranges.find((r) => r.layerId === layerId);
         if (!pourRange || pourRange.indexCount === 0) continue;
@@ -424,7 +439,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     // ── Stage 4: Round-capped tracks (bottom-to-top, 4x MSAA FBO composite) ──
     const frame = this.dynamicFrame;
     if (frame && frame.trackRanges.length > 0) {
-      for (const layerId of this.bottomToTopLayerIds) {
+      for (const layerId of this.orderedRenderLayerIds(frame.trackRanges)) {
         if (!this.isLayerVisible(layerId)) continue;
         const trackRange = frame.trackRanges.find((r) => r.layerId === layerId);
         if (!trackRange || trackRange.count === 0) continue;
@@ -444,7 +459,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
     // ── Stage 5: Pads (SMD by layer, THT/NPTH, multiLayerPads, drills) ───────
     if (vis.pads) {
-      for (const layerId of this.bottomToTopLayerIds) {
+      for (const layerId of this.orderedRenderLayerIds(scene.smdPadsByLayer)) {
         if (!this.isLayerVisible(layerId)) continue;
         const smdRange = scene.smdPadsByLayer.find((r) => r.layerId === layerId);
         if (!smdRange || smdRange.count === 0) continue;
@@ -466,13 +481,26 @@ export class WebGL2BoardRenderer implements BoardRenderer {
         this.drawSdfRange(res.staticSdf, bucket, COLOR_THT_PAD, 1.0, transform);
       }
 
-      this.drawSdfRange(res.staticSdf, scene.padDrills, COLOR_DRILL, 1.5, transform);
+      for (const layerId of this.orderedRenderLayerIds(scene.padDrills.byLayer)) {
+        if (!this.isLayerVisible(layerId)) continue;
+        const drillRange = scene.padDrills.byLayer.find((r) => r.layerId === layerId);
+        if (!drillRange || drillRange.count === 0) continue;
+        this.drawDrillRange(res.staticSdf, scene.sdfInstances, drillRange, transform);
+      }
+
+      this.drawDrillRange(res.staticSdf, scene.sdfInstances, scene.padDrills.all, transform);
+
+      for (const bucket of scene.padDrills.multiLayer) {
+        if (bucket.count === 0) continue;
+        if (!isMultiLayerPadVisible(vis, bucket.layerIds)) continue;
+        this.drawDrillRange(res.staticSdf, scene.sdfInstances, bucket, transform);
+      }
     }
 
     // ── Stage 6: Through-Vias (outer ring #e2e8f0, drill #0f172a) ────────────
     if (vis.vias && frame) {
       this.drawSdfRange(res.viasSdf, frame.outerRange, COLOR_VIA_OUTER, 1.5, transform);
-      this.drawSdfRange(res.viasSdf, frame.drillRange, COLOR_DRILL, 1.5, transform);
+      this.drawDrillRange(res.viasSdf, frame.viasBuffer, frame.drillRange, transform);
     }
   }
 
@@ -483,34 +511,60 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestoredHandler);
 
     if (this.res && !this.contextLost) {
-      const gl = this.gl;
-      const r = this.res;
-      gl.deleteProgram(r.poly.program);
-      gl.deleteProgram(r.sdf.program);
-      gl.deleteProgram(r.blit.program);
-      gl.deleteVertexArray(r.blitVao);
-      gl.deleteVertexArray(r.staticPolyVao);
-      gl.deleteVertexArray(r.staticSdf.vao);
-      gl.deleteVertexArray(r.pourPolyVao);
-      gl.deleteVertexArray(r.tracksSdf.vao);
-      gl.deleteVertexArray(r.viasSdf.vao);
-      gl.deleteBuffer(r.quadVbo);
-      gl.deleteBuffer(r.staticPolyVbo);
-      gl.deleteBuffer(r.staticPolyIbo);
-      gl.deleteBuffer(r.staticSdf.vbo);
-      gl.deleteBuffer(r.pourPolyVbo);
-      gl.deleteBuffer(r.pourPolyIbo);
-      gl.deleteBuffer(r.tracksSdf.vbo);
-      gl.deleteBuffer(r.viasSdf.vbo);
-      gl.deleteFramebuffer(r.msaaFbo);
-      gl.deleteRenderbuffer(r.msaaRb);
-      gl.deleteFramebuffer(r.resolveFbo);
-      gl.deleteTexture(r.resolveTex);
+      this.deleteGlResources(this.res);
     }
     this.res = null;
     this.staticScene = null;
     this.dynamicFrame = null;
     this.activePours = null;
+  }
+
+  private deleteGlResources(r: GlResources): void {
+    const gl = this.gl;
+    gl.deleteProgram(r.poly.program);
+    gl.deleteProgram(r.sdf.program);
+    gl.deleteProgram(r.blit.program);
+    gl.deleteVertexArray(r.blitVao);
+    gl.deleteVertexArray(r.staticPolyVao);
+    gl.deleteVertexArray(r.staticSdf.vao);
+    gl.deleteVertexArray(r.pourPolyVao);
+    gl.deleteVertexArray(r.tracksSdf.vao);
+    gl.deleteVertexArray(r.viasSdf.vao);
+    gl.deleteBuffer(r.quadVbo);
+    gl.deleteBuffer(r.staticPolyVbo);
+    gl.deleteBuffer(r.staticPolyIbo);
+    gl.deleteBuffer(r.staticSdf.vbo);
+    gl.deleteBuffer(r.pourPolyVbo);
+    gl.deleteBuffer(r.pourPolyIbo);
+    gl.deleteBuffer(r.tracksSdf.vbo);
+    gl.deleteBuffer(r.viasSdf.vbo);
+    if (r.msaaFbo !== null) {
+      gl.deleteFramebuffer(r.msaaFbo);
+    }
+    if (r.msaaRb !== null) {
+      gl.deleteRenderbuffer(r.msaaRb);
+    }
+    gl.deleteFramebuffer(r.resolveFbo);
+    gl.deleteTexture(r.resolveTex);
+  }
+
+  private orderedRenderLayerIds(
+    ranges: readonly { readonly layerId: number }[],
+  ): readonly number[] {
+    let extra: number[] | null = null;
+    for (const r of ranges) {
+      if (!this.layerColors.has(r.layerId)) {
+        if (!extra) extra = [];
+        if (!extra.includes(r.layerId)) {
+          extra.push(r.layerId);
+        }
+      }
+    }
+    if (!extra) {
+      return this.bottomToTopLayerIds;
+    }
+    extra.reverse();
+    return [...extra, ...this.bottomToTopLayerIds];
   }
 
   private isLayerVisible(layerId: number): boolean {
@@ -578,11 +632,20 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     const tracksSdf = createSdfBinding();
     const viasSdf = createSdfBinding();
 
-    const msaaFbo = gl.createFramebuffer();
-    const msaaRb = gl.createRenderbuffer();
+    const rawMaxSamples = Number(gl.getParameter(gl.MAX_SAMPLES));
+    const maxSamples =
+      Number.isFinite(rawMaxSamples) && rawMaxSamples > 0
+        ? Math.min(4, Math.trunc(rawMaxSamples))
+        : 0;
+    const rawMaxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE));
+    const maxTextureSize =
+      Number.isFinite(rawMaxTextureSize) && rawMaxTextureSize > 0 ? rawMaxTextureSize : 4096;
+
+    const msaaFbo = maxSamples > 0 ? gl.createFramebuffer() : null;
+    const msaaRb = maxSamples > 0 ? gl.createRenderbuffer() : null;
     const resolveFbo = gl.createFramebuffer();
     const resolveTex = gl.createTexture();
-    if (!msaaFbo || !msaaRb || !resolveFbo || !resolveTex) {
+    if ((maxSamples > 0 && (!msaaFbo || !msaaRb)) || !resolveFbo || !resolveTex) {
       throw new Error('Failed to allocate offscreen FBO resources');
     }
 
@@ -592,10 +655,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    const maxSamples = Math.min(4, Number(gl.getParameter(gl.MAX_SAMPLES)) || 1);
-    const maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
-
-    this.res = {
+    const nextRes: GlResources = {
       poly,
       sdf,
       blit,
@@ -620,11 +680,18 @@ export class WebGL2BoardRenderer implements BoardRenderer {
       maxTextureSize,
     };
 
-    this.ensureOffscreenFboSize();
+    this.res = nextRes;
+    try {
+      this.ensureOffscreenFboSize();
+    } catch (err) {
+      this.res = null;
+      this.deleteGlResources(nextRes);
+      throw err;
+    }
   }
 
   private ensureOffscreenFboSize(): void {
-    if (!this.res || this.contextLost) return;
+    if (!this.res || this.contextLost || this.gl.isContextLost()) return;
     const res = this.res;
     if (res.fboWidth === this.backingWidth && res.fboHeight === this.backingHeight) {
       return;
@@ -634,15 +701,27 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     const w = this.backingWidth;
     const h = this.backingHeight;
 
-    gl.bindRenderbuffer(gl.RENDERBUFFER, res.msaaRb);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, res.maxSamples, gl.RGBA8, w, h);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, res.msaaFbo);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, res.msaaRb);
+    if (res.maxSamples > 0 && res.msaaFbo !== null && res.msaaRb !== null) {
+      gl.bindRenderbuffer(gl.RENDERBUFFER, res.msaaRb);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, res.maxSamples, gl.RGBA8, w, h);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, res.msaaFbo);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, res.msaaRb);
+      const msaaStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      if (msaaStatus !== gl.FRAMEBUFFER_COMPLETE) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        throw new Error(`MSAA framebuffer incomplete (status 0x${msaaStatus.toString(16)})`);
+      }
+    }
 
     gl.bindTexture(gl.TEXTURE_2D, res.resolveTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, res.resolveFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, res.resolveTex, 0);
+    const resolveStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (resolveStatus !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      throw new Error(`Resolve framebuffer incomplete (status 0x${resolveStatus.toString(16)})`);
+    }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     res.fboWidth = w;
@@ -765,33 +844,55 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     gl.bindVertexArray(null);
   }
 
+  private drawDrillRange(
+    binding: SdfBufferBinding,
+    buffer: Float32Array,
+    range: InstanceRange,
+    transform: FrameTransform,
+  ): void {
+    if (!this.res || range.count === 0) return;
+    if (maxCircleRadiusMm(buffer, range) * transform.zoomPxPerMm < MIN_VISIBLE_DRILL_RADIUS_PX) {
+      return;
+    }
+    this.drawSdfRange(binding, range, COLOR_DRILL, 0.0, transform);
+  }
+
   private renderIntoMsaaAndBlit(alpha: number, drawFullOpacity: () => void): void {
     if (!this.res) return;
     const gl = this.gl;
     const res = this.res;
 
-    // 1. Render full-opacity layer into reusable 4x MSAA FBO
-    gl.bindFramebuffer(gl.FRAMEBUFFER, res.msaaFbo);
-    gl.viewport(0, 0, this.backingWidth, this.backingHeight);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    drawFullOpacity();
+    if (res.msaaFbo !== null && res.maxSamples > 0) {
+      // 1. Render full-opacity layer into reusable MSAA FBO
+      gl.bindFramebuffer(gl.FRAMEBUFFER, res.msaaFbo);
+      gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      drawFullOpacity();
 
-    // 2. Resolve MSAA renderbuffer -> RGBA8 texture
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, res.msaaFbo);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, res.resolveFbo);
-    gl.blitFramebuffer(
-      0,
-      0,
-      this.backingWidth,
-      this.backingHeight,
-      0,
-      0,
-      this.backingWidth,
-      this.backingHeight,
-      gl.COLOR_BUFFER_BIT,
-      gl.NEAREST,
-    );
+      // 2. Resolve MSAA renderbuffer -> RGBA8 texture
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, res.msaaFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, res.resolveFbo);
+      gl.blitFramebuffer(
+        0,
+        0,
+        this.backingWidth,
+        this.backingHeight,
+        0,
+        0,
+        this.backingWidth,
+        this.backingHeight,
+        gl.COLOR_BUFFER_BIT,
+        gl.NEAREST,
+      );
+    } else {
+      // MAX_SAMPLES === 0: bypass MSAA renderbuffer and draw directly into resolveFbo
+      gl.bindFramebuffer(gl.FRAMEBUFFER, res.resolveFbo);
+      gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      drawFullOpacity();
+    }
 
     // 3. Premultiplied alpha composite onto default framebuffer
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);

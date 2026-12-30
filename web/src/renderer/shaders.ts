@@ -74,6 +74,12 @@ void main() {
   } else if (tag == 1) {
     // CIRCLE: [cx, cy, radius, 0, 0, 0, 1, 0]
     vec2 center = a_inst0.xy;
+    if (u_min_width_px <= 0.0 && a_inst0.z * u_zoom_px_per_mm < 0.5) {
+      v_local = vec2(0.0);
+      v_params = vec4(0.0);
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
     float r = max(a_inst0.z, min_half_mm);
     float ext = r + aa_pad;
     vec2 local = a_quad * ext;
