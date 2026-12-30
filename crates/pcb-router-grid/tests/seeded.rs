@@ -669,3 +669,156 @@ fn antipad_web_cost_steers_foreign_through_via_away_from_inner_plane_antipad_pin
         out_on.solution.vias[0].position
     );
 }
+
+#[test]
+fn route_seeded_observed_rejects_invalid_seed_layers_and_clears_fixed_ortho_sagitta() {
+    let mut b = Board::builder("seed_validate", Rect::from_mm(0.0, 0.0, 14.0, 10.0))
+        .layers(2)
+        .rules(DesignRules {
+            trace_width: Nm::from_mm(0.25),
+            clearance: Nm::from_mm(0.20),
+            via_diameter: Nm::from_mm(0.60),
+            via_drill: Nm::from_mm(0.30),
+            edge_clearance: Nm::from_mm(0.30),
+            ..Default::default()
+        });
+    let n1 = b.add_net("N1");
+    let n_fix = b.add_net("FIX");
+    b.add_smd_circle_pad(
+        "P1",
+        Point::mm(2.0, 5.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(n1),
+    );
+    b.add_smd_circle_pad(
+        "P2",
+        Point::mm(12.0, 5.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(n1),
+    );
+    let board = b.build();
+
+    let bad_layer = LayerId(99);
+    let router = GridRouter::new(GridConfig {
+        pitch: Nm::from_mm(0.50),
+        ..Default::default()
+    });
+
+    // 1. seed.validate_layers rejects invalid LayerId in every RouteSeed vector before routing.
+    let bad_seeds = [
+        RouteSeed {
+            locked_tracks: vec![Track {
+                start: Point::mm(4.0, 2.0),
+                end: Point::mm(5.0, 2.0),
+                width: Nm::from_mm(0.25),
+                layer: bad_layer,
+                net: n_fix,
+            }],
+            ..Default::default()
+        },
+        RouteSeed {
+            locked_vias: vec![Via {
+                position: Point::mm(4.0, 2.0),
+                diameter: Nm::from_mm(0.60),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: bad_layer,
+                net: n_fix,
+            }],
+            ..Default::default()
+        },
+        RouteSeed {
+            existing_tracks: vec![Track {
+                start: Point::mm(4.0, 2.0),
+                end: Point::mm(5.0, 2.0),
+                width: Nm::from_mm(0.25),
+                layer: bad_layer,
+                net: n1,
+            }],
+            allow_ripup: true,
+            ..Default::default()
+        },
+        RouteSeed {
+            existing_vias: vec![Via {
+                position: Point::mm(4.0, 2.0),
+                diameter: Nm::from_mm(0.60),
+                drill: Nm::from_mm(0.30),
+                start_layer: bad_layer,
+                end_layer: LayerId(1),
+                net: n1,
+            }],
+            allow_ripup: true,
+            ..Default::default()
+        },
+        RouteSeed {
+            plane_trunks: vec![PlaneTrunk {
+                net: n1,
+                layer: bad_layer,
+                polygons: vec![pcb_core::FilledPolygon::solid(rect_poly(
+                    2.0, 2.0, 4.0, 4.0,
+                ))],
+            }],
+            ..Default::default()
+        },
+    ];
+    for (i, seed) in bad_seeds.iter().enumerate() {
+        let err = router
+            .route_seeded_observed(&board, seed, None)
+            .expect_err(&format!("bad_seeds[{i}] must be rejected"));
+        assert!(
+            matches!(err, pcb_core::RouteError::InvalidBoard(_)),
+            "expected InvalidBoard for bad_seeds[{i}], got {err:?}"
+        );
+    }
+
+    // 2. Fixed-copper orthogonal chord-sagitta: locked foreign track & locked foreign via whose
+    //    clearance halos dip inside the midpoints of East edges along y = 5.0 mm while all
+    //    grid vertices on y = 5.0 mm are clear!
+    //    - Locked track (w=0.25mm, hw=0.125mm): req = 0.125 + 0.125 + 0.20 = 0.45mm.
+    //      Endpoint at (5.25, 4.58) -> dist to midpoint (5.25, 5.0) = 0.42mm < 0.45mm (30 um sagitta!),
+    //      dist to vertices (5.0, 5.0) & (5.5, 5.0) = sqrt(0.25^2 + 0.42^2) = 0.4888mm >= 0.45mm!
+    //    - Locked via (d=0.60mm, hv=0.30mm): req = 0.30 + 0.125 + 0.20 = 0.625mm.
+    //      Center at (8.25, 4.40) -> dist to midpoint (8.25, 5.0) = 0.60mm < 0.625mm (25 um sagitta!),
+    //      dist to vertices (8.0, 5.0) & (8.5, 5.0) = sqrt(0.25^2 + 0.60^2) = 0.6500mm >= 0.625mm!
+    let sagitta_seed = RouteSeed {
+        locked_tracks: vec![Track {
+            start: Point::mm(5.25, 3.50),
+            end: Point::mm(5.25, 4.58),
+            width: Nm::from_mm(0.25),
+            layer: LayerId(0),
+            net: n_fix,
+        }],
+        locked_vias: vec![Via {
+            position: Point::mm(8.25, 4.40),
+            diameter: Nm::from_mm(0.60),
+            drill: Nm::from_mm(0.30),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+            net: n_fix,
+        }],
+        ..Default::default()
+    };
+    let out = router
+        .route_seeded(&board, &sagitta_seed)
+        .expect("seeded route must clear fixed-copper sagitta");
+    let n1_tracks: Vec<&Track> = out.solution.tracks.iter().filter(|t| t.net == n1).collect();
+    assert!(!n1_tracks.is_empty(), "N1 must emit routed tracks");
+    let locked_seg = sagitta_seed.locked_tracks[0].segment();
+    let locked_via_pos = sagitta_seed.locked_vias[0].position;
+    for tr in &n1_tracks {
+        if tr.layer == LayerId(0) {
+            let d_tr = pcb_core::distance::segment_to_segment_distance_nm(tr.segment(), locked_seg);
+            assert!(
+                d_tr >= 450_000.0 - 1e-6,
+                "N1 track {tr:?} violates locked track orthogonal sagitta clearance: d={d_tr}"
+            );
+        }
+        let d_via = pcb_core::distance::point_to_segment_distance_nm(locked_via_pos, tr.segment());
+        assert!(
+            d_via >= 625_000.0 - 1e-6,
+            "N1 track {tr:?} violates locked via orthogonal sagitta clearance: d={d_via}"
+        );
+    }
+}
