@@ -18,19 +18,6 @@ on:
       - ".github/workflows/ui.yml"
   pull_request:
     branches: ["main"]
-    paths:
-      - "crates/pcb-ui/**"
-      - "crates/pcb-core/**"
-      - "crates/pcb-trace/**"
-      - "crates/pcb-pour/**"
-      - "crates/pcb-router-*/**"
-      - "crates/pcb-io/**"
-      - "crates/pcb-svg/**"
-      - "crates/pcb-drc/**"
-      - "crates/pcb-harness/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/ui.yml"
   workflow_dispatch:
 
 permissions:
@@ -41,7 +28,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  pcb-ui:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect relevant path changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only -z "${BASE_SHA}...HEAD" > changed.lst
+          run=false
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              crates/pcb-ui/*|crates/pcb-core/*|crates/pcb-trace/*|crates/pcb-pour/*|crates/pcb-router-*/*|crates/pcb-io/*|crates/pcb-svg/*|crates/pcb-drc/*|crates/pcb-harness/*|Cargo.toml|Cargo.lock|.github/workflows/ui.yml)
+                run=true
+                break
+                ;;
+            esac
+          done < changed.lst
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
+  pcb-ui-ci:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -74,3 +97,29 @@ jobs:
 
       - name: Check pcb-ui licenses with cargo-deny
         run: cargo deny --manifest-path crates/pcb-ui/Cargo.toml check licenses
+
+  pcb-ui:
+    needs: [changes, pcb-ui-ci]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify macOS Desktop UI CI gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_UI: ${{ needs.changes.outputs.run }}
+          CI_RESULT: ${{ needs.pcb-ui-ci.result }}
+        run: |
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "::error::Path-filter job finished with result: ${CHANGES_RESULT}"
+            exit 1
+          fi
+          if [ "${RUN_UI}" != "true" ]; then
+            echo "macOS Desktop UI CI skipped (no relevant paths changed)."
+            exit 0
+          fi
+          if [ "${CI_RESULT}" != "success" ]; then
+            echo "::error::macOS Desktop UI CI job finished with result: ${CI_RESULT}"
+            exit 1
+          fi
+          echo "macOS Desktop UI CI passed."

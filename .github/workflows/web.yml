@@ -19,20 +19,6 @@ on:
       - ".github/workflows/web.yml"
   pull_request:
     branches: ["main"]
-    paths:
-      - "web/**"
-      - "crates/pcb-wasm/**"
-      - "fixtures/kicad/**"
-      - "crates/pcb-core/**"
-      - "crates/pcb-io/**"
-      - "crates/pcb-pour/**"
-      - "crates/pcb-router-grid/**"
-      - "crates/pcb-router-shape/**"
-      - "crates/pcb-trace/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/actions/build-web/**"
-      - ".github/workflows/web.yml"
   workflow_dispatch:
 
 permissions:
@@ -43,7 +29,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  web:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect relevant path changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only -z "${BASE_SHA}...HEAD" > changed.lst
+          run=false
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              web/*|crates/pcb-wasm/*|fixtures/kicad/*|crates/pcb-core/*|crates/pcb-io/*|crates/pcb-pour/*|crates/pcb-router-grid/*|crates/pcb-router-shape/*|crates/pcb-trace/*|Cargo.toml|Cargo.lock|.github/actions/build-web/*|.github/workflows/web.yml)
+                run=true
+                break
+                ;;
+            esac
+          done < changed.lst
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
+  web-ci:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -168,3 +190,29 @@ jobs:
           name: web-dist
           path: web/dist
           if-no-files-found: error
+
+  web:
+    needs: [changes, web-ci]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify Web & WASM CI gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_WEB: ${{ needs.changes.outputs.run }}
+          CI_RESULT: ${{ needs.web-ci.result }}
+        run: |
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "::error::Path-filter job finished with result: ${CHANGES_RESULT}"
+            exit 1
+          fi
+          if [ "${RUN_WEB}" != "true" ]; then
+            echo "Web & WASM CI skipped (no relevant paths changed)."
+            exit 0
+          fi
+          if [ "${CI_RESULT}" != "success" ]; then
+            echo "::error::Web & WASM CI job finished with result: ${CI_RESULT}"
+            exit 1
+          fi
+          echo "Web & WASM CI passed."
