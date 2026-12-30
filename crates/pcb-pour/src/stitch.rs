@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 
 use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
-use pcb_core::{Board, NetId, Point, Rect, Track, Via};
+use pcb_core::{Board, NetId, Point, Rect, Track, UnionFind, Via};
 
 use crate::config::PourPipelineConfig;
 use crate::connectivity::{NetIslandRef, analyze_net_components};
@@ -386,36 +386,15 @@ pub(crate) fn stitch_net_pours(
         islands.iter().map(|isl| isl.polygon.bbox()).collect();
 
     let drill_overlap_r = board.rules.via_drill.0.max(1);
-    let mut comp_parent: Vec<usize> = (0..analysis.component_count).collect();
+    let mut comp_uf = UnionFind::new(analysis.component_count);
     let mut comp_is_live: Vec<bool> = analysis.comp_has_pad.clone();
-
-    let find = |parent: &mut [usize], mut x: usize| -> usize {
-        for _ in 0..parent.len() {
-            let p = parent[x];
-            if p == x {
-                return x;
-            }
-            parent[x] = parent[p];
-            x = p;
-        }
-        x
-    };
-    let union = |parent: &mut [usize], live: &mut [bool], a: usize, b: usize| {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            let is_live = live[ra] || live[rb];
-            parent[rb] = ra;
-            live[ra] = is_live;
-        }
-    };
 
     let mut outcome = StitchOutcome::default();
 
     // Helper: record a newly placed stitching via and merge all components whose islands contain `pt`.
     let place_stitch_via = |pt: Point,
                             vias: &mut Vec<Via>,
-                            comp_parent: &mut [usize],
+                            comp_uf: &mut UnionFind,
                             comp_is_live: &mut [bool],
                             outcome: &mut StitchOutcome|
      -> bool {
@@ -437,7 +416,9 @@ pub(crate) fn stitch_net_pours(
             if isl.polygon.contains_point(pt) {
                 let c = analysis.island_comp[idx];
                 if let Some(fc) = first_comp {
-                    union(comp_parent, comp_is_live, fc, c);
+                    if let Some((kept, absorbed)) = comp_uf.union(fc, c) {
+                        comp_is_live[kept] |= comp_is_live[absorbed];
+                    }
                 } else {
                     first_comp = Some(c);
                 }
@@ -537,7 +518,7 @@ pub(crate) fn stitch_net_pours(
             loop {
                 let mut live_roots: Vec<usize> = Vec::new();
                 for c in 0..analysis.component_count {
-                    let r = find(&mut comp_parent, c);
+                    let r = comp_uf.find(c);
                     if comp_is_live[r] && !live_roots.contains(&r) {
                         live_roots.push(r);
                     }
@@ -549,8 +530,8 @@ pub(crate) fn stitch_net_pours(
                 // Build adjacency over current component roots.
                 let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); analysis.component_count];
                 for (ei, edge) in edges.iter().enumerate() {
-                    let ra = find(&mut comp_parent, edge.comp_a);
-                    let rb = find(&mut comp_parent, edge.comp_b);
+                    let ra = comp_uf.find(edge.comp_a);
+                    let rb = comp_uf.find(edge.comp_b);
                     if ra != rb {
                         adj[ra].push((rb, ei));
                         adj[rb].push((ra, ei));
@@ -614,7 +595,7 @@ pub(crate) fn stitch_net_pours(
                     if place_stitch_via(
                         edges[ei].point,
                         vias,
-                        &mut comp_parent,
+                        &mut comp_uf,
                         &mut comp_is_live,
                         &mut outcome,
                     ) {
@@ -633,7 +614,7 @@ pub(crate) fn stitch_net_pours(
     // =========================================================================
     let mut dead_indices: Vec<usize> = (0..islands.len())
         .filter(|&i| {
-            let r = find(&mut comp_parent, analysis.island_comp[i]);
+            let r = comp_uf.find(analysis.island_comp[i]);
             !comp_is_live[r] && islands[i].area_nm2 >= config.min_rescue_island_area_nm2
         })
         .collect();
@@ -647,7 +628,7 @@ pub(crate) fn stitch_net_pours(
     let spacing = config.island_stitch_spacing_nm.max(drill_overlap_r);
 
     for i in dead_indices {
-        let r = find(&mut comp_parent, analysis.island_comp[i]);
+        let r = comp_uf.find(analysis.island_comp[i]);
         if comp_is_live[r] {
             continue;
         }
@@ -661,7 +642,7 @@ pub(crate) fn stitch_net_pours(
             if islands[j].layer == islands[i].layer {
                 continue;
             }
-            let rj = find(&mut comp_parent, analysis.island_comp[j]);
+            let rj = comp_uf.find(analysis.island_comp[j]);
             if !comp_is_live[rj] {
                 continue;
             }
@@ -698,7 +679,7 @@ pub(crate) fn stitch_net_pours(
         let mut vias_for_island = 0usize;
 
         while let Some((pt, _margin)) = max_margin_interior_point(&candidate_region) {
-            if !place_stitch_via(pt, vias, &mut comp_parent, &mut comp_is_live, &mut outcome) {
+            if !place_stitch_via(pt, vias, &mut comp_uf, &mut comp_is_live, &mut outcome) {
                 break;
             }
             vias_for_island += 1;

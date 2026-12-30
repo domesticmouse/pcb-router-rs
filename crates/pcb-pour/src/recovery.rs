@@ -14,7 +14,7 @@ use std::ops::ControlFlow;
 use pcb_core::distance::{point_to_segment_distance_nm, segment_to_pad_distance_nm};
 use pcb_core::{
     Board, LayerId, LayerRole, NetId, Pad, PlaneTrunk, Point, RouteError, RouteEvent,
-    RouteObserver, RouteSeed, SeededRouter, Track, Via,
+    RouteObserver, RouteSeed, SeededRouter, Track, UnionFind, Via,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -186,24 +186,7 @@ pub(crate) fn recover_tier1_dogbone(
         .collect();
 
     // Track component merges as dog-bones are placed.
-    let mut parent: Vec<usize> = (0..analysis.component_count).collect();
-    let find = |parent: &mut [usize], mut x: usize| -> usize {
-        for _ in 0..parent.len() {
-            if parent[x] == x {
-                break;
-            }
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    };
-    let union = |parent: &mut [usize], a: usize, b: usize| {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            parent[rb] = ra;
-        }
-    };
+    let mut comp_uf = UnionFind::new(analysis.component_count);
 
     // Identify the largest pad-bearing component (preferring most pads, then largest pour area).
     let mut comp_pad_count = vec![0usize; analysis.component_count];
@@ -237,9 +220,7 @@ pub(crate) fn recover_tier1_dogbone(
 
     // Try every pad not yet in `primary_comp` (and if primary_comp has no islands, try all).
     for (pi, &pad) in pads.iter().enumerate() {
-        let my_root = find(&mut parent, analysis.pad_comp[pi]);
-        let target_root = find(&mut parent, primary_comp);
-        if my_root == target_root {
+        if comp_uf.connected(analysis.pad_comp[pi], primary_comp) {
             continue;
         }
 
@@ -248,11 +229,11 @@ pub(crate) fn recover_tier1_dogbone(
         };
 
         // Helper: find which different pad-bearing component (if any) a via at `pt` reaches.
-        let via_hits_other_comp = |pt: Point, parent: &mut [usize]| -> Option<usize> {
-            let cur_my = find(parent, analysis.pad_comp[pi]);
+        let via_hits_other_comp = |pt: Point, comp_uf: &mut UnionFind| -> Option<usize> {
+            let cur_my = comp_uf.find(analysis.pad_comp[pi]);
             for (idx, isl) in islands.iter().enumerate() {
                 if isl.polygon.contains_point(pt) {
-                    let rc = find(parent, analysis.island_comp[idx]);
+                    let rc = comp_uf.find(analysis.island_comp[idx]);
                     if rc != cur_my && analysis.comp_has_pad[analysis.island_comp[idx]] {
                         return Some(rc);
                     }
@@ -265,13 +246,13 @@ pub(crate) fn recover_tier1_dogbone(
         if board.rules.allow_via_in_pad
             && pad.drill.is_none()
             && legality.is_via_legal(board, net_id, pad.position, tracks, vias, 0)
-            && let Some(hit_comp) = via_hits_other_comp(pad.position, &mut parent)
+            && let Some(hit_comp) = via_hits_other_comp(pad.position, &mut comp_uf)
             && let Some(via) = make_through_via(board, net_id, pad.position)
         {
             vias.push(via);
             stats.tier1_vias += 1;
             stats.modified = true;
-            union(&mut parent, analysis.pad_comp[pi], hit_comp);
+            comp_uf.union(analysis.pad_comp[pi], hit_comp);
             continue;
         }
 
@@ -300,11 +281,11 @@ pub(crate) fn recover_tier1_dogbone(
 
                     // Check direct same-layer stub to live pour (no via needed!).
                     if best_stub_only.is_none() {
-                        let cur_my = find(&mut parent, analysis.pad_comp[pi]);
+                        let cur_my = comp_uf.find(analysis.pad_comp[pi]);
                         let mut same_layer_hit = None;
                         for (idx, isl) in islands.iter().enumerate() {
                             if isl.layer == pad_layer && isl.polygon.contains_point(pt) {
-                                let rc = find(&mut parent, analysis.island_comp[idx]);
+                                let rc = comp_uf.find(analysis.island_comp[idx]);
                                 if rc != cur_my && analysis.comp_has_pad[analysis.island_comp[idx]]
                                 {
                                     same_layer_hit = Some(rc);
@@ -331,7 +312,7 @@ pub(crate) fn recover_tier1_dogbone(
                     // Check dog-bone stub + Through-Via.
                     if r >= min_via_r
                         && best_via_candidate.is_none()
-                        && let Some(hit_comp) = via_hits_other_comp(pt, &mut parent)
+                        && let Some(hit_comp) = via_hits_other_comp(pt, &mut comp_uf)
                         && legality.is_via_legal(board, net_id, pt, tracks, vias, 0)
                         && legality.is_track_legal(
                             board,
@@ -364,7 +345,7 @@ pub(crate) fn recover_tier1_dogbone(
                 });
                 stats.tier1_tracks += 1;
                 stats.modified = true;
-                union(&mut parent, analysis.pad_comp[pi], hit_comp);
+                comp_uf.union(analysis.pad_comp[pi], hit_comp);
                 break;
             } else if let Some((_, pt, hit_comp)) = best_via_candidate
                 && let Some(via) = make_through_via(board, net_id, pt)
@@ -380,7 +361,7 @@ pub(crate) fn recover_tier1_dogbone(
                 stats.tier1_tracks += 1;
                 stats.tier1_vias += 1;
                 stats.modified = true;
-                union(&mut parent, analysis.pad_comp[pi], hit_comp);
+                comp_uf.union(analysis.pad_comp[pi], hit_comp);
                 break;
             }
         }
