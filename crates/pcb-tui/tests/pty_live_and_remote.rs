@@ -68,8 +68,8 @@ fn live_grid_routing_scrub_and_two_stage_ctrl_c() {
         "expected FollowLive [Live ●] indicator after Space"
     );
 
-    // Trigger a fresh run (`r`) and immediately press Ctrl+C once (stops if still Running, or
-    // quits if already finished), then press Ctrl+C again if still running to exit cleanly.
+    // Quit via Ctrl+C while idle (two-stage active-run Ctrl+C stop -> quit is verified separately
+    // on a longer-running fixture in `two_stage_ctrl_c_stops_active_run_then_quits`).
     session
         .send(b"\x03")
         .expect("send Ctrl+C when idle to quit");
@@ -78,6 +78,68 @@ fn live_grid_routing_scrub_and_two_stage_ctrl_c() {
     assert!(
         outcome.status.success(),
         "expected exit 0 after Ctrl+C, got {:?}",
+        outcome.status
+    );
+    assert_termios_restored(&format!("{:?}", outcome.termios.local_modes));
+    assert!(
+        outcome.output.windows(8).any(|w| w == b"\x1b[?1049l"),
+        "expected alternate screen leave sequence on exit"
+    );
+    assert_no_protocol_violations(&outcome.output, 120, 30, cell.width_px, cell.height_px);
+}
+
+#[test]
+fn two_stage_ctrl_c_stops_active_run_then_quits() {
+    let mut profile = Profile::ghostty();
+    if let Some(gfx) = &mut profile.graphics {
+        gfx.transports = tgk_term::harness::Transports::REMOTE;
+    }
+    let cell = profile.cell_size.expect("ghostty profile has cell size");
+
+    let session = Harness::new(profile)
+        .size(120, 30)
+        .run(|| {
+            // `kick_drum` with ShapeRouter stays in `Running` long enough to deterministically
+            // observe first-press Ctrl+C cooperative stop before second-press Ctrl+C quit.
+            let cli =
+                Cli::try_parse_args(["pcb-tui", "-f", "kick_drum", "-m", "shape"]).expect("parse");
+            let opts = default_app_options().transport(Some(Transport::Inline));
+            let code = run_cli_with_options(&cli, opts);
+            assert_eq!(code, std::process::ExitCode::SUCCESS);
+        })
+        .expect("spawn two-stage ctrl+c harness");
+
+    assert!(
+        session.wait_for(b"Running", TIMEOUT),
+        "timed out waiting for active Running state on kick_drum"
+    );
+
+    // First Ctrl+C cooperatively stops the active run without exiting.
+    let before_stop = session.output_len();
+    session.send(b"\x03").expect("send first Ctrl+C to stop");
+    let stop_deadline = std::time::Instant::now() + TIMEOUT;
+    let mut saw_stop = false;
+    while std::time::Instant::now() < stop_deadline {
+        let out = session.output();
+        let tail = &out[before_stop.min(out.len())..];
+        if tail.windows(8).any(|w| w == b"Stopping") || tail.windows(9).any(|w| w == b"Cancelled") {
+            saw_stop = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        saw_stop,
+        "expected Stopping or Cancelled status after first Ctrl+C"
+    );
+
+    // Second Ctrl+C while Stopping/Cancelled exits cleanly.
+    session.send(b"\x03").expect("send second Ctrl+C to quit");
+    let outcome = session.wait(TIMEOUT).expect("wait for clean exit");
+
+    assert!(
+        outcome.status.success(),
+        "expected exit 0 after second Ctrl+C, got {:?}",
         outcome.status
     );
     assert_termios_restored(&format!("{:?}", outcome.termios.local_modes));
@@ -192,6 +254,7 @@ fn sigterm_clean_shutdown_restores_termios_and_leaves_alt_screen() {
     if let Some(gfx) = &mut profile.graphics {
         gfx.transports = tgk_term::harness::Transports::REMOTE;
     }
+    let cell = profile.cell_size.expect("ghostty profile has cell size");
 
     let pid_path = std::env::temp_dir().join("pcb_tui_test_sigterm.pid");
 
@@ -237,4 +300,5 @@ fn sigterm_clean_shutdown_restores_termios_and_leaves_alt_screen() {
         outcome.output.windows(8).any(|w| w == b"\x1b[?1049l"),
         "expected alternate screen leave sequence on SIGTERM"
     );
+    assert_no_protocol_violations(&outcome.output, 100, 26, cell.width_px, cell.height_px);
 }

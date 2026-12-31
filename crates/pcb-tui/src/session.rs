@@ -86,15 +86,34 @@ pub const fn poll_interval(
     }
 }
 
-/// Compute the next `App::next(deadline)` wakeup instant from `now`.
-#[must_use]
-pub fn compute_next_deadline(
-    now: Instant,
-    status: &RunStatus,
-    scrub_mode: ScrubMode,
-    is_inline: bool,
-) -> Option<Instant> {
-    poll_interval(status, scrub_mode, is_inline).map(|interval| now + interval)
+struct RunWatermark {
+    events: usize,
+    evicted: usize,
+    status: RunStatus,
+    phase: Option<RoutePhase>,
+    elapsed: Duration,
+    elapsed_bucket: u64,
+}
+
+impl RunWatermark {
+    fn sample(handle: &RunHandle) -> Self {
+        // Read event_count (Acquire) before evicted_count (Acquire) to pair with WorkerObserver's
+        // Release stores (evicted_count then event_count).
+        let events = handle.event_count();
+        let evicted = handle.evicted_count();
+        let status = handle.status();
+        let phase = handle.current_phase();
+        let elapsed = handle.elapsed();
+        let elapsed_bucket = (elapsed.as_millis() as u64) / ELAPSED_BUCKET_MS;
+        Self {
+            events,
+            evicted,
+            status,
+            phase,
+            elapsed,
+            elapsed_bucket,
+        }
+    }
 }
 
 /// Pure, clock-injected session state tracking the active routing run, snapshot memoization,
@@ -152,29 +171,24 @@ impl RoutingSession {
     /// Attach a newly started background [`RunHandle`], resetting snapshot cache and workbench
     /// timeline counters to follow the new run live.
     pub fn attach_run(&mut self, handle: RunHandle, workbench: &mut WorkbenchState, now: Instant) {
-        let events = handle.event_count();
-        let evicted = handle.evicted_count();
-        let status = handle.status();
-        let phase = handle.current_phase();
-        let elapsed = handle.elapsed();
-        let elapsed_bucket = (elapsed.as_millis() as u64) / ELAPSED_BUCKET_MS;
+        let wm = RunWatermark::sample(&handle);
 
         self.active_run = Some(handle);
         self.cached_snapshot = None;
-        self.last_seen_events = events;
-        self.last_seen_evicted = evicted;
-        self.last_seen_status = status.clone();
-        self.last_seen_phase = phase;
-        self.last_elapsed_bucket = elapsed_bucket;
+        self.last_seen_events = wm.events;
+        self.last_seen_evicted = wm.evicted;
+        self.last_seen_status = wm.status.clone();
+        self.last_seen_phase = wm.phase;
+        self.last_elapsed_bucket = wm.elapsed_bucket;
         self.last_poll_at = Some(now);
         self.board_dirty = true;
         self.chrome_dirty = true;
 
         workbench.scrub_mode = ScrubMode::FollowLive;
-        workbench.status = status;
-        workbench.current_phase = phase;
-        workbench.elapsed = elapsed;
-        workbench.total_events = events;
+        workbench.status = wm.status;
+        workbench.current_phase = wm.phase;
+        workbench.elapsed = wm.elapsed;
+        workbench.total_events = wm.events;
         workbench.current_event_label = None;
         if workbench.error_banner.take().is_some() {
             workbench.recompute_layout();
@@ -251,34 +265,27 @@ impl RoutingSession {
             return PollOutcome::default();
         }
 
-        // Read event_count (Acquire) before evicted_count (Acquire) to pair with WorkerObserver's
-        // Release stores (evicted_count then event_count).
-        let events = handle.event_count();
-        let evicted = handle.evicted_count();
-        let status = handle.status();
-        let phase = handle.current_phase();
-        let elapsed = handle.elapsed();
-        let elapsed_bucket = (elapsed.as_millis() as u64) / ELAPSED_BUCKET_MS;
+        let wm = RunWatermark::sample(handle);
 
-        let delta_evicted = evicted.saturating_sub(self.last_seen_evicted);
+        let delta_evicted = wm.evicted.saturating_sub(self.last_seen_evicted);
         if delta_evicted > 0 {
             workbench.scrub_mode.adjust_for_eviction(delta_evicted);
         }
 
-        let events_changed = events != self.last_seen_events || delta_evicted > 0;
-        let first_event_arrived = self.last_seen_events == 0 && events > 0;
+        let events_changed = wm.events != self.last_seen_events || delta_evicted > 0;
+        let first_event_arrived = self.last_seen_events == 0 && wm.events > 0;
         let mut board_dirty = delta_evicted > 0
             || first_event_arrived
             || (workbench.scrub_mode.is_live() && events_changed);
 
-        let reached_terminal = self.last_seen_status.is_active() && !status.is_active();
-        let status_changed = status != self.last_seen_status;
-        let phase_changed = phase != self.last_seen_phase;
-        let elapsed_changed = elapsed_bucket != self.last_elapsed_bucket || reached_terminal;
+        let reached_terminal = self.last_seen_status.is_active() && !wm.status.is_active();
+        let status_changed = wm.status != self.last_seen_status;
+        let phase_changed = wm.phase != self.last_seen_phase;
+        let elapsed_changed = wm.elapsed_bucket != self.last_elapsed_bucket || reached_terminal;
         let chrome_dirty = events_changed || status_changed || phase_changed || elapsed_changed;
 
         if status_changed {
-            if let RunStatus::Error(msg) = &status {
+            if let RunStatus::Error(msg) = &wm.status {
                 let prev_rect = workbench.layout.board_rect;
                 workbench.error_banner = Some(msg.clone());
                 workbench.recompute_layout();
@@ -286,17 +293,17 @@ impl RoutingSession {
                     board_dirty = true;
                 }
             }
-            workbench.status = status.clone();
+            workbench.status = wm.status.clone();
         }
-        workbench.current_phase = phase;
-        workbench.elapsed = elapsed;
-        workbench.total_events = events;
+        workbench.current_phase = wm.phase;
+        workbench.elapsed = wm.elapsed;
+        workbench.total_events = wm.events;
 
-        self.last_seen_events = events;
-        self.last_seen_evicted = evicted;
-        self.last_seen_status = status;
-        self.last_seen_phase = phase;
-        self.last_elapsed_bucket = elapsed_bucket;
+        self.last_seen_events = wm.events;
+        self.last_seen_evicted = wm.evicted;
+        self.last_seen_status = wm.status;
+        self.last_seen_phase = wm.phase;
+        self.last_elapsed_bucket = wm.elapsed_bucket;
         self.last_poll_at = Some(now);
 
         self.board_dirty |= board_dirty;
@@ -476,23 +483,24 @@ mod tests {
 
     #[test]
     fn clock_injected_deadlines_match_spec_cadences() {
+        let session = RoutingSession::new();
         let t0 = Instant::now();
 
         // Idle -> None (0% idle CPU)
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Idle, ScrubMode::FollowLive, false),
+            session.next_deadline(t0, &RunStatus::Idle, ScrubMode::FollowLive, false),
             None
         );
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Finished, ScrubMode::FollowLive, true),
+            session.next_deadline(t0, &RunStatus::Finished, ScrubMode::FollowLive, true),
             None
         );
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Cancelled, ScrubMode::Pinned(0), false),
+            session.next_deadline(t0, &RunStatus::Cancelled, ScrubMode::Pinned(0), false),
             None
         );
         assert_eq!(
-            compute_next_deadline(
+            session.next_deadline(
                 t0,
                 &RunStatus::Error("x".into()),
                 ScrubMode::FollowLive,
@@ -503,33 +511,33 @@ mod tests {
 
         // Local + FollowLive -> 16 ms
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Running, ScrubMode::FollowLive, false),
+            session.next_deadline(t0, &RunStatus::Running, ScrubMode::FollowLive, false),
             Some(t0 + Duration::from_millis(16))
         );
 
         // Inline/SSH + FollowLive -> 100 ms
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Running, ScrubMode::FollowLive, true),
+            session.next_deadline(t0, &RunStatus::Running, ScrubMode::FollowLive, true),
             Some(t0 + Duration::from_millis(100))
         );
 
         // Pinned (local or Inline) -> 250 ms
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Running, ScrubMode::Pinned(3), false),
+            session.next_deadline(t0, &RunStatus::Running, ScrubMode::Pinned(3), false),
             Some(t0 + Duration::from_millis(250))
         );
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Running, ScrubMode::Pinned(3), true),
+            session.next_deadline(t0, &RunStatus::Running, ScrubMode::Pinned(3), true),
             Some(t0 + Duration::from_millis(250))
         );
 
         // Stopping -> 250 ms
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Stopping, ScrubMode::FollowLive, false),
+            session.next_deadline(t0, &RunStatus::Stopping, ScrubMode::FollowLive, false),
             Some(t0 + Duration::from_millis(250))
         );
         assert_eq!(
-            compute_next_deadline(t0, &RunStatus::Stopping, ScrubMode::FollowLive, true),
+            session.next_deadline(t0, &RunStatus::Stopping, ScrubMode::FollowLive, true),
             Some(t0 + Duration::from_millis(250))
         );
     }
@@ -551,16 +559,15 @@ mod tests {
         let mut session = RoutingSession::new();
         let t0 = Instant::now();
 
-        // Create a second run with a tiny board and manually verify empty-frame-0 guard via
-        // a pre-cancelled handle (0 events).
-        let cancelled_board = tiny_board();
+        // Verify empty-frame-0 guard via a zero-event handle (KiCadReference exits with 0 events).
+        let empty_board = tiny_board();
         let empty_handle = controller
             .start_run_with_limits(
-                cancelled_board,
+                empty_board,
                 EngineMode::KiCadReference,
                 TimelineLimits::DESKTOP,
             )
-            .expect("start cancelled run");
+            .expect("start zero-event run");
         wait_for_terminal(&empty_handle);
         assert_eq!(empty_handle.event_count(), 0);
 

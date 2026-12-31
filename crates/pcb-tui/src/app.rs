@@ -24,7 +24,7 @@ use crate::diagnostics::{
     exit_code,
 };
 use crate::renderer::BoardRenderer;
-use crate::session::{RoutingSession, SnapshotKey};
+use crate::session::{ResolvedFrame, RoutingSession, SnapshotKey};
 use crate::workbench::{BoardSource, WorkbenchEffects, WorkbenchState};
 
 /// Build the default `tgk::Options` for `pcb-tui` (`max_fps = 60`, `Preference::Sharpness`,
@@ -359,23 +359,14 @@ impl SessionLoop<'_> {
     fn poll_and_flush(&mut self, app: &mut App) -> Result<(), tgk::AppError> {
         let outcome = self.session.poll(&mut self.workbench, Instant::now());
         if outcome.board_dirty {
-            let resolved = self.session.resolve_frame(self.workbench.scrub_mode);
-            let meta_eff = self
-                .workbench
-                .update_timeline_meta(self.workbench.total_events, resolved.meta);
-            if meta_eff.chrome_dirty {
-                self.session.mark_chrome_dirty();
-            }
+            let _ = self.resolve_and_sync_meta();
         }
         self.flush_dirty(app)
     }
 
     fn handle_redraw(&mut self, app: &mut App) -> Result<(), tgk::AppError> {
         if self.workbench.layout.too_small {
-            if self.session.chrome_dirty() {
-                self.workbench.paint_chrome(app.text());
-                self.session.clear_chrome_dirty();
-            }
+            self.paint_chrome_if_dirty(app);
             return Ok(());
         }
 
@@ -404,6 +395,17 @@ impl SessionLoop<'_> {
         Ok(())
     }
 
+    fn resolve_and_sync_meta(&mut self) -> ResolvedFrame {
+        let resolved = self.session.resolve_frame(self.workbench.scrub_mode);
+        let meta_eff = self
+            .workbench
+            .update_timeline_meta(self.workbench.total_events, resolved.meta);
+        if meta_eff.chrome_dirty {
+            self.session.mark_chrome_dirty();
+        }
+        resolved
+    }
+
     fn sync_renderer_frame(&mut self) {
         if !self.workbench.mode.is_routed() {
             if self.pushed_frame != Some(PushedFrame::Reference) {
@@ -413,14 +415,7 @@ impl SessionLoop<'_> {
             return;
         }
 
-        let resolved = self.session.resolve_frame(self.workbench.scrub_mode);
-        let meta_eff = self
-            .workbench
-            .update_timeline_meta(self.workbench.total_events, resolved.meta);
-        if meta_eff.chrome_dirty {
-            self.session.mark_chrome_dirty();
-        }
-
+        let resolved = self.resolve_and_sync_meta();
         let next_key = match resolved.key {
             Some(key) => PushedFrame::Routed(key),
             None => PushedFrame::Empty,
@@ -428,6 +423,19 @@ impl SessionLoop<'_> {
         if self.pushed_frame != Some(next_key) {
             self.renderer.set_frame(resolved.snapshot);
             self.pushed_frame = Some(next_key);
+        }
+    }
+
+    fn detach_active_run(&mut self) {
+        self.controller.cancel_active();
+        self.session.clear_run();
+        self.pushed_frame = None;
+    }
+
+    fn paint_chrome_if_dirty(&mut self, app: &mut App) {
+        if self.session.chrome_dirty() {
+            self.workbench.paint_chrome(app.text());
+            self.session.clear_chrome_dirty();
         }
     }
 
@@ -467,11 +475,9 @@ impl SessionLoop<'_> {
         if let Some(candidate) = effects.load_board.take() {
             match load_board_source(&candidate, &self.fixtures_dir) {
                 Ok(loaded) => {
-                    self.controller.cancel_active();
-                    self.session.clear_run();
+                    self.detach_active_run();
                     self.session
                         .set_reference_frame(Some(Arc::clone(&loaded.reference_frame)));
-                    self.pushed_frame = None;
 
                     let load_eff = self
                         .workbench
@@ -494,10 +500,8 @@ impl SessionLoop<'_> {
         }
 
         if !self.workbench.mode.is_routed() && self.session.active_run().is_some() {
-            self.controller.cancel_active();
-            self.session.clear_run();
+            self.detach_active_run();
             self.workbench.elapsed = Duration::ZERO;
-            self.pushed_frame = None;
             effects.board_dirty = true;
             effects.chrome_dirty = true;
         }
@@ -518,20 +522,16 @@ impl SessionLoop<'_> {
 
     fn flush_dirty(&mut self, app: &mut App) -> Result<(), tgk::AppError> {
         if self.workbench.layout.too_small {
-            if self.session.chrome_dirty() {
-                self.workbench.paint_chrome(app.text());
-                self.session.clear_chrome_dirty();
-            }
+            self.paint_chrome_if_dirty(app);
             return Ok(());
         }
 
         if self.session.board_dirty() {
             app.request_redraw(self.surface)?;
-        } else if self.session.chrome_dirty() {
+        } else {
             // Chrome-only update: mutate TextLayer standalone with zero vello_cpu work
             // and zero TGP upload.
-            self.workbench.paint_chrome(app.text());
-            self.session.clear_chrome_dirty();
+            self.paint_chrome_if_dirty(app);
         }
 
         Ok(())
