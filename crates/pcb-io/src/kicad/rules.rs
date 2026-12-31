@@ -287,33 +287,27 @@ pub(super) fn resolve_design_rules(
             rules.allow_blind_buried_vias = true;
             inferred = true;
         }
-        if vias.iter().any(|v| v.kind == ViaKind::Micro) {
-            if !setup_set_microvias && !rules.allow_microvias {
-                rules.allow_microvias = true;
-                inferred = true;
-            }
-            if let Some(min_mvd) = vias
-                .iter()
-                .filter(|v| v.kind == ViaKind::Micro)
-                .map(|v| v.diameter)
-                .filter(|d| d.0 > 20_000)
-                .min()
-                && min_mvd < rules.effective_min_microvia_diameter()
-            {
-                rules.min_microvia_diameter = Some(min_mvd);
-                inferred = true;
-            }
-            if let Some(min_mvdr) = vias
-                .iter()
-                .filter(|v| v.kind == ViaKind::Micro)
-                .map(|v| v.drill)
-                .filter(|d| d.0 > 10_000)
-                .min()
-                && min_mvdr < rules.effective_min_microvia_drill()
-            {
-                rules.min_microvia_drill = Some(min_mvdr);
-                inferred = true;
-            }
+        if let Some(min_mvd) = vias
+            .iter()
+            .filter(|v| v.kind == ViaKind::Micro)
+            .map(|v| v.diameter)
+            .filter(|d| d.0 > 20_000)
+            .min()
+            && min_mvd < rules.effective_min_microvia_diameter()
+        {
+            rules.min_microvia_diameter = Some(min_mvd);
+            inferred = true;
+        }
+        if let Some(min_mvdr) = vias
+            .iter()
+            .filter(|v| v.kind == ViaKind::Micro)
+            .map(|v| v.drill)
+            .filter(|d| d.0 > 10_000)
+            .min()
+            && min_mvdr < rules.effective_min_microvia_drill()
+        {
+            rules.min_microvia_drill = Some(min_mvdr);
+            inferred = true;
         }
         if inferred {
             source = RuleSource::InferredFromCopper;
@@ -998,5 +992,276 @@ mod tests {
         assert!(!glob_match("CLK_?", "CLK_12"));
         assert!(glob_match("?é*Ω", "xé_net_Ω"));
         assert!(!glob_match("?é*Ω", "xé_net_A"));
+    }
+
+    #[test]
+    fn setup_microvia_flags_and_minimums_and_clamping() {
+        use crate::sexpr::parse_sexpr;
+        use pcb_core::{Layer, LayerId, NetId, Point, Via, ViaKind};
+
+        let layers = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(1), "In1.Cu"),
+            Layer::new(LayerId(2), "B.Cu"),
+        ];
+        let mut nets = vec![Net::new(NetId(1), "SIG")];
+        let net_map = HashMap::from([("SIG".to_string(), NetId(1))]);
+
+        let micro_via = Via {
+            net: NetId(1),
+            position: Point::mm(5.0, 5.0),
+            diameter: Nm::from_mm(0.2),
+            drill: Nm::from_mm(0.1),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+            protection: None,
+            kind: ViaKind::Micro,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        };
+
+        let mut warnings = Vec::new();
+
+        // (setup (uvias_allowed yes)) alone (no vias) sets allow_microvias = true and KicadPcbSetup.
+        let root_yes_only = parse_sexpr("(kicad_pcb (setup (uvias_allowed yes)))").unwrap();
+        let (rules_yes_only, src_yes_only) = resolve_design_rules(
+            &root_yes_only,
+            None,
+            &DesignRulesOverride::default(),
+            &layers,
+            &[],
+            &[],
+            &mut nets,
+            &net_map,
+            &mut warnings,
+        );
+        assert!(rules_yes_only.allow_microvias);
+        assert_eq!(src_yes_only, RuleSource::KicadPcbSetup);
+
+        // (setup (uvias_allowed yes) (uvia_min_size 0.2) (uvia_min_drill 0.1))
+        let root_yes = parse_sexpr(
+            "(kicad_pcb (setup (uvias_allowed yes) (uvia_min_size 0.2) (uvia_min_drill 0.1)))",
+        )
+        .unwrap();
+        let (rules_yes, src_yes) = resolve_design_rules(
+            &root_yes,
+            None,
+            &DesignRulesOverride::default(),
+            &layers,
+            &[],
+            std::slice::from_ref(&micro_via),
+            &mut nets,
+            &net_map,
+            &mut warnings,
+        );
+        assert!(rules_yes.allow_microvias);
+        assert_eq!(rules_yes.min_microvia_diameter, Some(Nm::from_mm(0.2)));
+        assert_eq!(rules_yes.min_microvia_drill, Some(Nm::from_mm(0.1)));
+        // Equal to effective min -> NOT inferred!
+        assert_eq!(src_yes, RuleSource::KicadPcbSetup);
+
+        // (setup (uvias_allowed no) (uvia_min_size 0) (uvia_min_drill 0)) prevents auto-enable and ignores 0.
+        let root_no = parse_sexpr(
+            "(kicad_pcb (setup (uvias_allowed no) (uvia_min_size 0) (uvia_min_drill 0)))",
+        )
+        .unwrap();
+        let (rules_no, _) = resolve_design_rules(
+            &root_no,
+            None,
+            &DesignRulesOverride::default(),
+            &layers,
+            &[],
+            &[],
+            &mut nets,
+            &net_map,
+            &mut warnings,
+        );
+        assert!(!rules_no.allow_microvias);
+        assert_eq!(rules_no.min_microvia_diameter, None);
+        assert_eq!(rules_no.min_microvia_drill, None);
+
+        // Non-positive setup values (-0.1) also ignored; explicit microvia drill >= diam is clamped.
+        let root_neg = parse_sexpr(
+            "(kicad_pcb (setup (uvias_allowed no) (uvia_min_size -0.1) (uvia_min_drill -0.1)))",
+        )
+        .unwrap();
+        let (rules_neg, _) = resolve_design_rules(
+            &root_neg,
+            None,
+            &DesignRulesOverride::default(),
+            &layers,
+            &[],
+            std::slice::from_ref(&micro_via),
+            &mut nets,
+            &net_map,
+            &mut warnings,
+        );
+        assert!(!rules_neg.allow_microvias);
+
+        // Clamp when effective_min_microvia_drill >= effective_min_microvia_diameter.
+        let ov_clamp = DesignRulesOverride {
+            min_microvia_diameter: Some(Nm::from_mm(0.2)),
+            min_microvia_drill: Some(Nm::from_mm(0.2)),
+            ..Default::default()
+        };
+        let empty_root = parse_sexpr("(kicad_pcb)").unwrap();
+        let (rules_clamped, _) = resolve_design_rules(
+            &empty_root,
+            None,
+            &ov_clamp,
+            &layers,
+            &[],
+            &[],
+            &mut nets,
+            &net_map,
+            &mut warnings,
+        );
+        assert_eq!(rules_clamped.min_microvia_drill, Some(Nm::from_mm(0.1)));
+    }
+
+    #[test]
+    fn copper_inference_separates_standard_and_microvias_and_respects_noise_floors() {
+        use crate::sexpr::parse_sexpr;
+        use pcb_core::{Layer, LayerId, NetId, Point, Via, ViaKind};
+
+        let layers = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(1), "In1.Cu"),
+            Layer::new(LayerId(2), "B.Cu"),
+        ];
+        let mut nets = vec![Net::new(NetId(1), "SIG")];
+        let net_map = HashMap::from([("SIG".to_string(), NetId(1))]);
+        let empty_root = parse_sexpr("(kicad_pcb)").unwrap();
+        let mut warnings = Vec::new();
+
+        let std_via = Via {
+            net: NetId(1),
+            position: Point::mm(1.0, 1.0),
+            diameter: Nm::from_mm(0.5),
+            drill: Nm::from_mm(0.25),
+            start_layer: LayerId(0),
+            end_layer: LayerId(2),
+            protection: None,
+            kind: ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        };
+        let tiny_std_via = Via {
+            diameter: Nm::from_mm(0.5),
+            drill: Nm(20_000), // exactly at noise floor -> must be ignored (> 20_000)
+            ..std_via.clone()
+        };
+        let micro_via = Via {
+            diameter: Nm::from_mm(0.18),
+            drill: Nm::from_mm(0.08),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+            kind: ViaKind::Micro,
+            ..std_via.clone()
+        };
+        let tiny_micro_via = Via {
+            diameter: Nm(20_000), // exactly at noise floor (> 20_000)
+            drill: Nm(10_000),    // exactly at noise floor (> 10_000)
+            ..micro_via.clone()
+        };
+
+        let (rules, src) = resolve_design_rules(
+            &empty_root,
+            None,
+            &DesignRulesOverride::default(),
+            &layers,
+            &[],
+            &[std_via, tiny_std_via, micro_via, tiny_micro_via],
+            &mut nets,
+            &net_map,
+            &mut warnings,
+        );
+        assert_eq!(src, RuleSource::InferredFromCopper);
+        assert_eq!(rules.via_diameter, Nm::from_mm(0.5));
+        assert_eq!(rules.via_drill, Nm::from_mm(0.25));
+        assert!(rules.allow_microvias);
+        assert_eq!(rules.min_microvia_diameter, Some(Nm::from_mm(0.18)));
+        assert_eq!(rules.min_microvia_drill, Some(Nm::from_mm(0.08)));
+
+        // Standard via smaller than default microvia floor must NOT affect microvia inference.
+        let small_std = Via {
+            net: NetId(1),
+            position: Point::mm(2.0, 2.0),
+            diameter: Nm::from_mm(0.15),
+            drill: Nm::from_mm(0.05),
+            start_layer: LayerId(0),
+            end_layer: LayerId(2),
+            protection: None,
+            kind: ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        };
+        let big_micro = Via {
+            diameter: Nm::from_mm(0.3),
+            drill: Nm::from_mm(0.15),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+            kind: ViaKind::Micro,
+            ..small_std.clone()
+        };
+        let (rules2, _) = resolve_design_rules(
+            &empty_root,
+            None,
+            &DesignRulesOverride::default(),
+            &layers,
+            &[],
+            &[small_std, big_micro],
+            &mut nets,
+            &net_map,
+            &mut warnings,
+        );
+        assert_eq!(rules2.min_microvia_diameter, None);
+        assert_eq!(rules2.min_microvia_drill, None);
+    }
+
+    #[test]
+    fn clamp_net_via_targets_and_kicad_pro_microvia_zero_guards() {
+        use pcb_core::NetId;
+
+        let rules = DesignRules {
+            via_diameter: Nm::from_mm(0.6),
+            via_drill: Nm::from_mm(0.3),
+            min_via_annular_ring: Some(Nm::from_mm(0.15)),
+            ..DesignRules::default()
+        };
+
+        // Non-positive via_drill with positive via_diameter returns early without mutating.
+        let mut net_bad = Net::new(NetId(1), "BAD");
+        net_bad.via_diameter = Some(Nm::from_mm(0.4));
+        net_bad.via_drill = Some(Nm::ZERO);
+        clamp_net_via_targets(&mut net_bad, &rules);
+        assert_eq!(net_bad.via_diameter, Some(Nm::from_mm(0.4)));
+        assert_eq!(net_bad.via_drill, Some(Nm::ZERO));
+
+        // eff_vd == min_diam_for_drill (0.3 + 2*0.15 = 0.6 == rules.via_diameter) leaves via_diameter None.
+        let mut net_exact = Net::new(NetId(2), "EXACT");
+        net_exact.via_drill = Some(Nm::from_mm(0.3));
+        clamp_net_via_targets(&mut net_exact, &rules);
+        assert_eq!(net_exact.via_diameter, None);
+
+        // .kicad_pro with 0.0 / negative microvia rules must be ignored.
+        let pro_zero: KicadPro = serde_json::from_str(
+            r#"{"board":{"design_settings":{"rules":{"min_microvia_diameter":0.0,"min_microvia_drill":0.0}}}}"#,
+        )
+        .unwrap();
+        let mut r = DesignRules::default();
+        assert!(!apply_kicad_pro_rules(&pro_zero, &mut r, &mut []));
+        assert_eq!(r.min_microvia_diameter, None);
+        assert_eq!(r.min_microvia_drill, None);
+
+        let pro_neg: KicadPro = serde_json::from_str(
+            r#"{"board":{"design_settings":{"rules":{"min_microvia_drill":-0.1}}}}"#,
+        )
+        .unwrap();
+        assert!(!apply_kicad_pro_rules(&pro_neg, &mut r, &mut []));
+        assert_eq!(r.min_microvia_drill, None);
     }
 }

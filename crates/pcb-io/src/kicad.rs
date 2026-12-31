@@ -1076,9 +1076,7 @@ fn strip_unused_layers(
     zones: &[ZoneOutline],
     filled_zones: &[FilledZone],
 ) {
-    let any_pad = pads
-        .iter()
-        .any(|p| p.drill.is_some() && p.remove_unused_layers);
+    let any_pad = pads.iter().any(|p| p.remove_unused_layers);
     let any_via = vias.iter().any(|v| v.remove_unused_layers);
     if !any_pad && !any_via {
         return;
@@ -1274,5 +1272,359 @@ mod tests {
             "export error: unmapped copper layer L9"
         );
         assert!(exp_err.source().is_none());
+    }
+
+    #[test]
+    fn layer_list_to_set_compacts_empty_single_partial_and_all() {
+        assert_eq!(layer_list_to_set(vec![], 0), LayerSet::Some(vec![]));
+        assert_eq!(layer_list_to_set(vec![], 2), LayerSet::Some(vec![]));
+        assert_eq!(
+            layer_list_to_set(vec![LayerId(0)], 2),
+            LayerSet::Single(LayerId(0))
+        );
+        assert_eq!(
+            layer_list_to_set(vec![LayerId(0), LayerId(1)], 2),
+            LayerSet::All
+        );
+        assert_eq!(
+            layer_list_to_set(vec![LayerId(0), LayerId(2)], 4),
+            LayerSet::Some(vec![LayerId(0), LayerId(2)])
+        );
+    }
+
+    #[test]
+    fn version_20240108_uses_uuid_style_and_copper_graphic_arc_cap_warns() {
+        let pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+            (gr_rect (start 0 0) (end 250 250) (layer "Edge.Cuts"))
+            (gr_circle (center 120 120) (end 220 120) (width 0.2) (layer "F.Cu"))
+        )"#;
+        let opts = KicadLoadOptions {
+            arc_tolerance_mm: Some(1e-6),
+            ..KicadLoadOptions::default()
+        };
+        let loaded = parse_kicad_pcb_str(pcb, None, &opts).expect("parse should succeed");
+        assert_eq!(loaded.metadata.uuid_style, KicadUuidStyle::Uuid);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("arc/circle primitive(s) hit the")),
+            "expected copper graphic arc cap warning, got {:?}",
+            loaded.warnings
+        );
+    }
+
+    fn make_four_layers() -> Vec<Layer> {
+        vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(1), "In1.Cu"),
+            Layer::new(LayerId(2), "In2.Cu"),
+            Layer::new(LayerId(3), "B.Cu"),
+        ]
+    }
+
+    fn make_tht_pad(
+        id: u32,
+        pos: Point,
+        net: Option<pcb_core::NetId>,
+        keep_end_layers: bool,
+    ) -> Pad {
+        Pad {
+            id: PadId(id),
+            name: format!("P{id}"),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
+            position: pos,
+            copper_offset: Point::ORIGIN,
+            shape: pcb_core::PadShape::Circle {
+                diameter: Nm::from_mm(1.6),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::All,
+            net,
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
+            zone_connect: None,
+            clearance: None,
+            remove_unused_layers: true,
+            keep_end_layers,
+        }
+    }
+
+    fn make_via(pos: Point, net: pcb_core::NetId, keep_end_layers: bool) -> Via {
+        Via {
+            net,
+            position: pos,
+            diameter: Nm::from_mm(0.6),
+            drill: Nm::from_mm(0.3),
+            start_layer: LayerId(0),
+            end_layer: LayerId(3),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: true,
+            keep_end_layers,
+        }
+    }
+
+    fn rect_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
+        Polygon::new(vec![
+            Point::mm(x0, y0),
+            Point::mm(x1, y0),
+            Point::mm(x1, y1),
+            Point::mm(x0, y1),
+        ])
+    }
+
+    #[test]
+    fn strip_unused_layers_pad_only_and_via_only_early_return_and_smd_skip() {
+        let layers = make_four_layers();
+        let net1 = pcb_core::NetId(1);
+        let p_pos = Point::mm(5.0, 5.0);
+
+        // Pad-only (no vias): strips inner layers when only pad has remove_unused_layers.
+        let mut smd_pad = make_tht_pad(1, p_pos, Some(net1), false);
+        smd_pad.drill = None;
+        smd_pad.layers = LayerSet::Single(LayerId(0));
+        let mut tht_keep_all = make_tht_pad(3, p_pos, Some(net1), false);
+        tht_keep_all.remove_unused_layers = false;
+        let tht_pad = make_tht_pad(2, p_pos, Some(net1), true);
+        let mut pads = vec![smd_pad, tht_pad, tht_keep_all];
+        let mut vias = vec![];
+        strip_unused_layers(&layers, &mut pads, &mut vias, &[], &[], &[]);
+        assert_eq!(pads[0].layers, LayerSet::Single(LayerId(0)));
+        assert_eq!(pads[1].layers, LayerSet::Some(vec![LayerId(0), LayerId(3)]));
+        assert_eq!(pads[2].layers, LayerSet::All);
+
+        // Via-only (no pads): strips inner layers when only via has remove_unused_layers.
+        let mut pads = vec![];
+        let mut vias = vec![make_via(p_pos, net1, true)];
+        strip_unused_layers(&layers, &mut pads, &mut vias, &[], &[], &[]);
+        assert_eq!(
+            vias[0].flashed_layers,
+            Some(LayerSet::Some(vec![LayerId(0), LayerId(3)]))
+        );
+    }
+
+    #[test]
+    fn strip_unused_layers_pad_connections_filled_unfilled_via_and_fallbacks() {
+        let layers = make_four_layers();
+        let net1 = pcb_core::NetId(1);
+        let net2 = pcb_core::NetId(2);
+        let p_pos = Point::mm(10.0, 10.0);
+
+        // Pad with keep_end_layers=false, connected on:
+        // - In1.Cu (1) via filled zone on net1 (while net2 also has a filled zone on In2.Cu)
+        // - In2.Cu (2) via unfilled zone outline on net1 (with PadConnection::Thermal, vs PadConnection::None)
+        // - B.Cu (3) via same-net via (while a different-net via exists on F.Cu)
+        let pad = make_tht_pad(1, p_pos, Some(net1), false);
+        let mut pad_no_conn_ends = make_tht_pad(2, Point::mm(50.0, 50.0), Some(net1), false);
+        let mut pad_inner_only_no_conn = make_tht_pad(3, Point::mm(60.0, 60.0), Some(net1), false);
+        pad_inner_only_no_conn.layers = LayerSet::Single(LayerId(1));
+
+        let filled_zones = vec![
+            FilledZone {
+                net: net1,
+                layer: LayerId(1),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(rect_poly(8.0, 8.0, 12.0, 12.0))],
+            },
+            // Different net on In2.Cu must NOT match pad's net1 or hide net1's unfilled outline!
+            FilledZone {
+                net: net2,
+                layer: LayerId(2),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(rect_poly(8.0, 8.0, 12.0, 12.0))],
+            },
+            // Same net on F.Cu but far away must NOT connect pad on F.Cu.
+            FilledZone {
+                net: net1,
+                layer: LayerId(0),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(rect_poly(30.0, 30.0, 35.0, 35.0))],
+            },
+        ];
+
+        let mut zo_in2 = ZoneOutline::new(
+            net1,
+            LayerId(2),
+            rect_poly(8.0, 8.0, 12.0, 12.0),
+            Nm::from_mm(0.2),
+        );
+        zo_in2.pad_connection = pcb_core::PadConnection::Thermal;
+        let mut zo_f_none = ZoneOutline::new(
+            net1,
+            LayerId(0),
+            rect_poly(8.0, 8.0, 12.0, 12.0),
+            Nm::from_mm(0.2),
+        );
+        zo_f_none.pad_connection = pcb_core::PadConnection::None;
+        let zo_other_net = ZoneOutline::new(
+            net2,
+            LayerId(0),
+            rect_poly(8.0, 8.0, 12.0, 12.0),
+            Nm::from_mm(0.2),
+        );
+        let zo_far = ZoneOutline::new(
+            net1,
+            LayerId(3),
+            rect_poly(30.0, 30.0, 35.0, 35.0),
+            Nm::from_mm(0.2),
+        );
+        let zones = vec![zo_in2, zo_f_none, zo_other_net, zo_far];
+
+        // Same-net blind via touching pad on B.Cu (3) only; different-net via on F.Cu (0).
+        let mut v_same = make_via(p_pos, net1, false);
+        v_same.remove_unused_layers = false;
+        v_same.start_layer = LayerId(3);
+        v_same.end_layer = LayerId(3);
+        let mut v_other = make_via(p_pos, net2, false);
+        v_other.remove_unused_layers = false;
+        v_other.start_layer = LayerId(0);
+        v_other.end_layer = LayerId(0);
+        let mut vias = vec![v_same, v_other];
+
+        // Pad with keep_end_layers=false and PadConnection::None on an unfilled zone should fall back to end_fallback.
+        pad_no_conn_ends.zone_connect = Some(pcb_core::PadConnection::None);
+        let mut pads = vec![pad, pad_no_conn_ends, pad_inner_only_no_conn];
+
+        strip_unused_layers(&layers, &mut pads, &mut vias, &[], &zones, &filled_zones);
+
+        // Pad 0: connected on In1.Cu (filled zone), In2.Cu (unfilled zone), B.Cu (same-net via); NOT F.Cu.
+        assert_eq!(
+            pads[0].layers,
+            LayerSet::Some(vec![LayerId(1), LayerId(2), LayerId(3)])
+        );
+        // Pad 1: no connections -> falls back to end_fallback (F.Cu, B.Cu).
+        assert_eq!(pads[1].layers, LayerSet::Some(vec![LayerId(0), LayerId(3)]));
+        // Pad 2: no connections and no end layers in original pad.layers -> keeps original layer.
+        assert_eq!(pads[2].layers, LayerSet::Single(LayerId(1)));
+
+        // Also verify unfilled zone with PadConnection::None does NOT connect a pad on an inner layer.
+        let mut pad_none = make_tht_pad(4, p_pos, Some(net1), true);
+        pad_none.zone_connect = Some(pcb_core::PadConnection::None);
+        let mut pads2 = vec![pad_none];
+        let mut zo_in1_only = ZoneOutline::new(
+            net1,
+            LayerId(1),
+            rect_poly(8.0, 8.0, 12.0, 12.0),
+            Nm::from_mm(0.2),
+        );
+        zo_in1_only.pad_connection = pcb_core::PadConnection::Solid;
+        strip_unused_layers(&layers, &mut pads2, &mut [], &[], &[zo_in1_only], &[]);
+        assert_eq!(
+            pads2[0].layers,
+            LayerSet::Some(vec![LayerId(0), LayerId(3)])
+        );
+    }
+
+    #[test]
+    fn strip_unused_layers_via_connections_tracks_pads_vias_and_zones() {
+        let layers = make_four_layers();
+        let net1 = pcb_core::NetId(1);
+        let net2 = pcb_core::NetId(2);
+        let v_pos = Point::mm(20.0, 20.0);
+
+        // Test 1: via connected via track on In1.Cu (and non-matching net/layer tracks ignored).
+        let tracks = vec![
+            Track {
+                net: net1,
+                layer: LayerId(1),
+                start: Point::mm(15.0, 20.0),
+                end: v_pos,
+                width: Nm::from_mm(0.2),
+            },
+            Track {
+                net: net2,
+                layer: LayerId(2),
+                start: Point::mm(15.0, 20.0),
+                end: v_pos,
+                width: Nm::from_mm(0.2),
+            },
+        ];
+        let mut vias = vec![make_via(v_pos, net1, false)];
+        strip_unused_layers(&layers, &mut [], &mut vias, &tracks, &[], &[]);
+        assert_eq!(vias[0].flashed_layers, Some(LayerSet::Single(LayerId(1))));
+
+        // Test 2: via connected via same-net pad on In2.Cu only (different-net pad on In1.Cu ignored).
+        let mut p_same = make_tht_pad(1, v_pos, Some(net1), false);
+        p_same.remove_unused_layers = false;
+        p_same.layers = LayerSet::Single(LayerId(2));
+        let mut p_other = make_tht_pad(2, v_pos, Some(net2), false);
+        p_other.remove_unused_layers = false;
+        p_other.layers = LayerSet::Single(LayerId(1));
+        let mut pads = vec![p_same, p_other];
+        let mut vias = vec![make_via(v_pos, net1, false)];
+        strip_unused_layers(&layers, &mut pads, &mut vias, &[], &[], &[]);
+        assert_eq!(vias[0].flashed_layers, Some(LayerSet::Single(LayerId(2))));
+
+        // Test 3: via connected via stacked same-net via on In1.Cu (different-net via on In2.Cu ignored).
+        let mut v_other_same = make_via(v_pos, net1, false);
+        v_other_same.remove_unused_layers = false;
+        v_other_same.start_layer = LayerId(1);
+        v_other_same.end_layer = LayerId(1);
+        let mut v_other_diff = make_via(v_pos, net2, false);
+        v_other_diff.remove_unused_layers = false;
+        v_other_diff.start_layer = LayerId(2);
+        v_other_diff.end_layer = LayerId(2);
+        let mut vias = vec![make_via(v_pos, net1, false), v_other_same, v_other_diff];
+        strip_unused_layers(&layers, &mut [], &mut vias, &[], &[], &[]);
+        assert_eq!(vias[0].flashed_layers, Some(LayerSet::Single(LayerId(1))));
+
+        // Test 4: via connected via filled zone on In1.Cu and unfilled zone outline on In2.Cu,
+        // ignoring different-net zones and far-away same-net zones.
+        let filled_zones = vec![
+            FilledZone {
+                net: net1,
+                layer: LayerId(1),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(rect_poly(18.0, 18.0, 22.0, 22.0))],
+            },
+            FilledZone {
+                net: net2,
+                layer: LayerId(0),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(rect_poly(18.0, 18.0, 22.0, 22.0))],
+            },
+            FilledZone {
+                net: net1,
+                layer: LayerId(3),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(rect_poly(40.0, 40.0, 45.0, 45.0))],
+            },
+        ];
+        let zones = vec![
+            ZoneOutline::new(
+                net1,
+                LayerId(2),
+                rect_poly(18.0, 18.0, 22.0, 22.0),
+                Nm::from_mm(0.2),
+            ),
+            ZoneOutline::new(
+                net2,
+                LayerId(0),
+                rect_poly(18.0, 18.0, 22.0, 22.0),
+                Nm::from_mm(0.2),
+            ),
+            ZoneOutline::new(
+                net1,
+                LayerId(0),
+                rect_poly(40.0, 40.0, 45.0, 45.0),
+                Nm::from_mm(0.2),
+            ),
+        ];
+        let mut vias = vec![make_via(v_pos, net1, false)];
+        strip_unused_layers(&layers, &mut [], &mut vias, &[], &zones, &filled_zones);
+        assert_eq!(
+            vias[0].flashed_layers,
+            Some(LayerSet::Some(vec![LayerId(1), LayerId(2)]))
+        );
     }
 }

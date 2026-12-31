@@ -308,8 +308,7 @@ fn list_body<'a>(source_pcb: &str, slice: &'a str) -> Result<&'a str, KicadError
 
 fn list_tag(slice: &str) -> Option<&str> {
     let mut rest = slice.strip_prefix('(')?;
-    let trimmed = skip_ws_and_comments(rest);
-    if trimmed.is_empty() || trimmed.starts_with(')') || trimmed.starts_with('(') {
+    if skip_ws_and_comments(rest).starts_with('(') {
         return None;
     }
     skip_sexpr(&mut rest).ok()
@@ -543,12 +542,13 @@ fn write_mm(out: &mut String, mm: f64) {
     let scaled = (mm * SCALE).round();
     if scaled.is_finite() && scaled.abs() < 1e18 {
         let pm = scaled as i128;
-        if pm == 0 {
-            out.push('0');
-            return;
-        }
-        if pm < 0 {
-            out.push('-');
+        match pm.cmp(&0) {
+            std::cmp::Ordering::Equal => {
+                out.push('0');
+                return;
+            }
+            std::cmp::Ordering::Less => out.push('-'),
+            std::cmp::Ordering::Greater => {}
         }
         let abs_pm = pm.unsigned_abs();
         let whole = abs_pm / (SCALE_I128 as u128);
@@ -561,10 +561,7 @@ fn write_mm(out: &mut String, mm: f64) {
                 buf[idx] = b'0' + (rem % 10) as u8;
                 rem /= 10;
             }
-            let mut end = 9;
-            while end > 0 && buf[end - 1] == b'0' {
-                end -= 1;
-            }
+            let end = buf.iter().rposition(|&b| b != b'0').map_or(0, |i| i + 1);
             out.push('.');
             for &b in &buf[..end] {
                 out.push(b as char);
@@ -702,13 +699,11 @@ impl Sha1 {
         self.update(s.as_bytes());
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    fn update(&mut self, data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
-        while !data.is_empty() {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
+        for &byte in data {
+            self.buf[self.buf_len] = byte;
+            self.buf_len += 1;
             if self.buf_len == 64 {
                 let block = self.buf;
                 self.compress(&block);
@@ -779,5 +774,250 @@ impl Sha1 {
         self.state[2] = self.state[2].wrapping_add(c);
         self.state[3] = self.state[3].wrapping_add(d);
         self.state[4] = self.state[4].wrapping_add(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kicad::{KicadLoadOptions, parse_kicad_pcb_str};
+    use pcb_core::{DesignRules, Rect, Track, Via};
+
+    fn hex(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+
+    fn sha1_hex(input: &[u8]) -> String {
+        let mut h = Sha1::new();
+        h.update(input);
+        hex(&h.finalize())
+    }
+
+    #[test]
+    fn sha1_matches_fips_180_4_vectors_and_block_boundaries() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        // 55 bytes -> buf_len == 56 after 0x80 (does NOT trigger extra block)
+        let msg55 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnop";
+        assert_eq!(msg55.len(), 55);
+        assert_eq!(sha1_hex(msg55), "47b172810795699fe739197d1a1f5960700242f1");
+        // 56 bytes -> buf_len == 57 > 56 after 0x80 (triggers extra padding block)
+        let msg56 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(msg56.len(), 56);
+        assert_eq!(sha1_hex(msg56), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+        // 112 bytes -> spans multiple 64-byte compression blocks
+        let msg112 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        assert_eq!(msg112.len(), 112);
+        assert_eq!(sha1_hex(msg112), "a49b2446a02c645bf419f995b67091253a04a259");
+
+        // Multi-chunk streaming update produces identical digest.
+        let mut h = Sha1::new();
+        h.update(&msg112[..17]);
+        h.update(&msg112[17..80]);
+        h.update(&msg112[80..]);
+        assert_eq!(
+            hex(&h.finalize()),
+            "a49b2446a02c645bf419f995b67091253a04a259"
+        );
+    }
+
+    #[test]
+    fn track_and_via_uuid_depend_on_strings_and_via_kind() {
+        let tk1 = TrackKey {
+            net_name: "NET_A",
+            layer_name: "F.Cu",
+            start: Point::mm(0.0, 0.0),
+            end: Point::mm(1.0, 0.0),
+            width: Nm::from_mm(0.2),
+        };
+        let tk2 = TrackKey {
+            net_name: "NET_B",
+            ..tk1
+        };
+        assert_ne!(track_uuid(&tk1, 0), track_uuid(&tk2, 0));
+
+        let vk_std = ViaKey {
+            net_name: "NET_A",
+            lo_name: "F.Cu",
+            hi_name: "B.Cu",
+            position: Point::mm(1.0, 2.0),
+            diameter: Nm::from_mm(0.6),
+            drill: Nm::from_mm(0.3),
+            kind: ViaKind::Standard,
+            is_blind: false,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        };
+        let vk_micro = ViaKey {
+            kind: ViaKind::Micro,
+            ..vk_std
+        };
+        let u_std = via_uuid(&vk_std, 0);
+        let u_micro = via_uuid(&vk_micro, 0);
+        assert_ne!(u_std, u_micro);
+        // Pin exact RFC 4122 v5 UUID so flipping `kind == ViaKind::Micro` to `!=` is caught.
+        let mut sha = Sha1::new();
+        sha.update(&PCB_ROUTER_UUID_NAMESPACE);
+        sha.update(b"pcb-router-rs:via");
+        sha.update_str("NET_A");
+        sha.update_str("F.Cu");
+        sha.update_str("B.Cu");
+        sha.update(&vk_std.position.x.0.to_le_bytes());
+        sha.update(&vk_std.position.y.0.to_le_bytes());
+        sha.update(&vk_std.diameter.0.to_le_bytes());
+        sha.update(&vk_std.drill.0.to_le_bytes());
+        sha.update(&[0u8, 0u8, 0u8, 0u8]);
+        sha.update(&0u32.to_le_bytes());
+        assert_eq!(u_std, format_uuid_v5(sha.finalize()));
+    }
+
+    #[test]
+    fn write_mm_handles_zero_negative_large_and_nonfinite() {
+        let fmt = |v: f64| {
+            let mut s = String::new();
+            write_mm(&mut s, v);
+            s
+        };
+        assert_eq!(fmt(0.0), "0");
+        assert_eq!(fmt(-0.0), "0");
+        assert_eq!(fmt(-1.25), "-1.25");
+        assert_eq!(fmt(12.3456789), "12.3456789");
+        assert_eq!(fmt(f64::INFINITY), "inf");
+        // 1e16 has scaled = 1e25 >= 1e18 -> must take fallback branch (no i128 rounding noise).
+        assert_eq!(fmt(1e16), format!("{}", 1e16_f64));
+    }
+
+    #[test]
+    fn zone_classification_layers_attr_list_tag_comments_and_line_errors() {
+        // Verify skip_sexpr_in advances `rest` and computes accurate 1-based line numbers first
+        // so replacing skip_sexpr_in with a no-op fails fast instead of hanging loop callers.
+        let mut probe = "(foo)";
+        assert_eq!(skip_sexpr_in("(foo)", &mut probe).unwrap(), "(foo)");
+        assert_eq!(probe, "");
+
+        let src = "line1\nline2\n(a\n\"unterminated";
+        let mut rest = &src[12..]; // starts at line 3; unterminated string is on line 4
+        let err = skip_sexpr_in(src, &mut rest).unwrap_err();
+        match err {
+            KicadError::SExpr(se) => assert_eq!(se.line, 4),
+            other => panic!("expected SExpr error, got {other:?}"),
+        }
+
+        let copper: HashSet<&str> = HashSet::from(["F.Cu"]);
+
+        // Keepout on copper layer must classify as Keepout, not CopperZone.
+        let ko = r#"(zone (layers "F.Cu") (keepout (tracks not_allowed)))"#;
+        assert_eq!(classify_zone(ko, ko, &copper).unwrap(), ZoneClass::Keepout);
+
+        // Copper zone with non-teardrop attr must classify as CopperZone, not Teardrop.
+        let non_td = r#"(zone (layer "F.Cu") (attr (hatch)))"#;
+        assert_eq!(
+            classify_zone(non_td, non_td, &copper).unwrap(),
+            ZoneClass::CopperZone
+        );
+        let empty_attr = "(attr)";
+        assert!(!attr_has_teardrop(empty_attr, empty_attr).unwrap());
+        let td_attr = "(attr (teardrop (type padvia)))";
+        assert!(attr_has_teardrop(td_attr, td_attr).unwrap());
+
+        // zone_layers_target_copper: "*.Cu" and "F&B.Cu" match even when not in copper set.
+        let wild = r#"(layers "*.Cu")"#;
+        assert!(zone_layers_target_copper(wild, wild, &copper).unwrap());
+        let fb = r#"(layers "F&B.Cu")"#;
+        assert!(zone_layers_target_copper(fb, fb, &copper).unwrap());
+        let silk = r#"(layers "F.SilkS")"#;
+        assert!(!zone_layers_target_copper(silk, silk, &copper).unwrap());
+
+        // list_tag rejects empty, empty list, and nested list without atom tag.
+        assert_eq!(list_tag("("), None);
+        assert_eq!(list_tag("()"), None);
+        assert_eq!(list_tag("((a))"), None);
+        assert_eq!(list_tag("(zone 1)"), Some("zone"));
+
+        // push_gap_comments preserves comment lines and manages leading newline cleanly.
+        let mut out = String::from("(foo)");
+        push_gap_comments(&mut out, "   \n  ");
+        assert_eq!(out, "(foo)");
+
+        push_gap_comments(&mut out, "\n# keep me\n");
+        assert_eq!(out, "(foo)\n# keep me\n");
+
+        push_gap_comments(&mut out, "\n# second\n");
+        assert_eq!(out, "(foo)\n# keep me\n# second\n");
+
+        let mut out2 = String::from("(bar)");
+        push_gap_comments(&mut out2, "# inline\n");
+        assert_eq!(out2, "(bar)# inline\n");
+    }
+
+    #[test]
+    fn single_line_export_appends_newline_and_empty_layers_via_guard() {
+        let one_line = r#"(kicad_pcb (version 20240108) (generator pcbnew) (layers (0 "F.Cu" signal)) (net 1 "SIG") (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#;
+        let loaded =
+            parse_kicad_pcb_str(one_line, None, &KicadLoadOptions::default()).expect("parse");
+        let sol = RoutingSolution {
+            tracks: vec![Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::mm(1.0, 1.0),
+                end: Point::mm(5.0, 1.0),
+                width: Nm::from_mm(0.2),
+            }],
+            vias: vec![],
+            zones: vec![],
+        };
+        let exported = export_kicad_pcb_str(
+            one_line,
+            &loaded.board,
+            &sol,
+            &loaded.metadata,
+            &KicadExportOptions::default(),
+        )
+        .expect("export");
+        assert!(exported.ends_with("\n)"));
+
+        // serialize_routing_primitives with empty board.layers:
+        // empty vias succeeds, non-empty vias fails closed.
+        let empty_board = Board {
+            name: "empty".into(),
+            outline: Rect::new(Point::nm(0, 0), Point::mm(10.0, 10.0)),
+            outline_polygon: None,
+            cutouts: vec![],
+            layers: vec![],
+            nets: loaded.board.nets.clone(),
+            pads: vec![],
+            keepouts: vec![],
+            copper_graphics: vec![],
+            zones: vec![],
+            teardrop_pads: vec![],
+            rules: DesignRules::default(),
+        };
+        let empty_sol = RoutingSolution::default();
+        assert_eq!(
+            serialize_routing_primitives(&empty_board, &empty_sol, &loaded.metadata).unwrap(),
+            ""
+        );
+        let via_sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![Via {
+                net: NetId(1),
+                position: Point::mm(2.0, 2.0),
+                diameter: Nm::from_mm(0.6),
+                drill: Nm::from_mm(0.3),
+                start_layer: LayerId(0),
+                end_layer: LayerId(0),
+                protection: None,
+                kind: ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            }],
+            zones: vec![],
+        };
+        assert!(serialize_routing_primitives(&empty_board, &via_sol, &loaded.metadata).is_err());
     }
 }
