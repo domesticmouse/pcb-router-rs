@@ -26,6 +26,12 @@ use crate::spatial::{IndexedZonePoly, NetIndex};
 /// treated as exact touch / passing rather than a rounding artifact.
 pub(crate) const CLEARANCE_EPS_NM: f64 = 1.0;
 
+/// Returns `true` when `actual_nm` falls below `required_nm` by more than [`CLEARANCE_EPS_NM`].
+#[inline]
+pub(crate) fn is_clearance_violation(actual_nm: f64, required_nm: f64) -> bool {
+    actual_nm + CLEARANCE_EPS_NM < required_nm
+}
+
 /// 10 nm eroded-interior penetration threshold for filled copper zone keepout checks (ADR-0002).
 pub(crate) const ZONE_KEEPOUT_EPS_NM: f64 = 10.0;
 
@@ -733,5 +739,23 @@ pub(crate) fn flush_sorted_violations(
     }
     for (_, v) in item_violations.drain(..) {
         out.push(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearance_violation_respects_epsilon_boundary() {
+        // Exact boundary: actual + CLEARANCE_EPS_NM == required -> passing (false).
+        assert!(!is_clearance_violation(100.0, 101.0));
+        // Within epsilon (0.5 nm shortfall): actual + 1.0 > required -> passing (false).
+        // Kills `+ -> -` (99.5 < 101.0) and `+ -> *` (100.5 * 1.0 < 101.0).
+        assert!(!is_clearance_violation(100.5, 101.0));
+        // Beyond epsilon (1.5 nm shortfall): actual + 1.0 < required -> violation (true).
+        assert!(is_clearance_violation(99.5, 101.0));
+        // Well above required -> passing (false).
+        assert!(!is_clearance_violation(120.0, 101.0));
     }
 }

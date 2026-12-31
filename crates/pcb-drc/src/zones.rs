@@ -34,8 +34,26 @@ use crate::checks::{
 use crate::spatial::IndexedZonePoly;
 use crate::{
     CLEARANCE_EPS_NM, DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees, Severity,
-    ViolationKind, ZONE_KEEPOUT_EPS_NM, flush_sorted_violations,
+    ViolationKind, ZONE_KEEPOUT_EPS_NM, flush_sorted_violations, is_clearance_violation,
 };
+
+#[inline]
+fn expand_zone_clearance_bbox(bbox: Rect, clearance_nm: i64) -> Rect {
+    bbox.expand(Nm(clearance_nm.max(0) + 2))
+}
+
+#[inline]
+fn zone_query_threshold(radius_nm: f64, clearance_nm: f64) -> f64 {
+    (radius_nm + clearance_nm).max(0.0)
+}
+
+#[inline]
+fn offset_along_normal(p: Point, normal: (f64, f64), delta_nm: f64) -> Point {
+    Point::nm(
+        p.x.0 + (delta_nm * normal.0).round() as i64,
+        p.y.0 + (delta_nm * normal.1).round() as i64,
+    )
+}
 
 /// Edge-to-edge clearance and midpoint witness from a filled zone polygon to `pad`'s drill barrel
 /// (`Circle` or rotated `Oval`), returning `Some` only when within `max_clearance_nm`.
@@ -200,7 +218,7 @@ pub(crate) fn check_filled_zones(
         // 7b. Zone-to-Track clearances (different nets, same layer).
         for za in indexed_zones {
             let z_clr = net_index.zone_clearance(za.net, za.clearance);
-            let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
+            let z_bb = expand_zone_clearance_bbox(za.bbox, z_clr.0);
             let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
             track_trees[za.layer_slot as usize].query(z_bb, |ti_u32| {
                 let ti = ti_u32 as usize;
@@ -254,7 +272,7 @@ pub(crate) fn check_filled_zones(
             let z_clr = net_index
                 .zone_clearance(za.net, za.clearance)
                 .max(min_hole_clr);
-            let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
+            let z_bb = expand_zone_clearance_bbox(za.bbox, z_clr.0);
             let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
             pad_trees[za.layer_slot as usize].query(z_bb, |pi_u32| {
                 let pi = pi_u32 as usize;
@@ -293,7 +311,7 @@ pub(crate) fn check_filled_zones(
                     copper_req.max(0.0),
                 ) {
                     let actual_cu = cp.distance_nm;
-                    if actual_cu + CLEARANCE_EPS_NM < copper_req {
+                    if is_clearance_violation(actual_cu, copper_req) {
                         item_violations.push((
                             pi_u32,
                             DrcViolation {
@@ -320,7 +338,7 @@ pub(crate) fn check_filled_zones(
                 if min_hole_clr_f64 > 0.0
                     && let Some((actual_hole, loc)) =
                         zone_to_pad_drill_clearance(pad, &za.indexed, min_hole_clr_f64)
-                    && actual_hole + CLEARANCE_EPS_NM < min_hole_clr_f64
+                    && is_clearance_violation(actual_hole, min_hole_clr_f64)
                 {
                     item_violations.push((
                         pi_u32,
@@ -353,7 +371,7 @@ pub(crate) fn check_filled_zones(
             let z_clr = net_index
                 .zone_clearance(za.net, za.clearance)
                 .max(min_hole_clr);
-            let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
+            let z_bb = expand_zone_clearance_bbox(za.bbox, z_clr.0);
             let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
             via_trees[za.layer_slot as usize].query(z_bb, |vi_u32| {
                 let vi = vi_u32 as usize;
@@ -367,7 +385,8 @@ pub(crate) fn check_filled_zones(
                     .0 as f64;
                 let drill_r = via.drill.half_f64();
                 if !via_has_flashed_ring(via, za.layer) {
-                    let max_query_dist = (drill_r + req.max(min_hole_clr_f64)).max(0.0);
+                    let max_query_dist =
+                        zone_query_threshold(drill_r, req.max(min_hole_clr_f64));
                     if let Some(cp) = point_to_indexed_filled_polygon_closest_within_nm(
                         via.position,
                         &za.indexed,
@@ -390,14 +409,15 @@ pub(crate) fn check_filled_zones(
                     return;
                 }
                 let half_d = via.diameter.half_f64();
-                let max_query_dist = (half_d + req).max(drill_r + min_hole_clr_f64).max(0.0);
+                let max_query_dist = zone_query_threshold(half_d, req)
+                    .max(zone_query_threshold(drill_r, min_hole_clr_f64));
                 if let Some(cp) = point_to_indexed_filled_polygon_closest_within_nm(
                     via.position,
                     &za.indexed,
                     max_query_dist,
                 ) {
                     let actual = cp.distance_nm - half_d;
-                    if actual + CLEARANCE_EPS_NM < req {
+                    if is_clearance_violation(actual, req) {
                         item_violations.push((
                             vi_u32,
                             DrcViolation {
@@ -422,7 +442,7 @@ pub(crate) fn check_filled_zones(
                     }
                     if min_hole_clr_f64 > 0.0 {
                         let actual_hole = cp.distance_nm - drill_r;
-                        if actual_hole + CLEARANCE_EPS_NM < min_hole_clr_f64 {
+                        if is_clearance_violation(actual_hole, min_hole_clr_f64) {
                             item_violations.push((
                                 vi_u32,
                                 DrcViolation {
@@ -454,7 +474,7 @@ pub(crate) fn check_filled_zones(
         // 7e. Zone-to-Zone clearances (different nets, same layer, flat_a < flat_b).
         for (flat_a, za) in indexed_zones.iter().enumerate() {
             let z_clr = net_index.zone_clearance(za.net, za.clearance);
-            let z_bb = za.bbox.expand(Nm(z_clr.0.max(0) + 2));
+            let z_bb = expand_zone_clearance_bbox(za.bbox, z_clr.0);
             let label_a = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
             zone_trees[za.layer_slot as usize].query(z_bb, |flat_b_u32| {
                 let flat_b = flat_b_u32 as usize;
@@ -476,7 +496,7 @@ pub(crate) fn check_filled_zones(
                     req.max(0.0),
                 ) {
                     let actual = cp.distance_nm;
-                    if actual + CLEARANCE_EPS_NM < req {
+                    if is_clearance_violation(actual, req) {
                         let label_b = format!("zone#{}[{}]({})", zb.zone_idx, zb.poly_idx, zb.net);
                         item_violations.push((
                             flat_b_u32,
@@ -511,7 +531,7 @@ pub(crate) fn check_filled_zones(
                     .effective_clearance(Some(za.net), None)
                     .max(za.clearance.unwrap_or(Nm::ZERO));
                 let req = req_nm.0 as f64;
-                let z_bb = za.bbox.expand(Nm(req_nm.0.max(0) + 2));
+                let z_bb = expand_zone_clearance_bbox(za.bbox, req_nm.0);
                 let label = format!("zone#{}[{}]({})", za.zone_idx, za.poly_idx, za.net);
                 copper_graphic_trees[za.layer_slot as usize].query(z_bb, |cgi_u32| {
                     let cgi = cgi_u32 as usize;
@@ -522,7 +542,7 @@ pub(crate) fn check_filled_zones(
                             let Some(cp) = segment_to_indexed_filled_polygon_closest_within_nm(
                                 Segment::new(*start, *end),
                                 &za.indexed,
-                                (cg_half + req).max(0.0),
+                                zone_query_threshold(cg_half, req),
                             ) else {
                                 return;
                             };
@@ -544,7 +564,7 @@ pub(crate) fn check_filled_zones(
                             (cp.distance_nm, cp.midpoint())
                         }
                     };
-                    if actual + CLEARANCE_EPS_NM < req {
+                    if is_clearance_violation(actual, req) {
                         item_violations.push((
                             cgi_u32,
                             DrcViolation {
@@ -616,8 +636,10 @@ fn push_dedup_point(pts: &mut Vec<IntPoint<i64>>, pt: IntPoint<i64>) {
 }
 
 fn finalize_contour(mut pts: Vec<IntPoint<i64>>) -> Option<IntContour<i64>> {
-    while pts.len() > 1 && pts.first() == pts.last() {
-        pts.pop();
+    if let Some(&first) = pts.first() {
+        while pts.last() == Some(&first) {
+            pts.pop();
+        }
     }
     if pts.len() < 3 || !contour_in_safe_range(&pts) {
         return None;
@@ -749,9 +771,6 @@ fn sliver_oval(
     width: i64,
     height: i64,
 ) -> Option<IntContour<i64>> {
-    if width <= 0 || height <= 0 {
-        return None;
-    }
     let cos_r = rotation_rad.cos();
     let sin_r = rotation_rad.sin();
     let (half_span_x, half_span_y, minor) = match width.cmp(&height) {
@@ -773,11 +792,11 @@ fn sliver_oval(
 }
 
 fn polygon_to_sliver_contour(poly: &pcb_core::Polygon, want_ccw: bool) -> Option<IntContour<i64>> {
-    let area2 = poly.twice_signed_area_i128();
-    if area2 == 0 {
-        return None;
-    }
-    let is_ccw = area2 > 0;
+    let is_ccw = match poly.twice_signed_area_i128().cmp(&0) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => return None,
+    };
     let pts: IntContour<i64> = if is_ccw == want_ccw {
         poly.vertices
             .iter()
@@ -839,6 +858,33 @@ fn push_pad_sliver_contours(pad: &Pad, out: &mut Vec<IntContour<i64>>) {
             }
         }
     }
+}
+
+#[inline]
+fn is_sliver_tip(
+    two_cos_ang: f64,
+    opp_sq: f64,
+    two_cos_threshold: f64,
+    width_tol_sq: f64,
+    collinear_eps: f64,
+) -> bool {
+    two_cos_ang > two_cos_threshold && (2.0 - two_cos_ang) > collinear_eps && opp_sq > width_tol_sq
+}
+
+#[inline]
+fn thermal_ring_sample_count(perimeter: f64, min_spoke_width: f64) -> usize {
+    let step_nm = (min_spoke_width / 8.0).clamp(5_000.0, 25_000.0);
+    ((perimeter / step_nm).ceil() as usize).clamp(128, 1024)
+}
+
+#[inline]
+fn is_spoke_too_narrow(eff_width_nm: f64, min_spoke_width: f64) -> bool {
+    eff_width_nm + SPOKE_WIDTH_TOL_NM < min_spoke_width
+}
+
+#[inline]
+fn antipad_query_expand(margin_nm: i64) -> Nm {
+    Nm(margin_nm + 1)
 }
 
 #[inline]
@@ -1041,10 +1087,13 @@ pub(crate) fn check_copper_slivers(
                     let opp = opp_x * opp_x + opp_y * opp_y;
                     let two_cos_ang = ((opp - arm1 - arm2) / denom).abs();
 
-                    if two_cos_ang > two_cos_threshold
-                        && (2.0 - two_cos_ang) > collinear_eps
-                        && opp > width_tol_sq
-                    {
+                    if is_sliver_tip(
+                        two_cos_ang,
+                        opp,
+                        two_cos_threshold,
+                        width_tol_sq,
+                        collinear_eps,
+                    ) {
                         let angle_deg = (two_cos_ang * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
                         let angle_mdeg = (angle_deg * 1000.0).round() as u32;
                         let chord_nm = opp.sqrt().round() as i64;
@@ -1264,19 +1313,15 @@ impl PadOffsetRing {
         let (local_offset, inner_hx, inner_hy, base_r) = match &pad.shape {
             PadShape::Circle { diameter } => {
                 let r = diameter.half_f64();
-                if drill_hx > r || drill_hy > r {
-                    let eff_hx = r.max(drill_hx);
-                    let eff_hy = r.max(drill_hy);
-                    let cr = eff_hx.min(eff_hy);
-                    (
-                        Point::ORIGIN,
-                        (eff_hx - cr).max(0.0),
-                        (eff_hy - cr).max(0.0),
-                        cr,
-                    )
-                } else {
-                    (Point::ORIGIN, 0.0, 0.0, r)
-                }
+                let eff_hx = r.max(drill_hx);
+                let eff_hy = r.max(drill_hy);
+                let cr = eff_hx.min(eff_hy);
+                (
+                    Point::ORIGIN,
+                    (eff_hx - cr).max(0.0),
+                    (eff_hy - cr).max(0.0),
+                    cr,
+                )
             }
             PadShape::Rect { width, height } => {
                 let hx = width.half_f64();
@@ -1335,7 +1380,7 @@ impl PadOffsetRing {
             }
             PadShape::Polygons(_) => {
                 let mut bb = pad.shape.bbox(Point::ORIGIN);
-                if drill_hx > 0.0 || drill_hy > 0.0 {
+                if pad.drill.is_some() {
                     let dhx = drill_hx.ceil() as i64;
                     let dhy = drill_hy.ceil() as i64;
                     bb = Rect::new(
@@ -1454,8 +1499,7 @@ fn count_resolved_thermal_spokes(
         return u8::MAX;
     }
 
-    let step_nm = (min_spoke_width / 8.0).clamp(5_000.0, 25_000.0);
-    let n = ((perimeter / step_nm).ceil() as usize).clamp(128, 1024);
+    let n = thermal_ring_sample_count(perimeter, min_spoke_width);
 
     let is_polygonal = matches!(pad.shape, PadShape::Polygons(_));
     let in_copper_mid = |u: f64| -> bool {
@@ -1485,20 +1529,20 @@ fn count_resolved_thermal_spokes(
     // Start scanning at a non-copper sample so no run wraps across the scan boundary.
     let start_gap = samples.iter().position(|&b| !b).unwrap_or(0);
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut idx = 0usize;
-    while idx < n {
-        let cur = (start_gap + idx) % n;
+    let mut current_run: Option<(usize, usize)> = None;
+    for step in 0..n {
+        let cur = (start_gap + step) % n;
         if samples[cur] {
-            let run_start = cur;
-            let mut run_len = 0usize;
-            while idx < n && samples[(start_gap + idx) % n] {
-                run_len += 1;
-                idx += 1;
+            match &mut current_run {
+                Some((_, len)) => *len += 1,
+                None => current_run = Some((cur, 1)),
             }
-            runs.push((run_start, run_len));
-        } else {
-            idx += 1;
+        } else if let Some(run) = current_run.take() {
+            runs.push(run);
         }
+    }
+    if let Some(run) = current_run {
+        runs.push(run);
     }
 
     let inv_n = 1.0 / n as f64;
@@ -1542,7 +1586,7 @@ fn count_resolved_thermal_spokes(
             dx.hypot(dy)
         };
 
-        if eff_width_nm + SPOKE_WIDTH_TOL_NM < min_spoke_width {
+        if is_spoke_too_narrow(eff_width_nm, min_spoke_width) {
             continue;
         }
 
@@ -1550,19 +1594,10 @@ fn count_resolved_thermal_spokes(
         // and outer gap (`d_hi`) into the surrounding pour (`d_out`) within the same polygon.
         let bridges = [0.5, 0.25, 0.75].iter().any(|&t| {
             let u = u_start + frac * t;
-            let (p_mid, (nx, ny)) = ring.point_and_normal(u, d_mid);
-            let p_in = Point::nm(
-                p_mid.x.0 + ((d_in - d_mid) * nx).round() as i64,
-                p_mid.y.0 + ((d_in - d_mid) * ny).round() as i64,
-            );
-            let p_hi = Point::nm(
-                p_mid.x.0 + ((d_hi - d_mid) * nx).round() as i64,
-                p_mid.y.0 + ((d_hi - d_mid) * ny).round() as i64,
-            );
-            let p_out = Point::nm(
-                p_mid.x.0 + ((d_out - d_mid) * nx).round() as i64,
-                p_mid.y.0 + ((d_out - d_mid) * ny).round() as i64,
-            );
+            let (p_mid, normal) = ring.point_and_normal(u, d_mid);
+            let p_in = offset_along_normal(p_mid, normal, d_in - d_mid);
+            let p_hi = offset_along_normal(p_mid, normal, d_hi - d_mid);
+            let p_out = offset_along_normal(p_mid, normal, d_out - d_mid);
             contacting.iter().any(|za| {
                 za.indexed.contains_point(p_mid)
                     && za.indexed.contains_point(p_in)
@@ -1634,8 +1669,11 @@ impl SplitRunDsu {
     }
 
     fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
+        for _ in 0..self.parent.len() {
             let p = self.parent[x];
+            if p == x {
+                break;
+            }
             self.parent[x] = self.parent[p];
             x = p;
         }
@@ -1663,7 +1701,10 @@ fn check_reference_planes(
     let board = ctx.board;
     let solution = ctx.solution;
     let layer_count = ctx.valid_layers.len();
-    if layer_count < 2 || solution.tracks.is_empty() {
+    if layer_count < 2 {
+        return;
+    }
+    if solution.tracks.is_empty() {
         return;
     }
 
@@ -1688,9 +1729,7 @@ fn check_reference_planes(
             index: flat_i as u32,
         });
         let zc = ctx.net_index.zone_clearance(za.net, za.clearance).0;
-        if zc > max_zone_clearance_by_layer[l_idx] {
-            max_zone_clearance_by_layer[l_idx] = zc;
-        }
+        max_zone_clearance_by_layer[l_idx] = max_zone_clearance_by_layer[l_idx].max(zc);
     }
 
     let poured_layers: Vec<usize> = pour_entries_by_layer
@@ -1714,7 +1753,7 @@ fn check_reference_planes(
                 (
                     s.abs_diff(r),
                     board.layers[r].role != LayerRole::Power,
-                    r < s,
+                    Reverse(r),
                 )
             });
     }
@@ -1749,12 +1788,13 @@ fn check_reference_planes(
             continue;
         }
 
-        let n = ((len_nm / REF_PLANE_SAMPLE_INTERVAL_NM).ceil() as usize + 1).max(2);
+        let n = ((len_nm.ceil() as u64).div_ceil(REF_PLANE_SAMPLE_INTERVAL_NM as u64) as usize + 1)
+            .max(2);
         let step_nm = len_nm / (n - 1) as f64;
         let antipad_margin_i64 =
             REF_PLANE_MIN_ANTIPAD_MARGIN_NM.max(max_zone_clearance_by_layer[ref_slot]);
         let antipad_margin_f64 = antipad_margin_i64 as f64;
-        let antipad_expand = Nm(antipad_margin_i64 + 1);
+        let antipad_expand = antipad_query_expand(antipad_margin_i64);
         let is_split_plane = poured_nets_by_layer[ref_slot].len() >= 2;
 
         let mut void_run_start: Option<Point> = None;
@@ -2036,13 +2076,12 @@ fn detect_split_plane_crossings(
     }
 
     // Evaluate crossings bridged by one or more short unretained segments wholly inside a split gap.
-    let mut visited_unretained = vec![false; tracks.len()];
+    let mut visited_unretained: FxHashSet<usize> = FxHashSet::default();
     let mut queue = std::collections::VecDeque::new();
     for start_ti in 0..tracks.len() {
-        if track_first_retained[start_ti].is_some() || visited_unretained[start_ti] {
+        if track_first_retained[start_ti].is_some() || !visited_unretained.insert(start_ti) {
             continue;
         }
-        visited_unretained[start_ti] = true;
         queue.clear();
         queue.push_back(start_ti);
         let mut boundary_hits: Vec<(NetId, Point, usize)> = Vec::new();
@@ -2054,8 +2093,7 @@ fn detect_split_plane_crossings(
                     track_first_retained[v]
                 } {
                     boundary_hits.push((vnet, j_loc, tracks[u].track_idx));
-                } else if !visited_unretained[v] {
-                    visited_unretained[v] = true;
+                } else if visited_unretained.insert(v) {
                     queue.push_back(v);
                 }
             }
@@ -2145,9 +2183,10 @@ fn push_ref_plane_void(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use pcb_core::{
         Board, FilledPolygon, FilledZone, FilledZoneKind, LayerId, NetId, Nm, PadConnection, Point,
-        Polygon, Rect, RoutingSolution, Track, ZoneOutline,
+        Polygon, Rect, RoutingSolution, Track, Via, ZoneOutline,
     };
 
     use crate::{Severity, ViolationKind, check_drc};
@@ -3456,6 +3495,1602 @@ mod tests {
             }),
             "15° convex copper peninsula protruding into interior zone hole must fire CopperSliver: {:?}",
             rep5.violations
+        );
+    }
+
+    #[test]
+    fn zone_helpers_and_sliver_geometry_builders_exact() {
+        use std::f64::consts::FRAC_PI_6;
+
+        // Helper arithmetic boundaries.
+        let r = Rect::new(Point::nm(0, 0), Point::nm(10, 10));
+        assert_eq!(
+            expand_zone_clearance_bbox(r, 100),
+            Rect::new(Point::nm(-102, -102), Point::nm(112, 112))
+        );
+        assert!((zone_query_threshold(200.0, 150.0) - 350.0).abs() < 1e-6);
+        assert_eq!(
+            offset_along_normal(Point::nm(1_000, 2_000), (0.6, 0.8), 1_000.0),
+            Point::nm(1_600, 2_800)
+        );
+        assert_eq!(
+            offset_along_normal(Point::nm(1_000, 2_000), (0.6, 0.8), -500.0),
+            Point::nm(700, 1_600)
+        );
+
+        // Safe coordinate bounds.
+        assert_eq!(SLIVER_MIN_SAFE_COORD_NM, -(1_i64 << 62));
+        assert_eq!(SLIVER_MAX_SAFE_COORD_NM, (1_i64 << 62) - 1);
+        assert!(contour_in_safe_range(&[
+            IntPoint::new(SLIVER_MIN_SAFE_COORD_NM, SLIVER_MAX_SAFE_COORD_NM),
+            IntPoint::new(SLIVER_MAX_SAFE_COORD_NM, SLIVER_MIN_SAFE_COORD_NM),
+        ]));
+        assert!(!contour_in_safe_range(&[IntPoint::new(
+            SLIVER_MIN_SAFE_COORD_NM - 1,
+            0
+        )]));
+        assert!(!contour_in_safe_range(&[IntPoint::new(
+            0,
+            SLIVER_MAX_SAFE_COORD_NM + 1
+        )]));
+
+        // finalize_contour: strips duplicate closing point, rejects <3 or out-of-range.
+        let p0 = IntPoint::new(0, 0);
+        let p1 = IntPoint::new(100, 0);
+        let p2 = IntPoint::new(0, 100);
+        assert_eq!(
+            finalize_contour(vec![p0, p1, p2, p0]),
+            Some(vec![p0, p1, p2])
+        );
+        assert_eq!(finalize_contour(vec![p0, p1, p0]), None);
+        assert_eq!(finalize_contour(vec![p0]), None);
+        assert_eq!(finalize_contour(vec![]), None);
+        assert_eq!(
+            finalize_contour(vec![p0, p1, IntPoint::new(SLIVER_MAX_SAFE_COORD_NM + 1, 0)]),
+            None
+        );
+
+        // sliver_circle.
+        assert_eq!(sliver_circle(Point::ORIGIN, f64::NAN), None);
+        assert_eq!(sliver_circle(Point::ORIGIN, 0.0), None);
+        assert_eq!(sliver_circle(Point::ORIGIN, -10.0), None);
+        let circ = sliver_circle(Point::nm(1000, 2000), 500.0).expect("circle");
+        assert_eq!(circ.len(), SLIVER_ARC_SEGMENTS);
+        assert_eq!(circ[0], IntPoint::new(1500, 2000));
+        assert_eq!(circ[4], IntPoint::new(1000, 2500));
+        assert_eq!(circ[8], IntPoint::new(500, 2000));
+
+        // sliver_capsule: invalid radius (including negative finite!), degenerate point -> circle, and diagonal capsule.
+        assert_eq!(
+            sliver_capsule(Point::ORIGIN, Point::nm(1000, 0), f64::INFINITY),
+            None
+        );
+        assert_eq!(sliver_capsule(Point::ORIGIN, Point::nm(1000, 0), 0.0), None);
+        assert_eq!(
+            sliver_capsule(Point::ORIGIN, Point::nm(1000, 0), -500.0),
+            None
+        );
+
+        // is_sliver_tip, is_spoke_too_narrow, thermal_ring_sample_count, antipad_query_expand, REF_PLANE_MIN_SPLIT_RUN_NM.
+        assert_eq!(REF_PLANE_MIN_SPLIT_RUN_NM, 1_999_999.0);
+        assert!(!is_sliver_tip(1.5, 100.0, 1.5, 50.0, 0.125));
+        assert!(!is_sliver_tip(1.875, 100.0, 1.5, 50.0, 0.125));
+        assert!(!is_sliver_tip(2.0, 100.0, 1.5, 50.0, 0.125));
+        assert!(!is_sliver_tip(1.75, 50.0, 1.5, 50.0, 0.125));
+        assert!(is_sliver_tip(1.75, 51.0, 1.5, 50.0, 0.125));
+        assert!(!is_spoke_too_narrow(198_000.0, 200_000.0));
+        assert!(is_spoke_too_narrow(197_999.0, 200_000.0));
+        assert_eq!(thermal_ring_sample_count(4_000_000.0, 80_000.0), 400);
+        assert_eq!(antipad_query_expand(200_000), Nm(200_001));
+        assert_eq!(
+            sliver_capsule(Point::nm(1000, 2000), Point::nm(1000, 2000), 500.0),
+            Some(circ.clone())
+        );
+        // Diagonal capsule from (0,0) to (3000, 4000) (len=5000, u=(0.6,0.8), n=(-0.8,0.6)), r=1000.
+        let cap = sliver_capsule(Point::nm(0, 0), Point::nm(3000, 4000), 1000.0).expect("capsule");
+        assert_eq!(cap.len(), SLIVER_ARC_SEGMENTS + 2);
+        // k=0 at b (alpha=-pi/2): offset = r * (-n) = (800, -600) -> (3800, 3400)
+        assert_eq!(cap[0], IntPoint::new(3800, 3400));
+        // k=4 at b (alpha=0): offset = r * u = (600, 800) -> (3600, 4800)
+        assert_eq!(cap[4], IntPoint::new(3600, 4800));
+        // k=8 at b (alpha=+pi/2): offset = r * n = (-800, 600) -> (2200, 4600)
+        assert_eq!(cap[8], IntPoint::new(2200, 4600));
+        // k=4 at a (alpha=pi): offset = r * (-u) = (-600, -800) -> (-600, -800)
+        assert_eq!(cap[13], IntPoint::new(-600, -800));
+
+        // sliver_round_rect: invalid dims, sharp rotated rect, rounded rotated rect.
+        assert_eq!(sliver_round_rect(Point::ORIGIN, 0.0, 0, 100, 0), None);
+        assert_eq!(sliver_round_rect(Point::ORIGIN, 0.0, 100, 0, 0), None);
+        let rect_rot = sliver_round_rect(Point::nm(1000, 2000), FRAC_PI_6, 2000, 1000, 0)
+            .expect("sharp rotated rect");
+        assert_eq!(rect_rot.len(), 4);
+        let (sin30, cos30) = FRAC_PI_6.sin_cos();
+        let expect_pt = |lx: f64, ly: f64| {
+            IntPoint::new(
+                1000 + (lx * cos30 - ly * sin30).round() as i64,
+                2000 + (lx * sin30 + ly * cos30).round() as i64,
+            )
+        };
+        assert_eq!(rect_rot[0], expect_pt(1000.0, -500.0));
+        assert_eq!(rect_rot[1], expect_pt(1000.0, 500.0));
+        assert_eq!(rect_rot[2], expect_pt(-1000.0, 500.0));
+        assert_eq!(rect_rot[3], expect_pt(-1000.0, -500.0));
+
+        let rr_rot = sliver_round_rect(Point::nm(1000, 2000), FRAC_PI_6, 2000, 1000, 200)
+            .expect("rounded rotated rect");
+        assert_eq!(rr_rot.len(), SLIVER_ARC_SEGMENTS + 4);
+        // First corner (core_hx=800, core_hy=300, base=0): k=0 -> (1000, 300), k=4 -> (800, 500)
+        assert_eq!(rr_rot[0], expect_pt(1000.0, 300.0));
+        assert_eq!(rr_rot[4], expect_pt(800.0, 500.0));
+        // Second corner (-800, 300, base=pi/2): k=0 -> (-800, 500), k=4 -> (-1000, 300)
+        assert_eq!(rr_rot[5], expect_pt(-800.0, 500.0));
+        assert_eq!(rr_rot[9], expect_pt(-1000.0, 300.0));
+        // Third corner (-800, -300, base=pi): k=0 -> (-1000, -300), k=4 -> (-800, -500)
+        assert_eq!(rr_rot[10], expect_pt(-1000.0, -300.0));
+        assert_eq!(rr_rot[14], expect_pt(-800.0, -500.0));
+        // Fourth corner (800, -300, base=1.5*pi): k=0 -> (800, -500), k=4 -> (1000, -300)
+        assert_eq!(rr_rot[15], expect_pt(800.0, -500.0));
+        assert_eq!(rr_rot[19], expect_pt(1000.0, -300.0));
+
+        // sliver_oval: invalid dims, circle equal case, wide rotated oval, tall rotated oval.
+        assert_eq!(sliver_oval(Point::ORIGIN, 0.0, 0, 100), None);
+        assert_eq!(sliver_oval(Point::ORIGIN, 0.0, 100, 0), None);
+        assert_eq!(
+            sliver_oval(Point::nm(1000, 2000), FRAC_PI_6, 1000, 1000),
+            Some(circ)
+        );
+        let wide_oval =
+            sliver_oval(Point::nm(1000, 2000), FRAC_PI_6, 3000, 1000).expect("wide oval");
+        assert_eq!(wide_oval.len(), SLIVER_ARC_SEGMENTS + 2);
+        // Rightmost local tip is at (+1500, 0) rotated by 30 deg:
+        assert_eq!(wide_oval[4], expect_pt(1500.0, 0.0));
+        assert_eq!(wide_oval[13], expect_pt(-1500.0, 0.0));
+
+        let tall_oval =
+            sliver_oval(Point::nm(1000, 2000), FRAC_PI_6, 1000, 3000).expect("tall oval");
+        assert_eq!(tall_oval.len(), SLIVER_ARC_SEGMENTS + 2);
+        // Topmost local tip is at (0, +1500) rotated by 30 deg:
+        assert_eq!(tall_oval[4], expect_pt(0.0, 1500.0));
+        assert_eq!(tall_oval[13], expect_pt(0.0, -1500.0));
+
+        // polygon_to_sliver_contour: CCW/CW flipping, degenerate, out-of-range.
+        let ccw_tri = pcb_core::Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(1000, 0),
+            Point::nm(0, 1000),
+        ]);
+        let cw_tri = pcb_core::Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(0, 1000),
+            Point::nm(1000, 0),
+        ]);
+        assert_eq!(
+            polygon_to_sliver_contour(&ccw_tri, true),
+            Some(vec![
+                IntPoint::new(0, 0),
+                IntPoint::new(1000, 0),
+                IntPoint::new(0, 1000),
+            ])
+        );
+        assert_eq!(
+            polygon_to_sliver_contour(&ccw_tri, false),
+            Some(vec![
+                IntPoint::new(0, 1000),
+                IntPoint::new(1000, 0),
+                IntPoint::new(0, 0),
+            ])
+        );
+        assert_eq!(
+            polygon_to_sliver_contour(&cw_tri, true),
+            Some(vec![
+                IntPoint::new(1000, 0),
+                IntPoint::new(0, 1000),
+                IntPoint::new(0, 0),
+            ])
+        );
+        let oob_tri = pcb_core::Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(SLIVER_MAX_SAFE_COORD_NM + 1, 0),
+            Point::nm(0, 1000),
+        ]);
+        assert_eq!(polygon_to_sliver_contour(&oob_tri, true), None);
+    }
+
+    #[test]
+    fn pad_offset_ring_from_pad_perimeter_and_point_and_normal_exact() {
+        use std::f64::consts::FRAC_PI_6;
+
+        let make_pad = |shape: PadShape, drill: Option<DrillShape>, rot_mdeg: i32| -> Pad {
+            let mut b = Board::builder("ring", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+            let n = b.add_net("N");
+            b.add_pad(
+                "P",
+                Point::nm(1_000_000, 2_000_000),
+                shape,
+                rot_mdeg,
+                pcb_core::LayerSet::All,
+                Some(n),
+                drill,
+            );
+            b.build().pads.into_iter().next().unwrap()
+        };
+
+        // Circle: no drill, drill_hx > r, drill_hy > r, drill_hx == r.
+        let r_c0 = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            None,
+            0,
+        ));
+        assert_eq!(
+            (r_c0.inner_hx, r_c0.inner_hy, r_c0.base_r),
+            (0.0, 0.0, 500_000.0)
+        );
+
+        let r_c_eq = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            Some(DrillShape::Circle(Nm(1_000_000))),
+            0,
+        ));
+        assert_eq!(
+            (r_c_eq.inner_hx, r_c_eq.inner_hy, r_c_eq.base_r),
+            (0.0, 0.0, 500_000.0)
+        );
+
+        let r_c_wide_drill = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            Some(DrillShape::Oval {
+                width: Nm(1_600_000),
+                height: Nm(800_000),
+            }),
+            0,
+        ));
+        assert_eq!(
+            (
+                r_c_wide_drill.inner_hx,
+                r_c_wide_drill.inner_hy,
+                r_c_wide_drill.base_r
+            ),
+            (300_000.0, 0.0, 500_000.0)
+        );
+
+        let r_c_tall_drill = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            Some(DrillShape::Oval {
+                width: Nm(800_000),
+                height: Nm(1_600_000),
+            }),
+            0,
+        ));
+        assert_eq!(
+            (
+                r_c_tall_drill.inner_hx,
+                r_c_tall_drill.inner_hy,
+                r_c_tall_drill.base_r
+            ),
+            (0.0, 300_000.0, 500_000.0)
+        );
+
+        // Rect: no drill, partial drill (only x exceeds), full enclosing drill.
+        let r_rect_partial = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Rect {
+                width: Nm(1_000_000),
+                height: Nm(800_000),
+            },
+            Some(DrillShape::Oval {
+                width: Nm(1_400_000),
+                height: Nm(800_000),
+            }),
+            0,
+        ));
+        assert_eq!(
+            (
+                r_rect_partial.inner_hx,
+                r_rect_partial.inner_hy,
+                r_rect_partial.base_r
+            ),
+            (700_000.0, 400_000.0, 0.0)
+        );
+
+        let r_rect_encl = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Rect {
+                width: Nm(600_000),
+                height: Nm(400_000),
+            },
+            Some(DrillShape::Oval {
+                width: Nm(1_400_000),
+                height: Nm(1_000_000),
+            }),
+            0,
+        ));
+        assert_eq!(
+            (
+                r_rect_encl.inner_hx,
+                r_rect_encl.inner_hy,
+                r_rect_encl.base_r
+            ),
+            (200_000.0, 0.0, 500_000.0)
+        );
+        // Rect with drill_hx == hx and drill_hy > hy must stay rect (base_r == 0.0), not oval.
+        let r_rect_eq_x = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Rect {
+                width: Nm(1_000_000),
+                height: Nm(600_000),
+            },
+            Some(DrillShape::Oval {
+                width: Nm(1_000_000),
+                height: Nm(800_000),
+            }),
+            0,
+        ));
+        assert_eq!(
+            (
+                r_rect_eq_x.inner_hx,
+                r_rect_eq_x.inner_hy,
+                r_rect_eq_x.base_r
+            ),
+            (500_000.0, 400_000.0, 0.0)
+        );
+
+        // Oval: wide and tall.
+        let r_oval = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Oval {
+                width: Nm(1_600_000),
+                height: Nm(600_000),
+            },
+            None,
+            0,
+        ));
+        assert_eq!(
+            (r_oval.inner_hx, r_oval.inner_hy, r_oval.base_r),
+            (500_000.0, 0.0, 300_000.0)
+        );
+
+        // RoundRect: normal, exact boundary drill (drill_hx == hx && drill_hy == hy), and larger drill.
+        let r_rr = PadOffsetRing::from_pad(&make_pad(
+            PadShape::RoundRect {
+                width: Nm(1_600_000),
+                height: Nm(1_000_000),
+                corner_radius: Nm(200_000),
+            },
+            None,
+            0,
+        ));
+        assert_eq!(
+            (r_rr.inner_hx, r_rr.inner_hy, r_rr.base_r),
+            (600_000.0, 300_000.0, 200_000.0)
+        );
+
+        let r_rr_eq = PadOffsetRing::from_pad(&make_pad(
+            PadShape::RoundRect {
+                width: Nm(1_200_000),
+                height: Nm(800_000),
+                corner_radius: Nm(100_000),
+            },
+            Some(DrillShape::Oval {
+                width: Nm(1_200_000),
+                height: Nm(800_000),
+            }),
+            0,
+        ));
+        assert_eq!(
+            (r_rr_eq.inner_hx, r_rr_eq.inner_hy, r_rr_eq.base_r),
+            (200_000.0, 0.0, 400_000.0)
+        );
+
+        let r_rr_partial = PadOffsetRing::from_pad(&make_pad(
+            PadShape::RoundRect {
+                width: Nm(1_200_000),
+                height: Nm(800_000),
+                corner_radius: Nm(100_000),
+            },
+            Some(DrillShape::Oval {
+                width: Nm(1_400_000),
+                height: Nm(600_000),
+            }),
+            0,
+        ));
+        assert_eq!(
+            (
+                r_rr_partial.inner_hx,
+                r_rr_partial.inner_hy,
+                r_rr_partial.base_r
+            ),
+            (600_000.0, 300_000.0, 100_000.0)
+        );
+
+        // Polygons: off-center rotated polygon with and without drill.
+        let off_poly = pcb_core::Polygon::from_rect(Rect::new(
+            Point::nm(100_000, 0),
+            Point::nm(500_000, 200_000),
+        ));
+        let r_poly_no_drill = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Polygons(vec![off_poly.clone()]),
+            None,
+            90_000,
+        ));
+        assert_eq!(
+            (
+                r_poly_no_drill.inner_hx,
+                r_poly_no_drill.inner_hy,
+                r_poly_no_drill.base_r
+            ),
+            (200_000.0, 100_000.0, 0.0)
+        );
+        // Local center (300_000, 100_000) rotated +90 deg -> (-100_000, +300_000) from (1e6, 2e6).
+        assert!((r_poly_no_drill.cx - 900_000.0).abs() < 2.0);
+        assert!((r_poly_no_drill.cy - 2_300_000.0).abs() < 2.0);
+
+        let r_poly_drill = PadOffsetRing::from_pad(&make_pad(
+            PadShape::Polygons(vec![off_poly]),
+            Some(DrillShape::Circle(Nm(800_000))),
+            0,
+        ));
+        // Expanded bbox: x in [-400_000, 500_000] (hx=450_000), y in [-400_000, 400_000] (hy=400_000).
+        assert_eq!(
+            (
+                r_poly_drill.inner_hx,
+                r_poly_drill.inner_hy,
+                r_poly_drill.base_r
+            ),
+            (450_000.0, 400_000.0, 0.0)
+        );
+
+        // Perimeter + point_and_normal across ALL 8 segments of a 30-degree rotated ring.
+        let ring = PadOffsetRing::from_pad(&make_pad(
+            PadShape::RoundRect {
+                width: Nm(1_000_000),
+                height: Nm(600_000),
+                corner_radius: Nm(100_000),
+            },
+            None,
+            30_000,
+        ));
+        // inner_hx = 400_000, inner_hy = 200_000, base_r = 100_000.
+        let offset = 50_000.0;
+        let r = 150_000.0;
+        let expected_perim = 4.0 * 400_000.0 + 4.0 * 200_000.0 + TAU * r;
+        assert!((ring.perimeter(offset) - expected_perim).abs() < 1e-3);
+
+        let top_len = 800_000.0;
+        let side_len = 400_000.0;
+        let arc_len = FRAC_PI_2 * r;
+        let total = 2.0 * top_len + 2.0 * side_len + 4.0 * arc_len;
+        let (sin30, cos30) = FRAC_PI_6.sin_cos();
+
+        let check_seg = |s: f64, exp_lx: f64, exp_ly: f64, exp_lnx: f64, exp_lny: f64| {
+            let (pt, (wnx, wny)) = ring.point_and_normal(s / total, offset);
+            let exp_wx = 1_000_000.0 + exp_lx * cos30 - exp_ly * sin30;
+            let exp_wy = 2_000_000.0 + exp_lx * sin30 + exp_ly * cos30;
+            let exp_wnx = exp_lnx * cos30 - exp_lny * sin30;
+            let exp_wny = exp_lnx * sin30 + exp_lny * cos30;
+            assert!(
+                (pt.x.0 as f64 - exp_wx).abs() <= 2.0 && (pt.y.0 as f64 - exp_wy).abs() <= 2.0,
+                "s={s}: got {:?}, expected ({exp_wx}, {exp_wy})",
+                pt
+            );
+            assert!(
+                (wnx - exp_wnx).abs() < 1e-5 && (wny - exp_wny).abs() < 1e-5,
+                "s={s}: normal got ({wnx}, {wny}), expected ({exp_wnx}, {exp_wny})"
+            );
+        };
+
+        let b1 = top_len;
+        let b2 = b1 + arc_len;
+        let b3 = b2 + side_len;
+        let b4 = b3 + arc_len;
+        let b5 = b4 + top_len;
+        let b6 = b5 + arc_len;
+        let b7 = b6 + side_len;
+        let c45 = std::f64::consts::FRAC_1_SQRT_2;
+
+        // 1. Bottom straight (1/4 along, non-midpoint so -/+ flips are caught)
+        check_seg(
+            0.25 * top_len,
+            -400_000.0 + 0.25 * top_len,
+            -(200_000.0 + r),
+            0.0,
+            -1.0,
+        );
+        // 2. Bottom-right arc (45 deg)
+        check_seg(
+            b1 + 0.5 * arc_len,
+            400_000.0 + r * c45,
+            -200_000.0 - r * c45,
+            c45,
+            -c45,
+        );
+        // 3. Right straight (1/4 along)
+        check_seg(
+            b2 + 0.25 * side_len,
+            400_000.0 + r,
+            -200_000.0 + 0.25 * side_len,
+            1.0,
+            0.0,
+        );
+        // 4. Top-right arc (45 deg)
+        check_seg(
+            b3 + 0.5 * arc_len,
+            400_000.0 + r * c45,
+            200_000.0 + r * c45,
+            c45,
+            c45,
+        );
+        // 5. Top straight (1/4 along)
+        check_seg(
+            b4 + 0.25 * top_len,
+            400_000.0 - 0.25 * top_len,
+            200_000.0 + r,
+            0.0,
+            1.0,
+        );
+        // 6. Top-left arc (45 deg)
+        check_seg(
+            b5 + 0.5 * arc_len,
+            -400_000.0 - r * c45,
+            200_000.0 + r * c45,
+            -c45,
+            c45,
+        );
+        // 7. Left straight (1/4 along)
+        check_seg(
+            b6 + 0.25 * side_len,
+            -(400_000.0 + r),
+            200_000.0 - 0.25 * side_len,
+            -1.0,
+            0.0,
+        );
+        // 8. Bottom-left arc (45 deg)
+        check_seg(
+            b7 + 0.5 * arc_len,
+            -400_000.0 - r * c45,
+            -200_000.0 - r * c45,
+            -c45,
+            -c45,
+        );
+    }
+
+    #[test]
+    fn split_run_dsu_and_reference_plane_boundaries() {
+        // Direct SplitRunDsu::union_with_len test when ra == rb.
+        let mut dsu = SplitRunDsu::new(3);
+        dsu.union_with_len(0, 1, 1_000.0);
+        dsu.union_with_len(0, 1, 500.0);
+        let root = dsu.find(1);
+        assert!((dsu.run_len_nm[root] - 1_500.0).abs() < 1e-6);
+
+        // Exact 0.1 mm vertical track over void -> fires ReferencePlaneVoid.
+        // Via anti-pad exemption with custom zone clearance > 0.2 mm (0.4 mm).
+        let mut b =
+            Board::builder("ref-plane-bounds", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(0.8),
+            LayerId(1),
+            Some(gnd),
+        );
+        let mut board = b.build();
+        board.layers[1].role = LayerRole::Power;
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                // Track 0: exact 0.1 mm vertical track over void at x=15.0, y=5.0..5.1 -> void!
+                Track {
+                    net: sig,
+                    layer: LayerId(0),
+                    start: Point::mm(15.0, 5.0),
+                    end: Point::mm(15.0, 5.1),
+                    width: Nm::from_mm(0.2),
+                },
+                // Track 1: 1.0 mm vertical track over void at x=22.0, y=5.0..6.0, exempt by via
+                // at (22.4, 5.5) with radius 0.3mm + zone clearance 0.4mm = 0.7mm >= sqrt(0.4^2+0.5^2)=0.64mm.
+                Track {
+                    net: sig,
+                    layer: LayerId(0),
+                    start: Point::mm(22.0, 5.0),
+                    end: Point::mm(22.0, 6.0),
+                    width: Nm::from_mm(0.2),
+                },
+                // Track 2: 0.09 mm track over void -> below REF_PLANE_MIN_TRACK_LEN_NM, exempt.
+                Track {
+                    net: sig,
+                    layer: LayerId(0),
+                    start: Point::mm(15.0, 12.0),
+                    end: Point::mm(15.0, 12.09),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![Via::standard(
+                gnd,
+                Point::mm(22.4, 5.5),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.3),
+                LayerId(0),
+                LayerId(1),
+            )],
+            zones: vec![FilledZone {
+                net: gnd,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Pour,
+                clearance: Some(Nm::from_mm(0.4)),
+                polygons: vec![FilledPolygon::solid(rect_poly(1.0, 1.0, 8.0, 18.0))],
+            }],
+        };
+        let rep = check_drc(&board, &sol);
+        let voids: Vec<_> = rep
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. }))
+            .collect();
+        assert_eq!(
+            voids.len(),
+            1,
+            "only exact 0.1mm track#0 should fire void: {voids:?}"
+        );
+        assert!(matches!(
+            &voids[0].kind,
+            ViolationKind::ReferencePlaneVoid { item, .. } if item == "track#0(N2)"
+        ));
+
+        // Split-plane crossing bridged by TWO consecutive short unretained segments inside a gap,
+        // plus an inter-track junction crossing across a 1000nm snap-grid boundary.
+        let mut b2 = Board::builder("split-bridge", Rect::from_mm(0.0, 0.0, 40.0, 20.0)).layers(2);
+        let pwr_a = b2.add_net("PWR_A");
+        let pwr_b = b2.add_net("PWR_B");
+        let sig2 = b2.add_net("SIG2");
+        let sig3 = b2.add_net("SIG3");
+        let mut board2 = b2.build();
+        board2.layers[1].role = LayerRole::Power;
+
+        let sol2 = RoutingSolution {
+            tracks: vec![
+                // SIG2: track#0 over PWR_A (2.0mm exact) -> two short bridge segments inside gap
+                // (10.0..10.5 and 10.5..11.0) -> track#3 over PWR_B (2.0mm exact).
+                Track {
+                    net: sig2,
+                    layer: LayerId(0),
+                    start: Point::mm(8.0, 5.0),
+                    end: Point::mm(10.0, 5.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: sig2,
+                    layer: LayerId(0),
+                    start: Point::mm(10.0, 5.0),
+                    end: Point::mm(10.5, 5.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: sig2,
+                    layer: LayerId(0),
+                    start: Point::mm(10.5, 5.0),
+                    end: Point::mm(11.0, 5.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: sig2,
+                    layer: LayerId(0),
+                    start: Point::mm(11.0, 5.0),
+                    end: Point::mm(13.0, 5.0),
+                    width: Nm::from_mm(0.2),
+                },
+                // SIG3: junction across snap-grid boundary (x = 9_999_600 vs 10_000_400, diff 800nm <= 1000nm).
+                // End track#5 at 15mm so its covered run over PWR_B [11, 20] is >= 2.0 mm.
+                Track {
+                    net: sig3,
+                    layer: LayerId(0),
+                    start: Point::nm(7_000_000, 12_000_000),
+                    end: Point::nm(9_999_600, 12_000_000),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: sig3,
+                    layer: LayerId(0),
+                    start: Point::nm(10_000_400, 12_000_000),
+                    end: Point::nm(15_000_000, 12_000_000),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![
+                FilledZone {
+                    net: pwr_a,
+                    layer: LayerId(1),
+                    kind: FilledZoneKind::Pour,
+                    clearance: Some(Nm::from_mm(0.2)),
+                    polygons: vec![FilledPolygon::solid(rect_poly(1.0, 1.0, 10.0, 18.0))],
+                },
+                FilledZone {
+                    net: pwr_b,
+                    layer: LayerId(1),
+                    kind: FilledZoneKind::Pour,
+                    clearance: Some(Nm::from_mm(0.2)),
+                    polygons: vec![FilledPolygon::solid(rect_poly(11.0, 1.0, 20.0, 18.0))],
+                },
+            ],
+        };
+        let rep2 = check_drc(&board2, &sol2);
+        let splits: Vec<_> = rep2
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::ReferencePlaneSplitCrossing { .. }))
+            .collect();
+        assert!(
+            splits.iter().any(|v| matches!(
+                &v.kind,
+                ViolationKind::ReferencePlaneSplitCrossing { net, .. } if *net == sig2
+            )),
+            "two-segment unretained bridge across split gap must fire crossing: {splits:?}"
+        );
+        assert!(
+            splits.iter().any(|v| matches!(
+                &v.kind,
+                ViolationKind::ReferencePlaneSplitCrossing { net, item, .. }
+                    if *net == sig3 && item == "track#4(N4)"
+            )),
+            "snap-grid-crossing junction must fire crossing on track#4: {splits:?}"
+        );
+    }
+
+    #[test]
+    fn filled_zone_unflashed_via_and_zero_hole_clearance_boundaries() {
+        let mut b = Board::builder("zone-edge", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        b.add_tht_pad(
+            "P_THT",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(sig),
+        );
+        let mut board = b.build();
+        board.rules.min_clearance = Some(Nm::from_mm(0.20));
+        board.rules.min_hole_clearance = Some(Nm::from_mm(0.35));
+
+        let mut unflashed = Via::standard(
+            sig,
+            Point::mm(10.25, 5.0),
+            Nm::from_mm(0.6),
+            Nm::from_mm(0.2),
+            LayerId(0),
+            LayerId(1),
+        );
+        unflashed.flashed_layers = Some(pcb_core::LayerSet::Some(vec![]));
+
+        let sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![unflashed],
+            zones: vec![FilledZone {
+                net: gnd,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: Some(Nm::from_mm(0.2)),
+                polygons: vec![FilledPolygon::solid(rect_poly(4.0, 2.0, 10.0, 8.0))],
+            }],
+        };
+
+        let rep = check_drc(&board, &sol);
+        // Unflashed via at x=10.25, drill r=0.10mm, zone right edge at x=10.0 -> actual = 0.15mm (150_000nm).
+        assert!(
+            rep.violations.iter().any(|v| matches!(
+                &v.kind,
+                ViolationKind::Clearance { item_b, actual_nm: 150_000, .. }
+                    | ViolationKind::HoleClearance { item_b, actual_nm: 150_000, .. }
+                    if item_b.starts_with("via#0")
+            )),
+            "unflashed via near zone must report 150_000nm barrel clearance: {:?}",
+            rep.violations
+        );
+
+        // Zero min_hole_clearance must not emit HoleClearance even when zone overlaps THT drill.
+        board.rules.min_hole_clearance = Some(Nm::ZERO);
+        let rep0 = check_drc(&board, &sol);
+        assert!(
+            !rep0
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::HoleClearance { .. })),
+            "zero min_hole_clearance must not emit HoleClearance: {:?}",
+            rep0.violations
+        );
+    }
+
+    #[test]
+    fn thermal_spokes_and_copper_sliver_additional_boundaries() {
+        // 1. Starved thermal: foreign-net track touching pad must NOT exempt it, and non-contacting
+        //    same-net zone with overlapping bbox must NOT count as contacting.
+        let mut b = Board::builder("thermal-extra", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let other = b.add_net("OTHER");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        let mut board = b.build();
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId(0),
+            outline: rect_poly(1.0, 1.0, 19.0, 19.0),
+            priority: 1,
+            clearance: Nm::from_mm(0.2),
+            min_thickness: Nm::from_mm(0.25),
+            pad_connection: PadConnection::Thermal,
+            thermal_gap: Nm::from_mm(0.5),
+            thermal_bridge_width: Nm::from_mm(0.5),
+            min_resolved_spokes: Some(2),
+            island_removal: pcb_core::IslandRemoval::Always,
+        });
+        // Add an invalid-layer zone outline too (skipped cleanly).
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId(99),
+            outline: rect_poly(1.0, 1.0, 19.0, 19.0),
+            priority: 10,
+            clearance: Nm::from_mm(0.2),
+            min_thickness: Nm::from_mm(0.25),
+            pad_connection: PadConnection::Thermal,
+            thermal_gap: Nm::from_mm(0.5),
+            thermal_bridge_width: Nm::from_mm(0.5),
+            min_resolved_spokes: Some(2),
+            island_removal: pcb_core::IslandRemoval::Always,
+        });
+
+        // 1-spoke thermal polygon around (10, 10).
+        let poly_1spoke = make_one_or_two_spoke_poly(10.0, 10.0, 0.5, 1.0, 0.5, None);
+        let sol = RoutingSolution {
+            tracks: vec![
+                // Foreign-net track touching P1 -> must NOT exempt P1 from StarvedThermal.
+                Track {
+                    net: other,
+                    layer: LayerId(0),
+                    start: Point::mm(10.0, 10.0),
+                    end: Point::mm(12.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![FilledZone {
+                net: gnd,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: Some(Nm::from_mm(0.2)),
+                polygons: vec![poly_1spoke],
+            }],
+        };
+        let rep = check_drc(&board, &sol);
+        assert!(
+            rep.violations.iter().any(|v| matches!(
+                v.kind,
+                ViolationKind::StarvedThermal {
+                    resolved_spokes: 1,
+                    required_spokes: 2,
+                    ..
+                }
+            )),
+            "foreign-net track must not exempt StarvedThermal: {:?}",
+            rep.violations
+        );
+
+        // 2. CopperSliver exact angle_mdeg + chord_nm verification, plus invalid-layer and
+        //    unflashed via handling.
+        let mut bs = Board::builder("sliver-exact", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(2);
+        let ns = bs.add_net("N1");
+        let board_s = bs.build();
+        let half_rad = (15.0_f64 / 2.0).to_radians();
+        let dx = 4.0;
+        let dy = dx * half_rad.tan();
+        let wedge = Polygon::new(vec![
+            Point::mm(2.0, 2.0),
+            Point::mm(10.0, 2.0),
+            Point::mm(10.0, 10.0 - dy),
+            Point::mm(10.0 + dx, 10.0),
+            Point::mm(10.0, 10.0 + dy),
+            Point::mm(10.0, 18.0),
+            Point::mm(2.0, 18.0),
+        ]);
+        let mut unflashed_via = Via::standard(
+            ns,
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(0.6),
+            Nm::from_mm(0.2),
+            LayerId(0),
+            LayerId(1),
+        );
+        unflashed_via.flashed_layers = Some(pcb_core::LayerSet::Single(LayerId(1)));
+        let sol_s = RoutingSolution {
+            tracks: vec![],
+            vias: vec![
+                // Invalid start_layer and invalid end_layer vias (must be skipped without panic).
+                Via::standard(
+                    ns,
+                    Point::mm(5.0, 5.0),
+                    Nm::from_mm(0.6),
+                    Nm::from_mm(0.2),
+                    LayerId(99),
+                    LayerId(1),
+                ),
+                Via::standard(
+                    ns,
+                    Point::mm(5.0, 5.0),
+                    Nm::from_mm(0.6),
+                    Nm::from_mm(0.2),
+                    LayerId(0),
+                    LayerId(99),
+                ),
+                unflashed_via,
+            ],
+            zones: vec![FilledZone {
+                net: ns,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: Some(Nm::from_mm(0.2)),
+                polygons: vec![FilledPolygon::solid(wedge.clone())],
+            }],
+        };
+        let rep_s = check_drc(&board_s, &sol_s);
+        let sliver = rep_s
+            .violations
+            .iter()
+            .find(|v| matches!(v.kind, ViolationKind::CopperSliver { .. }))
+            .expect("expected 15 deg CopperSliver");
+        if let ViolationKind::CopperSliver {
+            angle_mdeg,
+            chord_nm,
+            ..
+        } = sliver.kind
+        {
+            assert!(
+                (angle_mdeg as i64 - 15_000).abs() <= 50,
+                "expected ~15000 mdeg, got {angle_mdeg}"
+            );
+            let expected_chord = (2.0 * dy * 1e6).round() as i64;
+            assert!(
+                (chord_nm - expected_chord).abs() <= 50,
+                "expected ~{expected_chord} nm chord, got {chord_nm}"
+            );
+        }
+
+        // 3. Flashed via covering the sliver tip eliminates the sliver on L0; unflashed,
+        //    non-spanning, or invalid-layer via at the tip does NOT eliminate it.
+        let tip = Point::mm(10.0 + dx, 10.0);
+        let check_tip_via = |via: Via| -> bool {
+            let sol_v = RoutingSolution {
+                tracks: vec![],
+                vias: vec![via],
+                zones: vec![FilledZone {
+                    net: ns,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: Some(Nm::from_mm(0.2)),
+                    polygons: vec![FilledPolygon::solid(wedge.clone())],
+                }],
+            };
+            check_drc(&board_s, &sol_v)
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::CopperSliver { .. }))
+        };
+        // Flashed through-via covering tip eliminates sliver.
+        assert!(!check_tip_via(Via::standard(
+            ns,
+            tip,
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.3),
+            LayerId(0),
+            LayerId(1),
+        )));
+        // Invalid start_layer or end_layer via at tip must be ignored -> sliver remains.
+        assert!(check_tip_via(Via::standard(
+            ns,
+            tip,
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.3),
+            LayerId(99),
+            LayerId(0),
+        )));
+        assert!(check_tip_via(Via::standard(
+            ns,
+            tip,
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.3),
+            LayerId(0),
+            LayerId(99),
+        )));
+        // Non-spanning via (only L1) at tip -> sliver remains on L0.
+        assert!(check_tip_via(Via::standard(
+            ns,
+            tip,
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.3),
+            LayerId(1),
+            LayerId(1),
+        )));
+        // Spanning L0..L1 but unflashed on L0 -> sliver remains on L0.
+        let mut via_unflashed_l0 = Via::standard(
+            ns,
+            tip,
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.3),
+            LayerId(0),
+            LayerId(1),
+        );
+        via_unflashed_l0.flashed_layers = Some(pcb_core::LayerSet::Single(LayerId(1)));
+        assert!(check_tip_via(via_unflashed_l0));
+    }
+
+    #[test]
+    fn count_resolved_thermal_spokes_direct_precision_and_edge_cases() {
+        use crate::spatial::IndexedZonePoly;
+        use pcb_core::spatial::IndexedFilledPolygon;
+
+        let make_zone_outline = |gap_mm: f64, min_w_mm: f64| ZoneOutline {
+            net: NetId(1),
+            layer: LayerId(0),
+            outline: rect_poly(0.0, 0.0, 20.0, 20.0),
+            priority: 1,
+            clearance: Nm::from_mm(0.2),
+            min_thickness: Nm::from_mm(min_w_mm),
+            pad_connection: PadConnection::Thermal,
+            thermal_gap: Nm::from_mm(gap_mm),
+            thermal_bridge_width: Nm::from_mm(min_w_mm),
+            min_resolved_spokes: Some(2),
+            island_removal: pcb_core::IslandRemoval::Always,
+        };
+        fn wrap_poly(fp: &FilledPolygon) -> IndexedZonePoly<'_> {
+            let indexed = IndexedFilledPolygon::new(fp);
+            IndexedZonePoly {
+                zone_idx: 0,
+                poly_idx: 0,
+                net: NetId(1),
+                layer: LayerId(0),
+                layer_slot: 0,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                bbox: indexed.bbox().unwrap(),
+                indexed,
+            }
+        }
+
+        // Square pad 1.0x1.0mm at (10, 10), gap = 0.5mm (d_in=0.1, d_mid=0.25, d_hi=0.4, d_out=0.55).
+        // Right pad edge is at x=10.5. Spoke along +X has width along Y (exercises dy).
+        let mut b = Board::builder("direct-spokes", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let n1 = b.add_net("N1");
+        b.add_pad(
+            "P_RECT",
+            Point::mm(10.0, 10.0),
+            PadShape::Rect {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(1.0),
+            },
+            0,
+            pcb_core::LayerSet::Single(LayerId(0)),
+            Some(n1),
+            None,
+        );
+        let pad_rect = b.build().pads[0].clone();
+        let zo = make_zone_outline(0.5, 0.20); // min_spoke_width = 200_000, d_out = 550_000
+
+        // 1. Exact spoke width boundary: 198_500nm (+ 2_000 tol >= 200_000 -> 1) vs 197_000nm (< -> 0).
+        let fp_pass = FilledPolygon::solid(Polygon::from_rect(Rect::new(
+            Point::nm(10_500_000, 10_000_000 - 99_250),
+            Point::nm(11_100_000, 10_000_000 + 99_250),
+        )));
+        let zp_pass = wrap_poly(&fp_pass);
+        assert_eq!(
+            count_resolved_thermal_spokes(&pad_rect, &zo, &[&zp_pass]),
+            1
+        );
+
+        let fp_fail = FilledPolygon::solid(Polygon::from_rect(Rect::new(
+            Point::nm(10_500_000, 10_000_000 - 98_000),
+            Point::nm(11_100_000, 10_000_000 + 98_000),
+        )));
+        let zp_fail = wrap_poly(&fp_fail);
+        assert_eq!(
+            count_resolved_thermal_spokes(&pad_rect, &zo, &[&zp_fail]),
+            0
+        );
+
+        // 2. Missing d_in (starts at x=10.65 > 10.5+0.10): hits d_mid, d_hi, d_out, misses d_in -> 0.
+        let fp_no_in = FilledPolygon::solid(rect_poly(10.65, 9.8, 11.2, 10.2));
+        let zp_no_in = wrap_poly(&fp_no_in);
+        assert_eq!(
+            count_resolved_thermal_spokes(&pad_rect, &zo, &[&zp_no_in]),
+            0
+        );
+
+        // 3. Stops short of d_out (ends at x=11.02 < 10.5+0.55=11.05): hits d_in, d_mid, d_hi, misses d_out -> 0.
+        let fp_no_out = FilledPolygon::solid(rect_poly(10.5, 9.8, 11.02, 10.2));
+        let zp_no_out = wrap_poly(&fp_no_out);
+        assert_eq!(
+            count_resolved_thermal_spokes(&pad_rect, &zo, &[&zp_no_out]),
+            0
+        );
+
+        // 3b. min_spoke_width = 0.08mm -> min_spoke_width * 0.25 = 0.02mm (unclamped!), d_out = 0.52mm.
+        //     Spoke ending at x=11.03 (0.53mm from pad edge) passes `*` (0.52mm) and fails `+`/`/` (clamped 0.55mm).
+        let zo_small_w = make_zone_outline(0.5, 0.08);
+        let fp_mid_out = FilledPolygon::solid(rect_poly(10.5, 9.9, 11.03, 10.1));
+        let zp_mid_out = wrap_poly(&fp_mid_out);
+        assert_eq!(
+            count_resolved_thermal_spokes(&pad_rect, &zo_small_w, &[&zp_mid_out]),
+            1
+        );
+
+        // 4. Wide spoke (frac >= 0.5) on small circular pad where chord < min_spoke_width < run_arc_nm.
+        // Circle pad r=0.2mm, gap=0.2mm (d_mid=0.1mm, ring r=0.3mm, perimeter=1.885mm).
+        // Copper covers y <= 10.25 (leaves tiny arc at top ~70 deg open, so frac ≈ 0.80 >= 0.5,
+        // chord ≈ 0.34mm, arc ≈ 1.51mm). With min_spoke_width = 0.60mm: arc > 0.60 > chord!
+        let mut b_sm = Board::builder("wide-arc", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let n_sm = b_sm.add_net("N1");
+        b_sm.add_smd_circle_pad(
+            "P_SM",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(0.4),
+            LayerId(0),
+            Some(n_sm),
+        );
+        let pad_sm = b_sm.build().pads[0].clone();
+        let zo_wide = make_zone_outline(0.2, 0.60);
+        let fp_wide = FilledPolygon::solid(rect_poly(5.0, 5.0, 15.0, 10.25));
+        let zp_wide = wrap_poly(&fp_wide);
+        assert_eq!(
+            count_resolved_thermal_spokes(&pad_sm, &zo_wide, &[&zp_wide]),
+            1
+        );
+        // With min_spoke_width = 1.70mm (> run_arc_nm 1.51mm, < frac + perimeter 1.885mm) -> 0.
+        let zo_too_wide = make_zone_outline(0.2, 1.70);
+        assert_eq!(
+            count_resolved_thermal_spokes(&pad_sm, &zo_too_wide, &[&zp_wide]),
+            0
+        );
+
+        // 5. Polygonal L-shaped pad: copper sitting inside the concave cutout at distance >= gap*0.95
+        //    from the actual L-shape (even though it lies on the bbox offset ring!) must NOT count.
+        //    Right edge of L-shape top-right indent is at x=9.6, y=9.6. With gap=0.5mm, gap*0.95=0.475mm.
+        //    Bbox right edge is at x=11.0 -> offset ring at d_mid=0.25 runs along x=11.25, y in [9.0..11.0].
+        //    At (11.25, 10.075), distance to L-shape top-right corner (11.0, 9.6) is
+        //    hypot(0.25, 0.475) = 0.537mm; for a notched square indented by 0.225mm (x=10.775, y in [9.5..10.5]),
+        //    a point on the ring at (11.25, 10.0) has EXACT distance 11.25 - 10.775 = 0.475mm == gap*0.95!
+        let notched_sq = Polygon::new(vec![
+            Point::mm(-1.0, -1.0),
+            Point::mm(1.0, -1.0),
+            Point::mm(1.0, -0.8),
+            Point::mm(0.775, -0.8),
+            Point::mm(0.775, 0.8),
+            Point::mm(1.0, 0.8),
+            Point::mm(1.0, 1.0),
+            Point::mm(-1.0, 1.0),
+        ]);
+        let mut b_poly = Board::builder("l-pad", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let n_poly = b_poly.add_net("N1");
+        b_poly.add_pad(
+            "P_L",
+            Point::mm(10.0, 10.0),
+            PadShape::Polygons(vec![notched_sq]),
+            0,
+            pcb_core::LayerSet::Single(LayerId(0)),
+            Some(n_poly),
+            None,
+        );
+        let pad_l = b_poly.build().pads[0].clone();
+        let zo_l = make_zone_outline(0.5, 0.25);
+        // Copper covering [10.8, 12.0] x [9.8, 10.2] right in the center of the 0.225mm notch: on the
+        // ring at x=11.25, distance to notch wall x=10.775 is EXACTLY 0.475mm == gap * 0.95 (and
+        // distance to notch corners at y=9.2/10.8 is >= 0.65mm) -> rejected (`<` not `<=`, `*` not `+`/`/`).
+        let fp_concave = FilledPolygon::solid(rect_poly(10.8, 9.8, 12.0, 10.2));
+        let zp_concave = wrap_poly(&fp_concave);
+        assert_eq!(
+            count_resolved_thermal_spokes(&pad_l, &zo_l, &[&zp_concave]),
+            0
+        );
+        // Copper touching the left arm [8.0, 9.0] x [9.6, 10.4] IS within gap*0.95 (dist=0.25mm) -> 1 spoke.
+        let fp_arm = FilledPolygon::solid(rect_poly(8.0, 9.6, 9.0, 10.4));
+        let zp_arm = wrap_poly(&fp_arm);
+        assert_eq!(count_resolved_thermal_spokes(&pad_l, &zo_l, &[&zp_arm]), 1);
+    }
+
+    #[test]
+    fn starved_thermal_and_split_plane_remaining_branches() {
+        // 1. Starved thermal:
+        //    (a) Valid-layer unpoured ZoneOutline on L1 overlapping a pad (kills `|| -> &&` on L1139)
+        //    (b) thermal_gap == 0 with min_resolved_spokes == 2 (kills `|| -> &&` on L1199)
+        //    (c) Contacting zone with 0 spokes (isolated pad island inside void, kills `> -> >=` on L1243)
+        //    (d) Non-contacting zone whose bbox overlaps pad_contact_bb (kills `&& -> ||` on L1228)
+        let mut b = Board::builder("st-rem", Rect::from_mm(0.0, 0.0, 40.0, 20.0)).layers(2);
+        let gnd = b.add_net("GND");
+        b.add_smd_circle_pad(
+            "P_L1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "P_ZERO_GAP",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "P_ISOLATED",
+            Point::mm(25.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        b.add_smd_circle_pad(
+            "P_BBOX_ONLY",
+            Point::mm(35.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(gnd),
+        );
+        let mut board = b.build();
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId(1), // NOT poured on L1!
+            outline: rect_poly(1.0, 1.0, 9.0, 9.0),
+            priority: 1,
+            clearance: Nm::from_mm(0.2),
+            min_thickness: Nm::from_mm(0.25),
+            pad_connection: PadConnection::Thermal,
+            thermal_gap: Nm::from_mm(0.5),
+            thermal_bridge_width: Nm::from_mm(0.5),
+            min_resolved_spokes: Some(2),
+            island_removal: pcb_core::IslandRemoval::Always,
+        });
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId(0),
+            outline: rect_poly(1.0, 1.0, 18.0, 19.0),
+            priority: 1,
+            clearance: Nm::from_mm(0.2),
+            min_thickness: Nm::from_mm(0.25),
+            pad_connection: PadConnection::Thermal,
+            thermal_gap: Nm::ZERO, // thermal_gap <= 0 -> exempt!
+            thermal_bridge_width: Nm::from_mm(0.5),
+            min_resolved_spokes: Some(2),
+            island_removal: pcb_core::IslandRemoval::Always,
+        });
+        board.zones.push(ZoneOutline {
+            net: gnd,
+            layer: LayerId(0),
+            outline: rect_poly(20.0, 1.0, 39.0, 19.0),
+            priority: 1,
+            clearance: Nm::from_mm(0.2),
+            min_thickness: Nm::from_mm(0.25),
+            pad_connection: PadConnection::Thermal,
+            thermal_gap: Nm::from_mm(0.5),
+            thermal_bridge_width: Nm::from_mm(0.5),
+            min_resolved_spokes: Some(2),
+            island_removal: pcb_core::IslandRemoval::Always,
+        });
+
+        // L-shaped zone around P_BBOX_ONLY at (35, 10) whose bbox [34.5..37.0] x [9.8..11.5]
+        // overlaps P_BBOX_ONLY, does NOT touch P_BBOX_ONLY (r=0.5), and passes through d_in..d_out
+        // ONLY on the +X side (top arm is at y>=11.2, beyond d_out=11.05), so if falsely added to
+        // `contacting` it reports exactly 1 spoke < 2 and fires StarvedThermal!
+        let l_non_contact = Polygon::new(vec![
+            Point::mm(34.5, 11.2),
+            Point::mm(35.55, 11.2),
+            Point::mm(35.55, 9.8),
+            Point::mm(37.0, 9.8),
+            Point::mm(37.0, 11.5),
+            Point::mm(34.5, 11.5),
+        ]);
+        let sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![FilledZone {
+                net: gnd,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: Some(Nm::from_mm(0.2)),
+                polygons: vec![
+                    // Single spoke touching P_ZERO_GAP only on the +X side (not full-loop), so
+                    // bypassing `thermal_gap <= 0` would count 1 spoke < 2 and fire StarvedThermal!
+                    FilledPolygon::solid(rect_poly(10.4, 9.7, 13.0, 10.3)),
+                    // Isolated island touching P_ISOLATED at (25, 10) with 0 spokes across thermal gap.
+                    FilledPolygon::solid(rect_poly(24.7, 9.7, 25.3, 10.3)),
+                    FilledPolygon::solid(l_non_contact),
+                ],
+            }],
+        };
+        let rep = check_drc(&board, &sol);
+        assert!(
+            !rep.violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::StarvedThermal { .. })),
+            "none of P_L1, P_ZERO_GAP, P_ISOLATED, P_BBOX_ONLY should fire StarvedThermal: {:?}",
+            rep.violations
+        );
+
+        // 2. Reference plane remaining branches:
+        //    - Via anti-pad diagonal miss (inside bbox, outside Euclidean radius) -> fires Void.
+        //    - Overlapping same-net polygons (not ambiguous) vs different-net polygons (ambiguous).
+        //    - Exact 1_999_999 nm run length retained (`<` not `<=`).
+        //    - 3.0mm track with 1.5mm over PWR_A (`step_nm = len / (n-1)`, kills `/ -> *`).
+        //    - Cross-cell snap on BOTH x and y, plus 1500nm non-snap misses in x and y separately.
+        //    - 1.5mm over PWR_A meeting 1.5mm over PWR_B at junction (must NOT union different nets!).
+        //    - Genuine 2-segment unretained bridge across gap (PWR_A -> gap -> PWR_B fires,
+        //      PWR_A -> gap -> PWR_A does NOT fire).
+        let mut br = Board::builder("ref-rem", Rect::from_mm(0.0, 0.0, 60.0, 40.0)).layers(2);
+        let pwr_a = br.add_net("PWR_A");
+        let pwr_b = br.add_net("PWR_B");
+        let s_void = br.add_net("S_VOID");
+        let s_ambig = br.add_net("S_AMBIG");
+        let s_exact = br.add_net("S_EXACT");
+        let s_short_step = br.add_net("S_STEP");
+        let s_nosnap_x = br.add_net("S_NOSNAP_X");
+        let s_nosnap_y = br.add_net("S_NOSNAP_Y");
+        let s_diff_junc = br.add_net("S_DIFF_JUNC");
+        let s_bridge_diff = br.add_net("S_BRIDGE_DIFF");
+        let s_bridge_same = br.add_net("S_BRIDGE_SAME");
+        let mut board_r = br.build();
+        board_r.layers[1].role = LayerRole::Power;
+
+        let sol_r = RoutingSolution {
+            tracks: vec![
+                // S_VOID: over void at (45.0, 5.0..5.2), via at (45.55, 5.65) -> dx=0.55, dy=0.45,
+                // r=0.3+0.4=0.70, dist=0.7106 > 0.70 (inside bbox, outside circle -> MUST fire void!).
+                Track {
+                    net: s_void,
+                    layer: LayerId(0),
+                    start: Point::mm(45.0, 5.0),
+                    end: Point::mm(45.0, 5.2),
+                    width: Nm::from_mm(0.2),
+                },
+                // S_AMBIG: runs from [2, 10] (where BOTH PWR_A and PWR_B overlap -> ambiguous)
+                // into [11, 16] (pure PWR_B) -> 0 crossings; if guard->false, [2, 10] becomes PWR_A
+                // and falsely fires PWR_A -> PWR_B!
+                Track {
+                    net: s_ambig,
+                    layer: LayerId(0),
+                    start: Point::mm(2.0, 35.0),
+                    end: Point::mm(16.0, 35.0),
+                    width: Nm::from_mm(0.2),
+                },
+                // S_EXACT: exact 1_999_999 nm over PWR_A (covered by two overlapping PWR_A polys)
+                // meeting across BOTH x and y snap-grid boundaries (9_999_600, 11_999_600) to
+                // (10_000_400, 12_000_400) -> 3mm over PWR_B -> MUST fire crossing!
+                Track {
+                    net: s_exact,
+                    layer: LayerId(0),
+                    start: Point::nm(7_999_601, 11_999_600),
+                    end: Point::nm(9_999_600, 11_999_600),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_exact,
+                    layer: LayerId(0),
+                    start: Point::nm(10_000_400, 12_000_400),
+                    end: Point::nm(15_000_000, 12_000_400),
+                    width: Nm::from_mm(0.2),
+                },
+                // S_STEP: 5.0mm track from x=8.3 to x=13.3 (n=4, step_nm=1.667mm, samples at
+                // 8.33(A), 9.97(A), 11.63(B), 13.3(B) -> A run=1.667mm < 2.0mm, B run=1.667mm < 2.0mm -> 0 crossings;
+                // if step_nm uses `*` instead of `/`, both become 15mm >= 2.0mm and falsely fire!).
+                Track {
+                    net: s_short_step,
+                    layer: LayerId(0),
+                    start: Point::mm(8.3, 16.0),
+                    end: Point::mm(13.3, 16.0),
+                    width: Nm::from_mm(0.2),
+                },
+                // S_NOSNAP_X: two 3mm tracks separated by 1500nm in x (> 1000nm snap) -> 0 crossings.
+                Track {
+                    net: s_nosnap_x,
+                    layer: LayerId(0),
+                    start: Point::nm(7_000_000, 18_000_000),
+                    end: Point::nm(9_999_200, 18_000_000),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_nosnap_x,
+                    layer: LayerId(0),
+                    start: Point::nm(10_000_700, 18_000_000),
+                    end: Point::nm(15_000_000, 18_000_000),
+                    width: Nm::from_mm(0.2),
+                },
+                // S_NOSNAP_Y: two 3mm tracks with same x=10_000_000, separated by 1500nm in y -> 0 crossings.
+                Track {
+                    net: s_nosnap_y,
+                    layer: LayerId(0),
+                    start: Point::nm(7_000_000, 20_000_000),
+                    end: Point::nm(10_000_000, 20_000_000),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_nosnap_y,
+                    layer: LayerId(0),
+                    start: Point::nm(10_000_000, 20_001_500),
+                    end: Point::nm(15_000_000, 20_001_500),
+                    width: Nm::from_mm(0.2),
+                },
+                // S_DIFF_JUNC: 1.5mm over PWR_A [20, 24.9995] meeting 1.5mm over PWR_B [25.0002, 30]
+                // across 700nm snap gap -> each run is 1.5mm < 2.0mm -> 0 crossings!
+                // If `&&` -> `||` on plane_net equality, they union into 3.0mm >= 2.0mm and falsely fire!
+                Track {
+                    net: s_diff_junc,
+                    layer: LayerId(0),
+                    start: Point::nm(23_499_500, 5_000_000),
+                    end: Point::nm(24_999_500, 5_000_000),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_diff_junc,
+                    layer: LayerId(0),
+                    start: Point::nm(25_000_200, 5_000_000),
+                    end: Point::nm(26_500_200, 5_000_000),
+                    width: Nm::from_mm(0.2),
+                },
+                // S_BRIDGE_DIFF: genuinely unretained 2-segment bridge inside gap (10.0, 11.0):
+                // track over PWR_A [5.0..10.2] -> unretained [10.2..10.5] -> unretained [10.5..10.8]
+                // -> track over PWR_B [10.8..16.0] -> MUST fire crossing!
+                Track {
+                    net: s_bridge_diff,
+                    layer: LayerId(0),
+                    start: Point::mm(5.0, 24.0),
+                    end: Point::mm(10.2, 24.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_bridge_diff,
+                    layer: LayerId(0),
+                    start: Point::mm(10.2, 24.0),
+                    end: Point::mm(10.5, 24.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_bridge_diff,
+                    layer: LayerId(0),
+                    start: Point::mm(10.5, 24.0),
+                    end: Point::mm(10.8, 24.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_bridge_diff,
+                    layer: LayerId(0),
+                    start: Point::mm(10.8, 24.0),
+                    end: Point::mm(16.0, 24.0),
+                    width: Nm::from_mm(0.2),
+                },
+                // S_BRIDGE_SAME: unretained bridge connecting PWR_A back to PWR_A -> MUST NOT fire!
+                Track {
+                    net: s_bridge_same,
+                    layer: LayerId(0),
+                    start: Point::mm(5.0, 26.0),
+                    end: Point::mm(10.2, 26.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_bridge_same,
+                    layer: LayerId(0),
+                    start: Point::mm(10.2, 26.0),
+                    end: Point::mm(10.5, 26.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_bridge_same,
+                    layer: LayerId(0),
+                    start: Point::mm(10.5, 26.0),
+                    end: Point::mm(10.2, 28.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: s_bridge_same,
+                    layer: LayerId(0),
+                    start: Point::mm(10.2, 28.0),
+                    end: Point::mm(5.0, 28.0),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![Via::standard(
+                pwr_a,
+                Point::mm(45.55, 5.65),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.3),
+                LayerId(0),
+                LayerId(1),
+            )],
+            zones: vec![
+                FilledZone {
+                    net: pwr_a,
+                    layer: LayerId(1),
+                    kind: FilledZoneKind::Pour,
+                    clearance: Some(Nm::from_mm(0.4)),
+                    polygons: vec![
+                        FilledPolygon::solid(rect_poly(1.0, 1.0, 10.0, 38.0)),
+                        // Second overlapping same-net PWR_A polygon over S_EXACT (tests prev == za.net).
+                        FilledPolygon::solid(rect_poly(7.0, 11.0, 10.0, 13.0)),
+                        // Adjacent to PWR_B at x=25 for S_DIFF_JUNC (separated by 700nm so endpoints aren't ambiguous).
+                        FilledPolygon::solid(Polygon::from_rect(Rect::new(
+                            Point::nm(20_000_000, 2_000_000),
+                            Point::nm(24_999_500, 8_000_000),
+                        ))),
+                    ],
+                },
+                FilledZone {
+                    net: pwr_b,
+                    layer: LayerId(1),
+                    kind: FilledZoneKind::Pour,
+                    clearance: Some(Nm::from_mm(0.4)),
+                    polygons: vec![
+                        FilledPolygon::solid(rect_poly(11.0, 1.0, 18.0, 38.0)),
+                        // Overlaps PWR_A over S_AMBIG [1, 10] x [33, 38] (tests prev != za.net).
+                        FilledPolygon::solid(rect_poly(1.0, 33.0, 10.0, 38.0)),
+                        // Adjacent to PWR_A at x=25 for S_DIFF_JUNC.
+                        FilledPolygon::solid(Polygon::from_rect(Rect::new(
+                            Point::nm(25_000_200, 2_000_000),
+                            Point::nm(30_000_000, 8_000_000),
+                        ))),
+                    ],
+                },
+            ],
+        };
+        let rep_r = check_drc(&board_r, &sol_r);
+        assert!(
+            rep_r.violations.iter().any(|v| matches!(
+                v.kind,
+                ViolationKind::ReferencePlaneVoid { net, .. } if net == s_void
+            )),
+            "diagonal via miss outside antipad radius must fire ReferencePlaneVoid"
+        );
+        let split_nets: Vec<NetId> = rep_r
+            .violations
+            .iter()
+            .filter_map(|v| match v.kind {
+                ViolationKind::ReferencePlaneSplitCrossing { net, .. } => Some(net),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            split_nets.contains(&s_exact),
+            "S_EXACT must fire crossing: {split_nets:?}"
+        );
+        assert!(
+            split_nets.contains(&s_bridge_diff),
+            "S_BRIDGE_DIFF must fire crossing: {split_nets:?}"
+        );
+        assert!(
+            !split_nets.contains(&s_ambig),
+            "S_AMBIG must not fire crossing"
+        );
+        assert!(
+            !split_nets.contains(&s_short_step),
+            "S_STEP must not fire crossing"
+        );
+        assert!(
+            !split_nets.contains(&s_nosnap_x),
+            "S_NOSNAP_X must not fire crossing"
+        );
+        assert!(
+            !split_nets.contains(&s_nosnap_y),
+            "S_NOSNAP_Y must not fire crossing"
+        );
+        assert!(
+            !split_nets.contains(&s_diff_junc),
+            "S_DIFF_JUNC must not fire crossing"
+        );
+        assert!(
+            !split_nets.contains(&s_bridge_same),
+            "S_BRIDGE_SAME must not fire crossing"
         );
     }
 }
