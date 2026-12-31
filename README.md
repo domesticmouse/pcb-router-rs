@@ -139,7 +139,7 @@ On GitHub Pages, the production web bundle is mounted at `./viewer/` (`https://d
 
 Drop routed KiCad 6–10 `.kicad_pcb` files (and optional sibling `.kicad_pro` files) into [`fixtures/kicad/`](fixtures/kicad/README.md). They are automatically discovered by both `cargo test` and `pcb-bench`, which evaluate your existing routing as a `kicad-reference` baseline and compare every router on pass/fail, wirelength (`mm` / `%`), via delta, DRC count, solve time, and side-by-side SVGs.
 
-On every push to `main`, [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `cargo test`, `cargo clippy`, generates the evidence site with `pcb-bench --strict`, builds the `pcb-wasm` + `web/` bundle mounted at `./viewer/`, and publishes the combined site to GitHub Pages (`https://domesticmouse.github.io/pcb-router-rs/`). Pull requests also upload the rendered evidence site as a workflow artifact.
+On every push to `main`, [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `cargo fmt --check`, `cargo test`, and `cargo clippy` (`test`), generates the evidence site with `pcb-bench --strict` (`evidence`), builds the `pcb-wasm` + `web/` bundle mounted at `./viewer/` (`build-web`), and publishes the combined site to GitHub Pages (`https://domesticmouse.github.io/pcb-router-rs/`). Pull requests touching workspace Rust crates, fixtures, or the workflow run `test` (gated by `rust-ci`) in parallel with `evidence` (uploading `routing-evidence-site` as a workflow artifact), while docs-only PRs skip the Rust build.
 
 ### Mutation Testing
 
