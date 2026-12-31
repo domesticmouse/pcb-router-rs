@@ -3719,3 +3719,27 @@ fn astar_edge_nearby_bit_guards_and_tier3_source_fixed_copper_boundary() {
         "fixed_copper-blocked non-Tier-3 target must be refused even from a Tier-3 source: {res_west:?}"
     );
 }
+
+#[test]
+fn is_segment_blocked_by_copper_graphic_exact_boundary() {
+    let mut b = Board::builder("cg_seg_block", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+    let n1 = b.add_net("N1");
+    // Zero-width horizontal copper graphic segment along y = 5.0mm, x in [2.0, 8.0] on F.Cu.
+    b.add_copper_graphic_segment(LayerId(0), Point::mm(2.0, 5.0), Point::mm(8.0, 5.0), Nm(0));
+    let mut board = b.build();
+    board.rules.trace_width = Nm::from_um(200);
+    board.rules.clearance = Nm::from_um(200);
+    let cfg = GridConfig::default();
+    let eng = GridEngine::new(&board, &cfg).expect("engine");
+
+    // active_w = 0.2mm (half_t = 0.1mm), req_clr = 0.2mm => req = 0.3mm (300_000 nm).
+    let active_w = Nm::from_um(200);
+    let active_clr = Nm::from_um(200);
+    // Distance = 0.25mm < 0.3mm -> blocked (kills `!` delete, `+` -> `-`, `<` -> `==`, `<` -> `>`).
+    let seg_blocked = Segment::new(Point::mm(3.0, 5.25), Point::mm(7.0, 5.25));
+    assert!(eng.is_segment_blocked_by_foreign_pad(seg_blocked, 0, n1, active_w, active_clr));
+
+    // Exact boundary: distance = 0.30mm == req -> NOT blocked (kills `<` -> `<=` and `+` -> `*`).
+    let seg_exact = Segment::new(Point::mm(3.0, 5.30), Point::mm(7.0, 5.30));
+    assert!(!eng.is_segment_blocked_by_foreign_pad(seg_exact, 0, n1, active_w, active_clr));
+}

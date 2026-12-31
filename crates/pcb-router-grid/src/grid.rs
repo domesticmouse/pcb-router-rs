@@ -1958,12 +1958,8 @@ impl<'a> GridEngine<'a> {
             }
             let min_hole_clr = self.board.rules.effective_min_hole_clearance().0.max(0) as f64;
             let other_via_drill_half = self.rule_halos[other.rule_idx].via_drill.half_f64();
-            let hole_req_via = if min_hole_clr > 0.0 {
-                stub_half + other_via_drill_half + min_hole_clr
-            } else {
-                0.0
-            };
-            let req_via = (stub_half + other_via_half + eff_clr).max(hole_req_via);
+            let req_via = (stub_half + other_via_half + eff_clr)
+                .max(stub_half + other_via_drill_half + min_hole_clr);
             for &(vx, vy, l_lo, l_hi) in &other.vias {
                 if stub.layer >= l_lo && stub.layer <= l_hi {
                     let vpos = self.cell_point(vx, vy);
@@ -4970,5 +4966,286 @@ mod tests {
         assert!(eng.total_sub_core_scans > before_core);
         eng.rollback_annular_net_deltas();
         eng.stamp_net(&r_via_tight, -1);
+    }
+
+    #[test]
+    fn static_track_via_diag_and_segment_margin_with_npth_oval_slot_and_custom_rules() {
+        use pcb_core::{DrillShape, KeepoutRestrictions, LayerSet, PadShape, Polygon};
+
+        let rect_poly = |x0: i64, y0: i64, x1: i64, y1: i64| {
+            Polygon::new(vec![
+                Point::nm(x0, y0),
+                Point::nm(x1, y0),
+                Point::nm(x1, y1),
+                Point::nm(x0, y1),
+            ])
+        };
+
+        // 1. Rectangular board with an NPTH oval slot + keepouts + THT pads + SMD pad.
+        let mut b =
+            Board::builder("static_custom_via", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(2);
+        let n1 = b.add_net("N1");
+        // NPTH oval slot centered at (6.0, 6.0), width=1.0mm, height=0.4mm (y in [5.8, 6.2]).
+        b.add_pad(
+            "NPTH_SLOT",
+            Point::mm(6.0, 6.0),
+            PadShape::Oval {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(0.4),
+            },
+            0,
+            LayerSet::All,
+            None,
+            Some(DrillShape::Oval {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(0.4),
+            }),
+        );
+        // Via keepouts for exact half_v = 500_000 nm checks around (2.5, 3.0), (2.5, 8.0), (2.5, 5.5).
+        let via_ko = KeepoutRestrictions {
+            tracks: false,
+            vias: true,
+            copper_pours: false,
+        };
+        let mm = |v: f64| Nm::from_mm(v).0;
+        // Horizontal distance = 499_999 nm (< 500_000, > 500_000 - 2).
+        b.add_keepout_with_restrictions(
+            "KO_X",
+            Rect::new(
+                Point::nm(mm(2.5) + 499_999, mm(2.5)),
+                Point::nm(mm(3.5), mm(3.5)),
+            ),
+            LayerSet::Single(LayerId(0)),
+            via_ko,
+        );
+        // Vertical distance = 499_999 nm (< 500_000, > 500_000 - 2).
+        b.add_keepout_with_restrictions(
+            "KO_Y",
+            Rect::new(
+                Point::nm(mm(2.0), mm(8.0) + 499_999),
+                Point::nm(mm(3.0), mm(9.0)),
+            ),
+            LayerSet::Single(LayerId(0)),
+            via_ko,
+        );
+        // Exact distance = 500_000 nm (== half_v -> NOT blocked).
+        b.add_keepout_with_restrictions(
+            "KO_EXACT",
+            Rect::new(
+                Point::nm(mm(2.5) + 500_000, mm(5.0)),
+                Point::nm(mm(3.5), mm(6.0)),
+            ),
+            LayerSet::Single(LayerId(0)),
+            via_ko,
+        );
+        // THT pad 1 at (9.0, 3.0): drill diameter 0.5mm (r = 250_000 nm).
+        b.add_pad(
+            "THT1",
+            Point::mm(9.0, 3.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(0.8),
+            },
+            0,
+            LayerSet::All,
+            Some(n1),
+            Some(DrillShape::Circle(Nm::from_mm(0.5))),
+        );
+        // THT pad 2 at (9.0, 6.0): drill diameter 0.8mm (r = 400_000 nm).
+        b.add_pad(
+            "THT2",
+            Point::mm(9.0, 6.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+            LayerSet::All,
+            Some(n1),
+            Some(DrillShape::Circle(Nm::from_mm(0.8))),
+        );
+        // SMD pad at (9.0, 9.0): diameter 0.5mm (r = 250_000 nm), via-in-pad disallowed.
+        b.add_smd_circle_pad(
+            "SMD1",
+            Point::mm(9.0, 9.0),
+            Nm::from_mm(0.5),
+            LayerId(0),
+            Some(n1),
+        );
+
+        let mut board = b.build();
+        board.rules.edge_clearance = Nm::from_um(250);
+        board.rules.trace_width = Nm::from_um(200);
+        board.rules.via_diameter = Nm::from_um(600);
+        board.rules.via_drill = Nm::from_um(300);
+
+        let cfg = GridConfig::default(); // pitch = 0.25mm
+        let eng = GridEngine::new(&board, &cfg).expect("engine");
+        assert!(eng.has_npth_oval_slots);
+
+        let base_v = board.rules.via_diameter;
+        let base_vdr = board.rules.via_drill;
+
+        // 1a. is_track_cell_statically_blocked near NPTH oval slot:
+        // Cell (6.0, 6.75) has distance 0.55mm to slot (edge_base=0.35mm -> unblocked, active_w=0.8mm -> edge=0.65mm -> blocked).
+        let (tx, ty) = eng.geom.snap_point(Point::mm(6.0, 6.75));
+        let tidx = eng.idx(tx, ty, 0);
+        assert!(!eng.is_track_cell_statically_blocked(tx, ty, 0, tidx, board.rules.trace_width));
+        assert!(eng.is_track_cell_statically_blocked(tx, ty, 0, tidx, Nm::from_um(800)));
+
+        // 1b. is_via_cell_statically_blocked near NPTH oval slot:
+        // Cell (6.0, 7.0) has margin 0.80mm to slot (edge_base=0.55mm -> unblocked).
+        let (vx, vy) = eng.geom.snap_point(Point::mm(6.0, 7.0));
+        let vidx = eng.idx(vx, vy, 0);
+        assert!(!eng.is_via_cell_statically_blocked(vx, vy, 0, vidx, base_v, base_vdr));
+        // active_via_d = 1.2mm -> edge_v = 0.85mm > 0.80mm -> blocked.
+        assert!(eng.is_via_cell_statically_blocked(vx, vy, 0, vidx, Nm::from_um(1200), base_vdr));
+        // Exact boundary: active_via_d = 1.1mm -> edge_v = 0.80mm == margin -> NOT blocked.
+        assert!(!eng.is_via_cell_statically_blocked(vx, vy, 0, vidx, Nm::from_um(1100), base_vdr));
+
+        // 1c. active_via_d < base_v unblocks a cell blocked at base_v by board edge:
+        // Cell (0.5, 6.0) has margin 0.50mm; base edge_v = 0.55mm (blocked); active_via_d = 0.4mm -> edge_v = 0.45mm (unblocked).
+        let (ex, ey) = eng.geom.snap_point(Point::mm(0.5, 6.0));
+        let eidx = eng.idx(ex, ey, 0);
+        assert!(eng.is_via_cell_statically_blocked(ex, ey, 0, eidx, base_v, base_vdr));
+        assert!(!eng.is_via_cell_statically_blocked(ex, ey, 0, eidx, Nm::from_um(400), base_vdr));
+
+        // 1d. Via keepouts (x-extent, y-extent, exact boundary) with active_via_d = 1.0mm (half = 500_000 nm):
+        let (kx1, ky1) = eng.geom.snap_point(Point::mm(2.5, 3.0));
+        assert!(eng.is_via_cell_statically_blocked(
+            kx1,
+            ky1,
+            0,
+            eng.idx(kx1, ky1, 0),
+            Nm::from_um(1000),
+            base_vdr
+        ));
+        let (kx2, ky2) = eng.geom.snap_point(Point::mm(2.5, 8.0));
+        assert!(eng.is_via_cell_statically_blocked(
+            kx2,
+            ky2,
+            0,
+            eng.idx(kx2, ky2, 0),
+            Nm::from_um(1000),
+            base_vdr
+        ));
+        let (kx3, ky3) = eng.geom.snap_point(Point::mm(2.5, 5.5));
+        assert!(!eng.is_via_cell_statically_blocked(
+            kx3,
+            ky3,
+            0,
+            eng.idx(kx3, ky3, 0),
+            Nm::from_um(1000),
+            base_vdr
+        ));
+
+        // 1e. THT pad drill overlap with active_via_drill != base_vdr:
+        // Cell (9.5, 3.0) is 500_000 nm from THT1 (drill r=250_000):
+        // base_vdr=300um (r=150_000) -> sep=100_000 >= 1.0 (unblocked).
+        let (dx1, dy1) = eng.geom.snap_point(Point::mm(9.5, 3.0));
+        let didx1 = eng.idx(dx1, dy1, 0);
+        assert!(!eng.is_via_cell_statically_blocked(dx1, dy1, 0, didx1, base_v, base_vdr));
+        // active_via_drill = 500um (r=250_000) -> sep = 0.0 < 1.0 -> blocked!
+        assert!(eng.is_via_cell_statically_blocked(dx1, dy1, 0, didx1, base_v, Nm::from_um(500)));
+        // Exact boundary: active_via_drill = 499_998 nm (r=249_999) -> sep = 1.0 (NOT < 1.0) -> unblocked!
+        assert!(!eng.is_via_cell_statically_blocked(dx1, dy1, 0, didx1, base_v, Nm(499_998)));
+        // Shrink active_via_drill < base_vdr unblocks THT2 at (9.5, 6.0):
+        let (dx2, dy2) = eng.geom.snap_point(Point::mm(9.5, 6.0));
+        let didx2 = eng.idx(dx2, dy2, 0);
+        assert!(eng.is_via_cell_statically_blocked(dx2, dy2, 0, didx2, base_v, base_vdr));
+        assert!(!eng.is_via_cell_statically_blocked(dx2, dy2, 0, didx2, base_v, Nm::from_um(100)));
+
+        // 1f. SMD pad via-in-pad disallow with active_via_d != base_v:
+        // Cell (9.75, 9.0) has point_to_pad_distance = 500_000 nm from SMD1 (r=250_000).
+        let (sx, sy) = eng.geom.snap_point(Point::mm(9.75, 9.0));
+        let sidx = eng.idx(sx, sy, 0);
+        assert!(!eng.is_via_cell_statically_blocked(sx, sy, 0, sidx, base_v, base_vdr));
+        // active_via_d = 1.0mm (half_v = 500_000) -> d = 500_000 < 500_001 -> blocked!
+        assert!(eng.is_via_cell_statically_blocked(sx, sy, 0, sidx, Nm::from_um(1000), base_vdr));
+        // Exact boundary: active_via_d = 999_998 nm (half_v = 499_999) -> d = 500_000 NOT < 500_000 -> unblocked!
+        assert!(!eng.is_via_cell_statically_blocked(sx, sy, 0, sidx, Nm(999_998), base_vdr));
+
+        // 1g. is_segment_board_margin_at_least with NPTH oval slot + non-NPTH THT pad:
+        // Segment at y = 6.45mm passes 0.25mm from slot edge (y=6.2mm), min_margin = 0.30mm -> false.
+        assert!(!eng.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(3.0, 6.45), Point::mm(9.0, 6.45)),
+            300_000.0
+        ));
+        // Exact boundary: y = 6.50mm -> distance = 0.30mm == min_margin -> true.
+        assert!(eng.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(3.0, 6.50), Point::mm(9.0, 6.50)),
+            300_000.0
+        ));
+        // Passes within 0.15mm of circular THT1 drill at (9.0, 3.0) (NOT an NPTH oval slot) -> true.
+        assert!(eng.is_segment_board_margin_at_least(
+            Segment::new(Point::mm(7.0, 3.40), Point::mm(11.0, 3.40)),
+            300_000.0
+        ));
+
+        // 2. is_diag_statically_blocked with cutout-only board (no non-rect outline, no NPTH slots).
+        let mut bc = Board::builder("diag_cutout", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(2);
+        bc.add_cutout(rect_poly(mm(4.0), mm(4.0), mm(6.0), mm(6.0)));
+        let mut board_c = bc.build();
+        board_c.rules.edge_clearance = Nm::from_um(250);
+        board_c.rules.trace_width = Nm::from_um(200);
+        let cfg_c = GridConfig {
+            pitch: Nm::from_um(500),
+            ..Default::default()
+        };
+        let eng_c = GridEngine::new(&board_c, &cfg_c).expect("engine_c");
+        // Square (7, 7) spans [3.5..4.0, 3.5..4.0]; backslash diagonal (4.0, 3.5)-(3.5, 4.0)
+        // has distance sqrt(0.25^2 + 0.25^2) = 353_553 nm from cutout corner (4.0, 4.0).
+        // Base edge_t = 250 + 100 = 350um (< 353.55um -> unblocked); active_w = 400um -> edge_t = 450um (> 353.55um -> blocked).
+        let sq = eng_c.idx(7, 7, 0);
+        assert!(!eng_c.is_diag_statically_blocked(7, 7, 0, sq, false, Nm::from_um(200)));
+        assert!(eng_c.is_diag_statically_blocked(7, 7, 0, sq, false, Nm::from_um(400)));
+    }
+
+    #[test]
+    fn necked_stub_conflicts_with_routes_respects_min_hole_clearance() {
+        let mut b =
+            Board::builder("necked_stub_hole_clr", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).layers(2);
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        let mut board = b.build();
+        board.rules.clearance = Nm::from_um(150);
+        board.rules.trace_width = Nm::from_um(200);
+        board.rules.via_diameter = Nm::from_um(600);
+        board.rules.via_drill = Nm::from_um(300);
+        board.rules.min_hole_clearance = Some(Nm::from_um(600));
+
+        let cfg = GridConfig::default(); // pitch = 0.25mm
+        let eng = GridEngine::new(&board, &cfg).expect("engine");
+        let (vx, vy) = eng.geom.snap_point(Point::mm(5.0, 5.0));
+
+        let other = NetRoute {
+            net_id: n2,
+            rule_idx: 0,
+            paths: Vec::new(),
+            track_cells: Vec::new(),
+            diag_slash_cells: Vec::new(),
+            diag_bslash_cells: Vec::new(),
+            vias: vec![(vx, vy, 0, 1)],
+            stub_segments: Vec::new(),
+            stub_check_cells: Vec::new(),
+            necked_stub_checks: Vec::new(),
+            seeded_vias: Vec::new(),
+            seeded_geometry: None,
+        };
+        let routes = vec![None, Some(other)];
+
+        // stub_half=100um, other_via_half=300um, eff_clr=150um => cu_req = 550um.
+        // other_via_drill_half=150um, min_hole_clr=600um => hole_req = 100 + 150 + 600 = 850um.
+        let stub_conflict = StubSegment {
+            seg: Segment::new(Point::mm(4.0, 5.80), Point::mm(6.0, 5.80)),
+            layer: 0,
+            width: Nm::from_um(200),
+        };
+        assert!(eng.necked_stub_conflicts_with_routes(n1, &stub_conflict, &routes, 0));
+
+        let stub_clear = StubSegment {
+            seg: Segment::new(Point::mm(4.0, 5.90), Point::mm(6.0, 5.90)),
+            layer: 0,
+            width: Nm::from_um(200),
+        };
+        assert!(!eng.necked_stub_conflicts_with_routes(n1, &stub_clear, &routes, 0));
     }
 }
