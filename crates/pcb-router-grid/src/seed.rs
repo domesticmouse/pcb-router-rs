@@ -89,6 +89,9 @@ impl FixedCopperObstacles {
                 layer_entries.push(entry);
             }
         }
+        let min_hole_clr = board.rules.effective_min_hole_clearance();
+        let min_hole_to_hole = board.rules.effective_min_hole_to_hole();
+        max_fixed_clr = max_fixed_clr.max(min_hole_clr).max(min_hole_to_hole);
         let track_trees: Vec<AabbTree> = track_entries_by_layer
             .into_iter()
             .map(AabbTree::build)
@@ -113,22 +116,48 @@ impl FixedCopperObstacles {
 
         let base_w = board.rules.trace_width;
         let base_v = board.rules.via_diameter;
+        let base_v_drill = board.rules.via_drill;
         for i in 0..obs.tracks.len() {
             let t_net = obs.tracks[i].track.net;
             let clr = board.effective_clearance(Some(t_net), None);
             let seg = obs.tracks[i].track.segment();
             let hw = obs.tracks[i].track.width.half_f64();
             let l = obs.tracks[i].layer_idx;
-            obs.stamp_track_feature(geom, seg, hw, l, base_w, base_v, clr, true);
+            obs.stamp_track_feature(
+                geom,
+                seg,
+                hw,
+                l,
+                base_w,
+                base_v,
+                base_v_drill,
+                clr,
+                min_hole_clr,
+                true,
+            );
         }
         for i in 0..obs.vias.len() {
             let v_net = obs.vias[i].via.net;
             let clr = board.effective_clearance(Some(v_net), None);
             let pos = obs.vias[i].via.position;
             let hv = obs.vias[i].via.diameter.half_f64();
+            let hv_drill = obs.vias[i].via.drill.half_f64();
             let lo = obs.vias[i].lo;
             let hi = obs.vias[i].hi;
-            obs.stamp_via_feature(geom, pos, hv, lo, hi, base_w, base_v, clr, true);
+            obs.stamp_via_feature(
+                geom,
+                pos,
+                hv,
+                hv_drill,
+                lo,
+                hi,
+                base_w,
+                base_v,
+                base_v_drill,
+                clr,
+                min_hole_clr,
+                true,
+            );
         }
 
         Ok(obs)
@@ -151,8 +180,9 @@ impl FixedCopperObstacles {
             return;
         }
         let half_via_drill = board.rules.via_drill.half_f64();
+        let min_hole_to_hole = board.rules.effective_min_hole_to_hole().0.max(0) as f64;
         for iv in &self.vias {
-            let block_dist = half_via_drill + iv.via.drill.half_f64() + 1.0;
+            let block_dist = half_via_drill + iv.via.drill.half_f64() + min_hole_to_hole + 1.0;
             let (x0, x1, y0, y1) =
                 geom.bbox_cell_range(Rect::new(iv.via.position, iv.via.position), block_dist);
             for y in y0..=y1 {
@@ -230,7 +260,29 @@ impl FixedCopperObstacles {
         ) {
             return true;
         }
-        self.is_point_blocked_by_fixed(geom, board, idx, active_net, active_w, active_clr)
+        self.is_point_blocked_by_fixed(geom, board, idx, active_net, active_w, None, active_clr)
+    }
+
+    /// Check whether a candidate via with `active_via_drill` at `(pt, l)` would overlap any
+    /// fixed via's drill barrel on layer `l` (same-net or foreign).
+    pub(crate) fn has_drill_overlap(&self, pt: Point, l: u8, active_via_drill: Nm) -> bool {
+        if self.vias.is_empty() {
+            return false;
+        }
+        let half_via_drill = active_via_drill.half_f64();
+        let q = Rect::new(pt, pt)
+            .expand_saturating(Nm(active_via_drill.half_ceil().0.saturating_add(4)));
+        self.via_trees[l as usize]
+            .query_while(q, |vi| {
+                let iv = &self.vias[vi as usize];
+                if pt.distance_nm(iv.via.position) < half_via_drill + iv.via.drill.half_f64() + 1.0
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
     }
 
     /// Monotonicity-filtered via blocking check against foreign fixed copper (`0 B/cell` transient).
@@ -241,12 +293,17 @@ impl FixedCopperObstacles {
         board: &Board,
         idx: usize,
         active_net: NetId,
+        active_via_d: Nm,
         active_clr: Nm,
     ) -> bool {
         if self.is_empty() || self.occ_via[idx] == 0 {
             return false;
         }
-        if active_clr >= board.rules.clearance {
+        let active_via_drill = board.effective_via_drill(active_net);
+        if active_clr >= board.rules.clearance
+            && active_via_d >= board.rules.via_diameter
+            && active_via_drill >= board.rules.via_drill
+        {
             return true;
         }
         self.is_point_blocked_by_fixed(
@@ -254,11 +311,13 @@ impl FixedCopperObstacles {
             board,
             idx,
             active_net,
-            board.rules.via_diameter,
+            active_via_d,
+            Some(active_via_drill),
             active_clr,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn is_point_blocked_by_fixed(
         &self,
         geom: GridGeom,
@@ -266,11 +325,13 @@ impl FixedCopperObstacles {
         idx: usize,
         active_net: NetId,
         probe_w: Nm,
+        probe_drill: Option<Nm>,
         active_clr: Nm,
     ) -> bool {
         let c = geom.cell_of(idx);
         let pt = geom.cell_point(c.x, c.y);
         let half_p = probe_w.half_f64();
+        let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
         let query_clr = active_clr.max(self.max_fixed_clr);
         let q = Rect::new(pt, pt).expand_saturating(Nm(probe_w
             .half_ceil()
@@ -284,12 +345,20 @@ impl FixedCopperObstacles {
                 if it.track.net == active_net {
                     return ControlFlow::Continue(());
                 }
+                let tr_hw = it.track.width.half_f64();
                 let req = half_p
-                    + it.track.width.half_f64()
+                    + tr_hw
                     + board
                         .effective_clearance(Some(active_net), Some(it.track.net))
                         .0 as f64;
-                if point_to_segment_distance_nm(pt, it.track.segment()) < req {
+                let hole_req = if min_hole_clr > 0.0
+                    && let Some(p_drill) = probe_drill
+                {
+                    p_drill.half_f64() + tr_hw + min_hole_clr
+                } else {
+                    0.0
+                };
+                if point_to_segment_distance_nm(pt, it.track.segment()) < req.max(hole_req) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -310,7 +379,16 @@ impl FixedCopperObstacles {
                     + board
                         .effective_clearance(Some(active_net), Some(iv.via.net))
                         .0 as f64;
-                if pt.distance_nm(iv.via.position) < req {
+                let hole_req = if min_hole_clr > 0.0 {
+                    let r1 = half_p + iv.via.drill.half_f64() + min_hole_clr;
+                    let r2 = probe_drill.map_or(0.0, |d| {
+                        d.half_f64() + iv.via.diameter.half_f64() + min_hole_clr
+                    });
+                    r1.max(r2)
+                } else {
+                    0.0
+                };
+                if pt.distance_nm(iv.via.position) < req.max(hole_req) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -372,7 +450,13 @@ impl FixedCopperObstacles {
                 let req = half_t
                     + iv.via.diameter.half_f64()
                     + board.effective_clearance(Some(net_id), Some(iv.via.net)).0 as f64;
-                if point_to_segment_distance_nm(iv.via.position, seg) < req {
+                let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
+                let hole_req = if min_hole_clr > 0.0 {
+                    half_t + iv.via.drill.half_f64() + min_hole_clr
+                } else {
+                    0.0
+                };
+                if point_to_segment_distance_nm(iv.via.position, seg) < req.max(hole_req) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -392,7 +476,10 @@ impl FixedCopperObstacles {
 
         let base_w = board.rules.trace_width;
         let base_v = board.rules.via_diameter;
+        let base_v_drill = board.rules.via_drill;
         let base_clr = board.rules.clearance;
+        let min_hole_clr = board.rules.effective_min_hole_clearance();
+        let hole_c = min_hole_clr.0.max(0) as f64;
 
         // 1. Unstamp active net's own fixed tracks and vias (at default-anchored clearance).
         for i in 0..self.tracks.len() {
@@ -401,7 +488,18 @@ impl FixedCopperObstacles {
                 let seg = self.tracks[i].track.segment();
                 let hw = self.tracks[i].track.width.half_f64();
                 let l = self.tracks[i].layer_idx;
-                self.stamp_track_feature(geom, seg, hw, l, base_w, base_v, clr, false);
+                self.stamp_track_feature(
+                    geom,
+                    seg,
+                    hw,
+                    l,
+                    base_w,
+                    base_v,
+                    base_v_drill,
+                    clr,
+                    min_hole_clr,
+                    false,
+                );
             }
         }
         for i in 0..self.vias.len() {
@@ -409,15 +507,34 @@ impl FixedCopperObstacles {
                 let clr = board.effective_clearance(Some(net_id), None);
                 let pos = self.vias[i].via.position;
                 let hv = self.vias[i].via.diameter.half_f64();
+                let hv_drill = self.vias[i].via.drill.half_f64();
                 let lo = self.vias[i].lo;
                 let hi = self.vias[i].hi;
-                self.stamp_via_feature(geom, pos, hv, lo, hi, base_w, base_v, clr, false);
+                self.stamp_via_feature(
+                    geom,
+                    pos,
+                    hv,
+                    hv_drill,
+                    lo,
+                    hi,
+                    base_w,
+                    base_v,
+                    base_v_drill,
+                    clr,
+                    min_hole_clr,
+                    false,
+                );
             }
         }
 
         let active_w = board.effective_trace_width(net_id);
+        let active_v = board.effective_via_diameter(net_id);
+        let active_v_drill = board.effective_via_drill(net_id);
         let active_clr = board.effective_clearance(Some(net_id), Some(net_id));
-        if !can_expand_any_clearance(active_w, active_clr, base_w, base_clr) {
+        if !can_expand_any_clearance(active_w, active_clr, base_w, base_clr)
+            && active_v <= base_v
+            && active_v_drill <= base_v_drill
+        {
             return;
         }
 
@@ -434,8 +551,18 @@ impl FixedCopperObstacles {
             let l = self.tracks[i].layer_idx;
             let base_rt = hw + base_w.half_f64() + base_c.0 as f64;
             let req_rt = hw + active_w.half_f64() + eff_c.0 as f64;
-            let base_rv = hw + base_v.half_f64() + base_c.0 as f64;
-            let req_rv = hw + base_v.half_f64() + eff_c.0 as f64;
+            let base_hole_rv = if hole_c > 0.0 {
+                hw + base_v_drill.half_f64() + hole_c
+            } else {
+                0.0
+            };
+            let req_hole_rv = if hole_c > 0.0 {
+                hw + active_v_drill.half_f64() + hole_c
+            } else {
+                0.0
+            };
+            let base_rv = (hw + base_v.half_f64() + base_c.0 as f64).max(base_hole_rv);
+            let req_rv = (hw + active_v.half_f64() + eff_c.0 as f64).max(req_hole_rv);
             if req_rt <= base_rt && req_rv <= base_rv {
                 continue;
             }
@@ -460,12 +587,31 @@ impl FixedCopperObstacles {
             let eff_c = board.effective_clearance(Some(net_id), Some(f_net));
             let pos = self.vias[i].via.position;
             let hv = self.vias[i].via.diameter.half_f64();
+            let hv_drill = self.vias[i].via.drill.half_f64();
             let lo = self.vias[i].lo;
             let hi = self.vias[i].hi;
-            let base_rt = hv + base_w.half_f64() + base_c.0 as f64;
-            let req_rt = hv + active_w.half_f64() + eff_c.0 as f64;
-            let base_rv = hv + base_v.half_f64() + base_c.0 as f64;
-            let req_rv = hv + base_v.half_f64() + eff_c.0 as f64;
+            let base_rt = (hv + base_w.half_f64() + base_c.0 as f64).max(if hole_c > 0.0 {
+                hv_drill + base_w.half_f64() + hole_c
+            } else {
+                0.0
+            });
+            let req_rt = (hv + active_w.half_f64() + eff_c.0 as f64).max(if hole_c > 0.0 {
+                hv_drill + active_w.half_f64() + hole_c
+            } else {
+                0.0
+            });
+            let base_hole_rv = if hole_c > 0.0 {
+                (hv + base_v_drill.half_f64()).max(hv_drill + base_v.half_f64()) + hole_c
+            } else {
+                0.0
+            };
+            let req_hole_rv = if hole_c > 0.0 {
+                (hv + active_v_drill.half_f64()).max(hv_drill + active_v.half_f64()) + hole_c
+            } else {
+                0.0
+            };
+            let base_rv = (hv + base_v.half_f64() + base_c.0 as f64).max(base_hole_rv);
+            let req_rv = (hv + active_v.half_f64() + eff_c.0 as f64).max(req_hole_rv);
             if req_rt <= base_rt && req_rv <= base_rv {
                 continue;
             }
@@ -497,13 +643,26 @@ impl FixedCopperObstacles {
 
         let base_w = board.rules.trace_width;
         let base_v = board.rules.via_diameter;
+        let base_v_drill = board.rules.via_drill;
+        let min_hole_clr = board.rules.effective_min_hole_clearance();
         for i in 0..self.tracks.len() {
             if self.tracks[i].track.net == net_id {
                 let clr = board.effective_clearance(Some(net_id), None);
                 let seg = self.tracks[i].track.segment();
                 let hw = self.tracks[i].track.width.half_f64();
                 let l = self.tracks[i].layer_idx;
-                self.stamp_track_feature(geom, seg, hw, l, base_w, base_v, clr, true);
+                self.stamp_track_feature(
+                    geom,
+                    seg,
+                    hw,
+                    l,
+                    base_w,
+                    base_v,
+                    base_v_drill,
+                    clr,
+                    min_hole_clr,
+                    true,
+                );
             }
         }
         for i in 0..self.vias.len() {
@@ -511,9 +670,23 @@ impl FixedCopperObstacles {
                 let clr = board.effective_clearance(Some(net_id), None);
                 let pos = self.vias[i].via.position;
                 let hv = self.vias[i].via.diameter.half_f64();
+                let hv_drill = self.vias[i].via.drill.half_f64();
                 let lo = self.vias[i].lo;
                 let hi = self.vias[i].hi;
-                self.stamp_via_feature(geom, pos, hv, lo, hi, base_w, base_v, clr, true);
+                self.stamp_via_feature(
+                    geom,
+                    pos,
+                    hv,
+                    hv_drill,
+                    lo,
+                    hi,
+                    base_w,
+                    base_v,
+                    base_v_drill,
+                    clr,
+                    min_hole_clr,
+                    true,
+                );
             }
         }
     }
@@ -527,11 +700,18 @@ impl FixedCopperObstacles {
         l: u8,
         base_w: Nm,
         base_v: Nm,
+        base_v_drill: Nm,
         clr: Nm,
+        min_hole_clr: Nm,
         add: bool,
     ) {
+        let hole_c = min_hole_clr.0.max(0) as f64;
         let req_t = half_w + base_w.half_f64() + clr.0 as f64;
-        let req_v = half_w + base_v.half_f64() + clr.0 as f64;
+        let req_v = (half_w + base_v.half_f64() + clr.0 as f64).max(if hole_c > 0.0 {
+            half_w + base_v_drill.half_f64() + hole_c
+        } else {
+            0.0
+        });
         self.stamp_feature(geom, seg.bbox(), l, l, req_t, req_v, add, |pt| {
             point_to_segment_distance_nm(pt, seg)
         });
@@ -543,15 +723,27 @@ impl FixedCopperObstacles {
         geom: GridGeom,
         pos: Point,
         half_v: f64,
+        half_v_drill: f64,
         lo: u8,
         hi: u8,
         base_w: Nm,
         base_v: Nm,
+        base_v_drill: Nm,
         clr: Nm,
+        min_hole_clr: Nm,
         add: bool,
     ) {
-        let req_t = half_v + base_w.half_f64() + clr.0 as f64;
-        let req_v = half_v + base_v.half_f64() + clr.0 as f64;
+        let hole_c = min_hole_clr.0.max(0) as f64;
+        let req_t = (half_v + base_w.half_f64() + clr.0 as f64).max(if hole_c > 0.0 {
+            half_v_drill + base_w.half_f64() + hole_c
+        } else {
+            0.0
+        });
+        let req_v = (half_v + base_v.half_f64() + clr.0 as f64).max(if hole_c > 0.0 {
+            (half_v + base_v_drill.half_f64()).max(half_v_drill + base_v.half_f64()) + hole_c
+        } else {
+            0.0
+        });
         self.stamp_feature(geom, Rect::new(pos, pos), lo, hi, req_t, req_v, add, |pt| {
             pt.distance_nm(pos)
         });
@@ -708,14 +900,7 @@ mod tests {
     }
 
     fn make_via(pos: Point, diam: Nm, drill: Nm, lo: LayerId, hi: LayerId, net: NetId) -> Via {
-        Via {
-            position: pos,
-            diameter: diam,
-            drill,
-            start_layer: lo,
-            end_layer: hi,
-            net,
-        }
+        Via::standard(net, pos, diam, drill, lo, hi)
     }
 
     fn make_geom(nx: u32, ny: u32, nl: u8, pitch: i64) -> GridGeom {
@@ -737,7 +922,14 @@ mod tests {
         let mut obs = FixedCopperObstacles::new(geom, &board, Vec::new(), Vec::new()).unwrap();
         assert!(obs.is_empty());
         assert!(!obs.is_track_blocked(geom, &board, 0, NetId(1), Nm(200_000), Nm(200_000)));
-        assert!(!obs.is_via_blocked(geom, &board, 0, NetId(1), Nm(200_000)));
+        assert!(!obs.is_via_blocked(
+            geom,
+            &board,
+            0,
+            NetId(1),
+            board.rules.via_diameter,
+            Nm(200_000)
+        ));
         assert!(obs.is_stub_clear_of_fixed(
             Segment::new(Point::nm(0, 0), Point::nm(100_000, 0)),
             0,
@@ -813,8 +1005,9 @@ mod tests {
         // Track exact boundaries
         assert!(obs.is_track_blocked(geom, &board, geom.idx(6, 2, 0), NetId(2), w, c)); // 300k < 400k
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(6, 1, 0), NetId(2), w, c)); // 400k == 400k
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(6, 10, 0), NetId(2), c)); // 500k < 600k
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(6, 11, 0), NetId(2), c)); // 600k == 600k
+        let vd = board.rules.via_diameter;
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(6, 10, 0), NetId(2), vd, c)); // 500k < 600k
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(6, 11, 0), NetId(2), vd, c)); // 600k == 600k
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(6, 5, 3), NetId(2), w, c));
 
         // Exact BVH diagonal & orthogonal segment clearance for foreign Net 2 against tr (Net 1)
@@ -829,8 +1022,8 @@ mod tests {
         for l in 1..=2 {
             assert!(obs.is_track_blocked(geom, &board, geom.idx(11, 7, l), NetId(2), w, c));
             assert!(!obs.is_track_blocked(geom, &board, geom.idx(12, 7, l), NetId(2), w, c));
-            assert!(obs.is_via_blocked(geom, &board, geom.idx(13, 7, l), NetId(2), c));
-            assert!(!obs.is_via_blocked(geom, &board, geom.idx(14, 7, l), NetId(2), c));
+            assert!(obs.is_via_blocked(geom, &board, geom.idx(13, 7, l), NetId(2), vd, c));
+            assert!(!obs.is_via_blocked(geom, &board, geom.idx(14, 7, l), NetId(2), vd, c));
         }
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(7, 7, 3), NetId(2), w, c));
         let via_diag_hit = Segment::new(geom.cell_point(11, 9), geom.cell_point(12, 10));
@@ -913,9 +1106,9 @@ mod tests {
         let snap_v = obs.occ_via.clone();
         obs.begin_net(geom, &board, NetId(1));
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(6, 5, 0), NetId(1), w, c));
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(6, 5, 0), NetId(1), c));
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(6, 5, 0), NetId(1), vd, c));
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(7, 7, 1), NetId(1), w, c));
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(7, 7, 1), NetId(1), c));
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(7, 7, 1), NetId(1), vd, c));
         obs.end_net(geom, &board, NetId(1));
         assert_eq!(obs.occ_track, snap_t);
         assert_eq!(obs.occ_via, snap_v);
@@ -1111,25 +1304,26 @@ mod tests {
 
         // Own copper at (23, 0) must NOT be blocked
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(23, 0, 0), NetId(2), w2, c2));
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(23, 0, 0), NetId(2), c2));
+        let vd = board.rules.via_diameter;
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(23, 0, 0), NetId(2), vd, c2));
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(23, 0, 1), NetId(2), w2, c2));
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(23, 0, 1), NetId(2), c2));
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(23, 0, 1), NetId(2), vd, c2));
 
         // Foreign track tr1 in neckdown + HV lazy BVH: req_t = 600k (exact 6 cells!)
         assert!(obs.is_track_blocked(geom, &board, geom.idx(8, 3, 0), NetId(2), w2, c2)); // dy=5 (500k < 600k)
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(8, 2, 0), NetId(2), w2, c2)); // dy=6 (600k == 600k, kills `< -> <=`)
         assert_eq!(obs.occ_via[geom.idx(8, 13, 0)], 1);
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(8, 14, 0), NetId(2), c2));
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(8, 15, 0), NetId(2), c2));
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(8, 16, 0), NetId(2), c2));
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(8, 14, 0), NetId(2), vd, c2));
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(8, 15, 0), NetId(2), vd, c2));
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(8, 16, 0), NetId(2), vd, c2));
 
         // Foreign via1 in neckdown + HV lazy BVH: req_t = 700k (exact 7 cells!)
         assert!(obs.is_track_blocked(geom, &board, geom.idx(14, 8, 1), NetId(2), w2, c2)); // dx=6 (600k < 700k)
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(15, 8, 1), NetId(2), w2, c2)); // dx=7 (700k == 700k)
         assert_eq!(obs.occ_via[geom.idx(14, 8, 1)], 1);
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(15, 8, 1), NetId(2), c2));
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(16, 8, 1), NetId(2), c2));
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(17, 8, 1), NetId(2), c2));
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(15, 8, 1), NetId(2), vd, c2));
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(16, 8, 1), NetId(2), vd, c2));
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(17, 8, 1), NetId(2), vd, c2));
 
         obs.end_net(geom, &board, NetId(2));
         assert_eq!(obs.occ_track, snap_t);
@@ -1163,9 +1357,9 @@ mod tests {
         assert!(obs.is_track_blocked(geom, &board, geom.idx(8, 14, 0), NetId(4), w4, c4)); // dy=6 == 600k
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(8, 15, 0), NetId(4), w4, c4)); // dy=7 == 700k
         assert_eq!(obs.occ_via[geom.idx(8, 13, 0)], 1); // dy=5 < 600k
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(8, 14, 0), NetId(4), c4)); // dy=6 == 600k
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(8, 15, 0), NetId(4), c4)); // dy=7 == 700k
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(8, 16, 0), NetId(4), c4)); // dy=8 == 800k
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(8, 14, 0), NetId(4), vd, c4)); // dy=6 == 600k
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(8, 15, 0), NetId(4), vd, c4)); // dy=7 == 700k
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(8, 16, 0), NetId(4), vd, c4)); // dy=8 == 800k
 
         // via1: base_rt=600k, req_rt=800k; base_rv=700k, req_rv=900k
         assert_eq!(obs.occ_track[geom.idx(13, 8, 1)], 1); // dx=5 < 600k
@@ -1173,9 +1367,9 @@ mod tests {
         assert!(obs.is_track_blocked(geom, &board, geom.idx(15, 8, 1), NetId(4), w4, c4)); // dx=7 == 700k
         assert!(!obs.is_track_blocked(geom, &board, geom.idx(16, 8, 1), NetId(4), w4, c4)); // dx=8 == 800k
         assert_eq!(obs.occ_via[geom.idx(14, 8, 1)], 1); // dx=6 < 700k
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(15, 8, 1), NetId(4), c4)); // dx=7 == 700k
-        assert!(obs.is_via_blocked(geom, &board, geom.idx(16, 8, 1), NetId(4), c4)); // dx=8 == 800k
-        assert!(!obs.is_via_blocked(geom, &board, geom.idx(17, 8, 1), NetId(4), c4)); // dx=9 == 900k
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(15, 8, 1), NetId(4), vd, c4)); // dx=7 == 700k
+        assert!(obs.is_via_blocked(geom, &board, geom.idx(16, 8, 1), NetId(4), vd, c4)); // dx=8 == 800k
+        assert!(!obs.is_via_blocked(geom, &board, geom.idx(17, 8, 1), NetId(4), vd, c4)); // dx=9 == 900k
 
         obs.end_net(geom, &board, NetId(4));
         assert_eq!(obs.occ_track, snap_t);
@@ -1357,7 +1551,14 @@ mod tests {
                     "fixed track mismatch net={net_id} at {c:?}"
                 );
                 assert_eq!(
-                    obs.is_via_blocked(geom, &board, id, net_id, active_clr),
+                    obs.is_via_blocked(
+                        geom,
+                        &board,
+                        id,
+                        net_id,
+                        board.effective_via_diameter(net_id),
+                        active_clr,
+                    ),
                     exp_v,
                     "fixed via mismatch net={net_id} at {c:?}"
                 );

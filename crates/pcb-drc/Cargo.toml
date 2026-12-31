@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Independent geometric DRC checker, electrical connectivity verifier, and routing metrics."
 
 [dependencies]
+i_overlay = { workspace = true }
 pcb-core = { path = "../pcb-core" }
 rustc-hash = { workspace = true }
 

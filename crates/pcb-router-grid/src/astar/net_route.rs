@@ -14,6 +14,8 @@ pub(super) struct NetSearchContext<'a> {
     pub(super) net_id: NetId,
     pub(super) active_w: Nm,
     pub(super) active_clr: Nm,
+    pub(super) active_via_d: Nm,
+    pub(super) active_via_drill: Nm,
     pub(super) present_penalty: u32,
     pub(super) observer: Option<&'a dyn RouteObserver>,
 }
@@ -90,6 +92,8 @@ impl<'a> GridEngine<'a> {
             net_id,
             active_w: self.rule_halos[rule_idx].trace_width,
             active_clr: self.rule_halos[rule_idx].clearance,
+            active_via_d: self.rule_halos[rule_idx].via_diameter,
+            active_via_drill: self.rule_halos[rule_idx].via_drill,
             present_penalty,
             observer,
         };
@@ -227,7 +231,7 @@ impl<'a> GridEngine<'a> {
                     // overlapping-span drill hole while still allowing disjoint blind/buried vias.
                     self.pad_obstacles.stamp_temp_via_halo(
                         self.geom,
-                        &self.halo_via_drill,
+                        &self.rule_halos[rule_idx].halo_via_drill,
                         (a.x, a.y),
                         (merged_lo, merged_hi),
                         &already_stamped,

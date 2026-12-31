@@ -3,10 +3,14 @@
 use std::f64::consts::PI;
 
 use i_overlay::i_float::int::point::IntPoint;
-use i_overlay::i_shape::int::shape::IntContour;
-use pcb_core::{Pad, PadShape, Point, Track, Via};
+use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
+use pcb_core::{DrillShape, Pad, PadShape, Point, Track, Via};
 
-use super::{CIRCLE_SIDES, ROUNDING_MARGIN_NM, circumscribed_radius};
+use crate::PourError;
+
+use super::boolean::union_contours;
+use super::offset::offset_shapes_outward_conservative;
+use super::{CIRCLE_SIDES, ROUNDING_MARGIN_NM, circumscribed_radius, polygon_to_ccw_contour};
 
 /// Outward-conservative circumscribed regular `CIRCLE_SIDES`-gon centered at `center`
 /// with exact Euclidean clearance radius `radius_nm`.
@@ -141,55 +145,167 @@ fn circumscribed_round_rect(
     pts
 }
 
-/// Outward-conservative circumscribed clearance halo for a [`Pad`] inflated by `clearance_nm`.
-///
-/// Handles all four [`PadShape`] variants and arbitrary `rotation_mdeg`.
-pub fn circumscribed_pad_halo(pad: &Pad, clearance_nm: i64) -> IntContour<i64> {
+fn circumscribed_oval(
+    center: Point,
+    rotation_rad: f64,
+    width: i64,
+    height: i64,
+    clearance_nm: i64,
+) -> IntContour<i64> {
     let c = clearance_nm.max(0);
-    match pad.shape {
+    let cos_r = rotation_rad.cos();
+    let sin_r = rotation_rad.sin();
+    let (half_span_x, half_span_y, minor) = match width.cmp(&height) {
+        std::cmp::Ordering::Equal => {
+            let r = (width + 1) / 2 + c;
+            return circumscribed_circle(center, r);
+        }
+        std::cmp::Ordering::Greater => (((width - height) as f64) * 0.5, 0.0, height),
+        std::cmp::Ordering::Less => (0.0, ((height - width) as f64) * 0.5, width),
+    };
+    let rx = half_span_x * cos_r - half_span_y * sin_r;
+    let ry = half_span_x * sin_r + half_span_y * cos_r;
+    let a = Point::nm(
+        center.x.0 - rx.round() as i64,
+        center.y.0 - ry.round() as i64,
+    );
+    let b = Point::nm(
+        center.x.0 + rx.round() as i64,
+        center.y.0 + ry.round() as i64,
+    );
+    let r = (minor + 1) / 2 + c;
+    circumscribed_capsule(a, b, r)
+}
+
+/// Outward-conservative circumscribed clearance halo for an analytic [`Pad`] shape.
+fn circumscribed_analytic_pad_halo(pad: &Pad, clearance_nm: i64) -> Option<IntContour<i64>> {
+    let c = clearance_nm.max(0);
+    let center = pad.copper_center();
+    match &pad.shape {
         PadShape::Circle { diameter } => {
             let r = (diameter.0 + 1) / 2 + c;
-            circumscribed_circle(pad.position, r)
+            Some(circumscribed_circle(center, r))
         }
-        PadShape::Rect { width, height } => {
-            circumscribed_round_rect(pad.position, pad.rotation_rad(), width.0, height.0, 0, c)
-        }
+        PadShape::Rect { width, height } => Some(circumscribed_round_rect(
+            center,
+            pad.rotation_rad(),
+            width.0,
+            height.0,
+            0,
+            c,
+        )),
         PadShape::RoundRect {
             width,
             height,
             corner_radius,
-        } => circumscribed_round_rect(
-            pad.position,
+        } => Some(circumscribed_round_rect(
+            center,
             pad.rotation_rad(),
             width.0,
             height.0,
             corner_radius.0,
             c,
-        ),
-        PadShape::Oval { width, height } => {
-            let rad = pad.rotation_rad();
-            let cos_r = rad.cos();
-            let sin_r = rad.sin();
-            let (half_span_x, half_span_y, minor) = match width.cmp(&height) {
-                std::cmp::Ordering::Equal => {
-                    let r = (width.0 + 1) / 2 + c;
-                    return circumscribed_circle(pad.position, r);
-                }
-                std::cmp::Ordering::Greater => (((width.0 - height.0) as f64) * 0.5, 0.0, height.0),
-                std::cmp::Ordering::Less => (0.0, ((height.0 - width.0) as f64) * 0.5, width.0),
-            };
-            let rx = half_span_x * cos_r - half_span_y * sin_r;
-            let ry = half_span_x * sin_r + half_span_y * cos_r;
-            let a = Point::nm(
-                pad.position.x.0 - rx.round() as i64,
-                pad.position.y.0 - ry.round() as i64,
-            );
-            let b = Point::nm(
-                pad.position.x.0 + rx.round() as i64,
-                pad.position.y.0 + ry.round() as i64,
-            );
-            let r = (minor + 1) / 2 + c;
-            circumscribed_capsule(a, b, r)
+        )),
+        PadShape::Oval { width, height } => Some(circumscribed_oval(
+            center,
+            pad.rotation_rad(),
+            width.0,
+            height.0,
+            c,
+        )),
+        PadShape::Polygons(_) => None,
+    }
+}
+
+/// Outward-conservative circumscribed clearance halo shapes for a [`Pad`]'s copper geometry
+/// (centered on [`Pad::copper_center`]) inflated by `clearance_nm`.
+///
+/// For [`PadShape::Polygons`], unions all component polygons in world coordinates via `i_overlay`
+/// and offsets outward conservatively by `clearance_nm`.
+pub fn circumscribed_pad_halo_shapes(
+    pad: &Pad,
+    clearance_nm: i64,
+) -> Result<IntShapes<i64>, PourError> {
+    let c = clearance_nm.max(0);
+    if let Some(contour) = circumscribed_analytic_pad_halo(pad, c) {
+        return Ok(vec![vec![contour]]);
+    }
+    let Some(world_polys) = pad.world_polygons() else {
+        return Ok(Vec::new());
+    };
+    let contours: Vec<IntContour<i64>> = world_polys
+        .iter()
+        .filter_map(polygon_to_ccw_contour)
+        .collect();
+    if contours.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unioned = union_contours(&contours);
+    if c == 0 {
+        Ok(unioned)
+    } else {
+        offset_shapes_outward_conservative(&unioned, c)
+    }
+}
+
+/// Push the clearance halo for `pad` into either `contours` (analytic shapes) or `poly_shapes`
+/// ([`PadShape::Polygons`], unioned via `i_overlay` and offset conservatively).
+pub(crate) fn push_pad_halo(
+    pad: &Pad,
+    clearance_nm: i64,
+    contours: &mut Vec<IntContour<i64>>,
+    poly_shapes: &mut Vec<IntShapes<i64>>,
+) -> Result<(), PourError> {
+    if matches!(pad.shape, PadShape::Polygons(_)) {
+        let halo = circumscribed_pad_halo_shapes(pad, clearance_nm)?;
+        if !halo.is_empty() {
+            poly_shapes.push(halo);
+        }
+    } else {
+        contours.push(circumscribed_pad_halo(pad, clearance_nm));
+    }
+    Ok(())
+}
+
+/// Outward-conservative circumscribed clearance halo contour for a [`Pad`]'s copper geometry
+/// (centered on [`Pad::copper_center`]) inflated by `clearance_nm`.
+///
+/// Handles all [`PadShape`] variants and arbitrary `rotation_mdeg`. For multi-component
+/// [`PadShape::Polygons`], prefer [`circumscribed_pad_halo_shapes`] to preserve all disjoint
+/// components and interior holes.
+pub fn circumscribed_pad_halo(pad: &Pad, clearance_nm: i64) -> IntContour<i64> {
+    let c = clearance_nm.max(0);
+    if let Some(contour) = circumscribed_analytic_pad_halo(pad, c) {
+        return contour;
+    }
+    if let Ok(shapes) = circumscribed_pad_halo_shapes(pad, c)
+        && let Some(outer) = shapes
+            .into_iter()
+            .filter_map(|s| s.into_iter().next())
+            .next()
+    {
+        return outer;
+    }
+    let bb = pad.bbox();
+    circumscribed_round_rect(bb.center(), 0.0, bb.width().0, bb.height().0, 0, c)
+}
+
+/// Outward-conservative circumscribed clearance halo for a [`Pad`]'s drilled barrel
+/// (centered on `pad.position`, rotated by `pad.rotation_rad()` for [`DrillShape::Oval`])
+/// inflated by `clearance_nm`.
+pub fn circumscribed_pad_drill_halo(
+    pad: &Pad,
+    drill: DrillShape,
+    clearance_nm: i64,
+) -> IntContour<i64> {
+    let c = clearance_nm.max(0);
+    match drill {
+        DrillShape::Circle(d) => {
+            let r = ((d.0 + 1) / 2).saturating_add(c);
+            circumscribed_circle(pad.position, r)
+        }
+        DrillShape::Oval { width, height } => {
+            circumscribed_oval(pad.position, pad.rotation_rad(), width.0, height.0, c)
         }
     }
 }

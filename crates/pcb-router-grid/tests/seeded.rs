@@ -176,6 +176,11 @@ fn seeded_locked_copper_skip_nets_and_existing_copper_preservation() {
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let existing_track = Track {
         net: n_skip,
@@ -378,7 +383,7 @@ fn plane_trunk_routes_only_out_of_zone_pad_via_legal_drop_via_avoiding_holes() {
         0,
         LayerSet::All,
         Some(vcc),
-        Some(Nm::from_mm(0.6)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
     );
     b.add_smd_circle_pad(
         "P_OUT",
@@ -464,6 +469,11 @@ fn plane_trunk_routes_only_out_of_zone_pad_via_legal_drop_via_avoiding_holes() {
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(2),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let fanout_v2 = Via {
         net: gnd,
@@ -472,6 +482,11 @@ fn plane_trunk_routes_only_out_of_zone_pad_via_legal_drop_via_avoiding_holes() {
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(2),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let seed2 = RouteSeed {
         locked_vias: vec![fanout_v1, fanout_v2],
@@ -512,7 +527,7 @@ fn pour_cross_cost_steers_long_foreign_signal_away_from_penalized_pour_layer() {
         0,
         LayerSet::All,
         Some(sig),
-        Some(Nm::from_mm(0.6)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
     );
     b.add_pad(
         "S2",
@@ -523,7 +538,7 @@ fn pour_cross_cost_steers_long_foreign_signal_away_from_penalized_pour_layer() {
         0,
         LayerSet::All,
         Some(sig),
-        Some(Nm::from_mm(0.6)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
     );
     b.add_zone_outline(ZoneOutline::new(
         gnd,
@@ -619,7 +634,7 @@ fn antipad_web_cost_steers_foreign_through_via_away_from_inner_plane_antipad_pin
         0,
         LayerSet::All,
         Some(other),
-        Some(Nm::from_mm(0.6)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
     );
     // Restrict via column to x in [9.0, 11.5] by blocking F.Cu right of 12.0 and B.Cu left of 8.5.
     b.add_keepout(
@@ -719,14 +734,14 @@ fn route_seeded_observed_rejects_invalid_seed_layers_and_clears_fixed_ortho_sagi
             ..Default::default()
         },
         RouteSeed {
-            locked_vias: vec![Via {
-                position: Point::mm(4.0, 2.0),
-                diameter: Nm::from_mm(0.60),
-                drill: Nm::from_mm(0.30),
-                start_layer: LayerId(0),
-                end_layer: bad_layer,
-                net: n_fix,
-            }],
+            locked_vias: vec![Via::standard(
+                n_fix,
+                Point::mm(4.0, 2.0),
+                Nm::from_mm(0.60),
+                Nm::from_mm(0.30),
+                LayerId(0),
+                bad_layer,
+            )],
             ..Default::default()
         },
         RouteSeed {
@@ -741,14 +756,14 @@ fn route_seeded_observed_rejects_invalid_seed_layers_and_clears_fixed_ortho_sagi
             ..Default::default()
         },
         RouteSeed {
-            existing_vias: vec![Via {
-                position: Point::mm(4.0, 2.0),
-                diameter: Nm::from_mm(0.60),
-                drill: Nm::from_mm(0.30),
-                start_layer: bad_layer,
-                end_layer: LayerId(1),
-                net: n1,
-            }],
+            existing_vias: vec![Via::standard(
+                n1,
+                Point::mm(4.0, 2.0),
+                Nm::from_mm(0.60),
+                Nm::from_mm(0.30),
+                bad_layer,
+                LayerId(1),
+            )],
             allow_ripup: true,
             ..Default::default()
         },
@@ -790,14 +805,14 @@ fn route_seeded_observed_rejects_invalid_seed_layers_and_clears_fixed_ortho_sagi
             layer: LayerId(0),
             net: n_fix,
         }],
-        locked_vias: vec![Via {
-            position: Point::mm(8.25, 4.40),
-            diameter: Nm::from_mm(0.60),
-            drill: Nm::from_mm(0.30),
-            start_layer: LayerId(0),
-            end_layer: LayerId(1),
-            net: n_fix,
-        }],
+        locked_vias: vec![Via::standard(
+            n_fix,
+            Point::mm(8.25, 4.40),
+            Nm::from_mm(0.60),
+            Nm::from_mm(0.30),
+            LayerId(0),
+            LayerId(1),
+        )],
         ..Default::default()
     };
     let out = router

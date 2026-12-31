@@ -14,11 +14,12 @@ pcb-svg = { path = "../pcb-svg" }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
 pcb-pour = { path = "../pcb-pour" }
 pcb-router-grid = { path = "../pcb-router-grid" }
-tempfile = { workspace = true }
+pcb-router-shape = { path = "../pcb-router-shape" }
 
 [lints]
 workspace = true

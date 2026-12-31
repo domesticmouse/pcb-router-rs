@@ -5,9 +5,11 @@ use std::mem::size_of;
 use std::ops::ControlFlow;
 
 use pcb_core::distance::{
-    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
-    point_to_segment_distance_nm, segment_to_board_margin_nm, segment_to_keepout_distance_nm,
-    segment_to_pad_distance_nm, segment_to_segment_distance_nm,
+    point_to_board_margin_nm, point_to_copper_graphic_distance_nm, point_to_keepout_distance_nm,
+    point_to_pad_distance_nm, point_to_pad_drill_distance_nm, point_to_segment_distance_nm,
+    segment_to_board_margin_nm, segment_to_copper_graphic_distance_nm,
+    segment_to_keepout_distance_nm, segment_to_pad_distance_nm, segment_to_pad_drill_distance_nm,
+    segment_to_segment_distance_nm, via_drill_to_pad_drill_separation_nm,
 };
 use pcb_core::spatial::{AabbEntry, AabbTree};
 use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, Segment, Track, Via};
@@ -296,7 +298,11 @@ impl NetClearanceLookup {
 pub(crate) struct StaticLegalityIndex {
     pad_tree: AabbTree,
     ko_tree: AabbTree,
+    cg_tree: AabbTree,
     net_clearances: NetClearanceLookup,
+    exposed_thermal_pads: Vec<bool>,
+    min_hole_clr: i64,
+    min_hole_to_hole: i64,
     max_board_clr: i64,
     max_pad_extent: i64,
 }
@@ -308,19 +314,9 @@ impl StaticLegalityIndex {
             .pads
             .iter()
             .enumerate()
-            .map(|(i, p)| {
-                let mut bb = p.bbox();
-                if let Some(drill) = p.drill {
-                    let dbb = Rect::from_center_size(p.position, drill, drill);
-                    bb = Rect {
-                        min: Point::new(bb.min.x.min(dbb.min.x), bb.min.y.min(dbb.min.y)),
-                        max: Point::new(bb.max.x.max(dbb.max.x), bb.max.y.max(dbb.max.y)),
-                    };
-                }
-                AabbEntry {
-                    bbox: bb,
-                    index: i as u32,
-                }
+            .map(|(i, p)| AabbEntry {
+                bbox: p.total_bbox(),
+                index: i as u32,
             })
             .collect();
         let pad_tree = AabbTree::build(pad_entries);
@@ -340,11 +336,27 @@ impl StaticLegalityIndex {
             .collect();
         let ko_tree = AabbTree::build(ko_entries);
 
+        let cg_entries: Vec<AabbEntry> = board
+            .copper_graphics
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cg)| {
+                cg.bbox().map(|bbox| AabbEntry {
+                    bbox,
+                    index: i as u32,
+                })
+            })
+            .collect();
+        let cg_tree = AabbTree::build(cg_entries);
+
         let net_clearances = NetClearanceLookup::new(board);
+        let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0);
+        let min_hole_to_hole = board.rules.effective_min_hole_to_hole().0.max(0);
         let max_board_clr = board
             .nets
             .iter()
             .filter_map(|n| n.clearance)
+            .chain(board.pads.iter().filter_map(|p| p.clearance))
             .fold(
                 board
                     .rules
@@ -353,20 +365,36 @@ impl StaticLegalityIndex {
                 |a, b| a.max(b),
             )
             .0
+            .max(min_hole_clr)
+            .max(min_hole_to_hole)
             .max(0);
 
         let max_pad_extent = board.pads.iter().fold(0i64, |acc, p| {
-            let d = p.drill.map_or(0, |dr| dr.0.max(0));
+            let d = p.drill.map_or(0, |dr| dr.max_extent().0.max(0));
             acc.max(p.shape.max_extent().0.max(0)).max(d)
         });
+
+        let exposed_thermal_pads = board.exposed_thermal_pad_flags();
 
         Self {
             pad_tree,
             ko_tree,
+            cg_tree,
             net_clearances,
+            exposed_thermal_pads,
+            min_hole_clr,
+            min_hole_to_hole,
             max_board_clr,
             max_pad_extent,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_exposed_thermal_pad(&self, pad_idx: usize) -> bool {
+        self.exposed_thermal_pads
+            .get(pad_idx)
+            .copied()
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -377,6 +405,11 @@ impl StaticLegalityIndex {
     #[inline]
     pub(crate) fn ko_tree(&self) -> &AabbTree {
         &self.ko_tree
+    }
+
+    #[inline]
+    pub(crate) fn cg_tree(&self) -> &AabbTree {
+        &self.cg_tree
     }
 
     #[inline]
@@ -396,7 +429,10 @@ impl StaticLegalityIndex {
 
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.pad_tree.heap_bytes() + self.ko_tree.heap_bytes() + self.net_clearances.heap_bytes()
+        self.pad_tree.heap_bytes()
+            + self.ko_tree.heap_bytes()
+            + self.cg_tree.heap_bytes()
+            + self.net_clearances.heap_bytes()
     }
 
     #[inline]
@@ -447,39 +483,95 @@ impl StaticLegalityIndex {
             .saturating_add(extra_nm)
             .saturating_add(eps_i64));
         let pad_query = Rect::new(pos, pos).expand(pad_margin);
-        self.pad_tree
+        let min_hole_clr = self.min_hole_clr as f64;
+        let min_hole_to_hole = self.min_hole_to_hole as f64;
+        if self
+            .pad_tree
             .query_while(pad_query, |pi| {
                 let pad = &board.pads[pi as usize];
                 if pad.net == Some(net_id) {
-                    if let Some(drill) = pad.drill {
-                        let min_drill_dist = drill_r + drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-                        if pos.distance_nm(pad.position) < min_drill_dist {
+                    if let Some((sep, _)) = via_drill_to_pad_drill_separation_nm(
+                        pos,
+                        board.effective_via_drill(net_id),
+                        pad,
+                    ) {
+                        if sep < min_hole_to_hole + LEGAL_SAFETY_EPS_NM {
                             return ControlFlow::Break(());
                         }
-                    } else if !board.rules.allow_via_in_pad
-                        && point_to_pad_distance_nm(pos, pad) < copper_r + LEGAL_SAFETY_EPS_NM
+                    } else if !board.allows_via_in_pad(
+                        pad,
+                        self.is_exposed_thermal_pad(pi as usize),
+                        None,
+                    ) && point_to_pad_distance_nm(pos, pad)
+                        < copper_r + LEGAL_SAFETY_EPS_NM
                     {
                         return ControlFlow::Break(());
                     }
                 } else {
-                    let clr = self
-                        .net_clearances
-                        .effective_clearance(Some(net_id), pad.net)
-                        .0 as f64
-                        + extra;
-                    if point_to_pad_distance_nm(pos, pad) < copper_r + clr + LEGAL_SAFETY_EPS_NM {
+                    let clr = board.effective_pad_clearance(pad, Some(net_id)).0 as f64 + extra;
+                    let pad_dist = point_to_pad_distance_nm(pos, pad);
+                    if pad_dist < copper_r + clr + LEGAL_SAFETY_EPS_NM {
                         return ControlFlow::Break(());
                     }
-                    if let Some(drill) = pad.drill {
-                        let min_d = drill.half_f64() + copper_r + clr + LEGAL_SAFETY_EPS_NM;
-                        if pos.distance_nm(pad.position) < min_d {
+                    if self.min_hole_clr > 0
+                        && pad_dist < drill_r + min_hole_clr + extra + LEGAL_SAFETY_EPS_NM
+                    {
+                        return ControlFlow::Break(());
+                    }
+                    if let Some(drill_dist) = point_to_pad_drill_distance_nm(pos, pad) {
+                        if drill_dist
+                            < copper_r + clr.max(min_hole_clr + extra) + LEGAL_SAFETY_EPS_NM
+                        {
+                            return ControlFlow::Break(());
+                        }
+                        if let Some((sep, _)) = via_drill_to_pad_drill_separation_nm(
+                            pos,
+                            board.effective_via_drill(net_id),
+                            pad,
+                        ) && sep < min_hole_to_hole + LEGAL_SAFETY_EPS_NM
+                        {
                             return ControlFlow::Break(());
                         }
                     }
                 }
                 ControlFlow::Continue(())
             })
-            .is_continue()
+            .is_break()
+        {
+            return false;
+        }
+
+        // 4. Fixed netless Copper Graphics (all layers spanned by Through-Via).
+        if !self.cg_tree.is_empty() {
+            let clr = self
+                .net_clearances
+                .effective_clearance(Some(net_id), None)
+                .0 as f64
+                + extra;
+            let cu_req = copper_r + clr + LEGAL_SAFETY_EPS_NM;
+            let hole_req = if self.min_hole_clr > 0 {
+                drill_r + min_hole_clr + extra + LEGAL_SAFETY_EPS_NM
+            } else {
+                0.0
+            };
+            let req = cu_req.max(hole_req);
+            if self
+                .cg_tree
+                .query_while(pad_query, |cgi| {
+                    let cg = &board.copper_graphics[cgi as usize];
+                    if point_to_copper_graphic_distance_nm(pos, cg) < req {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break()
+            {
+                return false;
+            }
+        }
+
+        true
     }
 
     #[inline]
@@ -488,6 +580,7 @@ impl StaticLegalityIndex {
         net_id: NetId,
         pos: Point,
         copper_r: f64,
+        drill_r: f64,
         extra: f64,
         track: &Track,
     ) -> bool {
@@ -499,8 +592,17 @@ impl StaticLegalityIndex {
             .effective_clearance(Some(net_id), Some(track.net))
             .0 as f64
             + extra;
-        let req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        point_to_segment_distance_nm(pos, track.segment()) < req
+        let cu_req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
+        let hole_req = if self.min_hole_clr > 0 {
+            drill_r
+                + track.width.half_f64()
+                + self.min_hole_clr as f64
+                + extra
+                + LEGAL_SAFETY_EPS_NM
+        } else {
+            0.0
+        };
+        point_to_segment_distance_nm(pos, track.segment()) < cu_req.max(hole_req)
     }
 
     #[inline]
@@ -514,9 +616,10 @@ impl StaticLegalityIndex {
         via: &Via,
     ) -> bool {
         let dist = pos.distance_nm(via.position);
+        let min_h2h =
+            drill_r + via.drill.half_f64() + self.min_hole_to_hole as f64 + LEGAL_SAFETY_EPS_NM;
         if via.net == net_id {
-            let min_drill = drill_r + via.drill.half_f64() + LEGAL_SAFETY_EPS_NM;
-            dist < min_drill
+            dist < min_h2h
         } else {
             let clr = self
                 .net_clearances
@@ -524,8 +627,16 @@ impl StaticLegalityIndex {
                 .0 as f64
                 + extra;
             let other_r = via.diameter.max(via.drill).half_f64();
-            let req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
-            dist < req
+            let cu_req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
+            let hole_req = if self.min_hole_clr > 0 {
+                (drill_r + other_r).max(copper_r + via.drill.half_f64())
+                    + self.min_hole_clr as f64
+                    + extra
+                    + LEGAL_SAFETY_EPS_NM
+            } else {
+                0.0
+            };
+            dist < cu_req.max(hole_req).max(min_h2h)
         }
     }
 
@@ -543,8 +654,8 @@ impl StaticLegalityIndex {
         vias: &[Via],
         extra_clearance_nm: i64,
     ) -> bool {
-        let via_r = board.rules.via_diameter.half_f64();
-        let drill_r = board.rules.via_drill.half_f64();
+        let via_r = board.effective_via_diameter(net_id).half_f64();
+        let drill_r = board.effective_via_drill(net_id).half_f64();
         let copper_r = via_r.max(drill_r);
         let extra_nm = extra_clearance_nm.max(0);
         let extra = extra_nm as f64;
@@ -554,7 +665,7 @@ impl StaticLegalityIndex {
         }
         if tracks
             .iter()
-            .any(|tr| self.via_conflicts_with_track(net_id, pos, copper_r, extra, tr))
+            .any(|tr| self.via_conflicts_with_track(net_id, pos, copper_r, drill_r, extra, tr))
         {
             return false;
         }
@@ -576,8 +687,8 @@ impl StaticLegalityIndex {
         dynamic: &DynamicCopperIndex,
         extra_clearance_nm: i64,
     ) -> bool {
-        let via_r = board.rules.via_diameter.half_f64();
-        let drill_r = board.rules.via_drill.half_f64();
+        let via_r = board.effective_via_diameter(net_id).half_f64();
+        let drill_r = board.effective_via_drill(net_id).half_f64();
         let copper_r = via_r.max(drill_r);
         let extra_nm = extra_clearance_nm.max(0);
         let extra = extra_nm as f64;
@@ -596,8 +707,14 @@ impl StaticLegalityIndex {
 
         if dynamic
             .query_all_tracks_while(dyn_query, |ti| {
-                if self.via_conflicts_with_track(net_id, pos, copper_r, extra, &tracks[ti as usize])
-                {
+                if self.via_conflicts_with_track(
+                    net_id,
+                    pos,
+                    copper_r,
+                    drill_r,
+                    extra,
+                    &tracks[ti as usize],
+                ) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -672,7 +789,8 @@ impl StaticLegalityIndex {
             .saturating_add(self.max_board_clr)
             .saturating_add(eps_i64));
         let pad_query = seg_bbox.expand(pad_margin);
-        self.pad_tree
+        if self
+            .pad_tree
             .query_while(pad_query, |pi| {
                 let pad = &board.pads[pi as usize];
                 if pad.net == Some(net_id) {
@@ -682,24 +800,50 @@ impl StaticLegalityIndex {
                 if !flashed && pad.drill.is_none() {
                     return ControlFlow::Continue(());
                 }
-                let clr = self
-                    .net_clearances
-                    .effective_clearance(Some(net_id), pad.net)
-                    .0 as f64;
+                let clr = board.effective_pad_clearance(pad, Some(net_id)).0 as f64;
                 if flashed
                     && segment_to_pad_distance_nm(seg, pad) < half_w + clr + LEGAL_SAFETY_EPS_NM
                 {
                     return ControlFlow::Break(());
                 }
-                if let Some(drill) = pad.drill {
-                    let req = half_w + drill.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-                    if point_to_segment_distance_nm(pad.position, seg) < req {
+                if let Some(drill_dist) = segment_to_pad_drill_distance_nm(seg, pad) {
+                    let drill_clr = clr.max(self.min_hole_clr as f64);
+                    let req = half_w + drill_clr + LEGAL_SAFETY_EPS_NM;
+                    if drill_dist < req {
                         return ControlFlow::Break(());
                     }
                 }
                 ControlFlow::Continue(())
             })
-            .is_continue()
+            .is_break()
+        {
+            return false;
+        }
+
+        // 4. Fixed netless Copper Graphics on `layer`.
+        if !self.cg_tree.is_empty() {
+            let clr = self
+                .net_clearances
+                .effective_clearance(Some(net_id), None)
+                .0 as f64;
+            let req = half_w + clr + LEGAL_SAFETY_EPS_NM;
+            if self
+                .cg_tree
+                .query_while(pad_query, |cgi| {
+                    let cg = &board.copper_graphics[cgi as usize];
+                    if cg.layer == layer && segment_to_copper_graphic_distance_nm(seg, cg) < req {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break()
+            {
+                return false;
+            }
+        }
+
+        true
     }
 
     #[inline]
@@ -738,9 +882,14 @@ impl StaticLegalityIndex {
             .net_clearances
             .effective_clearance(Some(net_id), Some(via.net))
             .0 as f64;
-        let other_r = via.diameter.max(via.drill).half_f64();
-        let req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
-        point_to_segment_distance_nm(via.position, seg) < req
+        let other_r = via.copper_diameter_on(layer).max(via.drill).half_f64();
+        let cu_req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
+        let hole_req = if self.min_hole_clr > 0 {
+            half_w + via.drill.half_f64() + self.min_hole_clr as f64 + LEGAL_SAFETY_EPS_NM
+        } else {
+            0.0
+        };
+        point_to_segment_distance_nm(via.position, seg) < cu_req.max(hole_req)
     }
 
     /// Exact DRC-matching legality check for placing a straight track segment on `layer`.
@@ -849,8 +998,8 @@ mod tests {
         extra_clearance_nm: i64,
     ) -> bool {
         let net_clr = NetClearanceLookup::new(board);
-        let via_r = board.rules.via_diameter.half_f64();
-        let drill_r = board.rules.via_drill.half_f64();
+        let via_r = board.effective_via_diameter(net_id).half_f64();
+        let drill_r = board.effective_via_drill(net_id).half_f64();
         let copper_r = via_r.max(drill_r);
         let extra = extra_clearance_nm.max(0) as f64;
 
@@ -870,27 +1019,29 @@ mod tests {
                 return false;
             }
         }
-        for pad in &board.pads {
+        let exposed_thermal_pads = board.exposed_thermal_pad_flags();
+        for (pi, pad) in board.pads.iter().enumerate() {
             if pad.net == Some(net_id) {
-                if let Some(drill) = pad.drill {
-                    if pos.distance_nm(pad.position)
-                        < drill_r + drill.half_f64() + LEGAL_SAFETY_EPS_NM
-                    {
+                if let Some((sep, _)) = via_drill_to_pad_drill_separation_nm(
+                    pos,
+                    board.effective_via_drill(net_id),
+                    pad,
+                ) {
+                    if sep < LEGAL_SAFETY_EPS_NM {
                         return false;
                     }
-                } else if !board.rules.allow_via_in_pad
+                } else if !board.allows_via_in_pad(pad, exposed_thermal_pads[pi], None)
                     && point_to_pad_distance_nm(pos, pad) < copper_r + LEGAL_SAFETY_EPS_NM
                 {
                     return false;
                 }
             } else {
-                let clr = net_clr.effective_clearance(Some(net_id), pad.net).0 as f64 + extra;
+                let clr = board.effective_pad_clearance(pad, Some(net_id)).0 as f64 + extra;
                 if point_to_pad_distance_nm(pos, pad) < copper_r + clr + LEGAL_SAFETY_EPS_NM {
                     return false;
                 }
-                if let Some(drill) = pad.drill
-                    && pos.distance_nm(pad.position)
-                        < drill.half_f64() + copper_r + clr + LEGAL_SAFETY_EPS_NM
+                if let Some(drill_dist) = point_to_pad_drill_distance_nm(pos, pad)
+                    && drill_dist < copper_r + clr + LEGAL_SAFETY_EPS_NM
                 {
                     return false;
                 }
@@ -960,14 +1111,13 @@ mod tests {
             if !flashed && pad.drill.is_none() {
                 continue;
             }
-            let clr = net_clr.effective_clearance(Some(net_id), pad.net).0 as f64;
+            let clr = board.effective_pad_clearance(pad, Some(net_id)).0 as f64;
             if flashed && segment_to_pad_distance_nm(seg, pad) < half_w + clr + LEGAL_SAFETY_EPS_NM
             {
                 return false;
             }
-            if let Some(drill) = pad.drill
-                && point_to_segment_distance_nm(pad.position, seg)
-                    < half_w + drill.half_f64() + clr + LEGAL_SAFETY_EPS_NM
+            if let Some(drill_dist) = segment_to_pad_drill_distance_nm(seg, pad)
+                && drill_dist < half_w + clr + LEGAL_SAFETY_EPS_NM
             {
                 return false;
             }
@@ -988,7 +1138,7 @@ mod tests {
                 continue;
             }
             let clr = net_clr.effective_clearance(Some(net_id), Some(via.net)).0 as f64;
-            let other_r = via.diameter.max(via.drill).half_f64();
+            let other_r = via.copper_diameter_on(layer).max(via.drill).half_f64();
             if point_to_segment_distance_nm(via.position, seg)
                 < half_w + other_r + clr + LEGAL_SAFETY_EPS_NM
             {
@@ -1054,7 +1204,11 @@ mod tests {
             Pad {
                 id: PadId(0),
                 name: "GND_SMD".into(),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
                 position: Point::mm(10.0, 10.0),
+                copper_offset: pcb_core::Point::ORIGIN,
                 shape: PadShape::Circle {
                     diameter: Nm(500_000),
                 },
@@ -1063,24 +1217,38 @@ mod tests {
                 layers: LayerSet::Single(LayerId(0)),
                 net: Some(gnd),
                 zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Pad {
                 id: PadId(1),
                 name: "GND_THT".into(),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
                 position: Point::mm(12.0, 10.0),
+                copper_offset: pcb_core::Point::ORIGIN,
                 shape: PadShape::Circle {
                     diameter: Nm(900_000),
                 },
                 rotation_mdeg: 0,
-                drill: Some(Nm(450_000)),
+                drill: Some(pcb_core::DrillShape::Circle(Nm(450_000))),
                 layers: LayerSet::All,
                 net: Some(gnd),
                 zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Pad {
                 id: PadId(2),
                 name: "HV_RECT".into(),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
                 position: Point::mm(15.0, 10.0),
+                copper_offset: pcb_core::Point::ORIGIN,
                 shape: PadShape::Rect {
                     width: Nm(800_000),
                     height: Nm(400_000),
@@ -1090,32 +1258,49 @@ mod tests {
                 layers: LayerSet::Single(LayerId(0)),
                 net: Some(hv),
                 zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Pad {
                 id: PadId(3),
                 name: "SIG_UNFLASHED_THT".into(),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
                 position: Point::mm(10.0, 15.0),
+                copper_offset: pcb_core::Point::ORIGIN,
                 shape: PadShape::Circle {
                     diameter: Nm(300_000),
                 },
                 rotation_mdeg: 0,
-                drill: Some(Nm(1_100_000)),
+                drill: Some(pcb_core::DrillShape::Circle(Nm(1_100_000))),
                 layers: LayerSet::Single(LayerId(2)),
                 net: Some(sig),
                 zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Pad {
                 id: PadId(4),
                 name: "NPTH".into(),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
                 position: Point::mm(15.0, 15.0),
+                copper_offset: pcb_core::Point::ORIGIN,
                 shape: PadShape::Circle {
                     diameter: Nm(200_000),
                 },
                 rotation_mdeg: 0,
-                drill: Some(Nm(1_000_000)),
+                drill: Some(pcb_core::DrillShape::Circle(Nm(1_000_000))),
                 layers: LayerSet::All,
                 net: None,
                 zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ];
 
@@ -1150,6 +1335,11 @@ mod tests {
                 drill: Nm(300_000),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: hv,
@@ -1158,6 +1348,11 @@ mod tests {
                 drill: Nm(300_000),
                 start_layer: LayerId(0),
                 end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ];
 
@@ -1189,9 +1384,13 @@ mod tests {
         }
 
         // Dense grid parity across the full board for extra = 0 and extra = 250_000,
-        // under both `allow_via_in_pad = false` and `true`.
-        for allow_vip in [false, true] {
-            board.rules.allow_via_in_pad = allow_vip;
+        // across Disallow, ThermalPadsOnly (with explicit Heatsink pad), and AllowAll.
+        for policy in [
+            pcb_core::ViaInPadPolicy::Disallow,
+            pcb_core::ViaInPadPolicy::ThermalPadsOnly,
+            pcb_core::ViaInPadPolicy::AllowAll,
+        ] {
+            board.rules.via_in_pad = policy;
             for extra in [0i64, 250_000] {
                 for ix in 0..=20 {
                     for iy in 0..=20 {
@@ -1199,13 +1398,13 @@ mod tests {
                         assert_eq!(
                             index.is_via_legal(&board, gnd, p, &tracks, &vias, extra),
                             linear_is_via_legal(&board, gnd, p, &tracks, &vias, extra),
-                            "via parity mismatch at {p:?} extra={extra} vip={allow_vip}"
+                            "via parity mismatch at {p:?} extra={extra} policy={policy:?}"
                         );
                     }
                 }
             }
         }
-        board.rules.allow_via_in_pad = false;
+        board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
 
         // Track legality parity across all 3 layers (including edge, keepout, flashed/unflashed pads,
         // and blind vs through vias).
@@ -1303,6 +1502,11 @@ mod tests {
                 drill: Nm(300_001),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: hv,
@@ -1311,6 +1515,11 @@ mod tests {
                 drill: Nm(350_000),
                 start_layer: LayerId(0),
                 end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ];
 
@@ -1357,6 +1566,11 @@ mod tests {
                     drill: Nm(300_001),
                     start_layer: LayerId(0),
                     end_layer: if id % 5 == 0 { LayerId(1) } else { LayerId(2) },
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 };
                 let vi = vias.len();
                 vias.push(v);
@@ -1440,6 +1654,11 @@ mod tests {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let mk_track = |i: usize| Track {
             net: gnd,
@@ -1482,5 +1701,70 @@ mod tests {
         assert_eq!(dyn_1200.via_bucket_stats(), (1200, 255));
         dyn_1200.push_via(1455, &mk_via(1455));
         assert_eq!(dyn_1200.via_bucket_stats(), (1456, 0));
+    }
+
+    #[test]
+    fn static_legality_honors_tightened_and_enlarged_local_pad_clearance() {
+        let mut b = Board::builder("legality_local_clr", Rect::from_mm(0.0, 0.0, 25.0, 15.0))
+            .layers(2)
+            .rules(pcb_core::DesignRules {
+                clearance: Nm::from_mm(0.25),
+                min_clearance: Some(Nm::from_mm(0.10)),
+                via_diameter: Nm::from_mm(0.60),
+                via_drill: Nm::from_mm(0.30),
+                ..Default::default()
+            });
+        let n_hv = b.add_net_with_rules("HV", None, Some(Nm::from_mm(0.50)));
+        let n_sig = b.add_net("SIG");
+
+        b.add_smd_circle_pad(
+            "TIGHT",
+            Point::mm(6.0, 7.5),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n_sig),
+        );
+        b.add_smd_circle_pad(
+            "BIG",
+            Point::mm(16.0, 7.5),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            None,
+        );
+        let mut board = b.build();
+        board.pads[0].clearance = Some(Nm::from_mm(0.12));
+        board.pads[1].clearance = Some(Nm::from_mm(0.65));
+
+        let idx = StaticLegalityIndex::new(&board);
+        assert_eq!(idx.max_board_clr(), 650_000);
+
+        // HV track (width 0.20 -> half 0.10) at 0.15mm gap from TIGHT (r=0.5 -> x=6.75):
+        // Legal because TIGHT overrides HV (0.50) down to 0.12!
+        assert!(idx.is_track_legal(
+            &board,
+            n_hv,
+            LayerId::TOP,
+            Point::mm(6.75, 5.0),
+            Point::mm(6.75, 10.0),
+            Nm::from_mm(0.20),
+            &[],
+            &[],
+        ));
+        // HV track at 0.55mm gap from BIG (r=0.5 -> x=17.15):
+        // Illegal because BIG overrides HV (0.50) up to 0.65!
+        assert!(!idx.is_track_legal(
+            &board,
+            n_hv,
+            LayerId::TOP,
+            Point::mm(17.15, 5.0),
+            Point::mm(17.15, 10.0),
+            Nm::from_mm(0.20),
+            &[],
+            &[],
+        ));
+        // HV via (diam 0.60 -> r=0.30) at 0.55mm gap from BIG (center at 16 + 0.5 + 0.55 + 0.30 = 17.35):
+        assert!(!idx.is_via_legal(&board, n_hv, Point::mm(17.35, 7.5), &[], &[], 0));
+        // HV via at 0.70mm gap from BIG (center at 16 + 0.5 + 0.70 + 0.30 = 17.50):
+        assert!(idx.is_via_legal(&board, n_hv, Point::mm(17.50, 7.5), &[], &[], 0));
     }
 }

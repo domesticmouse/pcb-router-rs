@@ -352,6 +352,11 @@ fn build_merged_overlay_emits_fanout_radius_and_filters_unpruned_dead_copper() {
         drill: Nm(300_000),
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let poly = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(1.0, 1.0, 4.0, 4.0)));
     let pour = PourResult {
@@ -372,6 +377,8 @@ fn build_merged_overlay_emits_fanout_radius_and_filters_unpruned_dead_copper() {
                 pruned: false,
             },
         ],
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let merged = build_merged_overlay(DebugOverlay::new(), &[fanout_via], &pour, true);
@@ -1027,6 +1034,11 @@ fn emitted_locked_copper_and_non_locked_net_diffs_handle_multisets_and_ripped_ne
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let v_b = Via {
         net: NetId(2),
@@ -1035,6 +1047,11 @@ fn emitted_locked_copper_and_non_locked_net_diffs_handle_multisets_and_ripped_ne
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
 
     let mut locked = EmittedLockedCopper::default();
@@ -1156,7 +1173,7 @@ fn route_observed_emits_locked_copper_only_when_fanout_has_copper() {
     );
     let mut board2 = b_vip.build();
     board2.layers[1].role = LayerRole::Power;
-    board2.rules.allow_via_in_pad = true;
+    board2.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
     let mut col2 = Collector(Vec::new());
     pipe.route_observed(&board2, Some(&mut col2)).unwrap();
     assert!(
@@ -2022,6 +2039,11 @@ fn partition_emi_suspects_classifies_foreign_dirty_layer_intersections_accuratel
             drill: board.rules.via_drill,
             start_layer: s,
             end_layer: e,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         pass: EmiPassKind::Grid,
     };
@@ -2056,5 +2078,130 @@ fn partition_emi_suspects_classifies_foreign_dirty_layer_intersections_accuratel
             placed[5].clone(),
             placed[6].clone(),
         ]
+    );
+}
+
+#[test]
+fn recover_starved_thermal_tie_stubs_emits_legal_stubs_for_rect_and_large_circle_pads() {
+    let mut b = Board::builder("starved_tie_stub_unit", Rect::from_mm(0.0, 0.0, 30.0, 20.0));
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+
+    // 1. Rect pad at (8, 10) surrounded on 3 orthogonal sides (-X, +X, +Y) -> 1 spoke (-Y).
+    b.add_smd_rect_pad(
+        "R_STARVED",
+        Point::mm(8.0, 10.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(1.2),
+        LayerId::TOP,
+        Some(gnd),
+    );
+    // 2. Large Circle pad (2.0 mm diameter) at (20, 10) whose 3 diagonal corners (135°, 225°,
+    //    315°) are blocked by diagonal SIG tracks, leaving only the 45° (+X, +Y) spoke open.
+    //    Because r = 1.0 mm, `0.707 * r` would fall short inside the thermal gap while exact `r`
+    //    reaches cleanly into the pour!
+    b.add_smd_circle_pad(
+        "C_STARVED",
+        Point::mm(20.0, 10.0),
+        Nm::from_mm(2.0),
+        LayerId::TOP,
+        Some(gnd),
+    );
+    let mut board = b.build();
+    board.rules.clearance = Nm::from_mm(0.2);
+    board.rules.min_clearance = Some(Nm::from_mm(0.2));
+    board.rules.min_resolved_spokes = Some(2);
+
+    let mut zo = ZoneOutline::new(
+        gnd,
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 29.0, 19.0)),
+        Nm::from_mm(0.3),
+    );
+    zo.min_thickness = Nm::from_mm(0.25);
+    zo.thermal_gap = Nm::from_mm(0.5);
+    zo.thermal_bridge_width = Nm::from_mm(0.4);
+    board.zones.push(zo);
+
+    let mut tracks = vec![
+        // U-fence around R_STARVED (8, 10) leaving -Y open
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(6.5, 8.5),
+            end: Point::mm(6.5, 11.5),
+            width: Nm::from_mm(0.3),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(9.5, 8.5),
+            end: Point::mm(9.5, 11.5),
+            width: Nm::from_mm(0.3),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(6.5, 11.5),
+            end: Point::mm(9.5, 11.5),
+            width: Nm::from_mm(0.3),
+        },
+        // Block 135°, 225°, and 315° diagonals around 2.0 mm C_STARVED (20, 10) leaving only 45° open
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(18.0, 10.5),
+            end: Point::mm(19.5, 12.0),
+            width: Nm::from_mm(0.3),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(18.0, 9.5),
+            end: Point::mm(19.5, 8.0),
+            width: Nm::from_mm(0.3),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(20.5, 8.0),
+            end: Point::mm(22.0, 9.5),
+            width: Nm::from_mm(0.3),
+        },
+    ];
+
+    let ctx = PourContext::new(&board).expect("PourContext::new");
+    let state = ctx
+        .fill_initial(&board, &tracks, &[])
+        .expect("fill_initial");
+    assert_eq!(
+        state.result.starved_thermals.len(),
+        2,
+        "both R_STARVED and C_STARVED must be reported starved before tie-stub recovery: {:?}",
+        state.result.starved_thermals
+    );
+
+    let added = recover_starved_thermal_tie_stubs(
+        &board,
+        &ctx,
+        &PourPipelineConfig::default(),
+        &state.result,
+        &mut tracks,
+        &[],
+    );
+    assert_eq!(added, 2, "expected tie stubs for both starved pads");
+
+    let drc = pcb_drc::check_drc(
+        &board,
+        &pcb_core::RoutingSolution {
+            tracks,
+            vias: Vec::new(),
+            zones: state.result.zones,
+        },
+    );
+    assert!(
+        drc.is_clean(),
+        "recovered board must pass pcb-drc cleanly: {:?}",
+        drc.violations
     );
 }

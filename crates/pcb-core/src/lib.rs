@@ -29,8 +29,9 @@ pub mod time;
 pub mod units;
 
 pub use board::{
-    Board, BoardBuilder, BoardValidationError, DesignRules, IslandRemoval, Keepout,
-    KeepoutRestrictions, Layer, LayerRole, LayerSet, Net, Pad, PadConnection, PadShape,
+    Board, BoardBuilder, BoardValidationError, CopperGraphic, CopperGraphicShape, DesignRules,
+    DrillShape, IslandRemoval, Keepout, KeepoutRestrictions, Layer, LayerRole, LayerSet, Net, Pad,
+    PadConnection, PadIdentity, PadMaskSides, PadProperty, PadShape, ViaInPadPolicy, ViaProtection,
     ZoneOutline,
 };
 pub use color::{
@@ -54,6 +55,6 @@ pub use seed::{
 };
 pub use solution::{
     DebugLayer, DebugOverlay, DebugPrimitive, FilledPolygon, FilledZone, FilledZoneKind,
-    PhaseTiming, RouteOutput, RouteStats, RoutingSolution, Track, Via,
+    PhaseTiming, RouteOutput, RouteStats, RoutingSolution, Track, Via, ViaKind,
 };
 pub use units::Nm;

@@ -12,19 +12,20 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 
 use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
-use pcb_core::{Board, NetId, Point, Rect, Track, UnionFind, Via};
+use pcb_core::{Board, CopperGraphicShape, NetId, Point, Rect, Track, UnionFind, Via};
 
 use crate::config::PourPipelineConfig;
 use crate::connectivity::{NetComponentAnalysis, NetIslandRef, analyze_net_components};
 use crate::filler::PourContext;
 use crate::geom::{
-    CIRCLE_SIDES, IntBbox, circumscribed_circle, circumscribed_pad_halo, circumscribed_radius,
-    circumscribed_track_halo, circumscribed_via_halo, difference_shapes, difference_with_contours,
+    CIRCLE_SIDES, IntBbox, board_substrate_inset_by, ceil_half_i64, circumscribed_capsule,
+    circumscribed_circle, circumscribed_pad_drill_halo, circumscribed_radius,
+    circumscribed_track_halo, difference_shapes, difference_with_contours,
     filled_polygon_to_int_shape, intersect_shapes, max_margin_interior_point,
-    offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
+    offset_shapes_outward_conservative, polygon_to_ccw_contour, push_pad_halo, rect_to_ccw_contour,
     union_all_shapes,
 };
-use crate::legality::{DynamicCopperIndex, StaticLegalityIndex};
+use crate::legality::{DynamicCopperIndex, LEGAL_SAFETY_EPS_NM, StaticLegalityIndex};
 use crate::{PourError, PourResult};
 
 /// Outcome of running Phase A + Phase B stitching on a single poured net.
@@ -36,8 +37,8 @@ pub(crate) struct StitchOutcome {
     pub(crate) rescued_islands: usize,
 }
 
-/// Construct a full-stackup **Through-Via** for `net_id` at `position` using the board's
-/// **Routing Target** via dimensions (`board.rules.via_diameter`, `board.rules.via_drill`).
+/// Construct a full-stackup **Through-Via** for `net_id` at `position` using the net's
+/// effective **Routing Target** via dimensions (`effective_via_diameter`, `effective_via_drill`).
 ///
 /// Returns `None` on 1-layer (or empty-stackup) boards where `start_layer == end_layer`.
 pub(crate) fn make_through_via(board: &Board, net_id: NetId, position: Point) -> Option<Via> {
@@ -46,14 +47,14 @@ pub(crate) fn make_through_via(board: &Board, net_id: NetId, position: Point) ->
     if start_layer == end_layer {
         return None;
     }
-    Some(Via {
-        net: net_id,
+    Some(Via::standard(
+        net_id,
         position,
-        diameter: board.rules.via_diameter,
-        drill: board.rules.via_drill,
+        board.effective_via_diameter(net_id),
+        board.effective_via_drill(net_id),
         start_layer,
         end_layer,
-    })
+    ))
 }
 
 /// Compute the conservative exact-integer polygon of DRC-legal center points for a full-stackup
@@ -78,7 +79,29 @@ pub(crate) fn legal_via_region_for_area(
         return Ok(Vec::new());
     }
 
-    let mut region = intersect_shapes(candidate_area, via_substrate);
+    let eff_via_d = board.effective_via_diameter(net_id);
+    let eff_via_drill = board.effective_via_drill(net_id);
+    let copper_d = eff_via_d.max(eff_via_drill).0;
+    let board_copper_d = board.rules.via_diameter.max(board.rules.via_drill).0;
+    let via_r = ceil_half_i64(copper_d);
+    let drill_r = ceil_half_i64(eff_via_drill.0);
+
+    let net_via_substrate;
+    let effective_via_substrate = if copper_d != board_copper_d {
+        let edge_margin = board
+            .rules
+            .edge_clearance
+            .0
+            .max(0)
+            .saturating_add(via_r)
+            .saturating_add(LEGAL_SAFETY_EPS_NM.ceil() as i64);
+        net_via_substrate = board_substrate_inset_by(board, edge_margin)?;
+        &net_via_substrate
+    } else {
+        via_substrate
+    };
+
+    let mut region = intersect_shapes(candidate_area, effective_via_substrate);
     if region.is_empty() {
         return Ok(region);
     }
@@ -87,9 +110,8 @@ pub(crate) fn legal_via_region_for_area(
         return Ok(Vec::new());
     };
 
-    let copper_d = board.rules.via_diameter.max(board.rules.via_drill).0;
-    let via_r = (copper_d + 1) / 2;
-    let drill_r = (board.rules.via_drill.0 + 1) / 2;
+    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0);
+    let min_hole_to_hole = board.rules.effective_min_hole_to_hole().0.max(0);
     let net_clearances = legality.net_clearances();
 
     // 1. Subtract intersecting via Keepouts expanded outward by via_r.
@@ -147,10 +169,16 @@ pub(crate) fn legal_via_region_for_area(
         if track.net == net_id {
             return;
         }
-        let req = net_clearances
+        let cu_req = net_clearances
             .effective_clearance(Some(net_id), Some(track.net))
             .0
             .saturating_add(via_r);
+        let hole_req = if min_hole_clr > 0 {
+            min_hole_clr.saturating_add(drill_r)
+        } else {
+            0
+        };
+        let req = cu_req.max(hole_req);
         let cull_r = track
             .width
             .0
@@ -167,6 +195,53 @@ pub(crate) fn legal_via_region_for_area(
         }
     });
 
+    // Fixed netless Copper Graphics (any layer, since stitching vias are Through-Vias).
+    let mut cg_poly_halos: Vec<IntShapes<i64>> = Vec::new();
+    let mut cg_offset_err: Option<PourError> = None;
+    if !legality.cg_tree().is_empty() {
+        let clr = legality
+            .net_clearances()
+            .effective_clearance(Some(net_id), None)
+            .0;
+        let cu_req = clr.saturating_add(via_r);
+        let hole_req = if min_hole_clr > 0 {
+            min_hole_clr.saturating_add(drill_r)
+        } else {
+            0
+        };
+        let req = cu_req.max(hole_req);
+        let cg_query_bb = area_bb.expand(circumscribed_radius(req, CIRCLE_SIDES).saturating_add(2));
+        let cg_query = Rect::new(
+            Point::nm(cg_query_bb.min_x, cg_query_bb.min_y),
+            Point::nm(cg_query_bb.max_x, cg_query_bb.max_y),
+        );
+        legality.cg_tree().query(cg_query, |cgi| {
+            if cg_offset_err.is_some() {
+                return;
+            }
+            let cg = &board.copper_graphics[cgi as usize];
+            match &cg.shape {
+                CopperGraphicShape::Segment { start, end, width } => {
+                    let r = ceil_half_i64(width.0.max(0)).saturating_add(req);
+                    obstacles.push(circumscribed_capsule(*start, *end, r));
+                }
+                CopperGraphicShape::Polygon(poly) => {
+                    if let Some(contour) = polygon_to_ccw_contour(poly) {
+                        let shapes = vec![vec![contour]];
+                        match offset_shapes_outward_conservative(&shapes, req) {
+                            Ok(halo) if !halo.is_empty() => cg_poly_halos.push(halo),
+                            Ok(_) => {}
+                            Err(err) => cg_offset_err = Some(err),
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if let Some(err) = cg_offset_err {
+        return Err(err);
+    }
+
     let via_query_expand = circumscribed_radius(
         dynamic
             .max_via_copper_r()
@@ -182,9 +257,12 @@ pub(crate) fn legal_via_region_for_area(
     );
     dynamic.query_vias(via_query, |vi| {
         let via = &vias[vi as usize];
+        let other_drill_r = (via.drill.0 + 1) / 2;
+        let min_h2h = drill_r
+            .saturating_add(other_drill_r)
+            .saturating_add(min_hole_to_hole);
         if via.net == net_id {
-            let min_drill = drill_r.saturating_add((via.drill.0 + 1) / 2);
-            let cull_r = circumscribed_radius(min_drill, CIRCLE_SIDES).saturating_add(1);
+            let cull_r = circumscribed_radius(min_h2h, CIRCLE_SIDES).saturating_add(1);
             let v_bb = IntBbox {
                 min_x: via.position.x.0,
                 min_y: via.position.y.0,
@@ -192,19 +270,26 @@ pub(crate) fn legal_via_region_for_area(
                 max_y: via.position.y.0,
             };
             if v_bb.expand(cull_r).intersects(area_bb) {
-                obstacles.push(circumscribed_circle(via.position, min_drill));
+                obstacles.push(circumscribed_circle(via.position, min_h2h));
             }
         } else {
-            let req = net_clearances
-                .effective_clearance(Some(net_id), Some(via.net))
-                .0
+            let other_r = (via.diameter.max(via.drill).0 + 1) / 2;
+            let cu_r = other_r
+                .saturating_add(
+                    net_clearances
+                        .effective_clearance(Some(net_id), Some(via.net))
+                        .0,
+                )
                 .saturating_add(via_r);
-            let cull_r = via
-                .diameter
-                .max(via.drill)
-                .0
-                .saturating_add(circumscribed_radius(req, CIRCLE_SIDES))
-                .saturating_add(2);
+            let hole_r = if min_hole_clr > 0 {
+                (drill_r.saturating_add(other_r))
+                    .max(via_r.saturating_add(other_drill_r))
+                    .saturating_add(min_hole_clr)
+            } else {
+                0
+            };
+            let total_r = cu_r.max(hole_r).max(min_h2h);
+            let cull_r = circumscribed_radius(total_r, CIRCLE_SIDES).saturating_add(2);
             let v_bb = IntBbox {
                 min_x: via.position.x.0,
                 min_y: via.position.y.0,
@@ -212,7 +297,7 @@ pub(crate) fn legal_via_region_for_area(
                 max_y: via.position.y.0,
             };
             if v_bb.expand(cull_r).intersects(area_bb) {
-                obstacles.push(circumscribed_via_halo(via, req));
+                obstacles.push(circumscribed_circle(via.position, total_r));
             }
         }
     });
@@ -231,30 +316,65 @@ pub(crate) fn legal_via_region_for_area(
         Point::nm(pad_query_bb.min_x, pad_query_bb.min_y),
         Point::nm(pad_query_bb.max_x, pad_query_bb.max_y),
     );
+    let mut pad_offset_err: Option<PourError> = None;
     legality.pad_tree().query(pad_query, |pi| {
+        if pad_offset_err.is_some() {
+            return;
+        }
         let pad = &board.pads[pi as usize];
         if pad.net == Some(net_id) {
             if let Some(drill) = pad.drill {
-                let min_drill = drill_r.saturating_add((drill.0 + 1) / 2);
-                obstacles.push(circumscribed_circle(pad.position, min_drill));
-            } else if !board.rules.allow_via_in_pad {
-                obstacles.push(circumscribed_pad_halo(pad, via_r));
+                let extra = drill_r.saturating_add(min_hole_to_hole);
+                obstacles.push(circumscribed_pad_drill_halo(pad, drill, extra));
+            } else if !board.allows_via_in_pad(
+                pad,
+                legality.is_exposed_thermal_pad(pi as usize),
+                None,
+            ) && let Err(err) =
+                push_pad_halo(pad, via_r, &mut obstacles, &mut cg_poly_halos)
+            {
+                pad_offset_err = Some(err);
             }
         } else {
-            let req = net_clearances
-                .effective_clearance(Some(net_id), pad.net)
-                .0
-                .saturating_add(via_r);
-            obstacles.push(circumscribed_pad_halo(pad, req));
+            let clr = board.effective_pad_clearance(pad, Some(net_id)).0;
+            let cu_req = clr.saturating_add(via_r);
+            let hole_pad_req = if min_hole_clr > 0 {
+                min_hole_clr.saturating_add(drill_r)
+            } else {
+                0
+            };
+            let req = cu_req.max(hole_pad_req);
+            if let Err(err) = push_pad_halo(pad, req, &mut obstacles, &mut cg_poly_halos) {
+                pad_offset_err = Some(err);
+                return;
+            }
             if let Some(drill) = pad.drill {
-                let r = ((drill.0 + 1) / 2).saturating_add(req);
-                obstacles.push(circumscribed_circle(pad.position, r));
+                let mut drill_clr = clr.max(min_hole_clr);
+                if pad.is_npth_oval_slot() {
+                    drill_clr = drill_clr.max(board.rules.edge_clearance.0);
+                }
+                let r_cu_drill = drill_clr.saturating_add(via_r);
+                let r_h2h = drill_r.saturating_add(min_hole_to_hole);
+                obstacles.push(circumscribed_pad_drill_halo(
+                    pad,
+                    drill,
+                    r_cu_drill.max(r_h2h),
+                ));
             }
         }
     });
+    if let Some(err) = pad_offset_err {
+        return Err(err);
+    }
 
     if !obstacles.is_empty() {
         region = difference_with_contours(&region, &obstacles);
+    }
+    for halo in &cg_poly_halos {
+        if region.is_empty() {
+            break;
+        }
+        region = difference_shapes(&region, halo);
     }
 
     Ok(region)
@@ -545,7 +665,12 @@ fn run_phase_a_spanning_forest(session: &mut StitchSession<'_>) -> Result<(), Po
 
 /// Phase B: Rescue & multi-stitch large padless Dead Copper islands in a fixpoint loop.
 fn run_phase_b_rescue_fixpoint(session: &mut StitchSession<'_>) -> Result<(), PourError> {
-    let drill_overlap_r = session.board.rules.via_drill.0.max(1);
+    let drill_overlap_r = session
+        .board
+        .effective_via_drill(session.net_id)
+        .0
+        .saturating_add(session.board.rules.effective_min_hole_to_hole().0.max(0))
+        .max(1);
     let mut dead_indices: Vec<usize> = (0..session.islands.len())
         .filter(|&i| {
             let r = session.comp_uf.find(session.analysis.island_comp[i]);
@@ -653,25 +778,102 @@ fn run_phase_b_rescue_fixpoint(session: &mut StitchSession<'_>) -> Result<(), Po
     Ok(())
 }
 
-/// Run Phase A (minimum-via spanning forest unifying pad-bearing components) and Phase B
-/// (rescue and multi-stitch padless **Dead Copper** islands `>= min_rescue_island_area_nm2`
-/// at `island_stitch_spacing_nm` min spacing with 1-via fallback) for `net_id`.
-pub(crate) fn stitch_net_pours(
-    board: &Board,
-    net_id: NetId,
-    pour: &PourResult,
-    ctx: &PourContext,
-    tracks: &[Track],
-    vias: &mut Vec<Via>,
-    config: &PourPipelineConfig,
-) -> Result<StitchOutcome, PourError> {
-    if board.layers.len() < 2 {
-        return Ok(StitchOutcome::default());
+/// Phase C: Stitch pre-union single-pad isolated thermal-relief islands on layers enforcing
+/// `min_resolved_spokes > 0`.
+///
+/// In KiCad 10 (`DRC_TEST_PROVIDER_ZONE_CONNECTIONS`), a pour island on layer `L` that touches
+/// only a single same-net pad (and zero other pads, vias, or tracks on `L`) triggers
+/// `starved_thermal` (`N spokes connected to isolated island`) even when the pad is connected to
+/// the net on another layer. Placing one **Stitching Via** inside the island into an opposite-layer
+/// live pour ties the island to the main net on `L`.
+fn run_phase_c_single_pad_island_stitch(
+    session: &mut StitchSession<'_>,
+    isolated_thermal_islands: &[crate::IsolatedThermalIsland],
+) -> Result<(), PourError> {
+    let eps = pcb_core::Nm(crate::connectivity::CONTACT_EPS_NM.ceil() as i64);
+    for isl in isolated_thermal_islands {
+        if isl.net != session.net_id {
+            continue;
+        }
+        let layer_iso = isl.layer;
+        let poly = &isl.polygon;
+        let Some(bb_iso) = poly.bbox() else {
+            continue;
+        };
+        // Skip islands that Phase A or Phase B already stitched in this session.
+        let indexed_iso = pcb_core::spatial::IndexedFilledPolygon::new(poly);
+        let already_stitched = session.vias.iter().any(|v| {
+            let vbb = crate::connectivity::via_connectivity_bbox(v, eps);
+            v.net == session.net_id
+                && v.spans_layer(layer_iso)
+                && vbb.intersects(bb_iso)
+                && crate::connectivity::via_touches_zone_poly(v, vbb, layer_iso, &indexed_iso)
+        });
+        if already_stitched {
+            continue;
+        }
+        let Some(sh_iso_single) = filled_polygon_to_int_shape(poly) else {
+            continue;
+        };
+        let sh_iso: IntShapes<i64> = vec![sh_iso_single];
+
+        let mut live_overlaps: Vec<IntShapes<i64>> = Vec::new();
+        for (j, other) in session.islands.iter().enumerate() {
+            if other.layer == layer_iso {
+                continue;
+            }
+            let rj = session.comp_uf.find(session.analysis.island_comp[j]);
+            if !session.comp_is_live[rj] {
+                continue;
+            }
+            let (Some(sh_live), Some(bb_live)) =
+                (&session.island_shapes[j], session.island_bboxes[j])
+            else {
+                continue;
+            };
+            if !bb_iso.intersects(bb_live) {
+                continue;
+            }
+            let ov = intersect_shapes(&sh_iso, sh_live);
+            if !ov.is_empty() {
+                live_overlaps.push(ov);
+            }
+        }
+        if live_overlaps.is_empty() {
+            continue;
+        }
+
+        let live_opposite = union_all_shapes(&live_overlaps);
+        if live_opposite.is_empty() {
+            continue;
+        }
+
+        let candidate_region = legal_via_region_for_area(
+            session.board,
+            session.net_id,
+            &live_opposite,
+            &session.ctx.via_substrate,
+            &session.ctx.legality,
+            &session.dynamic,
+            session.tracks,
+            session.vias,
+        )?;
+        if let Some((pt, _margin)) = max_margin_interior_point(&candidate_region) {
+            let _ = session.place_stitch_via(pt);
+        }
     }
 
-    // Collect all unique copper islands of `net_id`: all polygons in `pour.zones` plus
-    // pruned polygons in `pour.dead_copper` (retained dead islands are already in `pour.zones`).
-    let mut islands: Vec<NetIslandRef<'_>> = Vec::new();
+    Ok(())
+}
+
+/// Collect unique copper islands for `net_id` from `pour.zones` (and optionally pruned
+/// `pour.dead_copper` islands).
+fn collect_net_islands<'a>(
+    pour: &'a PourResult,
+    net_id: NetId,
+    include_pruned_dead: bool,
+) -> Vec<NetIslandRef<'a>> {
+    let mut islands = Vec::new();
     for zone in &pour.zones {
         if zone.net != net_id {
             continue;
@@ -686,16 +888,125 @@ pub(crate) fn stitch_net_pours(
             }
         }
     }
-    for dc in &pour.dead_copper {
-        if dc.net == net_id && dc.pruned && dc.polygon.is_valid() {
-            islands.push(NetIslandRef {
-                layer: dc.layer,
-                polygon: &dc.polygon,
-                area_nm2: dc.area_nm2,
-            });
+    if include_pruned_dead {
+        for dc in &pour.dead_copper {
+            if dc.net == net_id && dc.pruned && dc.polygon.is_valid() {
+                islands.push(NetIslandRef {
+                    layer: dc.layer,
+                    polygon: &dc.polygon,
+                    area_nm2: dc.area_nm2,
+                });
+            }
         }
     }
+    islands
+}
 
+/// Build a [`StitchSession`] over `islands` and invoke `f`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared session setup across Phase A/B/C and standalone Phase C stitching"
+)]
+fn run_with_stitch_session<F>(
+    board: &Board,
+    net_id: NetId,
+    ctx: &PourContext,
+    tracks: &[Track],
+    vias: &mut Vec<Via>,
+    config: &PourPipelineConfig,
+    islands: &[NetIslandRef<'_>],
+    analysis: &NetComponentAnalysis,
+    f: F,
+) -> Result<StitchOutcome, PourError>
+where
+    F: FnOnce(&mut StitchSession<'_>) -> Result<(), PourError>,
+{
+    let island_shapes: Vec<Option<IntShapes<i64>>> = islands
+        .iter()
+        .map(|isl| filled_polygon_to_int_shape(isl.polygon).map(|s| vec![s]))
+        .collect();
+    let island_bboxes: Vec<Option<pcb_core::Rect>> =
+        islands.iter().map(|isl| isl.polygon.bbox()).collect();
+    let comp_uf = UnionFind::new(analysis.component_count);
+    let comp_is_live: Vec<bool> = analysis.comp_has_pad.clone();
+    let dynamic = DynamicCopperIndex::new(board, tracks, vias);
+
+    let mut session = StitchSession {
+        board,
+        net_id,
+        ctx,
+        tracks,
+        config,
+        islands,
+        analysis,
+        island_shapes: &island_shapes,
+        island_bboxes: &island_bboxes,
+        vias,
+        dynamic,
+        comp_uf,
+        comp_is_live,
+        outcome: StitchOutcome::default(),
+    };
+    f(&mut session)?;
+    Ok(session.outcome)
+}
+
+/// Standalone Phase C stitching pass for isolated single-pad thermal islands of `net_id`,
+/// used by `recover_starved_thermals` without re-running Phase B multi-stitching.
+pub(crate) fn stitch_isolated_thermal_islands(
+    board: &Board,
+    net_id: NetId,
+    pour: &PourResult,
+    ctx: &PourContext,
+    tracks: &[Track],
+    vias: &mut Vec<Via>,
+    config: &PourPipelineConfig,
+) -> Result<usize, PourError> {
+    if board.layers.len() < 2
+        || !pour
+            .isolated_thermal_islands
+            .iter()
+            .any(|isl| isl.net == net_id)
+    {
+        return Ok(0);
+    }
+    let islands = collect_net_islands(pour, net_id, false);
+    if islands.len() < 2 {
+        return Ok(0);
+    }
+    let analysis = analyze_net_components(board, net_id, tracks, vias, &islands);
+    let outcome = run_with_stitch_session(
+        board,
+        net_id,
+        ctx,
+        tracks,
+        vias,
+        config,
+        &islands,
+        &analysis,
+        |session| run_phase_c_single_pad_island_stitch(session, &pour.isolated_thermal_islands),
+    )?;
+    Ok(outcome.placed_vias)
+}
+
+/// Run Phase A (minimum-via spanning forest unifying pad-bearing components), Phase B
+/// (rescue and multi-stitch padless **Dead Copper** islands `>= min_rescue_island_area_nm2`
+/// at `island_stitch_spacing_nm` min spacing with 1-via fallback), and Phase C (stitch
+/// single-pad isolated thermal islands when `min_resolved_spokes > 0`) for `net_id`.
+pub(crate) fn stitch_net_pours(
+    board: &Board,
+    net_id: NetId,
+    pour: &PourResult,
+    ctx: &PourContext,
+    tracks: &[Track],
+    vias: &mut Vec<Via>,
+    config: &PourPipelineConfig,
+) -> Result<StitchOutcome, PourError> {
+    if board.layers.len() < 2 {
+        return Ok(StitchOutcome::default());
+    }
+
+    let islands = collect_net_islands(pour, net_id, true);
     if islands.len() < 2 {
         return Ok(StitchOutcome::default());
     }
@@ -708,46 +1019,35 @@ pub(crate) fn stitch_net_pours(
         .filter(|&(i, _)| !analysis.comp_has_pad[analysis.island_comp[i]])
         .any(|(_, isl)| isl.area_nm2 >= config.min_rescue_island_area_nm2);
 
-    if !has_multi_pad_comps && !has_large_dead_islands {
+    let has_isolated_thermal_islands = pour
+        .isolated_thermal_islands
+        .iter()
+        .any(|isl| isl.net == net_id);
+
+    if !has_multi_pad_comps && !has_large_dead_islands && !has_isolated_thermal_islands {
         return Ok(StitchOutcome::default());
     }
 
-    // Precompute island `IntShapes` and bounding boxes.
-    let island_shapes: Vec<Option<IntShapes<i64>>> = islands
-        .iter()
-        .map(|isl| filled_polygon_to_int_shape(isl.polygon).map(|s| vec![s]))
-        .collect();
-    let island_bboxes: Vec<Option<pcb_core::Rect>> =
-        islands.iter().map(|isl| isl.polygon.bbox()).collect();
-
-    let comp_uf = UnionFind::new(analysis.component_count);
-    let comp_is_live: Vec<bool> = analysis.comp_has_pad.clone();
-    let dynamic = DynamicCopperIndex::new(board, tracks, vias);
-
-    let mut session = StitchSession {
+    run_with_stitch_session(
         board,
         net_id,
         ctx,
         tracks,
-        config,
-        islands: &islands,
-        analysis: &analysis,
-        island_shapes: &island_shapes,
-        island_bboxes: &island_bboxes,
         vias,
-        dynamic,
-        comp_uf,
-        comp_is_live,
-        outcome: StitchOutcome::default(),
-    };
-
-    if has_multi_pad_comps {
-        run_phase_a_spanning_forest(&mut session)?;
-    }
-
-    run_phase_b_rescue_fixpoint(&mut session)?;
-
-    Ok(session.outcome)
+        config,
+        &islands,
+        &analysis,
+        |session| {
+            if has_multi_pad_comps {
+                run_phase_a_spanning_forest(session)?;
+            }
+            run_phase_b_rescue_fixpoint(session)?;
+            if has_isolated_thermal_islands {
+                run_phase_c_single_pad_island_stitch(session, &pour.isolated_thermal_islands)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]

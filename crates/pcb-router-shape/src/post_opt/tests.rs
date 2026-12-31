@@ -19,7 +19,7 @@ fn test_rules() -> DesignRules {
         via_diameter: Nm::from_um(600),
         via_drill: Nm::from_um(300),
         edge_clearance: Nm::from_um(500),
-        allow_via_in_pad: false,
+        via_in_pad: pcb_core::ViaInPadPolicy::Disallow,
         ..Default::default()
     }
 }
@@ -920,6 +920,11 @@ fn canonicalize_solution_normalizes_newly_routed_and_preserves_verbatim() {
             drill: Nm::from_um(300),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: n1,
@@ -928,6 +933,11 @@ fn canonicalize_solution_normalizes_newly_routed_and_preserves_verbatim() {
             drill: Nm::from_um(300),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
 

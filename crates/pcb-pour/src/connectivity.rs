@@ -17,7 +17,9 @@ use pcb_core::{
     Track, Via,
 };
 
-use crate::{DeadCopperIsland, PourResult, par_filter_map, par_map};
+use crate::{
+    DeadCopperIsland, IsolatedThermalIsland, PourResult, StarvedThermalPad, par_filter_map, par_map,
+};
 
 /// A candidate filled zone group before dead-copper pruning.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +29,8 @@ pub(crate) struct CandidateZone {
     pub(crate) clearance: Option<Nm>,
     pub(crate) island_removal: IslandRemoval,
     pub(crate) polygons: Vec<FilledPolygon>,
+    pub(crate) starved_thermals: Vec<StarvedThermalPad>,
+    pub(crate) isolated_thermal_islands: Vec<IsolatedThermalIsland>,
 }
 
 /// Partition `candidates_by_layer` into live **Filled Copper Zones** and **Dead Copper** islands
@@ -190,7 +194,11 @@ pub(crate) fn extract_and_prune_dead_copper<S: AsRef<[CandidateZone]>>(
     drop(flat_polys);
 
     let mut zones = Vec::with_capacity(candidates.len());
+    let mut starved_thermals = Vec::new();
+    let mut isolated_thermal_islands = Vec::new();
     for (ci, &cand) in candidates.iter().enumerate() {
+        starved_thermals.extend(cand.starved_thermals.iter().cloned());
+        isolated_thermal_islands.extend(cand.isolated_thermal_islands.iter().cloned());
         let polygons: Vec<FilledPolygon> = cand
             .polygons
             .iter()
@@ -209,7 +217,12 @@ pub(crate) fn extract_and_prune_dead_copper<S: AsRef<[CandidateZone]>>(
         }
     }
 
-    PourResult { zones, dead_copper }
+    PourResult {
+        zones,
+        dead_copper,
+        starved_thermals,
+        isolated_thermal_islands,
+    }
 }
 
 /// Reference to a single copper island (live poured polygon or pruned **Dead Copper** island)
@@ -337,13 +350,20 @@ mod tests {
         Pad {
             id: PadId(id),
             name: format!("U1.{id}"),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::new(Nm(x), Nm(y)),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle { diameter: Nm(size) },
             rotation_mdeg: 0,
-            drill: drill.map(Nm),
+            drill: drill.map(Nm).map(pcb_core::DrillShape::Circle),
             layers,
             net: Some(net),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }
     }
 
@@ -366,14 +386,14 @@ mod tests {
     }
 
     fn mk_via(x: i64, y: i64, diameter: i64, start: LayerId, end: LayerId, net: NetId) -> Via {
-        Via {
-            position: Point::new(Nm(x), Nm(y)),
-            diameter: Nm(diameter),
-            drill: Nm(diameter / 2),
-            start_layer: start,
-            end_layer: end,
+        Via::standard(
             net,
-        }
+            Point::new(Nm(x), Nm(y)),
+            Nm(diameter),
+            Nm(diameter / 2),
+            start,
+            end,
+        )
     }
 
     fn mk_square(x0: i64, y0: i64, x1: i64, y1: i64) -> FilledPolygon {
@@ -538,6 +558,8 @@ mod tests {
                 clearance: None,
                 island_removal: IslandRemoval::MinArea(exact_area),
                 polygons: vec![isl4.clone()],
+                starved_thermals: Vec::new(),
+                isolated_thermal_islands: Vec::new(),
             }]],
         );
         assert_eq!(res.dead_copper.len(), 1);

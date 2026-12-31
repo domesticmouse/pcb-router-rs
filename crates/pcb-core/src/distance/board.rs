@@ -1,9 +1,14 @@
 use std::ops::ControlFlow;
 
-use crate::board::Board;
+use crate::board::{Board, Pad};
 use crate::geom::{Point, Polygon, Rect, Segment};
 use crate::spatial::{IndexedFilledPolygon, IndexedPolygon};
 use crate::units::Nm;
+
+use super::pad::{
+    point_to_pad_drill_signed_margin_closest_nm, point_to_pad_drill_signed_margin_nm,
+    segment_to_pad_drill_closest_nm, segment_to_pad_drill_distance_nm,
+};
 
 use super::polygon::{
     IndexedPolygonLike, expand_rect_by_nm, inset_rect_strict_nm,
@@ -103,6 +108,14 @@ pub fn point_to_board_margin_nm(p: Point, board: &Board) -> f64 {
             margin = signed;
         }
     }
+    for pad in &board.pads {
+        if pad.is_npth_oval_slot()
+            && let Some(signed) = point_to_pad_drill_signed_margin_nm(p, pad)
+            && signed < margin
+        {
+            margin = signed;
+        }
+    }
     margin
 }
 
@@ -139,18 +152,27 @@ pub fn point_to_board_margin_closest_nm(p: Point, board: &Board) -> SignedMargin
             };
         }
     }
+    for pad in &board.pads {
+        if pad.is_npth_oval_slot()
+            && let Some(cand) = point_to_pad_drill_signed_margin_closest_nm(p, pad)
+            && cand.margin_nm < best.margin_nm
+        {
+            best = cand;
+        }
+    }
     best
 }
 
 /// Signed margin in nanometers from segment `seg` to `board`'s substrate
-/// (`outline_polygon` or `outline`, plus all `cutouts`).
+/// (`outline_polygon` or `outline`, plus all `cutouts` and NPTH oval slots).
 ///
 /// Contract:
 /// - `> 0.0` when the entire segment lies strictly inside the board substrate,
 /// - `== 0.0` when touching or crossing an outline/cutout boundary with both endpoints inside,
 /// - `< 0.0` when at least one endpoint lies outside the outline or inside a cutout.
 pub fn segment_to_board_margin_nm(seg: Segment, board: &Board) -> f64 {
-    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+    let has_npth_slots = board.pads.iter().any(Pad::is_npth_oval_slot);
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() && !has_npth_slots {
         return segment_to_outline_margin_nm(seg, board.outline);
     }
 
@@ -165,6 +187,16 @@ pub fn segment_to_board_margin_nm(seg: Segment, board: &Board) -> f64 {
             }
         }
     }
+    if has_npth_slots && margin > 0.0 {
+        for pad in &board.pads {
+            if pad.is_npth_oval_slot()
+                && let Some(d) = segment_to_pad_drill_distance_nm(seg, pad)
+                && d < margin
+            {
+                margin = d;
+            }
+        }
+    }
     margin
 }
 
@@ -172,7 +204,8 @@ pub fn segment_to_board_margin_nm(seg: Segment, board: &Board) -> f64 {
 ///
 /// Preserves the exact same sign contract as [`segment_to_board_margin_nm`].
 pub fn segment_to_board_margin_closest_nm(seg: Segment, board: &Board) -> SignedMargin {
-    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+    let has_npth_slots = board.pads.iter().any(Pad::is_npth_oval_slot);
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() && !has_npth_slots {
         return segment_to_outline_margin_closest_nm(seg, board.outline);
     }
 
@@ -192,11 +225,25 @@ pub fn segment_to_board_margin_closest_nm(seg: Segment, board: &Board) -> Signed
             }
         }
     }
+    if has_npth_slots && best.margin_nm > 0.0 {
+        for pad in &board.pads {
+            if pad.is_npth_oval_slot()
+                && let Some(cp) = segment_to_pad_drill_closest_nm(seg, pad)
+                && cp.distance_nm < best.margin_nm
+            {
+                best = SignedMargin {
+                    margin_nm: cp.distance_nm,
+                    feature_point: cp.point_a,
+                    boundary_point: cp.point_b,
+                };
+            }
+        }
+    }
     best
 }
 
 /// Jordan-complete signed margin in nanometers from filled polygon `poly` to `board`'s
-/// substrate (`outline_polygon` or `outline`, plus all `cutouts`).
+/// substrate (`outline_polygon` or `outline`, plus all `cutouts` and NPTH oval slots).
 ///
 /// Contract:
 /// - `> 0.0` when the entire polygon lies strictly inside the board substrate and outside all cutouts,
@@ -206,7 +253,8 @@ pub fn polygon_to_board_margin_nm(poly: &Polygon, board: &Board) -> f64 {
     if poly.vertices.is_empty() {
         return f64::INFINITY;
     }
-    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+    let has_npth_slots = board.pads.iter().any(Pad::is_npth_oval_slot);
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() && !has_npth_slots {
         let mut margin = f64::INFINITY;
         for &v in &poly.vertices {
             let m = point_to_outline_margin_nm(v, board.outline);
@@ -225,14 +273,21 @@ pub fn polygon_to_board_margin_nm(poly: &Polygon, board: &Board) -> f64 {
         }
     }
 
-    // Jordan-complete check: a pour enclosing a cutout has all vertices outside the cutout
-    // yet covers the cutout boundary.
+    // Jordan-complete check: a pour enclosing a cutout or NPTH oval slot has all vertices
+    // outside yet covers the boundary.
     if margin > 0.0 {
         for cutout in &board.cutouts {
             if let Some(&cv) = cutout.vertices.first()
                 && poly.contains_point(cv)
             {
                 return 0.0;
+            }
+        }
+        if has_npth_slots {
+            for pad in &board.pads {
+                if pad.is_npth_oval_slot() && poly.contains_point(pad.position) {
+                    return 0.0;
+                }
             }
         }
     }
@@ -264,6 +319,32 @@ pub fn polygon_to_board_margin_nm(poly: &Polygon, board: &Board) -> f64 {
             }
         }
     }
+    if has_npth_slots {
+        for pad in &board.pads {
+            if !pad.is_npth_oval_slot() {
+                continue;
+            }
+            let Some(slot_bb) = pad.drill_bbox() else {
+                continue;
+            };
+            if !expand_rect_by_nm(poly_bbox, margin).intersects(slot_bb) {
+                continue;
+            }
+            for pe in poly.edges() {
+                if !expand_rect_by_nm(pe.bbox(), margin).intersects(slot_bb) {
+                    continue;
+                }
+                if let Some(d) = segment_to_pad_drill_distance_nm(pe, pad)
+                    && d < margin
+                {
+                    margin = d;
+                    if margin == 0.0 {
+                        return 0.0;
+                    }
+                }
+            }
+        }
+    }
     margin
 }
 
@@ -279,7 +360,8 @@ pub fn polygon_to_board_margin_closest_nm(poly: &Polygon, board: &Board) -> Sign
             boundary_point: Point::default(),
         };
     }
-    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+    let has_npth_slots = board.pads.iter().any(Pad::is_npth_oval_slot);
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() && !has_npth_slots {
         let mut best = point_to_outline_margin_closest_nm(poly.vertices[0], board.outline);
         for &v in &poly.vertices[1..] {
             let cand = point_to_outline_margin_closest_nm(v, board.outline);
@@ -298,7 +380,7 @@ pub fn polygon_to_board_margin_closest_nm(poly: &Polygon, board: &Board) -> Sign
         }
     }
 
-    // Jordan-complete check: a pour enclosing a cutout covers the cutout boundary (`margin == 0.0`).
+    // Jordan-complete check: a pour enclosing a cutout or NPTH oval slot covers the boundary (`margin == 0.0`).
     if best.margin_nm > 0.0 {
         for cutout in &board.cutouts {
             if let Some(&cv) = cutout.vertices.first()
@@ -309,6 +391,17 @@ pub fn polygon_to_board_margin_closest_nm(poly: &Polygon, board: &Board) -> Sign
                     feature_point: cv,
                     boundary_point: cv,
                 };
+            }
+        }
+        if has_npth_slots {
+            for pad in &board.pads {
+                if pad.is_npth_oval_slot() && poly.contains_point(pad.position) {
+                    return SignedMargin {
+                        margin_nm: 0.0,
+                        feature_point: pad.position,
+                        boundary_point: pad.position,
+                    };
+                }
             }
         }
     }
@@ -332,6 +425,36 @@ pub fn polygon_to_board_margin_closest_nm(poly: &Polygon, board: &Board) -> Sign
                 }
                 let cp = segment_to_segment_closest_nm(pe, be);
                 if cp.distance_nm < best.margin_nm {
+                    best = SignedMargin {
+                        margin_nm: cp.distance_nm,
+                        feature_point: cp.point_a,
+                        boundary_point: cp.point_b,
+                    };
+                    if best.margin_nm == 0.0 {
+                        return best;
+                    }
+                }
+            }
+        }
+    }
+    if has_npth_slots {
+        for pad in &board.pads {
+            if !pad.is_npth_oval_slot() {
+                continue;
+            }
+            let Some(slot_bb) = pad.drill_bbox() else {
+                continue;
+            };
+            if !expand_rect_by_nm(poly_bbox, best.margin_nm).intersects(slot_bb) {
+                continue;
+            }
+            for pe in poly.edges() {
+                if !expand_rect_by_nm(pe.bbox(), best.margin_nm).intersects(slot_bb) {
+                    continue;
+                }
+                if let Some(cp) = segment_to_pad_drill_closest_nm(pe, pad)
+                    && cp.distance_nm < best.margin_nm
+                {
                     best = SignedMargin {
                         margin_nm: cp.distance_nm,
                         feature_point: cp.point_a,
@@ -390,6 +513,14 @@ pub fn point_to_indexed_board_margin_closest_nm(
             };
         }
     }
+    for pad in &board.pads {
+        if pad.is_npth_oval_slot()
+            && let Some(cand) = point_to_pad_drill_signed_margin_closest_nm(p, pad)
+            && cand.margin_nm < best.margin_nm
+        {
+            best = cand;
+        }
+    }
     best
 }
 
@@ -402,7 +533,8 @@ pub fn segment_to_indexed_board_margin_closest_nm(
     outline_indexed: Option<&IndexedPolygon<'_>>,
     cutouts_indexed: &[IndexedPolygon<'_>],
 ) -> SignedMargin {
-    if outline_indexed.is_none() && cutouts_indexed.is_empty() {
+    let has_npth_slots = board.pads.iter().any(Pad::is_npth_oval_slot);
+    if outline_indexed.is_none() && cutouts_indexed.is_empty() && !has_npth_slots {
         return segment_to_outline_margin_closest_nm(seg, board.outline);
     }
 
@@ -449,6 +581,20 @@ pub fn segment_to_indexed_board_margin_closest_nm(
             }
             ControlFlow::Continue(())
         });
+    }
+    if has_npth_slots && best.margin_nm > 0.0 {
+        for pad in &board.pads {
+            if pad.is_npth_oval_slot()
+                && let Some(cp) = segment_to_pad_drill_closest_nm(seg, pad)
+                && cp.distance_nm < best.margin_nm
+            {
+                best = SignedMargin {
+                    margin_nm: cp.distance_nm,
+                    feature_point: cp.point_a,
+                    boundary_point: cp.point_b,
+                };
+            }
+        }
     }
     best
 }
@@ -530,8 +676,9 @@ fn indexed_to_board_margin_closest_within_impl<P: IndexedPolygonLike>(
     ipoly.first_vertex()?;
     let poly_bbox = ipoly.bbox()?;
 
-    // Fast path: rectangular board with no cutouts.
-    if board.outline_polygon.is_none() && board.cutouts.is_empty() {
+    // Fast path: rectangular board with no cutouts and no NPTH oval slots.
+    let has_npth_slots = board.pads.iter().any(Pad::is_npth_oval_slot);
+    if board.outline_polygon.is_none() && board.cutouts.is_empty() && !has_npth_slots {
         let inner = board_inner_rect(board.outline, max_margin_nm);
         if let Some(inner_rect) = inner
             && (0..ipoly.ring_count()).all(|ri| {
@@ -592,21 +739,39 @@ fn indexed_to_board_margin_closest_within_impl<P: IndexedPolygonLike>(
             Some(oi) => oi.contains_point(v0),
             None => board.outline.contains_point(v0),
         };
-        let in_cutout = cutouts_indexed.iter().any(|ci| ci.contains_point(v0));
+        let in_cutout = cutouts_indexed.iter().any(|ci| ci.contains_point(v0))
+            || (has_npth_slots
+                && board.pads.iter().any(|pad| {
+                    pad.is_npth_oval_slot()
+                        && point_to_pad_drill_signed_margin_nm(v0, pad).is_some_and(|m| m <= 0.0)
+                }));
         if !in_outline || in_cutout {
             all_seeds_inside_substrate = false;
             break;
         }
     }
 
-    // Hole-aware Jordan check: a cutout sitting inside a hole of `ipoly` is NOT enclosed by copper.
-    let enclosed_cutout_pt = cutouts_indexed.iter().find_map(|ci| {
-        let &cv = ci.polygon().vertices.first()?;
-        if !poly_bbox.contains_point(cv) {
-            return None;
-        }
-        ipoly.contains_point(cv).then_some(cv)
-    });
+    // Hole-aware Jordan check: a cutout or NPTH oval slot sitting inside a hole of `ipoly` is NOT enclosed by copper.
+    let enclosed_cutout_pt = cutouts_indexed
+        .iter()
+        .find_map(|ci| {
+            let &cv = ci.polygon().vertices.first()?;
+            if !poly_bbox.contains_point(cv) {
+                return None;
+            }
+            ipoly.contains_point(cv).then_some(cv)
+        })
+        .or_else(|| {
+            if !has_npth_slots {
+                return None;
+            }
+            board.pads.iter().find_map(|pad| {
+                if !pad.is_npth_oval_slot() || !poly_bbox.contains_point(pad.position) {
+                    return None;
+                }
+                ipoly.contains_point(pad.position).then_some(pad.position)
+            })
+        });
 
     // If outer boundary is rectangular (`outline_indexed` is `None`), collect vertices near/outside it.
     let mut rect_cand_verts: Vec<(usize, usize)> = Vec::new();
@@ -716,6 +881,36 @@ fn indexed_to_board_margin_closest_within_impl<P: IndexedPolygonLike>(
     for ci in cutouts_indexed {
         collect_bpoly_hits(bpoly_idx, ci);
         bpoly_idx += 1;
+    }
+    if has_npth_slots {
+        for pad in &board.pads {
+            if !pad.is_npth_oval_slot() {
+                continue;
+            }
+            let Some(slot_bb) = pad.drill_bbox() else {
+                continue;
+            };
+            if !poly_exp.intersects(slot_bb) {
+                bpoly_idx += 1;
+                continue;
+            }
+            let slot_exp = expand_rect_by_nm(slot_bb, search_dist);
+            let _ = ipoly.query_ring_edges_while(slot_exp, |ring_idx, pe_idx, pe| {
+                if let Some(cp) = segment_to_pad_drill_closest_nm(pe, pad)
+                    && cp.distance_nm <= search_dist
+                {
+                    edge_hits.push(EdgeHit {
+                        bpoly_idx,
+                        ring_idx,
+                        pe_idx,
+                        be_idx: 0,
+                        cp,
+                    });
+                }
+                ControlFlow::Continue(())
+            });
+            bpoly_idx += 1;
+        }
     }
 
     // Fast exit: all ring seeds strictly inside substrate, no enclosed cutout, no near/crossing edges.

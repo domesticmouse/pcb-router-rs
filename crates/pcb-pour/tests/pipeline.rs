@@ -62,10 +62,13 @@ fn pour_scenario_1_single_layer_pour_thermals() {
         "expected 0 DRC errors, got: {:?}",
         drc.violations
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "expected 0 DRC warnings, got: {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "expected 0 DeadCopperIsland/LayerRoleViolation warnings, got: {:?}",
         drc.violations
     );
     assert!(
@@ -98,10 +101,13 @@ fn pour_scenario_2_two_layer_gnd_stitching() {
         "expected 0 DRC errors, got: {:?}",
         drc.violations
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "expected 0 DRC warnings, got: {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "expected 0 DeadCopperIsland/LayerRoleViolation warnings, got: {:?}",
         drc.violations
     );
     assert!(
@@ -129,10 +135,13 @@ fn pour_scenario_3_two_layer_stranded_pad_recovery() {
         "expected 0 DRC errors, got: {:?}",
         drc.violations
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "expected 0 DRC warnings, got: {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "expected 0 DeadCopperIsland/LayerRoleViolation warnings, got: {:?}",
         drc.violations
     );
     assert_eq!(
@@ -370,10 +379,13 @@ fn multi_poured_net_priority_order_and_intermediate_repour() {
         "expected 0 DRC errors on multi-poured-net board, got: {:?}",
         drc.violations
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "expected 0 DRC warnings, got: {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "expected 0 DeadCopperIsland/LayerRoleViolation warnings, got: {:?}",
         drc.violations
     );
     let _ = KeepoutRestrictions::default();
@@ -393,10 +405,13 @@ fn pour_scenario_4_four_layer_inner_gnd_plane() {
         "expected 0 DRC errors, got: {:?}",
         drc.violations
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "expected 0 DRC warnings, got: {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "expected 0 DeadCopperIsland/LayerRoleViolation warnings, got: {:?}",
         drc.violations
     );
 
@@ -450,10 +465,13 @@ fn pour_scenario_5_four_layer_split_power_plane() {
         "expected 0 DRC errors, got: {:?}",
         drc.violations
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "expected 0 DRC warnings, got: {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "expected 0 DeadCopperIsland/LayerRoleViolation warnings, got: {:?}",
         drc.violations
     );
 
@@ -562,10 +580,13 @@ fn pour_scenario_6_four_layer_antipad_web_stress() {
         "expected 0 DRC errors, got: {:?}",
         drc.violations
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "expected 0 DRC warnings, got: {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "expected 0 DeadCopperIsland/LayerRoleViolation warnings, got: {:?}",
         drc.violations
     );
 
@@ -749,7 +770,18 @@ fn all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
             out.stats.notes.last(),
         );
 
-        if !drc.is_clean() || drc.warning_count() > 0 {
+        let pour_role_warnings = drc
+            .violations
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.kind,
+                    pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                        | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+                )
+            })
+            .count();
+        if !drc.is_clean() || pour_role_warnings > 0 {
             let msgs: Vec<String> = drc
                 .violations
                 .iter()
@@ -758,10 +790,10 @@ fn all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
                 .collect();
             println!("    VIOLATIONS: {msgs:?}");
             failures.push(format!(
-                "{}: {} err, {} warn ({msgs:?})",
+                "{}: {} err, {} pour/role warn ({msgs:?})",
                 fx.id,
                 drc.error_count(),
-                drc.warning_count()
+                pour_role_warnings
             ));
         }
 

@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use pcb_core::{DesignRules, Layer, Net, NetId, Nm, Track, Via};
+use pcb_core::{DesignRules, Layer, Net, NetId, Nm, Track, Via, ViaKind, ViaProtection};
 use serde::Deserialize;
 
 use crate::sexpr::{SExpr, find_child_in};
 
+use super::elements::{parse_via_protection_tokens, parse_yes_no};
 use super::{DesignRulesOverride, RuleSource};
 
 #[derive(Debug, Default, Deserialize)]
@@ -40,9 +41,21 @@ struct KicadProRules {
     #[serde(default)]
     min_via_annular_width: Option<f64>,
     #[serde(default)]
+    min_hole_clearance: Option<f64>,
+    #[serde(default)]
+    min_hole_to_hole: Option<f64>,
+    #[serde(default)]
     min_copper_edge_clearance: Option<f64>,
     #[serde(default)]
     allow_blind_buried_vias: Option<bool>,
+    #[serde(default)]
+    allow_microvias: Option<bool>,
+    #[serde(default)]
+    min_microvia_diameter: Option<f64>,
+    #[serde(default)]
+    min_microvia_drill: Option<f64>,
+    #[serde(default)]
+    min_resolved_spokes: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -103,6 +116,8 @@ pub(super) fn resolve_design_rules(
     let mut rules = DesignRules::default();
     let mut source = RuleSource::Default;
     let mut setup_set_blind_buried = false;
+    let mut setup_set_microvias = false;
+    let mut pro_set_microvias = false;
 
     // 1. Legacy .kicad_pcb `(setup ...)` block.
     if let Some(setup) = root.find_child("setup") {
@@ -148,21 +163,77 @@ pub(super) fn resolve_design_rules(
                 _ => {}
             }
         }
+        if let Some(flag) = find_child_in(setup, "uvias_allowed")
+            .or_else(|| find_child_in(setup, "allow_microvias"))
+            .and_then(|x| x.get(1)?.as_atom())
+        {
+            match flag {
+                "yes" => {
+                    rules.allow_microvias = true;
+                    found_any = true;
+                    setup_set_microvias = true;
+                }
+                "no" => {
+                    rules.allow_microvias = false;
+                    found_any = true;
+                    setup_set_microvias = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(v) = find_child_in(setup, "uvia_min_size")
+            .and_then(|x| x.get(1)?.as_f64())
+            .map(Nm::from_mm)
+            .filter(|&d| d > Nm::ZERO)
+        {
+            rules.min_microvia_diameter = Some(v);
+            found_any = true;
+        }
+        if let Some(v) = find_child_in(setup, "uvia_min_drill")
+            .and_then(|x| x.get(1)?.as_f64())
+            .map(Nm::from_mm)
+            .filter(|&d| d > Nm::ZERO)
+        {
+            rules.min_microvia_drill = Some(v);
+            found_any = true;
+        }
         if found_any {
             source = RuleSource::KicadPcbSetup;
         }
+        rules.via_protection = parse_setup_via_protection(setup);
     }
 
     // 2. Sibling `.kicad_pro` JSON rules & netclasses (KiCad 6-10 canonical location).
     if let Some(pro_str) = kicad_pro_json {
         match serde_json::from_str::<KicadPro>(pro_str) {
             Ok(pro) => {
+                if pro
+                    .board
+                    .as_ref()
+                    .and_then(|b| b.design_settings.as_ref())
+                    .and_then(|ds| ds.rules.as_ref())
+                    .and_then(|r| r.allow_microvias)
+                    .is_some()
+                {
+                    pro_set_microvias = true;
+                }
                 if apply_kicad_pro_rules(&pro, &mut rules, nets) {
                     source = RuleSource::KicadPro;
                 }
             }
             Err(err) => warnings.push(format!("failed to parse sibling .kicad_pro: {err}")),
         }
+    }
+
+    // KiCad 7-10 removed `allow_microvias` from `.kicad_pro` and permits microvias unless
+    // disallowed by `.kicad_dru`. When neither `(setup ...)` nor `.kicad_pro` explicitly set
+    // `allow_microvias` and imported copper contains `(via micro ...)`, enable microvias.
+    if !setup_set_microvias
+        && !pro_set_microvias
+        && !rules.allow_microvias
+        && vias.iter().any(|v| v.kind == ViaKind::Micro)
+    {
+        rules.allow_microvias = true;
     }
 
     // 3. If no .kicad_pro rules were found, infer conservative minimums from observed reference
@@ -185,6 +256,7 @@ pub(super) fn resolve_design_rules(
         }
         if let Some(min_vd) = vias
             .iter()
+            .filter(|v| v.kind == ViaKind::Standard)
             .map(|v| v.diameter)
             .filter(|d| d.0 > 50_000)
             .min()
@@ -193,7 +265,12 @@ pub(super) fn resolve_design_rules(
             rules.via_diameter = min_vd;
             inferred = true;
         }
-        if let Some(min_vdr) = vias.iter().map(|v| v.drill).filter(|d| d.0 > 20_000).min()
+        if let Some(min_vdr) = vias
+            .iter()
+            .filter(|v| v.kind == ViaKind::Standard)
+            .map(|v| v.drill)
+            .filter(|d| d.0 > 20_000)
+            .min()
             && min_vdr < rules.via_drill
         {
             rules.via_drill = min_vdr;
@@ -203,10 +280,40 @@ pub(super) fn resolve_design_rules(
             && !rules.allow_blind_buried_vias
             && let (Some(top), Some(bottom)) =
                 (layers.first().map(|l| l.id), layers.last().map(|l| l.id))
-            && vias.iter().any(|v| !v.is_through(top, bottom))
+            && vias
+                .iter()
+                .any(|v| v.kind == ViaKind::Standard && !v.is_through(top, bottom))
         {
             rules.allow_blind_buried_vias = true;
             inferred = true;
+        }
+        if vias.iter().any(|v| v.kind == ViaKind::Micro) {
+            if !setup_set_microvias && !rules.allow_microvias {
+                rules.allow_microvias = true;
+                inferred = true;
+            }
+            if let Some(min_mvd) = vias
+                .iter()
+                .filter(|v| v.kind == ViaKind::Micro)
+                .map(|v| v.diameter)
+                .filter(|d| d.0 > 20_000)
+                .min()
+                && min_mvd < rules.effective_min_microvia_diameter()
+            {
+                rules.min_microvia_diameter = Some(min_mvd);
+                inferred = true;
+            }
+            if let Some(min_mvdr) = vias
+                .iter()
+                .filter(|v| v.kind == ViaKind::Micro)
+                .map(|v| v.drill)
+                .filter(|d| d.0 > 10_000)
+                .min()
+                && min_mvdr < rules.effective_min_microvia_drill()
+            {
+                rules.min_microvia_drill = Some(min_mvdr);
+                inferred = true;
+            }
         }
         if inferred {
             source = RuleSource::InferredFromCopper;
@@ -255,12 +362,36 @@ pub(super) fn resolve_design_rules(
         }
         has_override = true;
     }
-    if let Some(vip) = overrides.allow_via_in_pad {
-        rules.allow_via_in_pad = vip;
+    if let Some(min_hc) = overrides.min_hole_clearance {
+        rules.min_hole_clearance = Some(min_hc);
+        has_override = true;
+    }
+    if let Some(min_h2h) = overrides.min_hole_to_hole {
+        rules.min_hole_to_hole = Some(min_h2h);
+        has_override = true;
+    }
+    if let Some(vip) = overrides.via_in_pad {
+        rules.via_in_pad = vip;
         has_override = true;
     }
     if let Some(abb) = overrides.allow_blind_buried_vias {
         rules.allow_blind_buried_vias = abb;
+        has_override = true;
+    }
+    if let Some(amv) = overrides.allow_microvias {
+        rules.allow_microvias = amv;
+        has_override = true;
+    }
+    if let Some(mvd) = overrides.min_microvia_diameter {
+        rules.min_microvia_diameter = Some(mvd);
+        has_override = true;
+    }
+    if let Some(mvdr) = overrides.min_microvia_drill {
+        rules.min_microvia_drill = Some(mvdr);
+        has_override = true;
+    }
+    if let Some(mrs) = overrides.min_resolved_spokes {
+        rules.min_resolved_spokes = Some(mrs);
         has_override = true;
     }
 
@@ -300,6 +431,14 @@ pub(super) fn resolve_design_rules(
             net.clearance = Some(c);
             has_override = true;
         }
+        if let Some(vd) = net_ov.via_diameter {
+            net.via_diameter = Some(vd);
+            has_override = true;
+        }
+        if let Some(vdr) = net_ov.via_drill {
+            net.via_drill = Some(vdr);
+            has_override = true;
+        }
     }
 
     if has_override {
@@ -318,6 +457,10 @@ pub(super) fn resolve_design_rules(
     if rules.effective_min_via_drill() >= eff_min_vd {
         rules.min_via_drill = Some(fallback_via_drill(eff_min_vd));
     }
+    let eff_min_mvd = rules.effective_min_microvia_diameter();
+    if rules.effective_min_microvia_drill() >= eff_min_mvd {
+        rules.min_microvia_drill = Some(fallback_via_drill(eff_min_mvd));
+    }
     // Clamp imported annular ring floor if target via overrides narrowed the target annular ring.
     if (overrides.via_diameter.is_some() || overrides.via_drill.is_some())
         && overrides.min_via_annular_ring.is_none()
@@ -327,12 +470,76 @@ pub(super) fn resolve_design_rules(
         rules.min_via_annular_ring = Some(min_ar.min(target_ar));
     }
 
+    // Clamp positive per-net via targets against finalized board DRC Floors (handling partial
+    // overrides and any board-level floor/target overrides) so Board::validate() passes.
+    for net in nets.iter_mut() {
+        clamp_net_via_targets(net, &rules);
+    }
+
     (rules, source)
+}
+
+/// Clamp positive per-net via targets against board via **DRC Floors** (`min_via_diameter`,
+/// `min_via_drill`, `min_via_annular_ring`) and `eff_drill < eff_diam`, preserving non-positive
+/// explicit overrides so `Board::validate()` can reject them.
+fn clamp_net_via_targets(net: &mut Net, rules: &DesignRules) {
+    if net.via_diameter.is_none() && net.via_drill.is_none() {
+        return;
+    }
+    if net.via_diameter.is_some_and(|v| v <= Nm::ZERO)
+        || net.via_drill.is_some_and(|v| v <= Nm::ZERO)
+    {
+        return;
+    }
+    let min_vd = rules.effective_min_via_diameter();
+    let min_vdr = rules.effective_min_via_drill();
+    let min_ar = rules.effective_min_via_annular_ring();
+
+    if let Some(vdr) = &mut net.via_drill {
+        *vdr = (*vdr).max(min_vdr);
+    }
+    if let Some(vd) = &mut net.via_diameter {
+        *vd = (*vd).max(min_vd);
+    }
+
+    let eff_vdr = net.via_drill.unwrap_or(rules.via_drill);
+    let eff_vd = net.via_diameter.unwrap_or(rules.via_diameter);
+    let min_diam_for_drill = Nm(eff_vdr
+        .0
+        .saturating_add(2_i64.saturating_mul(min_ar.0))
+        .max(eff_vdr.0.saturating_add(1)))
+    .max(min_vd);
+    if eff_vd < min_diam_for_drill {
+        net.via_diameter = Some(min_diam_for_drill);
+    }
 }
 
 /// Compute a fallback via drill strictly smaller than `diam` when `diam >= 2 nm`.
 fn fallback_via_drill(diam: Nm) -> Nm {
     Nm((diam.0 / 2).max(1).min(diam.0.saturating_sub(1)))
+}
+
+/// Parse board-default [`ViaProtection`] from KiCad `(setup ...)`:
+/// supports legacy `(pcbplotparams ... (viasonmask true|false))` (inverted: `true` = untented),
+/// KiCad 9 flat `(tenting front back)` / `(tenting none)`, and KiCad 10 nested
+/// `(tenting (front yes|no) (back yes|no))`, `(filling yes|no)`, `(capping yes|no)`.
+fn parse_setup_via_protection(setup: &[SExpr<'_>]) -> ViaProtection {
+    let mut base = ViaProtection::default();
+
+    // 1. Legacy KiCad <= 8 `(pcbplotparams ... (viasonmask true|false))`.
+    if let Some(plot) = find_child_in(setup, "pcbplotparams")
+        && let Some(val) = find_child_in(plot, "viasonmask").and_then(|n| n.get(1)?.as_atom())
+        && let Some(vias_on_mask) = parse_yes_no(val)
+    {
+        base.tented_front = !vias_on_mask;
+        base.tented_back = !vias_on_mask;
+    }
+
+    // 2. KiCad 9/10 `(tenting ...)`, `(filling ...)`, `(capping ...)` directly under `(setup ...)`
+    //    override legacy `viasonmask` (`(tenting none)` in board setup means untented).
+    parse_via_protection_tokens(setup, true)
+        .resolve(base)
+        .unwrap_or(base)
 }
 
 fn apply_target_and_floor(
@@ -395,6 +602,8 @@ struct ParsedNetClass {
     priority: i64,
     track_width: Option<Nm>,
     clearance: Option<Nm>,
+    via_diameter: Option<Nm>,
+    via_drill: Option<Nm>,
 }
 
 fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Net]) -> bool {
@@ -441,6 +650,18 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
             rules.min_via_annular_ring = Some(Nm::from_mm(v));
             applied = true;
         }
+        if let Some(v) = dr.min_hole_clearance
+            && v >= 0.0
+        {
+            rules.min_hole_clearance = Some(Nm::from_mm(v));
+            applied = true;
+        }
+        if let Some(v) = dr.min_hole_to_hole
+            && v >= 0.0
+        {
+            rules.min_hole_to_hole = Some(Nm::from_mm(v));
+            applied = true;
+        }
         if let Some(v) = dr.min_copper_edge_clearance
             && v >= 0.0
         {
@@ -449,6 +670,30 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
         }
         if let Some(allow) = dr.allow_blind_buried_vias {
             rules.allow_blind_buried_vias = allow;
+            applied = true;
+        }
+        if let Some(allow) = dr.allow_microvias {
+            rules.allow_microvias = allow;
+            applied = true;
+        }
+        if let Some(v) = dr
+            .min_microvia_diameter
+            .map(Nm::from_mm)
+            .filter(|&d| d > Nm::ZERO)
+        {
+            rules.min_microvia_diameter = Some(v);
+            applied = true;
+        }
+        if let Some(v) = dr
+            .min_microvia_drill
+            .map(Nm::from_mm)
+            .filter(|&d| d > Nm::ZERO)
+        {
+            rules.min_microvia_drill = Some(v);
+            applied = true;
+        }
+        if let Some(spokes) = dr.min_resolved_spokes.and_then(|v| u8::try_from(v).ok()) {
+            rules.min_resolved_spokes = Some(spokes);
             applied = true;
         }
     }
@@ -496,6 +741,8 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
                         priority: cls.priority.unwrap_or(i64::MAX),
                         track_width: tw,
                         clearance: clr,
+                        via_diameter: vd,
+                        via_drill: vdr,
                     },
                 );
                 if let Some(class_nets) = &cls.nets {
@@ -597,6 +844,8 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
                 });
                 let mut eff_tw = None;
                 let mut eff_clr = None;
+                let mut eff_vd = None;
+                let mut eff_vdr = None;
                 for &(_, cls) in &matched {
                     if eff_tw.is_none() {
                         eff_tw = cls.track_width;
@@ -604,9 +853,17 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
                     if eff_clr.is_none() {
                         eff_clr = cls.clearance;
                     }
+                    if eff_vd.is_none() {
+                        eff_vd = cls.via_diameter;
+                    }
+                    if eff_vdr.is_none() {
+                        eff_vdr = cls.via_drill;
+                    }
                 }
                 net.trace_width = eff_tw.map(|w| rules.min_trace_width.map_or(w, |f| w.max(f)));
                 net.clearance = eff_clr;
+                net.via_diameter = eff_vd;
+                net.via_drill = eff_vdr;
                 applied = true;
             }
         }

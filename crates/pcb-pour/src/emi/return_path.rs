@@ -218,7 +218,6 @@ pub(super) fn run_return_path_pass(
     // Deterministic `(x, y, net_id)` order (ADR-0010).
     tasks.sort_by_key(|t| (t.sig_pos.x, t.sig_pos.y, t.ref_net, t.sig_net));
 
-    let cand_copper_r = (board.rules.via_diameter.max(board.rules.via_drill).0 + 1) / 2;
     let extra = emi_cfg.extra_clearance_nm.max(0);
     let max_dist_f = max_dist as f64;
     let mut placed = 0usize;
@@ -247,6 +246,7 @@ pub(super) fn run_return_path_pass(
             continue;
         }
 
+        let cand_copper_r = crate::geom::effective_via_copper_radius_nm(board, task.ref_net);
         let eff_clr = legality
             .net_clearances()
             .effective_clearance(Some(task.ref_net), Some(task.sig_net))

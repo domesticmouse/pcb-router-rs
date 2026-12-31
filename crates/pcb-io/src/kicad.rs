@@ -1,9 +1,11 @@
-//! KiCad 6/7/8/9/10 `.kicad_pcb` + `.kicad_pro` importer.
+//! KiCad 6/7/8/9/10 `.kicad_pcb` + `.kicad_pro` importer and surgical `.kicad_pcb` exporter.
 
 mod elements;
+mod export;
 mod geometry;
 mod rules;
 
+pub use self::export::{KicadExportOptions, export_kicad_pcb_file, export_kicad_pcb_str};
 pub use self::geometry::tessellate_arc_mm;
 
 use std::collections::BTreeMap;
@@ -11,23 +13,29 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
-    Board, BoardValidationError, FilledPolygon, FilledZone, Keepout, LayerId, LayerSet, Nm, Pad,
-    PadId, Point, Polygon, Rect, RoutingSolution, Track, Via, ZoneOutline,
+    Board, BoardValidationError, CONTACT_EPS_NM, CopperGraphic, FilledPolygon, FilledZone, Keepout,
+    Layer, LayerId, LayerSet, Nm, Pad, PadConnection, PadId, Point, Polygon, Rect, RoutingSolution,
+    Track, Via, ViaInPadPolicy, ZoneOutline, pad_connectivity_bbox, pad_touches_track,
+    pad_touches_via, pad_touches_zone_poly, track_touches_via, via_connectivity_bbox,
+    via_touches_via, via_touches_zone_poly,
 };
 
 use crate::sexpr::{SExpr, SExprError, children_in, find_child_in, parse_sexpr};
 
 use self::elements::{
     NetRegistry, RawFilledZone, RawKeepout, RawPad, RawTrack, RawVia, RawZoneOutline,
-    extract_footprint_ref, is_teardrop_zone, parse_copper_layers, parse_keepout_zone,
-    parse_raw_pad, parse_via_layers, parse_zone_connect_override, parse_zone_layers,
-    parse_zone_pour_rules,
+    extract_footprint_ref, is_teardrop_zone, parse_copper_layers,
+    parse_footprint_dnp_or_board_only, parse_keepout_zone, parse_kicad_bool_flag, parse_raw_pad,
+    parse_via_kind, parse_via_layers, parse_via_protection_override, parse_zone_connect_override,
+    parse_zone_layers, parse_zone_pour_rules,
 };
 use self::geometry::{
-    DEFAULT_ARC_TOL_MM, MAX_ARC_STEPS, chain_open_segments_mm, collect_graphic_edge_cuts,
-    collect_graphic_edge_cuts_slice, compute_edge_bounds_mm, compute_fallback_bounds_mm,
-    parse_at_opt_rot, parse_pts_mm, parse_xy, sanitize_arc_tol_mm, tessellate_arc_mm_checked,
+    CopperGraphicCollector, DEFAULT_ARC_TOL_MM, MAX_ARC_STEPS, RawCopperGraphic,
+    chain_open_segments_mm, collect_graphic_edge_cuts, collect_graphic_edge_cuts_slice,
+    compute_edge_bounds_mm, compute_fallback_bounds_mm, parse_at_opt_rot, parse_pts_mm, parse_xy,
+    sanitize_arc_tol_mm, tessellate_arc_mm_checked,
 };
 use self::rules::resolve_design_rules;
 
@@ -67,13 +75,21 @@ pub struct NetRuleOverride {
     pub min_trace_width: Option<Nm>,
     /// Preferred **Edge-to-Edge Clearance** override for this net.
     pub clearance: Option<Nm>,
+    /// Preferred **Routing Target** via outer diameter override for this net.
+    pub via_diameter: Option<Nm>,
+    /// Preferred **Routing Target** via drill diameter override for this net.
+    pub via_drill: Option<Nm>,
 }
 
 impl NetRuleOverride {
     /// Returns `true` when no per-net override fields are set.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.trace_width.is_none() && self.min_trace_width.is_none() && self.clearance.is_none()
+        self.trace_width.is_none()
+            && self.min_trace_width.is_none()
+            && self.clearance.is_none()
+            && self.via_diameter.is_none()
+            && self.via_drill.is_none()
     }
 }
 
@@ -100,10 +116,22 @@ pub struct DesignRulesOverride {
     pub min_via_drill: Option<Nm>,
     /// Optional **DRC Floor** minimum via annular ring override.
     pub min_via_annular_ring: Option<Nm>,
-    /// Override for allowing vias inside same-net SMD pads.
-    pub allow_via_in_pad: Option<bool>,
+    /// Optional **DRC Floor** minimum **Hole-to-Copper Clearance** override.
+    pub min_hole_clearance: Option<Nm>,
+    /// Optional **DRC Floor** minimum **Hole-to-Hole Clearance** override.
+    pub min_hole_to_hole: Option<Nm>,
+    /// Override for the board's granular via-in-pad policy (`VP-001`).
+    pub via_in_pad: Option<ViaInPadPolicy>,
     /// Override for allowing **Blind/Buried Vias**.
     pub allow_blind_buried_vias: Option<bool>,
+    /// Override for allowing **Microvias**.
+    pub allow_microvias: Option<bool>,
+    /// Optional **DRC Floor** minimum **Microvia** outer diameter override.
+    pub min_microvia_diameter: Option<Nm>,
+    /// Optional **DRC Floor** minimum **Microvia** drill diameter override.
+    pub min_microvia_drill: Option<Nm>,
+    /// Override for board-wide minimum resolved **Thermal Relief** spokes (`Some(0)` disables).
+    pub min_resolved_spokes: Option<u8>,
     /// Per-net rule overrides keyed by KiCad net name, merged field-by-field on top of `.kicad_pro`.
     pub nets: BTreeMap<String, NetRuleOverride>,
 }
@@ -122,8 +150,14 @@ impl DesignRulesOverride {
             && self.min_via_diameter.is_none()
             && self.min_via_drill.is_none()
             && self.min_via_annular_ring.is_none()
-            && self.allow_via_in_pad.is_none()
+            && self.min_hole_clearance.is_none()
+            && self.min_hole_to_hole.is_none()
+            && self.via_in_pad.is_none()
             && self.allow_blind_buried_vias.is_none()
+            && self.allow_microvias.is_none()
+            && self.min_microvia_diameter.is_none()
+            && self.min_microvia_drill.is_none()
+            && self.min_resolved_spokes.is_none()
             && self.nets.is_empty()
     }
 }
@@ -139,6 +173,57 @@ pub struct KicadLoadOptions {
     pub ignore_nets: Vec<String>,
     /// Maximum sagitta error in mm when tessellating KiCad arcs (default: `0.001` mm).
     pub arc_tolerance_mm: Option<f64>,
+}
+
+/// Post-expansion coordinate transform between KiCad millimeters (`+Y` down) and
+/// canonical [`pcb_core::Point`] nanometers (`+Y` up).
+///
+/// Captures the exact `(min_x_mm, max_y_mm)` bounds used during import (including
+/// any expansion required for out-of-outline pad centers or minimum board extent),
+/// guaranteeing `0 nm` round-trip fidelity on `1 nm` KiCad inputs.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct KicadCoordTransform {
+    /// Post-expansion minimum KiCad X coordinate in millimeters (`x_board = x_kicad - min_x_mm`).
+    pub min_x_mm: f64,
+    /// Post-expansion maximum KiCad Y coordinate in millimeters (`y_board = max_y_mm - y_kicad`).
+    pub max_y_mm: f64,
+}
+
+impl KicadCoordTransform {
+    /// Convert a KiCad coordinate in millimeters (`+Y` down) to a canonical board [`Point`] (`+Y` up).
+    #[inline]
+    #[must_use]
+    pub fn from_kicad_mm(&self, pt_mm: (f64, f64)) -> Point {
+        Point::new(
+            Nm::from_mm(pt_mm.0 - self.min_x_mm),
+            Nm::from_mm(self.max_y_mm - pt_mm.1),
+        )
+    }
+
+    /// Convert a canonical board [`Point`] (`+Y` up) back to KiCad millimeters (`+Y` down).
+    #[inline]
+    #[must_use]
+    pub fn to_kicad_mm(&self, pt: Point) -> (f64, f64) {
+        (self.min_x_mm + pt.x.as_mm(), self.max_y_mm - pt.y.as_mm())
+    }
+}
+
+/// Net encoding style observed in the source `.kicad_pcb` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KicadNetEncoding {
+    /// KiCad 6–9 integer net IDs (`(net <u32>)`), mapping net name to KiCad net number.
+    IntegerIds(BTreeMap<String, u32>),
+    /// KiCad 10 name-based net references (`(net "<name>")`).
+    ByName,
+}
+
+/// UUID token syntax used by the source `.kicad_pcb` format version.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KicadUuidStyle {
+    /// KiCad 6–7 unquoted `(tstamp <uuid>)` syntax (`format_version < 20240108`).
+    Tstamp,
+    /// KiCad 8–10 quoted `(uuid "<uuid>")` syntax (`format_version >= 20240108` or absent).
+    Uuid,
 }
 
 /// Metadata collected while importing a `.kicad_pcb` file.
@@ -166,8 +251,16 @@ pub struct KicadMetadata {
     pub keepouts_count: usize,
     /// Number of closed `Edge.Cuts` loops parsed (outer boundary plus cutouts).
     pub edge_cuts_loops: usize,
-    /// Original KiCad top-left `(min_x, min_y)` origin in millimeters before normalization.
+    /// Pre-expansion KiCad `Edge.Cuts` top-left `(min_x, min_y)` origin in millimeters.
     pub original_origin_mm: (f64, f64),
+    /// Exact post-expansion coordinate transform used during import and round-trip export.
+    pub coord_transform: KicadCoordTransform,
+    /// Mapping from canonical [`LayerId`] to the original KiCad copper layer name.
+    pub layer_names: BTreeMap<LayerId, String>,
+    /// Net encoding style of the source `.kicad_pcb` (integer IDs for KiCad 6–9 vs. by-name for KiCad 10).
+    pub net_encoding: KicadNetEncoding,
+    /// UUID token style of the source `.kicad_pcb` (`tstamp` for KiCad 6–7 vs. `uuid` for KiCad 8–10).
+    pub uuid_style: KicadUuidStyle,
 }
 
 /// Non-fatal diagnostic warning emitted while parsing a KiCad board file.
@@ -203,6 +296,9 @@ pub enum KicadError {
     /// Imported board failed [`Board::validate`] structural invariants.
     #[error("board validation failed: {0}")]
     Validation(#[from] BoardValidationError),
+    /// Error while exporting a routed board back to `.kicad_pcb`.
+    #[error("export error: {0}")]
+    Export(String),
 }
 
 /// Load a `.kicad_pcb` file from disk, automatically picking up a sibling `.kicad_pro`
@@ -291,9 +387,10 @@ pub fn parse_kicad_pcb_str(
     // Footprints (KiCad 6-10 `footprint` and legacy KiCad 5 `module`).
     let mut raw_pads: Vec<RawPad> = Vec::new();
     let mut raw_keepouts: Vec<RawKeepout> = Vec::new();
+    let mut cg_collector = CopperGraphicCollector::new(&layer_map, &layers, arc_tol);
     let mut footprints_count = 0usize;
 
-    // Board-level Edge.Cuts graphics.
+    // Board-level Edge.Cuts graphics and *.Cu Copper Graphics.
     collect_graphic_edge_cuts(
         &root,
         "gr_",
@@ -303,6 +400,7 @@ pub fn parse_kicad_pcb_str(
         &mut edge_open_segs_mm,
         &mut arc_cap_hits,
     );
+    cg_collector.collect_root(&root, "gr_");
 
     for fp in root
         .children_with_tag("footprint")
@@ -312,7 +410,8 @@ pub fn parse_kicad_pcb_str(
         let (fx, fy, frot) = parse_at_opt_rot(find_child_in(fp, "at")).unwrap_or((0.0, 0.0, 0.0));
         let refdes = extract_footprint_ref(fp, footprints_count);
 
-        // Footprint-level Edge.Cuts graphics (e.g., connector cutouts or board outline modules).
+        // Footprint-level Edge.Cuts graphics (e.g., connector cutouts or board outline modules)
+        // and *.Cu Copper Graphics.
         collect_graphic_edge_cuts_slice(
             fp,
             "fp_",
@@ -322,19 +421,26 @@ pub fn parse_kicad_pcb_str(
             &mut edge_open_segs_mm,
             &mut arc_cap_hits,
         );
+        cg_collector.collect_slice(fp, "fp_", Some((fx, fy, frot)));
 
         let fp_zone_connect =
             parse_zone_connect_override(fp, &format!("footprint '{refdes}'"), &mut warnings);
+        let fp_clearance = elements::parse_clearance_override(fp);
+        let fp_dnp_or_board_only = parse_footprint_dnp_or_board_only(fp);
 
         for pad_expr in children_in(fp, "pad") {
             if let Some(rp) = parse_raw_pad(
                 pad_expr,
                 &refdes,
+                fp_dnp_or_board_only,
                 (fx, fy, frot),
                 fp_zone_connect,
+                fp_clearance,
                 &layer_map,
                 layers.len(),
                 &mut net_registry,
+                arc_tol,
+                &mut arc_cap_hits,
                 &mut pad_warnings,
                 &mut warnings,
             ) {
@@ -445,6 +551,11 @@ pub fn parse_kicad_pcb_str(
             continue;
         };
         let (start_layer, end_layer) = parse_via_layers(via, &layer_map, &layers);
+        let protection_override = parse_via_protection_override(via);
+        let kind = parse_via_kind(via);
+        let remove_unused_layers =
+            parse_kicad_bool_flag(via, "remove_unused_layers").unwrap_or(false);
+        let keep_end_layers = parse_kicad_bool_flag(via, "keep_end_layers").unwrap_or(false);
         raw_vias.push(RawVia {
             net,
             pos: (vx, vy),
@@ -452,6 +563,10 @@ pub fn parse_kicad_pcb_str(
             drill_mm: drill,
             start_layer,
             end_layer,
+            protection_override,
+            kind,
+            remove_unused_layers,
+            keep_end_layers,
         });
     }
 
@@ -517,6 +632,7 @@ pub fn parse_kicad_pcb_str(
                             thermal_gap_mm: pour_rules.thermal_gap_mm,
                             thermal_bridge_width_mm: pour_rules.thermal_bridge_width_mm,
                             island_removal: pour_rules.island_removal,
+                            min_resolved_spokes: pour_rules.min_resolved_spokes,
                         });
                     }
                 }
@@ -564,13 +680,22 @@ pub fn parse_kicad_pcb_str(
         }
     }
 
+    arc_cap_hits += cg_collector.arc_cap_hits;
+    let raw_copper_graphics = cg_collector.out;
+    let copper_text_count = cg_collector.copper_text_count;
+
     if arc_cap_hits > 0 {
         warnings.push(format!(
             "{arc_cap_hits} arc/circle primitive(s) hit the {MAX_ARC_STEPS}-step tessellation cap at tolerance {arc_tol}mm; chord error may exceed tolerance"
         ));
     }
+    if copper_text_count > 0 {
+        warnings.push(format!(
+            "ignored {copper_text_count} copper text primitive(s) (gr_text/fp_text/gr_textbox) on *.Cu; stroke-font copper text is not enforced"
+        ));
+    }
 
-    let (mut nets, net_name_map) = net_registry.into_parts();
+    let (mut nets, net_name_map, net_encoding) = net_registry.into_parts();
 
     // 4. Chain Edge.Cuts segments into closed loops and determine coordinate bounds.
     let mut all_edge_loops = edge_closed_loops_mm;
@@ -601,9 +726,11 @@ pub fn parse_kicad_pcb_str(
         max_y = min_y + 10.0;
     }
 
-    let map_pt = |(kx, ky): (f64, f64)| -> Point {
-        Point::new(Nm::from_mm(kx - min_x), Nm::from_mm(max_y - ky))
+    let coord_transform = KicadCoordTransform {
+        min_x_mm: min_x,
+        max_y_mm: max_y,
     };
+    let map_pt = |pt_mm: (f64, f64)| -> Point { coord_transform.from_kicad_mm(pt_mm) };
 
     let outline_rect = Rect::new(
         Point::nm(0, 0),
@@ -648,13 +775,18 @@ pub fn parse_kicad_pcb_str(
     // 5. Convert pads, keepouts, zones, tracks, and vias to canonical `Nm`.
     let mut oversized_tht_count = 0usize;
     let mut oversized_tht_samples: Vec<String> = Vec::new();
-    let pads: Vec<Pad> = raw_pads
+    let mut teardrop_pads: Vec<PadId> = Vec::new();
+    let mut pads: Vec<Pad> = raw_pads
         .into_iter()
         .enumerate()
         .map(|(i, rp)| {
+            let pad_id = PadId(i as u32 + 1);
+            if rp.teardrops_enabled {
+                teardrop_pads.push(pad_id);
+            }
             if rp.is_plated_tht
                 && let Some(drill) = rp.drill
-                && drill > rp.shape.max_extent()
+                && drill.max_extent() > rp.shape.max_extent()
             {
                 oversized_tht_count += 1;
                 if oversized_tht_samples.len() < 5 {
@@ -662,15 +794,22 @@ pub fn parse_kicad_pcb_str(
                 }
             }
             Pad {
-                id: PadId(i as u32 + 1),
+                id: pad_id,
                 name: rp.name,
+                identity: rp.identity,
+                property: rp.property,
+                mask_layers: rp.mask_layers,
                 position: map_pt(rp.pos),
+                copper_offset: rp.copper_offset,
                 shape: rp.shape,
                 rotation_mdeg: rp.rotation_mdeg,
                 layers: rp.layers,
                 net: rp.net,
                 drill: rp.drill,
                 zone_connect: rp.zone_connect,
+                clearance: rp.clearance,
+                remove_unused_layers: rp.remove_unused_layers,
+                keep_end_layers: rp.keep_end_layers,
             }
         })
         .collect();
@@ -730,6 +869,7 @@ pub fn parse_kicad_pcb_str(
             thermal_gap: Nm::from_mm(rz.thermal_gap_mm),
             thermal_bridge_width: Nm::from_mm(rz.thermal_bridge_width_mm),
             island_removal: rz.island_removal,
+            min_resolved_spokes: rz.min_resolved_spokes,
         });
     }
 
@@ -744,7 +884,7 @@ pub fn parse_kicad_pcb_str(
         })
         .collect();
 
-    let vias: Vec<Via> = raw_vias
+    let mut vias: Vec<Via> = raw_vias
         .iter()
         .map(|rv| Via {
             net: rv.net,
@@ -753,6 +893,11 @@ pub fn parse_kicad_pcb_str(
             drill: Nm::from_mm(rv.drill_mm),
             start_layer: rv.start_layer,
             end_layer: rv.end_layer,
+            protection: None,
+            kind: rv.kind,
+            flashed_layers: None,
+            remove_unused_layers: rv.remove_unused_layers,
+            keep_end_layers: rv.keep_end_layers,
         })
         .collect();
 
@@ -773,6 +918,17 @@ pub fn parse_kicad_pcb_str(
         })
         .collect();
 
+    // 5b. Strip unconnected inner layers on `(remove_unused_layers yes)` THT pads and vias
+    //     into fixed flashed layer sets (`Pad::layers` and `Via::flashed_layers`).
+    strip_unused_layers(
+        &layers,
+        &mut pads,
+        &mut vias,
+        &tracks,
+        &zones,
+        &filled_zones,
+    );
+
     // 6. Determine design rules (override > .kicad_pro > .kicad_pcb setup > inferred > default).
     let (rules, rule_source) = resolve_design_rules(
         &root,
@@ -786,10 +942,40 @@ pub fn parse_kicad_pcb_str(
         &mut warnings,
     );
 
+    // Resolve per-via protection overrides against the board's finalized default `via_protection`.
+    for (via, rv) in vias.iter_mut().zip(raw_vias.iter()) {
+        via.protection = rv.protection_override.resolve(rules.via_protection);
+    }
+
     let board_name = options
         .name
         .clone()
         .unwrap_or_else(|| "kicad_board".to_string());
+
+    let mut copper_graphics: Vec<CopperGraphic> = Vec::with_capacity(raw_copper_graphics.len());
+    for raw_cg in raw_copper_graphics {
+        match raw_cg {
+            RawCopperGraphic::Segment {
+                layer,
+                start,
+                end,
+                width_mm,
+            } => {
+                copper_graphics.push(CopperGraphic::segment(
+                    layer,
+                    map_pt(start),
+                    map_pt(end),
+                    Nm::from_mm(width_mm.max(0.0)),
+                ));
+            }
+            RawCopperGraphic::Polygon { layer, pts } => {
+                let poly = Polygon::new(pts.into_iter().map(&map_pt).collect());
+                if !poly.is_degenerate() {
+                    copper_graphics.push(CopperGraphic::polygon(layer, poly));
+                }
+            }
+        }
+    }
 
     let board = Board {
         name: board_name,
@@ -800,7 +986,9 @@ pub fn parse_kicad_pcb_str(
         nets,
         pads,
         keepouts,
+        copper_graphics,
         zones,
+        teardrop_pads,
         rules,
     };
 
@@ -829,6 +1017,17 @@ pub fn parse_kicad_pcb_str(
         zones: filled_zones,
     };
 
+    let layer_names: BTreeMap<LayerId, String> = board
+        .layers
+        .iter()
+        .map(|layer| (layer.id, layer.name.clone()))
+        .collect();
+    let uuid_style = if format_version.is_some_and(|v| v < 20240108) {
+        KicadUuidStyle::Tstamp
+    } else {
+        KicadUuidStyle::Uuid
+    };
+
     let metadata = KicadMetadata {
         format_version,
         generator,
@@ -842,6 +1041,10 @@ pub fn parse_kicad_pcb_str(
         keepouts_count: board.keepouts.len(),
         edge_cuts_loops,
         original_origin_mm,
+        coord_transform,
+        layer_names,
+        net_encoding,
+        uuid_style,
     };
 
     Ok(LoadedKicadBoard {
@@ -850,6 +1053,166 @@ pub fn parse_kicad_pcb_str(
         metadata,
         warnings,
     })
+}
+
+/// Convert a sorted, deduplicated layer list into the most compact [`LayerSet`].
+fn layer_list_to_set(kept: Vec<LayerId>, total_layers: usize) -> LayerSet {
+    if total_layers > 0 && kept.len() == total_layers {
+        LayerSet::All
+    } else if kept.len() == 1 {
+        LayerSet::Single(kept[0])
+    } else {
+        LayerSet::Some(kept)
+    }
+}
+
+/// Strip unconnected inner (and optionally outer) layers on imported `(remove_unused_layers yes)`
+/// plated THT pads and vias into fixed flashed layer sets (`Pad::layers` and `Via::flashed_layers`).
+fn strip_unused_layers(
+    layers: &[Layer],
+    pads: &mut [Pad],
+    vias: &mut [Via],
+    tracks: &[Track],
+    zones: &[ZoneOutline],
+    filled_zones: &[FilledZone],
+) {
+    let any_pad = pads
+        .iter()
+        .any(|p| p.drill.is_some() && p.remove_unused_layers);
+    let any_via = vias.iter().any(|v| v.remove_unused_layers);
+    if !any_pad && !any_via {
+        return;
+    }
+
+    let top_layer = layers.first().map(|l| l.id);
+    let bottom_layer = layers.last().map(|l| l.id);
+    let total_layers = layers.len();
+
+    // Pre-index valid filled zone polygons once for contact checks, and track which
+    // `(net, layer)` pairs have populated `filled_polygon` geometry so `ZoneOutline`
+    // fallback only applies to unfilled zones (e.g., after `StripForRefill`).
+    let indexed_zones: Vec<(pcb_core::NetId, LayerId, IndexedFilledPolygon<'_>)> = filled_zones
+        .iter()
+        .flat_map(|fz| {
+            fz.polygons
+                .iter()
+                .filter(|p| p.is_valid())
+                .map(move |p| (fz.net, fz.layer, IndexedFilledPolygon::new(p)))
+        })
+        .collect();
+    let has_filled_zone_for = |net: pcb_core::NetId, lid: LayerId| -> bool {
+        indexed_zones
+            .iter()
+            .any(|(znet, zlayer, _)| *znet == net && *zlayer == lid)
+    };
+
+    let contact_eps = Nm(CONTACT_EPS_NM.ceil() as i64);
+
+    // 1. Strip unconnected layers on plated THT pads with `(remove_unused_layers yes)`.
+    for pad in pads.iter_mut() {
+        if pad.drill.is_none() || !pad.remove_unused_layers {
+            continue;
+        }
+        let pad_bbox = pad_connectivity_bbox(pad, contact_eps);
+        let mut kept: Vec<LayerId> = Vec::new();
+        let mut end_fallback: Vec<LayerId> = Vec::new();
+
+        for layer in layers {
+            let lid = layer.id;
+            if !pad.layers.contains(lid) {
+                continue;
+            }
+            let is_end = Some(lid) == top_layer || Some(lid) == bottom_layer;
+            if is_end {
+                end_fallback.push(lid);
+            }
+            let connected = pad.net.is_some_and(|net| {
+                let single_layer = [lid];
+                let zone_connected = if has_filled_zone_for(net, lid) {
+                    indexed_zones.iter().any(|(znet, zlayer, ipoly)| {
+                        *znet == net
+                            && *zlayer == lid
+                            && pad_touches_zone_poly(pad, pad_bbox, lid, ipoly)
+                    })
+                } else {
+                    zones.iter().any(|zo| {
+                        zo.net == net
+                            && zo.layer == lid
+                            && zo.effective_pad_connection(pad) != PadConnection::None
+                            && zo.outline.contains_point(pad.position)
+                    })
+                };
+                tracks
+                    .iter()
+                    .any(|tr| tr.net == net && tr.layer == lid && pad_touches_track(pad, tr))
+                    || vias
+                        .iter()
+                        .any(|v| v.net == net && pad_touches_via(pad, v, &single_layer))
+                    || zone_connected
+            });
+            if (pad.keep_end_layers && is_end) || connected {
+                kept.push(lid);
+            }
+        }
+
+        // `Board::validate()` requires every pad to retain at least one layer.
+        if kept.is_empty() {
+            if !end_fallback.is_empty() {
+                kept = end_fallback;
+            } else {
+                continue;
+            }
+        }
+        pad.layers = layer_list_to_set(kept, total_layers);
+    }
+
+    // 2. Strip unconnected layers on vias with `(remove_unused_layers yes)`.
+    //    Snapshot vias first so stacked/overlapping same-net via-to-via connections are visible.
+    let via_snapshot: Vec<Via> = if any_via { vias.to_vec() } else { Vec::new() };
+    for (vi, via) in vias.iter_mut().enumerate() {
+        if !via.remove_unused_layers {
+            continue;
+        }
+        let lo = via.start_layer.min(via.end_layer);
+        let hi = via.start_layer.max(via.end_layer);
+        let via_bbox = via_connectivity_bbox(via, contact_eps);
+        let mut kept: Vec<LayerId> = Vec::new();
+
+        for layer in layers {
+            let lid = layer.id;
+            if !via.spans_layer(lid) {
+                continue;
+            }
+            let is_end = lid == lo || lid == hi;
+            let single_layer = [lid];
+            let zone_connected = if has_filled_zone_for(via.net, lid) {
+                indexed_zones.iter().any(|(znet, zlayer, ipoly)| {
+                    *znet == via.net
+                        && *zlayer == lid
+                        && via_touches_zone_poly(via, via_bbox, lid, ipoly)
+                })
+            } else {
+                zones.iter().any(|zo| {
+                    zo.net == via.net && zo.layer == lid && zo.outline.contains_point(via.position)
+                })
+            };
+            let connected = tracks
+                .iter()
+                .any(|tr| tr.net == via.net && tr.layer == lid && track_touches_via(tr, via))
+                || pads
+                    .iter()
+                    .any(|p| p.net == Some(via.net) && pad_touches_via(p, via, &single_layer))
+                || via_snapshot.iter().enumerate().any(|(vj, other)| {
+                    vj != vi && other.net == via.net && via_touches_via(via, other, &single_layer)
+                })
+                || zone_connected;
+            if (via.keep_end_layers && is_end) || connected {
+                kept.push(lid);
+            }
+        }
+
+        via.flashed_layers = Some(layer_list_to_set(kept, total_layers));
+    }
 }
 
 #[cfg(test)]
@@ -904,5 +1267,12 @@ mod tests {
             val_source.downcast_ref::<BoardValidationError>(),
             Some(&val_inner)
         );
+
+        let exp_err = KicadError::Export("unmapped copper layer L9".to_string());
+        assert_eq!(
+            exp_err.to_string(),
+            "export error: unmapped copper layer L9"
+        );
+        assert!(exp_err.source().is_none());
     }
 }

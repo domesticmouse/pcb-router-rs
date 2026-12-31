@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
 
-use super::{Board, LayerSet, Pad, PadShape};
+use super::{Board, CopperGraphicShape, DrillShape, LayerSet, Pad, PadShape};
 use crate::geom::{Point, Polygon};
 use crate::ids::{LayerId, NetId, PadId};
 use crate::units::Nm;
@@ -118,12 +118,12 @@ pub enum BoardValidationError {
         /// Explanation of the shape failure.
         reason: &'static str,
     },
-    /// Pad drill diameter is non-positive.
+    /// Pad drill dimensions are non-positive.
     InvalidPadDrill {
         /// Name of the offending pad.
         pad: String,
-        /// Invalid drill diameter.
-        drill: Nm,
+        /// Invalid drill shape.
+        drill: DrillShape,
     },
     /// Pad rotation in millidegrees lies outside `[0, 360_000)`.
     InvalidPadRotation {
@@ -131,6 +131,13 @@ pub enum BoardValidationError {
         pad: String,
         /// Out-of-range rotation in millidegrees.
         rotation_mdeg: i32,
+    },
+    /// Pad local **Edge-to-Edge Clearance** override is negative.
+    InvalidPadClearance {
+        /// Name of the offending pad.
+        pad: String,
+        /// Invalid negative clearance.
+        clearance: Nm,
     },
 
     /// **Keepout** has an empty `LayerSet::Some(vec![])`.
@@ -163,6 +170,21 @@ pub enum BoardValidationError {
     KeepoutRectDoesNotEnclosePolygon {
         /// Name of the offending keepout.
         keepout: String,
+    },
+
+    /// **Copper Graphic** references a [`LayerId`] not present in `Board::layers`.
+    UnknownCopperGraphicLayer {
+        /// Zero-based index of the graphic in `Board::copper_graphics`.
+        index: usize,
+        /// Unknown layer identifier.
+        layer: LayerId,
+    },
+    /// **Copper Graphic** segment has a negative stroke width.
+    InvalidCopperGraphicWidth {
+        /// Zero-based index of the graphic in `Board::copper_graphics`.
+        index: usize,
+        /// Invalid negative stroke width.
+        width: Nm,
     },
 
     /// **Zone Outline** references a [`NetId`] not present in `Board::nets`.
@@ -271,6 +293,10 @@ impl fmt::Display for BoardValidationError {
                 f,
                 "pad '{pad}' rotation {rotation_mdeg} mdeg is outside [0, 360000)"
             ),
+            Self::InvalidPadClearance { pad, clearance } => write!(
+                f,
+                "pad '{pad}' clearance must be non-negative (got {clearance})"
+            ),
             Self::EmptyKeepoutLayers { keepout } => {
                 write!(f, "keepout '{keepout}' has an empty layer set")
             }
@@ -291,6 +317,14 @@ impl fmt::Display for BoardValidationError {
             Self::KeepoutRectDoesNotEnclosePolygon { keepout } => {
                 write!(f, "keepout '{keepout}' rect does not enclose its polygon")
             }
+            Self::UnknownCopperGraphicLayer { index, layer } => write!(
+                f,
+                "copper_graphic[{index}] references unknown layer {layer}"
+            ),
+            Self::InvalidCopperGraphicWidth { index, width } => write!(
+                f,
+                "copper_graphic[{index}] stroke width must be non-negative (got {width})"
+            ),
             Self::UnknownZoneNet { index, net } => {
                 write!(f, "zone outline #{index} references unknown net {net}")
             }
@@ -498,6 +532,46 @@ impl Board {
                 value: min_ar,
             });
         }
+        if let Some(min_hc) = self.rules.min_hole_clearance
+            && min_hc < Nm::ZERO
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_hole_clearance",
+                value: min_hc,
+            });
+        }
+        if let Some(min_h2h) = self.rules.min_hole_to_hole
+            && min_h2h < Nm::ZERO
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_hole_to_hole",
+                value: min_h2h,
+            });
+        }
+        if let Some(min_mvd) = self.rules.min_microvia_diameter
+            && min_mvd <= Nm::ZERO
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_microvia_diameter",
+                value: min_mvd,
+            });
+        }
+        if let Some(min_mvdr) = self.rules.min_microvia_drill
+            && min_mvdr <= Nm::ZERO
+        {
+            return Err(BoardValidationError::InvalidDesignRule {
+                field: "min_microvia_drill",
+                value: min_mvdr,
+            });
+        }
+        let eff_min_mvd = self.rules.effective_min_microvia_diameter();
+        let eff_min_mvdr = self.rules.effective_min_microvia_drill();
+        if eff_min_mvdr >= eff_min_mvd {
+            return Err(BoardValidationError::ViaDrillNotSmallerThanDiameter {
+                via_drill: eff_min_mvdr,
+                via_diameter: eff_min_mvd,
+            });
+        }
         let target_annular = Nm((self.rules.via_diameter.0 - self.rules.via_drill.0) / 2);
         let eff_min_ar = self.rules.effective_min_via_annular_ring();
         if target_annular < eff_min_ar {
@@ -554,6 +628,63 @@ impl Board {
                     value: c,
                 });
             }
+            if let Some(vd) = net.via_diameter
+                && (vd <= Nm::ZERO || vd < eff_min_vd)
+            {
+                return Err(BoardValidationError::InvalidNetRule {
+                    net: net.id,
+                    net_name: net.name.clone(),
+                    field: "via_diameter",
+                    value: vd,
+                });
+            }
+            if let Some(vdr) = net.via_drill
+                && (vdr <= Nm::ZERO || vdr < eff_min_vdr)
+            {
+                return Err(BoardValidationError::InvalidNetRule {
+                    net: net.id,
+                    net_name: net.name.clone(),
+                    field: "via_drill",
+                    value: vdr,
+                });
+            }
+            if net.via_diameter.is_some() || net.via_drill.is_some() {
+                let eff_vd = net.via_diameter.unwrap_or(self.rules.via_diameter);
+                let eff_vdr = net.via_drill.unwrap_or(self.rules.via_drill);
+                if eff_vdr >= eff_vd {
+                    return Err(BoardValidationError::InvalidNetRule {
+                        net: net.id,
+                        net_name: net.name.clone(),
+                        field: if net.via_drill.is_some() {
+                            "via_drill"
+                        } else {
+                            "via_diameter"
+                        },
+                        value: if net.via_drill.is_some() {
+                            eff_vdr
+                        } else {
+                            eff_vd
+                        },
+                    });
+                }
+                let eff_ar = Nm((eff_vd.0 - eff_vdr.0) / 2);
+                if eff_ar < eff_min_ar {
+                    return Err(BoardValidationError::InvalidNetRule {
+                        net: net.id,
+                        net_name: net.name.clone(),
+                        field: if net.via_diameter.is_some() {
+                            "via_diameter"
+                        } else {
+                            "via_drill"
+                        },
+                        value: if net.via_diameter.is_some() {
+                            eff_vd
+                        } else {
+                            eff_vdr
+                        },
+                    });
+                }
+            }
         }
 
         // 5. Pads: unique PadId, referential integrity, outline containment, shape/drill/rotation.
@@ -589,7 +720,7 @@ impl Board {
             }
             validate_pad_shape(pad)?;
             if let Some(drill) = pad.drill
-                && drill <= Nm::ZERO
+                && !drill.is_positive()
             {
                 return Err(BoardValidationError::InvalidPadDrill {
                     pad: pad.name.clone(),
@@ -600,6 +731,14 @@ impl Board {
                 return Err(BoardValidationError::InvalidPadRotation {
                     pad: pad.name.clone(),
                     rotation_mdeg: pad.rotation_mdeg,
+                });
+            }
+            if let Some(clearance) = pad.clearance
+                && clearance < Nm::ZERO
+            {
+                return Err(BoardValidationError::InvalidPadClearance {
+                    pad: pad.name.clone(),
+                    clearance,
                 });
             }
         }
@@ -687,6 +826,29 @@ impl Board {
             validate_polygon(&zone.outline, || format!("zone[{index}]"))?;
         }
 
+        // 8. Copper graphics: valid layer, non-negative segment width, non-degenerate polygon.
+        for (index, cg) in self.copper_graphics.iter().enumerate() {
+            if !layer_ids.contains(&cg.layer) {
+                return Err(BoardValidationError::UnknownCopperGraphicLayer {
+                    index,
+                    layer: cg.layer,
+                });
+            }
+            match &cg.shape {
+                CopperGraphicShape::Segment { width, .. } => {
+                    if *width < Nm::ZERO {
+                        return Err(BoardValidationError::InvalidCopperGraphicWidth {
+                            index,
+                            width: *width,
+                        });
+                    }
+                }
+                CopperGraphicShape::Polygon(poly) => {
+                    validate_polygon(poly, || format!("copper_graphic[{index}]"))?;
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -741,19 +903,19 @@ fn validate_pad_shape(pad: &Pad) -> Result<(), BoardValidationError> {
         pad: pad.name.clone(),
         reason,
     };
-    match pad.shape {
+    match &pad.shape {
         PadShape::Circle { diameter } => {
-            if diameter <= Nm::ZERO {
+            if *diameter <= Nm::ZERO {
                 return Err(err("circle diameter must be positive"));
             }
         }
         PadShape::Rect { width, height } => {
-            if width <= Nm::ZERO || height <= Nm::ZERO {
+            if *width <= Nm::ZERO || *height <= Nm::ZERO {
                 return Err(err("rect width and height must be positive"));
             }
         }
         PadShape::Oval { width, height } => {
-            if width <= Nm::ZERO || height <= Nm::ZERO {
+            if *width <= Nm::ZERO || *height <= Nm::ZERO {
                 return Err(err("oval width and height must be positive"));
             }
         }
@@ -762,15 +924,28 @@ fn validate_pad_shape(pad: &Pad) -> Result<(), BoardValidationError> {
             height,
             corner_radius,
         } => {
-            if width <= Nm::ZERO || height <= Nm::ZERO {
+            if *width <= Nm::ZERO || *height <= Nm::ZERO {
                 return Err(err("roundrect width and height must be positive"));
             }
-            if corner_radius < Nm::ZERO {
+            if *corner_radius < Nm::ZERO {
                 return Err(err("roundrect corner_radius must be non-negative"));
             }
             if corner_radius.0 > width.min(height).0 / 2 {
                 return Err(err(
                     "roundrect corner_radius exceeds half of min(width, height)",
+                ));
+            }
+        }
+        PadShape::Polygons(polys) => {
+            if polys.is_empty() {
+                return Err(err("polygonal pad must contain at least one polygon"));
+            }
+            if polys
+                .iter()
+                .any(|p| !p.is_valid() || p.twice_signed_area_i128() == 0)
+            {
+                return Err(err(
+                    "polygonal pad contains a degenerate polygon (< 3 vertices or zero area)",
                 ));
             }
         }

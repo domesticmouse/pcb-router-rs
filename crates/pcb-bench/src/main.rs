@@ -832,8 +832,9 @@ fn write_file(path: &Path, content: &str) -> Result<()> {
 
 /// Evaluate whether a non-baseline engine satisfies `--strict` requirements:
 /// - All synthetic scenarios must pass DRC cleanly (`error.is_none() && drc.is_clean()`).
-/// - All `pour_scenarios()` outcomes must additionally have `0` DRC warnings
-///   (matching `pcb_harness::assert_pour_suite_clean`).
+/// - All `pour_scenarios()` outcomes must additionally satisfy
+///   `pcb_harness::pour_outcome_is_clean` (zero `DeadCopperIsland` / `LayerRoleViolation`
+///   warnings, matching `pcb_harness::assert_pour_suite_clean`).
 /// - All KiCad fixtures must satisfy strict expectations.
 fn engine_passes_strict(
     report: &SuiteReport,
@@ -841,8 +842,11 @@ fn engine_passes_strict(
     fixture_report: &FixtureSuiteReport,
 ) -> bool {
     let scenarios_ok = report.outcomes.iter().all(|o| {
-        o.passed()
-            && (!pour_scenario_ids.contains(o.scenario_id.as_str()) || o.drc.warning_count() == 0)
+        if pour_scenario_ids.contains(o.scenario_id.as_str()) {
+            pcb_harness::pour_outcome_is_clean(o)
+        } else {
+            o.passed()
+        }
     });
     scenarios_ok && fixture_report.meets_expectations(true)
 }
@@ -2421,8 +2425,27 @@ pub(crate) mod tests {
 
         assert!(engine_passes_strict(&report, &pour_ids, &empty_fx));
 
-        // Inject a warning-only DRC entry on the pour scenario: passed() stays true,
-        // so non-strict remains warning-tolerant, while strict mode fails closed.
+        // Diagnostic DFM/EMC warnings (such as ReferencePlaneVoid) on pour_scenarios()
+        // must NOT fail --strict, matching pcb_harness::assert_pour_suite_clean.
+        report.outcomes[0].drc.violations.push(DrcViolation {
+            severity: Severity::Warning,
+            kind: ViolationKind::ReferencePlaneVoid {
+                net: NetId(0),
+                layer: LayerId(0),
+                reference_layer: LayerId(1),
+                item: "track#0".to_string(),
+            },
+            location: Point::mm(2.0, 2.0),
+            message: "advisory reference plane void warning".to_string(),
+        });
+        assert!(
+            engine_passes_strict(&report, &pour_ids, &empty_fx),
+            "--strict must allow diagnostic ReferencePlaneVoid warnings on pour_scenarios()"
+        );
+
+        // Inject a pour-integrity warning (LayerRoleViolation / DeadCopperIsland) on the
+        // pour scenario: passed() stays true, so non-strict remains warning-tolerant, while
+        // strict mode fails closed.
         report.outcomes[0].drc.violations.push(DrcViolation {
             severity: Severity::Warning,
             kind: ViolationKind::LayerRoleViolation {
@@ -2436,7 +2459,7 @@ pub(crate) mod tests {
         assert!(report.all_passed(), "warnings must not fail passed()");
         assert!(
             !engine_passes_strict(&report, &pour_ids, &empty_fx),
-            "--strict must fail when any pour_scenarios() outcome has DRC warnings"
+            "--strict must fail when any pour_scenarios() outcome has LayerRoleViolation/DeadCopperIsland warnings"
         );
 
         // SVG verification fails when write_svgs() is true and svg_path/gallery_path are None.

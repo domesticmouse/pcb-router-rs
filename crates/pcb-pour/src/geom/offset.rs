@@ -185,8 +185,22 @@ pub fn morphological_opening(
     Ok(intersect_shapes(&dilated, shapes))
 }
 
-/// Construct the 4 pad-axis **Thermal Relief** spoke rectangles (`+X`, `-X`, `+Y`, `-Y`
-/// in pad-local coordinates, rotated by `pad.rotation_mdeg`).
+/// Default base **Thermal Relief** spoke angle in radians (45° for [`PadShape::Circle`]
+/// matching KiCad 10; 0° for all other pad shapes).
+#[inline]
+pub(crate) const fn default_thermal_spoke_angle_rad(shape: &PadShape) -> f64 {
+    match shape {
+        PadShape::Circle { .. } => std::f64::consts::FRAC_PI_4,
+        PadShape::Rect { .. }
+        | PadShape::Oval { .. }
+        | PadShape::RoundRect { .. }
+        | PadShape::Polygons(_) => 0.0,
+    }
+}
+
+/// Construct the 4 **Thermal Relief** spoke rectangles for `pad` (45°/135°/225°/315°
+/// for [`PadShape::Circle`] matching KiCad 10; 0°/90°/180°/270° in pad-local coordinates
+/// for all other shapes, rotated by `pad.rotation_mdeg`).
 ///
 /// Spoke width is floored by `min_thickness`. Each spoke extends from the pad center
 /// across the thermal relief air gap (`thermal_gap`) and into the surrounding pour.
@@ -199,37 +213,58 @@ pub fn thermal_spokes_for_pad(
     let spoke_w = thermal_bridge_width.max(min_thickness).0.max(2);
     let half_w = (spoke_w as f64) * 0.5;
 
-    let (pad_hx, pad_hy) = match pad.shape {
+    let (neg_x, pos_x, neg_y, pos_y) = match &pad.shape {
         PadShape::Circle { diameter } => {
             let r = (diameter.0 as f64) * 0.5;
-            (r, r)
+            (r, r, r, r)
         }
         PadShape::Rect { width, height }
         | PadShape::Oval { width, height }
         | PadShape::RoundRect { width, height, .. } => {
-            ((width.0 as f64) * 0.5, (height.0 as f64) * 0.5)
+            let hx = (width.0 as f64) * 0.5;
+            let hy = (height.0 as f64) * 0.5;
+            (hx, hx, hy, hy)
+        }
+        PadShape::Polygons(_) => {
+            let bb = pad.shape.bbox(Point::ORIGIN);
+            (
+                (-bb.min.x.0 as f64).max(0.0),
+                (bb.max.x.0 as f64).max(0.0),
+                (-bb.min.y.0 as f64).max(0.0),
+                (bb.max.y.0 as f64).max(0.0),
+            )
         }
     };
-    let drill_r = pad.drill.map_or(0.0, |d| ceil_half_i64(d.0) as f64);
-    let pad_hx = pad_hx.max(drill_r);
-    let pad_hy = pad_hy.max(drill_r);
-
+    let (drill_hx, drill_hy) = match pad.drill {
+        Some(pcb_core::DrillShape::Circle(d)) => {
+            let r = ceil_half_i64(d.0) as f64;
+            (r, r)
+        }
+        Some(pcb_core::DrillShape::Oval { width, height }) => (
+            ceil_half_i64(width.0) as f64,
+            ceil_half_i64(height.0) as f64,
+        ),
+        None => (0.0, 0.0),
+    };
     let gap_circ = circumscribed_radius(thermal_gap.0.max(0), CIRCLE_SIDES) as f64;
     // Extend past the thermal void by at least half the min_thickness + 50 um so the spoke
     // bridges cleanly into the surrounding opened pour even near rounded erosion corners.
     let overlap = ((min_thickness.0 / 2).max(50_000)) as f64;
-    let reach_x = pad_hx + gap_circ + overlap;
-    let reach_y = pad_hy + gap_circ + overlap;
+    let reach_pos_x = pos_x.max(drill_hx) + gap_circ + overlap;
+    let reach_neg_x = neg_x.max(drill_hx) + gap_circ + overlap;
+    let reach_pos_y = pos_y.max(drill_hy) + gap_circ + overlap;
+    let reach_neg_y = neg_y.max(drill_hy) + gap_circ + overlap;
 
-    let rad = pad.rotation_rad();
+    let center = pad.copper_center();
+    let rad = pad.rotation_rad() + default_thermal_spoke_angle_rad(&pad.shape);
     let cos_r = rad.cos();
     let sin_r = rad.sin();
     let to_world = |lx: f64, ly: f64| -> IntPoint<i64> {
         let wx = lx * cos_r - ly * sin_r;
         let wy = lx * sin_r + ly * cos_r;
         IntPoint::new(
-            pad.position.x.0 + wx.round() as i64,
-            pad.position.y.0 + wy.round() as i64,
+            center.x.0 + wx.round() as i64,
+            center.y.0 + wy.round() as i64,
         )
     };
 
@@ -243,13 +278,13 @@ pub fn thermal_spokes_for_pad(
     };
 
     [
-        // +X spoke (from -half_w to +reach_x so spokes meet cleanly at pad center)
-        make_rect(-half_w, -half_w, reach_x, half_w),
+        // +X spoke (from -half_w to +reach_pos_x so spokes meet cleanly at pad center)
+        make_rect(-half_w, -half_w, reach_pos_x, half_w),
         // -X spoke
-        make_rect(-reach_x, -half_w, half_w, half_w),
+        make_rect(-reach_neg_x, -half_w, half_w, half_w),
         // +Y spoke
-        make_rect(-half_w, -half_w, half_w, reach_y),
+        make_rect(-half_w, -half_w, half_w, reach_pos_y),
         // -Y spoke
-        make_rect(-half_w, -reach_y, half_w, half_w),
+        make_rect(-half_w, -reach_neg_y, half_w, half_w),
     ]
 }

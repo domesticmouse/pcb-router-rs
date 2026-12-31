@@ -9,8 +9,8 @@ use std::mem::size_of;
 
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon, IndexedPolygon};
 use pcb_core::{
-    Board, FilledZone, IndexedTrack, IndexedVia, NetId, Nm, Point, Rect, RouteError, RouteSeed,
-    Segment, resolve_layer_index, resolve_via_span_indices,
+    Board, CopperGraphicShape, FilledZone, IndexedTrack, IndexedVia, NetId, Nm, Point, Rect,
+    RouteError, RouteSeed, Segment, resolve_layer_index, resolve_via_span_indices,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -653,8 +653,11 @@ pub struct StaticIndex<'a> {
     board: &'a Board,
     pad_trees: Vec<AabbTree>,
     drill_tree: AabbTree,
+    exposed_thermal_pads: Vec<bool>,
     keepout_trees: Vec<AabbTree>,
     keepout_polys: Vec<Option<IndexedPolygon<'a>>>,
+    copper_graphic_trees: Vec<AabbTree>,
+    copper_graphic_polys: Vec<Option<IndexedPolygon<'a>>>,
     locked_tracks: Vec<IndexedTrack>,
     locked_track_trees: Vec<AabbTree>,
     locked_vias: Vec<IndexedVia>,
@@ -698,20 +701,9 @@ impl<'a> StaticIndex<'a> {
         let mut drill_entries: Vec<AabbEntry> = Vec::new();
         let mut max_pad_drill_nm = 0i64;
         for (pi, pad) in board.pads.iter().enumerate() {
-            let mut flashed_bb = pad.bbox();
-            let drill_bb = pad.drill.map(|drill| {
-                max_pad_drill_nm = max_pad_drill_nm.max(drill.0);
-                let dbb = Rect::from_center_size(pad.position, drill, drill);
-                flashed_bb = Rect {
-                    min: Point::new(
-                        flashed_bb.min.x.min(dbb.min.x),
-                        flashed_bb.min.y.min(dbb.min.y),
-                    ),
-                    max: Point::new(
-                        flashed_bb.max.x.max(dbb.max.x),
-                        flashed_bb.max.y.max(dbb.max.y),
-                    ),
-                };
+            let flashed_bb = pad.total_bbox();
+            let drill_bb = pad.drill.zip(pad.drill_bbox()).map(|(drill, dbb)| {
+                max_pad_drill_nm = max_pad_drill_nm.max(drill.max_extent().0);
                 drill_entries.push(AabbEntry {
                     bbox: dbb,
                     index: pi as u32,
@@ -734,6 +726,7 @@ impl<'a> StaticIndex<'a> {
         }
         let pad_trees = pad_entries.into_iter().map(AabbTree::build).collect();
         let drill_tree = AabbTree::build(drill_entries);
+        let exposed_thermal_pads = board.exposed_thermal_pad_flags();
 
         // 2. Keepouts (tracks or vias restricted).
         let mut ko_entries: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl];
@@ -755,6 +748,27 @@ impl<'a> StaticIndex<'a> {
             }
         }
         let keepout_trees = ko_entries.into_iter().map(AabbTree::build).collect();
+
+        // 2b. Fixed netless Copper Graphics (raw copper AABBs + indexed polygons).
+        let mut cg_entries: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl];
+        let mut copper_graphic_polys: Vec<Option<IndexedPolygon<'a>>> =
+            Vec::with_capacity(board.copper_graphics.len());
+        for (cgi, cg) in board.copper_graphics.iter().enumerate() {
+            let ipoly = match &cg.shape {
+                CopperGraphicShape::Segment { .. } => None,
+                CopperGraphicShape::Polygon(poly) => Some(IndexedPolygon::new(poly)),
+            };
+            copper_graphic_polys.push(ipoly);
+            if let Ok(li) = resolve_layer_index(board, cg.layer)
+                && let Some(bbox) = cg.bbox()
+            {
+                cg_entries[li as usize].push(AabbEntry {
+                    bbox,
+                    index: cgi as u32,
+                });
+            }
+        }
+        let copper_graphic_trees = cg_entries.into_iter().map(AabbTree::build).collect();
 
         // 3. Locked & non-ripup seed tracks and vias.
         let skip_set: FxHashSet<NetId> = seed.skip_nets.iter().copied().collect();
@@ -912,13 +926,24 @@ impl<'a> StaticIndex<'a> {
                 max_clr = max_clr.max(c.0);
             }
         }
+        for pad in &board.pads {
+            if let Some(c) = pad.clearance {
+                max_clr = max_clr.max(c.0.max(floor_clr));
+            }
+        }
+        max_clr = max_clr
+            .max(board.rules.effective_min_hole_clearance().0.max(0))
+            .max(board.rules.effective_min_hole_to_hole().0.max(0));
 
         Ok(Self {
             board,
             pad_trees,
             drill_tree,
+            exposed_thermal_pads,
             keepout_trees,
             keepout_polys,
+            copper_graphic_trees,
+            copper_graphic_polys,
             locked_tracks,
             locked_track_trees,
             locked_vias,
@@ -956,6 +981,15 @@ impl<'a> StaticIndex<'a> {
         &self.drill_tree
     }
 
+    /// Returns `true` when `board.pads[pad_idx]` is classified as an **Exposed Thermal Pad**.
+    #[inline]
+    pub fn is_exposed_thermal_pad(&self, pad_idx: usize) -> bool {
+        self.exposed_thermal_pads
+            .get(pad_idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Per-layer keepout BVHs (only keepouts restricting tracks or vias).
     #[inline]
     pub fn keepout_trees(&self) -> &[AabbTree] {
@@ -966,6 +1000,18 @@ impl<'a> StaticIndex<'a> {
     #[inline]
     pub fn keepout_polys(&self) -> &[Option<IndexedPolygon<'a>>] {
         &self.keepout_polys
+    }
+
+    /// Per-layer BVHs over fixed netless `board.copper_graphics` (raw copper AABBs).
+    #[inline]
+    pub fn copper_graphic_trees(&self) -> &[AabbTree] {
+        &self.copper_graphic_trees
+    }
+
+    /// Optional [`IndexedPolygon`] accelerators aligned with `board.copper_graphics`.
+    #[inline]
+    pub fn copper_graphic_polys(&self) -> &[Option<IndexedPolygon<'a>>] {
+        &self.copper_graphic_polys
     }
 
     /// Locked and non-ripup seed tracks.
@@ -1028,6 +1074,18 @@ impl<'a> StaticIndex<'a> {
         self.max_board_clearance_nm
     }
 
+    /// Effective **Hole-to-Copper Clearance** DRC floor in nanometers (`>= 0`).
+    #[inline]
+    pub fn min_hole_clearance_nm(&self) -> i64 {
+        self.board.rules.effective_min_hole_clearance().0.max(0)
+    }
+
+    /// Effective **Hole-to-Hole Clearance** DRC floor in nanometers (`>= 0`).
+    #[inline]
+    pub fn min_hole_to_hole_nm(&self) -> i64 {
+        self.board.rules.effective_min_hole_to_hole().0.max(0)
+    }
+
     /// O(1) pairwise effective clearance matching [`Board::effective_clearance`], in nanometers.
     #[inline]
     pub fn effective_clearance_nm(&self, a: Option<NetId>, b: Option<NetId>) -> i64 {
@@ -1078,6 +1136,19 @@ impl<'a> StaticIndex<'a> {
         bytes += self.keepout_polys.capacity() * size_of::<Option<IndexedPolygon<'a>>>();
         bytes += self
             .keepout_polys
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(IndexedPolygon::heap_bytes)
+            .sum::<usize>();
+        bytes += self.copper_graphic_trees.capacity() * size_of::<AabbTree>();
+        bytes += self
+            .copper_graphic_trees
+            .iter()
+            .map(AabbTree::heap_bytes)
+            .sum::<usize>();
+        bytes += self.copper_graphic_polys.capacity() * size_of::<Option<IndexedPolygon<'a>>>();
+        bytes += self
+            .copper_graphic_polys
             .iter()
             .filter_map(Option::as_ref)
             .map(IndexedPolygon::heap_bytes)
@@ -1554,6 +1625,11 @@ mod tests {
             drill: Nm::from_um(300),
             start_layer: pcb_core::LayerId(0),
             end_layer: pcb_core::LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let via_n2 = pcb_core::Via {
             net: n2,
@@ -1562,6 +1638,11 @@ mod tests {
             drill: Nm::from_um(250),
             start_layer: pcb_core::LayerId(0),
             end_layer: pcb_core::LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
 
         // Case A: allow_ripup = false, skip_nets empty -> all existing tracks/vias become locked.
@@ -1615,6 +1696,11 @@ mod tests {
             drill: Nm::from_um(250),
             start_layer: pcb_core::LayerId(0),
             end_layer: pcb_core::LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let seed_skip_n1 = RouteSeed {
             existing_tracks: vec![track_n1, track_n2, track_single],
@@ -1678,6 +1764,8 @@ mod tests {
             trace_width: None,
             min_trace_width: None,
             clearance: Some(Nm::from_um(350)),
+            via_diameter: None,
+            via_drill: None,
         });
 
         let idx_v = StaticIndex::build(&board_v, &RouteSeed::default()).expect("variable index");

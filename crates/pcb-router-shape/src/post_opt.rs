@@ -387,9 +387,13 @@ fn compute_net_anchors(
 
     // 1. Same-net pad centers (SMD & THT) on every occupied layer.
     for pad in board.pads_on_net(net) {
+        let c = pad.copper_center();
         for (li, layer) in board.layers.iter().enumerate() {
             if pad.layers.contains(layer.id) {
-                anchors.insert((pad.position, li as u8));
+                anchors.insert((c, li as u8));
+                if c != pad.position {
+                    anchors.insert((pad.position, li as u8));
+                }
             }
         }
     }
@@ -570,9 +574,14 @@ pub fn make_through_via(board: &Board, net: NetId, position: Point) -> Via {
     Via {
         net,
         position,
-        diameter: board.rules.via_diameter,
-        drill: board.rules.via_drill,
+        diameter: board.effective_via_diameter(net),
+        drill: board.effective_via_drill(net),
         start_layer: board.layers[0].id,
         end_layer: board.layers[board.layers.len() - 1].id,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }
 }

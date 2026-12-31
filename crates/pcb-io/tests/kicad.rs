@@ -106,6 +106,8 @@ fn kicad_pro_rules_override_defaults() {
                     "min_via_diameter": 0.45,
                     "min_through_hole_diameter": 0.2,
                     "min_via_annular_width": 0.1,
+                    "min_hole_clearance": 0.25,
+                    "min_hole_to_hole": 0.3,
                     "min_copper_edge_clearance": 0.3
                 }
             }
@@ -134,6 +136,11 @@ fn kicad_pro_rules_override_defaults() {
         loaded.board.rules.min_via_annular_ring,
         Some(Nm::from_mm(0.1))
     );
+    assert_eq!(
+        loaded.board.rules.min_hole_clearance,
+        Some(Nm::from_mm(0.25))
+    );
+    assert_eq!(loaded.board.rules.min_hole_to_hole, Some(Nm::from_mm(0.3)));
     assert_eq!(loaded.board.rules.edge_clearance, Nm::from_mm(0.3));
     // Larger `Default` netclass Routing Targets are preserved (never clamped to DesignRules::default()).
     assert_eq!(loaded.board.rules.trace_width, Nm::from_mm(0.35));
@@ -141,6 +148,41 @@ fn kicad_pro_rules_override_defaults() {
     assert_eq!(loaded.board.rules.via_diameter, Nm::from_mm(0.8));
     assert_eq!(loaded.board.rules.via_drill, Nm::from_mm(0.4));
     assert!(loaded.board.validate().is_ok());
+
+    // Zero values are preserved as Some(0 nm); negative values are ignored; overrides take precedence.
+    let pro_zero_neg = r#"{
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_hole_clearance": 0.0,
+                    "min_hole_to_hole": -0.5
+                }
+            }
+        }
+    }"#;
+    let loaded_zn = parse_kicad_pcb_str(
+        SAMPLE_KICAD_8,
+        Some(pro_zero_neg),
+        &KicadLoadOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(loaded_zn.board.rules.min_hole_clearance, Some(Nm::ZERO));
+    assert_eq!(loaded_zn.board.rules.min_hole_to_hole, None);
+
+    let mut ov_opts = KicadLoadOptions::default();
+    ov_opts.rules_override.min_hole_clearance = Some(Nm::from_mm(0.35));
+    ov_opts.rules_override.min_hole_to_hole = Some(Nm::from_mm(0.4));
+    assert!(!ov_opts.rules_override.is_empty());
+    let loaded_ov = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &ov_opts).unwrap();
+    assert_eq!(loaded_ov.metadata.rule_source, RuleSource::Override);
+    assert_eq!(
+        loaded_ov.board.rules.min_hole_clearance,
+        Some(Nm::from_mm(0.35))
+    );
+    assert_eq!(
+        loaded_ov.board.rules.min_hole_to_hole,
+        Some(Nm::from_mm(0.4))
+    );
 }
 
 #[test]
@@ -658,7 +700,13 @@ fn fallback_bounds_without_edge_cuts_and_open_segment_chaining() {
     assert!(loaded.board.outline.width() > Nm::from_mm(10.0));
     assert!(loaded.board.outline.height() > Nm::from_mm(5.0));
     assert_eq!(loaded.board.pads.len(), 2);
-    assert_eq!(loaded.board.pads[0].drill, Some(Nm::from_mm(0.8)));
+    assert_eq!(
+        loaded.board.pads[0].drill,
+        Some(pcb_core::DrillShape::Oval {
+            width: Nm::from_mm(0.8),
+            height: Nm::from_mm(0.6),
+        })
+    );
 
     // Board with Edge.Cuts formed from 4 unordered gr_line segments exercises chain_open_segments_mm.
     let chained_edge_pcb = r#"
@@ -1969,7 +2017,7 @@ fn per_net_rule_overrides_clamp_min_trace_width_and_target_width() {
         NetRuleOverride {
             trace_width: Some(Nm::from_mm(0.18)),
             min_trace_width: Some(Nm::from_mm(0.32)),
-            clearance: None,
+            ..NetRuleOverride::default()
         },
     );
     let loaded_both = parse_kicad_pcb_str(SAMPLE_KICAD_8, Some(pro), &both_opts).unwrap();
@@ -2456,14 +2504,13 @@ fn pad_warning_cap_is_independent_of_prior_board_warnings() {
             r#"      (footprint "Test:FP{i}" (at {i} 2) (property "Reference" "R{i}") (zone_connect 99))"#
         );
     }
-    // Now add 19 custom/trapezoid pads in a subsequent footprint.
+    // Now add 19 unrecognized-shape pads in a subsequent footprint.
     body.push_str("      (footprint \"Test:CUSTOM\" (at 2 6) (property \"Reference\" \"U1\")\n");
     for i in 1..=19 {
-        let shape = if i % 2 == 0 { "trapezoid" } else { "custom" };
         let x = f64::from(i);
         let _ = writeln!(
             body,
-            r#"        (pad "{i}" smd {shape} (at {x} 0) (size 0.8 0.8) (layers "F.Cu") (net "GND"))"#
+            r#"        (pad "{i}" smd future_shape (at {x} 0) (size 0.8 0.8) (layers "F.Cu") (net "GND"))"#
         );
     }
     body.push_str("      )\n");
@@ -2499,4 +2546,900 @@ fn pad_warning_cap_is_independent_of_prior_board_warnings() {
         pad_warnings, 16,
         "dedicated pad warning cap must emit 16 pad warnings regardless of prior warnings"
     );
+}
+
+#[test]
+fn parses_trapezoid_and_custom_pads_convexhull_and_outline() {
+    let pcb = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+      (net 0 "")
+      (net 1 "SIG1")
+      (net 2 "GND")
+      (footprint "Test:POLY" (layer "F.Cu") (at 10 10)
+        (property "Reference" "U1")
+        (pad "1" smd trapezoid (at 0 0) (size 4 2) (rect_delta 1 0) (layers "F.Cu") (net 1 "SIG1"))
+        (pad "2" smd trapezoid (at 8 0) (size 4 2) (rect_delta 0 1) (layers "F.Cu") (net 1 "SIG1"))
+        (pad "3" smd custom (at 16 0) (size 1 1) (layers "F.Cu") (net 2 "GND")
+          (options (clearance outline) (anchor rect))
+          (primitives
+            (gr_poly (pts (xy -0.5 0.5) (xy 2.5 0.5) (xy 2.5 -0.5) (xy -0.5 -0.5)) (width 0) (fill yes))
+            (gr_line (start 0 0) (end 0 -2) (width 0.8))
+          )
+        )
+        (pad "4" smd custom (at 24 0) (size 1 1) (layers "F.Cu") (net 2 "GND")
+          (options (clearance convexhull) (anchor circle))
+          (primitives
+            (gr_rect (start -0.5 -0.5) (end 2.5 0.5) (width 0) (fill yes))
+            (gr_rect (start -0.5 -2.5) (end 0.5 0.5) (width 0) (fill yes))
+          )
+        )
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default())
+        .expect("trapezoid & custom pad board must parse");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .all(|w| !w.contains("as bounding rect")),
+        "trapezoid and custom pads must not emit bounding-rect warnings: {:?}",
+        loaded.warnings
+    );
+
+    let pad = |name: &str| {
+        loaded
+            .board
+            .pads
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing pad {name}"))
+    };
+
+    // U1.1: trapezoid (size 4 2) (rect_delta 1 0) -> left height 3 mm, right height 1 mm.
+    match &pad("U1.1").shape {
+        pcb_core::PadShape::Polygons(polys) => {
+            assert_eq!(polys.len(), 1);
+            assert_eq!(
+                polys[0].vertices,
+                vec![
+                    pcb_core::Point::mm(-2.0, -1.5),
+                    pcb_core::Point::mm(2.0, -0.5),
+                    pcb_core::Point::mm(2.0, 0.5),
+                    pcb_core::Point::mm(-2.0, 1.5),
+                ]
+            );
+        }
+        other => panic!("expected Polygons for U1.1, got {other:?}"),
+    }
+
+    // U1.2: trapezoid (size 4 2) (rect_delta 0 1) -> math bottom width 5 mm, top width 3 mm.
+    match &pad("U1.2").shape {
+        pcb_core::PadShape::Polygons(polys) => {
+            assert_eq!(polys.len(), 1);
+            assert_eq!(
+                polys[0].vertices,
+                vec![
+                    pcb_core::Point::mm(-2.5, -1.0),
+                    pcb_core::Point::mm(2.5, -1.0),
+                    pcb_core::Point::mm(1.5, 1.0),
+                    pcb_core::Point::mm(-1.5, 1.0),
+                ]
+            );
+        }
+        other => panic!("expected Polygons for U1.2, got {other:?}"),
+    }
+
+    // U1.3: custom (clearance outline) -> anchor + 2 primitives = 3 polygons; notch at (+1.5, +1.5)
+    // in pad-local math coordinates (above the horizontal bar, right of the vertical gr_line)
+    // has positive distance!
+    let p3 = pad("U1.3");
+    match &p3.shape {
+        pcb_core::PadShape::Polygons(polys) => assert_eq!(polys.len(), 3),
+        other => panic!("expected Polygons for U1.3, got {other:?}"),
+    }
+    let notch_world = pcb_core::Point::nm(
+        p3.position.x.0 + pcb_core::Nm::from_mm(1.5).0,
+        p3.position.y.0 + pcb_core::Nm::from_mm(1.5).0,
+    );
+    assert!(
+        pcb_core::distance::point_to_pad_distance_nm(notch_world, p3) > 900_000.0,
+        "outline custom pad must preserve concave L-notch"
+    );
+
+    // U1.4: custom (clearance convexhull) -> collapsed to 1 convex hull polygon; the L-notch
+    // midpoint (+1.0, +1.0) in pad-local math coordinates lies inside the convex hull (distance 0).
+    let p4 = pad("U1.4");
+    match &p4.shape {
+        pcb_core::PadShape::Polygons(polys) => assert_eq!(polys.len(), 1),
+        other => panic!("expected 1 convex-hull polygon for U1.4, got {other:?}"),
+    }
+    let hull_inner = pcb_core::Point::nm(
+        p4.position.x.0 + pcb_core::Nm::from_mm(1.0).0,
+        p4.position.y.0 + pcb_core::Nm::from_mm(1.0).0,
+    );
+    assert_eq!(
+        pcb_core::distance::point_to_pad_distance_nm(hull_inner, p4),
+        0.0,
+        "convexhull custom pad must fill the concave L-notch"
+    );
+}
+
+#[test]
+fn parses_per_netclass_via_targets_and_clamps_partial_overrides() {
+    let pcb = r#"(kicad_pcb
+      (version 20240108)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+        (44 "Edge.Cuts" user)
+      )
+      (net 0 "")
+      (net 1 "GND")
+      (net 2 "PWR")
+      (net 3 "DRILL_ONLY")
+      (net 4 "DIAM_ONLY")
+      (net 5 "BELOW_FLOOR")
+      (net 6 "COMPOSITE")
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (footprint "Test:FP" (at 10 10)
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "GND"))
+        (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net 2 "PWR"))
+        (pad "3" smd circle (at 4 0) (size 1 1) (layers "F.Cu") (net 3 "DRILL_ONLY"))
+        (pad "4" smd circle (at 6 0) (size 1 1) (layers "F.Cu") (net 4 "DIAM_ONLY"))
+        (pad "5" smd circle (at 8 0) (size 1 1) (layers "F.Cu") (net 5 "BELOW_FLOOR"))
+        (pad "6" smd circle (at 10 0) (size 1 1) (layers "F.Cu") (net 6 "COMPOSITE"))
+      )
+    )"#;
+
+    let pro = r#"{
+      "board": {
+        "design_settings": {
+          "rules": {
+            "min_via_diameter": 0.45,
+            "min_through_hole_diameter": 0.20,
+            "min_via_annular_width": 0.10
+          }
+        }
+      },
+      "net_settings": {
+        "classes": [
+          { "name": "Default", "track_width": 0.25, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30 },
+          { "name": "Power", "priority": 1, "via_diameter": 1.00, "via_drill": 0.50 },
+          { "name": "DrillOnly", "priority": 2, "via_drill": 0.50 },
+          { "name": "DiamOnly", "priority": 2, "via_diameter": 0.45 },
+          { "name": "TooSmall", "priority": 2, "via_diameter": 0.30, "via_drill": 0.10 },
+          { "name": "HiDiam", "priority": 1, "via_diameter": 0.90 },
+          { "name": "LoDrill", "priority": 2, "via_diameter": 0.70, "via_drill": 0.40 }
+        ],
+        "netclass_assignments": {
+          "PWR": "Power",
+          "DRILL_ONLY": "DrillOnly",
+          "DIAM_ONLY": "DiamOnly",
+          "BELOW_FLOOR": "TooSmall",
+          "COMPOSITE": ["LoDrill", "HiDiam"]
+        }
+      }
+    }"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, Some(pro), &KicadLoadOptions::default())
+        .expect("board with per-netclass vias must load");
+    assert_eq!(loaded.board.validate(), Ok(()));
+
+    let net_by_name = |name: &str| {
+        loaded
+            .board
+            .nets
+            .iter()
+            .find(|n| n.name == name)
+            .expect(name)
+    };
+
+    // Unassigned net falls back to board Default rules.
+    let gnd = net_by_name("GND");
+    assert_eq!(gnd.via_diameter, None);
+    assert_eq!(gnd.via_drill, None);
+    assert_eq!(
+        loaded.board.effective_via_diameter(gnd.id),
+        Nm::from_mm(0.60)
+    );
+    assert_eq!(loaded.board.effective_via_drill(gnd.id), Nm::from_mm(0.30));
+
+    // Power netclass sets both diameter and drill.
+    let pwr = net_by_name("PWR");
+    assert_eq!(pwr.via_diameter, Some(Nm::from_mm(1.00)));
+    assert_eq!(pwr.via_drill, Some(Nm::from_mm(0.50)));
+
+    // Partial via_drill=0.50 with default via_diameter=0.60 violates min_via_annular_ring=0.10:
+    // diameter is automatically raised to 0.50 + 2*0.10 = 0.70.
+    let drill_only = net_by_name("DRILL_ONLY");
+    assert_eq!(drill_only.via_drill, Some(Nm::from_mm(0.50)));
+    assert_eq!(drill_only.via_diameter, Some(Nm::from_mm(0.70)));
+
+    // Partial via_diameter=0.45 with default via_drill=0.30 violates min_via_annular_ring=0.10:
+    // diameter is automatically raised to 0.30 + 2*0.10 = 0.50.
+    let diam_only = net_by_name("DIAM_ONLY");
+    assert_eq!(diam_only.via_diameter, Some(Nm::from_mm(0.50)));
+    assert_eq!(diam_only.via_drill, None);
+
+    // Below-floor netclass is clamped up to min_via_diameter=0.45 and min_via_drill=0.20.
+    let below_floor = net_by_name("BELOW_FLOOR");
+    assert_eq!(below_floor.via_diameter, Some(Nm::from_mm(0.45)));
+    assert_eq!(below_floor.via_drill, Some(Nm::from_mm(0.20)));
+
+    // Composite netclasses resolve via_diameter and via_drill independently by priority:
+    // HiDiam (priority 1) supplies via_diameter=0.90; LoDrill (priority 2) supplies via_drill=0.40.
+    let composite = net_by_name("COMPOSITE");
+    assert_eq!(composite.via_diameter, Some(Nm::from_mm(0.90)));
+    assert_eq!(composite.via_drill, Some(Nm::from_mm(0.40)));
+
+    // NetRuleOverride via_diameter / via_drill merge field-by-field and clamp partial overrides.
+    assert!(
+        !NetRuleOverride {
+            via_diameter: Some(Nm::from_mm(0.8)),
+            ..NetRuleOverride::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !NetRuleOverride {
+            via_drill: Some(Nm::from_mm(0.4)),
+            ..NetRuleOverride::default()
+        }
+        .is_empty()
+    );
+
+    let mut ov_opts = KicadLoadOptions::default();
+    ov_opts.rules_override.nets.insert(
+        "GND".to_string(),
+        NetRuleOverride {
+            via_drill: Some(Nm::from_mm(0.55)),
+            ..NetRuleOverride::default()
+        },
+    );
+    let loaded_ov = parse_kicad_pcb_str(pcb, Some(pro), &ov_opts).unwrap();
+    assert_eq!(loaded_ov.metadata.rule_source, RuleSource::Override);
+    let gnd_ov = loaded_ov
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .unwrap();
+    assert_eq!(gnd_ov.via_drill, Some(Nm::from_mm(0.55)));
+    assert_eq!(gnd_ov.via_diameter, Some(Nm::from_mm(0.75)));
+}
+
+#[test]
+fn min_resolved_spokes_loads_from_kicad_pro_zone_and_override() {
+    let pcb = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "Test:Pad"
+        (layer "F.Cu") (at 5 5)
+        (property "Reference" "U1")
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "GND")
+          (thermal_bridge_angle 45)
+        )
+      )
+      (zone (net "GND") (layer "F.Cu")
+        (connect_pads (clearance 0.3))
+        (min_thickness 0.25)
+        (min_resolved_spokes 3)
+        (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.4))
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19)))
+      )
+      (zone (net "GND") (layer "B.Cu")
+        (connect_pads (clearance 0.3))
+        (min_thickness 0.25)
+        (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.4))
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19)))
+      )
+    )"#;
+
+    let pro = r#"{
+      "board": {
+        "design_settings": {
+          "rules": {
+            "min_resolved_spokes": 2
+          }
+        }
+      }
+    }"#;
+
+    // 1. Without .kicad_pro, board min_resolved_spokes defaults to None.
+    let no_pro = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default())
+        .expect("parse without .kicad_pro");
+    assert_eq!(no_pro.board.rules.min_resolved_spokes, None);
+    assert_eq!(no_pro.board.zones[0].min_resolved_spokes, Some(3));
+    assert_eq!(no_pro.board.zones[1].min_resolved_spokes, None);
+    assert_eq!(
+        no_pro.board.zones[0].effective_min_resolved_spokes(&no_pro.board.rules),
+        3
+    );
+    assert_eq!(
+        no_pro.board.zones[1].effective_min_resolved_spokes(&no_pro.board.rules),
+        0
+    );
+    assert!(
+        no_pro
+            .warnings
+            .iter()
+            .any(|w| w.contains("per-pad thermal relief override")),
+        "per-pad thermal_bridge_angle must remain a non-fatal import warning: {:?}",
+        no_pro.warnings
+    );
+
+    // 2. With .kicad_pro, board rule loads Some(2) and zone without override inherits 2.
+    let with_pro = parse_kicad_pcb_str(pcb, Some(pro), &KicadLoadOptions::default())
+        .expect("parse with .kicad_pro");
+    assert_eq!(with_pro.metadata.rule_source, RuleSource::KicadPro);
+    assert_eq!(with_pro.board.rules.min_resolved_spokes, Some(2));
+    assert_eq!(
+        with_pro.board.zones[0].effective_min_resolved_spokes(&with_pro.board.rules),
+        3
+    );
+    assert_eq!(
+        with_pro.board.zones[1].effective_min_resolved_spokes(&with_pro.board.rules),
+        2
+    );
+
+    // 3. Explicit DesignRulesOverride takes highest precedence over .kicad_pro.
+    let ov_opts = KicadLoadOptions {
+        rules_override: DesignRulesOverride {
+            min_resolved_spokes: Some(0),
+            ..DesignRulesOverride::default()
+        },
+        ..KicadLoadOptions::default()
+    };
+    assert!(!ov_opts.rules_override.is_empty());
+    let with_ov = parse_kicad_pcb_str(pcb, Some(pro), &ov_opts).expect("parse with override");
+    assert_eq!(with_ov.metadata.rule_source, RuleSource::Override);
+    assert_eq!(with_ov.board.rules.min_resolved_spokes, Some(0));
+    assert_eq!(
+        with_ov.board.zones[1].effective_min_resolved_spokes(&with_ov.board.rules),
+        0
+    );
+}
+
+#[test]
+fn flattens_positive_pad_and_footprint_local_clearance_overrides() {
+    let pcb = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (footprint "Test:FP_OVERRIDDEN" (at 5 5)
+        (property "Reference" "U1")
+        (clearance 0.45)
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "SIG"))
+        (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net "SIG") (clearance 0.12))
+        (pad "3" smd circle (at 4 0) (size 1 1) (layers "F.Cu") (net "SIG") (clearance 0))
+        (pad "4" smd circle (at 6 0) (size 1 1) (layers "F.Cu") (net "SIG") (clearance -0.1))
+        (pad "5" np_thru_hole circle (at 8 0) (size 2 2) (drill 2) (layers "*.Cu"))
+        (pad "6" np_thru_hole circle (at 11 0) (size 2 2) (drill 2) (layers "*.Cu") (clearance 0.75))
+      )
+      (footprint "Test:FP_ZERO" (at 5 12)
+        (property "Reference" "U2")
+        (clearance 0)
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "SIG"))
+        (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net "SIG") (clearance 0.6))
+        (pad "3" smd circle (at 4 0) (size 1 1) (layers "F.Cu") (net "SIG") (clearance -0.25))
+      )
+    )"#;
+
+    let loaded =
+        parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).expect("parse clearance pcb");
+    assert_eq!(loaded.board.validate(), Ok(()));
+
+    let pad_clr = |name: &str| {
+        loaded
+            .board
+            .pads
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing pad {name}"))
+            .clearance
+    };
+
+    assert_eq!(pad_clr("U1.1"), Some(Nm::from_mm(0.45))); // inherited from footprint
+    assert_eq!(pad_clr("U1.2"), Some(Nm::from_mm(0.12))); // pad overrides footprint (tighter)
+    assert_eq!(pad_clr("U1.3"), Some(Nm::from_mm(0.45))); // pad 0 inherits footprint
+    assert_eq!(pad_clr("U1.4"), Some(Nm::from_mm(0.45))); // negative pad ignored -> inherits footprint
+    assert_eq!(pad_clr("U1.5"), Some(Nm::from_mm(0.45))); // NPTH inherits footprint
+    assert_eq!(pad_clr("U1.6"), Some(Nm::from_mm(0.75))); // NPTH pad overrides footprint
+    assert_eq!(pad_clr("U2.1"), None); // footprint 0 ignored
+    assert_eq!(pad_clr("U2.2"), Some(Nm::from_mm(0.60))); // pad override with no footprint override
+    assert_eq!(pad_clr("U2.3"), None); // negative pad clearance ignored
+}
+
+#[test]
+fn parse_pad_identity_property_mask_and_via_protection_variants() {
+    use pcb_core::{PadIdentity, PadMaskSides, PadProperty, ViaInPadPolicy, ViaProtection};
+
+    let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+        (layers
+            (0 "F.Cu" signal)
+            (2 "B.Cu" signal)
+            (37 "F.Mask" user)
+            (38 "B.Mask" user)
+            (44 "Edge.Cuts" user)
+        )
+        (setup
+            (tenting (front yes) (back no))
+            (filling no)
+            (capping no)
+            (pcbplotparams (viasonmask true))
+        )
+        (net 0 "")
+        (net 1 "GND")
+        (net 2 "SIG")
+        (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+        (footprint "QFN" (layer "F.Cu") (at 5 5)
+            (property "Reference" "U1")
+            (attr smd)
+            (pad "1" smd rect (at -2 0) (size 0.5 0.8) (layers "F.Cu" "F.Mask") (net 2 "SIG"))
+            (pad "2" smd rect (at 2 0) (size 0.5 0.8) (layers "F.Cu") (property pad_prop_bga) (net 2 "SIG"))
+            (pad "EP" smd rect (at 0 0) (size 3.0 3.0) (layers "F.Cu" "F.Mask") (property pad_prop_heatsink) (net 1 "GND"))
+        )
+        (footprint "DNP_PART" (layer "F.Cu") (at 15 5)
+            (property "Reference" "U2")
+            (attr smd dnp)
+            (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "B.Cu" "B.Mask") (property pad_prop_testpoint) (net 1 "GND"))
+        )
+        (via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1 "GND"))
+        (via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2 "SIG") (filling yes) (capping yes))
+        (via (at 12 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2 "SIG") (tenting none))
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+
+    // Board setup: KiCad 10 `(tenting (front yes) (back no))` overrides legacy `(viasonmask true)`.
+    assert_eq!(
+        loaded.board.rules.via_protection,
+        ViaProtection {
+            tented_front: true,
+            tented_back: false,
+            filled: false,
+            capped: false,
+        }
+    );
+
+    // Pad identity, property, and mask sides.
+    let p_sig = loaded.board.pads.iter().find(|p| p.name == "U1.1").unwrap();
+    assert_eq!(
+        p_sig.identity,
+        Some(PadIdentity {
+            refdes: "U1".into(),
+            number: "1".into(),
+            dnp_or_board_only: false,
+        })
+    );
+    assert_eq!(p_sig.property, PadProperty::None);
+    assert_eq!(
+        p_sig.mask_layers,
+        PadMaskSides {
+            front: true,
+            back: false
+        }
+    );
+
+    let p_bga = loaded.board.pads.iter().find(|p| p.name == "U1.2").unwrap();
+    assert_eq!(p_bga.property, PadProperty::Bga);
+    assert_eq!(
+        p_bga.mask_layers,
+        PadMaskSides {
+            front: false,
+            back: false
+        }
+    );
+
+    let p_ep = loaded
+        .board
+        .pads
+        .iter()
+        .find(|p| p.name == "U1.EP")
+        .unwrap();
+    assert_eq!(p_ep.property, PadProperty::Heatsink);
+
+    let p_dnp = loaded.board.pads.iter().find(|p| p.name == "U2.1").unwrap();
+    assert_eq!(
+        p_dnp.identity,
+        Some(PadIdentity {
+            refdes: "U2".into(),
+            number: "1".into(),
+            dnp_or_board_only: true,
+        })
+    );
+    assert_eq!(p_dnp.property, PadProperty::TestPoint);
+    assert_eq!(
+        p_dnp.mask_layers,
+        PadMaskSides {
+            front: false,
+            back: true
+        }
+    );
+
+    // Vias: via 0 inherits board default (None), via 1 overrides filling+capping while inheriting tenting,
+    // via 2 has `(tenting none)` which inherits board default (None).
+    assert_eq!(loaded.reference.vias.len(), 3);
+    assert_eq!(loaded.reference.vias[0].protection, None);
+    assert_eq!(
+        loaded.reference.vias[1].protection,
+        Some(ViaProtection {
+            tented_front: true,
+            tented_back: false,
+            filled: true,
+            capped: true,
+        })
+    );
+    assert_eq!(loaded.reference.vias[2].protection, None);
+
+    // Legacy `(pcbplotparams (viasonmask true))` without `(tenting ...)` sets both sides untented.
+    let legacy_pcb = r#"(kicad_pcb (version 20221018) (generator "pcbnew")
+        (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+        (setup (pcbplotparams (viasonmask true)))
+        (net 0 "") (net 1 "N1")
+        (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+        (footprint "R" (layer "F.Cu") (at 5 5)
+            (fp_text reference "R1" (at 0 0))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net 1 "N1"))
+        )
+    )"#;
+    let legacy = parse_kicad_pcb_str(legacy_pcb, None, &KicadLoadOptions::default()).unwrap();
+    assert_eq!(
+        legacy.board.rules.via_protection,
+        ViaProtection {
+            tented_front: false,
+            tented_back: false,
+            filled: false,
+            capped: false,
+        }
+    );
+
+    // DesignRulesOverride::via_in_pad overrides default ThermalPadsOnly.
+    let ov_opts = KicadLoadOptions {
+        rules_override: DesignRulesOverride {
+            via_in_pad: Some(ViaInPadPolicy::AllowFilledAndCapped),
+            ..DesignRulesOverride::default()
+        },
+        ..KicadLoadOptions::default()
+    };
+    let with_ov = parse_kicad_pcb_str(pcb, None, &ov_opts).unwrap();
+    assert_eq!(
+        with_ov.board.rules.via_in_pad,
+        ViaInPadPolicy::AllowFilledAndCapped
+    );
+}
+
+#[test]
+fn parses_copper_graphics_and_emits_copper_text_warning() {
+    use pcb_core::{CopperGraphicShape, Point};
+
+    let pcb = r#"
+(kicad_pcb (version 20241229) (generator "test")
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+    (37 "F.SilkS" user)
+  )
+  (net 0 "")
+  (net 1 "SIG")
+  (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (gr_line (start 5 5) (end 15 5) (stroke (width 0.4) (type solid)) (layer "F.Cu"))
+  (gr_arc (start 5 10) (mid 10 8) (end 15 10) (stroke (width 0.3) (type solid)) (layer "F.Cu"))
+  (gr_rect (start 2 15) (end 6 19) (stroke (width 0.2) (type solid)) (fill none) (layer "F.Cu"))
+  (gr_rect (start 10 15) (end 14 19) (stroke (width 0.4) (type solid)) (fill yes) (layer "F.Cu"))
+  (gr_circle (center 22 17) (end 24 17) (stroke (width 0.2) (type solid)) (fill none) (layer "F.Cu"))
+  (gr_circle (center 30 17) (end 32 17) (stroke (width 0.4) (type solid)) (fill solid) (layer "B.Cu"))
+  (gr_poly (pts (xy 20 5) (xy 24 5) (xy 22 9)) (stroke (width 0.2) (type solid)) (fill yes) (layer "F.Cu"))
+  (gr_poly (pts (xy 26 5) (xy 30 5) (xy 28 9)) (stroke (width 0.2) (type solid)) (fill none) (layer "B.Cu"))
+  (gr_text "LOGO" (at 35 5) (layer "F.Cu") (effects (font (size 1 1) (thickness 0.15))))
+  (gr_textbox "BOX" (start 33 8) (end 38 11) (layer "B.Cu") (effects (font (size 1 1) (thickness 0.15))))
+  (gr_line (start 1 1) (end 5 1) (stroke (width 0.2) (type solid)) (layer "F.SilkS"))
+  (footprint "Test:FP" (layer "F.Cu") (at 10 25 90)
+    (fp_line (start 0 0) (end 4 0) (stroke (width 0.25) (type solid)) (layer "F.Cu"))
+    (fp_text user "FP_CU" (at 0 2) (layer "F.Cu") (effects (font (size 1 1) (thickness 0.15))))
+    (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG"))
+  )
+)
+"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default())
+        .expect("board with copper graphics should parse and validate");
+
+    // Silkscreen gr_line must not appear in copper_graphics.
+    assert!(
+        loaded.board.copper_graphics.len() >= 10,
+        "expected segments and polygons from *.Cu primitives, got {}",
+        loaded.board.copper_graphics.len()
+    );
+
+    // Check F.Cu filled rect (10..14, 15..19) inflated by stroke/2 = 0.2 -> X in [9.8, 14.2].
+    let filled_rect = loaded.board.copper_graphics.iter().find(|cg| {
+        cg.layer == LayerId::TOP
+            && matches!(&cg.shape, CopperGraphicShape::Polygon(p) if p.bbox().is_some_and(|b|
+                (b.min.x.as_mm() - 9.8).abs() < 0.01 && (b.max.x.as_mm() - 14.2).abs() < 0.01
+            ))
+    });
+    assert!(
+        filled_rect.is_some(),
+        "filled gr_rect must be inflated by stroke.width/2 into a Polygon"
+    );
+
+    // Check B.Cu filled circle center (30, 17), r = 2.0 + 0.4/2 = 2.2 -> X in [27.8, 32.2].
+    let filled_circle = loaded.board.copper_graphics.iter().find(|cg| {
+        cg.layer == LayerId::BOTTOM
+            && matches!(&cg.shape, CopperGraphicShape::Polygon(p) if p.bbox().is_some_and(|b|
+                (b.min.x.as_mm() - 27.8).abs() < 0.01 && (b.max.x.as_mm() - 32.2).abs() < 0.01
+            ))
+    });
+    assert!(
+        filled_circle.is_some(),
+        "filled gr_circle must be inflated by stroke.width/2 into a Polygon"
+    );
+
+    // Check rotated fp_line: local (0,0)->(4,0) at fp (10,25) rot 90 CCW on screen (+Y down)
+    // maps to KiCad (10,25)->(10,21) -> board (+Y up, max_y=30): (10,5)->(10,9), width 0.25mm.
+    let fp_seg = loaded.board.copper_graphics.iter().find(|cg| {
+        cg.layer == LayerId::TOP
+            && matches!(
+                cg.shape,
+                CopperGraphicShape::Segment { start, end, width }
+                    if width == Nm::from_mm(0.25)
+                        && start == Point::mm(10.0, 5.0)
+                        && end == Point::mm(10.0, 9.0)
+            )
+    });
+    assert!(
+        fp_seg.is_some(),
+        "rotated fp_line on F.Cu must transform into board coordinates"
+    );
+
+    // Non-fatal warning must report the 3 copper text primitives (gr_text, gr_textbox, fp_text).
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("3 copper text primitive(s)")),
+        "expected copper text warning for 3 *.Cu text primitives, got: {:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn parses_copper_graphic_edge_cases_bezier_concave_hidden_text_and_rotated_fp() {
+    use pcb_core::{CopperGraphicShape, Point};
+
+    let pcb = r#"
+(kicad_pcb (version 20241229) (generator "test")
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (net 0 "")
+  (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (gr_curve
+    (pts (xy 2 5) (xy 5 2) (xy 8 8) (xy 11 5))
+    (stroke (width 0.3) (type solid))
+    (layer "F.Cu")
+  )
+  (gr_poly
+    (pts (xy 15 5) (xy 21 5) (xy 21 11) (xy 19 11) (xy 19 7) (xy 17 7) (xy 17 11) (xy 15 11))
+    (stroke (width 0.2) (type solid))
+    (fill yes)
+    (layer "F.Cu")
+  )
+  (gr_text "HIDDEN" (at 30 5) (layer "F.Cu") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+  (footprint "Test:Rot" (layer "F.Cu") (at 20 20 90)
+    (fp_rect (start 0 0) (end 4 2) (stroke (width 0.0) (type solid)) (fill yes) (layers "F&B.Cu"))
+    (fp_text user "HID2" (at 0 0) (layer "B.Cu") hide (effects (font (size 1 1) (thickness 0.15))))
+  )
+)
+"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default())
+        .expect("edge-case copper graphics board should parse");
+
+    // 1. gr_curve tessellates into multiple 0.3 mm F.Cu segments starting at (2, 25) and ending at (11, 25).
+    let curve_segs: Vec<_> = loaded
+        .board
+        .copper_graphics
+        .iter()
+        .filter(|cg| {
+            cg.layer == LayerId::TOP
+                && matches!(cg.shape, CopperGraphicShape::Segment { width, .. } if width == Nm::from_mm(0.3))
+        })
+        .collect();
+    assert!(
+        curve_segs.len() >= 4,
+        "expected >= 4 segments from cubic Bezier gr_curve, got {}",
+        curve_segs.len()
+    );
+
+    // 2. Concave filled gr_poly with 0.2 mm stroke decomposes into 1 interior Polygon + 8 perimeter Segments.
+    let concave_segs = loaded
+        .board
+        .copper_graphics
+        .iter()
+        .filter(|cg| {
+            cg.layer == LayerId::TOP
+                && matches!(cg.shape, CopperGraphicShape::Segment { width, .. } if width == Nm::from_mm(0.2))
+        })
+        .count();
+    assert_eq!(
+        concave_segs, 8,
+        "concave filled poly must emit 8 perimeter stroke segments"
+    );
+
+    // 3. Rotated fp_rect on "F&B.Cu" appears as a Polygon on BOTH F.Cu and B.Cu:
+    //    local (0,0)-(4,2) rot 90 CCW on screen at (20,20) -> KiCad x in [20,22], y in [16,20]
+    //    -> board (+Y up, max_y=30): x in [20,22], y in [10,14].
+    for layer in [LayerId::TOP, LayerId::BOTTOM] {
+        let found = loaded.board.copper_graphics.iter().any(|cg| {
+            cg.layer == layer
+                && matches!(&cg.shape, CopperGraphicShape::Polygon(p) if p.bbox().is_some_and(|b|
+                    b.min == Point::mm(20.0, 10.0) && b.max == Point::mm(22.0, 14.0)
+                ))
+        });
+        assert!(
+            found,
+            "rotated fp_rect on F&B.Cu must be present on {layer}"
+        );
+    }
+
+    // 4. Hidden copper text (`(hide yes)` and bare `hide`) must NOT emit a copper text warning.
+    assert!(
+        !loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("copper text primitive")),
+        "hidden copper text must not emit warning, got: {:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn parse_slotted_oval_drills_npth_slots_and_pad_copper_offsets() {
+    use pcb_core::Point;
+    let pcb = r#"(kicad_pcb (version 20241229) (generator pcbnew)
+      (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+      )
+      (net 0 "")
+      (net 1 "SIG")
+      (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+      (footprint "Test:Slots" (layer "F.Cu") (at 10 10)
+        (property "Reference" "J1")
+        (pad "1" thru_hole circle (at 0 0 90) (size 2.0 2.0) (drill 0.8 (offset 1.0 0.5)) (layers "*.Cu") (net 1 "SIG"))
+        (pad "2" thru_hole oval (at 5 0 45) (size 2.4 3.6) (drill oval 1.1 1.8 (offset -0.2 0.3)) (layers "*.Cu") (net 1 "SIG"))
+        (pad "3" np_thru_hole oval (at 15 0 90) (size 1.5 3.0) (drill oval 1.5 3.0) (layers "*.Cu" "*.Mask"))
+        (pad "4" np_thru_hole circle (at 20 0 45) (size 2.0 2.0) (drill 2.0) (layers "*.Cu" "*.Mask"))
+      )
+    )"#;
+
+    let loaded =
+        parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).expect("parse slotted pcb");
+    assert_eq!(loaded.board.validate(), Ok(()));
+
+    let pad = |name: &str| {
+        loaded
+            .board
+            .pads
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing pad {name}"))
+    };
+
+    // Pad 1: circle pad with (offset 1.0 0.5) in KiCad (+Y down) -> (+1.0, -0.5) in math (+Y up),
+    // rotated +90 deg CCW -> (+0.5, +1.0) mm from drill center (10, 10) => (10.5, 11.0).
+    let p1 = pad("J1.1");
+    assert_eq!(p1.position, Point::mm(10.0, 10.0));
+    assert_eq!(p1.copper_offset, Point::mm(1.0, -0.5));
+    assert_eq!(p1.rotation_mdeg, 90_000);
+    assert_eq!(p1.copper_center(), Point::mm(10.5, 11.0));
+    assert_eq!(
+        p1.drill,
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8)))
+    );
+
+    // Pad 2: THT oval slot + offset at 45 deg.
+    let p2 = pad("J1.2");
+    assert_eq!(
+        p2.drill,
+        Some(pcb_core::DrillShape::Oval {
+            width: Nm::from_mm(1.1),
+            height: Nm::from_mm(1.8),
+        })
+    );
+    assert_eq!(p2.copper_offset, Point::mm(-0.2, -0.3));
+    assert_eq!(p2.rotation_mdeg, 45_000);
+    assert!(!p2.is_npth_oval_slot());
+
+    // Pad 3: NPTH oval slot preserves rotation_mdeg (90 deg) and is flagged as is_npth_oval_slot().
+    let p3 = pad("J1.3");
+    assert_eq!(
+        p3.drill,
+        Some(pcb_core::DrillShape::Oval {
+            width: Nm::from_mm(1.5),
+            height: Nm::from_mm(3.0),
+        })
+    );
+    assert_eq!(p3.rotation_mdeg, 90_000);
+    assert!(p3.is_npth_oval_slot());
+
+    // Pad 4: circular NPTH is NOT an oval slot.
+    let p4 = pad("J1.4");
+    assert_eq!(
+        p4.drill,
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(2.0)))
+    );
+    assert!(p4.is_npth());
+    assert!(!p4.is_npth_oval_slot());
+}
+
+#[test]
+fn parses_pad_teardrops_enabled_into_board_teardrop_pads() {
+    let pcb = r#"(kicad_pcb
+      (version 20260206)
+      (layers
+        (0 "F.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "Test:SW1" (at 10 10)
+        (property "Reference" "SW1")
+        (pad "1" thru_hole rect (at 0 0) (size 1.9 1.9) (drill 1.1) (layers "*.Cu") (net "SIG")
+          (teardrops (best_length_ratio 0.5) (max_length 1) (enabled yes))
+        )
+        (pad "2" thru_hole circle (at 3 0) (size 1.9 1.9) (drill 1.1) (layers "*.Cu") (net "SIG")
+          (teardrops (enabled no))
+        )
+        (pad "3" smd rect (at 6 0) (size 1 1) (layers "F.Cu") (net "SIG"))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default())
+        .expect("teardrop pad board should parse");
+    let p1 = loaded
+        .board
+        .pads
+        .iter()
+        .find(|p| p.name == "SW1.1")
+        .expect("SW1.1");
+    let p2 = loaded
+        .board
+        .pads
+        .iter()
+        .find(|p| p.name == "SW1.2")
+        .expect("SW1.2");
+    let p3 = loaded
+        .board
+        .pads
+        .iter()
+        .find(|p| p.name == "SW1.3")
+        .expect("SW1.3");
+
+    assert!(loaded.board.pad_has_teardrops(p1.id));
+    assert!(!loaded.board.pad_has_teardrops(p2.id));
+    assert!(!loaded.board.pad_has_teardrops(p3.id));
+    assert_eq!(loaded.board.teardrop_pads, vec![p1.id]);
 }

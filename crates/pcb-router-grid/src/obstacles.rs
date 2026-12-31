@@ -1,11 +1,12 @@
 use std::ops::ControlFlow;
 
 use pcb_core::distance::{
-    point_to_board_margin_nm, point_to_keepout_distance_nm, point_to_pad_distance_nm,
-    segment_to_board_margin_nm, segment_to_keepout_distance_nm,
+    point_to_board_margin_nm, point_to_copper_graphic_distance_nm, point_to_keepout_distance_nm,
+    point_to_pad_distance_nm, point_to_pad_drill_distance_nm, segment_to_board_margin_nm,
+    segment_to_keepout_distance_nm, via_drill_to_pad_drill_separation_nm,
 };
-use pcb_core::spatial::AabbTree;
-use pcb_core::{Board, NetId, Nm, Pad, Point, Rect, RouteError, Segment};
+use pcb_core::spatial::{AabbEntry, AabbTree};
+use pcb_core::{Board, CopperGraphic, NetId, Nm, Pad, Point, Rect, RouteError, Segment};
 
 use crate::grid::{
     GridEngine, GridGeom, PAD_EDGE_NEARBY, STATIC_DIAG_BSLASH_BLOCKED, STATIC_DIAG_SLASH_BLOCKED,
@@ -72,23 +73,13 @@ fn pad_flashed_and_unflashed_layers(
 
 #[inline]
 fn pad_flashed_bbox(pad: &Pad) -> Rect {
-    let bb = pad.bbox();
-    if let Some(drill) = pad.drill {
-        let dbb = Rect::from_center_size(pad.position, drill, drill);
-        Rect {
-            min: Point::new(bb.min.x.min(dbb.min.x), bb.min.y.min(dbb.min.y)),
-            max: Point::new(bb.max.x.max(dbb.max.x), bb.max.y.max(dbb.max.y)),
-        }
-    } else {
-        bb
-    }
+    pad.total_bbox()
 }
 
 #[inline]
 fn point_to_pad_flashed_distance_nm(pt: Point, pad: &Pad) -> f64 {
     let d_shape = point_to_pad_distance_nm(pt, pad);
-    if let Some(drill) = pad.drill {
-        let d_drill = (pt.distance_nm(pad.position) - drill.half_f64()).max(0.0);
+    if let Some(d_drill) = point_to_pad_drill_distance_nm(pt, pad) {
         d_shape.min(d_drill)
     } else {
         d_shape
@@ -96,7 +87,8 @@ fn point_to_pad_flashed_distance_nm(pt: Point, pad: &Pad) -> f64 {
 }
 
 /// Exact lazy BVH point-clearance check against foreign pads (including unflashed THT barrels)
-/// on layer `l` for a probe feature of width/diameter `probe_w` and net clearance `active_clr`.
+/// on layer `l` for a probe feature of width/diameter `probe_w`, optional `probe_drill` (when
+/// probing a candidate via), and net clearance `active_clr`.
 #[expect(clippy::too_many_arguments)]
 fn is_point_blocked_by_foreign_pad(
     board: &Board,
@@ -106,9 +98,11 @@ fn is_point_blocked_by_foreign_pad(
     l: u8,
     active_net: NetId,
     probe_w: Nm,
+    probe_drill: Option<Nm>,
     active_clr: Nm,
 ) -> bool {
     let half_p = probe_w.half_f64();
+    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
     let lid = board.layers[l as usize].id;
     let query_clr = active_clr.max(max_clr);
     let q = Rect::new(pt, pt).expand_saturating(Nm(probe_w
@@ -122,21 +116,128 @@ fn is_point_blocked_by_foreign_pad(
             if other.net == Some(active_net) {
                 return ControlFlow::Continue(());
             }
-            let req_clr = board.effective_clearance(Some(active_net), other.net).0 as f64;
-            let dist = if other.layers.contains(lid) {
-                point_to_pad_flashed_distance_nm(pt, other)
-            } else if let Some(drill) = other.drill {
-                (pt.distance_nm(other.position) - drill.half_f64()).max(0.0)
-            } else {
-                return ControlFlow::Continue(());
-            };
-            if dist < half_p + req_clr {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
+            let req_clr = board.effective_pad_clearance(other, Some(active_net)).0 as f64;
+            if other.layers.contains(lid) {
+                let d_shape = point_to_pad_distance_nm(pt, other);
+                if d_shape < half_p + req_clr {
+                    return ControlFlow::Break(());
+                }
+                if min_hole_clr > 0.0
+                    && let Some(p_drill) = probe_drill
+                    && d_shape < p_drill.half_f64() + min_hole_clr
+                {
+                    return ControlFlow::Break(());
+                }
             }
+            if let Some(d_drill) = point_to_pad_drill_distance_nm(pt, other)
+                && d_drill < half_p + req_clr.max(min_hole_clr)
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
         })
         .is_break()
+}
+
+/// Deterministic anchor clearance for stamping/unstamping a pad in `PadObstacleGrid`.
+///
+/// Under KiCad 10 tier-override precedence (ADR 0019), a local `Pad::clearance` override
+/// is independent of the active net's clearance, so it is stamped once at
+/// `c.max(board.rules.effective_min_clearance())`. Pads without a local override use the
+/// existing default-anchored `max(pad_own_clr, board.rules.clearance)`.
+#[inline]
+fn pad_anchor_clearance(board: &Board, pad: &Pad, pad_net_clr: Option<Nm>) -> Nm {
+    if let Some(c) = pad.clearance {
+        c.max(board.rules.effective_min_clearance())
+    } else {
+        let base_clr = board.rules.clearance;
+        pad_net_clr.unwrap_or(base_clr).max(base_clr)
+    }
+}
+
+/// Exact lazy BVH point-clearance check against fixed netless **Copper Graphics** on layer `l`.
+fn is_point_blocked_by_copper_graphic(
+    board: &Board,
+    cg_trees: &[AabbTree],
+    pt: Point,
+    l: u8,
+    active_net: NetId,
+    probe_w: Nm,
+    probe_drill: Option<Nm>,
+) -> bool {
+    let tree = &cg_trees[l as usize];
+    if tree.is_empty() {
+        return false;
+    }
+    let req_clr = board.effective_clearance(Some(active_net), None);
+    let min_hole_clr = board.rules.effective_min_hole_clearance();
+    let query_clr = req_clr.max(min_hole_clr);
+    let half_p = probe_w.half_f64();
+    let cu_req = half_p + req_clr.0 as f64;
+    let hole_req = if min_hole_clr > Nm::ZERO
+        && let Some(p_drill) = probe_drill
+    {
+        p_drill.half_f64() + min_hole_clr.0 as f64
+    } else {
+        0.0
+    };
+    let req = cu_req.max(hole_req);
+    let q = Rect::new(pt, pt).expand_saturating(Nm(probe_w
+        .half_ceil()
+        .0
+        .saturating_add(query_clr.0)
+        .saturating_add(4)));
+    tree.query_while(q, |cgi| {
+        let cg = &board.copper_graphics[cgi as usize];
+        if point_to_copper_graphic_distance_nm(pt, cg) < req {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// Deterministic base-rule **Copper Graphic** cell visitor.
+fn visit_copper_graphic_base_cells(
+    geom: GridGeom,
+    board: &Board,
+    cg: &CopperGraphic,
+    mut f: impl FnMut(usize, bool, bool) -> Result<(), RouteError>,
+) -> Result<(), RouteError> {
+    let Some(l_idx) = board.layers.iter().position(|layer| layer.id == cg.layer) else {
+        return Ok(());
+    };
+    let Some(bbox) = cg.bbox() else {
+        return Ok(());
+    };
+    let l = l_idx as u8;
+    let base_clr = board
+        .rules
+        .clearance
+        .max(board.rules.effective_min_clearance());
+    let base_req_t = board.rules.trace_width.half_f64() + base_clr.0 as f64;
+    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
+    let base_req_v =
+        (board.rules.via_diameter.half_f64() + base_clr.0 as f64).max(if min_hole_clr > 0.0 {
+            board.rules.via_drill.half_f64() + min_hole_clr
+        } else {
+            0.0
+        });
+    let max_reach = base_req_t.max(base_req_v);
+    let (x0, x1, y0, y1) = geom.bbox_cell_range(bbox, max_reach);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let pt = geom.cell_point(x, y);
+            let d = point_to_copper_graphic_distance_nm(pt, cg);
+            let blocks_track = d < base_req_t;
+            let blocks_via = d < base_req_v;
+            if blocks_track || blocks_via {
+                f(geom.idx(x, y, l), blocks_track, blocks_via)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Deterministic base-rule pad cell visitor shared across initial stamping, active-net
@@ -150,9 +251,19 @@ fn visit_pad_base_cells(
 ) -> Result<(), RouteError> {
     let base_half_t = board.rules.trace_width.half_f64();
     let half_v = board.rules.via_diameter.half_f64();
+    let half_v_drill = board.rules.via_drill.half_f64();
     let clr = pad_clr.0 as f64;
+    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
     let base_req_t = base_half_t + clr;
     let base_req_v = half_v + clr;
+    let via_drill_req_shape = if min_hole_clr > 0.0 {
+        half_v_drill + min_hole_clr
+    } else {
+        0.0
+    };
+    let drill_clr = clr.max(min_hole_clr);
+    let drill_req_t = base_half_t + drill_clr;
+    let drill_req_v = half_v + drill_clr;
 
     let mut flashed_layers = [0u8; 256];
     let mut unflashed_layers = [0u8; 256];
@@ -169,15 +280,31 @@ fn visit_pad_base_cells(
 
     let flashed = &flashed_layers[..flashed_count];
     let unflashed = &unflashed_layers[..unflashed_count];
-    let max_req = base_req_v.max(base_req_t);
+    let max_req_flashed =
+        base_req_v
+            .max(base_req_t)
+            .max(via_drill_req_shape)
+            .max(if pad.drill.is_some() {
+                drill_req_v.max(drill_req_t)
+            } else {
+                0.0
+            });
     if !flashed.is_empty() {
-        let (x0, x1, y0, y1) = geom.bbox_cell_range(pad_flashed_bbox(pad), max_req);
+        let (x0, x1, y0, y1) = geom.bbox_cell_range(pad_flashed_bbox(pad), max_req_flashed);
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let pt = geom.cell_point(x, y);
-                let d = point_to_pad_flashed_distance_nm(pt, pad);
-                let blocks_track = d < base_req_t;
-                let blocks_via = d < base_req_v;
+                let d_shape = point_to_pad_distance_nm(pt, pad);
+                let mut blocks_track = d_shape < base_req_t;
+                let mut blocks_via = d_shape < base_req_v || d_shape < via_drill_req_shape;
+                if let Some(d_drill) = point_to_pad_drill_distance_nm(pt, pad) {
+                    if d_drill < drill_req_t {
+                        blocks_track = true;
+                    }
+                    if d_drill < drill_req_v {
+                        blocks_via = true;
+                    }
+                }
                 if blocks_track || blocks_via {
                     for &l in flashed {
                         let id = geom.idx(x, y, l);
@@ -188,17 +315,16 @@ fn visit_pad_base_cells(
         }
     }
     if !unflashed.is_empty()
-        && let Some(drill) = pad.drill
+        && let Some(dbb) = pad.drill_bbox()
     {
-        let drill_r = drill.half_f64();
-        let (x0, x1, y0, y1) =
-            geom.bbox_cell_range(Rect::from_center_size(pad.position, drill, drill), max_req);
+        let max_req_drill = drill_req_v.max(drill_req_t);
+        let (x0, x1, y0, y1) = geom.bbox_cell_range(dbb, max_req_drill);
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let pt = geom.cell_point(x, y);
-                let d = (pt.distance_nm(pad.position) - drill_r).max(0.0);
-                let blocks_track = d < base_req_t;
-                let blocks_via = d < base_req_v;
+                let d = point_to_pad_drill_distance_nm(pt, pad).unwrap_or(f64::INFINITY);
+                let blocks_track = d < drill_req_t;
+                let blocks_via = d < drill_req_v;
                 if blocks_track || blocks_via {
                     for &l in unflashed {
                         let id = geom.idx(x, y, l);
@@ -233,6 +359,8 @@ pub(crate) struct PadObstacleGrid {
     temp_override_via: Vec<usize>,
     /// Reusable scratch list of via cells temporarily stamped for same-net multi-pin via drill halos.
     temp_via_stamps: Vec<usize>,
+    /// Per-layer BVHs over fixed netless `board.copper_graphics` (raw copper bboxes).
+    copper_graphic_trees: Vec<AabbTree>,
 }
 
 impl PadObstacleGrid {
@@ -258,6 +386,23 @@ impl PadObstacleGrid {
             }
         }
 
+        let mut cg_entries_by_layer: Vec<Vec<AabbEntry>> =
+            (0..geom.nl as usize).map(|_| Vec::new()).collect();
+        for (cgi, cg) in board.copper_graphics.iter().enumerate() {
+            if let Some(l_idx) = board.layers.iter().position(|layer| layer.id == cg.layer)
+                && let Some(bbox) = cg.bbox()
+            {
+                cg_entries_by_layer[l_idx].push(AabbEntry {
+                    bbox,
+                    index: cgi as u32,
+                });
+            }
+        }
+        let copper_graphic_trees: Vec<AabbTree> = cg_entries_by_layer
+            .into_iter()
+            .map(AabbTree::build)
+            .collect();
+
         let mut grid = Self {
             pad_occ_track: vec![0; total],
             pad_occ_via: vec![0; total],
@@ -265,17 +410,17 @@ impl PadObstacleGrid {
             temp_override_track: Vec::new(),
             temp_override_via: Vec::new(),
             temp_via_stamps: Vec::new(),
+            copper_graphic_trees,
         };
 
         // Stamp every pad (including unconnected `pad.net == None` and single-pad nets) once at
-        // default-anchored clearance `max(pad_own_clr, board.rules.clearance)`.
-        let base_clr = board.rules.clearance;
+        // its anchor clearance: local `Pad::clearance` (tier-override, independent of active net)
+        // or default-anchored `max(pad_own_clr, board.rules.clearance)`.
         for pad in &board.pads {
-            let pad_anchor_clr = pad
+            let pad_own_clr = pad
                 .net
-                .and_then(|nid| grid.net_entry(nid).map(|e| e.clearance))
-                .unwrap_or(base_clr)
-                .max(base_clr);
+                .and_then(|nid| grid.net_entry(nid).map(|e| e.clearance));
+            let pad_anchor_clr = pad_anchor_clearance(board, pad, pad_own_clr);
             visit_pad_base_cells(geom, board, pad, pad_anchor_clr, |id, bt, bv| {
                 if bt {
                     inc_refcount(&mut grid.pad_occ_track, id, "track")?;
@@ -287,7 +432,25 @@ impl PadObstacleGrid {
             })?;
         }
 
+        // Stamp every fixed netless Copper Graphic at default-anchored rules (never unstamped).
+        for cg in &board.copper_graphics {
+            visit_copper_graphic_base_cells(geom, board, cg, |id, bt, bv| {
+                if bt {
+                    inc_refcount(&mut grid.pad_occ_track, id, "track")?;
+                }
+                if bv {
+                    inc_refcount(&mut grid.pad_occ_via, id, "via")?;
+                }
+                Ok(())
+            })?;
+        }
+
         Ok(grid)
+    }
+
+    #[inline]
+    pub(crate) fn copper_graphic_trees(&self) -> &[AabbTree] {
+        &self.copper_graphic_trees
     }
 
     #[inline]
@@ -340,15 +503,17 @@ impl PadObstacleGrid {
             return true;
         }
         let c = geom.cell_of(idx);
+        let pt = geom.cell_point(c.x, c.y);
         is_point_blocked_by_foreign_pad(
+            board, pad_trees, max_clr, pt, c.l, active_net, active_w, None, active_clr,
+        ) || is_point_blocked_by_copper_graphic(
             board,
-            pad_trees,
-            max_clr,
-            geom.cell_point(c.x, c.y),
+            &self.copper_graphic_trees,
+            pt,
             c.l,
             active_net,
             active_w,
-            active_clr,
+            None,
         )
     }
 
@@ -363,24 +528,40 @@ impl PadObstacleGrid {
         max_clr: Nm,
         idx: usize,
         active_net: NetId,
+        active_via_d: Nm,
         active_clr: Nm,
     ) -> bool {
         if self.pad_occ_via[idx] == 0 {
             return false;
         }
-        if active_clr >= board.rules.clearance || self.temp_via_stamps.contains(&idx) {
+        let active_via_drill = board.effective_via_drill(active_net);
+        if (active_clr >= board.rules.clearance
+            && active_via_d >= board.rules.via_diameter
+            && active_via_drill >= board.rules.via_drill)
+            || self.temp_via_stamps.contains(&idx)
+        {
             return true;
         }
         let c = geom.cell_of(idx);
+        let pt = geom.cell_point(c.x, c.y);
         is_point_blocked_by_foreign_pad(
             board,
             pad_trees,
             max_clr,
-            geom.cell_point(c.x, c.y),
+            pt,
             c.l,
             active_net,
-            board.rules.via_diameter,
+            active_via_d,
+            Some(active_via_drill),
             active_clr,
+        ) || is_point_blocked_by_copper_graphic(
+            board,
+            &self.copper_graphic_trees,
+            pt,
+            c.l,
+            active_net,
+            active_via_d,
+            Some(active_via_drill),
         )
     }
 
@@ -425,11 +606,12 @@ impl PadObstacleGrid {
         let Some(slot) = self.net_slot(net_id) else {
             return;
         };
-        let pad_anchor_clr = self.pads_by_net[slot].clearance.max(board.rules.clearance);
+        let net_clr = Some(self.pads_by_net[slot].clearance);
         let pad_count = self.pads_by_net[slot].pad_indices.len();
         for i in 0..pad_count {
             let pad_idx = self.pads_by_net[slot].pad_indices[i];
             let pad = &board.pads[pad_idx];
+            let pad_anchor_clr = pad_anchor_clearance(board, pad, net_clr);
             let _ = visit_pad_base_cells(geom, board, pad, pad_anchor_clr, |id, bt, bv| {
                 if bt {
                     dec_refcount(&mut self.pad_occ_track, id);
@@ -446,11 +628,12 @@ impl PadObstacleGrid {
         let Some(slot) = self.net_slot(net_id) else {
             return;
         };
-        let pad_anchor_clr = self.pads_by_net[slot].clearance.max(board.rules.clearance);
+        let net_clr = Some(self.pads_by_net[slot].clearance);
         let pad_count = self.pads_by_net[slot].pad_indices.len();
         for i in 0..pad_count {
             let pad_idx = self.pads_by_net[slot].pad_indices[i];
             let pad = &board.pads[pad_idx];
+            let pad_anchor_clr = pad_anchor_clearance(board, pad, net_clr);
             let _ = visit_pad_base_cells(geom, board, pad, pad_anchor_clr, |id, bt, bv| {
                 if bt {
                     let next = self.pad_occ_track[id].checked_add(1).expect(
@@ -477,18 +660,39 @@ impl PadObstacleGrid {
     ) -> Result<(), RouteError> {
         let base_trace_w = board.rules.trace_width;
         let base_clr = board.rules.clearance;
+        let base_via_d = board.rules.via_diameter;
+        let base_via_drill = board.rules.via_drill;
         let (active_trace_w, active_clr) = match self.net_entry(net_id) {
             Some(entry) => (entry.trace_width, entry.clearance),
             None => (base_trace_w, base_clr),
         };
+        let active_via_d = board.effective_via_diameter(net_id);
+        let active_via_drill = board.effective_via_drill(net_id);
 
-        if !can_expand_any_clearance(active_trace_w, active_clr, base_trace_w, base_clr) {
+        if !can_expand_any_clearance(active_trace_w, active_clr, base_trace_w, base_clr)
+            && active_via_d <= base_via_d
+            && active_via_drill <= base_via_drill
+        {
             return Ok(());
         }
 
         let base_half_t = base_trace_w.half_f64();
         let active_half_t = active_trace_w.half_f64();
-        let half_v = board.rules.via_diameter.half_f64();
+        let base_half_v = base_via_d.half_f64();
+        let active_half_v = active_via_d.half_f64();
+        let base_half_v_drill = base_via_drill.half_f64();
+        let active_half_v_drill = active_via_drill.half_f64();
+        let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
+        let base_via_drill_req_shape = if min_hole_clr > 0.0 {
+            base_half_v_drill + min_hole_clr
+        } else {
+            0.0
+        };
+        let active_via_drill_req_shape = if min_hole_clr > 0.0 {
+            active_half_v_drill + min_hole_clr
+        } else {
+            0.0
+        };
         let mut flashed_layers = [0u8; 256];
         let mut unflashed_layers = [0u8; 256];
 
@@ -501,18 +705,24 @@ impl PadObstacleGrid {
             }
             let pad_own_clr = pad
                 .net
-                .and_then(|nid| self.net_entry(nid).map(|e| e.clearance))
-                .unwrap_or(base_clr);
-            let pad_anchor_clr = pad_own_clr.max(base_clr);
-            let eff_clr = active_clr.max(pad_own_clr);
+                .and_then(|nid| self.net_entry(nid).map(|e| e.clearance));
+            let pad_anchor_clr = pad_anchor_clearance(board, pad, pad_own_clr);
+            let eff_clr = board.effective_pad_clearance(pad, Some(net_id));
 
             let base_req_t = base_half_t + pad_anchor_clr.0 as f64;
             let override_req_t = active_half_t + eff_clr.0 as f64;
-            let need_track_ring = override_req_t > base_req_t;
+            let base_req_v = (base_half_v + pad_anchor_clr.0 as f64).max(base_via_drill_req_shape);
+            let override_req_v = (active_half_v + eff_clr.0 as f64).max(active_via_drill_req_shape);
 
-            let base_req_v = half_v + pad_anchor_clr.0 as f64;
-            let override_req_v = half_v + eff_clr.0 as f64;
-            let need_via_ring = override_req_v > base_req_v;
+            let base_drill_req_t = base_half_t + (pad_anchor_clr.0 as f64).max(min_hole_clr);
+            let override_drill_req_t = active_half_t + (eff_clr.0 as f64).max(min_hole_clr);
+            let base_drill_req_v = base_half_v + (pad_anchor_clr.0 as f64).max(min_hole_clr);
+            let override_drill_req_v = active_half_v + (eff_clr.0 as f64).max(min_hole_clr);
+
+            let need_track_ring = override_req_t > base_req_t
+                || (pad.drill.is_some() && override_drill_req_t > base_drill_req_t);
+            let need_via_ring = override_req_v > base_req_v
+                || (pad.drill.is_some() && override_drill_req_v > base_drill_req_v);
 
             if !need_track_ring && !need_via_ring {
                 continue;
@@ -529,12 +739,13 @@ impl PadObstacleGrid {
                 continue;
             }
 
-            let max_req = match (need_track_ring, need_via_ring) {
-                (true, true) => override_req_t.max(override_req_v),
-                (true, false) => override_req_t,
-                (false, true) => override_req_v,
-                (false, false) => unreachable!(),
-            };
+            let max_req = override_req_t
+                .max(override_req_v)
+                .max(if pad.drill.is_some() {
+                    override_drill_req_t.max(override_drill_req_v)
+                } else {
+                    0.0
+                });
             let flashed = &flashed_layers[..flashed_count];
             let unflashed = &unflashed_layers[..unflashed_count];
             if !flashed.is_empty() {
@@ -542,9 +753,18 @@ impl PadObstacleGrid {
                 for y in y0..=y1 {
                     for x in x0..=x1 {
                         let pt = geom.cell_point(x, y);
-                        let d = point_to_pad_flashed_distance_nm(pt, pad);
-                        let ring_t = need_track_ring && d >= base_req_t && d < override_req_t;
-                        let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
+                        let d_shape = point_to_pad_distance_nm(pt, pad);
+                        let d_drill = point_to_pad_drill_distance_nm(pt, pad);
+                        let base_t =
+                            d_shape < base_req_t || d_drill.is_some_and(|dd| dd < base_drill_req_t);
+                        let ov_t = d_shape < override_req_t
+                            || d_drill.is_some_and(|dd| dd < override_drill_req_t);
+                        let base_v =
+                            d_shape < base_req_v || d_drill.is_some_and(|dd| dd < base_drill_req_v);
+                        let ov_v = d_shape < override_req_v
+                            || d_drill.is_some_and(|dd| dd < override_drill_req_v);
+                        let ring_t = need_track_ring && !base_t && ov_t;
+                        let ring_v = need_via_ring && !base_v && ov_v;
                         if ring_t || ring_v {
                             for &l in flashed {
                                 let id = geom.idx(x, y, l);
@@ -562,19 +782,65 @@ impl PadObstacleGrid {
                 }
             }
             if !unflashed.is_empty()
-                && let Some(drill) = pad.drill
+                && let Some(dbb) = pad.drill_bbox()
             {
-                let drill_r = drill.half_f64();
-                let (x0, x1, y0, y1) = geom
-                    .bbox_cell_range(Rect::from_center_size(pad.position, drill, drill), max_req);
+                let (x0, x1, y0, y1) = geom.bbox_cell_range(dbb, max_req);
                 for y in y0..=y1 {
                     for x in x0..=x1 {
                         let pt = geom.cell_point(x, y);
-                        let d = (pt.distance_nm(pad.position) - drill_r).max(0.0);
-                        let ring_t = need_track_ring && d >= base_req_t && d < override_req_t;
-                        let ring_v = need_via_ring && d >= base_req_v && d < override_req_v;
+                        let d = point_to_pad_drill_distance_nm(pt, pad).unwrap_or(f64::INFINITY);
+                        let ring_t =
+                            need_track_ring && d >= base_drill_req_t && d < override_drill_req_t;
+                        let ring_v =
+                            need_via_ring && d >= base_drill_req_v && d < override_drill_req_v;
                         if ring_t || ring_v {
                             for &l in unflashed {
+                                let id = geom.idx(x, y, l);
+                                if ring_t {
+                                    inc_refcount(&mut self.pad_occ_track, id, "track")?;
+                                    self.temp_override_track.push(id);
+                                }
+                                if ring_v {
+                                    inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                                    self.temp_override_via.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply outer annular rings around fixed netless Copper Graphics when active net expands.
+        if !board.copper_graphics.is_empty() {
+            let cg_base_clr = base_clr.max(board.rules.effective_min_clearance());
+            let cg_active_clr = board.effective_clearance(Some(net_id), None);
+            let cg_base_req_t = base_half_t + cg_base_clr.0 as f64;
+            let cg_ov_req_t = active_half_t + cg_active_clr.0 as f64;
+            let cg_base_req_v = (base_half_v + cg_base_clr.0 as f64).max(base_via_drill_req_shape);
+            let cg_ov_req_v =
+                (active_half_v + cg_active_clr.0 as f64).max(active_via_drill_req_shape);
+            let cg_need_t = cg_ov_req_t > cg_base_req_t;
+            let cg_need_v = cg_ov_req_v > cg_base_req_v;
+            if cg_need_t || cg_need_v {
+                let cg_max_req = cg_ov_req_t.max(cg_ov_req_v);
+                for cg in &board.copper_graphics {
+                    let Some(l_idx) = board.layers.iter().position(|layer| layer.id == cg.layer)
+                    else {
+                        continue;
+                    };
+                    let Some(bbox) = cg.bbox() else {
+                        continue;
+                    };
+                    let l = l_idx as u8;
+                    let (x0, x1, y0, y1) = geom.bbox_cell_range(bbox, cg_max_req);
+                    for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            let pt = geom.cell_point(x, y);
+                            let d = point_to_copper_graphic_distance_nm(pt, cg);
+                            let ring_t = cg_need_t && d >= cg_base_req_t && d < cg_ov_req_t;
+                            let ring_v = cg_need_v && d >= cg_base_req_v && d < cg_ov_req_v;
+                            if ring_t || ring_v {
                                 let id = geom.idx(x, y, l);
                                 if ring_t {
                                     inc_refcount(&mut self.pad_occ_track, id, "track")?;
@@ -681,55 +947,57 @@ impl<'a> GridEngine<'a> {
             }
         }
 
-        // Stamp orthogonal & diagonal clearance flags around non-rectangular board outline and
-        // cutout edges.
+        // Stamp orthogonal & diagonal clearance flags around non-rectangular board outline,
+        // cutout edges, and NPTH oval slots.
         let max_ex = self.geom.nx.saturating_sub(1);
         let max_ey = self.geom.ny.saturating_sub(1);
-        for bpoly in self.outline_indexed.iter().chain(&self.cutouts_indexed) {
-            for edge in bpoly.polygon().edges() {
-                let (x0, x1, y0, y1) = self.geom.bbox_cell_range(edge.bbox(), edge_t);
-                for y in y0..=y1 {
-                    let can_n = y < max_ey;
-                    for x in x0..=x1 {
-                        let can_e = x < max_ex;
-                        let p00 = self.cell_point(x, y);
-                        let mut eflags = 0u8;
-                        if can_e {
-                            let p10 = self.cell_point(x + 1, y);
-                            if segment_to_board_margin_nm(Segment::new(p00, p10), self.board)
-                                < edge_t
-                            {
-                                eflags |= STATIC_ORTHO_E_BLOCKED;
-                            }
+        let edge_boxes = self
+            .outline_indexed
+            .iter()
+            .chain(&self.cutouts_indexed)
+            .flat_map(|bpoly| bpoly.polygon().edges().map(|e| e.bbox()))
+            .chain(
+                self.board
+                    .pads
+                    .iter()
+                    .filter(|p| p.is_npth_oval_slot())
+                    .filter_map(Pad::drill_bbox),
+            );
+        for bbox in edge_boxes {
+            let (x0, x1, y0, y1) = self.geom.bbox_cell_range(bbox, edge_t);
+            for y in y0..=y1 {
+                let can_n = y < max_ey;
+                for x in x0..=x1 {
+                    let can_e = x < max_ex;
+                    let p00 = self.cell_point(x, y);
+                    let mut eflags = 0u8;
+                    if can_e {
+                        let p10 = self.cell_point(x + 1, y);
+                        if segment_to_board_margin_nm(Segment::new(p00, p10), self.board) < edge_t {
+                            eflags |= STATIC_ORTHO_E_BLOCKED;
                         }
-                        if can_n {
-                            let p01 = self.cell_point(x, y + 1);
-                            if segment_to_board_margin_nm(Segment::new(p00, p01), self.board)
-                                < edge_t
-                            {
-                                eflags |= STATIC_ORTHO_N_BLOCKED;
-                            }
+                    }
+                    if can_n {
+                        let p01 = self.cell_point(x, y + 1);
+                        if segment_to_board_margin_nm(Segment::new(p00, p01), self.board) < edge_t {
+                            eflags |= STATIC_ORTHO_N_BLOCKED;
                         }
-                        if can_e && can_n {
-                            let p11 = self.cell_point(x + 1, y + 1);
-                            let p10 = self.cell_point(x + 1, y);
-                            let p01 = self.cell_point(x, y + 1);
-                            if segment_to_board_margin_nm(Segment::new(p00, p11), self.board)
-                                < edge_t
-                            {
-                                eflags |= STATIC_DIAG_SLASH_BLOCKED;
-                            }
-                            if segment_to_board_margin_nm(Segment::new(p10, p01), self.board)
-                                < edge_t
-                            {
-                                eflags |= STATIC_DIAG_BSLASH_BLOCKED;
-                            }
+                    }
+                    if can_e && can_n {
+                        let p11 = self.cell_point(x + 1, y + 1);
+                        let p10 = self.cell_point(x + 1, y);
+                        let p01 = self.cell_point(x, y + 1);
+                        if segment_to_board_margin_nm(Segment::new(p00, p11), self.board) < edge_t {
+                            eflags |= STATIC_DIAG_SLASH_BLOCKED;
                         }
-                        if eflags != 0 {
-                            for l in 0..self.geom.nl {
-                                let id = self.idx(x, y, l);
-                                self.static_flags[id] |= eflags;
-                            }
+                        if segment_to_board_margin_nm(Segment::new(p10, p01), self.board) < edge_t {
+                            eflags |= STATIC_DIAG_BSLASH_BLOCKED;
+                        }
+                    }
+                    if eflags != 0 {
+                        for l in 0..self.geom.nl {
+                            let id = self.idx(x, y, l);
+                            self.static_flags[id] |= eflags;
                         }
                     }
                 }
@@ -855,13 +1123,9 @@ impl<'a> GridEngine<'a> {
                 }
             }
             if !unflashed.is_empty()
-                && let Some(drill) = pad.drill
+                && let Some(dbb) = pad.drill_bbox()
             {
-                let barrel_reach = drill.half_f64() + pad_edge_reach;
-                let (x0, x1, y0, y1) = self.geom.bbox_cell_range(
-                    Rect::from_center_size(pad.position, drill, drill),
-                    pad_edge_reach,
-                );
+                let (x0, x1, y0, y1) = self.geom.bbox_cell_range(dbb, pad_edge_reach);
                 for y in y0..=y1 {
                     for x in x0..=x1 {
                         if unflashed
@@ -871,7 +1135,9 @@ impl<'a> GridEngine<'a> {
                             continue;
                         }
                         let pt = self.cell_point(x, y);
-                        if pt.distance_nm(pad.position) < barrel_reach {
+                        if point_to_pad_drill_distance_nm(pt, pad)
+                            .is_some_and(|d| d < pad_edge_reach)
+                        {
                             for &l in unflashed {
                                 let id = self.idx(x, y, l);
                                 self.static_flags[id] |= PAD_EDGE_NEARBY;
@@ -882,22 +1148,55 @@ impl<'a> GridEngine<'a> {
             }
         }
 
-        // Unconditionally block vias across ALL layers wherever a via drill would overlap
-        // any drilled pad's through-board barrel (ignores allow_via_in_pad and pad.layers,
-        // while keeping tracks unblocked for same-net pads).
-        let half_via_drill = self.board.rules.via_drill.half_f64();
-        for pad in &self.board.pads {
-            let Some(pad_drill) = pad.drill else {
+        // Stamp `PAD_EDGE_NEARBY` around fixed netless Copper Graphics so A* runs exact
+        // segment-to-copper-graphic narrowphase checks on edges passing nearby.
+        for cg in &self.board.copper_graphics {
+            let Some(l_idx) = self
+                .board
+                .layers
+                .iter()
+                .position(|layer| layer.id == cg.layer)
+            else {
                 continue;
             };
-            let block_dist = half_via_drill + pad_drill.half_f64() + 1.0;
-            let center_rect = Rect::new(pad.position, pad.position);
-            let (x0, x1, y0, y1) = self.geom.bbox_cell_range(center_rect, block_dist);
+            let Some(bbox) = cg.bbox() else {
+                continue;
+            };
+            let l = l_idx as u8;
+            let (x0, x1, y0, y1) = self.geom.bbox_cell_range(bbox, pad_edge_reach);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let id = self.idx(x, y, l);
+                    if (self.static_flags[id] & PAD_EDGE_NEARBY) != 0 {
+                        continue;
+                    }
+                    let pt = self.cell_point(x, y);
+                    if point_to_copper_graphic_distance_nm(pt, cg) < pad_edge_reach {
+                        self.static_flags[id] |= PAD_EDGE_NEARBY;
+                    }
+                }
+            }
+        }
+
+        // Unconditionally block vias across ALL layers wherever a via drill would violate
+        // Drill Overlap or Hole-to-Hole Clearance against any drilled pad's through-board barrel
+        // (ignores allow_via_in_pad and pad.layers, while keeping tracks unblocked for same-net pads).
+        let via_drill = self.board.rules.via_drill;
+        let half_via_drill = via_drill.half_f64();
+        let min_hole_to_hole = self.board.rules.effective_min_hole_to_hole().0.max(0) as f64;
+        for pad in &self.board.pads {
+            let Some(dbb) = pad.drill_bbox() else {
+                continue;
+            };
+            let reach = half_via_drill + min_hole_to_hole + 1.0;
+            let (x0, x1, y0, y1) = self.geom.bbox_cell_range(dbb, reach);
 
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let pt = self.cell_point(x, y);
-                    if pt.distance_nm(pad.position) < block_dist {
+                    if via_drill_to_pad_drill_separation_nm(pt, via_drill, pad)
+                        .is_some_and(|(sep, _)| sep < min_hole_to_hole + 1.0)
+                    {
                         for l in 0..self.geom.nl {
                             let id = self.idx(x, y, l);
                             self.static_flags[id] |= STATIC_VIA_BLOCKED;
@@ -907,29 +1206,31 @@ impl<'a> GridEngine<'a> {
             }
         }
 
-        // When via-in-pad is disallowed, permanently block vias overlapping any Surface-Mount Pad
-        // (SMD) on its copper layers so unstamping the active net preserves via-in-pad rules.
-        if !self.board.rules.allow_via_in_pad {
-            let smd_via_block = half_v + 1.0;
-            let mut layer_indices = [0u8; 256];
-            for pad in &self.board.pads {
-                if !pad.is_smd() {
-                    continue;
-                }
-                let layer_count = pad_layer_indices(self.geom, self.board, pad, &mut layer_indices);
-                if layer_count == 0 {
-                    continue;
-                }
-                let (x0, x1, y0, y1) = self.geom.bbox_cell_range(pad.bbox(), smd_via_block);
+        // Permanently block vias overlapping any Surface-Mount Pad (SMD) where via-in-pad is
+        // disallowed so unstamping the active net preserves via-in-pad policy rules.
+        let smd_via_block = half_v + 1.0;
+        let mut layer_indices = [0u8; 256];
+        for (pi, pad) in self.board.pads.iter().enumerate() {
+            if !pad.is_smd()
+                || self
+                    .board
+                    .allows_via_in_pad(pad, self.exposed_thermal_pads[pi], None)
+            {
+                continue;
+            }
+            let layer_count = pad_layer_indices(self.geom, self.board, pad, &mut layer_indices);
+            if layer_count == 0 {
+                continue;
+            }
+            let (x0, x1, y0, y1) = self.geom.bbox_cell_range(pad.bbox(), smd_via_block);
 
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let pt = self.cell_point(x, y);
-                        if point_to_pad_distance_nm(pt, pad) < smd_via_block {
-                            for &l in &layer_indices[..layer_count] {
-                                let id = self.idx(x, y, l);
-                                self.static_flags[id] |= STATIC_VIA_BLOCKED;
-                            }
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let pt = self.cell_point(x, y);
+                    if point_to_pad_distance_nm(pt, pad) < smd_via_block {
+                        for &l in &layer_indices[..layer_count] {
+                            let id = self.idx(x, y, l);
+                            self.static_flags[id] |= STATIC_VIA_BLOCKED;
                         }
                     }
                 }
@@ -969,7 +1270,7 @@ mod tests {
             0,
             LayerSet::Single(LayerId(0)),
             Some(n1),
-            Some(Nm::from_mm(0.8)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         );
         // Second pad on N1 on L3 so router MUST place a via near THT_SELF.
         b.add_smd_circle_pad(
@@ -989,12 +1290,12 @@ mod tests {
             0,
             LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             Some(n2),
-            Some(Nm::from_mm(0.8)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         );
 
         let mut board = b.build();
         // Even with allow_via_in_pad=true, drilled barrels must still block vias on ALL layers.
-        board.rules.allow_via_in_pad = true;
+        board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
         let cfg = GridConfig::default();
         let mut engine = GridEngine::new(&board, &cfg).expect("engine init");
@@ -1073,11 +1374,11 @@ mod tests {
         let mut via = vec![false; total];
 
         let active_half_t = board.effective_trace_width(net_id).half_f64();
-        let half_v = board.rules.via_diameter.half_f64();
-        let half_via_drill = board.rules.via_drill.half_f64();
+        let half_v = board.effective_via_diameter(net_id).half_f64();
+        let active_via_drill = board.effective_via_drill(net_id);
         let edge_t = board.rules.edge_clearance.0 as f64 + active_half_t;
         let edge_v = board.rules.edge_clearance.0 as f64 + half_v;
-        let drill_halo = build_disk_halo(board.rules.via_drill.0 as f64, geom.pitch as f64);
+        let drill_halo = build_disk_halo(active_via_drill.0 as f64, geom.pitch as f64);
 
         for y in 0..geom.ny {
             for x in 0..geom.nx {
@@ -1107,36 +1408,34 @@ mod tests {
                         }
                     }
 
-                    for pad in &board.pads {
-                        if let Some(pad_drill) = pad.drill
-                            && pt.distance_nm(pad.position)
-                                < half_via_drill + pad_drill.half_f64() + 1.0
+                    let exposed = board.exposed_thermal_pad_flags();
+                    for (pi, pad) in board.pads.iter().enumerate() {
+                        if via_drill_to_pad_drill_separation_nm(pt, active_via_drill, pad)
+                            .is_some_and(|(sep, _)| sep < 1.0)
                         {
                             vb = true;
                         }
                         let flashed = pad.layers.contains(layer_id);
                         let d = if flashed {
                             let d_shape = point_to_pad_distance_nm(pt, pad);
-                            if !board.rules.allow_via_in_pad
-                                && pad.is_smd()
+                            if pad.is_smd()
+                                && !board.allows_via_in_pad(pad, exposed[pi], None)
                                 && d_shape < half_v + 1.0
                             {
                                 vb = true;
                             }
-                            if let Some(pad_drill) = pad.drill {
-                                let d_drill =
-                                    (pt.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0);
+                            if let Some(d_drill) = point_to_pad_drill_distance_nm(pt, pad) {
                                 d_shape.min(d_drill)
                             } else {
                                 d_shape
                             }
-                        } else if let Some(pad_drill) = pad.drill {
-                            (pt.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0)
+                        } else if let Some(d_drill) = point_to_pad_drill_distance_nm(pt, pad) {
+                            d_drill
                         } else {
                             continue;
                         };
                         if pad.net != Some(net_id) {
-                            let clr = board.effective_clearance(Some(net_id), pad.net).0 as f64;
+                            let clr = board.effective_pad_clearance(pad, Some(net_id)).0 as f64;
                             if d < active_half_t + clr {
                                 tb = true;
                             }
@@ -1171,7 +1470,11 @@ mod tests {
     fn build_oracle_test_board(allow_via_in_pad: bool) -> (Board, Vec<(&'static str, NetId)>) {
         let mut b = Board::builder("oracle_board", Rect::from_mm(0.0, 0.0, 14.0, 10.0)).layers(4);
         b = b.rules(pcb_core::DesignRules {
-            allow_via_in_pad,
+            via_in_pad: if allow_via_in_pad {
+                pcb_core::ViaInPadPolicy::AllowAll
+            } else {
+                pcb_core::ViaInPadPolicy::Disallow
+            },
             min_clearance: Some(Nm::from_um(100)),
             ..Default::default()
         });
@@ -1218,7 +1521,7 @@ mod tests {
             0,
             LayerSet::Single(LayerId(0)),
             Some(n_normal),
-            Some(Nm::from_mm(0.7)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.7))),
         );
 
         // Wider net: oval SMD on L0 & L1.
@@ -1245,7 +1548,7 @@ mod tests {
             0,
             LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             Some(n_high_clr),
-            Some(Nm::from_mm(0.8)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         );
 
         // Wider + higher-clearance net: SMD roundrect on L3.
@@ -1280,7 +1583,7 @@ mod tests {
             0,
             LayerSet::All,
             Some(n_neck),
-            Some(Nm::from_mm(0.6)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
         );
 
         // Neckdown + higher-clearance net: SMD on L2.
@@ -1310,7 +1613,7 @@ mod tests {
             0,
             LayerSet::Single(LayerId(0)),
             Some(n_neck_tight),
-            Some(Nm::from_mm(0.6)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
         );
 
         // Single-pad net with very high clearance (0.60 mm > all active net clearances).
@@ -1340,7 +1643,7 @@ mod tests {
             0,
             LayerSet::All,
             None,
-            Some(Nm::from_mm(1.0)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
         );
         b.add_keepout(
             "KO_TRACKS",
@@ -1415,16 +1718,23 @@ mod tests {
                             active_w,
                             active_clr,
                         );
-                    let got_via = engine.is_static_via_blocked(id)
-                        || engine.pad_obstacles.is_via_blocked(
-                            engine.geom,
-                            &board,
-                            &engine.pad_trees,
-                            engine.max_clr,
-                            id,
-                            net_id,
-                            active_clr,
-                        );
+                    let got_via = engine.is_via_cell_statically_blocked(
+                        c.x,
+                        c.y,
+                        c.l,
+                        id,
+                        board.effective_via_diameter(net_id),
+                        board.effective_via_drill(net_id),
+                    ) || engine.pad_obstacles.is_via_blocked(
+                        engine.geom,
+                        &board,
+                        &engine.pad_trees,
+                        engine.max_clr,
+                        id,
+                        net_id,
+                        board.effective_via_diameter(net_id),
+                        active_clr,
+                    );
                     assert_eq!(
                         got_track, ref_track[id],
                         "track mismatch for net '{label}' (allow_via_in_pad={allow_via_in_pad}) at {:?}",
@@ -1488,16 +1798,24 @@ mod tests {
                 let (_ref_track_v, ref_via_v) =
                     brute_force_obstacle_masks(&board, engine.geom, net_id, &placed);
                 for (id, &expected_via) in ref_via_v.iter().enumerate().take(total) {
-                    let got_via = engine.is_static_via_blocked(id)
-                        || engine.pad_obstacles.is_via_blocked(
-                            engine.geom,
-                            &board,
-                            &engine.pad_trees,
-                            engine.max_clr,
-                            id,
-                            net_id,
-                            active_clr,
-                        );
+                    let c = engine.cell_of(id);
+                    let got_via = engine.is_via_cell_statically_blocked(
+                        c.x,
+                        c.y,
+                        c.l,
+                        id,
+                        board.effective_via_diameter(net_id),
+                        board.effective_via_drill(net_id),
+                    ) || engine.pad_obstacles.is_via_blocked(
+                        engine.geom,
+                        &board,
+                        &engine.pad_trees,
+                        engine.max_clr,
+                        id,
+                        net_id,
+                        board.effective_via_diameter(net_id),
+                        active_clr,
+                    );
                     assert_eq!(
                         got_via,
                         expected_via,
@@ -2027,7 +2345,7 @@ mod tests {
             0,
             LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             Some(n_obs),
-            Some(Nm::from_mm(0.8)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         );
         // Flashed foreign THT pad with drill (1.0 mm) > shape (0.6 mm).
         b.add_pad(
@@ -2039,7 +2357,7 @@ mod tests {
             0,
             LayerSet::All,
             Some(n_obs),
-            Some(Nm::from_mm(1.0)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
         );
         // Unconnected layerless NPTH (flashed_count == 0, unflashed_count == 4).
         b.add_pad(
@@ -2051,7 +2369,7 @@ mod tests {
             0,
             LayerSet::Some(vec![]),
             None,
-            Some(Nm::from_mm(0.8)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         );
         let board = b.build();
         let cfg = GridConfig::default();
@@ -2078,16 +2396,23 @@ mod tests {
                         active_w,
                         active_clr,
                     );
-                let got_v = engine.is_static_via_blocked(id)
-                    || engine.pad_obstacles.is_via_blocked(
-                        engine.geom,
-                        &board,
-                        &engine.pad_trees,
-                        engine.max_clr,
-                        id,
-                        net_id,
-                        active_clr,
-                    );
+                let got_v = engine.is_via_cell_statically_blocked(
+                    c.x,
+                    c.y,
+                    c.l,
+                    id,
+                    board.effective_via_diameter(net_id),
+                    board.effective_via_drill(net_id),
+                ) || engine.pad_obstacles.is_via_blocked(
+                    engine.geom,
+                    &board,
+                    &engine.pad_trees,
+                    engine.max_clr,
+                    id,
+                    net_id,
+                    board.effective_via_diameter(net_id),
+                    active_clr,
+                );
                 assert_eq!(got_t, ref_t[id], "track mismatch net={net_id} at {c:?}");
                 assert_eq!(got_v, ref_v[id], "via mismatch net={net_id} at {c:?}");
             }
@@ -2137,7 +2462,7 @@ mod tests {
             0,
             LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             Some(n_obs),
-            Some(Nm::from_mm(1.00)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.00))),
         );
         let board = b.build();
         let cfg = GridConfig {
@@ -2167,16 +2492,23 @@ mod tests {
                         active_w,
                         active_clr,
                     );
-                let got_v = engine.is_static_via_blocked(id)
-                    || engine.pad_obstacles.is_via_blocked(
-                        engine.geom,
-                        &board,
-                        &engine.pad_trees,
-                        engine.max_clr,
-                        id,
-                        net_id,
-                        active_clr,
-                    );
+                let got_v = engine.is_via_cell_statically_blocked(
+                    c.x,
+                    c.y,
+                    c.l,
+                    id,
+                    board.effective_via_diameter(net_id),
+                    board.effective_via_drill(net_id),
+                ) || engine.pad_obstacles.is_via_blocked(
+                    engine.geom,
+                    &board,
+                    &engine.pad_trees,
+                    engine.max_clr,
+                    id,
+                    net_id,
+                    board.effective_via_diameter(net_id),
+                    active_clr,
+                );
                 assert_eq!(got_t, ref_t[id], "track boundary net={net_id} at {c:?}");
                 assert_eq!(got_v, ref_v[id], "via boundary net={net_id} at {c:?}");
             }
@@ -2256,7 +2588,7 @@ mod tests {
             0,
             LayerSet::Single(LayerId(0)),
             Some(n_obs),
-            Some(Nm::from_um(200)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_um(200))),
         );
 
         let board = b.build();
@@ -2301,5 +2633,359 @@ mod tests {
         assert_ne!(eng.static_flags[eng.idx(5, 3, 0)] & PAD_EDGE_NEARBY, 0);
         assert_eq!(eng.static_flags[eng.idx(6, 7, 1)] & PAD_EDGE_NEARBY, 0);
         assert_ne!(eng.static_flags[eng.idx(5, 7, 1)] & PAD_EDGE_NEARBY, 0);
+    }
+
+    #[test]
+    fn per_net_via_targets_match_brute_force_oracle_for_oversized_and_tighter_vias() {
+        let mut b = Board::builder("per_net_via_oracle", Rect::from_mm(0.0, 0.0, 12.0, 10.0))
+            .layers(2)
+            .rules(pcb_core::DesignRules {
+                trace_width: Nm::from_um(250),
+                clearance: Nm::from_um(200),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                edge_clearance: Nm::from_um(300),
+                min_via_diameter: Some(Nm::from_um(450)),
+                min_via_drill: Some(Nm::from_um(200)),
+                min_via_annular_ring: Some(Nm::from_um(100)),
+                via_in_pad: pcb_core::ViaInPadPolicy::Disallow,
+                ..Default::default()
+            });
+        let n_big = b.add_net("BIG_VIA");
+        let n_small = b.add_net("SMALL_VIA");
+        let n_obs = b.add_net("OBS");
+
+        b.add_smd_circle_pad(
+            "OBS_SMD",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n_obs),
+        );
+        b.add_tht_pad(
+            "OBS_THT",
+            Point::mm(8.0, 5.0),
+            Nm::from_mm(1.4),
+            Nm::from_mm(0.8),
+            Some(n_obs),
+        );
+
+        let mut board = b.build();
+        board.keepouts.push(pcb_core::Keepout {
+            name: "VIA_KO".to_string(),
+            rect: Rect::from_mm(5.0, 1.5, 7.0, 3.0),
+            polygon: None,
+            layers: LayerSet::All,
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: true,
+                copper_pours: false,
+            },
+        });
+        board.nets[0].via_diameter = Some(Nm::from_mm(1.20));
+        board.nets[0].via_drill = Some(Nm::from_mm(0.60));
+        board.nets[1].via_diameter = Some(Nm::from_mm(0.45));
+        board.nets[1].via_drill = Some(Nm::from_mm(0.20));
+        assert_eq!(board.validate(), Ok(()));
+
+        let cfg = GridConfig {
+            pitch: Nm::from_um(250),
+            ..Default::default()
+        };
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine");
+        let total = engine.geom.total_cells();
+
+        for net_id in [n_big, n_small] {
+            let active_clr = board.effective_clearance(Some(net_id), Some(net_id));
+            let active_via_d = board.effective_via_diameter(net_id);
+            let active_via_drill = board.effective_via_drill(net_id);
+            engine
+                .pad_obstacles
+                .begin_net(engine.geom, &board, net_id)
+                .unwrap();
+            let (_ref_t, ref_v) = brute_force_obstacle_masks(&board, engine.geom, net_id, &[]);
+            for (id, &exp_v) in ref_v.iter().enumerate().take(total) {
+                let c = engine.cell_of(id);
+                let got_v = engine.is_via_cell_statically_blocked(
+                    c.x,
+                    c.y,
+                    c.l,
+                    id,
+                    active_via_d,
+                    active_via_drill,
+                ) || engine.pad_obstacles.is_via_blocked(
+                    engine.geom,
+                    &board,
+                    &engine.pad_trees,
+                    engine.max_clr,
+                    id,
+                    net_id,
+                    active_via_d,
+                    active_clr,
+                );
+                assert_eq!(got_v, exp_v, "via mismatch net={net_id} at {c:?}");
+            }
+            engine.pad_obstacles.end_net(engine.geom, &board, net_id);
+        }
+    }
+
+    #[test]
+    fn pad_obstacle_grid_local_pad_clearance_matches_oracle_with_zero_netclass_restamp() {
+        let mut b = Board::builder("local_clr_grid", Rect::from_mm(0.0, 0.0, 14.0, 10.0))
+            .layers(2)
+            .rules(pcb_core::DesignRules {
+                trace_width: Nm::from_mm(0.25),
+                clearance: Nm::from_mm(0.25),
+                min_clearance: Some(Nm::from_mm(0.10)),
+                min_hole_clearance: Some(Nm::from_mm(0.25)),
+                via_diameter: Nm::from_mm(0.60),
+                via_drill: Nm::from_mm(0.30),
+                ..Default::default()
+            });
+        let n_def = b.add_net("DEF");
+        let n_hv = b.add_net_with_rules("HV", None, Some(Nm::from_mm(0.50)));
+        let n_wide = b.add_net_with_rules("WIDE", Some(Nm::from_mm(0.50)), None);
+        let n_narrow = b.add_net_with_rules("NARROW", Some(Nm::from_mm(0.15)), None);
+        let n_tight = b.add_net_with_rules("TIGHT", None, Some(Nm::from_mm(0.12)));
+
+        // Overridden pads only (so we can assert 0 override stamps for HV!).
+        b.add_smd_circle_pad(
+            "P_TIGHT",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(n_def),
+        );
+        b.add_smd_circle_pad(
+            "P_BIG",
+            Point::mm(7.0, 5.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            None,
+        );
+        b.add_tht_pad(
+            "P_THT_TIGHT",
+            Point::mm(10.0, 5.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.6),
+            Some(n_def),
+        );
+        b.add_pad(
+            "P_NPTH_BIG",
+            Point::mm(12.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.0),
+            },
+            0,
+            LayerSet::All,
+            None,
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
+        );
+        let mut board = b.build();
+        board.pads[0].clearance = Some(Nm::from_mm(0.12));
+        board.pads[1].clearance = Some(Nm::from_mm(0.65));
+        board.pads[2].clearance = Some(Nm::from_mm(0.12));
+        board.pads[3].clearance = Some(Nm::from_mm(0.65));
+
+        let cfg = GridConfig {
+            pitch: Nm::from_um(250),
+            ..Default::default()
+        };
+        let mut engine = GridEngine::new(&board, &cfg).expect("engine");
+        assert_eq!(engine.max_clr, Nm::from_mm(0.65));
+        let snap_track = engine.pad_obstacles.pad_occ_track.clone();
+        let snap_via = engine.pad_obstacles.pad_occ_via.clone();
+        let total = engine.geom.total_cells();
+
+        for (label, net_id) in [
+            ("DEF", n_def),
+            ("HV", n_hv),
+            ("WIDE", n_wide),
+            ("NARROW", n_narrow),
+            ("TIGHT", n_tight),
+        ] {
+            let active_w = board.effective_trace_width(net_id);
+            let active_clr = board.effective_clearance(Some(net_id), Some(net_id));
+            let active_via_d = board.effective_via_diameter(net_id);
+            let active_via_drill = board.effective_via_drill(net_id);
+
+            engine
+                .pad_obstacles
+                .begin_net(engine.geom, &board, net_id)
+                .unwrap();
+
+            // Key ADR 0019 property: HV differs only in clearance (same width & via), so all
+            // locally overridden pads must require ZERO temporary override-ring stamps!
+            if label == "HV" {
+                assert!(
+                    engine.pad_obstacles.temp_override_track.is_empty(),
+                    "overridden pads must not require track override stamps for clearance-only net"
+                );
+                assert!(
+                    engine.pad_obstacles.temp_override_via.is_empty(),
+                    "overridden pads must not require via override stamps for clearance-only net"
+                );
+            }
+
+            let (ref_t, ref_v) = brute_force_obstacle_masks(&board, engine.geom, net_id, &[]);
+            for id in 0..total {
+                let c = engine.cell_of(id);
+                let got_t = engine.is_track_cell_statically_blocked(c.x, c.y, c.l, id, active_w)
+                    || engine.pad_obstacles.is_track_blocked(
+                        engine.geom,
+                        &board,
+                        &engine.pad_trees,
+                        engine.max_clr,
+                        id,
+                        net_id,
+                        active_w,
+                        active_clr,
+                    );
+                let got_v = engine.is_via_cell_statically_blocked(
+                    c.x,
+                    c.y,
+                    c.l,
+                    id,
+                    active_via_d,
+                    active_via_drill,
+                ) || engine.pad_obstacles.is_via_blocked(
+                    engine.geom,
+                    &board,
+                    &engine.pad_trees,
+                    engine.max_clr,
+                    id,
+                    net_id,
+                    active_via_d,
+                    active_clr,
+                );
+                assert_eq!(got_t, ref_t[id], "track mismatch net={label} at {c:?}");
+                assert_eq!(got_v, ref_v[id], "via mismatch net={label} at {c:?}");
+            }
+
+            engine.pad_obstacles.end_net(engine.geom, &board, net_id);
+            assert_eq!(engine.pad_obstacles.pad_occ_track, snap_track);
+            assert_eq!(engine.pad_obstacles.pad_occ_via, snap_via);
+        }
+    }
+
+    #[test]
+    fn thermal_pads_only_unblocks_heatsink_pad_while_blocking_regular_smd() {
+        let mut b = Board::builder("vip_thermal_grid", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n1 = b.add_net("GND");
+        b.add_smd_rect_pad(
+            "QFN.EP",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(3.0),
+            Nm::from_mm(3.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_rect_pad(
+            "U1.1",
+            Point::mm(15.0, 5.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(1.2),
+            LayerId::TOP,
+            Some(n1),
+        );
+        let mut board = b.build();
+        board.pads[0].property = pcb_core::PadProperty::Heatsink;
+        assert_eq!(
+            board.rules.via_in_pad,
+            pcb_core::ViaInPadPolicy::ThermalPadsOnly
+        );
+
+        let cfg = GridConfig::default();
+        let engine = GridEngine::new(&board, &cfg).expect("engine init");
+        let (tx, ty) = engine.snap_point(Point::mm(5.0, 5.0));
+        let (rx, ry) = engine.snap_point(Point::mm(15.0, 5.0));
+        assert!(
+            !engine.is_static_via_blocked(engine.idx(tx, ty, 0)),
+            "Exposed Thermal Pad must allow via-in-pad under ThermalPadsOnly"
+        );
+        assert!(
+            engine.is_static_via_blocked(engine.idx(rx, ry, 0)),
+            "Regular SMD pad must block via-in-pad under ThermalPadsOnly"
+        );
+    }
+
+    #[test]
+    fn grid_router_avoids_segment_and_polygon_copper_graphics_cleanly() {
+        use pcb_core::{DesignRules, LayerId, Polygon, Router};
+
+        let mut b =
+            Board::builder("grid-cg", Rect::from_mm(0.0, 0.0, 24.0, 14.0)).rules(DesignRules {
+                trace_width: Nm::from_um(250),
+                clearance: Nm::from_um(200),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                edge_clearance: Nm::from_um(500),
+                min_hole_clearance: Some(Nm::from_um(350)),
+                ..DesignRules::default()
+            });
+        let n1 = b.add_net("SIG1");
+        b.add_smd_circle_pad(
+            "U1.1",
+            Point::mm(3.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "U2.1",
+            Point::mm(21.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        // Vertical Segment wall blocking the direct path on F.Cu.
+        b.add_copper_graphic_segment(
+            LayerId::TOP,
+            Point::mm(9.0, 4.0),
+            Point::mm(9.0, 10.0),
+            Nm::from_um(400),
+        );
+        // Filled Polygon block on F.Cu further along the direct path.
+        b.add_copper_graphic_polygon(
+            LayerId::TOP,
+            Polygon::from_rect(Rect::from_mm(14.0, 5.0, 16.0, 9.0)),
+        );
+        let board = b.build();
+
+        let router = crate::GridRouter::default();
+        let out = router
+            .route(&board)
+            .expect("GridRouter should route around copper graphics");
+        assert!(!out.solution.tracks.is_empty());
+        let clr = board.rules.clearance.0 as f64;
+        let min_hole = board.rules.effective_min_hole_clearance().0 as f64;
+        for tr in &out.solution.tracks {
+            for cg in &board.copper_graphics {
+                if cg.layer == tr.layer {
+                    let d =
+                        pcb_core::distance::segment_to_copper_graphic_distance_nm(tr.segment(), cg)
+                            - tr.width.half_f64();
+                    assert!(
+                        d + 1.0 >= clr,
+                        "routed track violates copper graphic clearance: {d} < {clr}"
+                    );
+                }
+            }
+        }
+        for v in &out.solution.vias {
+            for cg in &board.copper_graphics {
+                if v.spans_layer(cg.layer) {
+                    let d = point_to_copper_graphic_distance_nm(v.position, cg);
+                    assert!(
+                        d - v.diameter.half_f64() + 1.0 >= clr,
+                        "routed via violates copper graphic clearance"
+                    );
+                    assert!(
+                        d - v.drill.half_f64() + 1.0 >= min_hole,
+                        "routed via violates copper graphic hole clearance"
+                    );
+                }
+            }
+        }
     }
 }

@@ -226,9 +226,11 @@ fn color_with_alpha(rgb_u32: u32, alpha: u8) -> Hsla {
 /// Cached geometry for a single pad on the static board.
 struct CachedPad {
     position: WorldPoint,
+    copper_center: WorldPoint,
     shape: PadShape,
+    world_polygons: Vec<Vec<WorldPoint>>,
     rotation_mdeg: i32,
-    drill_nm: Option<i64>,
+    drill: Option<pcb_core::DrillShape>,
     layers: LayerSet,
     color_rgb: u32,
     aabb: WorldAabb,
@@ -330,17 +332,27 @@ impl StaticBoardCache {
                         .unwrap_or_else(|| parse_hex_rgb(pcb_core::layer_color(board, *l))),
                     LayerSet::All | LayerSet::Some(_) => 0xd4a017,
                 };
-                let r = pad.shape.bounding_radius_nm();
-                let cx = pad.position.x.0 as f64;
-                let cy = pad.position.y.0 as f64;
+                let copper_center = pad.copper_center();
+                let bb = pad.total_bbox();
+                let world_polygons = pad
+                    .world_polygons()
+                    .map(|ps| ps.into_iter().map(|p| p.vertices).collect())
+                    .unwrap_or_default();
                 CachedPad {
                     position: pad.position,
-                    shape: pad.shape,
+                    copper_center,
+                    shape: pad.shape.clone(),
+                    world_polygons,
                     rotation_mdeg: pad.rotation_mdeg,
-                    drill_nm: pad.drill.map(|d| d.0),
+                    drill: pad.drill,
                     layers: pad.layers.clone(),
                     color_rgb,
-                    aabb: WorldAabb::new(cx - r, cy - r, cx + r, cy + r),
+                    aabb: WorldAabb::new(
+                        bb.min.x.0 as f64,
+                        bb.min.y.0 as f64,
+                        bb.max.x.0 as f64,
+                        bb.max.y.0 as f64,
+                    ),
                 }
             })
             .collect();
@@ -1114,11 +1126,11 @@ fn paint_board_scene(
             if !pad.is_visible(vis) || !pad.aabb.intersects(&visible_aabb) {
                 continue;
             }
-            let center = cam.world_to_window(pad.position, bounds);
+            let center = cam.world_to_window(pad.copper_center, bounds);
             let pad_color = color_with_alpha(pad.color_rgb, 0xeb);
             let is_axis_aligned = pad.rotation_mdeg % 360_000 == 0;
 
-            match pad.shape {
+            match &pad.shape {
                 PadShape::Rect { width, height } if is_axis_aligned => {
                     let w_px = ((width.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
                     let h_px = ((height.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
@@ -1177,12 +1189,38 @@ fn paint_board_scene(
                         window,
                     );
                 }
+                PadShape::Polygons(_) => {
+                    for verts in &pad.world_polygons {
+                        paint_polygon_fill(verts, cam, bounds, pad_color, window);
+                    }
+                }
             }
 
-            if let Some(drill_nm) = pad.drill_nm
-                && let Some(dr_px) = drill_radius_px(drill_nm, cam.zoom_px_per_nm)
-            {
-                paint_circle_fill(center, dr_px, 0.0, drill_color, window);
+            if let Some(drill) = pad.drill {
+                let drill_center = cam.world_to_window(pad.position, bounds);
+                match drill {
+                    pcb_core::DrillShape::Circle(d) => {
+                        if let Some(dr_px) = drill_radius_px(d.0, cam.zoom_px_per_nm) {
+                            paint_circle_fill(drill_center, dr_px, 0.0, drill_color, window);
+                        }
+                    }
+                    pcb_core::DrillShape::Oval { width, height } => {
+                        if drill_radius_px(width.min(height).0, cam.zoom_px_per_nm).is_some() {
+                            let w_px = ((width.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
+                            let h_px = ((height.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
+                            let r_px = w_px.min(h_px) * 0.5;
+                            paint_rotated_rounded_rect(
+                                drill_center,
+                                w_px,
+                                h_px,
+                                r_px,
+                                pad.rotation_mdeg,
+                                drill_color,
+                                window,
+                            );
+                        }
+                    }
+                }
             }
         }
     }

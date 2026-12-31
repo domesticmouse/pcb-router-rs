@@ -245,6 +245,11 @@ fn return_path_detects_reference_plane_jumps_clusters_and_skips_shared_plane() {
         drill: board.rules.via_drill,
         start_layer: LayerId(0),
         end_layer: LayerId(3),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let make_tr = |net: NetId, layer: LayerId, a: Point, c: Point| Track {
         net,
@@ -361,8 +366,13 @@ fn via_fence_respects_inset_clamping_spacing_dedup_slide_and_cutouts() {
     assert!(out_outer.fence_vias >= 12);
 
     // Every placed via must respect edge clearance (clamping worked) and effective_step/2 dedup.
-    let loops_outer = build_fence_loops(&board, &cfg_outer, cfg_outer.edge_fence.as_ref().unwrap())
-        .expect("loops");
+    let loops_outer = build_fence_loops(
+        &board,
+        NetId(1),
+        &cfg_outer,
+        cfg_outer.edge_fence.as_ref().unwrap(),
+    )
+    .expect("loops");
     let (_, _, _, dedup_r_outer) =
         fence_loop_subdivision(loops_outer[0].total_len, 3_000_000.0).expect("subdiv");
     let min_edge_req = board.rules.edge_clearance.0 as f64 + board.rules.via_diameter.half_f64();
@@ -675,6 +685,11 @@ fn execution_order_is_return_path_then_fence_then_grid() {
         drill: board.rules.via_drill,
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }];
     let pour = fill_zones(&board, &tracks, &base_vias).expect("fill");
 
@@ -731,7 +746,7 @@ fn via_fence_local_slide_recovers_blocked_station_within_quarter_spacing() {
         ..EmiStitchingConfig::default()
     };
     let fence_cfg = emi_cfg.edge_fence.as_ref().unwrap();
-    let loops = build_fence_loops(&board_probe, &emi_cfg, fence_cfg).expect("loops");
+    let loops = build_fence_loops(&board_probe, NetId(1), &emi_cfg, fence_cfg).expect("loops");
     let (_, effective_step, max_slide, _) =
         fence_loop_subdivision(loops[0].total_len, fence_cfg.spacing_nm as f64).expect("subdiv");
     let blocked_nom = loops[0].sample(effective_step);
@@ -741,7 +756,11 @@ fn via_fence_local_slide_recovers_blocked_station_within_quarter_spacing() {
     board_probe.pads.push(pcb_core::Pad {
         id: pcb_core::PadId(99),
         name: "BLK".to_string(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: blocked_nom,
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm::from_um(300),
         },
@@ -750,6 +769,9 @@ fn via_fence_local_slide_recovers_blocked_station_within_quarter_spacing() {
         layers: pcb_core::LayerSet::Single(LayerId::TOP),
         net: Some(sig),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
     let board = board_probe;
 
@@ -997,6 +1019,11 @@ fn foreign_power_zone_index_exact_boundaries_and_filtering() {
         drill: Nm(400_000),
         start_layer: LayerId(0),
         end_layer: LayerId(3),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     // Foreign blind via NOT spanning In1.Cu(1) right on top of base_pt -> ignored (safe)
     let foreign_non_spanning = Via {
@@ -1006,6 +1033,11 @@ fn foreign_power_zone_index_exact_boundaries_and_filtering() {
         drill: Nm(400_000),
         start_layer: LayerId(2),
         end_layer: LayerId(3),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(web_idx_is_safe(
         &web_idx,
@@ -1023,6 +1055,11 @@ fn foreign_power_zone_index_exact_boundaries_and_filtering() {
         drill: Nm(400_000),
         start_layer: LayerId(0),
         end_layer: LayerId(3),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let req_dist = cand_antipad_r * 2 + 400_000 + 16;
     assert!(web_idx_is_safe(
@@ -1082,7 +1119,7 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
     board.rules.clearance = Nm(200_000);
     board.rules.via_diameter = Nm(600_000); // copper_r = 300_000
     board.rules.via_drill = Nm(300_000); // drill_r = 150_000
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
     let extra: i64 = 50_000;
 
     // 1. Board edge margin: edge_clr = max(250k, 50k) = 250k; req = 250k + 300k + 16 = 550_016
@@ -1149,15 +1186,22 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
     board.pads.push(pcb_core::Pad {
         id: pcb_core::PadId(1),
         name: "STHT".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(10_000_000, 10_000_000),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(800_000),
         },
         rotation_mdeg: 0,
-        drill: Some(Nm(600_000)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm(600_000))),
         layers: pcb_core::LayerSet::All,
         net: Some(gnd),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
     assert!(is_emi_via_legal(
         &board,
@@ -1225,7 +1269,11 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
     board.pads.push(pcb_core::Pad {
         id: pcb_core::PadId(2),
         name: "SSMD".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(10_000_000, 10_000_000),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(1_000_000),
         },
@@ -1234,6 +1282,9 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
         layers: pcb_core::LayerSet::Single(LayerId::TOP),
         net: Some(gnd),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
     assert!(is_emi_via_legal(
         &board,
@@ -1251,7 +1302,7 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
         &[],
         extra
     ));
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
     assert!(is_emi_via_legal(
         &board,
         gnd,
@@ -1260,7 +1311,7 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
         &[],
         extra
     ));
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
 
     // 3c. Foreign SMD pad: pad_r=500k + copper_r=300k + clr=200k + extra=50k + 16 = 1_050_016
     board.pads[0].net = Some(sig);
@@ -1286,15 +1337,22 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
     board.pads.push(pcb_core::Pad {
         id: pcb_core::PadId(3),
         name: "NPTH".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(10_000_000, 10_000_000),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(200_000),
         },
         rotation_mdeg: 0,
-        drill: Some(Nm(1_000_000)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm(1_000_000))),
         layers: pcb_core::LayerSet::All,
         net: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
     assert!(is_emi_via_legal(
         &board,
@@ -1347,6 +1405,11 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
         drill: Nm(300_000),
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_emi_via_legal(
         &board,
@@ -1386,6 +1449,11 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
         drill: Nm(300_000),
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_emi_via_legal(
         &board,
@@ -1552,6 +1620,11 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: sig2,
@@ -1560,6 +1633,11 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         // Blind via (end_layer != BOTTOM) -> skipped
         Via {
@@ -1569,6 +1647,11 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::TOP,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         // Single-layer connected via -> skipped
         Via {
@@ -1578,6 +1661,11 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
     let pour = fill_zones(&board, &tracks, &base_vias).expect("fill");
@@ -1764,6 +1852,11 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
         drill: Nm(300_000),
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
     let o_dedup = run_emi_stitching(
         &board,
@@ -1868,7 +1961,7 @@ fn closed_loop_and_build_fence_loops_exact_geometry() {
         perimeter_offset_nm: Some(0),
         ..ViaFenceConfig::default()
     };
-    let loops = build_fence_loops(&board, &emi_cfg, &fence_cfg).expect("loops");
+    let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("loops");
     assert_eq!(loops.len(), 1);
     assert_eq!(
         loops[0].pts,
@@ -1973,7 +2066,7 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
         edge_fence: Some(fence_cfg.clone()),
         ..EmiStitchingConfig::default()
     };
-    let loops = build_fence_loops(&board, &emi_cfg, &fence_cfg).expect("loops");
+    let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("loops");
     let (_, effective_step, max_slide, dedup_r) =
         fence_loop_subdivision(loops[0].total_len, fence_cfg.spacing_nm as f64).expect("subdiv");
     let nom_k1 = loops[0].sample(effective_step);
@@ -1996,6 +2089,11 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
         drill: board.rules.via_drill,
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }];
     let _ = run_emi_stitching(&board, &pour, &blocker, &mut vias_slide, &emi_cfg).expect("slide");
 
@@ -2023,7 +2121,11 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
     board.pads.push(pcb_core::Pad {
         id: pcb_core::PadId(99),
         name: "TINY".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: nom_k2,
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(100_000),
         },
@@ -2032,6 +2134,9 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
         layers: pcb_core::LayerSet::Single(LayerId::TOP),
         net: Some(sig),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
     let pour2 = fill_zones(&board, &[], &[]).expect("fill");
     let mut vias_sd = vec![Via {
@@ -2041,6 +2146,11 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
         drill: board.rules.via_drill,
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }];
     let _ = run_emi_stitching(&board, &pour2, &[], &mut vias_sd, &emi_cfg).expect("slid dedup");
     // Every placed via must respect dedup_r from dedup_v_pos!
@@ -2141,7 +2251,7 @@ fn build_fence_loops_handles_extreme_perimeter_offset_without_overflow() {
         perimeter_offset_nm: Some(i64::MAX),
         ..ViaFenceConfig::default()
     };
-    let loops = build_fence_loops(&board, &emi_cfg, &fence_cfg).expect("no overflow");
+    let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("no overflow");
     assert!(loops.is_empty());
 }
 
@@ -2182,6 +2292,11 @@ fn return_path_accepts_reversed_through_via_and_ignores_invalid_track_layers() {
         drill: board.rules.via_drill,
         start_layer: LayerId::BOTTOM,
         end_layer: LayerId::TOP,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }];
     let pour = fill_zones(&board, &tracks, &vias).expect("fill");
     let cfg = EmiStitchingConfig {
@@ -2239,45 +2354,66 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
     board.pads.push(pcb_core::Pad {
         id: pcb_core::PadId(10),
         name: "G_NONE".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(10.0, 10.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm::from_mm(1.0),
         },
         rotation_mdeg: 0,
-        drill: Some(Nm::from_mm(0.5)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.5))),
         layers: pcb_core::LayerSet::All,
         net: Some(gnd),
         zone_connect: Some(pcb_core::PadConnection::None),
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
 
     // Pad B at (20, 10): Unflashed GND THT (flashed on L0 only, drill pierces L1 & L3 with Solid flood!).
     board.pads.push(pcb_core::Pad {
         id: pcb_core::PadId(11),
         name: "G_UNFLASHED".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(20.0, 10.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm::from_mm(1.0),
         },
         rotation_mdeg: 0,
-        drill: Some(Nm::from_mm(0.5)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.5))),
         layers: pcb_core::LayerSet::Single(LayerId(0)),
         net: Some(gnd),
         zone_connect: Some(pcb_core::PadConnection::Solid),
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
 
     // Pad C at (25, 10): GND THT with Thermal spokes clipped on L3 by a local copper_pours keepout.
     board.pads.push(pcb_core::Pad {
         id: pcb_core::PadId(12),
         name: "G_CLIPPED".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(25.0, 10.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm::from_mm(1.0),
         },
         rotation_mdeg: 0,
-        drill: Some(Nm::from_mm(0.5)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.5))),
         layers: pcb_core::LayerSet::All,
         net: Some(gnd),
         zone_connect: Some(pcb_core::PadConnection::Thermal),
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
     board.keepouts.push(pcb_core::Keepout {
         name: "CLIP_L3".into(),
@@ -2319,6 +2455,11 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
             drill: board.rules.via_drill,
             start_layer: LayerId(0),
             end_layer: LayerId(3),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: gnd,
@@ -2327,6 +2468,11 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
             drill: board.rules.via_drill,
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
     let pour = fill_zones(&board, &tracks, &base_vias).expect("fill");
@@ -2411,6 +2557,11 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
         drill: board.rules.via_drill,
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }];
     let pour_grid = fill_zones(&board_grid, &[], &base_grid_vias).expect("fill grid");
     let mut vias_grid = base_grid_vias;
@@ -2487,7 +2638,7 @@ fn via_fence_uniform_subdivision_closes_seam_gap_and_handles_single_station_loop
         edge_fence: Some(fence_cfg.clone()),
         ..EmiStitchingConfig::default()
     };
-    let loops = build_fence_loops(&board, &emi_cfg, &fence_cfg).expect("loops");
+    let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("loops");
     let (n, eff_step, _, _) =
         fence_loop_subdivision(loops[0].total_len, 3_000_000.0).expect("subdiv");
     assert!(n >= 24 && eff_step <= 3_000_000.0);
@@ -2603,6 +2754,11 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
             drill: Nm::from_um(300),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         // Invalid layer LayerId(99) at (4, 4) inside L-shape:
         Via {
@@ -2612,6 +2768,11 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
             drill: Nm::from_um(300),
             start_layer: LayerId::TOP,
             end_layer: LayerId(99),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
     let masks = ContactMaskTable::build(&board2, &test_vias, &pidx);
@@ -2688,6 +2849,11 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
             drill: board4.rules.via_drill,
             start_layer: LayerId(0),
             end_layer: LayerId(3),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         // Blind GND via 1.2mm away touching L1 ONLY (not L3!):
         Via {
@@ -2697,6 +2863,11 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
             drill: board4.rules.via_drill,
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
     let pour4 = fill_zones(&board4, &tracks4, &vias4).expect("fill4");
@@ -2754,7 +2925,7 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
         edge_fence: Some(fence_cfg3.clone()),
         ..EmiStitchingConfig::default()
     };
-    let loops3 = build_fence_loops(&board3, &emi_cfg3, &fence_cfg3).expect("loops3");
+    let loops3 = build_fence_loops(&board3, NetId(1), &emi_cfg3, &fence_cfg3).expect("loops3");
     let (_, eff3, _, _) =
         fence_loop_subdivision(loops3[0].total_len, fence_cfg3.spacing_nm as f64).expect("subdiv3");
     let nom1 = loops3[0].sample(eff3);
@@ -2773,25 +2944,25 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
         },
     });
 
-    let blind_near_nom1 = Via {
-        net: gnd3,
-        position: Point::nm(nom1.x.0, nom1.y.0 + 800_000),
-        diameter: board3.rules.via_diameter,
-        drill: board3.rules.via_drill,
-        start_layer: LayerId(0),
-        end_layer: LayerId(1), // misses LayerId(2)!
-    };
+    let blind_near_nom1 = Via::standard(
+        gnd3,
+        Point::nm(nom1.x.0, nom1.y.0 + 800_000),
+        board3.rules.via_diameter,
+        board3.rules.via_drill,
+        LayerId(0),
+        LayerId(1), // misses LayerId(2)!
+    );
     // Place `full_near_nom3` at 1.3 mm along -X from `nom3` (< dedup_r ≈ 1.472 mm so `nom3`
     // is satisfied, while sliding +X by +0.5 mm moves to 1.8 mm > dedup_r!). Thus if the
     // local-gap `m.count() >= 2` predicate fails, station k=3 slides +X and places a via!
-    let full_near_nom3 = Via {
-        net: gnd3,
-        position: Point::nm(nom3.x.0 - 1_300_000, nom3.y.0),
-        diameter: board3.rules.via_diameter,
-        drill: board3.rules.via_drill,
-        start_layer: LayerId(0),
-        end_layer: LayerId(2), // covers all 3 layers!
-    };
+    let full_near_nom3 = Via::standard(
+        gnd3,
+        Point::nm(nom3.x.0 - 1_300_000, nom3.y.0),
+        board3.rules.via_diameter,
+        board3.rules.via_drill,
+        LayerId(0),
+        LayerId(2), // covers all 3 layers!
+    );
     let mut vias3 = vec![blind_near_nom1, full_near_nom3];
     let pour3 = fill_zones(&board3, &[], &vias3).expect("fill3");
     let _ = run_emi_stitching(&board3, &pour3, &[], &mut vias3, &emi_cfg3).expect("fence3");

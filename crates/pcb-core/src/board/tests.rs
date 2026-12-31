@@ -498,10 +498,20 @@ fn validation_pad_invariants_npth_and_shapes() {
             height: Nm(2000),
             corner_radius: Nm(600),
         },
+        PadShape::Polygons(vec![]),
+        PadShape::Polygons(vec![Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(1.0, 0.0),
+        ])]),
+        PadShape::Polygons(vec![Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(1.0, 0.0),
+            Point::mm(2.0, 0.0),
+        ])]),
     ];
     for shape in invalid_shapes {
         let mut board = minimal_valid_board();
-        board.pads[0].shape = shape;
+        board.pads[0].shape = shape.clone();
         assert!(
             matches!(
                 board.validate(),
@@ -511,7 +521,8 @@ fn validation_pad_invariants_npth_and_shapes() {
         );
     }
 
-    // Valid RoundRect boundaries (corner_radius == 0, == min(w, h)/2 for odd/even, w<h and h<w).
+    // Valid RoundRect boundaries (corner_radius == 0, == min(w, h)/2 for odd/even, w<h and h<w)
+    // and valid PadShape::Polygons.
     for shape in [
         PadShape::Rect {
             width: Nm(1000),
@@ -541,9 +552,12 @@ fn validation_pad_invariants_npth_and_shapes() {
             height: Nm(1000),
             corner_radius: Nm(500),
         },
+        PadShape::Polygons(vec![Polygon::from_rect(Rect::from_mm(
+            -0.5, -0.5, 0.5, 0.5,
+        ))]),
     ] {
         let mut board = minimal_valid_board();
-        board.pads[0].shape = shape;
+        board.pads[0].shape = shape.clone();
         assert_eq!(board.validate(), Ok(()), "expected Ok for {shape:?}");
     }
 
@@ -554,11 +568,37 @@ fn validation_pad_invariants_npth_and_shapes() {
     board.pads[0].shape = PadShape::Circle {
         diameter: Nm::from_mm(3.2),
     };
-    board.pads[0].drill = Some(Nm::from_mm(3.2));
+    board.pads[0].drill = Some(DrillShape::Circle(Nm::from_mm(3.2)));
     assert_eq!(board.validate(), Ok(()));
 
-    // Non-positive pad drill is rejected.
-    for bad in [Nm::ZERO, Nm(-1)] {
+    // NPTH oval slot is explicitly allowed.
+    let mut slot_board = minimal_valid_board();
+    slot_board.pads[0].net = None;
+    slot_board.pads[0].layers = LayerSet::All;
+    slot_board.pads[0].shape = PadShape::Oval {
+        width: Nm::from_mm(1.5),
+        height: Nm::from_mm(3.0),
+    };
+    slot_board.pads[0].drill = Some(DrillShape::Oval {
+        width: Nm::from_mm(1.5),
+        height: Nm::from_mm(3.0),
+    });
+    assert!(slot_board.pads[0].is_npth_oval_slot());
+    assert_eq!(slot_board.validate(), Ok(()));
+
+    // Non-positive pad drill is rejected (both Circle and Oval).
+    for bad in [
+        DrillShape::Circle(Nm::ZERO),
+        DrillShape::Circle(Nm(-1)),
+        DrillShape::Oval {
+            width: Nm::ZERO,
+            height: Nm::from_mm(1.0),
+        },
+        DrillShape::Oval {
+            width: Nm::from_mm(1.0),
+            height: Nm(-1),
+        },
+    ] {
         let mut board = minimal_valid_board();
         board.pads[0].drill = Some(bad);
         assert_eq!(
@@ -953,7 +993,7 @@ fn validation_error_display_is_direct_and_unprefixed() {
         },
         BoardValidationError::InvalidPadDrill {
             pad: "U1.1".into(),
-            drill: Nm::ZERO,
+            drill: DrillShape::Circle(Nm::ZERO),
         },
         BoardValidationError::InvalidPadRotation {
             pad: "U1.1".into(),
@@ -1067,7 +1107,16 @@ fn board_net_lookup_handles_dense_zero_based_sparse_out_of_order_and_missing_ids
 fn design_rules_default_disallows_blind_buried_vias() {
     let rules = DesignRules::default();
     assert!(!rules.allow_blind_buried_vias);
-    assert!(!rules.allow_via_in_pad);
+    assert_eq!(rules.via_in_pad, ViaInPadPolicy::ThermalPadsOnly);
+    assert_eq!(
+        rules.via_protection,
+        ViaProtection {
+            tented_front: true,
+            tented_back: true,
+            filled: false,
+            capped: false,
+        }
+    );
 }
 
 #[test]
@@ -1526,6 +1575,48 @@ fn validate_enforces_drc_floor_invariants_and_permits_kicad_zero_defaults() {
         })
     );
 
+    // min_hole_clearance and min_hole_to_hole: default None -> 0 nm, 0 and positive valid, negative rejected.
+    let mut hole_board = base();
+    assert_eq!(hole_board.rules.min_hole_clearance, None);
+    assert_eq!(hole_board.rules.min_hole_to_hole, None);
+    assert_eq!(hole_board.rules.effective_min_hole_clearance(), Nm::ZERO);
+    assert_eq!(hole_board.rules.effective_min_hole_to_hole(), Nm::ZERO);
+
+    hole_board.rules.min_hole_clearance = Some(Nm::ZERO);
+    hole_board.rules.min_hole_to_hole = Some(Nm::ZERO);
+    assert!(hole_board.validate().is_ok());
+
+    hole_board.rules.min_hole_clearance = Some(Nm::from_mm(0.25));
+    hole_board.rules.min_hole_to_hole = Some(Nm::from_mm(0.25));
+    assert_eq!(
+        hole_board.rules.effective_min_hole_clearance(),
+        Nm::from_mm(0.25)
+    );
+    assert_eq!(
+        hole_board.rules.effective_min_hole_to_hole(),
+        Nm::from_mm(0.25)
+    );
+    assert!(hole_board.validate().is_ok());
+
+    let mut bad = base();
+    bad.rules.min_hole_clearance = Some(Nm(-1));
+    assert_eq!(
+        bad.validate(),
+        Err(BoardValidationError::InvalidDesignRule {
+            field: "min_hole_clearance",
+            value: Nm(-1),
+        })
+    );
+    let mut bad = base();
+    bad.rules.min_hole_to_hole = Some(Nm(-1));
+    assert_eq!(
+        bad.validate(),
+        Err(BoardValidationError::InvalidDesignRule {
+            field: "min_hole_to_hole",
+            value: Nm(-1),
+        })
+    );
+
     // net.min_trace_width == 0 and == net target are valid; < 0 or > net target rejected.
     let mut b = Board::builder("net_floor", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
     let n1 = b.add_net_with_rules("N1", Some(Nm::from_mm(0.40)), None);
@@ -1776,4 +1867,674 @@ fn validate_rejects_net_trace_width_below_inherited_board_min_trace_width() {
     board.rules.min_trace_width = None;
     board.nets[0].min_trace_width = None;
     assert_eq!(board.validate(), Ok(()));
+}
+
+#[test]
+fn effective_via_targets_and_validation() {
+    let mut b =
+        Board::builder("net_vias", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).rules(DesignRules {
+            via_diameter: Nm::from_mm(0.60),
+            via_drill: Nm::from_mm(0.30),
+            min_via_diameter: Some(Nm::from_mm(0.45)),
+            min_via_drill: Some(Nm::from_mm(0.20)),
+            min_via_annular_ring: Some(Nm::from_mm(0.10)),
+            ..DesignRules::default()
+        });
+    let n_def = b.add_net("DEFAULT");
+    let n_pwr = b.add_net("PWR");
+    let mut board = b.build();
+
+    // Unset per-net via targets fall back to board.rules.
+    assert_eq!(board.effective_via_diameter(n_def), Nm::from_mm(0.60));
+    assert_eq!(board.effective_via_drill(n_def), Nm::from_mm(0.30));
+    assert_eq!(board.effective_via_diameter(NetId(999)), Nm::from_mm(0.60));
+    assert_eq!(board.effective_via_drill(NetId(999)), Nm::from_mm(0.30));
+
+    // Oversized per-net via targets are valid and returned by effective_* accessors.
+    board.nets[1].via_diameter = Some(Nm::from_mm(1.00));
+    board.nets[1].via_drill = Some(Nm::from_mm(0.50));
+    assert_eq!(board.effective_via_diameter(n_pwr), Nm::from_mm(1.00));
+    assert_eq!(board.effective_via_drill(n_pwr), Nm::from_mm(0.50));
+    assert_eq!(board.validate(), Ok(()));
+
+    // Tighter per-net via targets at or above board DRC Floors are valid.
+    board.nets[1].via_diameter = Some(Nm::from_mm(0.45));
+    board.nets[1].via_drill = Some(Nm::from_mm(0.20));
+    assert_eq!(board.validate(), Ok(()));
+
+    // Below min_via_diameter is rejected.
+    board.nets[1].via_diameter = Some(Nm::from_mm(0.44));
+    assert_eq!(
+        board.validate(),
+        Err(BoardValidationError::InvalidNetRule {
+            net: n_pwr,
+            net_name: "PWR".to_string(),
+            field: "via_diameter",
+            value: Nm::from_mm(0.44),
+        })
+    );
+
+    // Non-positive via_diameter is rejected.
+    board.nets[1].via_diameter = Some(Nm::ZERO);
+    assert_eq!(
+        board.validate(),
+        Err(BoardValidationError::InvalidNetRule {
+            net: n_pwr,
+            net_name: "PWR".to_string(),
+            field: "via_diameter",
+            value: Nm::ZERO,
+        })
+    );
+
+    // Below min_via_drill is rejected.
+    board.nets[1].via_diameter = Some(Nm::from_mm(0.60));
+    board.nets[1].via_drill = Some(Nm::from_mm(0.19));
+    assert_eq!(
+        board.validate(),
+        Err(BoardValidationError::InvalidNetRule {
+            net: n_pwr,
+            net_name: "PWR".to_string(),
+            field: "via_drill",
+            value: Nm::from_mm(0.19),
+        })
+    );
+
+    // Effective drill >= diameter (partial via_drill override against board default via_diameter) is rejected.
+    board.nets[1].via_diameter = None;
+    board.nets[1].via_drill = Some(Nm::from_mm(0.60));
+    assert_eq!(
+        board.validate(),
+        Err(BoardValidationError::InvalidNetRule {
+            net: n_pwr,
+            net_name: "PWR".to_string(),
+            field: "via_drill",
+            value: Nm::from_mm(0.60),
+        })
+    );
+
+    // Annular ring violation: (0.60 - 0.45) / 2 = 0.075 < 0.10 is rejected.
+    board.nets[1].via_diameter = None;
+    board.nets[1].via_drill = Some(Nm::from_mm(0.45));
+    assert_eq!(
+        board.validate(),
+        Err(BoardValidationError::InvalidNetRule {
+            net: n_pwr,
+            net_name: "PWR".to_string(),
+            field: "via_drill",
+            value: Nm::from_mm(0.45),
+        })
+    );
+
+    // Annular ring violation via partial via_diameter override: (0.45 - 0.30) / 2 = 0.075 < 0.10 is rejected.
+    board.nets[1].via_diameter = Some(Nm::from_mm(0.45));
+    board.nets[1].via_drill = None;
+    assert_eq!(
+        board.validate(),
+        Err(BoardValidationError::InvalidNetRule {
+            net: n_pwr,
+            net_name: "PWR".to_string(),
+            field: "via_diameter",
+            value: Nm::from_mm(0.45),
+        })
+    );
+
+    // Exact annular ring boundary: (0.50 - 0.30) / 2 = 0.10 == 0.10 is valid.
+    board.nets[1].via_diameter = Some(Nm::from_mm(0.50));
+    board.nets[1].via_drill = None;
+    assert_eq!(board.validate(), Ok(()));
+}
+
+#[test]
+fn pad_clearance_validation_and_tier_override_precedence() {
+    let mut b = Board::builder("pad_clr", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+    b = b.rules(DesignRules {
+        clearance: Nm::from_mm(0.20),
+        min_clearance: Some(Nm::from_mm(0.10)),
+        ..Default::default()
+    });
+    let n_def = b.add_net("DEF");
+    let n_hv = b.add_net_with_rules("HV", None, Some(Nm::from_mm(0.50)));
+    let n_fine = b.add_net_with_rules("FINE", None, Some(Nm::from_mm(0.15)));
+
+    b.add_smd_circle_pad(
+        "U1.1",
+        Point::mm(5.0, 5.0),
+        Nm::from_mm(0.8),
+        LayerId::TOP,
+        Some(n_def),
+    );
+    b.add_smd_circle_pad(
+        "U1.2",
+        Point::mm(8.0, 5.0),
+        Nm::from_mm(0.8),
+        LayerId::TOP,
+        Some(n_hv),
+    );
+    b.add_smd_circle_pad(
+        "FID1",
+        Point::mm(12.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        None,
+    );
+    let mut board = b.build();
+
+    // Validation: None, Some(0), and positive clearances are valid; negative is rejected.
+    assert_eq!(board.validate(), Ok(()));
+    board.pads[0].clearance = Some(Nm::ZERO);
+    assert_eq!(board.validate(), Ok(()));
+    board.pads[0].clearance = Some(Nm::from_mm(0.12));
+    assert_eq!(board.validate(), Ok(()));
+    board.pads[0].clearance = Some(Nm(-1));
+    assert_eq!(
+        board.validate(),
+        Err(BoardValidationError::InvalidPadClearance {
+            pad: "U1.1".to_string(),
+            clearance: Nm(-1),
+        })
+    );
+
+    // Tier-override precedence for effective_pad_clearance:
+    // 1. None falls back to effective_clearance(pad.net, other_net).
+    board.pads[0].clearance = None;
+    assert_eq!(
+        board.effective_pad_clearance(&board.pads[0], Some(n_hv)),
+        Nm::from_mm(0.50)
+    );
+    assert_eq!(
+        board.effective_pad_clearance(&board.pads[0], Some(n_fine)),
+        Nm::from_mm(0.20)
+    );
+
+    // 2. Tightening Some(0.12) overrides both default (0.20) and foreign HV (0.50).
+    board.pads[0].clearance = Some(Nm::from_mm(0.12));
+    assert_eq!(
+        board.effective_pad_clearance(&board.pads[0], Some(n_def)),
+        Nm::from_mm(0.12)
+    );
+    assert_eq!(
+        board.effective_pad_clearance(&board.pads[0], Some(n_hv)),
+        Nm::from_mm(0.12)
+    );
+    assert_eq!(
+        board.effective_pad_clearance(&board.pads[0], None),
+        Nm::from_mm(0.12)
+    );
+
+    // 3. Below DRC floor (0.05 < min_clearance 0.10) clamps up to min_clearance (0.10).
+    board.pads[0].clearance = Some(Nm::from_mm(0.05));
+    assert_eq!(
+        board.effective_pad_clearance(&board.pads[0], Some(n_hv)),
+        Nm::from_mm(0.10)
+    );
+
+    // 4. Enlarging Some(0.60) overrides default (0.20) and HV (0.50).
+    board.pads[2].clearance = Some(Nm::from_mm(0.60));
+    assert_eq!(
+        board.effective_pad_clearance(&board.pads[2], Some(n_def)),
+        Nm::from_mm(0.60)
+    );
+    assert_eq!(
+        board.effective_pad_clearance(&board.pads[2], Some(n_hv)),
+        Nm::from_mm(0.60)
+    );
+
+    // Tier-override precedence for effective_pad_pair_clearance:
+    // Both overridden -> max(ca, cb).max(floor).
+    board.pads[0].clearance = Some(Nm::from_mm(0.12));
+    board.pads[1].clearance = Some(Nm::from_mm(0.35));
+    assert_eq!(
+        board.effective_pad_pair_clearance(&board.pads[0], &board.pads[1]),
+        Nm::from_mm(0.35)
+    );
+    // One overridden -> overridden pad wins (even tightening below other's HV netclass).
+    board.pads[1].clearance = None;
+    assert_eq!(
+        board.effective_pad_pair_clearance(&board.pads[0], &board.pads[1]),
+        Nm::from_mm(0.12)
+    );
+    assert_eq!(
+        board.effective_pad_pair_clearance(&board.pads[1], &board.pads[0]),
+        Nm::from_mm(0.12)
+    );
+    // Neither overridden -> effective_clearance(a.net, b.net).
+    board.pads[0].clearance = None;
+    assert_eq!(
+        board.effective_pad_pair_clearance(&board.pads[0], &board.pads[1]),
+        Nm::from_mm(0.50)
+    );
+
+    // Tier-override precedence for effective_pad_zone_clearance:
+    // None falls back to max(effective_clearance(zone_net, pad.net), zone_clearance).
+    assert_eq!(
+        board.effective_pad_zone_clearance(&board.pads[0], n_def, Some(Nm::from_mm(0.30))),
+        Nm::from_mm(0.30)
+    );
+    assert_eq!(
+        board.effective_pad_zone_clearance(&board.pads[0], n_hv, Some(Nm::from_mm(0.30))),
+        Nm::from_mm(0.50)
+    );
+    // Tightening overrides BOTH HV netclass (0.50) and zone clearance (0.30).
+    board.pads[0].clearance = Some(Nm::from_mm(0.12));
+    assert_eq!(
+        board.effective_pad_zone_clearance(&board.pads[0], n_hv, Some(Nm::from_mm(0.30))),
+        Nm::from_mm(0.12)
+    );
+    // Below floor clamps to min_clearance (0.10).
+    board.pads[0].clearance = Some(Nm::from_mm(0.05));
+    assert_eq!(
+        board.effective_pad_zone_clearance(&board.pads[0], n_def, Some(Nm::from_mm(0.30))),
+        Nm::from_mm(0.10)
+    );
+    // Enlarging overrides zone clearance (0.30) and HV netclass (0.50).
+    assert_eq!(
+        board.effective_pad_zone_clearance(&board.pads[2], n_hv, Some(Nm::from_mm(0.30))),
+        Nm::from_mm(0.60)
+    );
+}
+
+#[test]
+fn exposed_thermal_pad_flags_covers_explicit_heatsink_and_heuristic() {
+    let mut b = Board::builder("thermal_flags", Rect::from_mm(0.0, 0.0, 40.0, 40.0));
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG1");
+
+    // 0: Explicit PadProperty::Heatsink (even without PadIdentity) -> thermal
+    b.add_smd_rect_pad(
+        "EXPLICIT",
+        Point::mm(5.0, 5.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(sig),
+    );
+
+    // 1..=4: DFN-4 + center pad (heuristic-only, numbered "5", area = 3x3 = 9mm², 4x 0.5x1.0 = 0.5mm² signal pads)
+    for i in 1..=4 {
+        b.add_smd_rect_pad(
+            format!("U1.{i}"),
+            Point::mm(10.0 + i as f64, 10.0),
+            Nm::from_mm(0.5),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig),
+        );
+    }
+    b.add_smd_rect_pad(
+        "U1.5",
+        Point::mm(12.0, 12.0),
+        Nm::from_mm(3.0),
+        Nm::from_mm(3.0),
+        LayerId::TOP,
+        Some(gnd),
+    );
+
+    // 6..=8: Excluded refdes prefix J1 (connector) with large GND pad -> NOT thermal
+    for i in 1..=2 {
+        b.add_smd_rect_pad(
+            format!("J1.{i}"),
+            Point::mm(20.0 + i as f64, 10.0),
+            Nm::from_mm(0.5),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig),
+        );
+    }
+    b.add_smd_rect_pad(
+        "J1.EP",
+        Point::mm(22.0, 12.0),
+        Nm::from_mm(3.0),
+        Nm::from_mm(3.0),
+        LayerId::TOP,
+        Some(gnd),
+    );
+
+    // 9..=11: DNP footprint U2 with large EP pad -> NOT thermal
+    for i in 1..=2 {
+        b.add_smd_rect_pad(
+            format!("U2.{i}"),
+            Point::mm(30.0 + i as f64, 10.0),
+            Nm::from_mm(0.5),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig),
+        );
+    }
+    b.add_smd_rect_pad(
+        "U2.EP",
+        Point::mm(32.0, 12.0),
+        Nm::from_mm(3.0),
+        Nm::from_mm(3.0),
+        LayerId::TOP,
+        Some(gnd),
+    );
+
+    // 12..=14: Unconnected large EP pad on U3 -> NOT thermal (no net)
+    for i in 1..=2 {
+        b.add_smd_rect_pad(
+            format!("U3.{i}"),
+            Point::mm(10.0 + i as f64, 25.0),
+            Nm::from_mm(0.5),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(sig),
+        );
+    }
+    b.add_smd_rect_pad(
+        "U3.EP",
+        Point::mm(12.0, 27.0),
+        Nm::from_mm(3.0),
+        Nm::from_mm(3.0),
+        LayerId::TOP,
+        None,
+    );
+
+    let mut board = b.build();
+    board.pads[0].property = PadProperty::Heatsink;
+    for (idx, num) in [(1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")] {
+        board.pads[idx].identity = Some(PadIdentity {
+            refdes: "U1".into(),
+            number: num.into(),
+            dnp_or_board_only: false,
+        });
+    }
+    for (idx, num) in [(6, "1"), (7, "2"), (8, "EP")] {
+        board.pads[idx].identity = Some(PadIdentity {
+            refdes: "J1".into(),
+            number: num.into(),
+            dnp_or_board_only: false,
+        });
+    }
+    for (idx, num) in [(9, "1"), (10, "2"), (11, "EP")] {
+        board.pads[idx].identity = Some(PadIdentity {
+            refdes: "U2".into(),
+            number: num.into(),
+            dnp_or_board_only: true,
+        });
+    }
+    for (idx, num) in [(12, "1"), (13, "2"), (14, "EP")] {
+        board.pads[idx].identity = Some(PadIdentity {
+            refdes: "U3".into(),
+            number: num.into(),
+            dnp_or_board_only: false,
+        });
+    }
+
+    let flags = board.exposed_thermal_pad_flags();
+    assert!(flags[0], "explicit PadProperty::Heatsink must be thermal");
+    assert!(
+        !flags[1] && !flags[2] && !flags[3] && !flags[4],
+        "U1 signal pads must not be thermal"
+    );
+    assert!(flags[5], "U1.5 heuristic DFN center pad must be thermal");
+    assert!(
+        !flags[8],
+        "J1 connector pad must be excluded by refdes prefix"
+    );
+    assert!(!flags[11], "U2 DNP footprint must be excluded");
+    assert!(!flags[14], "U3 netless EP pad must be excluded");
+}
+
+#[test]
+fn allows_via_in_pad_enforces_all_policies_and_via_protection() {
+    let mut b = Board::builder("vip_policy", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    let n1 = b.add_net("N1");
+    b.add_smd_rect_pad(
+        "SMD",
+        Point::mm(5.0, 5.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    b.add_tht_pad(
+        "THT",
+        Point::mm(15.0, 5.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(n1),
+    );
+    let mut board = b.build();
+
+    let filled_capped = ViaProtection {
+        tented_front: true,
+        tented_back: true,
+        filled: true,
+        capped: true,
+    };
+    let via_default = Via::standard(
+        n1,
+        Point::mm(5.0, 5.0),
+        Nm::from_mm(0.6),
+        Nm::from_mm(0.3),
+        LayerId::TOP,
+        LayerId::BOTTOM,
+    );
+    let via_fc = Via {
+        protection: Some(filled_capped),
+        ..via_default.clone()
+    };
+
+    // THT pads always return false from allows_via_in_pad.
+    for policy in [
+        ViaInPadPolicy::Disallow,
+        ViaInPadPolicy::ThermalPadsOnly,
+        ViaInPadPolicy::AllowFilledAndCapped,
+        ViaInPadPolicy::AllowAll,
+    ] {
+        board.rules.via_in_pad = policy;
+        assert!(!board.allows_via_in_pad(&board.pads[1], false, Some(&via_fc)));
+    }
+
+    // Disallow: rejects both thermal and regular SMD pads.
+    board.rules.via_in_pad = ViaInPadPolicy::Disallow;
+    assert!(!board.allows_via_in_pad(&board.pads[0], true, Some(&via_fc)));
+    assert!(!board.allows_via_in_pad(&board.pads[0], false, Some(&via_fc)));
+
+    // ThermalPadsOnly: permits thermal, rejects regular SMD even if filled+capped.
+    board.rules.via_in_pad = ViaInPadPolicy::ThermalPadsOnly;
+    assert!(board.allows_via_in_pad(&board.pads[0], true, None));
+    assert!(!board.allows_via_in_pad(&board.pads[0], false, Some(&via_fc)));
+
+    // AllowFilledAndCapped: permits thermal always; regular SMD only when resolved filled && capped.
+    board.rules.via_in_pad = ViaInPadPolicy::AllowFilledAndCapped;
+    assert!(board.allows_via_in_pad(&board.pads[0], true, None));
+    assert!(!board.allows_via_in_pad(&board.pads[0], false, None));
+    assert!(!board.allows_via_in_pad(&board.pads[0], false, Some(&via_default)));
+    assert!(board.allows_via_in_pad(&board.pads[0], false, Some(&via_fc)));
+    board.rules.via_protection = filled_capped;
+    assert!(board.allows_via_in_pad(&board.pads[0], false, None));
+    assert!(board.allows_via_in_pad(&board.pads[0], false, Some(&via_default)));
+
+    // AllowAll: permits both thermal and regular SMD.
+    board.rules.via_protection = ViaProtection::default();
+    board.rules.via_in_pad = ViaInPadPolicy::AllowAll;
+    assert!(board.allows_via_in_pad(&board.pads[0], true, None));
+    assert!(board.allows_via_in_pad(&board.pads[0], false, Some(&via_default)));
+}
+
+#[test]
+fn microvia_design_rules_defaults_fallbacks_and_validation() {
+    let mut board = Board::builder("u", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).build();
+    assert!(!board.rules.allow_microvias);
+    assert_eq!(board.rules.min_microvia_diameter, None);
+    assert_eq!(board.rules.min_microvia_drill, None);
+    assert_eq!(
+        board.rules.effective_min_microvia_diameter(),
+        board.rules.effective_min_via_diameter()
+    );
+    assert_eq!(
+        board.rules.effective_min_microvia_drill(),
+        board.rules.effective_min_via_drill()
+    );
+    assert_eq!(board.validate(), Ok(()));
+
+    // Explicit microvia floors override fallbacks.
+    board.rules.allow_microvias = true;
+    board.rules.min_microvia_diameter = Some(Nm::from_mm(0.20));
+    board.rules.min_microvia_drill = Some(Nm::from_mm(0.10));
+    assert_eq!(
+        board.rules.effective_min_microvia_diameter(),
+        Nm::from_mm(0.20)
+    );
+    assert_eq!(
+        board.rules.effective_min_microvia_drill(),
+        Nm::from_mm(0.10)
+    );
+    assert_eq!(board.validate(), Ok(()));
+
+    // Non-positive min_microvia_diameter rejected.
+    let mut bad = board.clone();
+    bad.rules.min_microvia_diameter = Some(Nm::ZERO);
+    assert_eq!(
+        bad.validate(),
+        Err(BoardValidationError::InvalidDesignRule {
+            field: "min_microvia_diameter",
+            value: Nm::ZERO,
+        })
+    );
+
+    // Non-positive min_microvia_drill rejected.
+    let mut bad = board.clone();
+    bad.rules.min_microvia_drill = Some(Nm(-1));
+    assert_eq!(
+        bad.validate(),
+        Err(BoardValidationError::InvalidDesignRule {
+            field: "min_microvia_drill",
+            value: Nm(-1),
+        })
+    );
+
+    // effective_min_microvia_drill >= effective_min_microvia_diameter rejected.
+    let mut bad = board.clone();
+    bad.rules.min_microvia_drill = Some(Nm::from_mm(0.20));
+    assert_eq!(
+        bad.validate(),
+        Err(BoardValidationError::ViaDrillNotSmallerThanDiameter {
+            via_drill: Nm::from_mm(0.20),
+            via_diameter: Nm::from_mm(0.20),
+        })
+    );
+}
+
+#[test]
+fn validation_copper_graphics_invariants() {
+    let mut board = minimal_valid_board();
+
+    // Valid segment (including hairline 0 nm width) and valid polygon pass validation.
+    board.copper_graphics.push(CopperGraphic::segment(
+        LayerId::TOP,
+        Point::mm(2.0, 2.0),
+        Point::mm(6.0, 2.0),
+        Nm::from_mm(0.20),
+    ));
+    board.copper_graphics.push(CopperGraphic::segment(
+        LayerId::BOTTOM,
+        Point::mm(2.0, 3.0),
+        Point::mm(6.0, 3.0),
+        Nm::ZERO,
+    ));
+    board.copper_graphics.push(CopperGraphic::polygon(
+        LayerId::TOP,
+        triangle(
+            Point::mm(8.0, 2.0),
+            Point::mm(10.0, 2.0),
+            Point::mm(9.0, 4.0),
+        ),
+    ));
+    assert_eq!(board.validate(), Ok(()));
+
+    // Unknown layer is rejected.
+    let mut bad_layer = board.clone();
+    bad_layer.copper_graphics.push(CopperGraphic::segment(
+        LayerId(9),
+        Point::mm(1.0, 1.0),
+        Point::mm(2.0, 1.0),
+        Nm::from_mm(0.1),
+    ));
+    assert_eq!(
+        bad_layer.validate(),
+        Err(BoardValidationError::UnknownCopperGraphicLayer {
+            index: 3,
+            layer: LayerId(9),
+        })
+    );
+
+    // Negative segment width is rejected.
+    let mut bad_width = board.clone();
+    bad_width.copper_graphics[0] = CopperGraphic::segment(
+        LayerId::TOP,
+        Point::mm(2.0, 2.0),
+        Point::mm(6.0, 2.0),
+        Nm(-1),
+    );
+    assert_eq!(
+        bad_width.validate(),
+        Err(BoardValidationError::InvalidCopperGraphicWidth {
+            index: 0,
+            width: Nm(-1),
+        })
+    );
+
+    // Degenerate polygon (collinear / zero area) is rejected.
+    let mut bad_poly = board.clone();
+    bad_poly.copper_graphics[2] = CopperGraphic::polygon(
+        LayerId::TOP,
+        triangle(
+            Point::mm(1.0, 1.0),
+            Point::mm(2.0, 1.0),
+            Point::mm(3.0, 1.0),
+        ),
+    );
+    assert_eq!(
+        bad_poly.validate(),
+        Err(BoardValidationError::DegeneratePolygon {
+            subject: "copper_graphic[2]".into(),
+            vertex_count: 3,
+        })
+    );
+}
+
+#[test]
+fn copper_graphic_distance_and_bbox() {
+    use crate::distance::{
+        point_to_copper_graphic_distance_nm, segment_to_copper_graphic_distance_nm,
+    };
+    use crate::geom::Segment;
+
+    let seg_cg = CopperGraphic::segment(
+        LayerId::TOP,
+        Point::mm(5.0, 5.0),
+        Point::mm(10.0, 5.0),
+        Nm::from_mm(0.40),
+    );
+    let bb = seg_cg.bbox().expect("segment bbox");
+    assert_eq!(bb.min, Point::mm(4.8, 4.8));
+    assert_eq!(bb.max, Point::mm(10.2, 5.2));
+    // Point 1.0 mm above centerline -> 0.8 mm from outer copper edge.
+    assert!(
+        (point_to_copper_graphic_distance_nm(Point::mm(7.0, 6.0), &seg_cg) - 800_000.0).abs() < 1.0
+    );
+    // Point inside stroke -> 0.0.
+    assert_eq!(
+        point_to_copper_graphic_distance_nm(Point::mm(7.0, 5.1), &seg_cg),
+        0.0
+    );
+
+    let poly_cg = CopperGraphic::polygon(
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(2.0, 2.0, 4.0, 4.0)),
+    );
+    assert!(
+        (segment_to_copper_graphic_distance_nm(
+            Segment::new(Point::mm(5.0, 2.0), Point::mm(5.0, 4.0)),
+            &poly_cg
+        ) - 1_000_000.0)
+            .abs()
+            < 1.0
+    );
+    assert_eq!(
+        point_to_copper_graphic_distance_nm(Point::mm(3.0, 3.0), &poly_cg),
+        0.0
+    );
 }

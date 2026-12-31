@@ -402,6 +402,166 @@ pub fn default_fixtures_dir() -> PathBuf {
     resolve_fixtures_dir(std::env::var_os("PCB_FIXTURES_DIR").as_deref())
 }
 
+/// Default directory for synthetic KiCad fixtures (`<default_fixtures_dir()>/synthetic`).
+///
+/// Synthetic fixtures live under `<synthetic_dir>/<name>/` and are intentionally excluded from
+/// the real-board benchmark manifest (`fixtures/kicad/manifest.json`).
+pub fn default_synthetic_fixtures_dir() -> PathBuf {
+    default_fixtures_dir().join("synthetic")
+}
+
+/// Discovered file paths for a synthetic KiCad fixture directory `<synthetic_dir>/<name>/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntheticFixturePaths {
+    pub name: String,
+    pub dir: PathBuf,
+    pub pcb_path: PathBuf,
+    pub pro_path: Option<PathBuf>,
+    pub sch_path: Option<PathBuf>,
+}
+
+/// A synthetic KiCad fixture loaded from `fixtures/kicad/synthetic/<name>/`.
+#[derive(Clone, Debug)]
+pub struct SyntheticKicadFixture {
+    pub name: String,
+    pub dir: PathBuf,
+    pub pcb_path: PathBuf,
+    pub pro_path: Option<PathBuf>,
+    pub sch_path: Option<PathBuf>,
+    pub board: Board,
+    pub reference: RoutingSolution,
+    pub reference_drc: DrcReport,
+    pub metadata: KicadMetadata,
+    pub warnings: Vec<String>,
+}
+
+/// Discover all synthetic KiCad fixtures under `<synthetic_dir>/<name>/` (sorted by `name`).
+///
+/// Each subdirectory must contain either `<name>.kicad_pcb` or a unique `*.kicad_pcb` file;
+/// optional sibling `.kicad_pro` and `.kicad_sch` files are recorded when present.
+/// Fails closed if `synthetic_dir` does not exist, contains no fixture subdirectories, or any
+/// fixture subdirectory has zero or ambiguous `.kicad_pcb` files.
+pub fn discover_synthetic_kicad_fixtures(
+    synthetic_dir: &Path,
+) -> Result<Vec<SyntheticFixturePaths>, String> {
+    if !synthetic_dir.exists() {
+        return Err(format!(
+            "synthetic fixtures directory {} does not exist",
+            synthetic_dir.display()
+        ));
+    }
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(synthetic_dir).map_err(|e| {
+        format!(
+            "failed to read synthetic fixtures directory {}: {e}",
+            synthetic_dir.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                subdirs.push((name, path));
+            }
+        }
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    if subdirs.is_empty() {
+        return Err(format!(
+            "no synthetic fixture subdirectories found in {}",
+            synthetic_dir.display()
+        ));
+    }
+
+    let mut fixtures = Vec::with_capacity(subdirs.len());
+    for (name, dir) in subdirs {
+        let preferred = dir.join(format!("{name}.kicad_pcb"));
+        let pcb_path = if preferred.is_file() {
+            preferred
+        } else {
+            let pcbs = discover_pcb_files(&dir)?;
+            match pcbs.as_slice() {
+                [(path, _, _, _)] => path.clone(),
+                [] => {
+                    return Err(format!(
+                        "synthetic fixture '{}' in {} has no .kicad_pcb file",
+                        name,
+                        dir.display()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "synthetic fixture '{}' in {} has multiple .kicad_pcb files and no {name}.kicad_pcb",
+                        name,
+                        dir.display()
+                    ));
+                }
+            }
+        };
+        let pro_candidate = pcb_path.with_extension("kicad_pro");
+        let sch_candidate = pcb_path.with_extension("kicad_sch");
+        fixtures.push(SyntheticFixturePaths {
+            name,
+            dir,
+            pro_path: pro_candidate.is_file().then_some(pro_candidate),
+            sch_path: sch_candidate.is_file().then_some(sch_candidate),
+            pcb_path,
+        });
+    }
+    Ok(fixtures)
+}
+
+/// Load all synthetic KiCad fixtures under `<synthetic_dir>/<name>/`.
+pub fn load_synthetic_kicad_fixtures(
+    synthetic_dir: &Path,
+) -> Result<Vec<SyntheticKicadFixture>, String> {
+    let discovered = discover_synthetic_kicad_fixtures(synthetic_dir)?;
+    discovered
+        .into_iter()
+        .map(load_synthetic_fixture_from_paths)
+        .collect()
+}
+
+/// Load a single synthetic KiCad fixture by directory name under `<synthetic_dir>/<name>/`.
+pub fn load_synthetic_kicad_fixture(
+    synthetic_dir: &Path,
+    name: &str,
+) -> Result<SyntheticKicadFixture, String> {
+    if name.trim().is_empty() {
+        return Err("empty synthetic fixture name is not allowed".to_string());
+    }
+    let discovered = discover_synthetic_kicad_fixtures(synthetic_dir)?;
+    let Some(paths) = discovered.into_iter().find(|p| p.name == name) else {
+        return Err(format!(
+            "unknown synthetic fixture '{name}' in {}",
+            synthetic_dir.display()
+        ));
+    };
+    load_synthetic_fixture_from_paths(paths)
+}
+
+fn load_synthetic_fixture_from_paths(
+    paths: SyntheticFixturePaths,
+) -> Result<SyntheticKicadFixture, String> {
+    let loaded = load_kicad_pcb_file(&paths.pcb_path, &KicadLoadOptions::default())
+        .map_err(|e| format!("failed to load {}: {e}", paths.pcb_path.display()))?;
+    let reference_drc = check_drc(&loaded.board, &loaded.reference);
+    Ok(SyntheticKicadFixture {
+        name: paths.name,
+        dir: paths.dir,
+        pcb_path: paths.pcb_path,
+        pro_path: paths.pro_path,
+        sch_path: paths.sch_path,
+        board: loaded.board,
+        reference: loaded.reference,
+        reference_drc,
+        metadata: loaded.metadata,
+        warnings: loaded.warnings,
+    })
+}
+
 fn resolve_fixtures_dir(env_override: Option<&std::ffi::OsStr>) -> PathBuf {
     if let Some(dir) = crate::non_empty_env_path(env_override) {
         return dir;
@@ -963,6 +1123,10 @@ struct RawManifestNetRule {
     min_trace_width_mm: Option<f64>,
     #[serde(default)]
     clearance_mm: Option<f64>,
+    #[serde(default)]
+    via_diameter_mm: Option<f64>,
+    #[serde(default)]
+    via_drill_mm: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -989,11 +1153,55 @@ struct RawManifestRules {
     #[serde(default)]
     min_via_annular_ring_mm: Option<f64>,
     #[serde(default)]
-    allow_via_in_pad: Option<bool>,
+    min_hole_clearance_mm: Option<f64>,
+    #[serde(default)]
+    min_hole_to_hole_mm: Option<f64>,
+    #[serde(default, alias = "allow_via_in_pad")]
+    via_in_pad: Option<RawManifestViaInPad>,
     #[serde(default)]
     allow_blind_buried_vias: Option<bool>,
     #[serde(default)]
+    allow_microvias: Option<bool>,
+    #[serde(default)]
+    min_microvia_diameter_mm: Option<f64>,
+    #[serde(default)]
+    min_microvia_drill_mm: Option<f64>,
+    #[serde(default)]
+    min_resolved_spokes: Option<u8>,
+    #[serde(default)]
     nets: BTreeMap<String, RawManifestNetRule>,
+}
+
+/// Accepts both new `ViaInPadPolicy` strings (`"disallow"`, `"thermal_pads_only"`,
+/// `"allow_filled_and_capped"`, `"allow_all"`) and legacy booleans (`false` -> `Disallow`,
+/// `true` -> `AllowAll`) in `manifest.json`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawManifestViaInPad {
+    Bool(bool),
+    Policy(String),
+}
+
+impl RawManifestViaInPad {
+    fn into_policy(self) -> Result<pcb_core::ViaInPadPolicy, String> {
+        match self {
+            Self::Bool(false) => Ok(pcb_core::ViaInPadPolicy::Disallow),
+            Self::Bool(true) => Ok(pcb_core::ViaInPadPolicy::AllowAll),
+            Self::Policy(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "disallow" => Ok(pcb_core::ViaInPadPolicy::Disallow),
+                "thermal_pads_only" | "thermalpadsonly" => {
+                    Ok(pcb_core::ViaInPadPolicy::ThermalPadsOnly)
+                }
+                "allow_filled_and_capped" | "allowfilledandcapped" => {
+                    Ok(pcb_core::ViaInPadPolicy::AllowFilledAndCapped)
+                }
+                "allow_all" | "allowall" => Ok(pcb_core::ViaInPadPolicy::AllowAll),
+                other => Err(format!(
+                    "unrecognized via_in_pad policy '{other}' (expected disallow|thermal_pads_only|allow_filled_and_capped|allow_all or bool)"
+                )),
+            },
+        }
+    }
 }
 
 pub(crate) fn format_width_fidelity_summary(m: &RouteMetrics) -> String {
@@ -1067,6 +1275,14 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
         };
 
         if let Some(rules_val) = val.rules {
+            let via_in_pad = match rules_val.via_in_pad {
+                Some(raw_vip) => Some(
+                    raw_vip
+                        .into_policy()
+                        .map_err(|e| format!("invalid manifest rules for fixture '{key}': {e}"))?,
+                ),
+                None => None,
+            };
             exp.load_options.rules_override = DesignRulesOverride {
                 trace_width: rules_val.trace_width_mm.map(Nm::from_mm),
                 clearance: rules_val.clearance_mm.map(Nm::from_mm),
@@ -1078,8 +1294,14 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                 min_via_diameter: rules_val.min_via_diameter_mm.map(Nm::from_mm),
                 min_via_drill: rules_val.min_via_drill_mm.map(Nm::from_mm),
                 min_via_annular_ring: rules_val.min_via_annular_ring_mm.map(Nm::from_mm),
-                allow_via_in_pad: rules_val.allow_via_in_pad,
+                min_hole_clearance: rules_val.min_hole_clearance_mm.map(Nm::from_mm),
+                min_hole_to_hole: rules_val.min_hole_to_hole_mm.map(Nm::from_mm),
+                via_in_pad,
                 allow_blind_buried_vias: rules_val.allow_blind_buried_vias,
+                allow_microvias: rules_val.allow_microvias,
+                min_microvia_diameter: rules_val.min_microvia_diameter_mm.map(Nm::from_mm),
+                min_microvia_drill: rules_val.min_microvia_drill_mm.map(Nm::from_mm),
+                min_resolved_spokes: rules_val.min_resolved_spokes,
                 nets: rules_val
                     .nets
                     .into_iter()
@@ -1090,6 +1312,8 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                                 trace_width: net_rule.trace_width_mm.map(Nm::from_mm),
                                 min_trace_width: net_rule.min_trace_width_mm.map(Nm::from_mm),
                                 clearance: net_rule.clearance_mm.map(Nm::from_mm),
+                                via_diameter: net_rule.via_diameter_mm.map(Nm::from_mm),
+                                via_drill: net_rule.via_drill_mm.map(Nm::from_mm),
                             },
                         )
                     })
@@ -1228,5 +1452,131 @@ mod tests {
         assert_eq!(fx.max_via_delta, Some(-400));
         assert_eq!(fx.for_engine("grid-pathfinder").max_via_delta, Some(3));
         assert_eq!(fx.for_engine("shape-pathfinder").max_via_delta, Some(0));
+    }
+
+    #[test]
+    fn synthetic_fixture_loader_discovers_and_stays_isolated_from_manifest() {
+        let synthetic_dir = default_synthetic_fixtures_dir();
+        let discovered = discover_synthetic_kicad_fixtures(&synthetic_dir)
+            .expect("workspace synthetic fixtures should discover");
+        assert!(
+            discovered.iter().any(|p| p.name == "roundtrip_sch_parity"),
+            "roundtrip_sch_parity must be discovered in {}",
+            synthetic_dir.display()
+        );
+
+        let fx = load_synthetic_kicad_fixture(&synthetic_dir, "roundtrip_sch_parity")
+            .expect("roundtrip_sch_parity should load");
+        assert_eq!(fx.name, "roundtrip_sch_parity");
+        assert!(fx.pro_path.is_some(), "expected sibling .kicad_pro");
+        assert!(fx.sch_path.is_some(), "expected sibling .kicad_sch");
+        assert!(
+            fx.reference_drc.is_clean(),
+            "roundtrip_sch_parity reference must pass pcb-drc cleanly: {:?}",
+            fx.reference_drc.violations
+        );
+
+        // Synthetic fixtures must NOT leak into the real-board benchmark manifest or loader.
+        let real_dir = default_fixtures_dir();
+        let manifest_list = list_manifest_fixtures(&real_dir).expect("manifest loads");
+        assert!(
+            !manifest_list.iter().any(|f| f.id == "roundtrip_sch_parity"),
+            "synthetic fixture must not appear in real-board manifest listing"
+        );
+        let real_pcbs = discover_pcb_files(&real_dir).expect("real pcb discovery");
+        assert!(
+            !real_pcbs
+                .iter()
+                .any(|(_, _, _, id)| id == "roundtrip_sch_parity"),
+            "synthetic fixture must not be discovered by top-level real-board scanner"
+        );
+
+        // Fail-closed checks.
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(discover_synthetic_kicad_fixtures(&tmp.path().join("missing")).is_err());
+        assert!(discover_synthetic_kicad_fixtures(tmp.path()).is_err());
+        fs::create_dir_all(tmp.path().join("empty_fx")).unwrap();
+        assert!(discover_synthetic_kicad_fixtures(tmp.path()).is_err());
+        assert!(load_synthetic_kicad_fixture(&synthetic_dir, "").is_err());
+        assert!(load_synthetic_kicad_fixture(&synthetic_dir, "does_not_exist").is_err());
+    }
+
+    #[test]
+    fn manifest_deserializes_via_in_pad_policy_strings_and_legacy_booleans() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("manifest.json"),
+            r#"{
+              "defaults": { "expect_pass": false },
+              "fixtures": {
+                "legacy_false": { "rules": { "allow_via_in_pad": false } },
+                "legacy_true": { "rules": { "allow_via_in_pad": true } },
+                "bool_on_new_key": { "rules": { "via_in_pad": false } },
+                "str_disallow": { "rules": { "via_in_pad": "disallow" } },
+                "str_thermal": { "rules": { "via_in_pad": "thermal_pads_only" } },
+                "str_fc": { "rules": { "via_in_pad": "allow_filled_and_capped" } },
+                "str_all": { "rules": { "via_in_pad": "AllowAll" } }
+              }
+            }"#,
+        )
+        .unwrap();
+        let manifest = load_manifest(tmp.path()).expect("manifest parses");
+        assert_eq!(
+            manifest.entries["legacy_false"]
+                .load_options
+                .rules_override
+                .via_in_pad,
+            Some(pcb_core::ViaInPadPolicy::Disallow)
+        );
+        assert_eq!(
+            manifest.entries["legacy_true"]
+                .load_options
+                .rules_override
+                .via_in_pad,
+            Some(pcb_core::ViaInPadPolicy::AllowAll)
+        );
+        assert_eq!(
+            manifest.entries["bool_on_new_key"]
+                .load_options
+                .rules_override
+                .via_in_pad,
+            Some(pcb_core::ViaInPadPolicy::Disallow)
+        );
+        assert_eq!(
+            manifest.entries["str_disallow"]
+                .load_options
+                .rules_override
+                .via_in_pad,
+            Some(pcb_core::ViaInPadPolicy::Disallow)
+        );
+        assert_eq!(
+            manifest.entries["str_thermal"]
+                .load_options
+                .rules_override
+                .via_in_pad,
+            Some(pcb_core::ViaInPadPolicy::ThermalPadsOnly)
+        );
+        assert_eq!(
+            manifest.entries["str_fc"]
+                .load_options
+                .rules_override
+                .via_in_pad,
+            Some(pcb_core::ViaInPadPolicy::AllowFilledAndCapped)
+        );
+        assert_eq!(
+            manifest.entries["str_all"]
+                .load_options
+                .rules_override
+                .via_in_pad,
+            Some(pcb_core::ViaInPadPolicy::AllowAll)
+        );
+
+        // Invalid string fails closed.
+        fs::write(
+            tmp.path().join("manifest.json"),
+            r#"{ "fixtures": { "bad": { "rules": { "via_in_pad": "bogus" } } } }"#,
+        )
+        .unwrap();
+        assert!(load_manifest(tmp.path()).is_err());
     }
 }

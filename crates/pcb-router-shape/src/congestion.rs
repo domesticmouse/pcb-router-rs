@@ -442,6 +442,7 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
         }
 
         // 2. Live present congestion against foreign dynamic vias spanning `layer_idx`.
+        let min_hole_clr = self.static_idx.min_hole_clearance_nm() as f64;
         if self.dyn_idx.live_via_count() != 0 {
             let mut cands = 0u64;
             let mut dcalls = 0u64;
@@ -455,9 +456,15 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
                     .static_idx
                     .effective_clearance_nm(Some(net), Some(dv.net));
                 let dv_r_f = dv.diameter.half_f64();
-                let actual = point_to_segment_distance_nm(dv.pos, seg) - half_w - dv_r_f;
-                if actual < clr as f64 {
-                    let req_center = half_w + dv_r_f + clr as f64;
+                let dist = point_to_segment_distance_nm(dv.pos, seg);
+                let cu_req_center = half_w + dv_r_f + clr as f64;
+                let hole_req_center = if min_hole_clr > 0.0 {
+                    half_w + dv.drill.half_f64() + min_hole_clr
+                } else {
+                    0.0
+                };
+                let req_center = cu_req_center.max(hole_req_center);
+                if dist < req_center {
                     let overlap = track_via_overlap_span_nm(seg, req_center);
                     let pen = scale_present_cost(CROSSING_BASE_NM.saturating_add(overlap), iter);
                     extra_cost = extra_cost.saturating_add(pen);
@@ -510,7 +517,9 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
         let via_pen = scale_present_cost(VIA_CONFLICT_BASE_NM, self.iteration);
         let q = pbb.expand_saturating(Nm(via_r_ceil.saturating_add(max_clr).saturating_add(2)));
 
-        // 1. Dynamic vias with overlapping spans: hard-block Drill Overlap; negotiate clearance.
+        // 1. Dynamic vias with overlapping spans: hard-block Drill Overlap & Hole-to-Hole; negotiate clearance.
+        let min_hole_clr = self.static_idx.min_hole_clearance_nm() as f64;
+        let min_hole_to_hole = self.static_idx.min_hole_to_hole_nm() as f64;
         if self.dyn_idx.live_via_count() != 0 {
             let mut drill_blocked = false;
             let mut cands = 0u64;
@@ -522,16 +531,29 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
                 }
                 dcalls += 1;
                 let center_dist = pos.distance_nm(dv.pos);
-                if center_dist < via_drill_r + dv.drill.half_f64() {
+                let min_drill_overlap = via_drill_r + dv.drill.half_f64();
+                if center_dist < min_drill_overlap {
                     drill_blocked = true;
                     return;
                 }
-                if dv.net != net {
+                if dv.net == net {
+                    if min_hole_to_hole > 0.0 && center_dist < min_drill_overlap + min_hole_to_hole
+                    {
+                        drill_blocked = true;
+                    }
+                } else {
                     let clr = self
                         .static_idx
                         .effective_clearance_nm(Some(net), Some(dv.net))
                         as f64;
-                    if center_dist - via_r - dv.diameter.half_f64() < clr {
+                    let cu_violated = center_dist - via_r - dv.diameter.half_f64() < clr;
+                    let hole_violated = min_hole_clr > 0.0
+                        && ((center_dist - via_drill_r - dv.diameter.half_f64())
+                            .min(center_dist - via_r - dv.drill.half_f64())
+                            < min_hole_clr);
+                    let h2h_violated = min_hole_to_hole > 0.0
+                        && center_dist < min_drill_overlap + min_hole_to_hole;
+                    if cu_violated || hole_violated || h2h_violated {
                         extra_cost = extra_cost.saturating_add(via_pen);
                     }
                 }
@@ -558,9 +580,12 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
                         .static_idx
                         .effective_clearance_nm(Some(net), Some(dt.net))
                         as f64;
-                    let actual =
-                        point_to_segment_distance_nm(pos, dt.seg) - via_r - dt.width.half_f64();
-                    if actual < clr {
+                    let dist = point_to_segment_distance_nm(pos, dt.seg);
+                    let dt_hw = dt.width.half_f64();
+                    let cu_violated = dist - via_r - dt_hw < clr;
+                    let hole_violated =
+                        min_hole_clr > 0.0 && (dist - via_drill_r - dt_hw < min_hole_clr);
+                    if cu_violated || hole_violated {
                         extra_cost = extra_cost.saturating_add(via_pen);
                     }
                 });
@@ -632,6 +657,10 @@ pub fn detect_dynamic_conflicts(
     live_via_ids: &[DynViaId],
 ) -> (ConflictReport, u64, u64) {
     let max_clr = static_idx.max_board_clearance_nm();
+    let min_hole_clr_nm = static_idx.min_hole_clearance_nm();
+    let min_hole_clr = min_hole_clr_nm as f64;
+    let min_hole_to_hole_nm = static_idx.min_hole_to_hole_nm();
+    let min_hole_to_hole = min_hole_to_hole_nm as f64;
     let max_track_hw = dyn_idx.max_track_half_w_nm();
     let max_via_r = dyn_idx.max_via_radius_nm();
 
@@ -696,12 +725,16 @@ pub fn detect_dynamic_conflicts(
                 }
                 vdcalls += 1;
                 let clr = static_idx.effective_clearance_nm(Some(t1.net), Some(v.net));
-                let actual =
-                    point_to_segment_distance_nm(v.pos, t1.seg) - t1_hw_f - v.diameter.half_f64();
-                if actual < clr as f64 {
+                let dist = point_to_segment_distance_nm(v.pos, t1.seg);
+                let cu_conflict = dist - t1_hw_f - v.diameter.half_f64() < clr as f64;
+                let hole_conflict =
+                    min_hole_clr > 0.0 && (dist - t1_hw_f - v.drill.half_f64() < min_hole_clr);
+                if cu_conflict || hole_conflict {
+                    let annular = (v.diameter.0 - v.drill.0).max(0) / 2;
+                    let expand_clr = clr.max(min_hole_clr_nm.saturating_sub(annular));
                     let overlap_bbox = rect_intersection(
-                        t1.bbox.expand_saturating(Nm(clr)),
-                        v.bbox.expand_saturating(Nm(clr)),
+                        t1.bbox.expand_saturating(Nm(expand_clr)),
+                        v.bbox.expand_saturating(Nm(expand_clr)),
                     )
                     .unwrap_or(v.bbox);
                     report.conflicting_nets.insert(t1.net);
@@ -740,7 +773,7 @@ pub fn detect_dynamic_conflicts(
             }
             dcalls += 1;
             let center_dist = v1.pos.distance_nm(v2.pos);
-            let drill_overlap = center_dist < v1_drill_r + v2.drill.half_f64();
+            let drill_conflict = center_dist < v1_drill_r + v2.drill.half_f64() + min_hole_to_hole;
             let clr = if v1.net != v2.net {
                 static_idx.effective_clearance_nm(Some(v1.net), Some(v2.net))
             } else {
@@ -748,12 +781,24 @@ pub fn detect_dynamic_conflicts(
             };
             let copper_conflict =
                 v1.net != v2.net && (center_dist - v1_r - v2.diameter.half_f64() < clr as f64);
-            if drill_overlap || copper_conflict {
+            let hole_conflict = v1.net != v2.net
+                && min_hole_clr > 0.0
+                && ((center_dist - v1_drill_r - v2.diameter.half_f64())
+                    .min(center_dist - v1_r - v2.drill.half_f64())
+                    < min_hole_clr);
+            if drill_conflict || copper_conflict || hole_conflict {
                 let lo = v1.lo_layer.max(v2.lo_layer);
                 let hi = v1.hi_layer.min(v2.hi_layer);
+                let annular1 = (v1.diameter.0 - v1.drill.0).max(0) / 2;
+                let annular2 = (v2.diameter.0 - v2.drill.0).max(0) / 2;
+                let min_annular = annular1.min(annular2);
+                let expand_clr = clr
+                    .max(min_hole_clr_nm.saturating_sub(min_annular))
+                    .max(min_hole_to_hole_nm.saturating_sub(annular1 + annular2))
+                    .max(1);
                 let overlap_bbox = rect_intersection(
-                    v1.bbox.expand_saturating(Nm(clr.max(1))),
-                    v2.bbox.expand_saturating(Nm(clr.max(1))),
+                    v1.bbox.expand_saturating(Nm(expand_clr)),
+                    v2.bbox.expand_saturating(Nm(expand_clr)),
                 )
                 .unwrap_or(v1.bbox);
                 report.conflicting_nets.insert(v1.net);

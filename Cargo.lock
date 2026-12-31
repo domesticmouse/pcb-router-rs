@@ -474,6 +474,7 @@ dependencies = [
 name = "pcb-drc"
 version = "0.1.0"
 dependencies = [
+ "i_overlay",
  "pcb-core",
  "rustc-hash",
 ]
@@ -487,6 +488,7 @@ dependencies = [
  "pcb-io",
  "pcb-pour",
  "pcb-router-grid",
+ "pcb-router-shape",
  "pcb-svg",
  "rayon",
  "serde",

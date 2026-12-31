@@ -173,7 +173,7 @@ fn via_in_pad_places_via_at_pad_center_with_no_stub() {
         Nm::from_um(250),
     );
     let mut board = b.build();
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
     let res = run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout succeeds");
     assert_eq!(res.dedicated_count, 1);
@@ -323,7 +323,7 @@ fn priority3_share_via_enforces_euclidean_max_radius_not_bbox_corners() {
         Nm::from_um(250),
     );
     let mut board = b.build();
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
     let cfg = PourPipelineConfig {
         fanout_max_radius_nm: Some(2_000_000),
@@ -458,7 +458,11 @@ fn layer_allows_tracks_and_effective_pad_connection_cover_all_variants() {
     let smd_pad = Pad {
         id: pcb_core::PadId(0),
         name: "S".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(5.0, 5.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm::from_mm(1.0),
         },
@@ -467,9 +471,12 @@ fn layer_allows_tracks_and_effective_pad_connection_cover_all_variants() {
         layers: LayerSet::Single(LayerId(0)),
         net: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let tht_pad = Pad {
-        drill: Some(Nm::from_mm(0.5)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.5))),
         ..smd_pad.clone()
     };
     assert_eq!(
@@ -505,7 +512,7 @@ fn is_via_legal_local_exact_boundaries() {
     board.rules.clearance = Nm(200_000);
     board.rules.via_diameter = Nm(600_000); // copper_r = 300_000
     board.rules.via_drill = Nm(300_000); // drill_r = 150_000
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
 
     // 1. Board edge margin: edge_req = 250_000 + 300_000 + 16 = 550_016
     assert!(is_via_legal_local(
@@ -565,15 +572,22 @@ fn is_via_legal_local_exact_boundaries() {
     let same_tht = Pad {
         id: pcb_core::PadId(1),
         name: "STHT".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(10_000_000, 10_000_000),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(800_000),
         },
         rotation_mdeg: 0,
-        drill: Some(Nm(600_000)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm(600_000))),
         layers: LayerSet::All,
         net: Some(net_a),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_via_legal_local(
         &board,
@@ -598,7 +612,11 @@ fn is_via_legal_local_exact_boundaries() {
     let same_smd = Pad {
         id: pcb_core::PadId(2),
         name: "SSMD".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(10_000_000, 10_000_000),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(1_000_000),
         },
@@ -607,6 +625,9 @@ fn is_via_legal_local_exact_boundaries() {
         layers: LayerSet::Single(LayerId(0)),
         net: Some(net_a),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_via_legal_local(
         &board,
@@ -655,15 +676,22 @@ fn is_via_legal_local_exact_boundaries() {
     let foreign_npth = Pad {
         id: pcb_core::PadId(3),
         name: "NPTH".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(10_000_000, 10_000_000),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(200_000),
         },
         rotation_mdeg: 0,
-        drill: Some(Nm(1_000_000)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm(1_000_000))),
         layers: LayerSet::All,
         net: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_via_legal_local(
         &board,
@@ -732,6 +760,11 @@ fn is_via_legal_local_exact_boundaries() {
         drill: Nm(300_000),
         start_layer: LayerId(0),
         end_layer: LayerId(3),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_via_legal_local(
         &board,
@@ -758,6 +791,11 @@ fn is_via_legal_local_exact_boundaries() {
         drill: Nm(300_000),
         start_layer: LayerId(0),
         end_layer: LayerId(3),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_via_legal_local(
         &board,
@@ -864,7 +902,11 @@ fn is_track_legal_local_exact_boundaries() {
     let foreign_other_smd = Pad {
         id: pcb_core::PadId(1),
         name: "FOSMD".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(10_000_000, 10_000_000),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(1_000_000),
         },
@@ -873,6 +915,9 @@ fn is_track_legal_local_exact_boundaries() {
         layers: LayerSet::Single(LayerId(3)),
         net: Some(net_b),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_track_legal_local(
         &board,
@@ -907,15 +952,22 @@ fn is_track_legal_local_exact_boundaries() {
     let foreign_drill = Pad {
         id: pcb_core::PadId(2),
         name: "FDRL".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(10_000_000, 10_000_000),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: pcb_core::PadShape::Circle {
             diameter: Nm(200_000),
         },
         rotation_mdeg: 0,
-        drill: Some(Nm(1_000_000)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm(1_000_000))),
         layers: LayerSet::Single(LayerId(3)),
         net: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_track_legal_local(
         &board,
@@ -979,6 +1031,11 @@ fn is_track_legal_local_exact_boundaries() {
         drill: Nm(300_000),
         start_layer: LayerId(0),
         end_layer: LayerId(3),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let blind_other = Via {
         net: net_b,
@@ -1001,6 +1058,11 @@ fn is_track_legal_local_exact_boundaries() {
         drill: Nm(300_000),
         start_layer: LayerId(0),
         end_layer: LayerId(3),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(is_track_legal_local(
         &board,
@@ -1240,7 +1302,7 @@ fn fanout_via_in_pad_recomputes_foreign_power_trunk_antipad() {
         Nm::from_um(250),
     );
     let mut board = b.build();
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
     let res = run_plane_fanout(&board, &PourPipelineConfig::default()).unwrap();
     assert_eq!(res.dedicated_count, 1);
@@ -1449,7 +1511,7 @@ fn width_first_neckdown_fans_out_wide_net_from_narrow_flanked_smd_pad() {
     board.rules.min_clearance = Some(Nm::from_mm(0.2));
     board.rules.via_diameter = Nm::from_mm(0.5);
     board.rules.via_drill = Nm::from_mm(0.25);
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
     let pwr_net = board.nets.iter_mut().find(|n| n.id == pwr).unwrap();
     pwr_net.trace_width = Some(Nm::from_mm(0.8));
     pwr_net.min_trace_width = Some(Nm::from_mm(0.2));
@@ -1514,7 +1576,7 @@ fn dynamic_max_radius_scales_for_wide_traces_and_respects_explicit_override() {
     board.rules.min_clearance = Some(Nm::from_mm(0.2));
     board.rules.via_diameter = Nm::from_mm(0.5);
     board.rules.via_drill = Nm::from_mm(0.25);
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
     board
         .nets
         .iter_mut()
@@ -1611,7 +1673,7 @@ fn equal_priority_fanout_orders_wider_trace_net_before_narrower_net() {
     board.rules.min_clearance = Some(Nm::from_mm(0.2));
     board.rules.via_diameter = Nm::from_mm(0.5);
     board.rules.via_drill = Nm::from_mm(0.25);
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
     board
         .nets
         .iter_mut()
@@ -1758,7 +1820,7 @@ fn plane_fanout_priority3_skips_unflashed_tht_on_smd_pad_layer() {
             0,
             tht_layers,
             Some(gnd),
-            Some(Nm::from_mm(0.6)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
         );
         // Via-only keepout covering the entire search area around SMD1 so Priority 2 dedicated
         // vias cannot be placed, forcing Priority 3 shared-THT fallback!
@@ -1853,7 +1915,7 @@ fn run_plane_fanout_incrementally_rejects_points_inside_foreign_fanout_antipad()
     board.rules.clearance = Nm::from_um(200);
     board.rules.via_diameter = Nm::from_um(600);
     board.rules.via_drill = Nm::from_um(300);
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
     let res = run_plane_fanout(&board, &PourPipelineConfig::default()).expect("fanout ok");
     assert_eq!(res.dedicated_count, 2, "both VCC and GND must fan out");
@@ -1971,7 +2033,7 @@ fn run_plane_fanout_incrementally_rejects_points_inside_foreign_fanout_antipad()
     board2.rules.clearance = Nm::from_um(200);
     board2.rules.via_diameter = Nm::from_um(600);
     board2.rules.via_drill = Nm::from_um(300);
-    board2.rules.allow_via_in_pad = true;
+    board2.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
     let cfg2 = PourPipelineConfig {
         fanout_max_radius_nm: Some(1_450_000),
@@ -2020,7 +2082,7 @@ fn run_plane_fanout_incrementally_rejects_points_inside_foreign_fanout_antipad()
     board3.rules.clearance = Nm::from_um(200);
     board3.rules.via_diameter = Nm::from_um(600);
     board3.rules.via_drill = Nm::from_um(300);
-    board3.rules.allow_via_in_pad = true;
+    board3.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
     let res3 = run_plane_fanout(&board3, &PourPipelineConfig::default()).expect("fanout3 ok");
     let gnd3_via = res3.vias.iter().find(|v| v.net == gnd3).expect("gnd3 via");

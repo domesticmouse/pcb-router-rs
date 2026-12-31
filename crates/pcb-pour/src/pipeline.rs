@@ -7,16 +7,23 @@ mod post_pour;
 mod tests;
 
 use std::cmp::Reverse;
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
+use pcb_core::connectivity::{CONTACT_EPS_NM, pad_connectivity_bbox, pad_touches_track};
+use pcb_core::distance::{
+    pad_to_polygon_distance_nm, point_to_polygon_distance_nm,
+    segment_to_indexed_filled_polygon_closest_within_nm,
+};
 use pcb_core::observe::{
     TrackMultiKey, ViaMultiKey, check_cancelled, emit_event, track_multi_key, via_multi_key,
     wants_events,
 };
+use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::time::ElapsedTimer;
 use pcb_core::{
-    Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, NetId, Nm, PadConnection,
-    PhaseTiming, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase, RouteSeed,
-    RouteStats, Router, SeededRouter, Via, ZoneOutline,
+    Board, DebugLayer, DebugOverlay, DebugPrimitive, LayerId, LayerRole, NetId, Nm, PadConnection,
+    PadShape, PhaseTiming, Point, RouteError, RouteEvent, RouteObserver, RouteOutput, RoutePhase,
+    RouteSeed, RouteStats, Router, SeededRouter, Segment, Track, Via, ZoneOutline,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -25,8 +32,11 @@ use crate::config::PourPipelineConfig;
 use crate::emi::{EmiStitchOutcome, run_emi_stitching_tagged};
 use crate::fanout::run_plane_fanout;
 use crate::filler::PourContext;
+use crate::geom::default_thermal_spoke_angle_rad;
+use crate::legality::DynamicCopperIndex;
 use crate::recovery::{
-    RecoveryContext, RecoveryState, RecoveryStats, missing_pad_connections, recover_tier1_dogbone,
+    RecoveryContext, RecoveryState, RecoveryStats, count_thermal_relief_issues,
+    missing_pad_connections, recover_starved_thermals, recover_tier1_dogbone,
     recover_tier2_pour_aware, recover_tier3_bounded_ripup,
 };
 use crate::stitch::stitch_net_pours;
@@ -137,7 +147,7 @@ fn classify_poured_nets(board: &Board) -> (Vec<NetId>, Vec<NetId>) {
                     .and_then(|zones| {
                         zones
                             .iter()
-                            .find(|z| z.outline.contains_point(pad.position))
+                            .find(|z| z.outline.contains_point(pad.copper_center()))
                     })
                     .is_some_and(|win| win.net == net_id)
             });
@@ -534,6 +544,52 @@ impl<R: SeededRouter> PourPipeline<R> {
                 }
             }
 
+            if count_thermal_relief_issues(&state.result, net_id) > 0 {
+                check_cancelled(&observer)?;
+                rec_stats.modified = false;
+                let before_st = if wants_events(&observer) {
+                    Some(emitted_locked.non_locked_by_net(&tracks, &vias))
+                } else {
+                    None
+                };
+                {
+                    let rcx = RecoveryContext::new(board, &ctx, &self.config, observer.as_deref());
+                    let mut rstate = RecoveryState {
+                        state: &mut state,
+                        tracks: &mut tracks,
+                        vias: &mut vias,
+                        stats: &mut rec_stats,
+                    };
+                    recover_starved_thermals(
+                        &self.inner,
+                        &rcx,
+                        &mut rstate,
+                        net_id,
+                        &locked_fanout_tracks,
+                        &locked_immutable_vias,
+                        &higher_priority_nets,
+                    )?;
+                }
+                if rec_stats.modified
+                    && let Some(before) = before_st
+                {
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PhaseStarted {
+                            phase: RoutePhase::StrandedRecovery,
+                        },
+                    )?;
+                    let after = emitted_locked.non_locked_by_net(&tracks, &vias);
+                    emit_non_locked_net_diffs(&mut observer, &before, &after)?;
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::PoursUpdated {
+                            zones: state.result.zones.clone(),
+                        },
+                    )?;
+                }
+            }
+
             total_iterations = total_iterations.saturating_add(rec_stats.inner_iterations);
             if let Some(h) = rec_stats.peak_heap_bytes {
                 peak_heap_bytes = Some(peak_heap_bytes.map_or(h, |cur| cur.max(h)));
@@ -583,6 +639,36 @@ impl<R: SeededRouter> PourPipeline<R> {
         } else {
             None
         };
+
+        // Stage 4 (post-pour): Emit legal same-net tie stubs for any partially-connected
+        // starved thermal pads (`0 < resolved_spokes < required_spokes`) reported by `pcb-pour`.
+        if !state.result.starved_thermals.is_empty() {
+            let before_stubs = if wants_events(&observer) {
+                Some(emitted_locked.non_locked_by_net(&tracks, &vias))
+            } else {
+                None
+            };
+            let added_stubs = recover_starved_thermal_tie_stubs(
+                board,
+                &ctx,
+                &self.config,
+                &state.result,
+                &mut tracks,
+                &vias,
+            );
+            if added_stubs > 0
+                && let Some(before) = before_stubs
+            {
+                emit_event(
+                    &mut observer,
+                    RouteEvent::PhaseStarted {
+                        phase: RoutePhase::StrandedRecovery,
+                    },
+                )?;
+                let after = emitted_locked.non_locked_by_net(&tracks, &vias);
+                emit_non_locked_net_diffs(&mut observer, &before, &after)?;
+            }
+        }
 
         let cur_pour_bytes = ctx.live_heap_bytes(&state);
         peak_heap_bytes =
@@ -680,4 +766,232 @@ impl<R: SeededRouter> Router for PourPipeline<R> {
     fn route(&self, board: &Board) -> Result<RouteOutput, RouteError> {
         self.route_observed(board, None)
     }
+}
+
+/// Emit a single legal same-net tie-stub track from `pad.position` into the surrounding
+/// same-net pour along an unobstructed spoke direction for each partially-connected starved
+/// **Thermal Relief** pad (`0 < resolved_spokes < required_spokes`).
+///
+/// Preserves the thermal relief air gap (no silent solid fallback) while satisfying both
+/// `pcb-drc` and `kicad-cli 10.0.1` when upstream signal tracks blocked 3 of 4 spoke corridors.
+fn recover_starved_thermal_tie_stubs(
+    board: &Board,
+    ctx: &PourContext,
+    config: &PourPipelineConfig,
+    pour: &PourResult,
+    tracks: &mut Vec<Track>,
+    vias: &[Via],
+) -> usize {
+    let candidates: Vec<_> = pour
+        .starved_thermals
+        .iter()
+        .filter(|st| st.resolved_spokes > 0 && st.resolved_spokes < st.required_spokes)
+        .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let mut dynamic = DynamicCopperIndex::new(board, tracks, vias);
+    let mut seen: FxHashSet<(pcb_core::PadId, LayerId)> = FxHashSet::default();
+    let mut added = 0usize;
+
+    for st in candidates {
+        if !seen.insert((st.pad, st.layer)) {
+            continue;
+        }
+        // Never emit tracks on Power layers unless explicitly permitted.
+        let is_power_layer = board
+            .layers
+            .iter()
+            .any(|l| l.id == st.layer && l.role == LayerRole::Power);
+        if is_power_layer && !config.allow_power_layer_tracks {
+            continue;
+        }
+
+        let Some(pad) = board.pads.iter().find(|p| p.id == st.pad) else {
+            continue;
+        };
+
+        // Skip if a same-net track already contacts this pad on `st.layer`.
+        let pad_bb = pad_connectivity_bbox(pad, Nm(CONTACT_EPS_NM.ceil() as i64));
+        let mut has_direct = false;
+        let _ = dynamic.query_tracks_on_layer_while(st.layer, pad_bb, |ti| {
+            let tr = &tracks[ti as usize];
+            if tr.net == st.net && pad_touches_track(pad, tr) {
+                has_direct = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        if has_direct {
+            continue;
+        }
+
+        // Resolve the highest-priority same-net ZoneOutline overlapping `pad` on `st.layer`.
+        let drill_r = pad.drill.map_or(0.0, |d| d.bounding_radius_nm());
+        let zo = board
+            .zones
+            .iter()
+            .enumerate()
+            .filter(|(_, z)| {
+                z.net == st.net
+                    && z.layer == st.layer
+                    && (pad_to_polygon_distance_nm(pad, &z.outline) <= 1.0
+                        || (pad.drill.is_some()
+                            && point_to_polygon_distance_nm(pad.position, &z.outline)
+                                <= drill_r + 1.0))
+            })
+            .min_by_key(|(zi, z)| (Reverse(z.priority), *zi))
+            .map(|(_, z)| z);
+
+        let thermal_gap = zo.map_or(ZoneOutline::DEFAULT_THERMAL_GAP, |z| z.thermal_gap);
+        let min_thickness = zo.map_or(ZoneOutline::DEFAULT_MIN_THICKNESS, |z| z.min_thickness);
+
+        let (pad_hx, pad_hy) = match &pad.shape {
+            PadShape::Circle { diameter } => {
+                let r = diameter.half_f64();
+                (r, r)
+            }
+            PadShape::Rect { width, height }
+            | PadShape::Oval { width, height }
+            | PadShape::RoundRect { width, height, .. } => (width.half_f64(), height.half_f64()),
+            PadShape::Polygons(_) => {
+                let bb = pad.shape.bbox(Point::ORIGIN);
+                (
+                    bb.max.x.0.abs().max(bb.min.x.0.abs()) as f64,
+                    bb.max.y.0.abs().max(bb.min.y.0.abs()) as f64,
+                )
+            }
+        };
+        let pad_hx = pad_hx.max(drill_r);
+        let pad_hy = pad_hy.max(drill_r);
+        let overlap = ((min_thickness.0 / 2).max(50_000)) as f64;
+
+        let target_w = board.effective_trace_width(st.net);
+        let floor_w = board.effective_min_trace_width(st.net);
+        let widths: Vec<Nm> = if target_w > floor_w {
+            vec![target_w, floor_w]
+        } else {
+            vec![target_w.max(floor_w)]
+        };
+
+        // Pre-index foreign pour polygons on `st.layer` so the tie stub never violates a foreign zone.
+        let foreign_polys: Vec<(NetId, Option<Nm>, IndexedFilledPolygon<'_>)> = pour
+            .zones
+            .iter()
+            .filter(|z| z.layer == st.layer && z.net != st.net)
+            .flat_map(|z| {
+                z.polygons
+                    .iter()
+                    .filter(|p| p.is_valid())
+                    .map(move |p| (z.net, z.clearance, IndexedFilledPolygon::new(p)))
+            })
+            .collect();
+
+        // Try the 4 primary spoke angles first, then 4 intermediate 45° angles as fallback.
+        let base_angle = default_thermal_spoke_angle_rad(&pad.shape);
+        let pad_rot = pad.rotation_rad();
+        let angle_offsets = [
+            0.0,
+            FRAC_PI_2,
+            std::f64::consts::PI,
+            3.0 * FRAC_PI_2,
+            FRAC_PI_4,
+            3.0 * FRAC_PI_4,
+            5.0 * FRAC_PI_4,
+            7.0 * FRAC_PI_4,
+        ];
+
+        'search: for w in widths {
+            let half_w = w.half_f64();
+            for &off in &angle_offsets {
+                let local_ang = base_angle + off;
+                let world_ang = pad_rot + local_ang;
+                let (sl, cl) = local_ang.sin_cos();
+                let pad_r_dir = match &pad.shape {
+                    PadShape::Circle { .. } => pad_hx,
+                    PadShape::Rect { .. } | PadShape::Oval { .. } | PadShape::RoundRect { .. } => {
+                        let tx = if cl.abs() > 1e-9 {
+                            pad_hx / cl.abs()
+                        } else {
+                            f64::INFINITY
+                        };
+                        let ty = if sl.abs() > 1e-9 {
+                            pad_hy / sl.abs()
+                        } else {
+                            f64::INFINITY
+                        };
+                        tx.min(ty)
+                    }
+                    PadShape::Polygons(polys) => {
+                        let mut proj = drill_r;
+                        for poly in polys {
+                            for v in &poly.vertices {
+                                proj = proj.max((v.x.0 as f64) * cl + (v.y.0 as f64) * sl);
+                            }
+                        }
+                        proj
+                    }
+                };
+                let pad_center = pad.copper_center();
+                let reach = pad_r_dir + thermal_gap.0.max(0) as f64 + overlap;
+                let (sw, cw) = world_ang.sin_cos();
+                let end = Point::nm(
+                    pad_center.x.0 + (reach * cw).round() as i64,
+                    pad_center.y.0 + (reach * sw).round() as i64,
+                );
+
+                // Endpoint must lie inside the same-net poured zone copper.
+                let ends_in_same_pour = pour
+                    .zones
+                    .iter()
+                    .filter(|z| z.layer == st.layer && z.net == st.net)
+                    .any(|z| z.polygons.iter().any(|p| p.contains_point(end)));
+                if !ends_in_same_pour {
+                    continue;
+                }
+
+                if !ctx.legality.is_track_legal_indexed(
+                    board, st.net, st.layer, pad_center, end, w, tracks, vias, &dynamic,
+                ) {
+                    continue;
+                }
+
+                // Verify clearance against any foreign poured zones on `st.layer`.
+                let seg = Segment::new(pad_center, end);
+                let foreign_conflict = foreign_polys.iter().any(|(f_net, f_clr, f_poly)| {
+                    let req = ctx
+                        .legality
+                        .net_clearances()
+                        .effective_clearance(Some(st.net), Some(*f_net))
+                        .max(f_clr.unwrap_or(Nm::ZERO))
+                        .0 as f64;
+                    segment_to_indexed_filled_polygon_closest_within_nm(
+                        seg,
+                        f_poly,
+                        (half_w + req).max(0.0),
+                    )
+                    .is_some_and(|cp| cp.distance_nm - half_w + 1.0 < req)
+                });
+                if foreign_conflict {
+                    continue;
+                }
+
+                let track = Track {
+                    net: st.net,
+                    layer: st.layer,
+                    start: pad_center,
+                    end,
+                    width: w,
+                };
+                let idx = tracks.len();
+                tracks.push(track);
+                dynamic.push_track(idx, &tracks[idx]);
+                added += 1;
+                break 'search;
+            }
+        }
+    }
+
+    added
 }

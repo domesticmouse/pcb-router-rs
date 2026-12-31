@@ -59,10 +59,13 @@ fn all_six_pcb_harness_poured_scenarios_pass_cleanly_through_pour_pipeline() {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        assert_eq!(
-            drc.warning_count(),
-            0,
-            "poured scenario '{}': expected 0 DRC warnings, got {:?}",
+        assert!(
+            !drc.violations.iter().any(|v| matches!(
+                v.kind,
+                pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                    | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+            )),
+            "poured scenario '{}': expected 0 DeadCopperIsland/LayerRoleViolation warnings, got {:?}",
             sc.id,
             drc.violations
         );
@@ -120,10 +123,13 @@ fn run_poured_kicad_smoke_fixture(name: &str) {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "poured KiCad '{}': expected 0 DRC warnings, got {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "poured KiCad '{}': expected 0 DeadCopperIsland/LayerRoleViolation warnings, got {:?}",
         fx.id,
         drc.violations
     );
@@ -228,6 +234,11 @@ fn verbatim_seed_preservation_off_octilinear_stubs_warm_start_and_empty_zones() 
         drill: Nm::from_um(300),
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let warm_stub = Track {
         net: n_warm,

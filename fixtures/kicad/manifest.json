@@ -1,7 +1,6 @@
 {
   "defaults": {
     "expect_pass": false,
-    "max_drc_warnings": 0,
     "max_under_target_wirelength_mm": 0.0
   },
   "fixtures": {

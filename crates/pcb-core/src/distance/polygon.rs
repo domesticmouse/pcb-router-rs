@@ -1,12 +1,15 @@
 use std::ops::ControlFlow;
 
-use crate::board::{Keepout, Pad};
+use crate::board::{Keepout, Pad, PadShape};
 use crate::geom::{Point, Polygon, Rect, Segment};
 use crate::solution::FilledPolygon;
 use crate::spatial::{IndexedFilledPolygon, IndexedPolygon};
 use crate::units::Nm;
 
-use super::pad::{segment_to_pad_closest_nm, segment_to_pad_distance_nm};
+use super::pad::{
+    segment_to_pad_closest_nm, segment_to_pad_distance_nm, segment_to_pad_drill_closest_nm,
+    segment_to_pad_drill_distance_nm,
+};
 use super::segment::{
     point_to_rect_closest_nm, point_to_rect_distance_nm, point_to_segment_closest_nm,
     point_to_segment_distance_nm, segment_to_rect_closest_nm, segment_to_rect_distance_nm,
@@ -315,16 +318,43 @@ pub fn segment_to_polygon_closest_nm(seg: Segment, poly: &Polygon) -> ClosestPoi
 // Pad <-> Polygon
 // ---------------------------------------------------------------------------
 
+/// Returns an interior/boundary witness point of `pad` that lies inside `contains`, if any.
+///
+/// For analytic centered shapes (`Circle`, `Rect`, `Oval`, `RoundRect`), `pad.copper_center()`
+/// always lies inside the pad copper. For [`PadShape::Polygons`], `pad.copper_center()` may lie
+/// outside concave or offset primitives, so we test the first vertex of each component polygon
+/// in world coordinates instead.
+#[inline]
+fn pad_containment_witness(pad: &Pad, contains: impl Fn(Point) -> bool) -> Option<Point> {
+    match &pad.shape {
+        PadShape::Polygons(polys) => {
+            for poly in polys {
+                if let Some(&v0) = poly.vertices.first() {
+                    let w = pad.transform_local_point(v0);
+                    if contains(w) {
+                        return Some(w);
+                    }
+                }
+            }
+            None
+        }
+        _ => {
+            let c = pad.copper_center();
+            contains(c).then_some(c)
+        }
+    }
+}
+
 /// Filled-region edge-to-edge distance in nanometers from `pad`'s copper shape
 /// to polygon `poly` (`0.0` if overlapping or touching).
 ///
-/// Keyhole-seam safe: containment is tested via `poly.contains_point(pad.position)`
-/// and perimeter distances are measured to `poly`'s edges.
+/// Keyhole-seam safe: containment is tested via `poly.contains_point(...)` on a copper witness
+/// point and perimeter distances are measured to `poly`'s edges.
 pub fn pad_to_polygon_distance_nm(pad: &Pad, poly: &Polygon) -> f64 {
     if poly.vertices.is_empty() {
         return f64::INFINITY;
     }
-    if poly.contains_point(pad.position) {
+    if pad_containment_witness(pad, |p| poly.contains_point(p)).is_some() {
         return 0.0;
     }
     let mut best = f64::INFINITY;
@@ -343,23 +373,24 @@ pub fn pad_to_polygon_distance_nm(pad: &Pad, poly: &Polygon) -> f64 {
 /// Closest points between `pad`'s copper boundary (`point_a`) and filled polygon
 /// `poly` (`point_b`).
 pub fn pad_to_polygon_closest_nm(pad: &Pad, poly: &Polygon) -> ClosestPoints {
+    let center = pad.copper_center();
     if poly.vertices.is_empty() {
         return ClosestPoints {
             distance_nm: f64::INFINITY,
-            point_a: pad.position,
-            point_b: pad.position,
+            point_a: center,
+            point_b: center,
         };
     }
-    if poly.contains_point(pad.position) {
+    if let Some(hit) = pad_containment_witness(pad, |p| poly.contains_point(p)) {
         return ClosestPoints {
             distance_nm: 0.0,
-            point_a: pad.position,
-            point_b: pad.position,
+            point_a: hit,
+            point_b: hit,
         };
     }
     let mut best = ClosestPoints {
         distance_nm: f64::INFINITY,
-        point_a: pad.position,
+        point_a: center,
         point_b: poly.vertices[0],
     };
     for edge in poly.edges() {
@@ -376,6 +407,34 @@ pub fn pad_to_polygon_closest_nm(pad: &Pad, poly: &Polygon) -> ClosestPoints {
         }
     }
     best
+}
+
+/// Filled-region edge-to-edge distance in nanometers from `pad`'s drill barrel
+/// to hole-aware [`FilledPolygon`] `fp` (`0.0` if overlapping or touching), or `None` when
+/// `pad.drill` is `None`.
+pub fn pad_drill_to_filled_polygon_distance_nm(pad: &Pad, fp: &FilledPolygon) -> Option<f64> {
+    pad.drill?;
+    if fp.outer.vertices.is_empty() {
+        return Some(f64::INFINITY);
+    }
+    if fp.contains_point(pad.position) {
+        return Some(0.0);
+    }
+    let mut best = f64::INFINITY;
+    for edge in fp
+        .outer
+        .edges()
+        .chain(fp.holes.iter().flat_map(Polygon::edges))
+    {
+        let d = segment_to_pad_drill_distance_nm(edge, pad)?;
+        if d < best {
+            best = d;
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    Some(best)
 }
 
 // ---------------------------------------------------------------------------
@@ -840,11 +899,11 @@ fn pad_to_indexed_closest_within_impl<P: IndexedPolygonLike>(
     if !poly_bbox.intersects(q) {
         return None;
     }
-    if ipoly.contains_point(pad.position) {
+    if let Some(hit) = pad_containment_witness(pad, |p| ipoly.contains_point(p)) {
         return Some(ClosestPoints {
             distance_nm: 0.0,
-            point_a: pad.position,
-            point_b: pad.position,
+            point_a: hit,
+            point_b: hit,
         });
     }
     let mut best: Option<(ClosestPoints, usize, usize)> = None;
@@ -1190,6 +1249,83 @@ pub fn pad_to_indexed_filled_polygon_closest_within_nm(
     }
 }
 
+fn pad_drill_to_indexed_closest_within_impl<P: IndexedPolygonLike>(
+    pad: &Pad,
+    ipoly: &P,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if max_dist_nm.is_nan() || max_dist_nm < 0.0 {
+        return None;
+    }
+    let drill_bb = pad.drill_bbox()?;
+    let poly_bbox = ipoly.bbox()?;
+    let q = expand_rect_by_nm(drill_bb, max_dist_nm);
+    if !poly_bbox.intersects(q) {
+        return None;
+    }
+    if ipoly.contains_point(pad.position) {
+        return Some(ClosestPoints {
+            distance_nm: 0.0,
+            point_a: pad.position,
+            point_b: pad.position,
+        });
+    }
+    let mut best: Option<(ClosestPoints, usize, usize)> = None;
+    let _ = ipoly.query_ring_edges_while(q, |ring_idx, edge_idx, edge| {
+        if let Some(cand) = segment_to_pad_drill_closest_nm(edge, pad)
+            && cand.distance_nm <= max_dist_nm
+        {
+            let better = best.is_none_or(|(b, br, bi)| {
+                cand.distance_nm
+                    .total_cmp(&b.distance_nm)
+                    .then_with(|| (ring_idx, edge_idx).cmp(&(br, bi)))
+                    .is_lt()
+            });
+            if better {
+                best = Some((
+                    ClosestPoints {
+                        distance_nm: cand.distance_nm,
+                        point_a: cand.point_b,
+                        point_b: cand.point_a,
+                    },
+                    ring_idx,
+                    edge_idx,
+                ));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    best.map(|(cp, _, _)| cp)
+}
+
+/// Closest points between `pad`'s drill barrel boundary (`point_a`) and [`IndexedPolygon`] `ipoly`
+/// (`point_b`), returning `Some` iff `pad.drill` is `Some` and the filled-region distance is
+/// `<= max_dist_nm`.
+#[inline]
+pub fn pad_drill_to_indexed_polygon_closest_within_nm(
+    pad: &Pad,
+    ipoly: &IndexedPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    pad_drill_to_indexed_closest_within_impl(pad, ipoly, max_dist_nm)
+}
+
+/// Hole-aware closest points between `pad`'s drill barrel boundary (`point_a`) and
+/// [`IndexedFilledPolygon`] `fp` (`point_b`), returning `Some` iff `pad.drill` is `Some` and the
+/// filled-region distance is `<= max_dist_nm`.
+#[inline]
+pub fn pad_drill_to_indexed_filled_polygon_closest_within_nm(
+    pad: &Pad,
+    fp: &IndexedFilledPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if fp.holes().is_empty() {
+        pad_drill_to_indexed_closest_within_impl(pad, fp.outer(), max_dist_nm)
+    } else {
+        pad_drill_to_indexed_closest_within_impl(pad, fp, max_dist_nm)
+    }
+}
+
 /// Hole-aware closest points between two [`IndexedFilledPolygon`]s `a` (`point_a`) and `b`
 /// (`point_b`), returning `Some` iff their filled-region distance is `<= max_dist_nm`.
 #[inline]
@@ -1200,6 +1336,22 @@ pub fn indexed_filled_polygon_to_indexed_filled_polygon_closest_within_nm(
 ) -> Option<ClosestPoints> {
     if a.holes().is_empty() && b.holes().is_empty() {
         indexed_to_indexed_closest_within_impl(a.outer(), b.outer(), max_dist_nm)
+    } else {
+        indexed_to_indexed_closest_within_impl(a, b, max_dist_nm)
+    }
+}
+
+/// Hole-aware closest points between an [`IndexedFilledPolygon`] `a` (`point_a`) and a solid
+/// [`IndexedPolygon`] `b` (`point_b`), returning `Some` iff their filled-region distance is
+/// `<= max_dist_nm`.
+#[inline]
+pub fn indexed_filled_polygon_to_indexed_polygon_closest_within_nm(
+    a: &IndexedFilledPolygon<'_>,
+    b: &IndexedPolygon<'_>,
+    max_dist_nm: f64,
+) -> Option<ClosestPoints> {
+    if a.holes().is_empty() {
+        indexed_to_indexed_closest_within_impl(a.outer(), b, max_dist_nm)
     } else {
         indexed_to_indexed_closest_within_impl(a, b, max_dist_nm)
     }

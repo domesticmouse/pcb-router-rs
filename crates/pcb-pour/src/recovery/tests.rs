@@ -147,6 +147,7 @@ fn make_zone_outline(
         thermal_gap: Nm(200_000),
         thermal_bridge_width: Nm(200_000),
         island_removal: IslandRemoval::Always,
+        min_resolved_spokes: None,
     }
 }
 
@@ -171,7 +172,9 @@ fn two_layer_board(nets: Vec<Net>, pads: Vec<Pad>) -> Board {
         nets,
         pads,
         keepouts: Vec::new(),
+        copper_graphics: Vec::new(),
         zones: Vec::new(),
+        teardrop_pads: Vec::new(),
         rules: DesignRules {
             trace_width: Nm(200_000),
             clearance: Nm(200_000),
@@ -179,7 +182,7 @@ fn two_layer_board(nets: Vec<Net>, pads: Vec<Pad>) -> Board {
             via_diameter: Nm(300_000),
             via_drill: Nm(150_000),
             edge_clearance: Nm(300_000),
-            allow_via_in_pad: false,
+            via_in_pad: pcb_core::ViaInPadPolicy::Disallow,
             ..DesignRules::default()
         },
     }
@@ -189,13 +192,20 @@ fn smd_pad(id: u32, net: NetId, layer: LayerId, x: i64, y: i64, d: i64) -> Pad {
     Pad {
         id: PadId(id),
         name: format!("P{id}"),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(x, y),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: PadShape::Circle { diameter: Nm(d) },
         rotation_mdeg: 0,
         layers: LayerSet::Single(layer),
         net: Some(net),
         drill: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }
 }
 
@@ -203,24 +213,25 @@ fn tht_pad(id: u32, net: NetId, x: i64, y: i64, d: i64) -> Pad {
     Pad {
         id: PadId(id),
         name: format!("T{id}"),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::nm(x, y),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: PadShape::Circle { diameter: Nm(d) },
         rotation_mdeg: 0,
         layers: LayerSet::All,
         net: Some(net),
-        drill: Some(Nm(d / 2)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm(d / 2))),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }
 }
 
 fn net(id: u32, name: &str) -> Net {
-    Net {
-        id: NetId(id),
-        name: name.into(),
-        trace_width: None,
-        min_trace_width: None,
-        clearance: None,
-    }
+    Net::new(NetId(id), name)
 }
 
 struct MockRouter<F>
@@ -311,6 +322,8 @@ fn plane_trunks_for_net_filters_by_net_id() {
             ),
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let trunks = plane_trunks_for_net(&pour, NetId(1));
     assert_eq!(trunks.len(), 1);
@@ -379,7 +392,7 @@ fn tier1_via_in_pad_and_already_connected_noop() {
             smd_pad(1, NetId(0), LayerId(0), 10_000_000, 10_000_000, 400_000),
         ],
     );
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
     // Bottom pour covers both pads; pad 0 (THT) is in bottom pour, pad 1 (SMD top) is stranded.
     let pour = PourResult {
         zones: vec![filled_zone(
@@ -388,6 +401,8 @@ fn tier1_via_in_pad_and_already_connected_noop() {
             vec![rect_poly(1_000_000, 8_000_000, 12_000_000, 12_000_000)],
         )],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let mut tracks = Vec::new();
     let mut vias = Vec::new();
@@ -468,6 +483,8 @@ fn tier1_dogbone_ring_radius_angle_union_find_and_primary_comp() {
             ),
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let mut tracks = Vec::new();
@@ -531,6 +548,8 @@ fn tier1_same_layer_stub_union_skip_and_early_ring_break() {
             ],
         )],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let mut tracks = vec![Track {
         net: NetId(0),
@@ -565,7 +584,7 @@ fn tier1_same_layer_stub_union_skip_and_early_ring_break() {
             tht_pad(1, NetId(0), 10_000_000, 10_000_000, 400_000),
         ],
     );
-    board2.rules.allow_via_in_pad = true;
+    board2.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
     // Mark L1 as a non-routable Power plane so pad 1 must drop a dog-bone via from L0 to L1
     // rather than placing a direct same-layer stub on L1.
     board2.layers[1].role = LayerRole::Power;
@@ -586,6 +605,8 @@ fn tier1_same_layer_stub_union_skip_and_early_ring_break() {
             ),
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let mut tracks2 = Vec::new();
     let mut vias2 = Vec::new();
@@ -634,6 +655,8 @@ fn tier1_same_layer_stub_union_skip_and_early_ring_break() {
             ],
         )],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     // Connect the two L1 pours via a track so both belong to pad 0's component.
     let mut tracks3 = vec![Track {
@@ -777,6 +800,11 @@ fn select_blocking_foreign_nets_filters_self_higher_priority_and_ranks_tracks_an
             drill: Nm(150_000),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         // Higher-priority via close to pad 2 -> must be excluded
         Via {
@@ -786,6 +814,11 @@ fn select_blocking_foreign_nets_filters_self_higher_priority_and_ranks_tracks_an
             drill: Nm(150_000),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         // Foreign via of net 3 close to pad 2 -> selected!
         Via {
@@ -795,6 +828,11 @@ fn select_blocking_foreign_nets_filters_self_higher_priority_and_ranks_tracks_an
             drill: Nm(150_000),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
     let higher: FxHashSet<NetId> = [NetId(1)].into_iter().collect();
@@ -1407,6 +1445,8 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
         trace_width: Some(Nm::from_mm(0.8)),
         min_trace_width: Some(Nm::from_mm(0.2)),
         clearance: None,
+        via_diameter: None,
+        via_drill: None,
     };
     let sig = net(1, "SIG");
 
@@ -1415,7 +1455,11 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
     let stranded = Pad {
         id: PadId(0),
         name: "P_STRANDED".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(10.0, 10.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: PadShape::Rect {
             width: Nm::from_mm(0.3),
             height: Nm::from_mm(0.8),
@@ -1425,11 +1469,18 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
         net: Some(NetId(0)),
         drill: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let flank_l = Pad {
         id: PadId(1),
         name: "FLANK_L".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(9.30, 10.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: PadShape::Rect {
             width: Nm::from_mm(0.3),
             height: Nm::from_mm(2.0),
@@ -1439,11 +1490,18 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
         net: Some(NetId(1)),
         drill: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let flank_r = Pad {
         id: PadId(2),
         name: "FLANK_R".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(10.70, 10.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: PadShape::Rect {
             width: Nm::from_mm(0.3),
             height: Nm::from_mm(2.0),
@@ -1453,6 +1511,9 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
         net: Some(NetId(1)),
         drill: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     // Primary pad connected to B.Cu pour.
     let primary = tht_pad(3, NetId(0), 4_000_000, 10_000_000, 1_200_000);
@@ -1463,7 +1524,7 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
     board.rules.min_clearance = Some(Nm::from_mm(0.2));
     board.rules.via_diameter = Nm::from_mm(0.5);
     board.rules.via_drill = Nm::from_mm(0.25);
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
 
     let pour = PourResult {
         zones: vec![filled_zone(
@@ -1472,6 +1533,8 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
             vec![rect_poly(1_000_000, 1_000_000, 19_000_000, 19_000_000)],
         )],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let mut tracks = Vec::new();
@@ -1727,6 +1790,11 @@ fn tier2_and_tier3_dirty_layer_filtering_and_internal_tier1_fill_calls_are_exact
         drill: Nm(300_000),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let sig_l0_track = Track {
         net: NetId(1),
@@ -1875,6 +1943,11 @@ fn tier2_and_tier3_dirty_layer_filtering_and_internal_tier1_fill_calls_are_exact
             drill: Nm(300_000),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }];
         let r = MockRouter::new(move |_, _, _| {
             route_out(
@@ -2203,6 +2276,8 @@ fn tier1_dogbone_terminates_cleanly_on_i64_max_radius() {
             kind: pcb_core::FilledZoneKind::Pour,
         }],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let ctx = PourContext::new(&board).expect("pour context");
@@ -2253,6 +2328,8 @@ fn tier1_probes_all_routable_flashed_layers_with_shortest_and_layer_order_tiebre
             vec![rect_poly(1_000_000, 8_000_000, 9_750_000, 12_000_000)],
         )],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let mut tracks_a = Vec::new();
     let mut vias_a = Vec::new();
@@ -2293,6 +2370,8 @@ fn tier1_probes_all_routable_flashed_layers_with_shortest_and_layer_order_tiebre
             ),
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let mut tracks_b = Vec::new();
     let mut vias_b = Vec::new();
@@ -2327,6 +2406,8 @@ fn tier1_probes_all_routable_flashed_layers_with_shortest_and_layer_order_tiebre
             ),
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let b_c = two_layer_board(
         vec![net(0, "GND")],
@@ -2370,7 +2451,11 @@ fn tier1_elongated_pad_escapes_along_minor_axis_via_min_extent() {
             Pad {
                 id: PadId(1),
                 name: "ELONG".into(),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
                 position: Point::nm(10_000_000, 10_000_000),
+                copper_offset: pcb_core::Point::ORIGIN,
                 shape: PadShape::Rect {
                     width: Nm(3_000_000),
                     height: Nm(400_000),
@@ -2380,12 +2465,15 @@ fn tier1_elongated_pad_escapes_along_minor_axis_via_min_extent() {
                 net: Some(NetId(0)),
                 drill: None,
                 zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
     );
     board.rules.via_diameter = Nm(400_000);
     board.rules.via_drill = Nm(200_000);
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
 
     let pour = PourResult {
         zones: vec![filled_zone(
@@ -2394,6 +2482,8 @@ fn tier1_elongated_pad_escapes_along_minor_axis_via_min_extent() {
             vec![rect_poly(1_000_000, 1_000_000, 19_000_000, 19_000_000)],
         )],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let cfg = PourPipelineConfig {
         dogbone_max_radius_nm: Some(800_000),
@@ -2538,6 +2628,11 @@ fn tier2_rejects_higher_priority_net_regression_and_accepts_wirelength_tiebreak(
                         drill: Nm(200_000),
                         start_layer: LayerId(0),
                         end_layer: LayerId(1),
+                        protection: None,
+                        kind: pcb_core::ViaKind::Standard,
+                        flashed_layers: None,
+                        remove_unused_layers: false,
+                        keep_end_layers: false,
                     },
                     Via {
                         net: NetId(1),
@@ -2546,6 +2641,11 @@ fn tier2_rejects_higher_priority_net_regression_and_accepts_wirelength_tiebreak(
                         drill: Nm(200_000),
                         start_layer: LayerId(0),
                         end_layer: LayerId(1),
+                        protection: None,
+                        kind: pcb_core::ViaKind::Standard,
+                        flashed_layers: None,
+                        remove_unused_layers: false,
+                        keep_end_layers: false,
                     },
                 ],
                 RouteStats::default(),
@@ -2953,6 +3053,11 @@ fn tier3_locks_stage0_fanout_and_stitch_vias_while_allowing_tier1_dogbone_via_ri
         drill: Nm(200_000),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let gnd_stitch_via = Via {
         net: NetId(0),
@@ -2961,6 +3066,11 @@ fn tier3_locks_stage0_fanout_and_stitch_vias_while_allowing_tier1_dogbone_via_ri
         drill: Nm(200_000),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let gnd_tier1_stub = Track {
         net: NetId(0),
@@ -2976,6 +3086,11 @@ fn tier3_locks_stage0_fanout_and_stitch_vias_while_allowing_tier1_dogbone_via_ri
         drill: Nm(200_000),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let blk_fanout_stub = Track {
         net: NetId(1),
@@ -2991,6 +3106,11 @@ fn tier3_locks_stage0_fanout_and_stitch_vias_while_allowing_tier1_dogbone_via_ri
         drill: Nm(200_000),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let blk_sig_track = Track {
         net: NetId(1),
@@ -3006,6 +3126,11 @@ fn tier3_locks_stage0_fanout_and_stitch_vias_while_allowing_tier1_dogbone_via_ri
         drill: Nm(200_000),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
 
     let locked_fanout_tracks: FxHashSet<TrackMultiKey> = [
@@ -3096,4 +3221,139 @@ fn tier3_locks_stage0_fanout_and_stitch_vias_while_allowing_tier1_dogbone_via_ri
     )
     .unwrap();
     assert_eq!(stats.tier3_iters, 1);
+}
+
+#[test]
+fn recover_starved_thermals_reroutes_blocking_signal_track_to_unblock_spoke() {
+    // GND (NetId 0) has a full-board F.Cu thermal-relief pour with min_resolved_spokes=2 and two
+    // SMD pads: G_MAIN at (4, 10) and G_STARVED at (10, 10).
+    // Two copper-pour keepouts block the +Y and -Y spokes of G_STARVED, and a routed signal track
+    // on SIG (NetId 1) hugs the +X spoke at x=11.0 mm, leaving G_STARVED with only 1 resolved
+    // spoke (-X). `recover_starved_thermals` must inject a temporary track/via-only keepout over
+    // the +X spoke corridor, reroute SIG away from G_STARVED, and reduce thermal issues to 0.
+    let mut starved_pad = smd_pad(1, NetId(0), LayerId(0), 10_000_000, 10_000_000, 1_200_000);
+    starved_pad.shape = PadShape::Rect {
+        width: Nm::from_mm(1.2),
+        height: Nm::from_mm(1.2),
+    };
+    let mut board = two_layer_board(
+        vec![net(0, "GND"), net(1, "SIG")],
+        vec![
+            smd_pad(0, NetId(0), LayerId(0), 4_000_000, 10_000_000, 1_200_000),
+            starved_pad,
+            smd_pad(2, NetId(1), LayerId(0), 11_000_000, 3_000_000, 600_000),
+            smd_pad(3, NetId(1), LayerId(0), 11_000_000, 17_000_000, 600_000),
+        ],
+    );
+    for (name, min, max) in [
+        ("block_north", Point::mm(8.5, 10.7), Point::mm(11.5, 12.0)),
+        ("block_south", Point::mm(8.5, 8.0), Point::mm(11.5, 9.3)),
+    ] {
+        board.keepouts.push(pcb_core::Keepout {
+            name: name.into(),
+            rect: Rect::new(min, max),
+            polygon: None,
+            layers: LayerSet::Single(LayerId(0)),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+    }
+    let mut zo = make_zone_outline(
+        NetId(0),
+        LayerId(0),
+        1_000_000,
+        1_000_000,
+        19_000_000,
+        19_000_000,
+    );
+    zo.min_resolved_spokes = Some(2);
+    board.zones = vec![zo];
+
+    let blocking_track = Track {
+        net: NetId(1),
+        layer: LayerId(0),
+        start: Point::mm(11.0, 3.0),
+        end: Point::mm(11.0, 17.0),
+        width: Nm::from_um(300),
+    };
+    let mut tracks = vec![blocking_track];
+    let mut vias = Vec::new();
+
+    let ctx = PourContext::new(&board).unwrap();
+    let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+    assert_eq!(
+        super::count_thermal_relief_issues(&state.result, NetId(0)),
+        1,
+        "precondition: G_STARVED should have 1 partial starved thermal issue"
+    );
+
+    let r = MockRouter::new(|temp_board, seed, _| {
+        assert!(
+            temp_board
+                .keepouts
+                .iter()
+                .any(|k| k.name.starts_with("__thermal_spoke_")
+                    && k.restrictions.tracks
+                    && k.restrictions.vias
+                    && !k.restrictions.copper_pours),
+            "expected temporary track/via-only spoke keepout on temp_board"
+        );
+        // Reroute SIG via a detour at x=15 mm well clear of G_STARVED's +X spoke.
+        let mut out_tracks = seed.locked_tracks.clone();
+        out_tracks.extend([
+            Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::mm(11.0, 3.0),
+                end: Point::mm(15.0, 3.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::mm(15.0, 3.0),
+                end: Point::mm(15.0, 17.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: NetId(1),
+                layer: LayerId(0),
+                start: Point::mm(15.0, 17.0),
+                end: Point::mm(11.0, 17.0),
+                width: Nm::from_um(300),
+            },
+        ]);
+        route_out(out_tracks, seed.locked_vias.clone(), RouteStats::default())
+    });
+
+    let cfg = PourPipelineConfig::default();
+    let mut stats = RecoveryStats::default();
+    super::recover_starved_thermals(
+        &r,
+        &RecoveryContext::new(&board, &ctx, &cfg, None),
+        &mut RecoveryState {
+            state: &mut state,
+            tracks: &mut tracks,
+            vias: &mut vias,
+            stats: &mut stats,
+        },
+        NetId(0),
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+    )
+    .unwrap();
+
+    assert!(
+        stats.modified,
+        "expected starved thermal recovery to accept detour"
+    );
+    assert_eq!(
+        super::count_thermal_relief_issues(&state.result, NetId(0)),
+        0,
+        "G_STARVED should now resolve >= 2 spokes"
+    );
 }

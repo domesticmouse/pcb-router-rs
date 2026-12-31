@@ -18,16 +18,23 @@ pub(crate) struct ComputedStubs {
 impl<'a> GridEngine<'a> {
     pub(crate) fn emit_net_geometry(&self, route: &NetRoute, solution: &mut RoutingSolution) {
         let width = self.board.effective_trace_width(route.net_id);
+        let via_diameter = self.board.effective_via_diameter(route.net_id);
+        let via_drill = self.board.effective_via_drill(route.net_id);
         self.emit_path_tracks(route.net_id, width, &route.paths, &mut solution.tracks);
 
         for &(vx, vy, l_lo, l_hi) in &route.vias {
             solution.vias.push(Via {
                 net: route.net_id,
                 position: self.cell_point(vx, vy),
-                diameter: self.board.rules.via_diameter,
-                drill: self.board.rules.via_drill,
+                diameter: via_diameter,
+                drill: via_drill,
                 start_layer: self.board.layers[l_lo as usize].id,
                 end_layer: self.board.layers[l_hi as usize].id,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             });
         }
 
@@ -115,7 +122,7 @@ impl<'a> GridEngine<'a> {
         let mut net_tracks = Vec::new();
         self.emit_path_tracks(net_id, width, paths, &mut net_tracks);
 
-        let half_v = self.board.rules.via_diameter.half_f64();
+        let half_v = self.board.effective_via_diameter(net_id).half_f64();
         let mut seen_pairs: Vec<(usize, usize)> = Vec::new();
         let mut stub_segments: Vec<StubSegment> = Vec::new();
         let mut stub_check_cells: Vec<usize> = Vec::new();
@@ -129,9 +136,10 @@ impl<'a> GridEngine<'a> {
                 continue;
             }
             let pad = &self.board.pads[entry.pad_idx];
+            let pad_center = pad.copper_center();
             let c = self.cell_of(entry.cell_idx);
             let pt = self.cell_point(c.x, c.y);
-            if pt == pad.position {
+            if pt == pad_center {
                 continue;
             }
 
@@ -164,7 +172,7 @@ impl<'a> GridEngine<'a> {
 
             seen_pairs.push((entry.pad_idx, entry.cell_idx));
             let stub_seg = StubSegment {
-                seg: Segment::new(pt, pad.position),
+                seg: Segment::new(pt, pad_center),
                 layer: c.l,
                 width: entry.stub_width,
             };

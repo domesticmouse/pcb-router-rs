@@ -112,6 +112,8 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         }
 
         // 2. Dynamic vias spanning layer_idx.
+        let min_hole_clr_nm = self.static_idx.min_hole_clearance_nm();
+        let min_hole_clr = min_hole_clr_nm as f64;
         if self.dyn_idx.live_via_count() != 0 {
             let mut blocked_env: Option<OctEnvelope> = None;
             let mut cands = 0u64;
@@ -125,15 +127,25 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                 let clr = self
                     .static_idx
                     .effective_clearance_nm(Some(net), Some(dv.net));
-                let actual =
-                    point_to_segment_distance_nm(dv.pos, seg) - half_w - dv.diameter.half_f64();
-                if actual < clr as f64 {
+                let dist = point_to_segment_distance_nm(dv.pos, seg);
+                let actual = dist - half_w - dv.diameter.half_f64();
+                let hole_violated =
+                    min_hole_clr > 0.0 && (dist - half_w - dv.drill.half_f64() < min_hole_clr);
+                if actual < clr as f64 || hole_violated {
                     let dv_r = dv.diameter.half_ceil().0.max(0);
-                    blocked_env = Some(OctEnvelope::from_circle(
-                        dv.pos,
-                        Nm(dv_r),
-                        Nm(half_w_ceil.saturating_add(clr)),
-                    ));
+                    let cu_off = dv_r.saturating_add(clr);
+                    let hole_off = if min_hole_clr_nm > 0 {
+                        dv.drill
+                            .half_ceil()
+                            .0
+                            .max(0)
+                            .saturating_add(min_hole_clr_nm)
+                    } else {
+                        0
+                    };
+                    let eff_r = cu_off.max(hole_off);
+                    blocked_env =
+                        Some(OctEnvelope::from_circle(dv.pos, Nm(eff_r), Nm(half_w_ceil)));
                 }
             });
             self.dyn_candidates += cands;
@@ -166,7 +178,9 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         let pbb = Rect::new(pos, pos);
         let q = pbb.expand_saturating(Nm(via_r_ceil.saturating_add(max_clr).saturating_add(2)));
 
-        // 1. Dynamic vias with overlapping Via Spans (drill overlap for ANY net + foreign clearance).
+        // 1. Dynamic vias with overlapping Via Spans (drill overlap / hole-to-hole for ANY net + foreign clearance / hole clearance).
+        let min_hole_clr = self.static_idx.min_hole_clearance_nm() as f64;
+        let min_hole_to_hole = self.static_idx.min_hole_to_hole_nm() as f64;
         if self.dyn_idx.live_via_count() != 0 {
             let mut blocked = false;
             let mut cands = 0u64;
@@ -178,7 +192,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                 }
                 dcalls += 1;
                 let center_dist = pos.distance_nm(dv.pos);
-                if center_dist < via_drill_r + dv.drill.half_f64() {
+                if center_dist < via_drill_r + dv.drill.half_f64() + min_hole_to_hole {
                     blocked = true;
                     return;
                 }
@@ -187,7 +201,12 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                         .static_idx
                         .effective_clearance_nm(Some(net), Some(dv.net))
                         as f64;
-                    if center_dist - via_r - dv.diameter.half_f64() < clr {
+                    let cu_violated = center_dist - via_r - dv.diameter.half_f64() < clr;
+                    let hole_violated = min_hole_clr > 0.0
+                        && ((center_dist - via_drill_r - dv.diameter.half_f64())
+                            .min(center_dist - via_r - dv.drill.half_f64())
+                            < min_hole_clr);
+                    if cu_violated || hole_violated {
                         blocked = true;
                     }
                 }
@@ -215,9 +234,12 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
                         .static_idx
                         .effective_clearance_nm(Some(net), Some(dt.net))
                         as f64;
-                    let actual =
-                        point_to_segment_distance_nm(pos, dt.seg) - via_r - dt.width.half_f64();
-                    if actual < clr {
+                    let dist = point_to_segment_distance_nm(pos, dt.seg);
+                    let dt_hw = dt.width.half_f64();
+                    let cu_violated = dist - via_r - dt_hw < clr;
+                    let hole_violated =
+                        min_hole_clr > 0.0 && (dist - via_drill_r - dt_hw < min_hole_clr);
+                    if cu_violated || hole_violated {
                         blocked = true;
                     }
                 });

@@ -2,20 +2,28 @@ use std::f64::consts::PI;
 
 use pcb_core::distance::*;
 use pcb_core::{
-    Board, Keepout, LayerId, LayerSet, Nm, Pad, PadId, PadShape, Point, Polygon, Rect, Segment,
+    Board, DrillShape, Keepout, LayerId, LayerSet, Nm, Pad, PadId, PadMaskSides, PadProperty,
+    PadShape, Point, Polygon, Rect, Segment,
 };
 
 fn make_pad(position: Point, shape: PadShape, rotation_mdeg: i32) -> Pad {
     Pad {
         id: PadId(1),
         name: "P1".into(),
+        identity: None,
+        property: PadProperty::None,
+        mask_layers: PadMaskSides::default(),
         position,
+        copper_offset: Point::ORIGIN,
         shape,
         rotation_mdeg,
         layers: LayerSet::Single(LayerId::TOP),
         net: None,
         drill: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }
 }
 
@@ -592,9 +600,9 @@ fn pad_to_pad_all_ten_shape_pairs_cardinal_and_arbitrary_rotations() {
         for j in i..shapes.len() {
             for &rot_a in &rotations {
                 for &rot_b in &[0, 90_000, 45_000, 120_000] {
-                    let a = make_pad(Point::mm(10.0, 10.0), shapes[i], rot_a);
+                    let a = make_pad(Point::mm(10.0, 10.0), shapes[i].clone(), rot_a);
                     for &pos_b in &offsets {
-                        let b = make_pad(pos_b, shapes[j], rot_b);
+                        let b = make_pad(pos_b, shapes[j].clone(), rot_b);
                         let cp = assert_pad_pair_invariants(&a, &b);
                         if pos_b == Point::mm(10.0, 10.0) {
                             assert_eq!(cp.distance_nm, 0.0);
@@ -1287,7 +1295,11 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
         Pad {
             id: pcb_core::PadId(0),
             name: "P_VOID".to_string(),
+            identity: None,
+            property: PadProperty::None,
+            mask_layers: PadMaskSides::default(),
             position: Point::mm(50.0, 50.0),
+            copper_offset: Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(2.0),
             },
@@ -1296,11 +1308,18 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
             layers: LayerSet::Single(LayerId::TOP),
             net: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Pad {
             id: pcb_core::PadId(1),
             name: "P_OUT".to_string(),
+            identity: None,
+            property: PadProperty::None,
+            mask_layers: PadMaskSides::default(),
             position: Point::mm(73.0, 50.0),
+            copper_offset: Point::ORIGIN,
             shape: PadShape::Rect {
                 width: Nm::from_mm(2.0),
                 height: Nm::from_mm(4.0),
@@ -1310,6 +1329,9 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
             layers: LayerSet::Single(LayerId::TOP),
             net: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
     for pad in &pads {
@@ -2612,4 +2634,288 @@ fn indexed_filled_polygon_distances_and_within_predicates_boundaries() {
         &poly_in_copper,
         0.0
     ));
+}
+
+#[test]
+fn pad_copper_offset_rotates_even_for_circle_and_drives_distance_queries() {
+    // Circle pad at (10, 10) with local copper_offset (+1.0, -0.5) mm rotated +90 deg CCW:
+    // rotated offset = (+0.5, +1.0) mm -> copper_center = (10.5, 11.0) mm.
+    let mut pad = make_pad(
+        Point::mm(10.0, 10.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(2.0),
+        },
+        90_000,
+    );
+    pad.copper_offset = Point::mm(1.0, -0.5);
+    pad.drill = Some(DrillShape::Circle(Nm::from_mm(0.8)));
+
+    assert_eq!(pad.copper_center(), Point::mm(10.5, 11.0));
+    assert_eq!(pad.bbox(), Rect::from_mm(9.5, 10.0, 11.5, 12.0));
+    assert_eq!(pad.drill_bbox(), Some(Rect::from_mm(9.6, 9.6, 10.4, 10.4)));
+
+    // Point 0.5 mm above copper top edge (10.5, 12.5) -> distance = 0.5 mm.
+    let pt = Point::mm(10.5, 12.5);
+    let d = point_to_pad_distance_nm(pt, &pad);
+    let cp = point_to_pad_closest_nm(pt, &pad);
+    assert!((d - 500_000.0).abs() < 1e-6, "got {d}");
+    assert_parity(d, cp);
+
+    // Segment at y = 12.2 -> 0.2 mm from copper edge (radius 1.0 around y = 11.0).
+    let seg = Segment::new(Point::mm(9.0, 12.2), Point::mm(12.0, 12.2));
+    let sd = segment_to_pad_distance_nm(seg, &pad);
+    let scp = segment_to_pad_closest_nm(seg, &pad);
+    assert!((sd - 200_000.0).abs() < 1e-6, "got {sd}");
+    assert_parity(sd, scp);
+
+    // Drill distance remains anchored at pad.position (10, 10) with radius 0.4 mm.
+    let dd = point_to_pad_drill_distance_nm(Point::mm(10.0, 11.0), &pad).unwrap();
+    assert!((dd - 600_000.0).abs() < 1e-6, "got {dd}");
+
+    // Polygon enclosing copper_center (10.5, 11.0) but not pad.position (10, 10) has distance 0.
+    let poly = Polygon::from_rect(Rect::from_mm(10.2, 10.7, 10.8, 11.3));
+    assert_eq!(pad_to_polygon_distance_nm(&pad, &poly), 0.0);
+    assert_eq!(pad_to_polygon_closest_nm(&pad, &poly).distance_nm, 0.0);
+}
+
+#[test]
+fn slotted_oval_drill_distances_and_via_separation_respect_rotation() {
+    // Vertical oval slot 1.0 mm wide x 3.0 mm tall rotated +90 deg CCW -> horizontal 3.0 x 1.0 mm
+    // centered at (10, 10): core segment (9, 10) -> (11, 10), radius 0.5 mm.
+    let mut pad = make_pad(
+        Point::mm(10.0, 10.0),
+        PadShape::Oval {
+            width: Nm::from_mm(2.0),
+            height: Nm::from_mm(4.0),
+        },
+        90_000,
+    );
+    pad.drill = Some(DrillShape::Oval {
+        width: Nm::from_mm(1.0),
+        height: Nm::from_mm(3.0),
+    });
+
+    // Along rotated major axis (+X): x = 12.0 -> 0.5 mm outside slot end (x = 11.5).
+    let d_end = point_to_pad_drill_distance_nm(Point::mm(12.0, 10.0), &pad).unwrap();
+    assert!((d_end - 500_000.0).abs() < 1e-6, "got {d_end}");
+    // Along rotated minor axis (+Y): y = 11.0 -> 0.5 mm outside slot side (y = 10.5).
+    let d_side = point_to_pad_drill_distance_nm(Point::mm(10.0, 11.0), &pad).unwrap();
+    assert!((d_side - 500_000.0).abs() < 1e-6, "got {d_side}");
+
+    // Via (drill 0.4 mm -> r = 0.2 mm) at (11.8, 10.0): 0.3 mm from slot edge - 0.2 mm = +0.1 mm.
+    let (sep_ok, _) =
+        via_drill_to_pad_drill_separation_nm(Point::mm(11.8, 10.0), Nm::from_mm(0.4), &pad)
+            .unwrap();
+    assert!((sep_ok - 100_000.0).abs() < 1e-6, "got {sep_ok}");
+
+    // Via at (11.6, 10.0): 0.1 mm from slot edge - 0.2 mm = -0.1 mm (DrillOverlap!).
+    let (sep_ov, _) =
+        via_drill_to_pad_drill_separation_nm(Point::mm(11.6, 10.0), Nm::from_mm(0.4), &pad)
+            .unwrap();
+    assert!((sep_ov + 100_000.0).abs() < 1e-6, "got {sep_ov}");
+}
+
+#[test]
+fn npth_oval_slot_signed_board_margin_exact_across_unindexed_and_indexed_seams() {
+    use pcb_core::FilledPolygon;
+    use pcb_core::spatial::{IndexedFilledPolygon, IndexedPolygon};
+
+    let mut b = Board::builder("npth_slot_margin", Rect::from_mm(0.0, 0.0, 40.0, 20.0));
+    // NPTH oval slot at (20, 10), 1.5 x 3.0 mm (vertical: x in [19.25, 20.75], y in [8.5, 11.5]).
+    b.add_pad(
+        "M1.1",
+        Point::mm(20.0, 10.0),
+        PadShape::Oval {
+            width: Nm::from_mm(1.5),
+            height: Nm::from_mm(3.0),
+        },
+        0,
+        LayerSet::All,
+        None,
+        Some(DrillShape::Oval {
+            width: Nm::from_mm(1.5),
+            height: Nm::from_mm(3.0),
+        }),
+    );
+    // Unconnected PTH oval pad (copper 2.5 x 4.0 > drill 1.0 x 2.5) must NOT act as a board cutout!
+    b.add_pad(
+        "J1.SHIELD",
+        Point::mm(10.0, 10.0),
+        PadShape::Oval {
+            width: Nm::from_mm(2.5),
+            height: Nm::from_mm(4.0),
+        },
+        0,
+        LayerSet::All,
+        None,
+        Some(DrillShape::Oval {
+            width: Nm::from_mm(1.0),
+            height: Nm::from_mm(2.5),
+        }),
+    );
+    let board = b.build();
+    assert!(board.pads[0].is_npth_oval_slot());
+    assert!(!board.pads[1].is_npth_oval_slot());
+
+    // Point outside NPTH slot at x = 21.15 -> 0.40 mm margin.
+    let p_out = Point::mm(21.15, 10.0);
+    assert!(board.contains_point(p_out));
+    let m_out = point_to_board_margin_nm(p_out, &board);
+    assert!((m_out - 400_000.0).abs() < 1e-6, "got {m_out}");
+    assert_eq!(
+        point_to_indexed_board_margin_closest_nm(p_out, &board, None, &[]),
+        point_to_board_margin_closest_nm(p_out, &board)
+    );
+
+    // Point strictly inside NPTH slot at (20.25, 10.0) -> -0.50 mm margin.
+    let p_in = Point::mm(20.25, 10.0);
+    assert!(!board.contains_point(p_in));
+    let m_in = point_to_board_margin_nm(p_in, &board);
+    assert!((m_in + 500_000.0).abs() < 1e-6, "got {m_in}");
+    assert_eq!(
+        point_to_indexed_board_margin_closest_nm(p_in, &board, None, &[]),
+        point_to_board_margin_closest_nm(p_in, &board)
+    );
+
+    // Point inside unconnected PTH oval pad is STILL inside board substrate
+    // (nearest board edge is the NPTH slot at x = 19.25 -> 9.25 mm, not 0 mm).
+    assert!(board.contains_point(Point::mm(10.0, 10.0)));
+    assert!((point_to_board_margin_nm(Point::mm(10.0, 10.0), &board) - 9_250_000.0).abs() < 1e-6);
+
+    // Segment passing near NPTH slot (x = 21.15, y = 8..12) -> 0.40 mm margin.
+    let seg = Segment::new(Point::mm(21.15, 8.0), Point::mm(21.15, 12.0));
+    let sm = segment_to_board_margin_nm(seg, &board);
+    assert!((sm - 400_000.0).abs() < 1e-6, "got {sm}");
+    assert_eq!(
+        segment_to_indexed_board_margin_closest_nm(seg, &board, None, &[]),
+        segment_to_board_margin_closest_nm(seg, &board)
+    );
+
+    // Polygon enclosing the NPTH slot -> Jordan-complete margin == 0.0.
+    let enc = Polygon::from_rect(Rect::from_mm(17.0, 7.0, 23.0, 13.0));
+    assert_eq!(polygon_to_board_margin_nm(&enc, &board), 0.0);
+    let i_enc = IndexedPolygon::new(&enc);
+    assert_eq!(
+        indexed_polygon_to_board_margin_closest_within_nm(&i_enc, &board, None, &[], 1_000_000.0)
+            .map(|m| m.margin_nm),
+        Some(0.0)
+    );
+
+    // FilledPolygon with a hole around the NPTH slot (1.0 mm clearance from slot edge) -> margin == 1.0 mm.
+    let hole = Polygon::from_rect(Rect::from_mm(18.25, 7.5, 21.75, 12.5));
+    let fp = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(15.0, 5.0, 25.0, 15.0)),
+        vec![hole],
+    );
+    let ifp = IndexedFilledPolygon::new(&fp);
+    let fp_m = indexed_filled_polygon_to_board_margin_closest_within_nm(
+        &ifp,
+        &board,
+        None,
+        &[],
+        1_500_000.0,
+    )
+    .unwrap();
+    assert!(
+        (fp_m.margin_nm - 1_000_000.0).abs() < 1e-6,
+        "got {:?}",
+        fp_m
+    );
+}
+
+#[test]
+fn polygonal_pad_distance_containment_and_rotation() {
+    // L-shaped custom pad (two overlapping rectangles in pad-local coords):
+    // vertical arm [-0.5..0.5, -0.5..2.5] + horizontal arm [-0.5..2.5, -0.5..0.5].
+    let l_shape = PadShape::Polygons(vec![
+        Polygon::from_rect(Rect::from_mm(-0.5, -0.5, 0.5, 2.5)),
+        Polygon::from_rect(Rect::from_mm(-0.5, -0.5, 2.5, 0.5)),
+    ]);
+    let pad = Pad {
+        id: PadId(0),
+        name: "U1.L".into(),
+        identity: None,
+        property: Default::default(),
+        mask_layers: Default::default(),
+        net: Some(pcb_core::NetId(1)),
+        position: Point::mm(10.0, 10.0),
+        copper_offset: Point::ORIGIN,
+        shape: l_shape.clone(),
+        rotation_mdeg: 0,
+        layers: LayerSet::Single(LayerId::TOP),
+        drill: None,
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    };
+
+    // Inside vertical arm -> 0.0; inside horizontal arm -> 0.0.
+    assert_eq!(point_to_pad_distance_nm(Point::mm(10.0, 12.0), &pad), 0.0);
+    assert_eq!(point_to_pad_distance_nm(Point::mm(12.0, 10.0), &pad), 0.0);
+
+    // Inside the L-notch at (11.5, 11.5) -> 1.0 mm from both arms (not 0!).
+    let notch_d = point_to_pad_distance_nm(Point::mm(11.5, 11.5), &pad);
+    assert!((notch_d - 1_000_000.0).abs() < 1e-6, "got {notch_d}");
+
+    // Segment inside the L-notch at (11.0, 11.0) -> (12.0, 12.0):
+    // closest to vertical arm edge x=10.5 (and horizontal arm edge y=10.5) at distance 0.5 mm.
+    let notch_seg = Segment::new(Point::mm(11.0, 11.0), Point::mm(12.0, 12.0));
+    let seg_d = segment_to_pad_distance_nm(notch_seg, &pad);
+    assert!((seg_d - 500_000.0).abs() < 1.0, "got {seg_d}");
+
+    // Rotated 90° CCW: vertical arm (+Y) rotates to -X ([-2.5..0.5, -0.5..0.5]),
+    // horizontal arm (+X) rotates to +Y ([-0.5..0.5, -0.5..2.5]).
+    let mut rot_pad = pad.clone();
+    rot_pad.rotation_mdeg = 90_000;
+    assert_eq!(rot_pad.bbox(), Rect::from_mm(7.5, 9.5, 10.5, 12.5));
+    assert_eq!(
+        point_to_pad_distance_nm(Point::mm(8.0, 10.0), &rot_pad),
+        0.0
+    );
+    assert!((point_to_pad_distance_nm(Point::mm(8.5, 11.5), &rot_pad) - 1_000_000.0).abs() < 1e-6);
+
+    // Pad-to-pad: analytic circle pad in the L-notch at (11.5, 11.5), diameter 1.0 mm -> 0.5 mm gap.
+    let circle_pad = Pad {
+        id: PadId(1),
+        name: "U1.C".into(),
+        position: Point::mm(11.5, 11.5),
+        shape: PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        ..pad.clone()
+    };
+    let p2p = pad_to_pad_distance_nm(&pad, &circle_pad);
+    assert!((p2p - 500_000.0).abs() < 1e-6, "got {p2p}");
+    assert!((pad_to_pad_distance_nm(&circle_pad, &pad) - 500_000.0).abs() < 1e-6);
+
+    // Pad-to-pad: two polygonal pads (second L-pad translated to (14.0, 10.0), left edge at 13.5,
+    // first L-pad right edge at 12.5 -> 1.0 mm gap).
+    let pad2 = Pad {
+        id: PadId(2),
+        name: "U1.L2".into(),
+        position: Point::mm(14.0, 10.0),
+        ..pad.clone()
+    };
+    assert!((pad_to_pad_distance_nm(&pad, &pad2) - 1_000_000.0).abs() < 1e-6);
+
+    // Pad-to-polygon: polygon placed strictly inside the empty notch of an offset/C-shaped pad
+    // where copper_center() is outside the pad copper must NOT report false overlap!
+    let offset_poly_pad = Pad {
+        id: PadId(3),
+        name: "U1.OFF".into(),
+        position: Point::mm(10.0, 10.0),
+        shape: PadShape::Polygons(vec![Polygon::from_rect(Rect::from_mm(1.0, -0.5, 2.0, 0.5))]),
+        ..pad.clone()
+    };
+    let zone_around_origin = Polygon::from_rect(Rect::from_mm(9.5, 9.5, 10.5, 10.5));
+    let d_zone = pad_to_polygon_distance_nm(&offset_poly_pad, &zone_around_origin);
+    assert!(
+        (d_zone - 500_000.0).abs() < 1e-6,
+        "expected 0.5 mm, got {d_zone}"
+    );
+    let ipoly = pcb_core::spatial::IndexedPolygon::new(&zone_around_origin);
+    let cp_indexed = pad_to_indexed_polygon_closest_within_nm(&offset_poly_pad, &ipoly, 600_000.0)
+        .expect("within 0.6 mm");
+    assert!((cp_indexed.distance_nm - 500_000.0).abs() < 1e-6);
 }

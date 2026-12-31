@@ -1,10 +1,11 @@
 use std::f64::consts::PI;
 
-use crate::board::{Pad, PadShape};
-use crate::geom::{Point, Segment};
+use crate::board::{DrillShape, Pad, PadShape};
+use crate::geom::{Point, Polygon, Segment};
+use crate::units::Nm;
 
 use super::segment::{point_to_segment_f64, segment_to_local_box_f64, segment_to_segment_f64};
-use super::{ClosestPoints, Vec2};
+use super::{ClosestPoints, SignedMargin, Vec2};
 
 #[derive(Copy, Clone, Debug)]
 enum PadRotation {
@@ -80,8 +81,20 @@ impl PadFrame {
     #[inline]
     fn for_pad(pad: &Pad) -> Self {
         Self {
-            origin: pad.position,
+            origin: pad.copper_center(),
             rot: PadRotation::from_mdeg(effective_rotation_mdeg(pad)),
+        }
+    }
+
+    #[inline]
+    fn for_pad_drill(pad: &Pad, drill: DrillShape) -> Self {
+        let rot_mdeg = match drill {
+            DrillShape::Circle(_) => 0,
+            DrillShape::Oval { .. } => pad.rotation_mdeg.rem_euclid(360_000),
+        };
+        Self {
+            origin: pad.position,
+            rot: PadRotation::from_mdeg(rot_mdeg),
         }
     }
 
@@ -117,16 +130,16 @@ enum PadCore {
 
 impl PadCore {
     #[inline]
-    fn from_shape(shape: PadShape) -> Self {
+    fn from_shape(shape: &PadShape) -> Option<Self> {
         match shape {
-            PadShape::Circle { diameter } => Self::Point {
+            PadShape::Circle { diameter } => Some(Self::Point {
                 radius: diameter.abs().half_f64(),
-            },
-            PadShape::Rect { width, height } => Self::Box {
+            }),
+            PadShape::Rect { width, height } => Some(Self::Box {
                 hx: width.abs().half_f64(),
                 hy: height.abs().half_f64(),
                 radius: 0.0,
-            },
+            }),
             PadShape::RoundRect {
                 width,
                 height,
@@ -135,11 +148,11 @@ impl PadCore {
                 let hx = width.abs().half_f64();
                 let hy = height.abs().half_f64();
                 let radius = (corner_radius.0 as f64).clamp(0.0, hx.min(hy));
-                Self::Box {
+                Some(Self::Box {
                     hx: hx - radius,
                     hy: hy - radius,
                     radius,
-                }
+                })
             }
             PadShape::Oval { width, height } => {
                 let w = width.abs().0 as f64;
@@ -147,22 +160,28 @@ impl PadCore {
                 if w >= h {
                     let radius = h * 0.5;
                     let half_span = (w - h) * 0.5;
-                    Self::Capsule {
+                    Some(Self::Capsule {
                         a: Vec2::new(-half_span, 0.0),
                         b: Vec2::new(half_span, 0.0),
                         radius,
-                    }
+                    })
                 } else {
                     let radius = w * 0.5;
                     let half_span = (h - w) * 0.5;
-                    Self::Capsule {
+                    Some(Self::Capsule {
                         a: Vec2::new(0.0, -half_span),
                         b: Vec2::new(0.0, half_span),
                         radius,
-                    }
+                    })
                 }
             }
+            PadShape::Polygons(_) => None,
         }
+    }
+
+    #[inline]
+    fn from_drill(drill: DrillShape) -> Self {
+        Self::from_shape(&drill.as_pad_shape()).expect("drill shape is always analytic")
     }
 
     #[inline]
@@ -270,22 +289,141 @@ impl CoreClosest {
 }
 
 // ---------------------------------------------------------------------------
+// Pad-local f64 polygon helpers (zero-allocation for PadShape::Polygons)
+// ---------------------------------------------------------------------------
+
+/// Ray-casting + boundary point-in-polygon test in pad-local `f64` coordinates.
+fn point_in_local_polygon_f64(p: Vec2, poly: &Polygon) -> bool {
+    let n = poly.vertices.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = Vec2::from_point(poly.vertices[i]);
+        let b = Vec2::from_point(poly.vertices[(i + 1) % n]);
+        if point_to_segment_f64(p, a, b).0 <= 1e-9 {
+            return true;
+        }
+        if (a.y > p.y) != (b.y > p.y) {
+            let x_int = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if p.x < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Filled-region distance and closest point on `poly` to `p` in pad-local `f64` coordinates.
+fn point_to_local_polygon_f64(p: Vec2, poly: &Polygon) -> (f64, Vec2) {
+    let n = poly.vertices.len();
+    if n == 0 {
+        return (f64::INFINITY, p);
+    }
+    if point_in_local_polygon_f64(p, poly) {
+        return (0.0, p);
+    }
+    let mut best_d = f64::INFINITY;
+    let mut best_pt = Vec2::from_point(poly.vertices[0]);
+    for i in 0..n {
+        let a = Vec2::from_point(poly.vertices[i]);
+        let b = Vec2::from_point(poly.vertices[(i + 1) % n]);
+        let (d, pt) = point_to_segment_f64(p, a, b);
+        if d < best_d {
+            best_d = d;
+            best_pt = pt;
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    (best_d, best_pt)
+}
+
+/// Filled-region distance and closest points `(dist, on_seg, on_poly)` between segment `la -> lb`
+/// and `poly` in pad-local `f64` coordinates.
+fn segment_to_local_polygon_f64(la: Vec2, lb: Vec2, poly: &Polygon) -> (f64, Vec2, Vec2) {
+    let n = poly.vertices.len();
+    if n == 0 {
+        return (f64::INFINITY, la, la);
+    }
+    if point_in_local_polygon_f64(la, poly) {
+        return (0.0, la, la);
+    }
+    if point_in_local_polygon_f64(lb, poly) {
+        return (0.0, lb, lb);
+    }
+    let mut best = (f64::INFINITY, la, Vec2::from_point(poly.vertices[0]));
+    for i in 0..n {
+        let va = Vec2::from_point(poly.vertices[i]);
+        let vb = Vec2::from_point(poly.vertices[(i + 1) % n]);
+        let (d, on_seg, on_edge) = segment_to_segment_f64(la, lb, va, vb);
+        if d < best.0 {
+            best = (d, on_seg, on_edge);
+            if d == 0.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
 // Point <-> Pad
 // ---------------------------------------------------------------------------
 
 /// Edge distance in nanometers from point `p` to `pad`'s copper shape (0 if inside or touching).
 pub fn point_to_pad_distance_nm(p: Point, pad: &Pad) -> f64 {
     let frame = PadFrame::for_pad(pad);
-    let core = PadCore::from_shape(pad.shape);
-    let hit = core.closest_to_point(frame.world_to_local(p));
+    let lp = frame.world_to_local(p);
+    if let PadShape::Polygons(polys) = &pad.shape {
+        let mut best = f64::INFINITY;
+        for poly in polys {
+            let (d, _) = point_to_local_polygon_f64(lp, poly);
+            if d < best {
+                best = d;
+                if d == 0.0 {
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+    let core = PadCore::from_shape(&pad.shape).expect("handled Polygons above");
+    let hit = core.closest_to_point(lp);
     (hit.core_dist - core.radius()).max(0.0)
 }
 
 /// Closest points between point `p` (`point_a`) and `pad`'s copper boundary (`point_b`).
 pub fn point_to_pad_closest_nm(p: Point, pad: &Pad) -> ClosestPoints {
     let frame = PadFrame::for_pad(pad);
-    let core = PadCore::from_shape(pad.shape);
-    let hit = core.closest_to_point(frame.world_to_local(p));
+    let lp = frame.world_to_local(p);
+    if let PadShape::Polygons(polys) = &pad.shape {
+        let mut best_d = f64::INFINITY;
+        let mut best_pt = lp;
+        for poly in polys {
+            let (d, pt) = point_to_local_polygon_f64(lp, poly);
+            if d < best_d {
+                best_d = d;
+                best_pt = pt;
+                if d == 0.0 {
+                    return ClosestPoints {
+                        distance_nm: 0.0,
+                        point_a: p,
+                        point_b: p,
+                    };
+                }
+            }
+        }
+        return ClosestPoints {
+            distance_nm: best_d,
+            point_a: p,
+            point_b: frame.local_to_world(best_pt),
+        };
+    }
+    let core = PadCore::from_shape(&pad.shape).expect("handled Polygons above");
+    let hit = core.closest_to_point(lp);
     hit.expand_to_world(frame, p, core.radius())
 }
 
@@ -297,22 +435,50 @@ pub fn point_to_pad_closest_nm(p: Point, pad: &Pad) -> ClosestPoints {
 /// (subtract the track's half-width to obtain edge-to-edge clearance).
 pub fn segment_to_pad_distance_nm(seg: Segment, pad: &Pad) -> f64 {
     let frame = PadFrame::for_pad(pad);
-    let core = PadCore::from_shape(pad.shape);
-    let hit = core.closest_to_segment(
-        frame.world_to_local(seg.start),
-        frame.world_to_local(seg.end),
-    );
+    let la = frame.world_to_local(seg.start);
+    let lb = frame.world_to_local(seg.end);
+    if let PadShape::Polygons(polys) = &pad.shape {
+        let mut best = f64::INFINITY;
+        for poly in polys {
+            let (d, _, _) = segment_to_local_polygon_f64(la, lb, poly);
+            if d < best {
+                best = d;
+                if d == 0.0 {
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+    let core = PadCore::from_shape(&pad.shape).expect("handled Polygons above");
+    let hit = core.closest_to_segment(la, lb);
     (hit.core_dist - core.radius()).max(0.0)
 }
 
 /// Closest points between segment `seg` (`point_a`) and `pad`'s copper boundary (`point_b`).
 pub fn segment_to_pad_closest_nm(seg: Segment, pad: &Pad) -> ClosestPoints {
     let frame = PadFrame::for_pad(pad);
-    let core = PadCore::from_shape(pad.shape);
-    let hit = core.closest_to_segment(
-        frame.world_to_local(seg.start),
-        frame.world_to_local(seg.end),
-    );
+    let la = frame.world_to_local(seg.start);
+    let lb = frame.world_to_local(seg.end);
+    if let PadShape::Polygons(polys) = &pad.shape {
+        let mut best = (f64::INFINITY, la, la);
+        for poly in polys {
+            let cand = segment_to_local_polygon_f64(la, lb, poly);
+            if cand.0 < best.0 {
+                best = cand;
+                if cand.0 == 0.0 {
+                    break;
+                }
+            }
+        }
+        return ClosestPoints {
+            distance_nm: best.0,
+            point_a: frame.local_to_world(best.1),
+            point_b: frame.local_to_world(best.2),
+        };
+    }
+    let core = PadCore::from_shape(&pad.shape).expect("handled Polygons above");
+    let hit = core.closest_to_segment(la, lb);
     let world_a = frame.local_to_world(hit.local_a);
     hit.expand_to_world(frame, world_a, core.radius())
 }
@@ -480,12 +646,13 @@ impl PadCorePairClosest {
 }
 
 fn pad_to_pad_core_closest(a: &Pad, b: &Pad) -> PadCorePairClosest {
-    let core_a = PadCore::from_shape(a.shape);
-    let core_b = PadCore::from_shape(b.shape);
+    let core_a = PadCore::from_shape(&a.shape).expect("analytic shape A");
+    let core_b = PadCore::from_shape(&b.shape).expect("analytic shape B");
+    let b_center = b.copper_center();
     match (core_a, core_b) {
         (PadCore::Point { radius: ra }, PadCore::Point { radius: rb }) => {
             let frame = PadFrame::for_pad(a);
-            let cb = frame.world_to_local(b.position);
+            let cb = frame.world_to_local(b_center);
             PadCorePairClosest {
                 frame,
                 core_dist: cb.len(),
@@ -497,7 +664,7 @@ fn pad_to_pad_core_closest(a: &Pad, b: &Pad) -> PadCorePairClosest {
         }
         (PadCore::Capsule { .. } | PadCore::Box { .. }, PadCore::Point { radius: rb }) => {
             let frame = PadFrame::for_pad(a);
-            let cb = frame.world_to_local(b.position);
+            let cb = frame.world_to_local(b_center);
             let hit = core_a.closest_to_point(cb);
             PadCorePairClosest {
                 frame,
@@ -524,7 +691,7 @@ fn pad_to_pad_core_closest(a: &Pad, b: &Pad) -> PadCorePairClosest {
             },
         ) => {
             let frame = PadFrame::for_pad(a);
-            let cb = frame.world_to_local(b.position);
+            let cb = frame.world_to_local(b_center);
             let rel_rot =
                 PadRotation::from_mdeg(effective_rotation_mdeg(b) - effective_rotation_mdeg(a));
             let tb1 = cb.add(rel_rot.rotate(b1));
@@ -548,7 +715,7 @@ fn pad_to_pad_core_closest(a: &Pad, b: &Pad) -> PadCorePairClosest {
             },
         ) => {
             let frame = PadFrame::for_pad(a);
-            let cb = frame.world_to_local(b.position);
+            let cb = frame.world_to_local(b_center);
             let rel_rot =
                 PadRotation::from_mdeg(effective_rotation_mdeg(b) - effective_rotation_mdeg(a));
             let tb1 = cb.add(rel_rot.rotate(b1));
@@ -577,7 +744,7 @@ fn pad_to_pad_core_closest(a: &Pad, b: &Pad) -> PadCorePairClosest {
             },
         ) => {
             let frame = PadFrame::for_pad(a);
-            let cb = frame.world_to_local(b.position);
+            let cb = frame.world_to_local(b_center);
             let rel_rot =
                 PadRotation::from_mdeg(effective_rotation_mdeg(b) - effective_rotation_mdeg(a));
             let (core_dist, local_a, local_b) = box_to_box_f64(hx_a, hy_a, cb, rel_rot, hx_b, hy_b);
@@ -593,14 +760,291 @@ fn pad_to_pad_core_closest(a: &Pad, b: &Pad) -> PadCorePairClosest {
     }
 }
 
+/// Closest points between a polygonal pad `a` (`point_a`) and an analytic pad `b` (`point_b`).
+fn polygons_pad_to_analytic_pad_closest(
+    a: &Pad,
+    polys_a: &[Polygon],
+    b: &Pad,
+    core_b: PadCore,
+) -> ClosestPoints {
+    let frame_a = PadFrame::for_pad(a);
+    let b_center = b.copper_center();
+    let b_in_a = frame_a.world_to_local(b_center);
+    if polys_a
+        .iter()
+        .any(|poly| point_in_local_polygon_f64(b_in_a, poly))
+    {
+        return ClosestPoints {
+            distance_nm: 0.0,
+            point_a: b_center,
+            point_b: b_center,
+        };
+    }
+
+    let frame_b = PadFrame::for_pad(b);
+    let a_in_b = frame_b.world_to_local(a.copper_center());
+    let rel_rot = PadRotation::from_mdeg(effective_rotation_mdeg(a) - effective_rotation_mdeg(b));
+    let radius_b = core_b.radius();
+    let mut best: Option<CoreClosest> = None;
+
+    for poly in polys_a {
+        let n = poly.vertices.len();
+        if n == 0 {
+            continue;
+        }
+        for i in 0..n {
+            let va = a_in_b.add(rel_rot.rotate(Vec2::from_point(poly.vertices[i])));
+            let vb = a_in_b.add(rel_rot.rotate(Vec2::from_point(poly.vertices[(i + 1) % n])));
+            let hit = core_b.closest_to_segment(va, vb);
+            if best.is_none_or(|b_hit| hit.core_dist < b_hit.core_dist) {
+                best = Some(hit);
+                if hit.core_dist <= radius_b {
+                    let pt = frame_b.local_to_world(hit.local_a);
+                    return ClosestPoints {
+                        distance_nm: 0.0,
+                        point_a: pt,
+                        point_b: pt,
+                    };
+                }
+            }
+        }
+    }
+
+    match best {
+        Some(hit) => {
+            let world_a = frame_b.local_to_world(hit.local_a);
+            hit.expand_to_world(frame_b, world_a, radius_b)
+        }
+        None => ClosestPoints {
+            distance_nm: f64::INFINITY,
+            point_a: a.copper_center(),
+            point_b: b_center,
+        },
+    }
+}
+
+/// Closest points between two polygonal pads `a` (`point_a`) and `b` (`point_b`).
+fn polygons_pad_to_polygons_pad_closest(
+    a: &Pad,
+    polys_a: &[Polygon],
+    b: &Pad,
+    polys_b: &[Polygon],
+) -> ClosestPoints {
+    let frame_a = PadFrame::for_pad(a);
+    let cb = frame_a.world_to_local(b.copper_center());
+    let rel_rot = PadRotation::from_mdeg(effective_rotation_mdeg(b) - effective_rotation_mdeg(a));
+
+    let mut best = (f64::INFINITY, Vec2::new(0.0, 0.0), cb);
+    for pa in polys_a {
+        let na = pa.vertices.len();
+        if na == 0 {
+            continue;
+        }
+        let va0 = Vec2::from_point(pa.vertices[0]);
+        let va0_in_b = rel_rot.unrotate(va0.sub(cb));
+        for pb in polys_b {
+            let nb = pb.vertices.len();
+            if nb == 0 {
+                continue;
+            }
+            let vb0_in_a = cb.add(rel_rot.rotate(Vec2::from_point(pb.vertices[0])));
+            if point_in_local_polygon_f64(vb0_in_a, pa) {
+                let pt = frame_a.local_to_world(vb0_in_a);
+                return ClosestPoints {
+                    distance_nm: 0.0,
+                    point_a: pt,
+                    point_b: pt,
+                };
+            }
+            if point_in_local_polygon_f64(va0_in_b, pb) {
+                let pt = frame_a.local_to_world(va0);
+                return ClosestPoints {
+                    distance_nm: 0.0,
+                    point_a: pt,
+                    point_b: pt,
+                };
+            }
+            for ia in 0..na {
+                let a0 = Vec2::from_point(pa.vertices[ia]);
+                let a1 = Vec2::from_point(pa.vertices[(ia + 1) % na]);
+                for ib in 0..nb {
+                    let b0 = cb.add(rel_rot.rotate(Vec2::from_point(pb.vertices[ib])));
+                    let b1 = cb.add(rel_rot.rotate(Vec2::from_point(pb.vertices[(ib + 1) % nb])));
+                    let (d, la, lb) = segment_to_segment_f64(a0, a1, b0, b1);
+                    if d < best.0 {
+                        best = (d, la, lb);
+                        if d == 0.0 {
+                            let pt = frame_a.local_to_world(la);
+                            return ClosestPoints {
+                                distance_nm: 0.0,
+                                point_a: pt,
+                                point_b: pt,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ClosestPoints {
+        distance_nm: best.0,
+        point_a: frame_a.local_to_world(best.1),
+        point_b: frame_a.local_to_world(best.2),
+    }
+}
+
 /// Edge-to-edge copper distance in nanometers between pads `a` and `b`
 /// (0.0 if touching or overlapping).
 pub fn pad_to_pad_distance_nm(a: &Pad, b: &Pad) -> f64 {
-    pad_to_pad_core_closest(a, b).distance_nm()
+    match (&a.shape, &b.shape) {
+        (PadShape::Polygons(_), _) | (_, PadShape::Polygons(_)) => {
+            pad_to_pad_closest_nm(a, b).distance_nm
+        }
+        _ => pad_to_pad_core_closest(a, b).distance_nm(),
+    }
 }
 
 /// Closest points between pad `a`'s copper boundary (`point_a`) and pad `b`'s copper boundary
 /// (`point_b`), or a shared contact/interior point when `distance_nm == 0.0`.
 pub fn pad_to_pad_closest_nm(a: &Pad, b: &Pad) -> ClosestPoints {
-    pad_to_pad_core_closest(a, b).expand_to_world()
+    match (&a.shape, &b.shape) {
+        (PadShape::Polygons(polys_a), PadShape::Polygons(polys_b)) => {
+            polygons_pad_to_polygons_pad_closest(a, polys_a, b, polys_b)
+        }
+        (PadShape::Polygons(polys_a), _) => {
+            let core_b = PadCore::from_shape(&b.shape).expect("analytic shape B");
+            polygons_pad_to_analytic_pad_closest(a, polys_a, b, core_b)
+        }
+        (_, PadShape::Polygons(polys_b)) => {
+            let core_a = PadCore::from_shape(&a.shape).expect("analytic shape A");
+            let cp = polygons_pad_to_analytic_pad_closest(b, polys_b, a, core_a);
+            ClosestPoints {
+                distance_nm: cp.distance_nm,
+                point_a: cp.point_b,
+                point_b: cp.point_a,
+            }
+        }
+        _ => pad_to_pad_core_closest(a, b).expand_to_world(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Point / Segment / Via <-> Pad Drill (Circle or rotated Oval capsule)
+// ---------------------------------------------------------------------------
+
+/// Edge distance in nanometers from point `p` to `pad`'s drill barrel (`0.0` if inside or touching),
+/// or `None` when `pad.drill` is `None`.
+pub fn point_to_pad_drill_distance_nm(p: Point, pad: &Pad) -> Option<f64> {
+    let drill = pad.drill?;
+    let frame = PadFrame::for_pad_drill(pad, drill);
+    let core = PadCore::from_drill(drill);
+    let hit = core.closest_to_point(frame.world_to_local(p));
+    Some((hit.core_dist - core.radius()).max(0.0))
+}
+
+/// Closest points between point `p` (`point_a`) and `pad`'s drill barrel boundary (`point_b`),
+/// or `None` when `pad.drill` is `None`.
+pub fn point_to_pad_drill_closest_nm(p: Point, pad: &Pad) -> Option<ClosestPoints> {
+    let drill = pad.drill?;
+    let frame = PadFrame::for_pad_drill(pad, drill);
+    let core = PadCore::from_drill(drill);
+    let hit = core.closest_to_point(frame.world_to_local(p));
+    Some(hit.expand_to_world(frame, p, core.radius()))
+}
+
+/// Signed distance in nanometers from point `p` to `pad`'s drill barrel boundary:
+/// `> 0.0` strictly outside the drill barrel, `== 0.0` on its boundary, `< 0.0` strictly inside.
+/// Returns `None` when `pad.drill` is `None`.
+pub fn point_to_pad_drill_signed_margin_nm(p: Point, pad: &Pad) -> Option<f64> {
+    let drill = pad.drill?;
+    let frame = PadFrame::for_pad_drill(pad, drill);
+    let core = PadCore::from_drill(drill);
+    let hit = core.closest_to_point(frame.world_to_local(p));
+    Some(hit.core_dist - core.radius())
+}
+
+/// Signed margin from point `p` to `pad`'s drill barrel boundary with exact boundary witness,
+/// or `None` when `pad.drill` is `None`.
+pub fn point_to_pad_drill_signed_margin_closest_nm(p: Point, pad: &Pad) -> Option<SignedMargin> {
+    let drill = pad.drill?;
+    let frame = PadFrame::for_pad_drill(pad, drill);
+    let core = PadCore::from_drill(drill);
+    let radius = core.radius();
+    let hit = core.closest_to_point(frame.world_to_local(p));
+    let margin_nm = hit.core_dist - radius;
+    let boundary_point = if hit.core_dist > 0.0 {
+        let local_edge = hit.local_core.add(
+            hit.local_a
+                .sub(hit.local_core)
+                .scale(radius / hit.core_dist),
+        );
+        frame.local_to_world(local_edge)
+    } else {
+        // Point lies directly on the drill core axis (or center). Project outward along a normal.
+        let local_edge = match core {
+            PadCore::Capsule { a, b, .. } if (a.x - b.x).abs() >= (a.y - b.y).abs() => {
+                Vec2::new(hit.local_core.x, radius)
+            }
+            _ => Vec2::new(radius, hit.local_core.y),
+        };
+        frame.local_to_world(local_edge)
+    };
+    Some(SignedMargin {
+        margin_nm,
+        feature_point: p,
+        boundary_point,
+    })
+}
+
+/// Centerline-to-drill-barrel-edge distance in nanometers from segment `seg` to `pad`'s drill
+/// barrel (`0.0` if touching or crossing), or `None` when `pad.drill` is `None`.
+pub fn segment_to_pad_drill_distance_nm(seg: Segment, pad: &Pad) -> Option<f64> {
+    let drill = pad.drill?;
+    let frame = PadFrame::for_pad_drill(pad, drill);
+    let core = PadCore::from_drill(drill);
+    let hit = core.closest_to_segment(
+        frame.world_to_local(seg.start),
+        frame.world_to_local(seg.end),
+    );
+    Some((hit.core_dist - core.radius()).max(0.0))
+}
+
+/// Closest points between segment `seg` (`point_a`) and `pad`'s drill barrel boundary (`point_b`),
+/// or `None` when `pad.drill` is `None`.
+pub fn segment_to_pad_drill_closest_nm(seg: Segment, pad: &Pad) -> Option<ClosestPoints> {
+    let drill = pad.drill?;
+    let frame = PadFrame::for_pad_drill(pad, drill);
+    let core = PadCore::from_drill(drill);
+    let hit = core.closest_to_segment(
+        frame.world_to_local(seg.start),
+        frame.world_to_local(seg.end),
+    );
+    let world_a = frame.local_to_world(hit.local_a);
+    Some(hit.expand_to_world(frame, world_a, core.radius()))
+}
+
+/// Signed barrel-to-barrel separation in nanometers between a circular via drill
+/// `(via_pos, via_drill)` and `pad`'s drill barrel (`Circle` or rotated `Oval`), together with
+/// a midpoint witness for DRC reporting.
+///
+/// - `< 0.0`: physical **Drill Overlap** (barrels intersect).
+/// - `>= 0.0`: **Hole-to-Hole Clearance** between the two drilled barrels.
+/// - Returns `None` when `pad.drill` is `None`.
+pub fn via_drill_to_pad_drill_separation_nm(
+    via_pos: Point,
+    via_drill: Nm,
+    pad: &Pad,
+) -> Option<(f64, Point)> {
+    let drill = pad.drill?;
+    let frame = PadFrame::for_pad_drill(pad, drill);
+    let core = PadCore::from_drill(drill);
+    let hit = core.closest_to_point(frame.world_to_local(via_pos));
+    let sep = hit.core_dist - core.radius() - via_drill.half_f64();
+    let pad_core_world = frame.local_to_world(hit.local_core);
+    let midpoint = Point::nm(
+        via_pos.x.0.midpoint(pad_core_world.x.0),
+        via_pos.y.0.midpoint(pad_core_world.y.0),
+    );
+    Some((sep, midpoint))
 }

@@ -6,6 +6,7 @@ use pcb_core::{
 use crate::{DeadCopperIsland, PourResult};
 
 use super::*;
+use crate::geom::{circumscribed_pad_halo, circumscribed_via_halo};
 
 /// Legacy unculled full-board legal via region retained in tests as an exact equivalence oracle.
 fn legal_via_region(
@@ -77,22 +78,23 @@ fn legal_via_region(
         }
     }
 
-    for pad in &board.pads {
+    let exposed = board.exposed_thermal_pad_flags();
+    for (pi, pad) in board.pads.iter().enumerate() {
         if pad.net == Some(net_id) {
             if let Some(drill) = pad.drill {
-                let min_drill = drill_r.saturating_add((drill.0 + 1) / 2);
+                let min_drill = drill_r.saturating_add((drill.max_extent().0 + 1) / 2);
                 obstacles.push(circumscribed_circle(pad.position, min_drill));
-            } else if !board.rules.allow_via_in_pad {
+            } else if !board.allows_via_in_pad(pad, exposed[pi], None) {
                 obstacles.push(circumscribed_pad_halo(pad, via_r));
             }
         } else {
             let req = board
-                .effective_clearance(Some(net_id), pad.net)
+                .effective_pad_clearance(pad, Some(net_id))
                 .0
                 .saturating_add(via_r);
             obstacles.push(circumscribed_pad_halo(pad, req));
             if let Some(drill) = pad.drill {
-                let r = ((drill.0 + 1) / 2).saturating_add(req);
+                let r = ((drill.max_extent().0 + 1) / 2).saturating_add(req);
                 obstacles.push(circumscribed_circle(pad.position, r));
             }
         }
@@ -151,15 +153,22 @@ fn push_circle_pad(
     board.pads.push(Pad {
         id,
         name: name.to_string(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position,
+        copper_offset: Point::ORIGIN,
         shape: PadShape::Circle {
             diameter: Nm(diameter),
         },
         rotation_mdeg: 0,
         layers,
         net,
-        drill: drill.map(Nm),
+        drill: drill.map(Nm).map(pcb_core::DrillShape::Circle),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
 }
 
@@ -172,7 +181,7 @@ fn make_base_board() -> (Board, NetId, NetId) {
     board.rules.clearance = Nm(200_000);
     board.rules.via_diameter = Nm(600_000);
     board.rules.via_drill = Nm(300_000);
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
     (board, gnd, sig)
 }
 
@@ -288,7 +297,7 @@ fn is_via_legal_checks_exact_boundaries_for_all_obstacle_types() {
         &[]
     ));
 
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
     assert!(is_via_legal(
         &board,
         gnd,
@@ -296,7 +305,7 @@ fn is_via_legal_checks_exact_boundaries_for_all_obstacle_types() {
         &[],
         &[]
     ));
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
 
     // 3c. Foreign SMD pad: copper_r(300_000) + clr(200_000) + 16 = 500_016 from pad edge.
     push_circle_pad(
@@ -398,6 +407,11 @@ fn is_via_legal_checks_exact_boundaries_for_all_obstacle_types() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: sig,
@@ -406,6 +420,11 @@ fn is_via_legal_checks_exact_boundaries_for_all_obstacle_types() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
     assert!(is_via_legal(
@@ -655,6 +674,11 @@ fn is_track_legal_checks_exact_boundaries_for_all_obstacle_types() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId(2),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: sig,
@@ -663,6 +687,11 @@ fn is_track_legal_checks_exact_boundaries_for_all_obstacle_types() {
             drill: Nm(300_000),
             start_layer: LayerId(1),
             end_layer: LayerId(2),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: sig,
@@ -671,6 +700,11 @@ fn is_track_legal_checks_exact_boundaries_for_all_obstacle_types() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId(2),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
     assert!(is_track_legal(
@@ -795,6 +829,11 @@ fn legal_via_region_handles_odd_diameters_keepouts_and_all_obstacles() {
             drill: Nm(300_001),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: sig,
@@ -803,6 +842,11 @@ fn legal_via_region_handles_odd_diameters_keepouts_and_all_obstacles() {
             drill: Nm(300_001),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
 
@@ -864,7 +908,7 @@ fn legal_via_region_handles_odd_diameters_keepouts_and_all_obstacles() {
     assert_eq!(actual_npth_max_x, expected_npth_max_x);
 
     // When allow_via_in_pad == true, same-net SMD pad center becomes legal.
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
     let reg_vip = legal_via_region(&board, gnd, &tracks, &vias).expect("legal region vip");
     assert!(shapes_contain(&reg_vip, pt(8_000_000, 8_000_000)));
 }
@@ -921,6 +965,8 @@ fn stitch_phase_a_direct_merge_on_four_layer_board() {
             filled_zone(gnd, LayerId(1), vec![rect_poly(9.0, 14.0, 11.0, 16.0)]),
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let mut vias = Vec::new();
@@ -938,6 +984,8 @@ fn stitch_phase_a_direct_merge_on_four_layer_board() {
             filled_zone(gnd, LayerId(3), vec![rect_poly(8.0, 8.0, 18.5, 12.0)]),
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let mut vias_two = Vec::new();
     let out_two =
@@ -1023,6 +1071,8 @@ fn stitch_phase_a_stepping_stone_bfs_prefers_fewer_hops_and_wider_margin_across_
             ),
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let mut vias = Vec::new();
@@ -1104,6 +1154,8 @@ fn stitch_phase_b_rescues_large_pruned_islands_ignores_small_foreign_and_blocked
             polygon: dead_large_1.clone(),
             pruned: true,
         }],
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
     let mut vias_only = Vec::new();
     let cfg = PourPipelineConfig {
@@ -1155,6 +1207,8 @@ fn stitch_phase_b_rescues_large_pruned_islands_ignores_small_foreign_and_blocked
                 pruned: true,
             },
         ],
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let mut vias = Vec::new();
@@ -1239,7 +1293,11 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
         Pad {
             id: PadId(0),
             name: "GND_SMD".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(6.0, 8.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm(800_000),
             },
@@ -1248,24 +1306,38 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(gnd),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Pad {
             id: PadId(1),
             name: "GND_THT".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(8.0, 5.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm(1_000_000),
             },
             rotation_mdeg: 0,
-            drill: Some(Nm(500_001)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm(500_001))),
             layers: LayerSet::All,
             net: Some(gnd),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Pad {
             id: PadId(2),
             name: "HV_ROT_STRADDLE".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(10.6, 5.5),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Rect {
                 width: Nm(1_200_000),
                 height: Nm(500_000),
@@ -1275,24 +1347,38 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(hv),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Pad {
             id: PadId(3),
             name: "NPTH_LARGE_DRILL".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(7.0, 10.5),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm(400_000),
             },
             rotation_mdeg: 0,
-            drill: Some(Nm(1_600_001)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm(1_600_001))),
             layers: LayerSet::All,
             net: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Pad {
             id: PadId(4),
             name: "SIG_FAR".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(20.0, 20.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm(1_000_000),
             },
@@ -1301,6 +1387,9 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             layers: LayerSet::Single(LayerId::TOP),
             net: Some(sig),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
 
@@ -1335,6 +1424,11 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             drill: Nm(300_001),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: hv,
@@ -1343,6 +1437,11 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         Via {
             net: sig,
@@ -1351,6 +1450,11 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             drill: Nm(300_000),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
 
@@ -1371,7 +1475,11 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
     ];
 
     for allow_vip in [false, true] {
-        board.rules.allow_via_in_pad = allow_vip;
+        board.rules.via_in_pad = if allow_vip {
+            pcb_core::ViaInPadPolicy::AllowAll
+        } else {
+            pcb_core::ViaInPadPolicy::Disallow
+        };
         let ctx = PourContext::new(&board).unwrap();
         let dynamic = DynamicCopperIndex::new(&board, &tracks, &vias);
         let scoped = legal_via_region_for_area(
@@ -1442,7 +1550,7 @@ fn stitch_phase_a_recomputes_or_removes_stale_edges_and_continues() {
     board.rules.via_diameter = Nm(600_000);
     board.rules.via_drill = Nm(400_000);
     board.rules.edge_clearance = Nm(300_000);
-    board.rules.allow_via_in_pad = false;
+    board.rules.via_in_pad = pcb_core::ViaInPadPolicy::Disallow;
 
     // C0 on TOP spans the board; three disconnected BOTTOM components C1, C2, C3 sit
     // right next to each other so placing C1's stitch via blocks C2's and C3's initial
@@ -1569,6 +1677,8 @@ fn stitch_phase_a_recomputes_or_removes_stale_edges_and_continues() {
             },
         ],
         dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let mut vias = Vec::new();
@@ -1674,6 +1784,8 @@ fn stitch_phase_b_cascades_rescues_across_multiple_passes() {
                 pruned: true,
             },
         ],
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
     };
 
     let mut vias = Vec::new();
@@ -1712,4 +1824,181 @@ fn stitch_phase_b_cascades_rescues_across_multiple_passes() {
     let after = analyze_net_components(&board, gnd, &[], &vias, &islands);
     assert_eq!(after.island_comp[0], after.island_comp[1]);
     assert_eq!(after.island_comp[0], after.island_comp[2]);
+}
+
+#[test]
+fn stitch_uses_per_net_via_targets_for_emission_and_edge_clearance() {
+    let (mut board, gnd, _sig) = make_base_board();
+    board.rules.via_diameter = Nm::from_mm(0.60);
+    board.rules.via_drill = Nm::from_mm(0.30);
+    board.rules.edge_clearance = Nm::from_mm(0.30);
+    board.nets[0].via_diameter = Some(Nm::from_mm(1.20));
+    board.nets[0].via_drill = Some(Nm::from_mm(0.60));
+    assert_eq!(board.validate(), Ok(()));
+
+    push_circle_pad(
+        &mut board,
+        "P0",
+        Point::mm(4.0, 4.0),
+        800_000,
+        LayerSet::Single(LayerId::TOP),
+        Some(gnd),
+        None,
+    );
+    push_circle_pad(
+        &mut board,
+        "P1",
+        Point::mm(16.0, 10.0),
+        800_000,
+        LayerSet::Single(LayerId::BOTTOM),
+        Some(gnd),
+        None,
+    );
+
+    let top_poly = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 14.0)));
+    let bot_poly = FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 14.0)));
+    let pour = PourResult {
+        zones: vec![
+            FilledZone {
+                net: gnd,
+                layer: LayerId::TOP,
+                polygons: vec![top_poly],
+                clearance: None,
+                kind: FilledZoneKind::Pour,
+            },
+            FilledZone {
+                net: gnd,
+                layer: LayerId::BOTTOM,
+                polygons: vec![bot_poly],
+                clearance: None,
+                kind: FilledZoneKind::Pour,
+            },
+        ],
+        dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: Vec::new(),
+    };
+
+    let ctx = PourContext::new(&board).expect("ctx");
+    let mut vias = Vec::new();
+    let cfg = PourPipelineConfig::default();
+    let outcome =
+        stitch_net_pours(&board, gnd, &pour, &[], &mut vias, &cfg).expect("stitch_net_pours");
+    assert!(outcome.placed_vias >= 1);
+    for v in &vias {
+        assert_eq!(v.diameter, Nm::from_mm(1.20));
+        assert_eq!(v.drill, Nm::from_mm(0.60));
+    }
+
+    // A point 0.70mm from the board edge is legal for default 0.60mm via (0.30 + 0.30 = 0.60mm)
+    // but illegal for GND's 1.20mm via (0.30 + 0.60 = 0.90mm).
+    let near_edge = Point::mm(0.70, 7.0);
+    assert!(
+        !ctx.legality
+            .is_via_legal(&board, gnd, near_edge, &[], &[], 0),
+        "oversized per-net via near board edge must be rejected"
+    );
+}
+
+#[test]
+fn stitch_phase_c_places_via_into_pre_union_isolated_thermal_island() {
+    let mut b = Board::builder("phase-c-iso", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(
+        pcb_core::DesignRules {
+            clearance: Nm::from_um(200),
+            edge_clearance: Nm::from_um(300),
+            min_resolved_spokes: Some(2),
+            ..pcb_core::DesignRules::default()
+        },
+    );
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+    b.add_tht_pad(
+        "G_MAIN",
+        Point::mm(3.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "G_MAIN2",
+        Point::mm(3.0, 15.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "G_ISO",
+        Point::mm(13.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    let mut board = b.build();
+    let mut z_top = pcb_core::ZoneOutline::new(
+        gnd,
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+        Nm::from_um(200),
+    );
+    z_top.min_thickness = Nm::from_um(200);
+    z_top.thermal_gap = Nm::from_um(200);
+    z_top.thermal_bridge_width = Nm::from_um(250);
+    let z_bot = pcb_core::ZoneOutline::new(
+        gnd,
+        LayerId::BOTTOM,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+        Nm::from_um(200),
+    );
+    board.zones.push(z_top);
+    board.zones.push(z_bot);
+
+    let tracks = vec![
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(10.0, 7.0),
+            end: Point::mm(16.0, 7.0),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(16.0, 7.0),
+            end: Point::mm(16.0, 13.0),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(16.0, 13.0),
+            end: Point::mm(10.0, 13.0),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(10.0, 13.0),
+            end: Point::mm(10.0, 7.0),
+            width: Nm::from_um(300),
+        },
+    ];
+
+    let pour = crate::fill_zones(&board, &tracks, &[]).expect("fill_zones");
+    assert!(!pour.isolated_thermal_islands.is_empty());
+
+    let mut vias = Vec::new();
+    let cfg = PourPipelineConfig::default();
+    let outcome =
+        stitch_net_pours(&board, gnd, &pour, &tracks, &mut vias, &cfg).expect("stitch_net_pours");
+    assert_eq!(
+        outcome.placed_vias, 1,
+        "Phase C must place 1 stitching via into the isolated thermal island"
+    );
+
+    // After refilling with the Phase C stitching via, the island is no longer isolated.
+    let pour_after = crate::fill_zones(&board, &tracks, &vias).expect("refill");
+    assert!(
+        pour_after.isolated_thermal_islands.is_empty(),
+        "isolated thermal island must be resolved after Phase C stitching"
+    );
 }

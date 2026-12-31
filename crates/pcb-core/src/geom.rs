@@ -10,6 +10,12 @@ pub struct Point {
 }
 
 impl Point {
+    /// Coordinate origin `(0, 0)`.
+    pub const ORIGIN: Self = Self {
+        x: Nm::ZERO,
+        y: Nm::ZERO,
+    };
+
     /// Construct a point from nanometer coordinates.
     #[inline]
     pub const fn new(x: Nm, y: Nm) -> Self {

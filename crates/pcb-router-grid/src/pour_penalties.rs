@@ -257,8 +257,6 @@ impl AntipadWebGrid {
                 let Some(pad_drill) = pad.drill else {
                     continue;
                 };
-                let (px, py) = geom.snap_point(pad.position);
-                let pad_xy = (py as usize) * (geom.nx as usize) + (px as usize);
 
                 // Determine which zones on this Power layer this pad punches an Anti-Pad in.
                 for &zi in &layer_zones {
@@ -270,9 +268,8 @@ impl AntipadWebGrid {
                         continue;
                     }
 
-                    let eff_clr_pad = zone
-                        .clearance
-                        .max(board.effective_clearance(Some(zone.net), pad.net))
+                    let eff_clr_pad = board
+                        .effective_pad_zone_clearance(pad, zone.net, Some(zone.clearance))
                         .0 as f64;
                     let eff_clr_cand = zone
                         .clearance
@@ -283,14 +280,20 @@ impl AntipadWebGrid {
                     let pad_outer_r = if pad_on_layer {
                         pad.shape.bounding_radius_nm()
                     } else {
-                        pad_drill.half_f64()
+                        pad_drill.bounding_radius_nm()
                     };
                     let r_antipad_pad = pad_outer_r + eff_clr_pad;
+                    let anchor_pt = if pad_on_layer {
+                        pad.copper_center()
+                    } else {
+                        pad.position
+                    };
+                    let (ax, ay) = geom.snap_point(anchor_pt);
+                    let anchor_xy = (ay as usize) * (geom.nx as usize) + (ax as usize);
 
                     // Verify this pad actually punches an Anti-Pad in this zone.
-                    let in_zone = zone_owner[pad_xy] == zi as u32
-                        || point_to_polygon_distance_nm(pad.position, &zone.outline)
-                            <= r_antipad_pad;
+                    let in_zone = zone_owner[anchor_xy] == zi as u32
+                        || point_to_polygon_distance_nm(anchor_pt, &zone.outline) <= r_antipad_pad;
                     if !in_zone {
                         continue;
                     }
@@ -300,7 +303,8 @@ impl AntipadWebGrid {
                     let query_box = if pad_on_layer {
                         pad.bbox()
                     } else {
-                        Rect::new(pad.position, pad.position)
+                        pad.drill_bbox()
+                            .unwrap_or_else(|| Rect::new(pad.position, pad.position))
                     };
                     let (x0, x1, y0, y1) = geom.bbox_cell_range(query_box, reach);
                     for y in y0..=y1 {
@@ -314,7 +318,8 @@ impl AntipadWebGrid {
                             let edge_dist = if pad_on_layer {
                                 point_to_pad_distance_nm(pt, pad)
                             } else {
-                                (pt.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0)
+                                pcb_core::distance::point_to_pad_drill_distance_nm(pt, pad)
+                                    .unwrap_or(f64::INFINITY)
                             };
                             if edge_dist + 1.0 < edge_thresh {
                                 static_count[xy] = static_count[xy].saturating_add(1);
@@ -449,6 +454,20 @@ impl AntipadWebGrid {
         if !self.is_active() {
             return;
         }
+        let eff_via_d = board.effective_via_diameter(via_net);
+        if eff_via_d != board.rules.via_diameter {
+            self.stamp_seeded_via(
+                geom,
+                board,
+                geom.cell_point(vx, vy),
+                eff_via_d,
+                lo,
+                hi,
+                via_net,
+                delta,
+            );
+            return;
+        }
         let via_xy = (vy as usize) * (geom.nx as usize) + (vx as usize);
         for sl in lo..=hi {
             let p_idx = self.layer_to_plane[sl as usize];
@@ -551,6 +570,10 @@ impl AntipadWebGrid {
         if !self.is_active() {
             return;
         }
+        let eff_via_d = board.effective_via_diameter(via_net);
+        let custom_via_d = eff_via_d != board.rules.via_diameter;
+        let pos = geom.cell_point(vx, vy);
+        let half_cand = board.rules.via_diameter.half_f64();
         let via_xy = (vy as usize) * (geom.nx as usize) + (vx as usize);
         for sl in lo..=hi {
             if already_stamped[sl as usize] {
@@ -565,13 +588,44 @@ impl AntipadWebGrid {
             if zi == NO_ZONE || board.zones[zi as usize].net == via_net {
                 continue;
             }
-            let halo = &self.zone_via_halos[zi as usize];
-            for &(dx, dy) in halo {
-                if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
-                    let nxy = (ny as usize) * (geom.nx as usize) + (nx as usize);
-                    if plane.zone_owner[nxy] == zi {
-                        plane.dyn_count[nxy] = plane.dyn_count[nxy].saturating_add(1);
-                        plane.temp_stamps.push(nxy as u32);
+            if custom_via_d {
+                let zone = &board.zones[zi as usize];
+                let eff_clr_via = zone
+                    .clearance
+                    .max(board.effective_clearance(Some(zone.net), Some(via_net)))
+                    .0 as f64;
+                let eff_clr_cand = zone
+                    .clearance
+                    .max(board.effective_clearance(Some(zone.net), None))
+                    .0 as f64;
+                let thresh = eff_via_d.half_f64()
+                    + eff_clr_via
+                    + half_cand
+                    + eff_clr_cand
+                    + zone.min_thickness.0 as f64;
+                let (x0, x1, y0, y1) = geom.bbox_cell_range(Rect::new(pos, pos), thresh);
+                for y in y0..=y1 {
+                    let row = (y as usize) * (geom.nx as usize);
+                    for x in x0..=x1 {
+                        let nxy = row + (x as usize);
+                        if plane.zone_owner[nxy] != zi {
+                            continue;
+                        }
+                        if geom.cell_point(x, y).distance_nm(pos) + 1.0 < thresh {
+                            plane.dyn_count[nxy] = plane.dyn_count[nxy].saturating_add(1);
+                            plane.temp_stamps.push(nxy as u32);
+                        }
+                    }
+                }
+            } else {
+                let halo = &self.zone_via_halos[zi as usize];
+                for &(dx, dy) in halo {
+                    if let Some((nx, ny)) = geom.offset_xy(vx, vy, dx, dy) {
+                        let nxy = (ny as usize) * (geom.nx as usize) + (nx as usize);
+                        if plane.zone_owner[nxy] == zi {
+                            plane.dyn_count[nxy] = plane.dyn_count[nxy].saturating_add(1);
+                            plane.temp_stamps.push(nxy as u32);
+                        }
                     }
                 }
             }
@@ -834,7 +888,7 @@ mod tests {
             0,
             LayerSet::All,
             Some(sig1),
-            Some(Nm::from_mm(0.6)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
         );
         // Same-net GND THT pad at (15.0, 10.0) -> does NOT punch a foreign Anti-Pad!
         b.add_pad(
@@ -846,7 +900,7 @@ mod tests {
             0,
             LayerSet::All,
             Some(gnd),
-            Some(Nm::from_mm(0.6)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
         );
         let board = b.build();
         let cfg = GridConfig::default(); // pitch=0.25mm, antipad_web_cost=150
@@ -859,6 +913,11 @@ mod tests {
             drill: Nm::from_um(300),
             start_layer: LayerId(0),
             end_layer: LayerId(2),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let mut grid = AntipadWebGrid::new(geom, &board, &cfg, &[locked_via]);
 
