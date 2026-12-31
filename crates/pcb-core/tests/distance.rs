@@ -2919,3 +2919,505 @@ fn polygonal_pad_distance_containment_and_rotation() {
         .expect("within 0.6 mm");
     assert!((cp_indexed.distance_nm - 500_000.0).abs() < 1e-6);
 }
+
+#[test]
+fn segment_to_copper_graphic_segment_subtracts_half_width() {
+    let cg = pcb_core::CopperGraphic::segment(
+        LayerId::TOP,
+        Point::mm(0.0, 0.0),
+        Point::mm(10.0, 0.0),
+        Nm::from_mm(1.0),
+    );
+    let seg = Segment::new(Point::mm(2.0, 2.0), Point::mm(8.0, 2.0));
+    let d = segment_to_copper_graphic_distance_nm(seg, &cg);
+    assert!((d - 1_500_000.0).abs() < 1e-6, "expected 1.5 mm, got {d}");
+}
+
+#[test]
+fn multi_polygon_pad_and_rotated_polygon_pad_pairs() {
+    // Multi-polygon pad: poly 0 at x=[0,1], poly 1 at x=[3,4], y=[-1,1].
+    let poly0 = Polygon::from_rect(Rect::from_mm(0.0, -1.0, 1.0, 1.0));
+    let poly1 = Polygon::from_rect(Rect::from_mm(3.0, -1.0, 4.0, 1.0));
+    let multi = make_pad(Point::ORIGIN, PadShape::Polygons(vec![poly0, poly1]), 0);
+
+    // Point at x=5: poly 1 is closer (1 mm) than poly 0 (4 mm).
+    let cp_far = point_to_pad_closest_nm(Point::mm(5.0, 0.0), &multi);
+    assert!((cp_far.distance_nm - 1_000_000.0).abs() < 1e-6);
+    assert_eq!(cp_far.point_b, Point::mm(4.0, 0.0));
+
+    // Point at x=2: equidistant (1 mm) from poly 0 (1,0) and poly 1 (3,0); keeps first witness (1,0).
+    let cp_tie = point_to_pad_closest_nm(Point::mm(2.0, 0.0), &multi);
+    assert!((cp_tie.distance_nm - 1_000_000.0).abs() < 1e-6);
+    assert_eq!(cp_tie.point_b, Point::mm(1.0, 0.0));
+
+    // Segment at x=5: poly 1 is closer (1 mm) than poly 0 (4 mm).
+    let seg_far = Segment::new(Point::mm(5.0, -0.5), Point::mm(5.0, 0.5));
+    assert!((segment_to_pad_distance_nm(seg_far, &multi) - 1_000_000.0).abs() < 1e-6);
+    let scp_far = segment_to_pad_closest_nm(seg_far, &multi);
+    assert!((scp_far.distance_nm - 1_000_000.0).abs() < 1e-6);
+    assert_eq!(scp_far.point_b.x, Nm::from_mm(4.0));
+
+    // Segment at x=2: equidistant (1 mm) from poly 0 and poly 1; keeps first witness at x=1.
+    let seg_tie = Segment::new(Point::mm(2.0, -0.5), Point::mm(2.0, 0.5));
+    let scp_tie = segment_to_pad_closest_nm(seg_tie, &multi);
+    assert!((scp_tie.distance_nm - 1_000_000.0).abs() < 1e-6);
+    assert_eq!(scp_tie.point_b.x, Nm::from_mm(1.0));
+
+    // Polygons pad vs rotated analytic Rect pad: rot_a = 0, rot_b = 45 deg so (rot_a - rot_b) != (rot_a + rot_b).
+    let asym_poly = Polygon::new(vec![
+        Point::mm(0.0, 0.0),
+        Point::mm(2.0, 0.0),
+        Point::mm(0.0, 1.0),
+    ]);
+    let pad_poly = make_pad(
+        Point::mm(0.0, 0.0),
+        PadShape::Polygons(vec![asym_poly.clone()]),
+        0,
+    );
+    let pad_rect_rot = make_pad(
+        Point::mm(3.0, 2.0),
+        PadShape::Rect {
+            width: Nm::from_mm(4.0),
+            height: Nm::from_mm(1.0),
+        },
+        45_000,
+    );
+    let cp_pa = pad_to_pad_closest_nm(&pad_poly, &pad_rect_rot);
+    // Reference: transform poly to world, compare against rotated rect corners/edges.
+    // With +45 deg on rect, its long axis goes SW-NE so its lower-left corner is closer to (2,0) than with -45 deg.
+    let pad_rect_neg = make_pad(
+        Point::mm(3.0, 2.0),
+        PadShape::Rect {
+            width: Nm::from_mm(4.0),
+            height: Nm::from_mm(1.0),
+        },
+        -45_000,
+    );
+    let cp_pa_neg = pad_to_pad_closest_nm(&pad_poly, &pad_rect_neg);
+    assert!(
+        (cp_pa.distance_nm - cp_pa_neg.distance_nm).abs() > 200_000.0,
+        "rot_a - rot_b must differ from rot_a + rot_b: {} vs {}",
+        cp_pa.distance_nm,
+        cp_pa_neg.distance_nm
+    );
+    // Exact check: closest point on pad_rect_rot (center (3,2), 4x1 at +45 deg) to (2,0) or (0,1).
+    assert!(cp_pa.distance_nm > 100_000.0 && cp_pa.distance_nm < 1_000_000.0);
+
+    // Tie-breaking in polygons_pad_to_analytic_pad_closest: C-shaped poly pad with circle pad
+    // centered in the notch, equidistant from bottom inner edge (edge 2, y=1) and top inner edge (edge 4, y=3).
+    let c_poly = Polygon::new(vec![
+        Point::mm(0.0, 0.0),
+        Point::mm(4.0, 0.0),
+        Point::mm(4.0, 1.0),
+        Point::mm(1.0, 1.0),
+        Point::mm(1.0, 3.0),
+        Point::mm(4.0, 3.0),
+        Point::mm(4.0, 4.0),
+        Point::mm(0.0, 4.0),
+    ]);
+    let c_pad = make_pad(Point::ORIGIN, PadShape::Polygons(vec![c_poly.clone()]), 0);
+    let notch_circle = make_pad(
+        Point::mm(3.0, 2.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        0,
+    );
+    let cp_c_tie = pad_to_pad_closest_nm(&c_pad, &notch_circle);
+    assert!((cp_c_tie.distance_nm - 500_000.0).abs() < 1e-6);
+    assert_eq!(cp_c_tie.point_a, Point::mm(3.0, 1.0));
+
+    // Polygons pad vs Polygons pad:
+    // 1) Relative rotation sign (rot_b - rot_a vs rot_b + rot_a):
+    //    rot_a = 90 deg, rot_b = 90 deg -> rel_rot = 0 deg (pb extends upward from y=5 to y=8,
+    //    distance to pa [-1..1]x[-1..1] is 4.0 mm), whereas rot_b + rot_a = 180 deg would flip
+    //    pb downward to y=2 (distance 1.0 mm).
+    let sq_a = make_pad(
+        Point::mm(0.0, 0.0),
+        PadShape::Polygons(vec![Polygon::from_rect(Rect::from_mm(
+            -1.0, -1.0, 1.0, 1.0,
+        ))]),
+        90_000,
+    );
+    let arm_b = make_pad(
+        Point::mm(0.0, 5.0),
+        PadShape::Polygons(vec![Polygon::from_rect(Rect::from_mm(0.0, -0.5, 3.0, 0.5))]),
+        90_000,
+    );
+    let cp_pp_rot = pad_to_pad_closest_nm(&sq_a, &arm_b);
+    assert!(
+        (cp_pp_rot.distance_nm - 4_000_000.0).abs() < 1e-6,
+        "expected 4.0 mm, got {}",
+        cp_pp_rot.distance_nm
+    );
+
+    // 2) Closing edges (ia = na-1, ib = nb-1) are the closest pair:
+    //    First: A's closing edge (2,0)-(2,4) faces B's closing edge (3,2.5)-(3,1.5) -> dist 1.0 mm.
+    let tri_a = Polygon::new(vec![
+        Point::mm(2.0, 4.0),
+        Point::mm(-2.0, 2.0),
+        Point::mm(2.0, 0.0),
+    ]);
+    let tri_b = Polygon::new(vec![
+        Point::mm(3.0, 1.5),
+        Point::mm(5.0, 2.0),
+        Point::mm(3.0, 2.5),
+    ]);
+    let pa = make_pad(Point::ORIGIN, PadShape::Polygons(vec![tri_a]), 0);
+    let pb = make_pad(Point::ORIGIN, PadShape::Polygons(vec![tri_b]), 0);
+    let cp_close = pad_to_pad_closest_nm(&pa, &pb);
+    assert!((cp_close.distance_nm - 1_000_000.0).abs() < 1e-6);
+
+    //    Second: A's tip (2,2) faces the midpoint of B's closing edge (3,4)->(3,0) at dist 1.0 mm,
+    //    while B's vertices (3,0) and (3,4) are sqrt(5) > 2.2 mm away (kills ib closing-edge mutants).
+    let wedge_a = Polygon::new(vec![
+        Point::mm(2.0, 2.0),
+        Point::mm(0.0, 2.5),
+        Point::mm(0.0, 1.5),
+    ]);
+    let big_b = Polygon::new(vec![
+        Point::mm(3.0, 0.0),
+        Point::mm(6.0, 2.0),
+        Point::mm(3.0, 4.0),
+    ]);
+    let pwa = make_pad(Point::ORIGIN, PadShape::Polygons(vec![wedge_a]), 0);
+    let pbb = make_pad(Point::ORIGIN, PadShape::Polygons(vec![big_b]), 0);
+    let cp_close_b = pad_to_pad_closest_nm(&pwa, &pbb);
+    assert!((cp_close_b.distance_nm - 1_000_000.0).abs() < 1e-6);
+
+    // 3) Tie-breaking in polygons_pad_to_polygons_pad_closest: C-shaped pad vs small square in notch.
+    let notch_sq = make_pad(
+        Point::ORIGIN,
+        PadShape::Polygons(vec![Polygon::from_rect(Rect::from_mm(2.5, 1.5, 3.5, 2.5))]),
+        0,
+    );
+    let cp_pp_tie = pad_to_pad_closest_nm(&c_pad, &notch_sq);
+    assert!((cp_pp_tie.distance_nm - 500_000.0).abs() < 1e-6);
+    assert_eq!(cp_pp_tie.point_a.y, Nm::from_mm(1.0));
+}
+
+#[test]
+fn point_to_pad_drill_closest_and_signed_margin_closest() {
+    // SMD pad -> None
+    let smd = make_pad(
+        Point::mm(5.0, 5.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        0,
+    );
+    assert!(point_to_pad_drill_closest_nm(Point::mm(7.0, 5.0), &smd).is_none());
+    assert!(point_to_pad_drill_signed_margin_closest_nm(Point::mm(7.0, 5.0), &smd).is_none());
+
+    // Circular drill radius 1.0 mm at (5, 5)
+    let mut circ_drill = smd.clone();
+    circ_drill.drill = Some(DrillShape::Circle(Nm::from_mm(2.0)));
+    let cp = point_to_pad_drill_closest_nm(Point::mm(8.0, 5.0), &circ_drill).unwrap();
+    assert!((cp.distance_nm - 2_000_000.0).abs() < 1e-6);
+    assert_eq!(cp.point_b, Point::mm(6.0, 5.0));
+
+    // Outside along +Y: margin = +2.0 mm, boundary_point = (5, 6) (distinct from else branch (6, 5))
+    let sm_out =
+        point_to_pad_drill_signed_margin_closest_nm(Point::mm(5.0, 8.0), &circ_drill).unwrap();
+    assert!((sm_out.margin_nm - 2_000_000.0).abs() < 1e-6);
+    assert_eq!(sm_out.boundary_point, Point::mm(5.0, 6.0));
+
+    // Inside off-center: at (5.4, 5.0), core_dist = 0.4, radius = 1.0 -> margin = -0.6 mm, boundary = (6, 5)
+    let sm_in =
+        point_to_pad_drill_signed_margin_closest_nm(Point::mm(5.4, 5.0), &circ_drill).unwrap();
+    assert!((sm_in.margin_nm - (-600_000.0)).abs() < 1e-6);
+    assert_eq!(sm_in.boundary_point, Point::mm(6.0, 5.0));
+
+    // Exact center of circular drill (core_dist == 0.0): projects along +X -> (6, 5)
+    let sm_ctr =
+        point_to_pad_drill_signed_margin_closest_nm(Point::mm(5.0, 5.0), &circ_drill).unwrap();
+    assert!((sm_ctr.margin_nm - (-1_000_000.0)).abs() < 1e-6);
+    assert_eq!(sm_ctr.boundary_point, Point::mm(6.0, 5.0));
+
+    // Horizontal oval drill (4x2 mm, radius=1 mm): point on core axis (5.5, 5.0) projects in +Y -> (5.5, 6.0)
+    let mut horiz_oval = smd.clone();
+    horiz_oval.drill = Some(DrillShape::Oval {
+        width: Nm::from_mm(4.0),
+        height: Nm::from_mm(2.0),
+    });
+    let sm_h =
+        point_to_pad_drill_signed_margin_closest_nm(Point::mm(5.5, 5.0), &horiz_oval).unwrap();
+    assert!((sm_h.margin_nm - (-1_000_000.0)).abs() < 1e-6);
+    assert_eq!(sm_h.boundary_point, Point::mm(5.5, 6.0));
+
+    // Vertical oval drill (2x4 mm, radius=1 mm): point on core axis (5.0, 5.5) projects in +X -> (6.0, 5.5)
+    let mut vert_oval = smd.clone();
+    vert_oval.drill = Some(DrillShape::Oval {
+        width: Nm::from_mm(2.0),
+        height: Nm::from_mm(4.0),
+    });
+    let sm_v =
+        point_to_pad_drill_signed_margin_closest_nm(Point::mm(5.0, 5.5), &vert_oval).unwrap();
+    assert!((sm_v.margin_nm - (-1_000_000.0)).abs() < 1e-6);
+    assert_eq!(sm_v.boundary_point, Point::mm(6.0, 5.5));
+
+    // Square oval drill (2x2 mm, a == (0,0)): a.x.abs() >= a.y.abs() is true -> projects in +Y -> (5.0, 6.0)
+    let mut sq_oval = smd;
+    sq_oval.drill = Some(DrillShape::Oval {
+        width: Nm::from_mm(2.0),
+        height: Nm::from_mm(2.0),
+    });
+    let sm_sq = point_to_pad_drill_signed_margin_closest_nm(Point::mm(5.0, 5.0), &sq_oval).unwrap();
+    assert!((sm_sq.margin_nm - (-1_000_000.0)).abs() < 1e-6);
+    assert_eq!(sm_sq.boundary_point, Point::mm(5.0, 6.0));
+}
+
+#[test]
+fn npth_oval_slot_board_margin_edge_and_tie_cases() {
+    use pcb_core::spatial::IndexedPolygon;
+
+    let make_npth_slot = |id: u32, pos: Point, w: f64, h: f64| Pad {
+        id: PadId(id),
+        name: format!("SLOT{id}"),
+        identity: None,
+        property: PadProperty::None,
+        mask_layers: PadMaskSides::default(),
+        position: pos,
+        copper_offset: Point::ORIGIN,
+        shape: PadShape::Oval {
+            width: Nm::from_mm(w),
+            height: Nm::from_mm(h),
+        },
+        rotation_mdeg: 0,
+        layers: LayerSet::All,
+        net: None,
+        drill: Some(DrillShape::Oval {
+            width: Nm::from_mm(w),
+            height: Nm::from_mm(h),
+        }),
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    };
+
+    // Board 0..40 x 0..40 with NPTH oval slot at (6, 20) (width 4, height 2 -> x=[4,8], y=[19,21]).
+    let mut b = Board::builder("npth-slot-tests", Rect::from_mm(0.0, 0.0, 40.0, 40.0));
+    b.add_smd_circle_pad(
+        "U1.1",
+        Point::mm(20.0, 20.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        None,
+    );
+    let mut board = b.build();
+    board
+        .pads
+        .push(make_npth_slot(2, Point::mm(6.0, 20.0), 4.0, 2.0));
+
+    // 1) Point equidistant from left board edge (x=0) and slot left edge (x=4) at (2, 20):
+    //    distance = 2.0 mm to both; witness must stay on board edge (0, 20), not slot (4, 20).
+    let pm = point_to_board_margin_closest_nm(Point::mm(2.0, 20.0), &board);
+    assert!((pm.margin_nm - 2_000_000.0).abs() < 1e-6);
+    assert_eq!(pm.boundary_point, Point::mm(0.0, 20.0));
+    let ipm = point_to_indexed_board_margin_closest_nm(Point::mm(2.0, 20.0), &board, None, &[]);
+    assert_eq!(ipm, pm);
+
+    // 2) Segment at x=2, y=[19.5, 20.5]: equidistant (2.0 mm) from board edge x=0 and slot x=4.
+    let seg_tie = Segment::new(Point::mm(2.0, 19.5), Point::mm(2.0, 20.5));
+    let sm = segment_to_board_margin_closest_nm(seg_tie, &board);
+    assert!((sm.margin_nm - 2_000_000.0).abs() < 1e-6);
+    assert_eq!(sm.boundary_point.x, Nm::from_mm(0.0));
+    let ism = segment_to_indexed_board_margin_closest_nm(seg_tie, &board, None, &[]);
+    assert_eq!(ism, sm);
+
+    // 3) Polygon enclosing SMD pad (20,20) but NOT enclosing NPTH slot (6,20):
+    //    must report positive margin (not 0.0!).
+    let around_smd = Polygon::from_rect(Rect::from_mm(18.0, 18.0, 22.0, 22.0));
+    let m_smd = polygon_to_board_margin_nm(&around_smd, &board);
+    assert!((m_smd - 10_000_000.0).abs() < 1e-6, "got {m_smd}");
+    let mc_smd = polygon_to_board_margin_closest_nm(&around_smd, &board);
+    assert!((mc_smd.margin_nm - 10_000_000.0).abs() < 1e-6);
+    let ip_smd = IndexedPolygon::new(&around_smd);
+    let im_smd =
+        indexed_polygon_to_board_margin_closest_within_nm(&ip_smd, &board, None, &[], 11_000_000.0)
+            .unwrap();
+    assert!((im_smd.margin_nm - 10_000_000.0).abs() < 1e-6);
+
+    // 4) Polygon whose EDGES are closer to NPTH slot than any VERTEX, with 2 edges near the slot
+    //    (first edge farther than second edge, killing `margin == 0.0` -> `!=` early return!).
+    //    Slot is at (20, 20) (width 4, height 2 -> x=[18,22], y=[19,21]).
+    //    Use a board with slot at (20, 20) and an SMD pad at (10, 10).
+    let mut b2 = Board::builder("npth-edge", Rect::from_mm(0.0, 0.0, 40.0, 40.0));
+    b2.add_smd_circle_pad(
+        "U1.1",
+        Point::mm(20.0, 23.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        None,
+    );
+    let mut board2 = b2.build();
+    board2
+        .pads
+        .push(make_npth_slot(2, Point::mm(20.0, 20.0), 4.0, 2.0));
+    // Concave / L-like or polygon with edge 0 at y=25 (dist 4 mm from slot top y=21) and edge 1 at y=22.5 (dist 1.5 mm)
+    // while vertices are at x=12 and x=28 (vertex dist to slot > 6 mm, outline dist >= 6 mm).
+    // Simple 4-vertex trapezoid:
+    //   v0=(12, 24), v1=(28, 24) -> edge 0 is at y=24 (dist 3.0 mm from slot y=21)
+    //   Wait: edge 0 is horizontal y=24, let's make a polygon ABOVE the slot:
+    //   v0=(12, 25), v1=(28, 25) -> edge 0 dist = 4.0 mm
+    //   v2=(28, 23), v3=(12, 23) -> edge 2 dist = 2.0 mm!
+    //   Vertices are at (12,25), (28,25), (28,23), (12,23):
+    //   dist from (12,23) to slot right/left (18,21) is sqrt(36+4) = 6.32 mm!
+    //   dist from board outline (0..40) is >= 12 mm!
+    //   So vertex margin = 6.32 mm; edge 0 dist = 4.0 mm (< 6.32); edge 2 dist = 2.0 mm (< 4.0)!
+    let above_slot = Polygon::new(vec![
+        Point::mm(12.0, 25.0),
+        Point::mm(28.0, 25.0),
+        Point::mm(28.0, 23.0),
+        Point::mm(12.0, 23.0),
+    ]);
+    let m_edge = polygon_to_board_margin_nm(&above_slot, &board2);
+    assert!((m_edge - 2_000_000.0).abs() < 1e-6, "got {m_edge}");
+    let mc_edge = polygon_to_board_margin_closest_nm(&above_slot, &board2);
+    assert!((mc_edge.margin_nm - 2_000_000.0).abs() < 1e-6);
+    assert_eq!(mc_edge.boundary_point.y, Nm::from_mm(21.0));
+
+    // 5) Tie-breaking in polygon_to_board_margin_closest_nm between vertex and edge:
+    //    Poly at x=[12,28], y=[23,38] -> top vertices at y=38 have margin 2.0 mm to board top y=40,
+    //    bottom edge at y=23 has distance 2.0 mm to slot top y=21!
+    //    Witness must stay on board top (y=40), NOT slot (y=21)!
+    let tie_slot_poly = Polygon::new(vec![
+        Point::mm(12.0, 38.0),
+        Point::mm(28.0, 38.0),
+        Point::mm(28.0, 23.0),
+        Point::mm(12.0, 23.0),
+    ]);
+    let mc_tie = polygon_to_board_margin_closest_nm(&tie_slot_poly, &board2);
+    assert!((mc_tie.margin_nm - 2_000_000.0).abs() < 1e-6);
+    assert_eq!(mc_tie.boundary_point.y, Nm::from_mm(40.0));
+
+    // 6) Small polygon completely INSIDE NPTH oval slot:
+    //    kills `m <= 0.0` -> `m > 0.0` in indexed_to_board_margin_closest_within_impl.
+    let inside_slot = Polygon::from_rect(Rect::from_mm(19.5, 19.5, 20.5, 20.5));
+    let ip_in = IndexedPolygon::new(&inside_slot);
+    let im_in =
+        indexed_polygon_to_board_margin_closest_within_nm(&ip_in, &board2, None, &[], 5_000_000.0)
+            .expect("polygon inside NPTH slot must report negative margin");
+    assert!(im_in.margin_nm < 0.0, "got {}", im_in.margin_nm);
+
+    // 7) Deterministic bpoly_idx ordering for two NPTH oval slots at equal distance from two
+    //    different edges of `poly` (slot 0 near edge 2, slot 1 near edge 0):
+    //    With bpoly_idx += 1, slot 0 (bpoly_idx=0) beats slot 1 (bpoly_idx=1) even though edge 0 < edge 2!
+    let mut board3 = Board::builder("two-slots", Rect::from_mm(0.0, 0.0, 40.0, 40.0)).build();
+    // Slot 0 below poly (near edge 2 at y=22, slot top at y=20 -> dist 2 mm)
+    board3
+        .pads
+        .push(make_npth_slot(1, Point::mm(20.0, 19.0), 4.0, 2.0));
+    // Slot 1 above poly (near edge 0 at y=24, slot bottom at y=26 -> dist 2 mm)
+    board3
+        .pads
+        .push(make_npth_slot(2, Point::mm(20.0, 27.0), 4.0, 2.0));
+    let between_slots = Polygon::new(vec![
+        Point::mm(12.0, 24.0),
+        Point::mm(28.0, 24.0),
+        Point::mm(28.0, 22.0),
+        Point::mm(12.0, 22.0),
+    ]);
+    let ip_between = IndexedPolygon::new(&between_slots);
+    let im_two = indexed_polygon_to_board_margin_closest_within_nm(
+        &ip_between,
+        &board3,
+        None,
+        &[],
+        3_000_000.0,
+    )
+    .unwrap();
+    assert!((im_two.margin_nm - 2_000_000.0).abs() < 1e-6);
+    assert_eq!(
+        im_two.boundary_point.y,
+        Nm::from_mm(20.0),
+        "slot 0 (lower bpoly_idx) must win tie over slot 1"
+    );
+}
+
+#[test]
+fn pad_drill_and_filled_polygon_indexed_closest_within() {
+    use pcb_core::FilledPolygon;
+    use pcb_core::spatial::{IndexedFilledPolygon, IndexedPolygon};
+
+    let mut drilled = make_pad(
+        Point::mm(10.0, 10.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(2.0),
+        },
+        0,
+    );
+    drilled.drill = Some(DrillShape::Circle(Nm::from_mm(2.0))); // radius 1 mm -> x=[9,11], y=[9,11]
+
+    let poly = Polygon::from_rect(Rect::from_mm(13.0, 9.0, 15.0, 11.0)); // 2 mm right of drill edge
+    let ipoly = IndexedPolygon::new(&poly);
+
+    // NaN and negative max_dist_nm -> None even when drill center lies inside polygon!
+    let mut inside_poly_drill = drilled.clone();
+    inside_poly_drill.position = Point::mm(14.0, 10.0);
+    assert!(
+        pad_drill_to_indexed_polygon_closest_within_nm(&inside_poly_drill, &ipoly, f64::NAN)
+            .is_none()
+    );
+    assert!(
+        pad_drill_to_indexed_polygon_closest_within_nm(&inside_poly_drill, &ipoly, -1.0).is_none()
+    );
+    // Too small threshold (bbox doesn't intersect) -> None
+    assert!(
+        pad_drill_to_indexed_polygon_closest_within_nm(&drilled, &ipoly, 1_000_000.0).is_none()
+    );
+    // Bbox intersects (poly_bbox at x=13, drill_bb at x=11, expand by 1.999mm? No, expand by 2.0mm touches)
+    // Test just below 2.0 mm vs exact 2.0 mm:
+    let mut diag_drill = drilled.clone();
+    diag_drill.position = Point::mm(11.0, 13.0); // drill_bb x=[10,12], y=[12,14]; dist to corner (13,11) is sqrt(8)-1 = 1.828 mm
+    assert!(
+        pad_drill_to_indexed_polygon_closest_within_nm(&diag_drill, &ipoly, 1_500_000.0).is_none()
+    );
+    let cp_exact =
+        pad_drill_to_indexed_polygon_closest_within_nm(&drilled, &ipoly, 2_000_000.0).unwrap();
+    assert!((cp_exact.distance_nm - 2_000_000.0).abs() < 1e-6);
+
+    // Touching drill with max_dist_nm == 0.0 -> Some(0.0) (kills < -> <=)
+    let mut touching = drilled.clone();
+    touching.position = Point::mm(12.0, 10.0);
+    let cp_touch = pad_drill_to_indexed_polygon_closest_within_nm(&touching, &ipoly, 0.0).unwrap();
+    assert_eq!(cp_touch.distance_nm, 0.0);
+
+    // Filled polygon without holes and with a hole
+    let fp_no_hole = FilledPolygon::solid(poly.clone());
+    let ifp_no_hole = IndexedFilledPolygon::new(&fp_no_hole);
+    let cp_fp0 =
+        pad_drill_to_indexed_filled_polygon_closest_within_nm(&drilled, &ifp_no_hole, 2_500_000.0)
+            .unwrap();
+    assert!((cp_fp0.distance_nm - 2_000_000.0).abs() < 1e-6);
+
+    let fp_with_hole = FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0)),
+        vec![Polygon::from_rect(Rect::from_mm(7.0, 7.0, 13.0, 13.0))],
+    );
+    let ifp_hole = IndexedFilledPolygon::new(&fp_with_hole);
+    // Drill at (10,10) r=1 inside hole [7..13]x[7..13] -> 2 mm from hole wall
+    let cp_fp_h =
+        pad_drill_to_indexed_filled_polygon_closest_within_nm(&drilled, &ifp_hole, 2_500_000.0)
+            .unwrap();
+    assert!((cp_fp_h.distance_nm - 2_000_000.0).abs() < 1e-6);
+
+    // indexed_filled_polygon_to_indexed_polygon_closest_within_nm (both without and with holes)
+    let other_poly = Polygon::from_rect(Rect::from_mm(9.0, 9.0, 11.0, 11.0));
+    let iother = IndexedPolygon::new(&other_poly);
+    let cp_f2p_0 = indexed_filled_polygon_to_indexed_polygon_closest_within_nm(
+        &ifp_no_hole,
+        &iother,
+        2_500_000.0,
+    )
+    .unwrap();
+    assert!((cp_f2p_0.distance_nm - 2_000_000.0).abs() < 1e-6);
+    let cp_f2p_h = indexed_filled_polygon_to_indexed_polygon_closest_within_nm(
+        &ifp_hole,
+        &iother,
+        2_500_000.0,
+    )
+    .unwrap();
+    assert!((cp_f2p_h.distance_nm - 2_000_000.0).abs() < 1e-6);
+}

@@ -427,11 +427,9 @@ pub fn pad_drill_to_filled_polygon_distance_nm(pad: &Pad, fp: &FilledPolygon) ->
         .chain(fp.holes.iter().flat_map(Polygon::edges))
     {
         let d = segment_to_pad_drill_distance_nm(edge, pad)?;
-        if d < best {
-            best = d;
-            if d == 0.0 {
-                break;
-            }
+        best = best.min(d);
+        if best == 0.0 {
+            break;
         }
     }
     Some(best)

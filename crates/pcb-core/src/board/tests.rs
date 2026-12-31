@@ -2538,3 +2538,491 @@ fn copper_graphic_distance_and_bbox() {
         0.0
     );
 }
+
+#[test]
+fn pad_has_teardrops_and_builder_copper_graphics() {
+    let mut b = Board::builder("cg-td", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    b.add_copper_graphic(CopperGraphic::segment(
+        LayerId::TOP,
+        Point::mm(1.0, 1.0),
+        Point::mm(2.0, 1.0),
+        Nm::from_mm(0.2),
+    ));
+    b.add_copper_graphic_segment(
+        LayerId::TOP,
+        Point::mm(3.0, 1.0),
+        Point::mm(4.0, 1.0),
+        Nm::from_mm(0.3),
+    );
+    b.add_copper_graphic_polygon(
+        LayerId::BOTTOM,
+        Polygon::from_rect(Rect::from_mm(5.0, 5.0, 7.0, 7.0)),
+    );
+    let mut board = b.build();
+    assert_eq!(board.copper_graphics.len(), 3);
+    assert!(matches!(
+        board.copper_graphics[0].shape,
+        CopperGraphicShape::Segment { width, .. } if width == Nm::from_mm(0.2)
+    ));
+    assert!(matches!(
+        board.copper_graphics[1].shape,
+        CopperGraphicShape::Segment { width, .. } if width == Nm::from_mm(0.3)
+    ));
+    assert!(matches!(
+        board.copper_graphics[2].shape,
+        CopperGraphicShape::Polygon(_)
+    ));
+
+    board.teardrop_pads = vec![PadId(1), PadId(3)];
+    assert!(board.pad_has_teardrops(PadId(1)));
+    assert!(!board.pad_has_teardrops(PadId(2)));
+    assert!(board.pad_has_teardrops(PadId(3)));
+}
+
+#[test]
+fn is_power_or_ground_net_name_covers_all_branches() {
+    assert!(super::is_power_or_ground_net_name("VSS"));
+    assert!(super::is_power_or_ground_net_name("VBUS"));
+    assert!(super::is_power_or_ground_net_name("+3V3"));
+    assert!(super::is_power_or_ground_net_name("V+5"));
+    assert!(super::is_power_or_ground_net_name("SYS_GND_1"));
+    assert!(super::is_power_or_ground_net_name("SYS_VCC_1"));
+    assert!(super::is_power_or_ground_net_name("SYS_VDD_1"));
+    assert!(super::is_power_or_ground_net_name("/~{GND}"));
+    assert!(!super::is_power_or_ground_net_name("SIG1"));
+    assert!(!super::is_power_or_ground_net_name("CLK_IN"));
+}
+
+#[test]
+fn exposed_thermal_pad_flags_boundaries_and_shapes() {
+    let make_smd = |id: u32, refdes: &str, num: &str, shape: PadShape, net: Option<NetId>| Pad {
+        id: PadId(id),
+        name: format!("{refdes}.{num}"),
+        identity: Some(PadIdentity {
+            refdes: refdes.into(),
+            number: num.into(),
+            dnp_or_board_only: false,
+        }),
+        property: PadProperty::None,
+        mask_layers: PadMaskSides::default(),
+        position: Point::mm(5.0, 5.0),
+        copper_offset: Point::ORIGIN,
+        shape,
+        rotation_mdeg: 0,
+        layers: LayerSet::Single(LayerId::TOP),
+        net,
+        drill: None,
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    };
+    let rect_mm = |w: f64, h: f64| PadShape::Rect {
+        width: Nm::from_mm(w),
+        height: Nm::from_mm(h),
+    };
+
+    let mut b = Board::builder("thermal-bounds", Rect::from_mm(0.0, 0.0, 50.0, 50.0));
+    let sig = b.add_net("SIG1");
+    let gnd = b.add_net("GND");
+    let mut board = b.build();
+
+    // 1) 1-pad and 2-pad footprints (< 3) must NOT be flagged; 3-pad footprint IS flagged.
+    board.pads = vec![
+        make_smd(1, "U_ONE", "EP", rect_mm(4.0, 4.0), Some(gnd)),
+        make_smd(2, "U_TWO", "EP", rect_mm(4.0, 4.0), Some(gnd)),
+        make_smd(3, "U_TWO", "1", rect_mm(0.5, 0.5), Some(sig)),
+        // Exactly 3 pads, exact boundary area == avg_area * 2.0 (4.0 vs avg (4+1+1)/3 = 2.0)
+        make_smd(4, "U_THREE", "EP", rect_mm(2.0, 2.0), Some(sig)),
+        make_smd(5, "U_THREE", "1", rect_mm(1.0, 1.0), Some(sig)),
+        make_smd(6, "U_THREE", "2", rect_mm(1.0, 1.0), Some(sig)),
+    ];
+    let flags = board.exposed_thermal_pad_flags();
+    assert_eq!(flags, vec![false, false, false, true, false, false]);
+
+    // 2) Zero-area pad must be excluded (area > 0.0 vs >= 0.0):
+    //    Pads [4.0, 2.0, 0.0]: without 0.0, avg = 3.0 -> 4.0 < 6.0 (false).
+    //    With 0.0 included, avg = 2.0 -> 4.0 >= 4.0 (would wrongly be true).
+    board.pads = vec![
+        make_smd(1, "U_ZERO", "EP", rect_mm(2.0, 2.0), Some(sig)),
+        make_smd(2, "U_ZERO", "1", rect_mm(2.0, 1.0), Some(sig)),
+        make_smd(3, "U_ZERO", "2", rect_mm(0.0, 1.0), Some(sig)),
+    ];
+    assert_eq!(board.exposed_thermal_pad_flags(), vec![false, false, false]);
+
+    // 3) avg_area division (/ vs %): [3.0, 2.0, 2.0], sum = 7.0, 7/3 = 2.333 (3 < 4.667 -> false),
+    //    whereas 7 % 3 = 1.0 (3 >= 2.0 -> would wrongly be true).
+    board.pads = vec![
+        make_smd(1, "U_DIV", "EP", rect_mm(3.0, 1.0), Some(sig)),
+        make_smd(2, "U_DIV", "1", rect_mm(2.0, 1.0), Some(sig)),
+        make_smd(3, "U_DIV", "2", rect_mm(2.0, 1.0), Some(sig)),
+    ];
+    assert_eq!(board.exposed_thermal_pad_flags(), vec![false, false, false]);
+
+    // 4) avg_area * 2.0 (* vs + and / and < vs ==): [5.5, 1.75, 1.75], sum = 9.0, avg = 3.0,
+    //    avg*2 = 6.0 > 5.5 (false), whereas avg+2 = 5.0 <= 5.5 and avg/2 = 1.5 <= 5.5.
+    board.pads = vec![
+        make_smd(1, "U_AVG", "EP", rect_mm(5.5, 1.0), Some(sig)),
+        make_smd(2, "U_AVG", "1", rect_mm(1.75, 1.0), Some(sig)),
+        make_smd(3, "U_AVG", "2", rect_mm(1.75, 1.0), Some(sig)),
+    ];
+    assert_eq!(board.exposed_thermal_pad_flags(), vec![false, false, false]);
+
+    // 5) EP pad number variants ("", "0", "ep") with area = 2.8 (< 3x median 1.0, >= 2x avg 1.36)
+    //    vs non-EP pad number "5" (must be false since 2.8 < 3.0 and <= 6.0).
+    for (num, expected) in [("", true), ("0", true), ("ep", true), ("5", false)] {
+        board.pads = vec![
+            make_smd(1, "U_EP", num, rect_mm(2.8, 1.0), Some(sig)),
+            make_smd(2, "U_EP", "1", rect_mm(1.0, 1.0), Some(sig)),
+            make_smd(3, "U_EP", "2", rect_mm(1.0, 1.0), Some(sig)),
+            make_smd(4, "U_EP", "3", rect_mm(1.0, 1.0), Some(sig)),
+            make_smd(5, "U_EP", "4", rect_mm(1.0, 1.0), Some(sig)),
+        ];
+        assert_eq!(
+            board.exposed_thermal_pad_flags()[0],
+            expected,
+            "pad_num={num:?}"
+        );
+    }
+
+    // 6) Non-EP 3x median rule: exact boundary 3.0 == 1.0 * 3.0 -> true, kills num != pad_num,
+    //    !other_areas.is_empty(), >= vs <, * vs + and /.
+    board.pads = vec![
+        make_smd(1, "U_MED3", "5", rect_mm(3.0, 1.0), Some(sig)),
+        make_smd(2, "U_MED3", "1", rect_mm(1.0, 1.0), Some(sig)),
+        make_smd(3, "U_MED3", "2", rect_mm(1.0, 1.0), Some(sig)),
+        make_smd(4, "U_MED3", "3", rect_mm(1.0, 1.0), Some(sig)),
+        make_smd(5, "U_MED3", "4", rect_mm(1.0, 1.0), Some(sig)),
+    ];
+    assert_eq!(
+        board.exposed_thermal_pad_flags(),
+        vec![true, false, false, false, false]
+    );
+
+    // 7) Median index len / 2 vs len % 2: 5 siblings [0.5, 0.5, 1.5, 1.5, 1.5], pad "6" = 3.5.
+    //    other_areas[5 / 2] = 1.5 -> 3*1.5 = 4.5 > 3.5 (false).
+    //    other_areas[5 % 2] = 0.5 -> 3*0.5 = 1.5 <= 3.5 (would wrongly be true).
+    board.pads = vec![
+        make_smd(1, "U_MEDIDX", "6", rect_mm(3.5, 1.0), Some(sig)),
+        make_smd(2, "U_MEDIDX", "1", rect_mm(0.5, 1.0), Some(sig)),
+        make_smd(3, "U_MEDIDX", "2", rect_mm(0.5, 1.0), Some(sig)),
+        make_smd(4, "U_MEDIDX", "3", rect_mm(1.5, 1.0), Some(sig)),
+        make_smd(5, "U_MEDIDX", "4", rect_mm(1.5, 1.0), Some(sig)),
+        make_smd(6, "U_MEDIDX", "5", rect_mm(1.5, 1.0), Some(sig)),
+    ];
+    assert!(!board.exposed_thermal_pad_flags()[0]);
+
+    // 8) (is_ep && area >= 2.0) boundaries: exact 2.0 -> true; 1.5 -> false (kills && -> ||, >= -> <).
+    board.pads = vec![
+        make_smd(1, "U_MIN2", "EP", rect_mm(2.0, 1.0), Some(sig)),
+        make_smd(2, "U_MIN2", "1", rect_mm(0.5, 1.0), Some(sig)),
+        make_smd(3, "U_MIN2", "2", rect_mm(0.5, 1.0), Some(sig)),
+        make_smd(4, "U_MIN2", "3", rect_mm(0.5, 1.0), Some(sig)),
+    ];
+    assert!(board.exposed_thermal_pad_flags()[0]);
+
+    board.pads[0].shape = rect_mm(1.5, 1.0);
+    assert!(!board.exposed_thermal_pad_flags()[0]);
+
+    // 9) Non-EP area > 6.0 boundary + power/ground net gating:
+    //    6 siblings of 2.1 mm² (3*2.1 = 6.3 > 6.0, avg = 2.657, 2*avg = 5.314 <= 6.0):
+    //    area = 6.0 on GND -> false (kills > -> ==, > -> >=).
+    //    area = 6.5 on GND (with 6 siblings of 2.5 mm², 3*2.5 = 7.5 > 6.5, 2*avg = 6.14 <= 6.5) -> true.
+    //    area = 6.5 on SIG1 -> false (kills !is_ep and !is_power_or_gnd).
+    let make_big_fp = |area: f64, sib: f64, net: NetId| {
+        let mut pads = vec![make_smd(1, "U_BIG", "9", rect_mm(area, 1.0), Some(net))];
+        for i in 1..=6 {
+            pads.push(make_smd(
+                i + 1,
+                "U_BIG",
+                &i.to_string(),
+                rect_mm(sib, 1.0),
+                Some(sig),
+            ));
+        }
+        pads
+    };
+    board.pads = make_big_fp(6.0, 2.1, gnd);
+    assert!(!board.exposed_thermal_pad_flags()[0]);
+    board.pads = make_big_fp(6.5, 2.5, gnd);
+    assert!(board.exposed_thermal_pad_flags()[0]);
+    board.pads = make_big_fp(6.5, 2.5, sig);
+    assert!(!board.exposed_thermal_pad_flags()[0]);
+
+    // 10) pad_nominal_area_mm2 for Circle, Rect, and Polygons:
+    //     Circle d=1.5 -> 2.25 >= 2.0 (true; d/d=1.0 would be false).
+    //     Circle d=1.2 -> 1.44 < 2.0 (false; d+d=2.4 would be true).
+    //     Rect 1.2x1.2 -> 1.44 < 2.0 (false; 1.2+1.2=2.4 would be true).
+    //     Polygon 1x1 -> 1.0 < 2.0 (false; * -> + or / would be huge).
+    //     Polygon 2x2 -> 4.0 >= 2.0 (true).
+    let mut test_ep_shape = |shape: PadShape| {
+        board.pads = vec![
+            make_smd(1, "U_SH", "EP", shape, Some(sig)),
+            make_smd(2, "U_SH", "1", rect_mm(0.2, 0.2), Some(sig)),
+            make_smd(3, "U_SH", "2", rect_mm(0.2, 0.2), Some(sig)),
+            make_smd(4, "U_SH", "3", rect_mm(0.2, 0.2), Some(sig)),
+        ];
+        board.exposed_thermal_pad_flags()[0]
+    };
+    assert!(test_ep_shape(PadShape::Circle {
+        diameter: Nm::from_mm(1.5)
+    }));
+    assert!(!test_ep_shape(PadShape::Circle {
+        diameter: Nm::from_mm(1.2)
+    }));
+    assert!(!test_ep_shape(rect_mm(1.2, 1.2)));
+    assert!(!test_ep_shape(PadShape::Polygons(vec![
+        Polygon::from_rect(Rect::from_mm(0.0, 0.0, 1.0, 1.0))
+    ])));
+    assert!(test_ep_shape(PadShape::Polygons(vec![Polygon::from_rect(
+        Rect::from_mm(0.0, 0.0, 2.0, 2.0)
+    )])));
+}
+
+#[test]
+fn pad_shape_polygon_bbox_rotated_bbox_and_bounding_radius() {
+    let pos = Point::mm(10.0, 20.0);
+
+    // Empty polygon shape -> zero-size rect at pos (both bbox and rotated_bbox).
+    let empty = PadShape::Polygons(vec![]);
+    assert_eq!(
+        empty.bbox(pos),
+        Rect::from_center_size(pos, Nm::ZERO, Nm::ZERO)
+    );
+    assert_eq!(
+        empty.rotated_bbox(pos, 30_000),
+        Rect::from_center_size(pos, Nm::ZERO, Nm::ZERO)
+    );
+
+    // Single-vertex polygon (min_x == max_x) -> point rect at pos + vertex.
+    let single = PadShape::Polygons(vec![Polygon::new(vec![Point::mm(2.0, 3.0)])]);
+    assert_eq!(
+        single.bbox(pos),
+        Rect::new(Point::mm(12.0, 23.0), Point::mm(12.0, 23.0))
+    );
+    assert_eq!(
+        single.rotated_bbox(pos, 180_000),
+        Rect::new(Point::mm(8.0, 17.0), Point::mm(8.0, 17.0))
+    );
+
+    // Asymmetric triangle for bbox, exact 90/180/270, arbitrary 30 deg, and bounding_radius_nm.
+    let tri = PadShape::Polygons(vec![Polygon::new(vec![
+        Point::mm(1.0, 2.0),
+        Point::mm(5.0, 3.0),
+        Point::mm(3.0, 4.0),
+    ])]);
+    assert_eq!(
+        tri.bbox(pos),
+        Rect::new(Point::mm(11.0, 22.0), Point::mm(15.0, 24.0))
+    );
+    // 180 deg exact: (-x, -y) -> x in [-5, -1], y in [-4, -2]
+    assert_eq!(
+        tri.rotated_bbox(pos, 180_000),
+        Rect::new(Point::mm(5.0, 16.0), Point::mm(9.0, 18.0))
+    );
+    // 270 deg exact: (y, -x) -> x in [2, 4], y in [-5, -1]
+    assert_eq!(
+        tri.rotated_bbox(pos, 270_000),
+        Rect::new(Point::mm(12.0, 15.0), Point::mm(14.0, 19.0))
+    );
+    // 30 deg CCW: verify against direct trig formula.
+    let rad = 30.0_f64.to_radians();
+    let (s, c) = rad.sin_cos();
+    let pts = [(1e6_f64, 2e6_f64), (5e6_f64, 3e6_f64), (3e6_f64, 4e6_f64)];
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    for (fx, fy) in pts {
+        let rx = fx * c - fy * s;
+        let ry = fx * s + fy * c;
+        min_x = min_x.min(rx.floor() as i64);
+        min_y = min_y.min(ry.floor() as i64);
+        max_x = max_x.max(rx.ceil() as i64);
+        max_y = max_y.max(ry.ceil() as i64);
+    }
+    assert_eq!(
+        tri.rotated_bbox(pos, 30_000),
+        Rect::new(
+            Point::nm(pos.x.0 + min_x, pos.y.0 + min_y),
+            Point::nm(pos.x.0 + max_x, pos.y.0 + max_y),
+        )
+    );
+
+    // Bounding radius: farthest vertex is (5, 3) -> sqrt(25 + 9) = sqrt(34) mm.
+    let expected_r = (34.0_f64).sqrt() * 1_000_000.0;
+    assert!((tri.bounding_radius_nm() - expected_r).abs() < 1e-6);
+}
+
+#[test]
+fn drill_shape_via_protection_pad_transforms_and_zone_spokes() {
+    // ViaProtection::is_filled_and_capped
+    assert!(
+        !ViaProtection {
+            filled: true,
+            capped: false,
+            ..ViaProtection::default()
+        }
+        .is_filled_and_capped()
+    );
+    assert!(
+        !ViaProtection {
+            filled: false,
+            capped: true,
+            ..ViaProtection::default()
+        }
+        .is_filled_and_capped()
+    );
+    assert!(
+        ViaProtection {
+            filled: true,
+            capped: true,
+            ..ViaProtection::default()
+        }
+        .is_filled_and_capped()
+    );
+
+    // DrillShape helpers + Display
+    let dc = DrillShape::Circle(Nm::from_mm(2.0));
+    let do_ok = DrillShape::Oval {
+        width: Nm::from_mm(4.0),
+        height: Nm::from_mm(2.0),
+    };
+    let do_zero_h = DrillShape::Oval {
+        width: Nm::from_mm(2.0),
+        height: Nm::ZERO,
+    };
+    assert!(dc.is_positive());
+    assert!(do_ok.is_positive());
+    assert!(!do_zero_h.is_positive());
+    assert!(!dc.is_oval());
+    assert!(do_ok.is_oval());
+    assert_eq!(dc.max_extent(), Nm::from_mm(2.0));
+    assert_eq!(do_ok.max_extent(), Nm::from_mm(4.0));
+    assert_eq!(dc.min_extent(), Nm::from_mm(2.0));
+    assert_eq!(do_ok.min_extent(), Nm::from_mm(2.0));
+    assert_eq!(dc.bounding_radius_nm(), 1_000_000.0);
+    assert_eq!(do_ok.bounding_radius_nm(), 2_000_000.0);
+    assert_eq!(format!("{dc}"), format!("{}", Nm::from_mm(2.0)));
+    assert_eq!(
+        format!("{do_ok}"),
+        format!("oval({} x {})", Nm::from_mm(4.0), Nm::from_mm(2.0))
+    );
+
+    // Pad::copper_enclosed_by_drill
+    let base_pad = Pad {
+        id: PadId(1),
+        name: "P1".into(),
+        identity: None,
+        property: PadProperty::None,
+        mask_layers: PadMaskSides::default(),
+        position: Point::mm(10.0, 20.0),
+        copper_offset: Point::ORIGIN,
+        shape: PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        rotation_mdeg: 0,
+        layers: LayerSet::All,
+        net: None,
+        drill: Some(DrillShape::Circle(Nm::from_mm(1.0))),
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    };
+    assert!(base_pad.copper_enclosed_by_drill());
+    assert!(base_pad.world_polygons().is_none());
+
+    let mut larger_circle = base_pad.clone();
+    larger_circle.shape = PadShape::Circle {
+        diameter: Nm::from_mm(2.0),
+    };
+    assert!(!larger_circle.copper_enclosed_by_drill());
+
+    let mut oval_mismatch = base_pad.clone();
+    oval_mismatch.drill = Some(DrillShape::Oval {
+        width: Nm::from_mm(2.0),
+        height: Nm::from_mm(1.0),
+    });
+    oval_mismatch.shape = PadShape::Oval {
+        width: Nm::from_mm(2.0),
+        height: Nm::from_mm(2.0),
+    };
+    assert!(!oval_mismatch.copper_enclosed_by_drill());
+
+    // Pad::transform_local_point & Pad::world_polygons at 0, 90, 180, 270, 30 deg
+    let poly_local = Polygon::new(vec![
+        Point::mm(3.0, 2.0),
+        Point::mm(5.0, 2.0),
+        Point::mm(4.0, 6.0),
+    ]);
+    let mut poly_pad = base_pad.clone();
+    poly_pad.shape = PadShape::Polygons(vec![poly_local]);
+
+    // 0 deg
+    assert_eq!(
+        poly_pad.transform_local_point(Point::mm(3.0, 2.0)),
+        Point::mm(13.0, 22.0)
+    );
+    assert_eq!(
+        poly_pad.world_polygons().unwrap()[0].vertices[0],
+        Point::mm(13.0, 22.0)
+    );
+
+    // 90 deg: (3, 2) -> (-2, 3) + (10, 20) = (8, 23)
+    poly_pad.rotation_mdeg = 90_000;
+    assert_eq!(
+        poly_pad.transform_local_point(Point::mm(3.0, 2.0)),
+        Point::mm(8.0, 23.0)
+    );
+    assert_eq!(
+        poly_pad.world_polygons().unwrap()[0].vertices[0],
+        Point::mm(8.0, 23.0)
+    );
+
+    // 180 deg: (3, 2) -> (-3, -2) + (10, 20) = (7, 18)
+    poly_pad.rotation_mdeg = 180_000;
+    assert_eq!(
+        poly_pad.transform_local_point(Point::mm(3.0, 2.0)),
+        Point::mm(7.0, 18.0)
+    );
+    assert_eq!(
+        poly_pad.world_polygons().unwrap()[0].vertices[0],
+        Point::mm(7.0, 18.0)
+    );
+
+    // 270 deg: (3, 2) -> (2, -3) + (10, 20) = (12, 17)
+    poly_pad.rotation_mdeg = 270_000;
+    assert_eq!(
+        poly_pad.transform_local_point(Point::mm(3.0, 2.0)),
+        Point::mm(12.0, 17.0)
+    );
+    assert_eq!(
+        poly_pad.world_polygons().unwrap()[0].vertices[0],
+        Point::mm(12.0, 17.0)
+    );
+
+    // 30 deg CCW
+    poly_pad.rotation_mdeg = 30_000;
+    let rad = 30.0_f64.to_radians();
+    let (s, c) = rad.sin_cos();
+    let exp_x = 10_000_000 + (3e6 * c - 2e6 * s).round() as i64;
+    let exp_y = 20_000_000 + (3e6 * s + 2e6 * c).round() as i64;
+    let exp_pt = Point::nm(exp_x, exp_y);
+    assert_eq!(poly_pad.transform_local_point(Point::mm(3.0, 2.0)), exp_pt);
+    assert_eq!(poly_pad.world_polygons().unwrap()[0].vertices[0], exp_pt);
+
+    // ZoneOutline::effective_min_resolved_spokes
+    let mut zone = ZoneOutline::new(
+        NetId(1),
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(0.0, 0.0, 10.0, 10.0)),
+        Nm::from_mm(0.5),
+    );
+    let mut rules = DesignRules {
+        min_resolved_spokes: None,
+        ..DesignRules::default()
+    };
+    assert_eq!(zone.effective_min_resolved_spokes(&rules), 0);
+    rules.min_resolved_spokes = Some(2);
+    assert_eq!(zone.effective_min_resolved_spokes(&rules), 2);
+    zone.min_resolved_spokes = Some(3);
+    assert_eq!(zone.effective_min_resolved_spokes(&rules), 3);
+}

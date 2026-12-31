@@ -381,11 +381,9 @@ pub fn point_to_pad_distance_nm(p: Point, pad: &Pad) -> f64 {
         let mut best = f64::INFINITY;
         for poly in polys {
             let (d, _) = point_to_local_polygon_f64(lp, poly);
-            if d < best {
-                best = d;
-                if d == 0.0 {
-                    break;
-                }
+            best = best.min(d);
+            if best == 0.0 {
+                break;
             }
         }
         return best;
@@ -441,11 +439,9 @@ pub fn segment_to_pad_distance_nm(seg: Segment, pad: &Pad) -> f64 {
         let mut best = f64::INFINITY;
         for poly in polys {
             let (d, _, _) = segment_to_local_polygon_f64(la, lb, poly);
-            if d < best {
-                best = d;
-                if d == 0.0 {
-                    break;
-                }
+            best = best.min(d);
+            if best == 0.0 {
+                break;
             }
         }
         return best;
@@ -983,7 +979,7 @@ pub fn point_to_pad_drill_signed_margin_closest_nm(p: Point, pad: &Pad) -> Optio
     } else {
         // Point lies directly on the drill core axis (or center). Project outward along a normal.
         let local_edge = match core {
-            PadCore::Capsule { a, b, .. } if (a.x - b.x).abs() >= (a.y - b.y).abs() => {
+            PadCore::Capsule { a, .. } if a.x.abs() >= a.y.abs() => {
                 Vec2::new(hit.local_core.x, radius)
             }
             _ => Vec2::new(radius, hit.local_core.y),
@@ -1047,4 +1043,66 @@ pub fn via_drill_to_pad_drill_separation_nm(
         via_pos.y.0.midpoint(pad_core_world.y.0),
     );
     Some((sep, midpoint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_in_local_polygon_degenerate_and_slanted() {
+        // n < 3 must return false even if point lies on the degenerate segment.
+        let deg2 = Polygon::new(vec![Point::mm(0.0, 0.0), Point::mm(4.0, 0.0)]);
+        assert!(!point_in_local_polygon_f64(Vec2::new(2e6, 0.0), &deg2));
+        let deg1 = Polygon::new(vec![Point::mm(2.0, 0.0)]);
+        assert!(!point_in_local_polygon_f64(Vec2::new(2e6, 0.0), &deg1));
+
+        // Slanted triangle with non-zero a.x and non-axis-aligned edges:
+        // (1, 1) -> (5, 2) -> (2, 5)
+        let tri = Polygon::new(vec![
+            Point::mm(1.0, 1.0),
+            Point::mm(5.0, 2.0),
+            Point::mm(2.0, 5.0),
+        ]);
+        // Strictly inside
+        assert!(point_in_local_polygon_f64(Vec2::new(2.5e6, 2.5e6), &tri));
+        // Strictly outside to the right of slanted edge (5,2)-(2,5) (at y=3.5, x_int=3.5)
+        assert!(!point_in_local_polygon_f64(Vec2::new(3.8e6, 3.5e6), &tri));
+        // Strictly inside just left of slanted edge (at y=3.5, x_int=3.5)
+        assert!(point_in_local_polygon_f64(Vec2::new(3.2e6, 3.5e6), &tri));
+        // Strictly outside to the left of slanted edge (1,1)-(2,5) (at y=3.0, x_int=1.5)
+        assert!(!point_in_local_polygon_f64(Vec2::new(1.2e6, 3.0e6), &tri));
+        // Strictly inside just right of slanted edge (1,1)-(2,5) (at y=3.0, x_int=1.5)
+        assert!(point_in_local_polygon_f64(Vec2::new(1.8e6, 3.0e6), &tri));
+    }
+
+    #[test]
+    fn local_polygon_tie_breaking_keeps_first_edge_witness() {
+        // U-shaped / V-shaped or square polygon: point at (0, 2) outside square [0..4]x[0..4]?
+        // Better: point at (2, 2) inside a C-notch? No, point_to_local_polygon returns 0 if inside.
+        // Use a concave C-shape: outer [0,0]->[6,0]->[6,6]->[0,6]->[0,4]->[4,4]->[4,2]->[0,2].
+        // Actually simpler: two parallel facing edges of a concave polygon:
+        // (0,0)-(4,0)-(4,1)-(1,1)-(1,3)-(4,3)-(4,4)-(0,4).
+        // Point at (3, 2) is strictly outside the C-shape, equidistant (1 mm) from edge (4,1)-(1,1)
+        // at (3, 1) and edge (1,3)-(4,3) at (3, 3)!
+        let c_poly = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(4.0, 0.0),
+            Point::mm(4.0, 1.0),
+            Point::mm(1.0, 1.0),
+            Point::mm(1.0, 3.0),
+            Point::mm(4.0, 3.0),
+            Point::mm(4.0, 4.0),
+            Point::mm(0.0, 4.0),
+        ]);
+        let (d, pt) = point_to_local_polygon_f64(Vec2::new(3e6, 2e6), &c_poly);
+        assert!((d - 1e6).abs() < 1e-6);
+        // Edge 2 is (4,1)-(1,1) (y = 1), which comes before edge 4 (1,3)-(4,3) (y = 3).
+        assert!((pt.y - 1e6).abs() < 1e-6, "expected y=1e6, got {}", pt.y);
+
+        let (sd, _, spt) =
+            segment_to_local_polygon_f64(Vec2::new(2.5e6, 2e6), Vec2::new(3.5e6, 2e6), &c_poly);
+        assert!((sd - 1e6).abs() < 1e-6);
+        assert!((spt.y - 1e6).abs() < 1e-6, "expected y=1e6, got {}", spt.y);
+    }
 }
