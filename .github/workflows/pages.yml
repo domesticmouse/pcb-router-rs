@@ -15,7 +15,45 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect relevant path changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only -z "${BASE_SHA}...HEAD" > changed.lst
+          run=false
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              crates/README.md|crates/pcb-ui/*|crates/pcb-wasm/*|crates/pcb-tui/*)
+                ;;
+              crates/*|fixtures/*|Cargo.toml|Cargo.lock|.cargo/config.toml|rust-toolchain.toml|.github/workflows/pages.yml)
+                run=true
+                break
+                ;;
+            esac
+          done < changed.lst
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -42,6 +80,22 @@ jobs:
       - name: Check microbenchmarks compile
         run: cargo check --benches -p pcb-microbench
 
+  evidence:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
       - name: Generate routing evidence site
         run: cargo run --release -p pcb-bench -- -j 1 --strict --out _site
 
@@ -52,6 +106,32 @@ jobs:
           path: _site
           retention-days: 30
           if-no-files-found: error
+
+  rust-ci:
+    needs: [changes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify Rust workspace CI gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_RUST: ${{ needs.changes.outputs.run }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "::error::Path-filter job finished with result: ${CHANGES_RESULT}"
+            exit 1
+          fi
+          if [ "${RUN_RUST}" != "true" ]; then
+            echo "Rust workspace CI skipped (no relevant paths changed)."
+            exit 0
+          fi
+          if [ "${TEST_RESULT}" != "success" ]; then
+            echo "::error::Rust workspace test job finished with result: ${TEST_RESULT}"
+            exit 1
+          fi
+          echo "Rust workspace CI passed."
 
   build-web:
     if: github.event_name != 'pull_request'
@@ -84,7 +164,7 @@ jobs:
 
   assemble-pages:
     if: github.event_name != 'pull_request'
-    needs: [build, build-web]
+    needs: [test, evidence, build-web]
     runs-on: ubuntu-latest
     permissions:
       contents: read
