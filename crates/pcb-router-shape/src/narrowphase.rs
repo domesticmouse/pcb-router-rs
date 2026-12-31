@@ -644,11 +644,7 @@ pub fn check_via_static_counted(
     // 4b. Fixed netless Copper Graphics on each spanned layer (copper + Hole-to-Copper Clearance).
     let cg_cu_req = static_idx.effective_clearance_nm(Some(net), None) as f64;
     let cg_thresh = (via_radius + cg_cu_req)
-        .max(if min_hole_clr > 0.0 {
-            via_drill_radius + min_hole_clr
-        } else {
-            0.0
-        })
+        .max(via_drill_radius + min_hole_clr)
         .max(0.0);
     for li in (lo as usize)..=(hi as usize) {
         let cg_tree = &static_idx.copper_graphic_trees()[li];
@@ -776,11 +772,7 @@ pub fn check_via_static_counted(
             let req = static_idx
                 .effective_clearance_nm(Some(net), Some(lz.net))
                 .max(lz.clearance.map_or(0, |c| c.0)) as f64;
-            let threshold = (req + via_radius).max(if min_hole_clr > 0.0 {
-                min_hole_clr + via_drill_radius
-            } else {
-                0.0
-            });
+            let threshold = (req + via_radius).max(min_hole_clr + via_drill_radius);
             if let Some(cp) =
                 point_to_indexed_filled_polygon_closest_within_nm(pos, &lz.poly, threshold)
                 && (cp.distance_nm - via_radius < req
@@ -3140,5 +3132,961 @@ mod tests {
             "ShapeRouter output around copper graphics must be DRC clean: {:?}",
             drc.violations
         );
+    }
+
+    fn regular_polygon(center: Point, radius_nm: i64, sides: usize) -> Polygon {
+        let mut verts = Vec::with_capacity(sides);
+        for i in 0..sides {
+            let angle = std::f64::consts::TAU * (i as f64) / (sides as f64);
+            let x = center.x.0 + (radius_nm as f64 * angle.cos()).round() as i64;
+            let y = center.y.0 + (radius_nm as f64 * angle.sin()).round() as i64;
+            verts.push(Point::nm(x, y));
+        }
+        Polygon::new(verts)
+    }
+
+    #[test]
+    fn narrowphase_npth_oval_slot_board_margin_boundaries_and_counters() {
+        let mut bb =
+            Board::builder("npth_slot", Rect::from_mm(0.0, 0.0, 30.0, 30.0)).rules(DesignRules {
+                clearance: Nm::from_um(150),
+                trace_width: Nm::from_um(200),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                edge_clearance: Nm::from_um(500),
+                ..DesignRules::default()
+            });
+        let n1 = bb.add_net("N1");
+        let mut board = bb.build();
+        // Horizontal NPTH oval slot centered at (15mm, 15mm): width=4mm (x=13..17mm), height=1mm (y=14.5..15.5mm).
+        board.pads.push(pcb_core::Pad {
+            id: pcb_core::PadId(0),
+            name: "SLOT".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
+            position: Point::mm(15.0, 15.0),
+            copper_offset: Point::ORIGIN,
+            shape: pcb_core::PadShape::Oval {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(1.0),
+            },
+            rotation_mdeg: 0,
+            layers: LayerSet::Some(Vec::new()),
+            net: None,
+            drill: Some(pcb_core::DrillShape::Oval {
+                width: Nm::from_mm(4.0),
+                height: Nm::from_mm(1.0),
+            }),
+            zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        });
+        assert!(board.pads[0].is_npth_oval_slot());
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+
+        // Segment: half_w=100k, edge_clr=500k -> edge_req = 600k from slot edge (y=15.5mm -> y=16.1mm).
+        let mut c_hit = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(
+                    Point::nm(14_000_000, 16_099_000),
+                    Point::nm(16_000_000, 16_099_000)
+                ),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c_hit,
+            ),
+            Err(StaticBlocker::BoardEdge)
+        );
+        assert_eq!(c_hit.dist_calls, 1);
+
+        let mut c_eq = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(
+                    Point::nm(14_000_000, 16_100_000),
+                    Point::nm(16_000_000, 16_100_000)
+                ),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c_eq,
+            ),
+            Ok(())
+        );
+        assert!(c_eq.dist_calls >= 1);
+
+        let mut c_far = NarrowphaseCounters::default();
+        assert_eq!(
+            check_segment_static_counted(
+                &idx,
+                Segment::new(
+                    Point::nm(14_000_000, 16_150_000),
+                    Point::nm(16_000_000, 16_150_000)
+                ),
+                Nm::from_um(200),
+                0,
+                n1,
+                &mut c_far,
+            ),
+            Ok(())
+        );
+
+        // Via: via_r=300k, edge_clr=500k -> edge_req = 800k from slot edge (y=15.5mm -> y=16.3mm).
+        let mut vc_hit = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::nm(15_000_000, 16_299_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+                &mut vc_hit,
+            ),
+            Err(StaticBlocker::BoardEdge)
+        );
+        assert_eq!(vc_hit.dist_calls, 1);
+
+        let mut vc_eq = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::nm(15_000_000, 16_300_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+                &mut vc_eq,
+            ),
+            Ok(())
+        );
+        assert!(vc_eq.dist_calls >= 1);
+
+        let mut vc_far = NarrowphaseCounters::default();
+        assert_eq!(
+            check_via_static_counted(
+                &idx,
+                Point::nm(15_000_000, 16_350_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+                &mut vc_far,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn narrowphase_copper_graphics_exact_boundaries_counters_and_indexed_poly() {
+        // 1. Segment copper graphic: exact clearance boundary & counters.
+        {
+            let mut bb =
+                Board::builder("cg_seg", Rect::from_mm(0.0, 0.0, 30.0, 30.0)).rules(DesignRules {
+                    clearance: Nm::from_um(200),
+                    trace_width: Nm::from_um(200),
+                    via_diameter: Nm::from_um(600),
+                    via_drill: Nm::from_um(300),
+                    edge_clearance: Nm::from_um(250),
+                    ..DesignRules::default()
+                });
+            let n1 = bb.add_net("N1");
+            let mut board = bb.build();
+            board.copper_graphics.push(pcb_core::CopperGraphic {
+                layer: LayerId::TOP,
+                shape: pcb_core::CopperGraphicShape::Segment {
+                    start: Point::mm(10.0, 10.0),
+                    end: Point::mm(16.0, 10.0),
+                    width: Nm::from_um(400),
+                },
+            });
+            let idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+
+            // Segment: cg_hw=200k, half_w=100k, clr=200k -> req center dist = 500k.
+            let mut c_hit = NarrowphaseCounters::default();
+            assert_eq!(
+                check_segment_static_counted(
+                    &idx,
+                    Segment::new(
+                        Point::nm(11_000_000, 10_499_000),
+                        Point::nm(15_000_000, 10_499_000)
+                    ),
+                    Nm::from_um(200),
+                    0,
+                    n1,
+                    &mut c_hit,
+                ),
+                Err(StaticBlocker::CopperGraphic(0))
+            );
+            assert_eq!(c_hit.aabb_queries, 1);
+            assert_eq!(c_hit.dist_calls, 1);
+
+            let mut c_eq = NarrowphaseCounters::default();
+            assert_eq!(
+                check_segment_static_counted(
+                    &idx,
+                    Segment::new(
+                        Point::nm(11_000_000, 10_500_000),
+                        Point::nm(15_000_000, 10_500_000)
+                    ),
+                    Nm::from_um(200),
+                    0,
+                    n1,
+                    &mut c_eq,
+                ),
+                Ok(())
+            );
+            assert_eq!(c_eq.aabb_queries, 1);
+            assert_eq!(c_eq.dist_calls, 1);
+
+            // Via: cg_hw=200k, via_r=300k, clr=200k -> req center dist = 700k.
+            let mut vc_hit = NarrowphaseCounters::default();
+            assert_eq!(
+                check_via_static_counted(
+                    &idx,
+                    Point::nm(13_000_000, 10_699_000),
+                    Nm::from_um(600),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                    &mut vc_hit,
+                ),
+                Err(StaticBlocker::CopperGraphic(0))
+            );
+            assert_eq!(vc_hit.aabb_queries, 1);
+            assert_eq!(vc_hit.dist_calls, 1);
+
+            let mut vc_eq = NarrowphaseCounters::default();
+            assert_eq!(
+                check_via_static_counted(
+                    &idx,
+                    Point::nm(13_000_000, 10_700_000),
+                    Nm::from_um(600),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                    &mut vc_eq,
+                ),
+                Ok(())
+            );
+            assert_eq!(vc_eq.aabb_queries, 1);
+            assert_eq!(vc_eq.dist_calls, 1);
+        }
+
+        // 2. Indexed (40-vertex) Polygon copper graphic: exact boundary + zero-width/zero-dia threshold tests.
+        {
+            let mut bb =
+                Board::builder("cg_poly", Rect::from_mm(0.0, 0.0, 30.0, 30.0)).rules(DesignRules {
+                    clearance: Nm::from_um(200),
+                    trace_width: Nm::from_um(200),
+                    via_diameter: Nm::from_um(600),
+                    via_drill: Nm::from_um(300),
+                    edge_clearance: Nm::from_um(250),
+                    min_hole_clearance: Some(Nm::from_um(500)),
+                    ..DesignRules::default()
+                });
+            let n1 = bb.add_net("N1");
+            let mut board = bb.build();
+            // 80-vertex regular polygon centered at (15mm, 15mm), radius 2mm -> vertex at (17mm, 15mm).
+            let poly = regular_polygon(Point::mm(15.0, 15.0), 2_000_000, 80);
+            board.copper_graphics.push(pcb_core::CopperGraphic {
+                layer: LayerId::TOP,
+                shape: pcb_core::CopperGraphicShape::Polygon(poly),
+            });
+            let idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            assert!(
+                idx.copper_graphic_polys()[0]
+                    .as_ref()
+                    .is_some_and(|ip| ip.is_indexed()),
+                "80-vertex polygon must be indexed"
+            );
+
+            // Segment at x = 17mm + d (vertical segment centered at y=15mm).
+            // half_w=100k, clr=200k -> req dist = 300k (x = 17.3mm).
+            assert_eq!(
+                check_segment_static(
+                    &idx,
+                    Segment::new(
+                        Point::nm(17_299_000, 14_900_000),
+                        Point::nm(17_299_000, 15_100_000)
+                    ),
+                    Nm::from_um(200),
+                    0,
+                    n1,
+                ),
+                Err(StaticBlocker::CopperGraphic(0))
+            );
+            assert_eq!(
+                check_segment_static(
+                    &idx,
+                    Segment::new(
+                        Point::nm(17_300_000, 14_900_000),
+                        Point::nm(17_300_000, 15_100_000)
+                    ),
+                    Nm::from_um(200),
+                    0,
+                    n1,
+                ),
+                Ok(())
+            );
+            // Zero-width segment at d=100k (< 200k): kills poly_thresh `+` -> `*` (0 * 200k = 0).
+            assert_eq!(
+                check_segment_static(
+                    &idx,
+                    Segment::new(
+                        Point::nm(17_100_000, 14_900_000),
+                        Point::nm(17_100_000, 15_100_000)
+                    ),
+                    Nm::ZERO,
+                    0,
+                    n1,
+                ),
+                Err(StaticBlocker::CopperGraphic(0))
+            );
+
+            // Via hole_clr boundary: via=(600k, 400k) -> cu_req=500k, hole_req=700k (x=17.7mm).
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(17_699_000, 15_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::CopperGraphic(0))
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(17_700_000, 15_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+            // Zero-dia, zero-drill via at d=400k (< 500k): kills cg_thresh `via_drill_radius + min_hole_clr` `+` -> `*`.
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(17_400_000, 15_000_000),
+                    Nm::ZERO,
+                    Nm::ZERO,
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::CopperGraphic(0))
+            );
+
+            // min_hole_clr == 0 tests: zero-dia via kills `via_radius + cg_cu_req` `+` -> `*`,
+            // and drill > diameter kills line 680 `min_hole_clr > 0.0` `>` -> `>=`.
+            // Add a wide-clearance dummy net so `q_clr` reaches the polygon even with via_r=0.
+            board.rules.min_hole_clearance = None;
+            board.nets.push(pcb_core::Net {
+                id: NetId(99),
+                name: "WIDE".into(),
+                trace_width: None,
+                min_trace_width: None,
+                clearance: Some(Nm::from_um(600)),
+                via_diameter: None,
+                via_drill: None,
+            });
+            let idx0 = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx0,
+                    Point::nm(17_100_000, 15_000_000),
+                    Nm::ZERO,
+                    Nm::ZERO,
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::CopperGraphic(0))
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx0,
+                    Point::nm(17_250_000, 15_000_000),
+                    Nm::ZERO,
+                    Nm::from_um(800),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn narrowphase_hole_clearance_and_h2h_across_pads_locked_prims_and_zones() {
+        let make_board = |min_hole_clr: Option<i64>, min_h2h: Option<i64>| {
+            let mut bb =
+                Board::builder("np_hole", Rect::from_mm(0.0, 0.0, 30.0, 30.0)).rules(DesignRules {
+                    clearance: Nm::from_um(150),
+                    trace_width: Nm::from_um(200),
+                    via_diameter: Nm::from_um(600),
+                    via_drill: Nm::from_um(300),
+                    edge_clearance: Nm::from_um(250),
+                    min_hole_clearance: min_hole_clr.map(Nm),
+                    min_hole_to_hole: min_h2h.map(Nm),
+                    ..DesignRules::default()
+                });
+            let n1 = bb.add_net("N1");
+            let n2 = bb.add_net("N2");
+            let mut board = bb.build();
+            // Dummy high-clearance net ensures `q_clr` broadphase visits targets even when via_r == 0.
+            board.nets.push(pcb_core::Net {
+                id: NetId(99),
+                name: "WIDE".into(),
+                trace_width: None,
+                min_trace_width: None,
+                clearance: Some(Nm::from_um(600)),
+                via_diameter: None,
+                via_drill: None,
+            });
+            (board, n1, n2)
+        };
+
+        // 1. Segment vs foreign LockedVia hole_violated (line 427).
+        {
+            let (board, n1, n2) = make_board(Some(500_000), None);
+            let mut seed = RouteSeed::default();
+            seed.locked_vias.push(Via {
+                net: n2,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(400),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            });
+            let idx = StaticIndex::build(&board, &seed).unwrap();
+            assert_eq!(
+                check_segment_static(
+                    &idx,
+                    Segment::new(
+                        Point::nm(8_000_000, 10_799_000),
+                        Point::nm(12_000_000, 10_799_000)
+                    ),
+                    Nm::from_um(200),
+                    0,
+                    n1,
+                ),
+                Err(StaticBlocker::LockedVia(0))
+            );
+            assert_eq!(
+                check_segment_static(
+                    &idx,
+                    Segment::new(
+                        Point::nm(8_000_000, 10_800_000),
+                        Point::nm(12_000_000, 10_800_000)
+                    ),
+                    Nm::from_um(200),
+                    0,
+                    n1,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_segment_static(
+                    &idx,
+                    Segment::new(
+                        Point::nm(8_000_000, 10_850_000),
+                        Point::nm(12_000_000, 10_850_000)
+                    ),
+                    Nm::from_um(200),
+                    0,
+                    n1,
+                ),
+                Ok(())
+            );
+        }
+        {
+            let (board, n1, n2) = make_board(None, None);
+            let mut seed = RouteSeed::default();
+            seed.locked_vias.push(Via {
+                net: n2,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::ZERO,
+                drill: Nm::from_um(800),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            });
+            let idx = StaticIndex::build(&board, &seed).unwrap();
+            assert_eq!(
+                check_segment_static(
+                    &idx,
+                    Segment::new(
+                        Point::nm(8_000_000, 10_300_000),
+                        Point::nm(12_000_000, 10_300_000)
+                    ),
+                    Nm::from_um(200),
+                    0,
+                    n1,
+                ),
+                Ok(())
+            );
+        }
+
+        // 2. Via vs foreign SMD pad hole_clr (line 624).
+        {
+            let (mut board, n1, n2) = make_board(Some(500_000), None);
+            board.pads.push(pcb_core::Pad {
+                id: pcb_core::PadId(0),
+                name: "P0".into(),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
+                position: Point::mm(10.0, 10.0),
+                copper_offset: Point::ORIGIN,
+                shape: pcb_core::PadShape::Circle {
+                    diameter: Nm::from_mm(1.0),
+                },
+                rotation_mdeg: 0,
+                layers: LayerSet::Single(LayerId::TOP),
+                net: Some(n2),
+                drill: None,
+                zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            });
+            let idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            // pad_r=500k, via_r=300k, via_drill_r=200k, clr=150k, min_hole_clr=500k.
+            // cu center req = 950k, hole center req = 1_200k.
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(11_199_000, 10_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::Pad(0))
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(11_200_000, 10_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(11_250_000, 10_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+
+            board.rules.min_hole_clearance = None;
+            let idx0 = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx0,
+                    Point::nm(10_750_000, 10_000_000),
+                    Nm::ZERO,
+                    Nm::from_um(800),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+        }
+
+        // 3. Via vs foreign LockedTrack hole_violated (line 712).
+        {
+            let (mut board, n1, n2) = make_board(Some(500_000), None);
+            let mut seed = RouteSeed::default();
+            seed.locked_tracks.push(Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(8.0, 10.0),
+                end: Point::mm(12.0, 10.0),
+                width: Nm::from_um(200),
+            });
+            let idx = StaticIndex::build(&board, &seed).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_000_000, 10_799_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::LockedTrack(0))
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_000_000, 10_800_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_000_000, 10_850_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+
+            board.rules.min_hole_clearance = None;
+            let idx0 = StaticIndex::build(&board, &seed).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx0,
+                    Point::nm(10_000_000, 10_300_000),
+                    Nm::ZERO,
+                    Nm::from_um(800),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+        }
+
+        // 4. Via vs LockedVia h2h & both asymmetric hole_clr branches (lines 737, 745-748).
+        {
+            let (board, n1, _) = make_board(None, Some(400_000));
+            let mut seed = RouteSeed::default();
+            seed.locked_vias.push(Via {
+                net: n1,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::from_um(600),
+                drill: Nm::from_um(300),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            });
+            let idx = StaticIndex::build(&board, &seed).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_699_000, 10_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::DrillOverlapLockedVia(0))
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_700_000, 10_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+        }
+        {
+            let (mut board, n1, n2) = make_board(Some(500_000), None);
+            let mut seed_a = RouteSeed::default();
+            seed_a.locked_vias.push(Via {
+                net: n2,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::from_um(1000),
+                drill: Nm::from_um(200),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            });
+            let idx_a = StaticIndex::build(&board, &seed_a).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx_a,
+                    Point::nm(11_149_000, 10_000_000),
+                    Nm::from_um(400),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::LockedVia(0))
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx_a,
+                    Point::nm(11_150_000, 10_000_000),
+                    Nm::from_um(400),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx_a,
+                    Point::nm(11_200_000, 10_000_000),
+                    Nm::from_um(400),
+                    Nm::from_um(300),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+
+            let mut seed_b = RouteSeed::default();
+            seed_b.locked_vias.push(Via {
+                net: n2,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::from_um(400),
+                drill: Nm::from_um(300),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            });
+            let idx_b = StaticIndex::build(&board, &seed_b).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx_b,
+                    Point::nm(11_149_000, 10_000_000),
+                    Nm::from_um(1000),
+                    Nm::from_um(200),
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::LockedVia(0))
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx_b,
+                    Point::nm(11_150_000, 10_000_000),
+                    Nm::from_um(1000),
+                    Nm::from_um(200),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+
+            board.rules.min_hole_clearance = None;
+            let mut seed_0 = RouteSeed::default();
+            seed_0.locked_vias.push(Via {
+                net: n2,
+                position: Point::mm(10.0, 10.0),
+                diameter: Nm::from_um(400),
+                drill: Nm::from_um(100),
+                start_layer: LayerId::TOP,
+                end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            });
+            let idx_0 = StaticIndex::build(&board, &seed_0).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx_0,
+                    Point::nm(10_400_000, 10_000_000),
+                    Nm::ZERO,
+                    Nm::from_um(600),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+        }
+
+        // 5. Via vs foreign LockedZone hole_clr (lines 779-787).
+        {
+            let (mut board, n1, n2) = make_board(Some(500_000), None);
+            let seed = RouteSeed::default();
+            let locked_zones = vec![FilledZone {
+                net: n2,
+                layer: LayerId::TOP,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    4.0, 4.0, 10.0, 16.0,
+                )))],
+            }];
+            let idx = StaticIndex::build_with_zones(&board, &seed, &locked_zones).unwrap();
+            // Zone right edge at x=10mm. via=(600k, 400k), clr=150k, min_hole_clr=500k.
+            // cu req = 450k, hole req = 700k (x=10.7mm).
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_699_000, 10_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::LockedZone(0))
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_700_000, 10_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_750_000, 10_000_000),
+                    Nm::from_um(600),
+                    Nm::from_um(400),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+            // Zero-dia, zero-drill via at d=400k (< 500k): kills line 780 `+` -> `*`.
+            assert_eq!(
+                check_via_static(
+                    &idx,
+                    Point::nm(10_400_000, 10_000_000),
+                    Nm::ZERO,
+                    Nm::ZERO,
+                    0,
+                    1,
+                    n1,
+                ),
+                Err(StaticBlocker::LockedZone(0))
+            );
+
+            board.rules.min_hole_clearance = None;
+            let idx0 = StaticIndex::build_with_zones(&board, &seed, &locked_zones).unwrap();
+            assert_eq!(
+                check_via_static(
+                    &idx0,
+                    Point::nm(10_250_000, 10_000_000),
+                    Nm::ZERO,
+                    Nm::from_um(800),
+                    0,
+                    1,
+                    n1,
+                ),
+                Ok(())
+            );
+        }
+
+        // 6. has_same_net_tht_pad_covering_layers with non-zero copper_offset (line 863 || -> &&).
+        {
+            let (mut board, n1, _) = make_board(None, None);
+            let pad_pos = Point::mm(10.0, 10.0);
+            board.pads.push(pcb_core::Pad {
+                id: pcb_core::PadId(0),
+                name: "OFF_THT".into(),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
+                position: pad_pos,
+                copper_offset: Point::mm(0.2, 0.0),
+                shape: pcb_core::PadShape::Circle {
+                    diameter: Nm::from_mm(1.6),
+                },
+                rotation_mdeg: 0,
+                layers: LayerSet::All,
+                net: Some(n1),
+                drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
+                zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            });
+            let idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+            let copper_c = board.pads[0].copper_center();
+            assert_ne!(copper_c, pad_pos);
+            assert!(has_same_net_tht_pad_covering_layers(
+                &idx,
+                pad_pos,
+                n1,
+                &[0, 1]
+            ));
+            assert!(has_same_net_tht_pad_covering_layers(
+                &idx,
+                copper_c,
+                n1,
+                &[0, 1]
+            ));
+        }
     }
 }

@@ -1797,4 +1797,18 @@ mod tests {
         }
         assert_eq!(idx_v.max_board_clearance_nm(), 400_000);
     }
+
+    #[test]
+    fn static_index_reports_min_hole_clearance_and_min_hole_to_hole() {
+        let mut board = Board::builder("hole_rules", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).build();
+        let idx_none = StaticIndex::build(&board, &RouteSeed::default()).expect("idx_none");
+        assert_eq!(idx_none.min_hole_clearance_nm(), 0);
+        assert_eq!(idx_none.min_hole_to_hole_nm(), 0);
+
+        board.rules.min_hole_clearance = Some(Nm::from_um(500));
+        board.rules.min_hole_to_hole = Some(Nm::from_um(400));
+        let idx_set = StaticIndex::build(&board, &RouteSeed::default()).expect("idx_set");
+        assert_eq!(idx_set.min_hole_clearance_nm(), 500_000);
+        assert_eq!(idx_set.min_hole_to_hole_nm(), 400_000);
+    }
 }

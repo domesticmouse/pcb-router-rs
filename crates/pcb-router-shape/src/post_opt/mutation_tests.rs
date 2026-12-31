@@ -3426,3 +3426,39 @@ fn post_opt_linear_passes_parity_collinear_spurs_and_multi_edge_spreading() {
         assert!(!adj.contains_key(&(p2, 0)));
     }
 }
+
+#[test]
+fn compute_net_anchors_includes_both_copper_center_and_position_for_offset_pad() {
+    let mut bb =
+        Board::builder("offset_anchor", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(test_rules());
+    let n1 = bb.add_net("N1");
+    let mut board = bb.build();
+    let pad_pos = Point::mm(5.0, 5.0);
+    let offset = Point::mm(1.0, 0.0);
+    board.pads.push(pcb_core::Pad {
+        id: pcb_core::PadId(0),
+        name: "P1".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
+        position: pad_pos,
+        copper_offset: offset,
+        shape: pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(1.4),
+        },
+        rotation_mdeg: 0,
+        layers: pcb_core::LayerSet::All,
+        net: Some(n1),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    });
+    let static_idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+    let anchors = compute_net_anchors(&static_idx, n1, Nm::from_um(200), &[], &[], &[]);
+    let copper_center = board.pads[0].copper_center();
+    assert_ne!(copper_center, pad_pos);
+    assert!(anchors.contains(&(copper_center, 0)));
+    assert!(anchors.contains(&(pad_pos, 0)));
+}
