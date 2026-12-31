@@ -111,9 +111,8 @@ pub fn point_to_board_margin_nm(p: Point, board: &Board) -> f64 {
     for pad in &board.pads {
         if pad.is_npth_oval_slot()
             && let Some(signed) = point_to_pad_drill_signed_margin_nm(p, pad)
-            && signed < margin
         {
-            margin = signed;
+            margin = margin.min(signed);
         }
     }
     margin
@@ -187,13 +186,12 @@ pub fn segment_to_board_margin_nm(seg: Segment, board: &Board) -> f64 {
             }
         }
     }
-    if has_npth_slots && margin > 0.0 {
+    if has_npth_slots {
         for pad in &board.pads {
             if pad.is_npth_oval_slot()
                 && let Some(d) = segment_to_pad_drill_distance_nm(seg, pad)
-                && d < margin
             {
-                margin = d;
+                margin = margin.min(d);
             }
         }
     }
@@ -225,7 +223,7 @@ pub fn segment_to_board_margin_closest_nm(seg: Segment, board: &Board) -> Signed
             }
         }
     }
-    if has_npth_slots && best.margin_nm > 0.0 {
+    if has_npth_slots {
         for pad in &board.pads {
             if pad.is_npth_oval_slot()
                 && let Some(cp) = segment_to_pad_drill_closest_nm(seg, pad)
@@ -334,10 +332,8 @@ pub fn polygon_to_board_margin_nm(poly: &Polygon, board: &Board) -> f64 {
                 if !expand_rect_by_nm(pe.bbox(), margin).intersects(slot_bb) {
                     continue;
                 }
-                if let Some(d) = segment_to_pad_drill_distance_nm(pe, pad)
-                    && d < margin
-                {
-                    margin = d;
+                if let Some(d) = segment_to_pad_drill_distance_nm(pe, pad) {
+                    margin = margin.min(d);
                     if margin == 0.0 {
                         return 0.0;
                     }
@@ -582,7 +578,7 @@ pub fn segment_to_indexed_board_margin_closest_nm(
             ControlFlow::Continue(())
         });
     }
-    if has_npth_slots && best.margin_nm > 0.0 {
+    if has_npth_slots {
         for pad in &board.pads {
             if pad.is_npth_oval_slot()
                 && let Some(cp) = segment_to_pad_drill_closest_nm(seg, pad)
@@ -739,12 +735,7 @@ fn indexed_to_board_margin_closest_within_impl<P: IndexedPolygonLike>(
             Some(oi) => oi.contains_point(v0),
             None => board.outline.contains_point(v0),
         };
-        let in_cutout = cutouts_indexed.iter().any(|ci| ci.contains_point(v0))
-            || (has_npth_slots
-                && board.pads.iter().any(|pad| {
-                    pad.is_npth_oval_slot()
-                        && point_to_pad_drill_signed_margin_nm(v0, pad).is_some_and(|m| m <= 0.0)
-                }));
+        let in_cutout = cutouts_indexed.iter().any(|ci| ci.contains_point(v0));
         if !in_outline || in_cutout {
             all_seeds_inside_substrate = false;
             break;
@@ -891,7 +882,6 @@ fn indexed_to_board_margin_closest_within_impl<P: IndexedPolygonLike>(
                 continue;
             };
             if !poly_exp.intersects(slot_bb) {
-                bpoly_idx += 1;
                 continue;
             }
             let slot_exp = expand_rect_by_nm(slot_bb, search_dist);

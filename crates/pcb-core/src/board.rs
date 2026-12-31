@@ -339,7 +339,7 @@ impl Board {
                     if !other_areas.is_empty() {
                         other_areas.sort_by(f64::total_cmp);
                         let median_signal = other_areas[other_areas.len() / 2];
-                        if median_signal > 0.0 && area >= median_signal * 3.0 {
+                        if area >= median_signal * 3.0 {
                             is_ep = true;
                         }
                     }
@@ -348,7 +348,7 @@ impl Board {
                 if !((is_ep && area >= 2.0) || area > 6.0) {
                     continue;
                 }
-                if avg_area > 0.0 && area < avg_area * 2.0 {
+                if area < avg_area * 2.0 {
                     continue;
                 }
 
