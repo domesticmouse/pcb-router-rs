@@ -2001,4 +2001,224 @@ fn stitch_phase_c_places_via_into_pre_union_isolated_thermal_island() {
         pour_after.isolated_thermal_islands.is_empty(),
         "isolated thermal island must be resolved after Phase C stitching"
     );
+
+    // Direct tests for `stitch_isolated_thermal_islands` guards & `run_phase_c_single_pad_island_stitch`:
+    let ctx = PourContext::new(&board).expect("ctx");
+
+    // 1. 1-layer board -> Ok(0).
+    let mut b1 = Board::builder("one_layer_iso", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(1);
+    let g1 = b1.add_net("GND");
+    let board1 = b1.build();
+    let ctx1 = PourContext::new(&board1).expect("ctx1");
+    let mut v1 = Vec::new();
+    assert_eq!(
+        stitch_isolated_thermal_islands(&board1, g1, &pour, &ctx1, &tracks, &mut v1, &cfg)
+            .expect("1-layer"),
+        0
+    );
+
+    // 2. Foreign net has no isolated thermal islands -> Ok(0).
+    let mut vf = Vec::new();
+    assert_eq!(
+        stitch_isolated_thermal_islands(&board, sig, &pour, &ctx, &tracks, &mut vf, &cfg)
+            .expect("foreign net"),
+        0
+    );
+
+    // 3. Only 1 island on net (islands.len() < 2) -> Ok(0).
+    let mut pour_single = pour.clone();
+    pour_single.zones.retain(|z| z.layer == LayerId::TOP);
+    let mut vs = Vec::new();
+    assert_eq!(
+        stitch_isolated_thermal_islands(&board, gnd, &pour_single, &ctx, &tracks, &mut vs, &cfg)
+            .expect("single island"),
+        0
+    );
+
+    // 4. With distractors (foreign via inside island, non-spanning blind via inside island,
+    //    distant same-net via outside island), `stitch_isolated_thermal_islands` MUST still place 1 via!
+    let mut v_distract = vec![
+        Via::standard(
+            sig,
+            Point::mm(11.5, 10.0),
+            board.rules.via_diameter,
+            board.rules.via_drill,
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        ),
+        Via::standard(
+            gnd,
+            Point::mm(14.5, 10.0),
+            board.rules.via_diameter,
+            board.rules.via_drill,
+            LayerId::BOTTOM,
+            LayerId::BOTTOM, // does NOT span TOP!
+        ),
+        Via::standard(
+            gnd,
+            Point::mm(3.0, 3.0),
+            board.rules.via_diameter,
+            board.rules.via_drill,
+            LayerId::TOP,
+            LayerId::BOTTOM, // outside isolated island bbox
+        ),
+    ];
+    let placed =
+        stitch_isolated_thermal_islands(&board, gnd, &pour, &ctx, &tracks, &mut v_distract, &cfg)
+            .expect("phase c with distractors");
+    assert_eq!(
+        placed, 1,
+        "distractor vias must not suppress Phase C stitch"
+    );
+
+    // 5. Re-running with the newly placed via touching the isolated island must skip it -> Ok(0).
+    let placed_again =
+        stitch_isolated_thermal_islands(&board, gnd, &pour, &ctx, &tracks, &mut v_distract, &cfg)
+            .expect("phase c already stitched");
+    assert_eq!(placed_again, 0, "already-stitched island must be skipped");
+
+    // 6. When the ONLY live island is on the SAME layer (`other.layer == layer_iso`),
+    //    Phase C must NOT stitch (cannot stitch a layer to itself).
+    let mut pour_same_layer_only = pour.clone();
+    pour_same_layer_only
+        .zones
+        .retain(|z| z.layer == LayerId::TOP);
+    // Add a second TOP polygon (the outer live ring is already one, plus the inner isolated island = 2 polygons on TOP).
+    assert!(
+        pour_same_layer_only.zones[0].polygons.len() >= 2,
+        "TOP zone should have >= 2 polygons"
+    );
+    let mut v_same = Vec::new();
+    let placed_same = stitch_isolated_thermal_islands(
+        &board,
+        gnd,
+        &pour_same_layer_only,
+        &ctx,
+        &tracks,
+        &mut v_same,
+        &cfg,
+    )
+    .expect("same-layer only");
+    assert_eq!(placed_same, 0, "must not stitch against same-layer island");
+
+    // 7. 3-layer board with EXACTLY 2 net islands (1 isolated TOP island + 1 live BOTTOM island):
+    //    kills `board.layers.len() < 2` -> `>` and `islands.len() < 2` -> `==`/`<=`.
+    let mut b3 = Board::builder("three_layer_iso", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(3);
+    let g3 = b3.add_net("GND");
+    b3.add_tht_pad(
+        "G_MAIN3",
+        Point::mm(4.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(g3),
+    );
+    let p_iso3 = b3.add_tht_pad(
+        "G_ISO3",
+        Point::mm(13.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(g3),
+    );
+    let board3 = b3.build();
+    let ctx3 = PourContext::new(&board3).expect("ctx3");
+    let iso_poly = rect_poly(10.5, 7.5, 15.5, 12.5);
+    let bot_poly = rect_poly(1.0, 1.0, 19.0, 19.0);
+    let pour_exact_two = PourResult {
+        zones: vec![
+            filled_zone(g3, LayerId(0), vec![iso_poly.clone()]),
+            filled_zone(g3, LayerId(2), vec![bot_poly]),
+        ],
+        dead_copper: Vec::new(),
+        starved_thermals: Vec::new(),
+        isolated_thermal_islands: vec![crate::IsolatedThermalIsland {
+            net: g3,
+            layer: LayerId(0),
+            pad: p_iso3,
+            polygon: iso_poly,
+        }],
+    };
+    let mut v3 = Vec::new();
+    let placed3 =
+        stitch_isolated_thermal_islands(&board3, g3, &pour_exact_two, &ctx3, &[], &mut v3, &cfg)
+            .expect("3-layer exact 2 islands");
+    assert_eq!(
+        placed3, 1,
+        "3-layer board with exactly 2 islands must place 1 via"
+    );
+}
+
+#[test]
+fn legal_via_region_handles_net_via_diameter_and_copper_graphics() {
+    let mut b = Board::builder("lvr_net_cg", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+    let gnd = b.add_net("GND");
+    let big = b.add_net("BIG");
+    let mut board = b.build();
+    board.rules.edge_clearance = Nm::from_um(500);
+    board.rules.via_diameter = Nm::from_um(600); // board via_r = 300um -> edge margin = 800um
+    board.rules.via_drill = Nm::from_um(300);
+    // Net `big` has a much larger via diameter (2.0mm -> via_r = 1.0mm -> edge margin = 1.5mm).
+    let big_net = board.nets.iter_mut().find(|n| n.id == big).unwrap();
+    big_net.via_diameter = Some(Nm::from_mm(2.0));
+    big_net.via_drill = Some(Nm::from_um(500));
+
+    // Copper graphic polygon blocking [8..12, 8..12].
+    board.copper_graphics.push(pcb_core::CopperGraphic {
+        layer: LayerId::TOP,
+        shape: pcb_core::CopperGraphicShape::Polygon(Polygon::from_rect(Rect::from_mm(
+            8.0, 8.0, 12.0, 12.0,
+        ))),
+    });
+
+    let ctx = PourContext::new(&board).expect("ctx");
+    let dyn_idx = DynamicCopperIndex::new(&board, &[], &[]);
+
+    // Edge strip [0.9..1.2, 5..15]: legal for default GND (edge_margin=0.8mm),
+    // illegal for BIG (edge_margin=1.5mm).
+    let edge_strip = vec![filled_polygon_to_int_shape(&rect_poly(0.9, 5.0, 1.2, 15.0)).unwrap()];
+    let reg_gnd = legal_via_region_for_area(
+        &board,
+        gnd,
+        &edge_strip,
+        &ctx.via_substrate,
+        &ctx.legality,
+        &dyn_idx,
+        &[],
+        &[],
+    )
+    .expect("gnd edge");
+    assert!(!reg_gnd.is_empty(), "default via should fit at x=0.9..1.2");
+
+    let reg_big = legal_via_region_for_area(
+        &board,
+        big,
+        &edge_strip,
+        &ctx.via_substrate,
+        &ctx.legality,
+        &dyn_idx,
+        &[],
+        &[],
+    )
+    .expect("big edge");
+    assert!(
+        reg_big.is_empty(),
+        "net-specific larger via must recompute edge substrate and reject x=0.9..1.2"
+    );
+
+    // Candidate area right inside the copper graphic polygon [9..11, 9..11] must be completely carved out.
+    let cg_area = vec![filled_polygon_to_int_shape(&rect_poly(9.0, 9.0, 11.0, 11.0)).unwrap()];
+    let reg_cg = legal_via_region_for_area(
+        &board,
+        gnd,
+        &cg_area,
+        &ctx.via_substrate,
+        &ctx.legality,
+        &dyn_idx,
+        &[],
+        &[],
+    )
+    .expect("cg area");
+    assert!(
+        reg_cg.is_empty(),
+        "copper graphic polygon must be subtracted from legal via region"
+    );
 }

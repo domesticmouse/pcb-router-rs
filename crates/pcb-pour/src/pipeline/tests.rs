@@ -2205,3 +2205,1134 @@ fn recover_starved_thermal_tie_stubs_emits_legal_stubs_for_rect_and_large_circle
         drc.violations
     );
 }
+
+#[test]
+fn recover_starved_thermal_tie_stubs_filters_angles_shapes_widths_and_foreign_pour() {
+    // 1. Power-layer gating, resolved_spokes bounds (0 vs required), existing same-net vs foreign
+    //    touching track, width neckdown fallback, rotated Rect + Polygons pad geometry, and
+    //    foreign-pour clearance boundary.
+    let mut b = Board::builder("tie_stub_edges", Rect::from_mm(0.0, 0.0, 40.0, 30.0))
+        .custom_layers(vec![
+            pcb_core::Layer::with_role(LayerId(0), "F.Cu", pcb_core::LayerRole::Signal),
+            pcb_core::Layer::with_role(LayerId(1), "In1.Cu", pcb_core::LayerRole::Power),
+        ]);
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+    let vcc = b.add_net("VCC");
+
+    // Pad 0: unrelated distractor so `find(|p| p.id == st.pad)` must scan past index 0.
+    b.add_smd_circle_pad(
+        "D0",
+        Point::mm(2.0, 2.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig),
+    );
+
+    // Pad 1: Rotated asymmetric Rect pad (30 deg) on TOP (Signal) at (10.0, 10.0).
+    let p_rot = b.add_pad(
+        "P_ROT",
+        Point::mm(10.0, 10.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.6),
+            height: Nm::from_mm(0.8),
+        },
+        30_000,
+        pcb_core::LayerSet::Single(LayerId(0)),
+        Some(gnd),
+        None,
+    );
+
+    // Pad 2: Polygon pad on TOP at (25.0, 10.0).
+    let poly_shape = PadShape::Polygons(vec![Polygon::from_rect(Rect::from_mm(
+        -0.8, -0.5, 0.8, 0.5,
+    ))]);
+    let p_poly = b.add_pad(
+        "P_POLY",
+        Point::mm(25.0, 10.0),
+        poly_shape,
+        0,
+        pcb_core::LayerSet::Single(LayerId(0)),
+        Some(gnd),
+        None,
+    );
+
+    // Pad 3: THT pad on In1.Cu (Power) at (10.0, 22.0).
+    let p_pwr = b.add_tht_pad(
+        "P_PWR",
+        Point::mm(10.0, 22.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(gnd),
+    );
+
+    // Pad 4: Circle pad on TOP at (25.0, 22.0) for angle-offset & foreign-pour clearance testing.
+    let p_ang = b.add_smd_circle_pad(
+        "P_ANG",
+        Point::mm(25.0, 22.0),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(gnd),
+    );
+
+    let mut board = b.build();
+    board.rules.trace_width = Nm::from_um(500); // target_w > floor_w
+    board.rules.min_trace_width = Some(Nm::from_um(150));
+    board.rules.clearance = Nm::from_um(200);
+
+    // Custom thermal_gap = 400um, min_thickness = 400um (overlap = 200um) on TOP GND zone.
+    let mut z_top = ZoneOutline::new(
+        gnd,
+        LayerId(0),
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 39.0, 29.0)),
+        Nm::from_um(200),
+    );
+    z_top.thermal_gap = Nm::from_um(400);
+    z_top.min_thickness = Nm::from_um(400);
+    let z_pwr = ZoneOutline::new(
+        gnd,
+        LayerId(1),
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 39.0, 29.0)),
+        Nm::from_um(200),
+    );
+    board.zones.push(z_top);
+    board.zones.push(z_pwr);
+
+    let ctx = PourContext::new(&board).expect("ctx");
+    let full_top_poly = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 39.0, 29.0)),
+        Vec::new(),
+    );
+    // Foreign VCC pour on TOP occupying x=[25.1..28.0], y=[22.8..25.0] (blocks +45° near P_ANG!).
+    let vcc_poly = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(25.1, 22.8, 28.0, 25.0)),
+        Vec::new(),
+    );
+    let pour = PourResult {
+        zones: vec![
+            pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId(0),
+                kind: Default::default(),
+                clearance: Some(Nm::from_um(200)),
+                polygons: vec![full_top_poly.clone()],
+            },
+            pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId(1),
+                kind: Default::default(),
+                clearance: Some(Nm::from_um(200)),
+                polygons: vec![full_top_poly],
+            },
+            pcb_core::FilledZone {
+                net: vcc,
+                layer: LayerId(0),
+                kind: Default::default(),
+                clearance: Some(Nm::from_um(300)),
+                polygons: vec![vcc_poly],
+            },
+        ],
+        dead_copper: Vec::new(),
+        starved_thermals: vec![
+            // resolved_spokes == 0 -> must be skipped!
+            crate::StarvedThermalPad {
+                pad: p_rot,
+                layer: LayerId(0),
+                net: gnd,
+                resolved_spokes: 0,
+                required_spokes: 2,
+            },
+            // resolved_spokes == required_spokes -> must be skipped!
+            crate::StarvedThermalPad {
+                pad: p_poly,
+                layer: LayerId(0),
+                net: gnd,
+                resolved_spokes: 2,
+                required_spokes: 2,
+            },
+            // Valid partial starved on Power layer -> skipped when allow_power_layer_tracks=false!
+            crate::StarvedThermalPad {
+                pad: p_pwr,
+                layer: LayerId(1),
+                net: gnd,
+                resolved_spokes: 1,
+                required_spokes: 2,
+            },
+        ],
+        isolated_thermal_islands: Vec::new(),
+    };
+
+    let mut tracks_skip = Vec::new();
+    let cfg_no_pwr = PourPipelineConfig {
+        allow_power_layer_tracks: false,
+        ..PourPipelineConfig::default()
+    };
+    assert_eq!(
+        recover_starved_thermal_tie_stubs(&board, &ctx, &cfg_no_pwr, &pour, &mut tracks_skip, &[]),
+        0,
+        "resolved=0, resolved==required, and disallowed power layer must emit 0 stubs"
+    );
+
+    // Now allow power layer tracks -> p_pwr gets 1 stub!
+    let cfg_pwr = PourPipelineConfig {
+        allow_power_layer_tracks: true,
+        ..PourPipelineConfig::default()
+    };
+    assert_eq!(
+        recover_starved_thermal_tie_stubs(&board, &ctx, &cfg_pwr, &pour, &mut tracks_skip, &[]),
+        1,
+        "allow_power_layer_tracks=true must emit stub on Power layer"
+    );
+
+    // Re-running with the same-net track now touching p_pwr must skip it (0 added)!
+    assert_eq!(
+        recover_starved_thermal_tie_stubs(&board, &ctx, &cfg_pwr, &pour, &mut tracks_skip, &[]),
+        0,
+        "existing same-net touching track must suppress duplicate tie stub"
+    );
+
+    // Test P_ROT, P_POLY, and P_ANG (with a foreign track touching P_ROT so `tr.net == st.net` is tested,
+    // and blocking tracks around P_ANG forcing fallback to later angles & neckdown width):
+    let mut pour_active = pour.clone();
+    pour_active.starved_thermals = vec![
+        crate::StarvedThermalPad {
+            pad: p_rot,
+            layer: LayerId(0),
+            net: gnd,
+            resolved_spokes: 1,
+            required_spokes: 2,
+        },
+        crate::StarvedThermalPad {
+            pad: p_poly,
+            layer: LayerId(0),
+            net: gnd,
+            resolved_spokes: 1,
+            required_spokes: 2,
+        },
+        crate::StarvedThermalPad {
+            pad: p_ang,
+            layer: LayerId(0),
+            net: gnd,
+            resolved_spokes: 1,
+            required_spokes: 2,
+        },
+    ];
+    // Block P_ANG's 0°..315° angles except the 7th/8th angle (or narrow gap requiring floor_w=150um)
+    // and place a foreign track near P_ROT's -X side (not blocking +X).
+    let mut tracks_act = vec![
+        // Foreign track at P_ROT's west edge (does not block +30° stub, tests `tr.net == st.net`).
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(8.0, 10.0),
+            end: Point::mm(8.5, 10.0),
+            width: Nm::from_um(200),
+        },
+        // Block P_ANG's 135°, 225°, 315° primary circle spokes (45° is blocked by vcc_poly!)
+        // and block 90°, 180°, 270° intermediate angles so ONLY 0° (+X, angle_offset 7*FRAC_PI_4 from 45°) fits!
+        // West wall at x=24.1 (blocks 135°, 180°, 225°):
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(24.1, 21.0),
+            end: Point::mm(24.1, 23.0),
+            width: Nm::from_um(250),
+        },
+        // South wall at y=21.1 (blocks 225°, 270°, 315°):
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(24.1, 21.1),
+            end: Point::mm(26.0, 21.1),
+            width: Nm::from_um(250),
+        },
+        // North wall at y=22.9 (blocks 90°, 135°):
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(24.1, 22.9),
+            end: Point::mm(25.3, 22.9),
+            width: Nm::from_um(250),
+        },
+        // Narrow channel along +X of P_ANG (y=22.0 ± 0.45mm -> gap=0.90mm;
+        // with clearance=0.2mm + track_half=0.1mm = 0.30mm each side -> available width = 0.30mm,
+        // so target_w=0.50mm fails and floor_w=0.15mm succeeds!).
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(25.8, 22.45),
+            end: Point::mm(27.0, 22.45),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(25.8, 21.55),
+            end: Point::mm(27.0, 21.55),
+            width: Nm::from_um(200),
+        },
+    ];
+    let added_act = recover_starved_thermal_tie_stubs(
+        &board,
+        &ctx,
+        &cfg_no_pwr,
+        &pour_active,
+        &mut tracks_act,
+        &[],
+    );
+    assert_eq!(
+        added_act, 3,
+        "P_ROT, P_POLY, and P_ANG must each get a tie stub"
+    );
+
+    // Verify P_ROT stub length matches pad_hx(800um) + thermal_gap(400um) + overlap(200um) = 1_400um at 30 deg.
+    let rot_tr = tracks_act
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(10.0, 10.0))
+        .expect("P_ROT stub");
+    let rot_len = rot_tr.start.distance_nm(rot_tr.end);
+    assert!(
+        (rot_len - 1_400_000.0).abs() <= 2_000.0,
+        "expected P_ROT stub length ~1.4mm, got {rot_len}"
+    );
+    // Verify P_ROT stub direction is ~30 deg (both dx > 0 and dy > 0).
+    assert!(rot_tr.end.x.0 > rot_tr.start.x.0 + 1_100_000);
+    assert!(rot_tr.end.y.0 > rot_tr.start.y.0 + 600_000);
+
+    // Verify P_POLY stub length matches 800um + 400um + 200um = 1.4mm.
+    let poly_tr = tracks_act
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(25.0, 10.0))
+        .expect("P_POLY stub");
+    let poly_len = poly_tr.start.distance_nm(poly_tr.end);
+    assert!(
+        (poly_len - 1_400_000.0).abs() <= 2_000.0,
+        "expected P_POLY stub length ~1.4mm, got {poly_len}"
+    );
+
+    // Verify P_ANG fell back to floor_w = 150um along +X (avoiding vcc_poly at 45° and blocked angles).
+    let ang_tr = tracks_act
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(25.0, 22.0))
+        .expect("P_ANG stub");
+    assert_eq!(
+        ang_tr.width,
+        Nm::from_um(150),
+        "P_ANG must neck down to floor_w=150um"
+    );
+    assert!(
+        ang_tr.end.x.0 > ang_tr.start.x.0 + 1_000_000
+            && (ang_tr.end.y.0 - ang_tr.start.y.0).abs() < 10_000,
+        "P_ANG stub must exit along +X (7*FRAC_PI_4 from 45°), got end={:?}",
+        ang_tr.end
+    );
+}
+
+#[test]
+fn route_observed_emits_events_for_stage4_tie_stubs_and_starved_recovery() {
+    // Board where a single starved thermal pad on TOP is left partially starved (1 spoke)
+    // by immutable keepouts, so Stage 4 tie-stub recovery fires inside `route_observed`
+    // and emits `PhaseStarted(StrandedRecovery)` + `NetRouted` with the new stub!
+    let mut b = Board::builder("stage4_obs", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+    let gnd = b.add_net("GND");
+    b.add_tht_pad(
+        "G1",
+        Point::mm(3.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_pad(
+        "G_STARVED",
+        Point::mm(10.0, 10.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        pcb_core::LayerSet::Single(LayerId::TOP),
+        Some(gnd),
+        None,
+    );
+    let mut board = b.build();
+    for (name, min, max) in [
+        ("block_west", Point::mm(8.0, 8.5), Point::mm(9.3, 11.5)),
+        ("block_north", Point::mm(8.5, 10.7), Point::mm(11.5, 12.0)),
+        ("block_south", Point::mm(8.5, 8.0), Point::mm(11.5, 9.3)),
+    ] {
+        board.keepouts.push(pcb_core::Keepout {
+            name: name.into(),
+            rect: Rect::new(min, max),
+            polygon: None,
+            layers: pcb_core::LayerSet::Single(LayerId::TOP),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+    }
+    let mut zo = ZoneOutline::new(
+        gnd,
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+        Nm::from_um(200),
+    );
+    zo.min_resolved_spokes = Some(2);
+    board.zones.push(zo);
+
+    struct NoOpRouter;
+    impl pcb_core::Router for NoOpRouter {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn route(&self, _board: &Board) -> Result<pcb_core::RouteOutput, RouteError> {
+            Ok(pcb_core::RouteOutput {
+                solution: pcb_core::RoutingSolution::default(),
+                stats: pcb_core::RouteStats::default(),
+                debug: Default::default(),
+            })
+        }
+    }
+    impl pcb_core::SeededRouter for NoOpRouter {
+        fn route_seeded(
+            &self,
+            _board: &Board,
+            seed: &pcb_core::RouteSeed,
+        ) -> Result<pcb_core::RouteOutput, RouteError> {
+            Ok(pcb_core::RouteOutput {
+                solution: pcb_core::RoutingSolution {
+                    tracks: seed.locked_tracks.clone(),
+                    vias: seed.locked_vias.clone(),
+                    zones: Vec::new(),
+                },
+                stats: pcb_core::RouteStats::default(),
+                debug: Default::default(),
+            })
+        }
+    }
+    struct LogObs(Vec<RouteEvent>);
+    impl RouteObserver for LogObs {
+        fn on_event(&mut self, event: RouteEvent) -> std::ops::ControlFlow<()> {
+            self.0.push(event);
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+
+    let pipe = PourPipeline::with_config(NoOpRouter, PourPipelineConfig::default());
+    let mut obs = LogObs(Vec::new());
+    let out = pipe
+        .route_observed(&board, Some(&mut obs))
+        .expect("route_observed");
+    assert!(
+        !out.solution.tracks.is_empty(),
+        "Stage 4 tie-stub recovery must emit a tie stub track"
+    );
+    assert!(
+        obs.0.iter().any(|e| matches!(
+            e,
+            RouteEvent::PhaseStarted {
+                phase: RoutePhase::StrandedRecovery
+            }
+        )),
+        "Stage 4 tie-stub recovery must emit PhaseStarted(StrandedRecovery)"
+    );
+    assert!(
+        obs.0.iter().any(|e| matches!(e, RouteEvent::NetRouted { net, tracks, .. } if *net == gnd && !tracks.is_empty())),
+        "Stage 4 tie-stub recovery must emit NetRouted with the new tie stub"
+    );
+
+    // Case 2: Board where `starved_thermals` has ONLY `resolved_spokes == 0` (all 4 spokes blocked
+    // by keepouts), so `added_stubs == 0` -> must NOT emit spurious `PhaseStarted(StrandedRecovery)`
+    // (kills `added_stubs > 0` -> `>=` on pipeline.rs:659).
+    let mut board_zero = board.clone();
+    board_zero.keepouts.push(pcb_core::Keepout {
+        name: "block_east".into(),
+        rect: Rect::from_mm(10.7, 8.5, 12.0, 11.5),
+        polygon: None,
+        layers: pcb_core::LayerSet::Single(LayerId::TOP),
+        restrictions: pcb_core::KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    });
+    // Also add a same-net direct track to G_STARVED? No, make G_STARVED connected via B.Cu THT
+    // so stranded recovery doesn't run; only Stage 4 sees resolved_spokes == 0 and returns 0 stubs!
+    board_zero.pads[1].drill = Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.5)));
+    board_zero.pads[1].layers = pcb_core::LayerSet::All;
+    board_zero.zones.push(ZoneOutline::new(
+        gnd,
+        LayerId::BOTTOM,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+        Nm::from_um(200),
+    ));
+    let mut obs_zero = LogObs(Vec::new());
+    let _ = pipe
+        .route_observed(&board_zero, Some(&mut obs_zero))
+        .expect("route_observed zero stubs");
+    assert!(
+        !obs_zero.0.iter().any(|e| matches!(
+            e,
+            RouteEvent::PhaseStarted {
+                phase: RoutePhase::StrandedRecovery
+            }
+        )),
+        "when added_stubs == 0, Stage 4 must NOT emit PhaseStarted(StrandedRecovery)"
+    );
+
+    // Case 3: `route_observed` invokes `recover_starved_thermals` (line 547 `!= 0` -> `== 0`)
+    // when a movable signal track blocks a starved thermal spoke!
+    let mut b_st = Board::builder("stage3_st_rec", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+    let g_st = b_st.add_net("GND");
+    let s_st = b_st.add_net("SIG");
+    b_st.add_tht_pad(
+        "GM",
+        Point::mm(3.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(g_st),
+    );
+    b_st.add_pad(
+        "GS",
+        Point::mm(10.0, 10.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        pcb_core::LayerSet::Single(LayerId::TOP),
+        Some(g_st),
+        None,
+    );
+    b_st.add_smd_circle_pad(
+        "SA",
+        Point::mm(11.0, 3.0),
+        Nm::from_mm(0.6),
+        LayerId::TOP,
+        Some(s_st),
+    );
+    b_st.add_smd_circle_pad(
+        "SB",
+        Point::mm(11.0, 17.0),
+        Nm::from_mm(0.6),
+        LayerId::TOP,
+        Some(s_st),
+    );
+    let mut board_st = b_st.build();
+    for (name, min, max) in [
+        ("bw", Point::mm(8.0, 8.5), Point::mm(9.3, 11.5)),
+        ("bs", Point::mm(8.5, 8.0), Point::mm(11.5, 9.3)),
+    ] {
+        board_st.keepouts.push(pcb_core::Keepout {
+            name: name.into(),
+            rect: Rect::new(min, max),
+            polygon: None,
+            layers: pcb_core::LayerSet::Single(LayerId::TOP),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+    }
+    let mut zo_st = ZoneOutline::new(
+        g_st,
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 19.0, 19.0)),
+        Nm::from_um(200),
+    );
+    zo_st.min_resolved_spokes = Some(2);
+    board_st.zones.push(zo_st);
+
+    struct StarvedDetourRouter(NetId);
+    impl pcb_core::Router for StarvedDetourRouter {
+        fn name(&self) -> &str {
+            "detour"
+        }
+        fn route(&self, _board: &Board) -> Result<pcb_core::RouteOutput, RouteError> {
+            Ok(pcb_core::RouteOutput::default())
+        }
+    }
+    impl pcb_core::SeededRouter for StarvedDetourRouter {
+        fn route_seeded(
+            &self,
+            board: &Board,
+            seed: &pcb_core::RouteSeed,
+        ) -> Result<pcb_core::RouteOutput, RouteError> {
+            let mut ts = seed.locked_tracks.clone();
+            if board
+                .keepouts
+                .iter()
+                .any(|k| k.name.starts_with("__thermal_spoke_"))
+            {
+                ts.extend([
+                    Track {
+                        net: self.0,
+                        layer: LayerId::TOP,
+                        start: Point::mm(11.0, 3.0),
+                        end: Point::mm(15.0, 3.0),
+                        width: Nm::from_um(300),
+                    },
+                    Track {
+                        net: self.0,
+                        layer: LayerId::TOP,
+                        start: Point::mm(15.0, 3.0),
+                        end: Point::mm(15.0, 17.0),
+                        width: Nm::from_um(300),
+                    },
+                    Track {
+                        net: self.0,
+                        layer: LayerId::TOP,
+                        start: Point::mm(15.0, 17.0),
+                        end: Point::mm(11.0, 17.0),
+                        width: Nm::from_um(300),
+                    },
+                ]);
+            } else {
+                ts.push(Track {
+                    net: self.0,
+                    layer: LayerId::TOP,
+                    start: Point::mm(11.0, 3.0),
+                    end: Point::mm(11.0, 17.0),
+                    width: Nm::from_um(300),
+                });
+            }
+            Ok(pcb_core::RouteOutput {
+                solution: pcb_core::RoutingSolution {
+                    tracks: ts,
+                    vias: seed.locked_vias.clone(),
+                    zones: Vec::new(),
+                },
+                stats: pcb_core::RouteStats::default(),
+                debug: Default::default(),
+            })
+        }
+    }
+    let pipe_st =
+        PourPipeline::with_config(StarvedDetourRouter(s_st), PourPipelineConfig::default());
+    let out_st = pipe_st
+        .route_observed(&board_st, None)
+        .expect("route_observed starved rec");
+    assert!(
+        out_st
+            .solution
+            .tracks
+            .iter()
+            .any(|t| t.net == s_st && t.start == Point::mm(15.0, 3.0)),
+        "route_observed must invoke recover_starved_thermals and accept SIG detour"
+    );
+}
+
+#[test]
+fn recover_starved_thermal_tie_stubs_precision_angles_zones_and_foreign_boundary() {
+    // Targets the remaining exact-boundary mutants in `recover_starved_thermal_tie_stubs`:
+    // - same-net track in rotated pad bbox corner not touching pad (`820:33 && -> ||`)
+    // - higher-priority foreign/other-layer zones (`838, 839`), THT copper_offset drill match (`841-842`)
+    // - foreign pour on OTHER layer (`882`), same-net pour on OTHER layer (`938`)
+    // - angle offsets `3*FRAC_PI_2`, `3*FRAC_PI_4`, `5*FRAC_PI_4` (`898-901`)
+    // - rotated Rect with off=FRAC_PI_2 (`908, 909, 914`)
+    // - Polygon pad with off=FRAC_PI_4 (`920`)
+    // - foreign pour exact clearance boundary `cp.distance_nm - half_w + 1.0 < req` (`962-964`)
+    let mut b = Board::builder("tie_stub_prec", Rect::from_mm(0.0, 0.0, 60.0, 30.0)).layers(2);
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+    let vcc = b.add_net("VCC");
+
+    // Pad 0: 30°-rotated Rect pad at (10, 10), 1.6 x 0.6 mm (hx=800um, hy=300um).
+    // +30° (off=0) blocked by a foreign track, forcing off=FRAC_PI_2 (world_ang = 120°)!
+    let p_rot = b.add_pad(
+        "P_ROT",
+        Point::mm(10.0, 10.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.6),
+            height: Nm::from_mm(0.6),
+        },
+        30_000,
+        pcb_core::LayerSet::Single(LayerId::TOP),
+        Some(gnd),
+        None,
+    );
+    // Pad 1: Asymmetric Polygon pad at (20, 10) (max_y=0.5 != -min_y=0.1 -> kills `920:69 + -> -`),
+    // with 0°/90°/180°/270° blocked -> forces off=FRAC_PI_4!
+    let p_poly = b.add_pad(
+        "P_POLY",
+        Point::mm(20.0, 10.0),
+        PadShape::Polygons(vec![Polygon::from_rect(Rect::from_mm(
+            -0.8, -0.1, 0.8, 0.5,
+        ))]),
+        0,
+        pcb_core::LayerSet::Single(LayerId::TOP),
+        Some(gnd),
+        None,
+    );
+    // Pad 2: THT pad at (30, 10) with copper_offset=(2mm, 0) so copper is OUTSIDE z_tht [28..30.3, 8..12]
+    // while drill (r=300um) is at x=30.0 (dist to outline x=30.3 is 0 <= drill_r + 1.0, inside outline;
+    // put outline right edge at x=29.700001 so pad.position=(30.0,10.0) has dist=299_999 <= 300_000 + 1.0!).
+    let p_tht_off = b.add_pad(
+        "P_THT_OFF",
+        Point::mm(30.0, 10.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(0.6),
+        },
+        0,
+        pcb_core::LayerSet::All,
+        Some(gnd),
+        Some(pcb_core::DrillShape::Circle(Nm::from_um(600))), // drill_r = 300_000
+    );
+    // Pads 3, 4, 5: Rect pads at (10, 22), (20, 22), (30, 22) testing angles 3*PI/2 (270°), 3*PI/4 (135°), 5*PI/4 (225°).
+    let p_270 = b.add_pad(
+        "P_270",
+        Point::mm(10.0, 22.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.0),
+            height: Nm::from_mm(1.0),
+        },
+        0,
+        pcb_core::LayerSet::Single(LayerId::TOP),
+        Some(gnd),
+        None,
+    );
+    let p_135 = b.add_pad(
+        "P_135",
+        Point::mm(20.0, 22.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.0),
+            height: Nm::from_mm(1.0),
+        },
+        0,
+        pcb_core::LayerSet::Single(LayerId::TOP),
+        Some(gnd),
+        None,
+    );
+    let p_225 = b.add_pad(
+        "P_225",
+        Point::mm(30.0, 22.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.0),
+            height: Nm::from_mm(1.0),
+        },
+        0,
+        pcb_core::LayerSet::Single(LayerId::TOP),
+        Some(gnd),
+        None,
+    );
+    // Pad 6: Rect pad at (45, 10) for exact foreign-pour clearance boundary test.
+    let p_fclr = b.add_pad(
+        "P_FCLR",
+        Point::mm(45.0, 10.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.0),
+            height: Nm::from_mm(1.0),
+        },
+        0,
+        pcb_core::LayerSet::Single(LayerId::TOP),
+        Some(gnd),
+        None,
+    );
+
+    let mut board = b.build();
+    board.pads[2].copper_offset = Point::nm(2_000_000, 0); // copper at (32.0, 10.0), drill at (30.0, 10.0)
+    board.rules.trace_width = Nm::from_um(200); // half_w = 100_000
+    board.rules.min_trace_width = Some(Nm::from_um(200));
+    board.rules.clearance = Nm::from_um(200);
+
+    // Main TOP GND zone covering [1..59, 1..29] EXCEPT leaving [29.7..34.0, 8.0..12.0] outside?
+    // Even cleaner: separate TOP GND zones so P_THT_OFF's zone has thermal_gap=600um!
+    let mut z_main = ZoneOutline::new(
+        gnd,
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 28.0, 29.0)),
+        Nm::from_um(200),
+    );
+    z_main.thermal_gap = Nm::from_um(300);
+    z_main.min_thickness = Nm::from_um(200);
+    // Zone for P_THT_OFF ending at x = 29_699_999 (exact dist from drill center 30_000_000 = 300_001 == drill_r + 1.0 -> kills `842:44 + -> *`!):
+    let mut z_tht = ZoneOutline::new(
+        gnd,
+        LayerId::TOP,
+        Polygon::from_rect(Rect::new(
+            Point::nm(28_500_000, 8_000_000),
+            Point::nm(29_699_999, 12_000_000),
+        )),
+        Nm::from_um(200),
+    );
+    z_tht.thermal_gap = Nm::from_um(700); // distinct thermal_gap!
+    z_tht.min_thickness = Nm::from_um(200);
+    let mut z_right = ZoneOutline::new(
+        gnd,
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(35.0, 1.0, 59.0, 29.0)),
+        Nm::from_um(200),
+    );
+    z_right.thermal_gap = Nm::from_um(300);
+    z_right.min_thickness = Nm::from_um(200);
+    // Higher-priority foreign VCC zone and higher-priority BOTTOM GND zone with HUGE thermal_gap=2mm:
+    // if `838`/`839` (`&& -> ||`) matches them, P_ROT's stub length would jump to >2.5mm!
+    let mut z_hi_foreign = ZoneOutline::new(
+        vcc,
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 59.0, 29.0)),
+        Nm::from_um(200),
+    );
+    z_hi_foreign.priority = 10;
+    z_hi_foreign.thermal_gap = Nm::from_mm(2.0);
+    let mut z_hi_bot = ZoneOutline::new(
+        gnd,
+        LayerId::BOTTOM,
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 59.0, 29.0)),
+        Nm::from_um(200),
+    );
+    z_hi_bot.priority = 10;
+    z_hi_bot.thermal_gap = Nm::from_mm(2.0);
+    board
+        .zones
+        .extend([z_main, z_tht, z_right, z_hi_foreign, z_hi_bot]);
+
+    let ctx = PourContext::new(&board).expect("ctx");
+    // TOP GND pour has a cutout over P_ROT's +30° tip [10.8..12.0, 10.3..11.5] so ONLY BOTTOM GND
+    // covers +30° (kills `938:53 && -> ||`), while TOP GND covers 120°!
+    let gnd_top_left = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 10.6, 29.0)),
+        Vec::new(),
+    );
+    let gnd_top_mid = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(15.0, 1.0, 35.0, 29.0)),
+        Vec::new(),
+    );
+    let gnd_top_right = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(35.0, 1.0, 59.0, 29.0)),
+        Vec::new(),
+    );
+    let gnd_bot_full = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(1.0, 1.0, 59.0, 29.0)),
+        Vec::new(),
+    );
+    // Foreign VCC pour on BOTTOM overlapping P_ROT/P_270 (kills `882:33 == -> !=`).
+    let vcc_bot_poly = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::from_mm(8.0, 8.0, 12.0, 25.0)),
+        Vec::new(),
+    );
+    // Foreign VCC pour on TOP near P_FCLR (45.0, 10.0), req = 300_000, half_w = 100_000:
+    // +X stub runs along y=10_000_000 from x=45.0 to x=45.9.
+    // Place VCC edge at y = 10_000_000 + 399_998 -> cp.distance_nm = 399_998 -> 399_998 - 100_000 + 1.0 = 299_999 < 300_000 -> BLOCKS +X!
+    // Place another VCC edge at x = 45_000_000 + 399_999 along +Y (y=10.0..10.9) -> cp.distance_nm = 399_999 -> 399_999 - 100_000 + 1.0 = 300_000 (NOT < 300_000) -> ALLOWS +Y!
+    let vcc_top_block_e = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::new(
+            Point::nm(45_500_000, 10_399_998),
+            Point::nm(47_000_000, 11_500_000),
+        )),
+        Vec::new(),
+    );
+    let vcc_top_exact_n = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::new(
+            Point::nm(45_399_999, 10_500_000),
+            Point::nm(47_000_000, 12_000_000),
+        )),
+        Vec::new(),
+    );
+
+    let pour = PourResult {
+        zones: vec![
+            pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId::TOP,
+                kind: Default::default(),
+                clearance: Some(Nm::from_um(200)),
+                polygons: vec![gnd_top_left, gnd_top_mid, gnd_top_right],
+            },
+            pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId::BOTTOM,
+                kind: Default::default(),
+                clearance: Some(Nm::from_um(200)),
+                polygons: vec![gnd_bot_full],
+            },
+            pcb_core::FilledZone {
+                net: vcc,
+                layer: LayerId::BOTTOM,
+                kind: Default::default(),
+                clearance: Some(Nm::from_um(300)),
+                polygons: vec![vcc_bot_poly],
+            },
+            pcb_core::FilledZone {
+                net: vcc,
+                layer: LayerId::TOP,
+                kind: Default::default(),
+                clearance: Some(Nm::from_um(300)),
+                polygons: vec![vcc_top_block_e, vcc_top_exact_n],
+            },
+        ],
+        dead_copper: Vec::new(),
+        starved_thermals: [p_rot, p_poly, p_tht_off, p_270, p_135, p_225, p_fclr]
+            .into_iter()
+            .map(|pad| crate::StarvedThermalPad {
+                pad,
+                layer: LayerId::TOP,
+                net: gnd,
+                resolved_spokes: 1,
+                required_spokes: 2,
+            })
+            .collect(),
+        isolated_thermal_islands: Vec::new(),
+    };
+
+    let mut tracks = vec![
+        // Same-net track in P_ROT's bbox corner (not touching rotated rect!) -> kills `820:33 && -> ||`!
+        Track {
+            net: gnd,
+            layer: LayerId::TOP,
+            start: Point::nm(9_160_000, 10_650_000),
+            end: Point::nm(9_160_000, 10_655_000),
+            width: Nm::from_um(20),
+        },
+        // Block P_POLY's 0°, 90°, 180°, 270° -> forces 45° (off = FRAC_PI_4)!
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(21.1, 9.95),
+            end: Point::mm(21.1, 10.05),
+            width: Nm::from_um(150),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(19.95, 10.65),
+            end: Point::mm(20.05, 10.65),
+            width: Nm::from_um(150),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(18.9, 9.95),
+            end: Point::mm(18.9, 10.05),
+            width: Nm::from_um(150),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(19.95, 9.35),
+            end: Point::mm(20.05, 9.35),
+            width: Nm::from_um(150),
+        },
+        // Block P_270's 0°, 90°, 180° -> forces 270° (3*FRAC_PI_2)!
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(10.8, 21.8),
+            end: Point::mm(10.8, 22.8),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(9.2, 22.8),
+            end: Point::mm(10.8, 22.8),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(9.2, 21.8),
+            end: Point::mm(9.2, 22.8),
+            width: Nm::from_um(200),
+        },
+        // Block P_135's 0°, 90°, 180°, 270°, 45° -> forces 135° (3*FRAC_PI_4)!
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(20.8, 21.2),
+            end: Point::mm(20.8, 22.8),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(19.8, 22.8),
+            end: Point::mm(20.8, 22.8),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(19.2, 21.2),
+            end: Point::mm(19.2, 22.1),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(19.2, 21.2),
+            end: Point::mm(20.8, 21.2),
+            width: Nm::from_um(200),
+        },
+        // Block P_225's 0°, 90°, 180°, 270°, 45°, 135° -> forces 225° (5*FRAC_PI_4)!
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(30.8, 21.2),
+            end: Point::mm(30.8, 22.8),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(29.2, 22.8),
+            end: Point::mm(30.8, 22.8),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(29.2, 21.9),
+            end: Point::mm(29.2, 22.8),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(29.9, 21.2),
+            end: Point::mm(30.8, 21.2),
+            width: Nm::from_um(200),
+        },
+    ];
+
+    let added = recover_starved_thermal_tie_stubs(
+        &board,
+        &ctx,
+        &PourPipelineConfig::default(),
+        &pour,
+        &mut tracks,
+        &[],
+    );
+    assert_eq!(
+        added,
+        7,
+        "all 7 precision test pads must emit a tie stub; gnd tracks={:?}",
+        tracks.iter().filter(|t| t.net == gnd).collect::<Vec<_>>()
+    );
+
+    // P_ROT: must exit at 120° (dx < 0, dy > 0) with length = hy(300um) + gap(300um) + overlap(100um) = 700um!
+    let t_rot = tracks
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(10.0, 10.0))
+        .expect("t_rot");
+    assert!(
+        t_rot.end.x.0 < t_rot.start.x.0 - 200_000 && t_rot.end.y.0 > t_rot.start.y.0 + 500_000,
+        "P_ROT end={:?}",
+        t_rot.end
+    );
+    assert!((t_rot.start.distance_nm(t_rot.end) - 700_000.0).abs() <= 2_000.0);
+
+    // P_POLY: must exit at 45° with proj = 800_000*c45 + 500_000*c45 = 919_239 -> reach = 919_239 + 300_000 + 100_000 = 1_319_239!
+    let t_poly = tracks
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(20.0, 10.0))
+        .expect("t_poly");
+    assert!(
+        (t_poly.start.distance_nm(t_poly.end) - 1_319_239.0).abs() <= 2_000.0,
+        "P_POLY len={}",
+        t_poly.start.distance_nm(t_poly.end)
+    );
+
+    // P_THT_OFF: must pick z_tht (thermal_gap=700um) -> reach = 300_000 + 700_000 + 100_000 = 1_100_000!
+    let t_tht = tracks
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(32.0, 10.0))
+        .expect("t_tht");
+    assert!(
+        (t_tht.start.distance_nm(t_tht.end) - 1_100_000.0).abs() <= 2_000.0,
+        "P_THT_OFF len={}",
+        t_tht.start.distance_nm(t_tht.end)
+    );
+
+    // P_270 -> exact -Y (dx == 0 kills `898:17 3.0 * FRAC_PI_2 -> 3.0 + FRAC_PI_2`); P_135 -> (-X, +Y); P_225 -> (-X, -Y); P_FCLR -> +Y.
+    let t_270 = tracks
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(10.0, 22.0))
+        .expect("t_270");
+    assert!(
+        t_270.end.y.0 < t_270.start.y.0 - 500_000
+            && (t_270.end.x.0 - t_270.start.x.0).abs() < 10_000
+    );
+    let t_135 = tracks
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(20.0, 22.0))
+        .expect("t_135");
+    assert!(t_135.end.x.0 < t_135.start.x.0 - 400_000 && t_135.end.y.0 > t_135.start.y.0 + 400_000);
+    let t_225 = tracks
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(30.0, 22.0))
+        .expect("t_225");
+    assert!(t_225.end.x.0 < t_225.start.x.0 - 400_000 && t_225.end.y.0 < t_225.start.y.0 - 400_000);
+    let t_fclr = tracks
+        .iter()
+        .find(|t| t.net == gnd && t.start == Point::mm(45.0, 10.0))
+        .expect("t_fclr");
+    assert!(
+        t_fclr.end.y.0 > t_fclr.start.y.0 + 500_000
+            && (t_fclr.end.x.0 - t_fclr.start.x.0).abs() < 10_000,
+        "P_FCLR end={:?}",
+        t_fclr.end
+    );
+
+    // Zero-clearance foreign pour at distance 50um (< half_w = 100um) from +X stub centerline:
+    // kills `962:33 (half_w + req).max(0.0) -> (half_w * req).max(0.0)` because `req == 0.0`!
+    let mut board_zc = board.clone();
+    board_zc.rules.clearance = Nm::ZERO;
+    board_zc.rules.min_clearance = Some(Nm::ZERO);
+    let ctx_zc = PourContext::new(&board_zc).expect("ctx_zc");
+    let vcc_zc_e = pcb_core::FilledPolygon::new(
+        Polygon::from_rect(Rect::new(
+            Point::nm(45_500_000, 10_050_000),
+            Point::nm(47_000_000, 11_500_000),
+        )),
+        Vec::new(),
+    );
+    let pour_zc = PourResult {
+        zones: vec![
+            pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId::TOP,
+                kind: Default::default(),
+                clearance: Some(Nm::ZERO),
+                polygons: vec![pcb_core::FilledPolygon::new(
+                    Polygon::from_rect(Rect::from_mm(40.0, 1.0, 59.0, 29.0)),
+                    Vec::new(),
+                )],
+            },
+            pcb_core::FilledZone {
+                net: vcc,
+                layer: LayerId::TOP,
+                kind: Default::default(),
+                clearance: Some(Nm::ZERO),
+                polygons: vec![vcc_zc_e],
+            },
+        ],
+        dead_copper: Vec::new(),
+        starved_thermals: vec![crate::StarvedThermalPad {
+            pad: p_fclr,
+            layer: LayerId::TOP,
+            net: gnd,
+            resolved_spokes: 1,
+            required_spokes: 2,
+        }],
+        isolated_thermal_islands: Vec::new(),
+    };
+    let mut tracks_zc = Vec::new();
+    assert_eq!(
+        recover_starved_thermal_tie_stubs(
+            &board_zc,
+            &ctx_zc,
+            &PourPipelineConfig::default(),
+            &pour_zc,
+            &mut tracks_zc,
+            &[]
+        ),
+        1
+    );
+    assert!(
+        tracks_zc[0].end.y.0 > tracks_zc[0].start.y.0 + 500_000,
+        "zero-clearance foreign pour within half_w must block +X and force +Y"
+    );
+}

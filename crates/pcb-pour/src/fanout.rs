@@ -354,7 +354,9 @@ fn place_smd_fanout_vias(
                 let query_rect = Rect::new(pt, pt).expand(query_margin);
                 // Reject points falling inside an already-placed foreign fanout via's effective
                 // Anti-Pad on layer `l` (every Stage 0 fanout via is a full-stackup Through-Via).
-                let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
+                // Note: `min_hole_clearance` is already enforced strictly more tightly by
+                // `is_via_legal_indexed` (which adds the second copper/drill radius), so only
+                // zone-clearance-enlarged `cu_req` can reject points here.
                 dyn_idx
                     .query_vias_while(query_rect, |vi| {
                         let v = &placed_vias[vi as usize];
@@ -368,12 +370,7 @@ fn place_smd_fanout_vias(
                             .max(zone_clr)
                             .0 as f64;
                         let cu_req = foreign_via_r + clr + LEGAL_SAFETY_EPS_NM;
-                        let hole_req = if min_hole_clr > 0.0 {
-                            v.drill.half_f64() + min_hole_clr + LEGAL_SAFETY_EPS_NM
-                        } else {
-                            0.0
-                        };
-                        if pt.distance_nm(v.position) < cu_req.max(hole_req) {
+                        if pt.distance_nm(v.position) < cu_req {
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())

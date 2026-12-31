@@ -1146,8 +1146,7 @@ pub(crate) fn recover_starved_thermals<R: SeededRouter>(
                 // Skip single-layer spoke corridors blocked by a fixed foreign pad on `st_layer`.
                 if matches!(ko_layers, pcb_core::LayerSet::Single(_)) {
                     let hits_foreign_pad = board.pads.iter().any(|fp| {
-                        fp.id != pad.id
-                            && fp.net != Some(st_net)
+                        fp.net != Some(st_net)
                             && (fp.layers.contains(st_layer) || fp.drill.is_some())
                             && fp.bbox().intersects(poly_bb)
                             && pcb_core::distance::point_to_polygon_distance_nm(
@@ -1286,8 +1285,6 @@ pub(crate) fn recover_starved_thermals<R: SeededRouter>(
                     locked_tracks,
                     locked_vias,
                     skip_nets,
-                    plane_trunks: Vec::new(),
-                    allow_ripup: false,
                     allow_power_layer_tracks: rcx.config.allow_power_layer_tracks,
                     ..RouteSeed::default()
                 };
@@ -1321,12 +1318,9 @@ pub(crate) fn recover_starved_thermals<R: SeededRouter>(
                     .filter(|v| blocking_set.contains(&v.net))
                     .cloned()
                     .collect();
-                let mut dirty =
-                    rcx.pour
-                        .dirty_layers_for_copper(board, &changed_tracks, &changed_vias);
-                if let Some(li) = board.layers.iter().position(|l| l.id == st_layer) {
-                    dirty[li] = true;
-                }
+                let dirty = rcx
+                    .pour
+                    .dirty_layers_for_copper(board, &changed_tracks, &changed_vias);
                 let (mut cand_state, did_fill) = rcx
                     .pour
                     .refill_for_changes(board, state, &dirty, &cand_tracks, &cand_vias)
@@ -1424,7 +1418,7 @@ pub(crate) fn recover_starved_thermals<R: SeededRouter>(
                 break;
             }
         }
-        if !improved_in_round || cur_starved == 0 {
+        if !improved_in_round {
             break;
         }
     }

@@ -3357,3 +3357,1340 @@ fn recover_starved_thermals_reroutes_blocking_signal_track_to_unblock_spoke() {
         "G_STARVED should now resolve >= 2 spokes"
     );
 }
+
+#[test]
+fn count_thermal_relief_issues_and_thermal_spoke_corridors_exact() {
+    let pour = PourResult {
+        zones: Vec::new(),
+        dead_copper: Vec::new(),
+        starved_thermals: vec![
+            crate::StarvedThermalPad {
+                pad: PadId(0),
+                layer: LayerId(0),
+                net: NetId(0),
+                resolved_spokes: 0, // ignored (not > 0)
+                required_spokes: 2,
+            },
+            crate::StarvedThermalPad {
+                pad: PadId(1),
+                layer: LayerId(0),
+                net: NetId(0),
+                resolved_spokes: 2, // ignored (not < required)
+                required_spokes: 2,
+            },
+            crate::StarvedThermalPad {
+                pad: PadId(2),
+                layer: LayerId(0),
+                net: NetId(1), // foreign net
+                resolved_spokes: 1,
+                required_spokes: 2,
+            },
+            crate::StarvedThermalPad {
+                pad: PadId(3),
+                layer: LayerId(0),
+                net: NetId(0), // counts!
+                resolved_spokes: 1,
+                required_spokes: 2,
+            },
+        ],
+        isolated_thermal_islands: vec![
+            crate::IsolatedThermalIsland {
+                net: NetId(1), // foreign
+                layer: LayerId(0),
+                pad: PadId(4),
+                polygon: rect_poly(0, 0, 1_000_000, 1_000_000),
+            },
+            crate::IsolatedThermalIsland {
+                net: NetId(0), // counts!
+                layer: LayerId(0),
+                pad: PadId(5),
+                polygon: rect_poly(0, 0, 1_000_000, 1_000_000),
+            },
+        ],
+    };
+    assert_eq!(super::count_thermal_relief_issues(&pour, NetId(0)), 2);
+    assert_eq!(super::count_thermal_relief_issues(&pour, NetId(1)), 2);
+
+    // Exact vertex-by-vertex check of `thermal_spoke_corridors` on a 30°-rotated asymmetric Rect pad
+    // centered at (10mm, 20mm) so sin != cos != 0 and center.x != center.y != 0.
+    let pad = Pad {
+        id: PadId(0),
+        name: "R30".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
+        position: Point::mm(10.0, 20.0),
+        copper_offset: Point::ORIGIN,
+        shape: PadShape::Rect {
+            width: Nm::from_mm(1.2),  // hx = 600_000
+            height: Nm::from_mm(0.6), // hy = 300_000
+        },
+        rotation_mdeg: 30_000,
+        drill: None,
+        layers: LayerSet::Single(LayerId(0)),
+        net: Some(NetId(0)),
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    };
+    let mut zo = make_zone_outline(NetId(0), LayerId(0), 0, 0, 30_000_000, 30_000_000);
+    zo.thermal_bridge_width = Nm::from_um(300);
+    zo.min_thickness = Nm::from_um(200);
+    zo.clearance = Nm::from_um(250);
+    zo.thermal_gap = Nm::from_um(400);
+
+    let corridors = super::thermal_spoke_corridors(&pad, &zo);
+    let half_w = 300_000.0 * 0.5 + 250_000.0 + 25_000.0; // 425_000.0
+    let radial_extra = (400_000 + 200_000 + 250_000 + 50_000) as f64; // 900_000.0
+    let rad = (30.0_f64).to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    let to_pt = |lx: f64, ly: f64| -> Point {
+        let wx = lx * cos_r - ly * sin_r;
+        let wy = lx * sin_r + ly * cos_r;
+        Point::nm(
+            10_000_000 + wx.round() as i64,
+            20_000_000 + wy.round() as i64,
+        )
+    };
+    let expected = [
+        vec![
+            to_pt(600_000.0, -half_w),
+            to_pt(600_000.0 + radial_extra, -half_w),
+            to_pt(600_000.0 + radial_extra, half_w),
+            to_pt(600_000.0, half_w),
+        ],
+        vec![
+            to_pt(-(600_000.0 + radial_extra), -half_w),
+            to_pt(-600_000.0, -half_w),
+            to_pt(-600_000.0, half_w),
+            to_pt(-(600_000.0 + radial_extra), half_w),
+        ],
+        vec![
+            to_pt(-half_w, 300_000.0),
+            to_pt(half_w, 300_000.0),
+            to_pt(half_w, 300_000.0 + radial_extra),
+            to_pt(-half_w, 300_000.0 + radial_extra),
+        ],
+        vec![
+            to_pt(-half_w, -(300_000.0 + radial_extra)),
+            to_pt(half_w, -(300_000.0 + radial_extra)),
+            to_pt(half_w, -300_000.0),
+            to_pt(-half_w, -300_000.0),
+        ],
+    ];
+    for (i, exp) in expected.iter().enumerate() {
+        assert_eq!(&corridors[i].vertices, exp, "corridor {i} mismatch");
+    }
+
+    // Rotated Circle pad (rotation=15° + default 45° = 60° vs 15°-45°=-30°): kills `989:34 + -> -`.
+    let cpad = Pad {
+        shape: PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        rotation_mdeg: 15_000,
+        ..pad
+    };
+    let c_corridors = super::thermal_spoke_corridors(&cpad, &zo);
+    let rad60 = (60.0_f64).to_radians();
+    let (s60, c60) = rad60.sin_cos();
+    let exp_c0_v0 = Point::nm(
+        10_000_000 + (500_000.0 * c60 - (-half_w) * s60).round() as i64,
+        20_000_000 + (500_000.0 * s60 + (-half_w) * c60).round() as i64,
+    );
+    assert_eq!(c_corridors[0].vertices[0], exp_c0_v0);
+}
+
+#[test]
+fn recover_starved_thermals_via_blockers_locked_guards_seed_and_regressions() {
+    // Non-origin board outline [5..25, 5..25] kills `(min + max) / 2` -> `%` midpoint mutants!
+    let mut b = Board::builder("st_rec_full", Rect::from_mm(5.0, 5.0, 25.0, 25.0)).layers(2);
+    let gnd = b.add_net("GND");
+    let sig1 = b.add_net("SIG1");
+    let sig2 = b.add_net("SIG2");
+    let hi = b.add_net("HI");
+
+    // Pad 0: Main GND THT pad.
+    b.add_tht_pad(
+        "G_MAIN",
+        Point::mm(8.0, 15.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    // Pad 1: Starved GND Rect pad at (15.0, 15.0).
+    b.add_pad(
+        "G_ST",
+        Point::mm(15.0, 15.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(gnd),
+        None,
+    );
+    // Pad 2: Foreign pad blocking -X corridor of G_ST (at x=13.9, y=15.0, diam=0.6mm -> hits -X!).
+    b.add_smd_circle_pad(
+        "FP_W",
+        Point::mm(13.9, 15.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig2),
+    );
+    // Pad 3 & 4: SIG1 endpoints so SIG1 connectivity can be checked.
+    b.add_smd_circle_pad(
+        "S1A",
+        Point::mm(16.0, 9.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig1),
+    );
+    b.add_smd_circle_pad(
+        "S1B",
+        Point::mm(16.0, 21.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(sig1),
+    );
+    // Pad 5 & 6: HI endpoints.
+    b.add_smd_circle_pad(
+        "H1",
+        Point::mm(22.0, 9.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(hi),
+    );
+    b.add_smd_circle_pad(
+        "H2",
+        Point::mm(22.0, 21.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(hi),
+    );
+
+    let mut board = b.build();
+    // Block -Y corridor with copper_pours keepout (leaving +Y open as the 1 resolved spoke,
+    // +X blocked by SIG1 via, -X blocked by FP_W foreign pad).
+    board.keepouts.push(pcb_core::Keepout {
+        name: "block_south".into(),
+        rect: Rect::from_mm(13.5, 13.0, 16.5, 14.3),
+        polygon: None,
+        layers: LayerSet::Single(LayerId(0)),
+        restrictions: pcb_core::KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    });
+    let mut zo = make_zone_outline(
+        gnd,
+        LayerId(0),
+        6_000_000,
+        6_000_000,
+        24_000_000,
+        24_000_000,
+    );
+    zo.min_resolved_spokes = Some(2);
+    board.zones.push(zo);
+
+    // SIG1 track + via blocking +X corridor of G_ST (x=16.0, y=15.0).
+    let sig1_tr = Track {
+        net: sig1,
+        layer: LayerId(0),
+        start: Point::mm(16.0, 9.0),
+        end: Point::mm(16.0, 21.0),
+        width: Nm::from_um(300),
+    };
+    let sig1_via = Via::standard(
+        sig1,
+        Point::mm(16.0, 15.0),
+        Nm::from_um(600),
+        Nm::from_um(300),
+        LayerId(0),
+        LayerId(1),
+    );
+    // Non-blocking HI track & via (must appear in seed.locked_tracks / seed.locked_vias!).
+    let hi_tr = Track {
+        net: hi,
+        layer: LayerId(0),
+        start: Point::mm(22.0, 9.0),
+        end: Point::mm(22.0, 21.0),
+        width: Nm::from_um(300),
+    };
+    let hi_via = Via::standard(
+        hi,
+        Point::mm(22.0, 15.0),
+        Nm::from_um(600),
+        Nm::from_um(300),
+        LayerId(0),
+        LayerId(1),
+    );
+
+    let ctx = PourContext::new(&board).unwrap();
+    let base_tracks = vec![sig1_tr.clone(), hi_tr.clone()];
+    let base_vias = vec![sig1_via.clone(), hi_via.clone()];
+    let base_state = ctx.fill_initial(&board, &base_tracks, &base_vias).unwrap();
+    assert_eq!(
+        super::count_thermal_relief_issues(&base_state.result, gnd),
+        1
+    );
+
+    // 1. If SIG1's via is locked in `locked_immutable_vias`, +X corridor is skipped -> 0 changes!
+    let mut locked_vias = FxHashSet::default();
+    locked_vias.insert(via_multi_key(&sig1_via));
+    let mut st1 = ctx.fill_initial(&board, &base_tracks, &base_vias).unwrap();
+    let mut tr1 = base_tracks.clone();
+    let mut vi1 = base_vias.clone();
+    let mut stats1 = RecoveryStats::default();
+    let r_should_not_run =
+        MockRouter::new(|_, _, _| panic!("locked via corridor should be skipped"));
+    super::recover_starved_thermals(
+        &r_should_not_run,
+        &RecoveryContext::new(&board, &ctx, &PourPipelineConfig::default(), None),
+        &mut RecoveryState {
+            state: &mut st1,
+            tracks: &mut tr1,
+            vias: &mut vi1,
+            stats: &mut stats1,
+        },
+        gnd,
+        &FxHashSet::default(),
+        &locked_vias,
+        &FxHashSet::default(),
+    )
+    .unwrap();
+    assert!(!stats1.modified);
+
+    // 2. Blocker regression (drops SIG1 track) and no-improvement (returns unchanged) are both rejected!
+    for mode in [0u8, 1u8] {
+        let mut st_r = ctx.fill_initial(&board, &base_tracks, &base_vias).unwrap();
+        let mut tr_r = base_tracks.clone();
+        let mut vi_r = base_vias.clone();
+        let mut stats_r = RecoveryStats::default();
+        let sig1_tr_c = sig1_tr.clone();
+        let sig1_via_c = sig1_via.clone();
+        let r_rej = MockRouter::new(move |_, seed, _| {
+            if mode == 0 {
+                // Drop SIG1 completely -> blocker_regressed!
+                route_out(
+                    seed.locked_tracks.clone(),
+                    seed.locked_vias.clone(),
+                    RouteStats::default(),
+                )
+            } else {
+                // Return unchanged tracks -> after_starved == cur_starved (not <)!
+                let mut ts = seed.locked_tracks.clone();
+                ts.push(sig1_tr_c.clone());
+                let mut vs = seed.locked_vias.clone();
+                vs.push(sig1_via_c.clone());
+                route_out(ts, vs, RouteStats::default())
+            }
+        });
+        super::recover_starved_thermals(
+            &r_rej,
+            &RecoveryContext::new(&board, &ctx, &PourPipelineConfig::default(), None),
+            &mut RecoveryState {
+                state: &mut st_r,
+                tracks: &mut tr_r,
+                vias: &mut vi_r,
+                stats: &mut stats_r,
+            },
+            gnd,
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+        )
+        .unwrap();
+        assert!(!stats_r.modified, "mode {mode} must be rejected");
+    }
+
+    // 3. Successful reroute: verify RouteSeed fields (locked_tracks, locked_vias, skip_nets,
+    //    allow_power_layer_tracks), stats.tier3_iters == 1, stats.fill_calls == 1, and early stop.
+    let mut st_ok = ctx.fill_initial(&board, &base_tracks, &base_vias).unwrap();
+    let mut tr_ok = base_tracks.clone();
+    let mut vi_ok = base_vias.clone();
+    let mut stats_ok = RecoveryStats::default();
+    let cfg_pwr = PourPipelineConfig {
+        allow_power_layer_tracks: true,
+        ..PourPipelineConfig::default()
+    };
+    let r_ok = MockRouter::new(move |_, seed, _| {
+        assert_eq!(
+            seed.locked_tracks.len(),
+            1,
+            "only HI track should be locked"
+        );
+        assert_eq!(seed.locked_tracks[0].net, hi);
+        assert_eq!(seed.locked_vias.len(), 1, "only HI via should be locked");
+        assert_eq!(seed.locked_vias[0].net, hi);
+        assert!(seed.skip_nets.contains(&gnd) && seed.skip_nets.contains(&hi));
+        assert!(!seed.skip_nets.contains(&sig1));
+        assert!(seed.allow_power_layer_tracks);
+        let mut ts = seed.locked_tracks.clone();
+        ts.extend([
+            Track {
+                net: sig1,
+                layer: LayerId(0),
+                start: Point::mm(16.0, 9.0),
+                end: Point::mm(19.0, 9.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: sig1,
+                layer: LayerId(0),
+                start: Point::mm(19.0, 9.0),
+                end: Point::mm(19.0, 21.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: sig1,
+                layer: LayerId(0),
+                start: Point::mm(19.0, 21.0),
+                end: Point::mm(16.0, 21.0),
+                width: Nm::from_um(300),
+            },
+        ]);
+        route_out(ts, seed.locked_vias.clone(), RouteStats::default())
+    });
+    let mut hi_set = FxHashSet::default();
+    hi_set.insert(hi);
+    super::recover_starved_thermals(
+        &r_ok,
+        &RecoveryContext::new(&board, &ctx, &cfg_pwr, None),
+        &mut RecoveryState {
+            state: &mut st_ok,
+            tracks: &mut tr_ok,
+            vias: &mut vi_ok,
+            stats: &mut stats_ok,
+        },
+        gnd,
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+        &hi_set,
+    )
+    .unwrap();
+    assert!(stats_ok.modified);
+    assert_eq!(stats_ok.tier3_iters, 1);
+    assert_eq!(stats_ok.fill_calls, 1);
+    assert_eq!(super::count_thermal_relief_issues(&st_ok.result, gnd), 0);
+}
+
+#[test]
+fn recover_starved_thermals_isolated_island_triggers_phase_c_stitch_and_refill() {
+    // 2-layer board where G_ISO is fenced off on TOP into an isolated thermal island,
+    // AND a BOTTOM SIG track runs directly across the island preventing Phase C stitching.
+    // `recover_starved_thermals` must build the `LayerSet::All` island corridor, reroute SIG
+    // out of the island, call `stitch_isolated_thermal_islands` (placing 1 via), and refill!
+    let mut b = Board::builder("st_iso_stitch", Rect::from_mm(5.0, 5.0, 25.0, 25.0)).layers(2);
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+    let fence = b.add_net("FENCE");
+    let vcc = b.add_net("VCC");
+    b.add_tht_pad(
+        "G_MAIN",
+        Point::mm(8.0, 15.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "G_MAIN2",
+        Point::mm(8.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "G_ISO",
+        Point::mm(17.0, 15.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_smd_circle_pad(
+        "S1",
+        Point::mm(17.0, 8.0),
+        Nm::from_mm(0.6),
+        LayerId(1),
+        Some(sig),
+    );
+    b.add_smd_circle_pad(
+        "S2",
+        Point::mm(17.0, 22.0),
+        Nm::from_mm(0.6),
+        LayerId(1),
+        Some(sig),
+    );
+    b.add_smd_circle_pad(
+        "V1",
+        Point::mm(7.5, 22.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(vcc),
+    );
+
+    let mut board = b.build();
+    let mut z_top = make_zone_outline(
+        gnd,
+        LayerId(0),
+        6_000_000,
+        6_000_000,
+        24_000_000,
+        24_000_000,
+    );
+    z_top.min_resolved_spokes = Some(2);
+    let z_bot = make_zone_outline(
+        gnd,
+        LayerId(1),
+        6_000_000,
+        6_000_000,
+        24_000_000,
+        24_000_000,
+    );
+    let mut z_vcc = make_zone_outline(
+        vcc,
+        LayerId(0),
+        6_500_000,
+        20_500_000,
+        9_000_000,
+        23_500_000,
+    );
+    z_vcc.priority = 1;
+    board.zones.push(z_top);
+    board.zones.push(z_bot);
+    board.zones.push(z_vcc);
+
+    // Locked fence tracks on TOP around G_ISO [14.5..19.5, 12.5..17.5] (higher-priority net `fence`)
+    // so the TOP fence cannot be moved; only the BOTTOM `sig` track covering the island can be moved!
+    let mut tracks = vec![
+        Track {
+            net: fence,
+            layer: LayerId(0),
+            start: Point::mm(14.5, 12.5),
+            end: Point::mm(19.5, 12.5),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: fence,
+            layer: LayerId(0),
+            start: Point::mm(19.5, 12.5),
+            end: Point::mm(19.5, 17.5),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: fence,
+            layer: LayerId(0),
+            start: Point::mm(19.5, 17.5),
+            end: Point::mm(14.5, 17.5),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: fence,
+            layer: LayerId(0),
+            start: Point::mm(14.5, 17.5),
+            end: Point::mm(14.5, 12.5),
+            width: Nm::from_um(300),
+        },
+        // Two BOTTOM sig tracks flanking G_ISO so BOTTOM pour stays connected to G_ISO,
+        // while blocking Phase C stitching everywhere inside the TOP island [14.5..19.5, 12.5..17.5].
+        Track {
+            net: sig,
+            layer: LayerId(1),
+            start: Point::mm(15.5, 8.0),
+            end: Point::mm(15.5, 22.0),
+            width: Nm::from_mm(1.2),
+        },
+        Track {
+            net: sig,
+            layer: LayerId(1),
+            start: Point::mm(18.5, 8.0),
+            end: Point::mm(18.5, 22.0),
+            width: Nm::from_mm(1.2),
+        },
+    ];
+    let mut vias = Vec::new();
+    let ctx = PourContext::new(&board).unwrap();
+    let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+    assert!(
+        state
+            .result
+            .isolated_thermal_islands
+            .iter()
+            .any(|i| i.layer == LayerId(0)),
+        "expected TOP isolated thermal island"
+    );
+
+    let r = MockRouter::new(move |_, seed, _| {
+        let mut ts = seed.locked_tracks.clone();
+        ts.extend([
+            Track {
+                net: sig,
+                layer: LayerId(1),
+                start: Point::mm(17.0, 8.0),
+                end: Point::mm(22.0, 8.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(1),
+                start: Point::mm(22.0, 8.0),
+                end: Point::mm(22.0, 22.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(1),
+                start: Point::mm(22.0, 22.0),
+                end: Point::mm(17.0, 22.0),
+                width: Nm::from_um(300),
+            },
+        ]);
+        route_out(ts, seed.locked_vias.clone(), RouteStats::default())
+    });
+    let mut higher = FxHashSet::default();
+    higher.insert(fence);
+    let mut stats = RecoveryStats::default();
+    super::recover_starved_thermals(
+        &r,
+        &RecoveryContext::new(&board, &ctx, &PourPipelineConfig::default(), None),
+        &mut RecoveryState {
+            state: &mut state,
+            tracks: &mut tracks,
+            vias: &mut vias,
+            stats: &mut stats,
+        },
+        gnd,
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+        &higher,
+    )
+    .unwrap();
+    assert!(
+        stats.modified,
+        "expected isolated island recovery to succeed"
+    );
+    assert_eq!(
+        vias.len(),
+        1,
+        "Phase C must place 1 stitching via into the unblocked island"
+    );
+    assert_eq!(
+        stats.fill_calls, 2,
+        "initial refill + post-Phase-C refill = 2 fill calls"
+    );
+    assert!(state.result.isolated_thermal_islands.is_empty());
+}
+
+#[test]
+fn recover_starved_thermals_boundary_predicates_four_vs_five_blockers_and_multi_round() {
+    // 1. Tests:
+    //    - target filtering (resolved==0, resolved==required, foreign starved, foreign isolated island)
+    //    - higher-priority foreign zone on st_layer (`1089 && -> ||`)
+    //    - `hits_foreign_pad` exact boundary (`1150, 1151, 1156`): foreign SMD on other layer ignored,
+    //      same-net pad ignored, foreign SMD at dist > r ignored, foreign SMD at dist <= r blocks!
+    //    - exact track `hw + 1.0` and via `vr + 1.0` boundaries (`1166, 1169, 1181, 1197, 1200, 1204, 1206`)
+    //    - 5 blockers skipped vs 4 blockers attempted (`1217:89 > -> ==, >=`)
+    //    - `higher_starved_regressed` (`1387 > -> <`)
+    //    - 2-round recovery (`1425:12 delete !`): 2 starved pads resolved 1 per round!
+    let mut b = Board::builder("st_rec_prec", Rect::from_mm(5.0, 5.0, 45.0, 35.0)).layers(2);
+    let gnd = b.add_net("GND");
+    let hi = b.add_net("HI");
+    let b1 = b.add_net("B1");
+    let b2 = b.add_net("B2");
+    let b3 = b.add_net("B3");
+    let b4 = b.add_net("B4");
+    let b5 = b.add_net("B5");
+    let b6 = b.add_net("B6");
+    let b7 = b.add_net("B7");
+    let b8 = b.add_net("B8");
+
+    // Main GND pad.
+    b.add_tht_pad(
+        "G_MAIN",
+        Point::mm(8.0, 15.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    // Pad 1: Starved GND Rect pad #1 at (15.0, 15.0), 1.2 x 1.2 mm (hx=hy=600um).
+    // With zo clearance=200um, thermal_gap=200um, min_thickness=200um, thermal_bridge_width=200um:
+    // half_w = 100 + 200 + 25 = 325um; radial_extra = 200 + 200 + 200 + 50 = 650um.
+    // +X corridor: x=[15.6..16.25], y=[14.675..15.325]
+    // -X corridor: x=[13.75..14.4], y=[14.675..15.325]
+    // +Y corridor: x=[14.675..15.325], y=[15.6..16.25]
+    // -Y corridor: x=[14.675..15.325], y=[13.75..14.4]
+    let p_st1 = b.add_pad(
+        "G_ST1",
+        Point::mm(15.0, 15.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(gnd),
+        None,
+    );
+    // Pad 2: Starved GND Rect pad #2 at (28.0, 15.0) (for 2-round recovery!).
+    let p_st2 = b.add_pad(
+        "G_ST2",
+        Point::mm(28.0, 15.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(gnd),
+        None,
+    );
+    // Pad 3: HI thermal pad at (38.0, 25.0) (for `higher_starved_regressed` check!).
+    b.add_pad(
+        "HI_PAD",
+        Point::mm(38.0, 25.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(hi),
+        None,
+    );
+    let p_hi_dist = b.add_pad(
+        "HI_DIST",
+        Point::mm(42.0, 25.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(hi),
+        None,
+    );
+    b.add_tht_pad(
+        "HI_MAIN",
+        Point::mm(38.0, 29.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(hi),
+    );
+
+    // Foreign SMD pad on BOTTOM right over G_ST1's +X corridor (must NOT block Layer 0 corridor).
+    b.add_smd_circle_pad(
+        "F_BOT",
+        Point::mm(16.0, 15.0),
+        Nm::from_mm(0.6),
+        LayerId(1),
+        Some(b5),
+    );
+    // Foreign SMD pad on TOP diagonally off the NE corner of G_ST1's +X corridor [15.6..16.25, 14.675..15.325]:
+    // center at (16.50, 15.575), r=300um -> bbox reaches (16.20, 15.275) (INTERSECTS poly_bb!)
+    // while Euclidean distance to corner (16.25, 15.325) is hypot(250, 250) = 353.55um > 300um
+    // (kills `1155:31 <= -> >` and `1155:67 * 0.5 -> +`/`/`!).
+    b.add_smd_circle_pad(
+        "F_NEAR_OUT",
+        Point::mm(16.50, 15.575),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(b5),
+    );
+    // Foreign SMD pad on TOP (layers.contains(TOP) && drill.is_none()) INSIDE G_ST2's -X corridor
+    // (kills `1150:62 || -> &&` because G_ST2's -X has a movable b7 track that must NOT be rerouted!).
+    b.add_smd_circle_pad(
+        "F_SMD_BLOCK_W",
+        Point::mm(27.0, 15.0),
+        Nm::from_mm(0.6),
+        LayerId(0),
+        Some(b5),
+    );
+    // Dedicated distractor pads for `1068` and `1073` (resolved=0, resolved==required) with movable b7 tracks!
+    let p_zero = b.add_pad(
+        "G_ZERO",
+        Point::mm(15.0, 28.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(gnd),
+        None,
+    );
+    let p_full = b.add_pad(
+        "G_FULL",
+        Point::mm(22.0, 28.0),
+        PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        0,
+        LayerSet::Single(LayerId(0)),
+        Some(gnd),
+        None,
+    );
+    // Same-net SMD pad on TOP touching G_ST2's +X corridor (must NOT block -> kills `1150 != -> ==`!).
+    b.add_smd_circle_pad(
+        "G_SAME_IN",
+        Point::mm(29.0, 15.0),
+        Nm::from_um(400),
+        LayerId(0),
+        Some(gnd),
+    );
+
+    let mut board = b.build();
+    // Make G_SAME_IN solid-connected so it doesn't carve a thermal void over G_ST2's +X spoke tip.
+    board
+        .pads
+        .iter_mut()
+        .find(|p| p.name == "G_SAME_IN")
+        .unwrap()
+        .zone_connect = Some(PadConnection::Solid);
+    // Block -Y of G_ST1 and G_ST2 with keepouts; leave +Y open (1 resolved spoke each).
+    for (name, rect) in [
+        ("ko1_s", Rect::from_mm(13.5, 13.0, 16.5, 14.3)),
+        ("ko2_s", Rect::from_mm(26.5, 13.0, 29.5, 14.3)),
+        ("ko2_w", Rect::from_mm(26.0, 13.5, 27.3, 16.5)),
+        // Pre-block 2 of 4 spokes on HI_PAD so adding 1 track on +X starves HI_PAD (0 -> 1)!
+        ("kohi_w", Rect::from_mm(36.0, 23.5, 37.3, 26.5)),
+        ("kohi_s", Rect::from_mm(36.5, 23.0, 39.5, 24.3)),
+    ] {
+        board.keepouts.push(pcb_core::Keepout {
+            name: name.into(),
+            rect,
+            polygon: None,
+            layers: LayerSet::Single(LayerId(0)),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+    }
+    let mut zo_gnd = make_zone_outline(
+        gnd,
+        LayerId(0),
+        6_000_000,
+        6_000_000,
+        34_000_000,
+        34_000_000,
+    );
+    zo_gnd.min_resolved_spokes = Some(2);
+    let mut zo_hi = make_zone_outline(
+        hi,
+        LayerId(0),
+        35_000_000,
+        20_000_000,
+        44_000_000,
+        34_000_000,
+    );
+    zo_hi.priority = 5;
+    zo_hi.clearance = Nm::from_mm(3.0); // huge clearance on HI zone so picking HI zone (`1089 && -> ||`) breaks corridors!
+    zo_hi.min_resolved_spokes = Some(2);
+    board.zones.extend([zo_gnd, zo_hi]);
+
+    // Tracks:
+    // - On G_ST1's -X corridor [13.75..14.4, 14.675..15.325]: 5 distinct nets (b1..b5) -> skipped (> 4)!
+    // - On G_ST1's +X corridor [15.6..16.25, 14.675..15.325]: 4 distinct nets (b1..b4) -> attempted (<= 4)!
+    //   With b1 track at EXACT distance hw = 150um from corridor right edge (x = 16.25 + 0.15 = 16.40) -> kills `1169` & `1181`!
+    //   And same-net gnd track inside +X corridor (must NOT be blocker -> kills `1166 || -> &&`)!
+    // - On G_ST2's +X corridor [28.6..29.25, 14.675..15.325]: b1 via at EXACT distance vr = 300um (x = 29.25 + 0.30 = 29.55)
+    //   + same-net gnd via inside corridor (kills `1197 || -> &&`) + foreign blind via on Layer 1 only (kills `1200 && -> ||`)!
+    let mut tracks = vec![
+        // 5 blockers on G_ST1 -X:
+        Track {
+            net: b1,
+            layer: LayerId(0),
+            start: Point::mm(14.0, 12.0),
+            end: Point::mm(14.0, 18.0),
+            width: Nm::from_um(150),
+        },
+        Track {
+            net: b2,
+            layer: LayerId(0),
+            start: Point::mm(14.1, 12.0),
+            end: Point::mm(14.1, 18.0),
+            width: Nm::from_um(150),
+        },
+        Track {
+            net: b3,
+            layer: LayerId(0),
+            start: Point::mm(14.2, 12.0),
+            end: Point::mm(14.2, 18.0),
+            width: Nm::from_um(150),
+        },
+        Track {
+            net: b4,
+            layer: LayerId(0),
+            start: Point::mm(14.3, 12.0),
+            end: Point::mm(14.3, 18.0),
+            width: Nm::from_um(150),
+        },
+        Track {
+            net: b5,
+            layer: LayerId(0),
+            start: Point::mm(13.9, 12.0),
+            end: Point::mm(13.9, 18.0),
+            width: Nm::from_um(150),
+        },
+        // 4 blockers on G_ST1 +X (b1 at exact boundary x=16_250_000 + 150_001 = hw + 1.0 -> kills `1180:29 + -> *`!):
+        Track {
+            net: b1,
+            layer: LayerId(0),
+            start: Point::nm(16_400_001, 12_000_000),
+            end: Point::nm(16_400_001, 18_000_000),
+            width: Nm::from_um(300),
+        },
+        // Locked (HI) track at dist=200um (> hw + 1.0 = 151um, inside tr_bb!) -> kills `1168:50 * 0.5 -> +`/`/`!
+        Track {
+            net: hi,
+            layer: LayerId(0),
+            start: Point::mm(16.45, 12.0),
+            end: Point::mm(16.45, 18.0),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: b2,
+            layer: LayerId(0),
+            start: Point::mm(15.9, 12.0),
+            end: Point::mm(15.9, 18.0),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: b3,
+            layer: LayerId(0),
+            start: Point::mm(16.0, 12.0),
+            end: Point::mm(16.0, 18.0),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: b4,
+            layer: LayerId(0),
+            start: Point::mm(16.1, 12.0),
+            end: Point::mm(16.1, 18.0),
+            width: Nm::from_um(200),
+        },
+        // Same-net GND track inside G_ST1 +X corridor (must NOT be blocker):
+        Track {
+            net: gnd,
+            layer: LayerId(0),
+            start: Point::mm(16.2, 14.8),
+            end: Point::mm(16.2, 15.2),
+            width: Nm::from_um(100),
+        },
+        // Blocking track on G_ST2 +X (b6) so G_ST2 requires a separate round from G_ST1!
+        Track {
+            net: b6,
+            layer: LayerId(0),
+            start: Point::mm(28.9, 12.0),
+            end: Point::mm(28.9, 18.0),
+            width: Nm::from_um(300),
+        },
+        // Movable b7 tracks on G_ST2 -X (blocked by F_SMD_BLOCK_W), G_ZERO +X, G_FULL +X, HI_PAD +X:
+        // b7 must NEVER be un-skipped (kills `1068`, `1073`, `1150:62`)!
+        Track {
+            net: b7,
+            layer: LayerId(0),
+            start: Point::mm(27.0, 14.0),
+            end: Point::mm(27.0, 16.0),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: b7,
+            layer: LayerId(0),
+            start: Point::mm(16.0, 27.0),
+            end: Point::mm(16.0, 29.0),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: b7,
+            layer: LayerId(0),
+            start: Point::mm(23.0, 27.0),
+            end: Point::mm(23.0, 29.0),
+            width: Nm::from_um(200),
+        },
+        Track {
+            net: b7,
+            layer: LayerId(0),
+            start: Point::mm(43.0, 24.0),
+            end: Point::mm(43.0, 26.0),
+            width: Nm::from_um(200),
+        },
+    ];
+    let gnd_same_via = Via::standard(
+        gnd,
+        Point::mm(29.1, 15.0),
+        Nm::from_um(400),
+        Nm::from_um(200),
+        LayerId(0),
+        LayerId(1),
+    );
+    let b5_blind_via = Via::standard(
+        b5,
+        Point::mm(29.0, 15.0),
+        Nm::from_um(400),
+        Nm::from_um(200),
+        LayerId(1),
+        LayerId(1),
+    );
+    let mut vias = vec![
+        // Foreign b8 via at exact boundary vr + 1.0 = 300_001 nm from G_ST2 +X corridor right edge (29_250_000 + 300_001):
+        // kills `1205:31 + 1.0 -> - 1.0 / * 1.0`!
+        Via::standard(
+            b8,
+            Point::nm(29_550_001, 15_000_000),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId(0),
+            LayerId(1),
+        ),
+        // Locked (HI) via at dist=400um (> vr + 1.0 = 300_001) from G_ST2 +X corridor right edge:
+        // kills `1203:65 * 0.5 -> +`/`/`!
+        Via::standard(
+            hi,
+            Point::mm(29.65, 15.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId(0),
+            LayerId(1),
+        ),
+        // Same-net via & Layer-1-only foreign blind via inside G_ST2 +X corridor (both placed in `locked_immutable_vias`
+        // so failing to skip them sets `hits_locked_foreign = true` -> kills `1196:25` and `1199:63`!):
+        gnd_same_via.clone(),
+        b5_blind_via.clone(),
+    ];
+    let mut locked_vias = FxHashSet::default();
+    locked_vias.insert(via_multi_key(&gnd_same_via));
+    locked_vias.insert(via_multi_key(&b5_blind_via));
+
+    let ctx = PourContext::new(&board).unwrap();
+    let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+    // Inject distractor starved_thermals (resolved=0, resolved==required, foreign) and foreign isolated island
+    // to exercise lines 1068 and 1073!
+    state
+        .result
+        .starved_thermals
+        .push(crate::StarvedThermalPad {
+            pad: p_zero,
+            layer: LayerId(0),
+            net: gnd,
+            resolved_spokes: 0,
+            required_spokes: 2,
+        });
+    state
+        .result
+        .starved_thermals
+        .push(crate::StarvedThermalPad {
+            pad: p_full,
+            layer: LayerId(0),
+            net: gnd,
+            resolved_spokes: 2,
+            required_spokes: 2,
+        });
+    state
+        .result
+        .starved_thermals
+        .push(crate::StarvedThermalPad {
+            pad: p_hi_dist,
+            layer: LayerId(0),
+            net: hi,
+            resolved_spokes: 1,
+            required_spokes: 2,
+        });
+    state
+        .result
+        .isolated_thermal_islands
+        .push(crate::IsolatedThermalIsland {
+            net: hi,
+            layer: LayerId(0),
+            pad: p_hi_dist,
+            polygon: rect_poly(41_000_000, 24_000_000, 43_500_000, 26_500_000),
+        });
+    let _ = (p_st1, p_st2);
+    // Dedicated guard check for `1068` (`net == net_id && resolved > 0 && resolved < required`)
+    // and `1073` (`isl.net == net_id && !targets.contains(...)`):
+    // With ONLY distractors actionable (G_ST1/G_ST2 have no movable blockers when b1..b6 are locked),
+    // `MockRouter` must NEVER be called!
+    {
+        let mut st_guard = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+        st_guard.result.starved_thermals.insert(
+            0,
+            crate::StarvedThermalPad {
+                pad: p_zero,
+                layer: LayerId(0),
+                net: gnd,
+                resolved_spokes: 0,
+                required_spokes: 2,
+            },
+        );
+        st_guard.result.starved_thermals.insert(
+            0,
+            crate::StarvedThermalPad {
+                pad: p_full,
+                layer: LayerId(0),
+                net: gnd,
+                resolved_spokes: 2,
+                required_spokes: 2,
+            },
+        );
+        st_guard.result.starved_thermals.insert(
+            0,
+            crate::StarvedThermalPad {
+                pad: p_hi_dist,
+                layer: LayerId(0),
+                net: hi,
+                resolved_spokes: 1,
+                required_spokes: 2,
+            },
+        );
+        st_guard
+            .result
+            .isolated_thermal_islands
+            .push(crate::IsolatedThermalIsland {
+                net: hi,
+                layer: LayerId(0),
+                pad: p_hi_dist,
+                polygon: rect_poly(41_000_000, 24_000_000, 43_500_000, 26_500_000),
+            });
+        let mut tr_g = tracks.clone();
+        let mut vi_g = vias.clone();
+        let mut stats_g = RecoveryStats::default();
+        let mut lock_all_real: FxHashSet<NetId> = FxHashSet::default();
+        lock_all_real.extend([hi, b1, b2, b3, b4, b5, b6, b8]);
+        let r_never = MockRouter::new(|_, _, _| {
+            panic!("distractor starved/isolated targets must never invoke router")
+        });
+        super::recover_starved_thermals(
+            &r_never,
+            &RecoveryContext::new(&board, &ctx, &PourPipelineConfig::default(), None),
+            &mut RecoveryState {
+                state: &mut st_guard,
+                tracks: &mut tr_g,
+                vias: &mut vi_g,
+                stats: &mut stats_g,
+            },
+            gnd,
+            &FxHashSet::default(),
+            &locked_vias,
+            &lock_all_real,
+        )
+        .unwrap();
+        assert!(!stats_g.modified);
+    }
+
+    assert_eq!(super::count_thermal_relief_issues(&state.result, gnd), 2);
+
+    // First verify `higher_starved_regressed`: router clears G_ST1's +X blockers but adds a track
+    // starving HI_PAD on +X -> MUST be rejected!
+    let mut hi_set = FxHashSet::default();
+    hi_set.insert(hi);
+    let mut st_hi_reg = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+    let mut tr_hr = tracks.clone();
+    let mut vi_hr = vias.clone();
+    let mut stats_hr = RecoveryStats::default();
+    let r_starve_hi = MockRouter::new(move |_, seed, _| {
+        let mut ts = seed.locked_tracks.clone();
+        // Add tracks blocking +X and +Y of HI_PAD (38, 25) -> HI_PAD goes 0 -> 1 starved!
+        ts.push(Track {
+            net: b1,
+            layer: LayerId(0),
+            start: Point::mm(39.0, 23.0),
+            end: Point::mm(39.0, 27.0),
+            width: Nm::from_um(300),
+        });
+        route_out(ts, seed.locked_vias.clone(), RouteStats::default())
+    });
+    super::recover_starved_thermals(
+        &r_starve_hi,
+        &RecoveryContext::new(&board, &ctx, &PourPipelineConfig::default(), None),
+        &mut RecoveryState {
+            state: &mut st_hi_reg,
+            tracks: &mut tr_hr,
+            vias: &mut vi_hr,
+            stats: &mut stats_hr,
+        },
+        gnd,
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+        &hi_set,
+    )
+    .unwrap();
+    assert!(
+        !stats_hr.modified,
+        "candidate that starves higher-priority HI_PAD must be rejected"
+    );
+
+    // Now run 2-round recovery: round 1 resolves G_ST1 (b1..b4 cleared -> cur_starved 2 -> 1),
+    // round 2 resolves G_ST2 (b6 & b8 cleared -> cur_starved 1 -> 0)!
+    let r_two_rounds = MockRouter::new(move |_, seed, call_idx| {
+        assert!(
+            seed.skip_nets.contains(&b7),
+            "distractor pads/foreign SMD corridor (b7) must never be targeted"
+        );
+        if call_idx == 0 {
+            assert!(
+                !seed.skip_nets.contains(&b1),
+                "b1 must be in blocking_nets on round 1"
+            );
+            assert!(
+                seed.skip_nets.contains(&b5),
+                "5-blocker -X corridor must be skipped so b5 stays skipped"
+            );
+        } else {
+            assert!(
+                !seed.skip_nets.contains(&b6),
+                "b6 must be in blocking_nets on round 2"
+            );
+            assert!(
+                !seed.skip_nets.contains(&b8),
+                "b8 via at exact vr+1.0 boundary must be in blocking_nets on round 2"
+            );
+        }
+        // Return locked tracks/vias (moving the blocking nets away cleanly).
+        route_out(
+            seed.locked_tracks.clone(),
+            seed.locked_vias.clone(),
+            RouteStats::default(),
+        )
+    });
+    let mut stats = RecoveryStats::default();
+    super::recover_starved_thermals(
+        &r_two_rounds,
+        &RecoveryContext::new(&board, &ctx, &PourPipelineConfig::default(), None),
+        &mut RecoveryState {
+            state: &mut state,
+            tracks: &mut tracks,
+            vias: &mut vias,
+            stats: &mut stats,
+        },
+        gnd,
+        &FxHashSet::default(),
+        &locked_vias,
+        &hi_set,
+    )
+    .unwrap();
+    assert!(stats.modified);
+    assert_eq!(
+        stats.tier3_iters, 2,
+        "must take 2 rounds to resolve both G_ST1 and G_ST2"
+    );
+    assert_eq!(super::count_thermal_relief_issues(&state.result, gnd), 0);
+}
+
+#[test]
+fn recover_starved_thermals_island_expand_catches_movable_fence_track() {
+    // Tests `isl_expand = zo.clearance + zo.min_thickness` (`1104 + -> -`):
+    // zo.clearance = 200um, zo.min_thickness = 200um -> isl_expand = 400um (whereas `-` = 0um!).
+    // A movable `sig` fence track on TOP sits at distance 350um from `isl.polygon` (outside `ibb`,
+    // inside `ibb.expand(400um)`!). Moving it opens the island without needing Phase C!
+    let mut b = Board::builder("isl_exp", Rect::from_mm(5.0, 5.0, 25.0, 25.0)).layers(2);
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+    b.add_tht_pad(
+        "GM1",
+        Point::mm(8.0, 15.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "GM2",
+        Point::mm(8.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "G_ISO",
+        Point::mm(17.0, 15.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    let mut board = b.build();
+    let mut z_top = make_zone_outline(
+        gnd,
+        LayerId(0),
+        6_000_000,
+        6_000_000,
+        24_000_000,
+        24_000_000,
+    );
+    z_top.min_resolved_spokes = Some(2);
+    board.zones.push(z_top);
+    board.zones.push(make_zone_outline(
+        gnd,
+        LayerId(1),
+        6_000_000,
+        6_000_000,
+        24_000_000,
+        24_000_000,
+    ));
+
+    let mut tracks = vec![
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(14.5, 12.5),
+            end: Point::mm(19.5, 12.5),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(19.5, 12.5),
+            end: Point::mm(19.5, 17.5),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(19.5, 17.5),
+            end: Point::mm(14.5, 17.5),
+            width: Nm::from_um(300),
+        },
+        Track {
+            net: sig,
+            layer: LayerId(0),
+            start: Point::mm(14.5, 17.5),
+            end: Point::mm(14.5, 12.5),
+            width: Nm::from_um(300),
+        },
+    ];
+    let mut vias = Vec::new();
+    let ctx = PourContext::new(&board).unwrap();
+    let mut state = ctx.fill_initial(&board, &tracks, &vias).unwrap();
+    assert_eq!(state.result.isolated_thermal_islands.len(), 1);
+
+    let r = MockRouter::new(|_, seed, _| {
+        route_out(
+            seed.locked_tracks.clone(),
+            seed.locked_vias.clone(),
+            RouteStats::default(),
+        )
+    });
+    let mut stats = RecoveryStats::default();
+    super::recover_starved_thermals(
+        &r,
+        &RecoveryContext::new(&board, &ctx, &PourPipelineConfig::default(), None),
+        &mut RecoveryState {
+            state: &mut state,
+            tracks: &mut tracks,
+            vias: &mut vias,
+            stats: &mut stats,
+        },
+        gnd,
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+    )
+    .unwrap();
+    assert!(
+        stats.modified,
+        "isl_expand = clearance + min_thickness must catch fence track"
+    );
+    assert!(state.result.isolated_thermal_islands.is_empty());
+}

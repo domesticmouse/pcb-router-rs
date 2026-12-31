@@ -16,7 +16,7 @@ use crate::connectivity::{CandidateZone, extract_and_prune_dead_copper};
 use crate::geom::{
     IntBbox, board_substrate_inset, board_substrate_inset_by, ceil_half_i64, circumscribed_capsule,
     circumscribed_circle, circumscribed_pad_drill_halo, circumscribed_pad_halo_shapes,
-    circumscribed_track_halo, circumscribed_via_halo, difference_shapes, difference_with_contours,
+    circumscribed_track_halo, difference_shapes, difference_with_contours,
     int_shapes_to_filled_polygons, intersect_shapes, morphological_opening,
     offset_shapes_outward_conservative, polygon_to_ccw_contour, push_pad_halo, rect_to_ccw_contour,
     thermal_spokes_for_pad, union_contours, union_shapes, validate_board_coordinates,
@@ -679,16 +679,9 @@ fn fill_layer_zones(
             } else {
                 let cu_r =
                     ceil_half_i64(via.diameter.max(via.drill).0.max(0)).saturating_add(req.0);
-                let drill_r = if min_hole_clr > Nm::ZERO {
-                    ceil_half_i64(via.drill.0.max(0)).saturating_add(min_hole_clr.0)
-                } else {
-                    0
-                };
-                if drill_r > cu_r {
-                    obstacle_contours.push(circumscribed_circle(via.position, drill_r));
-                } else {
-                    obstacle_contours.push(circumscribed_via_halo(via, req.0));
-                }
+                let drill_r =
+                    ceil_half_i64(via.drill.0.max(0)).saturating_add(min_hole_clr.0.max(0));
+                obstacle_contours.push(circumscribed_circle(via.position, cu_r.max(drill_r)));
             }
         }
 
@@ -1000,20 +993,18 @@ fn fill_layer_zones(
                             if crate::geom::int_shapes_contains_point(pour_shapes, c) {
                                 return true;
                             }
-                            if shift > 1.0 {
-                                let p1 = i_overlay::i_float::int::point::IntPoint::new(
-                                    (tip_cx + perp_x * shift).round() as i64,
-                                    (tip_cy + perp_y * shift).round() as i64,
-                                );
-                                let p2 = i_overlay::i_float::int::point::IntPoint::new(
-                                    (tip_cx - perp_x * shift).round() as i64,
-                                    (tip_cy - perp_y * shift).round() as i64,
-                                );
-                                return crate::geom::int_shapes_contains_point(pour_shapes, p1)
-                                    || crate::geom::int_shapes_contains_point(pour_shapes, p2);
-                            }
-                            false
+                            let p1 = i_overlay::i_float::int::point::IntPoint::new(
+                                (tip_cx + perp_x * shift).round() as i64,
+                                (tip_cy + perp_y * shift).round() as i64,
+                            );
+                            let p2 = i_overlay::i_float::int::point::IntPoint::new(
+                                (tip_cx - perp_x * shift).round() as i64,
+                                (tip_cy - perp_y * shift).round() as i64,
+                            );
+                            crate::geom::int_shapes_contains_point(pour_shapes, p1)
+                                || crate::geom::int_shapes_contains_point(pour_shapes, p2)
                         };
+                        let track_spokes = required_spokes != 0;
                         let mut spoke_resolved = false;
                         let mut this_spoke_pieces: IntShapes<i64> = Vec::new();
                         for piece in opened {
@@ -1036,7 +1027,7 @@ fn fill_layer_zones(
                             }
                             let in_pour = intersect_shapes(&single, &nearby_pour);
                             if !in_pour.is_empty() && tip_in_pour(&nearby_pour) {
-                                if required_spokes > 0 {
+                                if track_spokes {
                                     this_spoke_pieces.extend(single.iter().cloned());
                                 }
                                 valid_spoke_shapes.extend(single);
@@ -1045,13 +1036,13 @@ fn fill_layer_zones(
                         }
                         if spoke_resolved {
                             resolved_spokes += 1;
-                            if required_spokes > 0 && !this_spoke_pieces.is_empty() {
+                            if !this_spoke_pieces.is_empty() {
                                 this_pad_spokes.push(this_spoke_pieces);
                             }
                         }
                     }
 
-                    if required_spokes > 0 && !this_pad_spokes.is_empty() {
+                    if !this_pad_spokes.is_empty() {
                         let mut union_bb: Option<IntBbox> = None;
                         for sp in &this_pad_spokes {
                             if let Some(bb) = IntBbox::from_shapes(sp) {
@@ -1066,7 +1057,7 @@ fn fill_layer_zones(
                         }
                     }
 
-                    if required_spokes > 0 && resolved_spokes < required_spokes {
+                    if resolved_spokes < required_spokes {
                         let core = pad_core.get_or_insert_with(|| build_pad_core_shapes(pad));
                         let overlaps_outline = !intersect_shapes(core, &outline_shapes).is_empty();
                         let covered_by_higher_same_net =
@@ -1088,7 +1079,7 @@ fn fill_layer_zones(
                     }
                 }
             }
-            if required_spokes > 0 && !pad_valid_spokes.is_empty() {
+            if !pad_valid_spokes.is_empty() {
                 collect_isolated_thermal_islands(
                     board,
                     group.net,
@@ -1149,12 +1140,11 @@ fn push_foreign_pad_teardrop_halos(
     poly_obstacle_shapes: &mut Vec<IntShapes<i64>>,
 ) -> Result<(), PourError> {
     let pad_center = pad.copper_center();
-    let pad_min_r = (pad.shape.min_extent().0 as f64) * 0.5;
-    let pad_max_r = (pad.shape.max_extent().0 as f64) * 0.5;
-    if pad_min_r <= 0.0 || pad_max_r <= 0.0 {
+    if pad.shape.min_extent().0 <= 0 {
         return Ok(());
     }
-    let td_extra = (pad.shape.max_extent().0 as f64 * 0.5).min(1_000_000.0);
+    let pad_max_r = (pad.shape.max_extent().0 as f64) * 0.5;
+    let td_extra = pad_max_r.min(1_000_000.0);
 
     for tr in tracks {
         if tr.layer != layer || tr.net != pad_net {
@@ -3511,13 +3501,17 @@ mod tests {
             None,
         );
         let mut board = b.build();
+        // Block -X, +Y, -Y; on +X, put a keepout covering ONLY the north half from x=11.18..13.0, y=9.99..12.0
+        // (with thermal_bridge_width = min_thickness = 250um so shift = 0 and tip is at (11.221, 10.0)).
+        // Then the south half of the +X spoke (y=9.875..9.99) intersects the intact south pour (`!in_pour.is_empty() == true`)
+        // while the tip (11.221, 10.0) is inside the keepout (`tip_in_pour == false`), killing `1029:52 && -> ||`!
         for (name, min, max) in [
             ("block_west", Point::mm(8.0, 8.0), Point::mm(9.3, 12.0)),
-            ("block_north", Point::mm(8.0, 10.7), Point::mm(12.0, 12.0)),
-            ("block_south", Point::mm(8.0, 8.0), Point::mm(12.0, 9.3)),
+            ("block_north", Point::mm(8.0, 10.7), Point::mm(10.8, 12.0)),
+            ("block_south", Point::mm(8.0, 8.0), Point::mm(10.8, 9.3)),
             (
-                "block_east_near_gap",
-                Point::mm(11.12, 8.0),
+                "block_east_tip_only",
+                Point::mm(11.18, 9.99),
                 Point::mm(13.0, 12.0),
             ),
         ] {
@@ -3541,7 +3535,7 @@ mod tests {
         );
         zone.min_thickness = Nm::from_um(250);
         zone.thermal_gap = Nm::from_um(500);
-        zone.thermal_bridge_width = Nm::from_um(500);
+        zone.thermal_bridge_width = Nm::from_um(250);
         zone.min_resolved_spokes = Some(2);
         board.zones.push(zone);
         let pour = fill_zones(&board, &[], &[]).expect("fill_zones");
@@ -3550,10 +3544,650 @@ mod tests {
             .iter()
             .find(|s| s.pad == p_starved && s.layer == LayerId::TOP)
             .expect("G_STARVED must be reported in starved_thermals");
-        assert!(
-            st.resolved_spokes < 2,
-            "expected < 2 resolved spokes for grazing tip, got {}",
+        assert_eq!(
+            st.resolved_spokes, 0,
+            "expected 0 resolved spokes for grazing tip, got {}",
             st.resolved_spokes
+        );
+    }
+
+    #[test]
+    fn pad_spoke_tip_radii_exact_asymmetric_values() {
+        let mut b = Board::builder("tip_radii", Rect::from_mm(0.0, 0.0, 10.0, 10.0));
+        let gnd = b.add_net("GND");
+        b.add_pad(
+            "P1",
+            Point::mm(5.0, 5.0),
+            PadShape::Rect {
+                width: Nm::from_mm(1.2),
+                height: Nm::from_mm(0.8),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+        let board = b.build();
+        let radii = pad_spoke_tip_radii(&board.pads[0], Nm::from_um(200), Nm::from_um(300));
+        let gap_circ = crate::geom::circumscribed_radius(200_000, crate::geom::CIRCLE_SIDES) as f64;
+        let expected_overlap = 150_000.0 * 0.95; // 142_500.0
+        assert!((radii[0] - (600_000.0 + gap_circ + expected_overlap)).abs() < 1e-6);
+        assert!((radii[1] - (600_000.0 + gap_circ + expected_overlap)).abs() < 1e-6);
+        assert!((radii[2] - (400_000.0 + gap_circ + expected_overlap)).abs() < 1e-6);
+        assert!((radii[3] - (400_000.0 + gap_circ + expected_overlap)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn push_foreign_pad_teardrop_halos_exact_geometry_and_filters() {
+        let mut b = Board::builder("td_halos", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+        let sig = b.add_net("SIG");
+        let other = b.add_net("OTHER");
+        b.add_smd_circle_pad(
+            "C1",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0), // max_r = 500_000
+            LayerId::TOP,
+            Some(sig),
+        );
+        b.add_smd_rect_pad(
+            "R1",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.6), // max_r = 500_000, shoulder_scale = 1.15 -> 575_000
+            LayerId::TOP,
+            Some(sig),
+        );
+        let board = b.build();
+
+        // Diagonal track touching at `end` (not `start`) so `tr.end` branch & dy/dist are exercised,
+        // plus distractors on wrong layer, wrong net, and non-touching.
+        let tracks = vec![
+            Track {
+                net: sig,
+                layer: LayerId::BOTTOM, // wrong layer
+                start: Point::mm(10.0, 10.0),
+                end: Point::mm(13.0, 14.0),
+                width: Nm::from_um(200),
+            },
+            Track {
+                net: other, // wrong net
+                layer: LayerId::TOP,
+                start: Point::mm(10.0, 10.0),
+                end: Point::mm(13.0, 14.0),
+                width: Nm::from_um(200),
+            },
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 2.0), // non-touching
+                end: Point::mm(4.0, 2.0),
+                width: Nm::from_um(200),
+            },
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(13.0, 14.0), // far
+                end: Point::mm(10.0, 10.0),   // near (touches pad at `end`!)
+                width: Nm::from_um(200),      // half_w = 100_000
+            },
+        ];
+
+        let mut circle_shapes = Vec::new();
+        push_foreign_pad_teardrop_halos(
+            &board.pads[0],
+            sig,
+            LayerId::TOP,
+            &tracks,
+            0,
+            &mut circle_shapes,
+        )
+        .expect("circle td");
+        assert_eq!(
+            circle_shapes.len(),
+            1,
+            "only matching touching track emits halo"
+        );
+        let cbb = IntBbox::from_shapes(&circle_shapes[0]).expect("cbb");
+        // dx = 3mm, dy = 4mm, dist = 5mm -> ux = 0.6, uy = 0.8, px = -0.8, py = 0.6.
+        // reach = 500_000 * 0.5 + 500_000 = 750_000 -> tx = 10_000_000 + 450_000 = 10_450_000,
+        // ty = 10_000_000 + 600_000 = 10_600_000.
+        // Tip corners: (tx ± px*100_000, ty ± py*100_000) -> max_y = 10_660_000, max_x = 10_530_000.
+        // Circle shoulder_r = 500_000 -> base corners: (10_000_000 ± 400_000, 10_000_000 ∓ 300_000) -> min_x = 9_600_000, min_y = 9_700_000.
+        assert!(
+            (cbb.max_y - 10_660_000).abs() <= 2_000,
+            "circle max_y={}",
+            cbb.max_y
+        );
+        assert!(
+            (cbb.max_x - 10_530_000).abs() <= 2_000,
+            "circle max_x={}",
+            cbb.max_x
+        );
+        assert!(
+            (cbb.min_x - 9_600_000).abs() <= 2_000,
+            "circle min_x={}",
+            cbb.min_x
+        );
+        assert!(
+            (cbb.min_y - 9_700_000).abs() <= 2_000,
+            "circle min_y={}",
+            cbb.min_y
+        );
+
+        let mut rect_shapes = Vec::new();
+        push_foreign_pad_teardrop_halos(
+            &board.pads[1],
+            sig,
+            LayerId::TOP,
+            &tracks,
+            0,
+            &mut rect_shapes,
+        )
+        .expect("rect td");
+        assert_eq!(rect_shapes.len(), 1);
+        let rbb = IntBbox::from_shapes(&rect_shapes[0]).expect("rbb");
+        // Rect shoulder_r = 500_000 * 1.15 = 575_000 -> base min_x = 10_000_000 - 460_000 = 9_540_000!
+        assert!(
+            rbb.min_x < cbb.min_x - 40_000,
+            "rect teardrop shoulder must be wider than circle: rect={} vs circle={}",
+            rbb.min_x,
+            cbb.min_x
+        );
+    }
+
+    #[test]
+    fn thermal_spoke_plus_y_only_shifted_tip_and_higher_priority_same_net() {
+        // 1. Pad with ONLY +Y spoke open, plus a centerline-blocked wide spoke (shift > 0) on +Y:
+        //    kills match arm 2 deletion, `+` -> `-`/`*` on FRAC_PI_2, and shift arithmetic.
+        let mut b = Board::builder("plus_y_shift", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        let p_y = b.add_pad(
+            "P_Y",
+            Point::mm(10.0, 10.0),
+            PadShape::Rect {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(1.0),
+            },
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(gnd),
+            None,
+        );
+        let mut board = b.build();
+        // Block -X, +X, and -Y completely; leave ONLY a narrow strip at x=[9.65..9.95] on +Y open
+        // so centerline `c` (x=10.0) and `p2` (x=10.2) are blocked while `p1` (x=9.8, shift=200um)
+        // is inside pour! (Kills `shift * 0.5` -> `+ 0.5` and `perp_x * shift` -> `perp_x + shift`.)
+        for (name, min, max) in [
+            ("block_west", Point::mm(8.0, 8.0), Point::mm(9.4, 12.0)),
+            ("block_east", Point::mm(10.6, 8.0), Point::mm(12.0, 12.0)),
+            ("block_south", Point::mm(8.0, 8.0), Point::mm(12.0, 9.4)),
+            (
+                "block_north_right",
+                Point::mm(9.95, 10.75),
+                Point::mm(11.0, 11.5),
+            ),
+            (
+                "block_north_far_left",
+                Point::mm(9.0, 10.75),
+                Point::mm(9.65, 11.5),
+            ),
+        ] {
+            board.keepouts.push(pcb_core::Keepout {
+                name: name.into(),
+                rect: Rect::new(min, max),
+                polygon: None,
+                layers: LayerSet::Single(LayerId::TOP),
+                restrictions: pcb_core::KeepoutRestrictions {
+                    tracks: false,
+                    vias: false,
+                    copper_pours: true,
+                },
+            });
+        }
+        let mut zone = ZoneOutline::new(
+            gnd,
+            LayerId::TOP,
+            rect_poly(1.0, 1.0, 19.0, 19.0),
+            Nm::from_um(200),
+        );
+        zone.min_thickness = Nm::from_um(200);
+        zone.thermal_gap = Nm::from_um(200);
+        zone.thermal_bridge_width = Nm::from_um(600); // shift = (600 - 200) * 0.5 = 200um
+        zone.min_resolved_spokes = Some(2);
+        board.zones.push(zone);
+
+        let pour = fill_zones(&board, &[], &[]).expect("fill plus_y");
+        let st = pour
+            .starved_thermals
+            .iter()
+            .find(|s| s.pad == p_y)
+            .expect("P_Y should be starved (1 of 2 spokes)");
+        assert_eq!(
+            st.resolved_spokes, 1,
+            "+Y spoke must resolve via shifted tip even with centerline notched"
+        );
+
+        // 2. Higher-priority overlapping zones:
+        //    - Higher-priority FOREIGN zone overlapping P_Y must NOT suppress starved thermal.
+        //    - Higher-priority SAME-NET zone NOT overlapping P_Y must NOT suppress starved thermal.
+        //    - Higher-priority SAME-NET zone overlapping P_Y MUST suppress starved thermal from lower zone.
+        let mut board_hi_foreign = board.clone();
+        let mut z_vcc_hi = ZoneOutline::new(
+            vcc,
+            LayerId::TOP,
+            rect_poly(9.0, 9.0, 11.0, 11.0),
+            Nm::from_um(200),
+        );
+        z_vcc_hi.priority = 5;
+        board_hi_foreign.zones.push(z_vcc_hi);
+        // Add a non-overlapping higher-priority GND zone far away at [1.5..4.0, 1.5..4.0].
+        let mut z_gnd_far = ZoneOutline::new(
+            gnd,
+            LayerId::TOP,
+            rect_poly(1.5, 1.5, 4.0, 4.0),
+            Nm::from_um(200),
+        );
+        z_gnd_far.priority = 4;
+        board_hi_foreign.zones.push(z_gnd_far);
+        let pour_hi_f = fill_zones(&board_hi_foreign, &[], &[]).expect("hi foreign");
+        assert!(
+            pour_hi_f.starved_thermals.iter().any(|s| s.pad == p_y),
+            "foreign overlapping or non-overlapping same-net higher-priority zone must not suppress starved thermal"
+        );
+    }
+
+    #[test]
+    fn collect_isolated_thermal_islands_filters_and_non_isolated_spoke_threshold() {
+        // Board with SMD pad (index 0) and THT pad G_ISO (index 1) enclosed by a signal ring,
+        // plus a second THT pad G_MAIN outside.
+        let mut b = Board::builder("iso_filters", Rect::from_mm(0.0, 0.0, 24.0, 20.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        // Pad 0: SMD pad (non-THT) on GND -> forces `find(|p| p.id == sole_pad_id)` past index 0!
+        b.add_smd_circle_pad(
+            "G_SMD",
+            Point::mm(3.0, 3.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(gnd),
+        );
+        // Pad 1: THT pad inside isolated ring on TOP.
+        let p_iso = b.add_tht_pad(
+            "G_ISO",
+            Point::mm(13.0, 10.0),
+            Nm::from_mm(1.6),
+            Nm::from_mm(0.8),
+            Some(gnd),
+        );
+        // Pad 2: THT pad on GND in main pour.
+        b.add_tht_pad(
+            "G_MAIN",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(1.6),
+            Nm::from_mm(0.8),
+            Some(gnd),
+        );
+        // Pad 3: Foreign SMD pad inside the ring (must NOT trigger `has_other_pad`).
+        b.add_smd_circle_pad(
+            "S_IN",
+            Point::mm(15.0, 10.0),
+            Nm::from_um(400),
+            LayerId::TOP,
+            Some(sig),
+        );
+        // Pad 4: Same-net SMD pad on BOTTOM inside the ring's XY bbox (must NOT trigger `has_other_pad` on TOP).
+        b.add_smd_circle_pad(
+            "G_BOT_ONLY",
+            Point::mm(11.5, 11.5),
+            Nm::from_um(400),
+            LayerId::BOTTOM,
+            Some(gnd),
+        );
+
+        let mut board = b.build();
+        let mut z_top = ZoneOutline::new(
+            gnd,
+            LayerId::TOP,
+            rect_poly(1.0, 1.0, 23.0, 19.0),
+            Nm::from_um(200),
+        );
+        z_top.min_thickness = Nm::from_um(200);
+        z_top.thermal_gap = Nm::from_um(200);
+        z_top.thermal_bridge_width = Nm::from_um(250);
+        z_top.min_resolved_spokes = Some(2);
+        let z_bot = ZoneOutline::new(
+            gnd,
+            LayerId::BOTTOM,
+            rect_poly(1.0, 1.0, 23.0, 19.0),
+            Nm::from_um(200),
+        );
+        board.zones.push(z_top);
+        board.zones.push(z_bot);
+
+        let ring_tracks = vec![
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(10.0, 7.0),
+                end: Point::mm(16.0, 7.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(16.0, 7.0),
+                end: Point::mm(16.0, 13.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(16.0, 13.0),
+                end: Point::mm(10.0, 13.0),
+                width: Nm::from_um(300),
+            },
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(10.0, 13.0),
+                end: Point::mm(10.0, 7.0),
+                width: Nm::from_um(300),
+            },
+            // Distractor tracks: same-net on BOTTOM inside ring, same-net on TOP outside ring.
+            Track {
+                net: gnd,
+                layer: LayerId::BOTTOM,
+                start: Point::mm(11.0, 8.5),
+                end: Point::mm(15.0, 8.5),
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: gnd,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 16.0),
+                end: Point::mm(6.0, 16.0),
+                width: Nm::from_um(250),
+            },
+        ];
+        // Distractor vias: foreign via inside ring, non-spanning blind via inside ring, distant same-net via.
+        let distractor_vias = vec![
+            Via::standard(
+                sig,
+                Point::mm(11.2, 8.2),
+                Nm::from_um(500),
+                Nm::from_um(250),
+                LayerId::TOP,
+                LayerId::BOTTOM,
+            ),
+            Via::standard(
+                gnd,
+                Point::mm(14.8, 8.2),
+                Nm::from_um(500),
+                Nm::from_um(250),
+                LayerId::BOTTOM,
+                LayerId::BOTTOM,
+            ),
+            Via::standard(
+                gnd,
+                Point::mm(3.0, 15.0),
+                Nm::from_um(500),
+                Nm::from_um(250),
+                LayerId::TOP,
+                LayerId::BOTTOM,
+            ),
+        ];
+
+        // With only distractors, G_ISO's island MUST still be reported as isolated.
+        let pour = fill_zones(&board, &ring_tracks, &distractor_vias).expect("fill distractors");
+        assert!(
+            pour.isolated_thermal_islands
+                .iter()
+                .any(|i| i.pad == p_iso && i.layer == LayerId::TOP),
+            "distractors must not suppress isolated thermal island for G_ISO"
+        );
+
+        // Adding a same-net TOP track touching the island suppresses it.
+        let mut tracks_with_tie = ring_tracks.clone();
+        tracks_with_tie.push(Track {
+            net: gnd,
+            layer: LayerId::TOP,
+            start: Point::mm(11.5, 9.0),
+            end: Point::mm(12.0, 9.0),
+            width: Nm::from_um(250),
+        });
+        let pour_tr = fill_zones(&board, &tracks_with_tie, &distractor_vias).expect("fill tr");
+        assert!(
+            pour_tr.isolated_thermal_islands.is_empty(),
+            "same-net TOP track touching island must suppress isolated thermal island"
+        );
+
+        // With thermal_gap = 5 nm (<= CONTACT_EPS_NM, so `pad_touches_zone_poly(sole_pad)` is true!)
+        // AND an unflashed same-net THT pad on BOTTOM-only inside the TOP island (whose barrel touches
+        // main_pour), `p.id == sole_pad_id || p.net != Some(net_id) || !p.layers.contains(layer)`
+        // must STILL return false for both (kills `1310:36` and `1310:61` `|| -> &&`)!
+        let mut board_zero_gap = board.clone();
+        board_zero_gap.zones[0].thermal_gap = Nm(5);
+        // Use an axis-aligned Rect pad for G_ISO so `circumscribed_pad_halo(pad, 5)` is exact (+5nm <= CONTACT_EPS_NM)
+        // and `pad_touches_zone_poly(G_ISO)` returns true (forcing `p.id == sole_pad_id` to skip it, killing `1310:36`!).
+        board_zero_gap.pads[1].shape = PadShape::Rect {
+            width: Nm::from_mm(1.6),
+            height: Nm::from_mm(1.6),
+        };
+        board_zero_gap.pads.push(Pad {
+            id: pcb_core::PadId(101),
+            name: "G_UNFLASHED_THT".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
+            position: Point::mm(11.5, 9.0),
+            copper_offset: Point::ORIGIN,
+            shape: PadShape::Circle {
+                diameter: Nm::from_um(400),
+            },
+            rotation_mdeg: 0,
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_um(300))),
+            layers: LayerSet::Single(LayerId::BOTTOM), // NOT flashed on TOP!
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::Solid),
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        });
+        let pour_zg =
+            fill_zones(&board_zero_gap, &ring_tracks, &distractor_vias).expect("fill zero gap");
+        assert!(
+            pour_zg
+                .isolated_thermal_islands
+                .iter()
+                .any(|i| i.pad == p_iso && i.layer == LayerId::TOP),
+            "sole_pad (thermal_gap=0) and unflashed BOTTOM-only THT pad must not trigger has_other_pad"
+        );
+        let mut board_with_pad = board.clone();
+        board_with_pad.pads.push(Pad {
+            id: pcb_core::PadId(99),
+            name: "G_IN".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
+            position: Point::mm(11.5, 9.0),
+            copper_offset: Point::ORIGIN,
+            shape: PadShape::Circle {
+                diameter: Nm::from_um(400),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::Solid),
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        });
+        let pour_pad =
+            fill_zones(&board_with_pad, &ring_tracks, &distractor_vias).expect("fill pad");
+        assert!(
+            pour_pad.isolated_thermal_islands.is_empty(),
+            "second same-net solid pad on TOP touching island must suppress isolated thermal island"
+        );
+
+        // Concave (L-shaped) isolated island with a copper-pour keepout cutting out its NW corner
+        // [10.0..12.2, 10.8..13.0]: a same-net via, track, and solid pad placed INSIDE `poly_bb`
+        // at (11.0, 12.0) (in the cut-out corner, NOT touching the island polygon) must NOT
+        // suppress the isolated thermal island (kills `intersects && touches` -> `||` for via/track/pad!).
+        let mut board_l = board.clone();
+        board_l.keepouts.push(pcb_core::Keepout {
+            name: "cut_nw_corner".into(),
+            rect: Rect::from_mm(10.0, 10.8, 12.2, 13.0),
+            polygon: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+        board_l.pads.push(Pad {
+            id: pcb_core::PadId(100),
+            name: "G_CORNER_OUT".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
+            position: Point::mm(11.0, 12.0),
+            copper_offset: Point::ORIGIN,
+            shape: PadShape::Circle {
+                diameter: Nm::from_um(300),
+            },
+            rotation_mdeg: 0,
+            drill: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            net: Some(gnd),
+            zone_connect: Some(PadConnection::Solid),
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        });
+        let mut l_tracks = ring_tracks.clone();
+        l_tracks.push(Track {
+            net: gnd,
+            layer: LayerId::TOP,
+            start: Point::mm(10.8, 12.0),
+            end: Point::mm(11.2, 12.0),
+            width: Nm::from_um(200),
+        });
+        let mut l_vias = distractor_vias.clone();
+        l_vias.push(Via::standard(
+            gnd,
+            Point::mm(11.0, 12.2),
+            Nm::from_um(400),
+            Nm::from_um(200),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        ));
+        let pour_l = fill_zones(&board_l, &l_tracks, &l_vias).expect("fill concave L");
+        assert!(
+            pour_l
+                .isolated_thermal_islands
+                .iter()
+                .any(|i| i.pad == p_iso && i.layer == LayerId::TOP),
+            "same-net via/track/pad inside poly_bb cutout but not touching polygon must not suppress isolated island"
+        );
+
+        // When a Rect THT pad has 2 spokes (-X, +Y) into non-isolated main pour (= required_spokes)
+        // AND 1 spoke (+X) into a small isolated pocket (and -Y blocked), `non_isolated_spokes == required_spokes`
+        // must NOT emit an isolated thermal island (kills `count += 1` and `<` -> `<=`).
+        let mut b_part =
+            Board::builder("iso_partial", Rect::from_mm(0.0, 0.0, 24.0, 20.0)).layers(2);
+        let g_p = b_part.add_net("GND");
+        let s_p = b_part.add_net("SIG");
+        b_part.add_pad(
+            "G_RECT_THT",
+            Point::mm(10.0, 10.0),
+            PadShape::Rect {
+                width: Nm::from_mm(1.6),
+                height: Nm::from_mm(1.6),
+            },
+            0,
+            LayerSet::All,
+            Some(g_p),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
+        );
+        b_part.add_tht_pad(
+            "G_MAIN2",
+            Point::mm(3.0, 10.0),
+            Nm::from_mm(1.6),
+            Nm::from_mm(0.8),
+            Some(g_p),
+        );
+        let mut board_part = b_part.build();
+        // Block -Y spoke with a copper pour keepout.
+        board_part.keepouts.push(pcb_core::Keepout {
+            name: "block_south".into(),
+            rect: Rect::from_mm(8.5, 7.5, 11.5, 9.1),
+            polygon: None,
+            layers: LayerSet::Single(LayerId::TOP),
+            restrictions: pcb_core::KeepoutRestrictions {
+                tracks: false,
+                vias: false,
+                copper_pours: true,
+            },
+        });
+        let mut zp_top = ZoneOutline::new(
+            g_p,
+            LayerId::TOP,
+            rect_poly(1.0, 1.0, 23.0, 19.0),
+            Nm::from_um(200),
+        );
+        zp_top.min_thickness = Nm::from_um(200);
+        zp_top.thermal_gap = Nm::from_um(200);
+        zp_top.thermal_bridge_width = Nm::from_um(250);
+        zp_top.min_resolved_spokes = Some(2);
+        board_part.zones.push(zp_top);
+        board_part.zones.push(ZoneOutline::new(
+            g_p,
+            LayerId::BOTTOM,
+            rect_poly(1.0, 1.0, 23.0, 19.0),
+            Nm::from_um(200),
+        ));
+        // C-shaped signal fence enclosing a pocket to the +X of G_RECT_THT (x=[11.0..15.0], y=[9.0..11.0]):
+        // Its top/bottom rails pass right at the pad's NE/SE thermal gap corners (10.9, 10.9) and (10.9, 9.1),
+        // completely isolating the +X pocket while +X spoke connects into it and -X/+Y connect to main pour!
+        let partial_fence = vec![
+            Track {
+                net: s_p,
+                layer: LayerId::TOP,
+                start: Point::mm(10.85, 10.95),
+                end: Point::mm(15.0, 10.95),
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: s_p,
+                layer: LayerId::TOP,
+                start: Point::mm(15.0, 10.95),
+                end: Point::mm(15.0, 9.05),
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: s_p,
+                layer: LayerId::TOP,
+                start: Point::mm(15.0, 9.05),
+                end: Point::mm(10.85, 9.05),
+                width: Nm::from_um(250),
+            },
+        ];
+        let pour_partial = fill_zones(&board_part, &partial_fence, &[]).expect("fill partial");
+        assert!(
+            pour_partial.isolated_thermal_islands.is_empty(),
+            "pad with non_isolated_spokes == required_spokes (2) must not emit isolated island"
+        );
+        // Raising `min_resolved_spokes` to 3 on the exact same geometry proves the +X pocket IS
+        // an isolated pre-union shape with `non_isolated_spokes == 2 < 3` (kills `count += 1` & `<` -> `<=`).
+        board_part.zones[0].min_resolved_spokes = Some(3);
+        let pour_partial_3 = fill_zones(&board_part, &partial_fence, &[]).expect("fill partial 3");
+        assert_eq!(
+            pour_partial_3.isolated_thermal_islands.len(),
+            1,
+            "with required_spokes=3, non_isolated_spokes=2 must emit the isolated +X pocket"
         );
     }
 }
