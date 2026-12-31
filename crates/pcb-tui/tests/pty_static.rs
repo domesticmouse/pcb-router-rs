@@ -3,38 +3,15 @@
 //! Each `#[test]` invokes `tgk_term::harness::Harness` at most once (libtest re-exec constraint).
 
 mod common;
+#[path = "common/protocol.rs"]
+mod protocol;
 
 use common::{TIMEOUT, assert_termios_restored};
 use pcb_tui::app::{default_app_options, run_cli_with_options};
 use pcb_tui::cli::Cli;
+use protocol::assert_no_protocol_violations;
 use tgk::Transport;
-use tgk_protocol::model::{Geometry, Model, Rule};
 use tgk_term::harness::{Harness, Profile};
-
-fn assert_no_protocol_violations(output: &[u8], cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
-    let mut model = Model::new(Geometry {
-        cols,
-        rows,
-        cell_width: cell_w,
-        cell_height: cell_h,
-    });
-    model.feed(output);
-    let violations: Vec<_> = model
-        .violations()
-        .iter()
-        .filter(|v| match &v.rule {
-            // Ignore the harmless startup delete of an unused image ID and the lack of PNG/zlib
-            // media decoders on Model::new's default InMemory backend.
-            Rule::UnknownImage { .. } => false,
-            Rule::Unsupported { feature } if feature.contains("media that cannot") => false,
-            _ => true,
-        })
-        .collect();
-    assert!(
-        violations.is_empty(),
-        "unexpected TGP protocol violations: {violations:?}"
-    );
-}
 
 #[test]
 fn ghostty_static_render_zero_violations_and_clean_quit() {

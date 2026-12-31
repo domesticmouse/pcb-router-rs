@@ -4,4 +4,5 @@ pub mod app;
 pub mod cli;
 pub mod diagnostics;
 pub mod renderer;
+pub mod session;
 pub mod workbench;

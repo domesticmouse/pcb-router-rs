@@ -2,7 +2,7 @@
 
 ## Overview
 
-Workspace crates for `pcb-router-rs`, organized into the core domain model, in-memory routing timeline, independent DRC verifier, KiCad I/O importer, SVG visualizer, copper-pour engine, grid and shape-based routing engines, TDD test harness, static evidence site generator, isolated Criterion microbenchmarks, and the excluded platform crates (`pcb-ui` and `pcb-wasm`).
+Workspace crates for `pcb-router-rs`, organized into the core domain model, in-memory routing timeline, independent DRC verifier, KiCad I/O importer, SVG visualizer, copper-pour engine, grid and shape-based routing engines, shared workbench state, TDD test harness, static evidence site generator, isolated Criterion microbenchmarks, and the excluded platform crates (`pcb-ui`, `pcb-tui`, and `pcb-wasm`).
 
 ## Subdirectories & Boundaries
 
@@ -17,5 +17,7 @@ Workspace crates for `pcb-router-rs`, organized into the core domain model, in-m
 - `pcb-harness`: [./pcb-harness/README.md](./pcb-harness/README.md) - Reusable TDD scenario ladder (9 core + 6 pour scenarios), KiCad fixture runner and reference comparator, DRC assertions, and SVG/HTML gallery emitter.
 - `pcb-bench`: [./pcb-bench/README.md](./pcb-bench/README.md) - Static evidence site generator CLI emitting `metrics.json`, Askama-rendered `index.html`, `.nojekyll`, and SVG comparisons for GitHub Pages.
 - `pcb-microbench`: [./pcb-microbench/README.md](./pcb-microbench/README.md) - Non-publishable crate hosting isolated Tier 3 Criterion microbenchmarks for DRC, grid routing, shape routing/kernels, copper pours, and spatial queries.
+- `pcb-workbench`: [./pcb-workbench/README.md](./pcb-workbench/README.md) - Zero-external-dependency shared workbench state (`EngineMode`, `ScrubMode`, `LayerVisibility`, `RunStatus`, `FixtureSelection`), pure-math 2D `Camera`, dark-theme `palette`, local `.kicad_pcb` loader, and persistent `RunController` worker shared by `pcb-ui` and `pcb-tui`.
 - `pcb-ui` (excluded from workspace): [./pcb-ui/README.md](./pcb-ui/README.md) - Interactive GPUI-Kit macOS desktop PCB viewer and live scrubbable routing timeline (`cargo run --release --manifest-path crates/pcb-ui/Cargo.toml`).
+- `pcb-tui` (excluded from workspace): [./pcb-tui/README.md](./pcb-tui/README.md) - Interactive full-screen terminal PCB viewer and live scrubbable routing workbench powered by `tgk` + pure-Rust CPU `vello_cpu` (`cargo run --release --manifest-path crates/pcb-tui/Cargo.toml` or `cargo install --locked --path crates/pcb-tui`).
 - `pcb-wasm` (excluded from workspace): [./pcb-wasm/README.md](./pcb-wasm/README.md) - WebAssembly (`wasm-bindgen`) Web Worker bridge providing KiCad board parsing, `earcutr` polygon triangulation, `serde`-free WebGL2 SDF/mesh binary encoding, and throttled live routing sessions for `web/`.
