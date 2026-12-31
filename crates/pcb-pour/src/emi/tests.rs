@@ -654,6 +654,23 @@ fn foreign_power_layer_antipad_web_check_rejects_pinch_candidates() {
         Point::mm(10.0, 4.0),
         &[]
     ));
+
+    // When `min_hole_clearance` dominates `copper_r + clearance`:
+    // drill_r = 200um, min_hole_clearance = 700um -> raw_antipad_r = 900um (vs copper_r+clr = 650um).
+    // Two GND vias 2.0 mm apart inside the strip now pinch the web (< 2 * ~904um + 250um = 2.058mm).
+    let mut board_hole = board.clone();
+    board_hole.rules.min_hole_clearance = Some(Nm::from_um(700));
+    let first_via2 = make_through_via(&board_hole, gnd, Point::mm(10.0, 10.0)).unwrap();
+    assert!(
+        !web_idx_is_safe(
+            &web_idx,
+            &board_hole,
+            gnd,
+            Point::mm(12.0, 10.0),
+            &[first_via2]
+        ),
+        "min_hole_clearance must enlarge foreign Anti-Pad and reject 2.0 mm spacing"
+    );
 }
 
 #[test]

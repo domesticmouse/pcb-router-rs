@@ -510,12 +510,9 @@ impl StaticLegalityIndex {
                 } else {
                     let clr = board.effective_pad_clearance(pad, Some(net_id)).0 as f64 + extra;
                     let pad_dist = point_to_pad_distance_nm(pos, pad);
-                    if pad_dist < copper_r + clr + LEGAL_SAFETY_EPS_NM {
-                        return ControlFlow::Break(());
-                    }
-                    if self.min_hole_clr > 0
-                        && pad_dist < drill_r + min_hole_clr + extra + LEGAL_SAFETY_EPS_NM
-                    {
+                    let cu_req = copper_r + clr + LEGAL_SAFETY_EPS_NM;
+                    let hole_req = drill_r + min_hole_clr + extra + LEGAL_SAFETY_EPS_NM;
+                    if pad_dist < cu_req.max(hole_req) {
                         return ControlFlow::Break(());
                     }
                     if let Some(drill_dist) = point_to_pad_drill_distance_nm(pos, pad) {
@@ -549,11 +546,7 @@ impl StaticLegalityIndex {
                 .0 as f64
                 + extra;
             let cu_req = copper_r + clr + LEGAL_SAFETY_EPS_NM;
-            let hole_req = if self.min_hole_clr > 0 {
-                drill_r + min_hole_clr + extra + LEGAL_SAFETY_EPS_NM
-            } else {
-                0.0
-            };
+            let hole_req = drill_r + min_hole_clr + extra + LEGAL_SAFETY_EPS_NM;
             let req = cu_req.max(hole_req);
             if self
                 .cg_tree
@@ -593,15 +586,11 @@ impl StaticLegalityIndex {
             .0 as f64
             + extra;
         let cu_req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        let hole_req = if self.min_hole_clr > 0 {
-            drill_r
-                + track.width.half_f64()
-                + self.min_hole_clr as f64
-                + extra
-                + LEGAL_SAFETY_EPS_NM
-        } else {
-            0.0
-        };
+        let hole_req = drill_r
+            + track.width.half_f64()
+            + self.min_hole_clr as f64
+            + extra
+            + LEGAL_SAFETY_EPS_NM;
         point_to_segment_distance_nm(pos, track.segment()) < cu_req.max(hole_req)
     }
 
@@ -628,14 +617,10 @@ impl StaticLegalityIndex {
                 + extra;
             let other_r = via.diameter.max(via.drill).half_f64();
             let cu_req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
-            let hole_req = if self.min_hole_clr > 0 {
-                (drill_r + other_r).max(copper_r + via.drill.half_f64())
-                    + self.min_hole_clr as f64
-                    + extra
-                    + LEGAL_SAFETY_EPS_NM
-            } else {
-                0.0
-            };
+            let hole_req = (drill_r + other_r).max(copper_r + via.drill.half_f64())
+                + self.min_hole_clr as f64
+                + extra
+                + LEGAL_SAFETY_EPS_NM;
             dist < cu_req.max(hole_req).max(min_h2h)
         }
     }
@@ -884,11 +869,8 @@ impl StaticLegalityIndex {
             .0 as f64;
         let other_r = via.copper_diameter_on(layer).max(via.drill).half_f64();
         let cu_req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
-        let hole_req = if self.min_hole_clr > 0 {
-            half_w + via.drill.half_f64() + self.min_hole_clr as f64 + LEGAL_SAFETY_EPS_NM
-        } else {
-            0.0
-        };
+        let hole_req =
+            half_w + via.drill.half_f64() + self.min_hole_clr as f64 + LEGAL_SAFETY_EPS_NM;
         point_to_segment_distance_nm(via.position, seg) < cu_req.max(hole_req)
     }
 
@@ -1766,5 +1748,349 @@ mod tests {
         assert!(!idx.is_via_legal(&board, n_hv, Point::mm(17.35, 7.5), &[], &[], 0));
         // HV via at 0.70mm gap from BIG (center at 16 + 0.5 + 0.70 + 0.30 = 17.50):
         assert!(idx.is_via_legal(&board, n_hv, Point::mm(17.50, 7.5), &[], &[], 0));
+    }
+
+    #[test]
+    fn static_legality_hole_clearances_copper_graphics_and_thermal_pad() {
+        let mut b = Board::builder("legality_hole_cg", Rect::from_mm(0.0, 0.0, 40.0, 40.0))
+            .layers(2)
+            .rules(pcb_core::DesignRules {
+                clearance: Nm::from_um(150),
+                min_hole_clearance: Some(Nm::from_um(600)),
+                min_hole_to_hole: Some(Nm::from_um(800)),
+                via_diameter: Nm::from_um(600), // copper_r = 300um
+                via_drill: Nm::from_um(400),    // drill_r = 200um
+                via_in_pad: pcb_core::ViaInPadPolicy::ThermalPadsOnly,
+                ..Default::default()
+            });
+        let net_a = b.add_net("A");
+        let net_b = b.add_net("B");
+
+        // Pad 0: SMD heatsink pad on net_a -> exposed thermal pad (VIP allowed).
+        b.add_smd_rect_pad(
+            "THERM",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(2.0),
+            Nm::from_mm(2.0),
+            LayerId::TOP,
+            Some(net_a),
+        );
+        // Pad 1: Foreign SMD circle pad (r=500um) at (15.0, 5.0).
+        b.add_smd_circle_pad(
+            "FSMD",
+            Point::mm(15.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(net_b),
+        );
+        // Pad 2: Foreign THT circle pad (diam=1000um, drill=800um -> drill_r=400um) at (25.0, 5.0).
+        b.add_tht_pad(
+            "FTHT",
+            Point::mm(25.0, 5.0),
+            Nm::from_mm(1.0),
+            Nm::from_um(800),
+            Some(net_b),
+        );
+
+        let mut board = b.build();
+        board.pads[0].property = pcb_core::PadProperty::Heatsink;
+        // Copper graphic segment on TOP at x=35.0, y=5.0..15.0, width=200um (half=100um).
+        board.copper_graphics.push(pcb_core::CopperGraphic {
+            layer: LayerId::TOP,
+            shape: pcb_core::CopperGraphicShape::Segment {
+                start: Point::mm(35.0, 5.0),
+                end: Point::mm(35.0, 15.0),
+                width: Nm::from_um(200),
+            },
+        });
+
+        let idx = StaticLegalityIndex::new(&board);
+
+        // 1. is_exposed_thermal_pad returns true for heatsink pad, allowing VIP under ThermalPadsOnly.
+        assert!(idx.is_exposed_thermal_pad(0));
+        assert!(!idx.is_exposed_thermal_pad(1));
+        assert!(idx.is_via_legal(&board, net_a, Point::mm(5.0, 5.0), &[], &[], 0));
+
+        // 2. Foreign SMD pad with min_hole_clearance=600um and extra=100um:
+        // pad_dist = dist - 500_000.
+        // cu_req = 300_000 + (150_000 + 100_000) + 16 = 550_016.
+        // hole_req = 200_000 + 600_000 + 100_000 + 16 = 900_016.
+        // Center distance boundary: 500_000 + 900_016 = 1_400_016.
+        assert!(!idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(15_000_000 + 1_400_015, 5_000_000),
+            &[],
+            &[],
+            100_000,
+        ));
+        assert!(idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(15_000_000 + 1_400_016, 5_000_000),
+            &[],
+            &[],
+            100_000,
+        ));
+
+        // 3. Foreign THT pad drill-to-copper with min_hole_clearance=600um, extra=200um:
+        // drill_dist = dist - 400_000.
+        // copper_r + max(clr, min_hole_clr + extra) + 16 = 300_000 + 800_000 + 16 = 1_100_016 -> dist = 1_500_016.
+        // (pad_dist hole_req = 200_000 + 600_000 + 200_000 + 16 = 1_000_016 -> dist = 1_500_016;
+        //  h2h sep = dist - 200_000 - 400_000 >= 800_016 -> dist = 1_400_016.)
+        // Now test with a larger min_hole_to_hole (1200um -> dist = 1_800_016) dominating!
+        let mut board_h2h = board.clone();
+        board_h2h.rules.min_hole_to_hole = Some(Nm::from_um(1200));
+        let idx_h2h = StaticLegalityIndex::new(&board_h2h);
+        assert!(!idx_h2h.is_via_legal(
+            &board_h2h,
+            net_a,
+            Point::nm(25_000_000 + 1_800_015, 5_000_000),
+            &[],
+            &[],
+            0,
+        ));
+        assert!(idx_h2h.is_via_legal(
+            &board_h2h,
+            net_a,
+            Point::nm(25_000_000 + 1_800_016, 5_000_000),
+            &[],
+            &[],
+            0,
+        ));
+        // Also test drill_dist boundary (with small min_hole_to_hole=100um, extra=200um, smaller pad diam=800um so pad_r=400um):
+        let mut board_drill = board.clone();
+        board_drill.rules.min_hole_to_hole = Some(Nm::from_um(100));
+        board_drill.pads[2].shape = pcb_core::PadShape::Circle {
+            diameter: Nm::from_um(800),
+        };
+        let idx_drill = StaticLegalityIndex::new(&board_drill);
+        // drill_dist = dist - 400_000; req = 300_000 + (600_000 + 200_000) + 16 = 1_100_016 -> dist = 1_500_016
+        // pad_dist = dist - 400_000; hole_req = 200_000 + 600_000 + 200_000 + 16 = 1_000_016 -> dist = 1_400_016
+        assert!(!idx_drill.is_via_legal(
+            &board_drill,
+            net_a,
+            Point::nm(25_000_000 + 1_500_015, 5_000_000),
+            &[],
+            &[],
+            200_000,
+        ));
+        assert!(idx_drill.is_via_legal(
+            &board_drill,
+            net_a,
+            Point::nm(25_000_000 + 1_500_016, 5_000_000),
+            &[],
+            &[],
+            200_000,
+        ));
+
+        // 4. Copper graphic via legality with min_hole_clr=600um and extra=100um:
+        // cg_dist = dist - 100_000. hole_req = 200_000 + 600_000 + 100_000 + 16 = 900_016 -> dist = 1_000_016.
+        assert!(!idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(35_000_000 - 1_000_015, 10_000_000),
+            &[],
+            &[],
+            100_000,
+        ));
+        assert!(idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(35_000_000 - 1_000_016, 10_000_000),
+            &[],
+            &[],
+            100_000,
+        ));
+        // 4b. Copper graphic via legality when cu_req dominates (min_hole_clearance = None, extra=100um):
+        // cg_dist = dist - 100_000. cu_req = 300_000 + (150_000 + 100_000) + 16 = 550_016 -> dist = 650_016.
+        let mut board_no_hole = board.clone();
+        board_no_hole.rules.min_hole_clearance = None;
+        let idx_no_hole = StaticLegalityIndex::new(&board_no_hole);
+        assert!(!idx_no_hole.is_via_legal(
+            &board_no_hole,
+            net_a,
+            Point::nm(35_000_000 - 650_015, 10_000_000),
+            &[],
+            &[],
+            100_000,
+        ));
+        assert!(idx_no_hole.is_via_legal(
+            &board_no_hole,
+            net_a,
+            Point::nm(35_000_000 - 650_016, 10_000_000),
+            &[],
+            &[],
+            100_000,
+        ));
+
+        // 5. Copper graphic track legality (width=200um -> half_w=100um, clr=150um):
+        // cg_dist = dist - 100_000; req = 100_000 + 150_000 + 16 = 250_016 -> dist = 350_016.
+        // Same layer (TOP): exact boundary.
+        assert!(!idx.is_track_legal(
+            &board,
+            net_a,
+            LayerId::TOP,
+            Point::nm(35_000_000 - 350_015, 7_000_000),
+            Point::nm(35_000_000 - 350_015, 13_000_000),
+            Nm::from_um(200),
+            &[],
+            &[],
+        ));
+        assert!(idx.is_track_legal(
+            &board,
+            net_a,
+            LayerId::TOP,
+            Point::nm(35_000_000 - 350_016, 7_000_000),
+            Point::nm(35_000_000 - 350_016, 13_000_000),
+            Nm::from_um(200),
+            &[],
+            &[],
+        ));
+        // Different layer (BOTTOM): legal even right on top of TOP copper graphic!
+        assert!(idx.is_track_legal(
+            &board,
+            net_a,
+            LayerId::BOTTOM,
+            Point::nm(35_000_000, 7_000_000),
+            Point::nm(35_000_000, 13_000_000),
+            Nm::from_um(200),
+            &[],
+            &[],
+        ));
+
+        // 6. via_conflicts_with_track with min_hole_clr=600um, extra=100um:
+        // track width=200um (half=100um) -> hole_req = 200_000 + 100_000 + 600_000 + 100_000 + 16 = 1_000_016.
+        let foreign_tr = Track {
+            net: net_b,
+            layer: LayerId::TOP,
+            start: Point::mm(10.0, 20.0),
+            end: Point::mm(20.0, 20.0),
+            width: Nm::from_um(200),
+        };
+        assert!(!idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(15_000_000, 20_000_000 + 1_000_015),
+            std::slice::from_ref(&foreign_tr),
+            &[],
+            100_000,
+        ));
+        assert!(idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(15_000_000, 20_000_000 + 1_000_016),
+            std::slice::from_ref(&foreign_tr),
+            &[],
+            100_000,
+        ));
+
+        // 7. via_conflicts_with_via:
+        // (a) Same-net min_hole_to_hole=800um: min_h2h = 200_000 + 200_000 + 800_000 + 16 = 1_200_016.
+        let same_via = Via::standard(
+            net_a,
+            Point::mm(10.0, 30.0),
+            Nm::from_um(600),
+            Nm::from_um(400),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        assert!(!idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(10_000_000 + 1_200_015, 30_000_000),
+            &[],
+            std::slice::from_ref(&same_via),
+            0,
+        ));
+        assert!(idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(10_000_000 + 1_200_016, 30_000_000),
+            &[],
+            std::slice::from_ref(&same_via),
+            0,
+        ));
+
+        // (b) Foreign via with large other_r (diam=1000um -> other_r=500um, drill=400um -> 200um):
+        // drill_r(200) + other_r(500) = 700 > copper_r(300) + other_drill_r(200) = 500.
+        // hole_req = 700_000 + 600_000 + 100_000(extra) + 16 = 1_400_016 (dominates cu_req=1_050_016 and h2h=1_200_016).
+        let big_foreign_via = Via::standard(
+            net_b,
+            Point::mm(20.0, 30.0),
+            Nm::from_mm(1.0),
+            Nm::from_um(400),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        assert!(!idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(20_000_000 + 1_400_015, 30_000_000),
+            &[],
+            std::slice::from_ref(&big_foreign_via),
+            100_000,
+        ));
+        assert!(idx.is_via_legal(
+            &board,
+            net_a,
+            Point::nm(20_000_000 + 1_400_016, 30_000_000),
+            &[],
+            std::slice::from_ref(&big_foreign_via),
+            100_000,
+        ));
+
+        // (c) Foreign via with small other_r=300um, drill=500um (other_drill_r=250um):
+        // copper_r(300) + other_drill_r(250) = 550 > drill_r(200) + other_r(300) = 500.
+        // With min_hole_to_hole=100um, hole_req = 550_000 + 600_000 + 100_000 + 16 = 1_250_016.
+        let drill_dom_via = Via::standard(
+            net_b,
+            Point::mm(30.0, 30.0),
+            Nm::from_um(600),
+            Nm::from_um(500),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        assert!(!idx_drill.is_via_legal(
+            &board_drill,
+            net_a,
+            Point::nm(30_000_000 + 1_250_015, 30_000_000),
+            &[],
+            std::slice::from_ref(&drill_dom_via),
+            100_000,
+        ));
+        assert!(idx_drill.is_via_legal(
+            &board_drill,
+            net_a,
+            Point::nm(30_000_000 + 1_250_016, 30_000_000),
+            &[],
+            std::slice::from_ref(&drill_dom_via),
+            100_000,
+        ));
+
+        // 8. track_conflicts_with_via with min_hole_clr=600um:
+        // track width=200um (half_w=100um), via diam=600um (other_r=300um), drill=500um (drill_r=250um):
+        // cu_req = 100 + 300 + 150 + 16 = 550_016.
+        // hole_req = 100 + 250 + 600 + 16 = 950_016.
+        assert!(!idx.is_track_legal(
+            &board,
+            net_a,
+            LayerId::TOP,
+            Point::nm(30_000_000 + 950_015, 25_000_000),
+            Point::nm(30_000_000 + 950_015, 35_000_000),
+            Nm::from_um(200),
+            &[],
+            std::slice::from_ref(&drill_dom_via),
+        ));
+        assert!(idx.is_track_legal(
+            &board,
+            net_a,
+            LayerId::TOP,
+            Point::nm(30_000_000 + 950_016, 25_000_000),
+            Point::nm(30_000_000 + 950_016, 35_000_000),
+            Nm::from_um(200),
+            &[],
+            std::slice::from_ref(&drill_dom_via),
+        ));
     }
 }

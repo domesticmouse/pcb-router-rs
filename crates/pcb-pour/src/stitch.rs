@@ -173,11 +173,7 @@ pub(crate) fn legal_via_region_for_area(
             .effective_clearance(Some(net_id), Some(track.net))
             .0
             .saturating_add(via_r);
-        let hole_req = if min_hole_clr > 0 {
-            min_hole_clr.saturating_add(drill_r)
-        } else {
-            0
-        };
+        let hole_req = min_hole_clr.saturating_add(drill_r);
         let req = cu_req.max(hole_req);
         let cull_r = track
             .width
@@ -204,11 +200,7 @@ pub(crate) fn legal_via_region_for_area(
             .effective_clearance(Some(net_id), None)
             .0;
         let cu_req = clr.saturating_add(via_r);
-        let hole_req = if min_hole_clr > 0 {
-            min_hole_clr.saturating_add(drill_r)
-        } else {
-            0
-        };
+        let hole_req = min_hole_clr.saturating_add(drill_r);
         let req = cu_req.max(hole_req);
         let cg_query_bb = area_bb.expand(circumscribed_radius(req, CIRCLE_SIDES).saturating_add(2));
         let cg_query = Rect::new(
@@ -229,8 +221,7 @@ pub(crate) fn legal_via_region_for_area(
                     if let Some(contour) = polygon_to_ccw_contour(poly) {
                         let shapes = vec![vec![contour]];
                         match offset_shapes_outward_conservative(&shapes, req) {
-                            Ok(halo) if !halo.is_empty() => cg_poly_halos.push(halo),
-                            Ok(_) => {}
+                            Ok(halo) => cg_poly_halos.push(halo),
                             Err(err) => cg_offset_err = Some(err),
                         }
                     }
@@ -273,7 +264,7 @@ pub(crate) fn legal_via_region_for_area(
                 obstacles.push(circumscribed_circle(via.position, min_h2h));
             }
         } else {
-            let other_r = (via.diameter.max(via.drill).0 + 1) / 2;
+            let other_r = ceil_half_i64(via.diameter.max(via.drill).0);
             let cu_r = other_r
                 .saturating_add(
                     net_clearances
@@ -281,13 +272,9 @@ pub(crate) fn legal_via_region_for_area(
                         .0,
                 )
                 .saturating_add(via_r);
-            let hole_r = if min_hole_clr > 0 {
-                (drill_r.saturating_add(other_r))
-                    .max(via_r.saturating_add(other_drill_r))
-                    .saturating_add(min_hole_clr)
-            } else {
-                0
-            };
+            let hole_r = (drill_r.saturating_add(other_r))
+                .max(via_r.saturating_add(other_drill_r))
+                .saturating_add(min_hole_clr);
             let total_r = cu_r.max(hole_r).max(min_h2h);
             let cull_r = circumscribed_radius(total_r, CIRCLE_SIDES).saturating_add(2);
             let v_bb = IntBbox {
@@ -338,11 +325,7 @@ pub(crate) fn legal_via_region_for_area(
         } else {
             let clr = board.effective_pad_clearance(pad, Some(net_id)).0;
             let cu_req = clr.saturating_add(via_r);
-            let hole_pad_req = if min_hole_clr > 0 {
-                min_hole_clr.saturating_add(drill_r)
-            } else {
-                0
-            };
+            let hole_pad_req = min_hole_clr.saturating_add(drill_r);
             let req = cu_req.max(hole_pad_req);
             if let Err(err) = push_pad_halo(pad, req, &mut obstacles, &mut cg_poly_halos) {
                 pad_offset_err = Some(err);
@@ -962,11 +945,13 @@ pub(crate) fn stitch_isolated_thermal_islands(
     vias: &mut Vec<Via>,
     config: &PourPipelineConfig,
 ) -> Result<usize, PourError> {
-    if board.layers.len() < 2
-        || !pour
-            .isolated_thermal_islands
-            .iter()
-            .any(|isl| isl.net == net_id)
+    if board.layers.len() < 2 {
+        return Ok(0);
+    }
+    if !pour
+        .isolated_thermal_islands
+        .iter()
+        .any(|isl| isl.net == net_id)
     {
         return Ok(0);
     }

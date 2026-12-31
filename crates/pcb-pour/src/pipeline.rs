@@ -544,7 +544,7 @@ impl<R: SeededRouter> PourPipeline<R> {
                 }
             }
 
-            if count_thermal_relief_issues(&state.result, net_id) > 0 {
+            if count_thermal_relief_issues(&state.result, net_id) != 0 {
                 check_cancelled(&observer)?;
                 rec_stats.modified = false;
                 let before_st = if wants_events(&observer) {
@@ -869,11 +869,11 @@ fn recover_starved_thermal_tie_stubs(
 
         let target_w = board.effective_trace_width(st.net);
         let floor_w = board.effective_min_trace_width(st.net);
-        let widths: Vec<Nm> = if target_w > floor_w {
-            vec![target_w, floor_w]
-        } else {
-            vec![target_w.max(floor_w)]
-        };
+        let primary_w = target_w.max(floor_w);
+        let mut widths = vec![primary_w];
+        if floor_w != primary_w {
+            widths.push(floor_w);
+        }
 
         // Pre-index foreign pour polygons on `st.layer` so the tie stub never violates a foreign zone.
         let foreign_polys: Vec<(NetId, Option<Nm>, IndexedFilledPolygon<'_>)> = pour
@@ -911,17 +911,7 @@ fn recover_starved_thermal_tie_stubs(
                 let pad_r_dir = match &pad.shape {
                     PadShape::Circle { .. } => pad_hx,
                     PadShape::Rect { .. } | PadShape::Oval { .. } | PadShape::RoundRect { .. } => {
-                        let tx = if cl.abs() > 1e-9 {
-                            pad_hx / cl.abs()
-                        } else {
-                            f64::INFINITY
-                        };
-                        let ty = if sl.abs() > 1e-9 {
-                            pad_hy / sl.abs()
-                        } else {
-                            f64::INFINITY
-                        };
-                        tx.min(ty)
+                        (pad_hx / cl.abs()).min(pad_hy / sl.abs())
                     }
                     PadShape::Polygons(polys) => {
                         let mut proj = drill_r;

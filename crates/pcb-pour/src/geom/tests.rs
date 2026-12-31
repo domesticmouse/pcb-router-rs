@@ -1007,3 +1007,139 @@ fn polylabel_discovers_thin_perimeter_rings_and_high_aspect_channels() {
         );
     }
 }
+
+#[test]
+fn polygon_pad_halo_extents_and_thermal_spokes() {
+    let poly = Polygon::from_rect(Rect::new(
+        Point::nm(-1_000_000, -2_000_000),
+        Point::nm(1_500_000, 2_500_000),
+    ));
+    let shape = PadShape::Polygons(vec![poly]);
+
+    // pad_local_half_extents must negate negative min.x / min.y.
+    assert_eq!(
+        pad_local_half_extents(&shape),
+        (1_000_000.0, 1_500_000.0, 2_000_000.0, 2_500_000.0)
+    );
+
+    // push_pad_halo pushes non-empty polygon shapes and skips empty ones.
+    let pad = make_pad(Point::nm(0, 0), shape, 0);
+    let mut contours = Vec::new();
+    let mut poly_shapes = Vec::new();
+    push_pad_halo(&pad, 100_000, &mut contours, &mut poly_shapes).expect("push_pad_halo");
+    assert!(contours.is_empty());
+    assert_eq!(poly_shapes.len(), 1);
+
+    let empty_pad = make_pad(Point::nm(0, 0), PadShape::Polygons(Vec::new()), 0);
+    let mut empty_shapes = Vec::new();
+    push_pad_halo(&empty_pad, 100_000, &mut contours, &mut empty_shapes).expect("empty");
+    assert!(empty_shapes.is_empty());
+
+    // thermal_spokes_for_pad on Polygons pad must reach beyond -min.x and -min.y.
+    let spokes = thermal_spokes_for_pad(&pad, Nm(200_000), Nm(300_000), Nm(200_000));
+    let min_neg_x = spokes[1].iter().map(|p| p.x).min().unwrap();
+    let min_neg_y = spokes[3].iter().map(|p| p.y).min().unwrap();
+    assert!(
+        min_neg_x < -1_200_000,
+        "-X spoke must extend past -1.2mm, got {min_neg_x}"
+    );
+    assert!(
+        min_neg_y < -2_200_000,
+        "-Y spoke must extend past -2.2mm, got {min_neg_y}"
+    );
+}
+
+#[test]
+fn int_shapes_contains_point_edges_vertices_collinear_and_holes() {
+    // Diamond with diagonal edges covering both dy > 0 and dy < 0, plus a square hole.
+    let diamond = vec![
+        IntPoint::new(0, 10),
+        IntPoint::new(10, 0),
+        IntPoint::new(0, -10),
+        IntPoint::new(-10, 0),
+    ];
+    let hole = vec![
+        IntPoint::new(-2, -2),
+        IntPoint::new(-2, 2),
+        IntPoint::new(2, 2),
+        IntPoint::new(2, -2),
+    ];
+    let solid_shape = vec![vec![diamond.clone()]];
+    let holed_shape = vec![vec![diamond, hole]];
+
+    // Center (0, 0) lies on the exact y-level of vertices (-10, 0) and (10, 0):
+    // kills ay > py -> >= and by > py -> >= and cross.signum() == dy.signum() -> !=.
+    assert!(int_shapes_contains_point(&solid_shape, IntPoint::new(0, 0)));
+    assert!(!int_shapes_contains_point(
+        &holed_shape,
+        IntPoint::new(0, 0)
+    ));
+
+    // Strictly inside above and below y=0.
+    assert!(int_shapes_contains_point(&solid_shape, IntPoint::new(1, 5)));
+    assert!(int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(-1, -5)
+    ));
+
+    // Strictly outside.
+    assert!(!int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(20, 0)
+    ));
+    assert!(!int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(-20, 0)
+    ));
+    assert!(!int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(6, 6)
+    ));
+    assert!(!int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(-6, -6)
+    ));
+
+    // On diagonal edges (cross == 0 and within bbox).
+    assert!(int_shapes_contains_point(&solid_shape, IntPoint::new(5, 5)));
+    assert!(int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(-5, 5)
+    ));
+    assert!(int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(5, -5)
+    ));
+    assert!(int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(-5, -5)
+    ));
+
+    // Collinear with diagonal edge (0,10)-(10,0) (x + y = 10) but outside segment bbox:
+    // (-2, 12): px < min(ax, bx) and py > max(ay, by)
+    // (12, -2): px > max(ax, bx) and py < min(ay, by)
+    assert!(!int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(-2, 12)
+    ));
+    assert!(!int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(12, -2)
+    ));
+    // Collinear with (0,10)-(-10,0) (y - x = 10) outside segment:
+    // (2, 12): px > max, py > max; (-12, -2): px < min, py < min
+    assert!(!int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(2, 12)
+    ));
+    assert!(!int_shapes_contains_point(
+        &solid_shape,
+        IntPoint::new(-12, -2)
+    ));
+
+    // Degenerate contour (< 3 points) returns false.
+    assert!(!int_shapes_contains_point(
+        &[vec![vec![IntPoint::new(0, 0), IntPoint::new(10, 0)]]],
+        IntPoint::new(5, 0)
+    ));
+}
