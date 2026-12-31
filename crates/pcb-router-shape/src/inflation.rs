@@ -11,7 +11,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 use pcb_core::geom::orient2d;
-use pcb_core::{LayerId, Nm, Pad, PadShape, Point, Polygon, Rect, Segment};
+use pcb_core::{DrillShape, LayerId, Nm, Pad, PadShape, Point, Polygon, Rect, Segment};
 
 /// Eight canonical octilinear unit direction vectors (E, NE, N, NW, W, SW, S, SE).
 pub const DIRS8: [(i64, i64); 8] = [
@@ -93,22 +93,76 @@ pub struct OctEnvelope {
 }
 
 impl OctEnvelope {
-    /// Exact support-function 8-sided octilinear envelope of `pad` inflated outward by
-    /// `inflate` (`clearance + trace_half_width`), with outward integer rounding (`+1 nm`
-    /// cardinal snap, `+2` in `u`/`v` space) so every boundary point satisfies
-    /// `point_to_pad_distance_nm >= inflate`.
-    pub fn from_pad(pad: &Pad, inflate: Nm) -> Self {
-        let cx = pad.position.x.0;
-        let cy = pad.position.y.0;
-        let theta = pad.rotation_rad();
-        let (sin_t, cos_t) = theta.sin_cos();
+    /// Componentwise union (enclosing envelope) of two octilinear envelopes.
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            x_min: self.x_min.min(other.x_min),
+            x_max: self.x_max.max(other.x_max),
+            y_min: self.y_min.min(other.y_min),
+            y_max: self.y_max.max(other.y_max),
+            u_min: self.u_min.min(other.u_min),
+            u_max: self.u_max.max(other.u_max),
+            v_min: self.v_min.min(other.v_min),
+            v_max: self.v_max.max(other.v_max),
+        }
+    }
 
-        let drill_r = pad.drill.map_or(0.0, |d| d.abs().half_f64());
+    /// Exact support-function 8-sided octilinear envelope of `shape` centered at `center`
+    /// rotated by `theta` radians CCW and inflated outward by `inflate`.
+    fn from_shape_at(center: Point, shape: &PadShape, theta: f64, inflate: Nm) -> Self {
+        let cx = center.x.0;
+        let cy = center.y.0;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let inf = inflate.0.max(0) as f64;
+
+        if let PadShape::Polygons(polys) = shape {
+            let mut x_min = f64::INFINITY;
+            let mut x_max = f64::NEG_INFINITY;
+            let mut y_min = f64::INFINITY;
+            let mut y_max = f64::NEG_INFINITY;
+            let mut u_min = f64::INFINITY;
+            let mut u_max = f64::NEG_INFINITY;
+            let mut v_min = f64::INFINITY;
+            let mut v_max = f64::NEG_INFINITY;
+            for poly in polys {
+                for v in &poly.vertices {
+                    let fx = v.x.0 as f64;
+                    let fy = v.y.0 as f64;
+                    let wx = cx as f64 + fx * cos_t - fy * sin_t;
+                    let wy = cy as f64 + fx * sin_t + fy * cos_t;
+                    x_min = x_min.min(wx);
+                    x_max = x_max.max(wx);
+                    y_min = y_min.min(wy);
+                    y_max = y_max.max(wy);
+                    let u = wx + wy;
+                    let wv = wx - wy;
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    v_min = v_min.min(wv);
+                    v_max = v_max.max(wv);
+                }
+            }
+            if !x_min.is_finite() {
+                return Self::from_circle(center, Nm::ZERO, inflate);
+            }
+            let inf_d = SQRT_2 * inf;
+            return Self {
+                x_min: (x_min - inf).floor() as i64 - 1,
+                x_max: (x_max + inf).ceil() as i64 + 1,
+                y_min: (y_min - inf).floor() as i64 - 1,
+                y_max: (y_max + inf).ceil() as i64 + 1,
+                u_min: (u_min - inf_d).floor() as i64 - 2,
+                u_max: (u_max + inf_d).ceil() as i64 + 2,
+                v_min: (v_min - inf_d).floor() as i64 - 2,
+                v_max: (v_max + inf_d).ceil() as i64 + 2,
+            };
+        }
+
         let support = |nx: f64, ny: f64| -> f64 {
-            // Rotate world normal into pad-local coordinates by -theta.
             let lx = (nx * cos_t + ny * sin_t).abs();
             let ly = (-nx * sin_t + ny * cos_t).abs();
-            let shape_s = match pad.shape {
+            match shape {
                 PadShape::Circle { diameter } => diameter.abs().half_f64(),
                 PadShape::Rect { width, height } => {
                     lx * width.abs().half_f64() + ly * height.abs().half_f64()
@@ -133,11 +187,10 @@ impl OctEnvelope {
                     let ihh = (hh - r).max(0.0);
                     lx * ihw + ly * ihh + r
                 }
-            };
-            shape_s.max(drill_r)
+                PadShape::Polygons(_) => unreachable!("handled above"),
+            }
         };
 
-        let inf = inflate.0.max(0) as f64;
         let dx_pos = (support(1.0, 0.0) + inf).ceil() as i64 + 1;
         let dy_pos = (support(0.0, 1.0) + inf).ceil() as i64 + 1;
         let du_pos = (SQRT_2 * (support(FRAC_1_SQRT_2, FRAC_1_SQRT_2) + inf)).ceil() as i64 + 2;
@@ -155,19 +208,47 @@ impl OctEnvelope {
         }
     }
 
+    /// Exact support-function 8-sided octilinear envelope of `pad`'s drill barrel (`Circle` or
+    /// rotated `Oval`) centered at `pad.position` and inflated outward by `inflate`.
+    pub fn from_pad_drill(pad: &Pad, drill: DrillShape, inflate: Nm) -> Self {
+        match drill {
+            DrillShape::Circle(d) => Self::from_circle(pad.position, d.abs().half_ceil(), inflate),
+            DrillShape::Oval { width, height } => Self::from_shape_at(
+                pad.position,
+                &PadShape::Oval { width, height },
+                pad.rotation_rad(),
+                inflate,
+            ),
+        }
+    }
+
+    /// Exact support-function 8-sided octilinear envelope of `pad` (`pad.shape` at
+    /// `pad.copper_center()` unioned with `pad.drill` at `pad.position`) inflated outward by
+    /// `inflate` (`clearance + trace_half_width`), with outward integer rounding (`+1 nm`
+    /// cardinal snap, `+2` in `u`/`v` space) so every boundary point satisfies
+    /// `point_to_pad_distance_nm >= inflate`.
+    pub fn from_pad(pad: &Pad, inflate: Nm) -> Self {
+        let cu = Self::from_shape_at(pad.copper_center(), &pad.shape, pad.rotation_rad(), inflate);
+        if let Some(drill) = pad.drill {
+            cu.union(Self::from_pad_drill(pad, drill, inflate))
+        } else {
+            cu
+        }
+    }
+
     /// Exact 8-sided octilinear envelope of `pad` on copper `layer`, inflated outward by
     /// `inflate`.
     ///
     /// On flashed layers (`pad.layers.contains(layer)`), returns [`Self::from_pad`] covering
     /// `pad.shape ∪ pad.drill`. On unflashed layers of a drilled pad (`pad.drill.is_some()`),
-    /// returns [`Self::from_circle`] over the plated drill barrel (`drill.abs().half_ceil()`).
+    /// returns [`Self::from_pad_drill`] over the plated drill barrel.
     /// Returns `None` for an undrilled pad absent from `layer`.
     pub fn from_pad_on_layer(pad: &Pad, layer: LayerId, inflate: Nm) -> Option<Self> {
         if pad.layers.contains(layer) {
             Some(Self::from_pad(pad, inflate))
         } else {
             pad.drill
-                .map(|drill| Self::from_circle(pad.position, drill.abs().half_ceil(), inflate))
+                .map(|drill| Self::from_pad_drill(pad, drill, inflate))
         }
     }
 
@@ -563,13 +644,20 @@ mod tests {
         Pad {
             id: PadId(0),
             name: "P1".to_string(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(10.0, 10.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape,
             rotation_mdeg,
             layers: LayerSet::Single(LayerId(0)),
             net: Some(NetId(1)),
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }
     }
 
@@ -593,12 +681,22 @@ mod tests {
                 height: Nm::from_mm(1.0),
                 corner_radius: Nm::from_um(250),
             },
+            PadShape::Polygons(vec![Polygon::new(vec![
+                Point::mm(-1.0, -0.7),
+                Point::mm(1.0, -0.3),
+                Point::mm(1.0, 0.3),
+                Point::mm(-1.0, 0.7),
+            ])]),
+            PadShape::Polygons(vec![
+                Polygon::from_rect(Rect::from_mm(-0.4, -0.4, 0.4, 1.4)),
+                Polygon::from_rect(Rect::from_mm(-0.4, -0.4, 1.4, 0.4)),
+            ]),
         ];
         let rotations = [0, 30_000, 45_000, 90_000, 135_000, 210_000];
 
         for shape in shapes {
             for rot in rotations {
-                let pad = make_pad(shape, rot);
+                let pad = make_pad(shape.clone(), rot);
                 let env = OctEnvelope::from_pad(&pad, inflate);
                 let corners = env.corners();
 
@@ -1241,15 +1339,22 @@ mod tests {
         let drill_gt_pad = Pad {
             id: pcb_core::PadId(1),
             name: "DRILL_GT".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(10.0, 10.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(0.6),
             },
             rotation_mdeg: 0,
             layers: pcb_core::LayerSet::All,
             net: None,
-            drill: Some(Nm::from_mm(1.0)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let env_gt = OctEnvelope::from_pad(&drill_gt_pad, inflate);
         for c in env_gt.corners() {
@@ -1265,15 +1370,22 @@ mod tests {
         let partial_tht = Pad {
             id: pcb_core::PadId(2),
             name: "PARTIAL".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(10.0, 10.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.4),
             },
             rotation_mdeg: 0,
             layers: pcb_core::LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             net: None,
-            drill: Some(Nm::from_mm(0.8)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let env_flashed = OctEnvelope::from_pad_on_layer(&partial_tht, LayerId(0), inflate)
             .expect("flashed layer");
@@ -1294,7 +1406,11 @@ mod tests {
         let smd = Pad {
             id: pcb_core::PadId(3),
             name: "SMD".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(5.0, 5.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.0),
             },
@@ -1303,6 +1419,9 @@ mod tests {
             net: None,
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         assert!(OctEnvelope::from_pad_on_layer(&smd, LayerId(0), inflate).is_some());
         assert!(OctEnvelope::from_pad_on_layer(&smd, LayerId(1), inflate).is_none());

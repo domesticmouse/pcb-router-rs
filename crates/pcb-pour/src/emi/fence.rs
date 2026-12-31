@@ -1,15 +1,15 @@
 //! Pass 2 EMI stitching: closed-loop outer-perimeter and cutout **Via Fence**.
 
 use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
-use pcb_core::{Board, Point, Rect};
+use pcb_core::{Board, NetId, Point, Rect};
 
 use super::index::has_same_net_contact_within;
 use super::{EmiContext, EmiPassKind, EmiPassState, budget_exhausted};
 use crate::PourError;
 use crate::config::{DEFAULT_VIA_FENCE_EXTRA_INSET_NM, EmiStitchingConfig, ViaFenceConfig};
 use crate::geom::{
-    offset_shapes_inward_conservative, offset_shapes_outward_conservative, polygon_to_ccw_contour,
-    rect_to_ccw_contour,
+    effective_via_copper_radius_nm, offset_shapes_inward_conservative,
+    offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
 };
 use crate::legality::LEGAL_SAFETY_EPS_NM;
 use crate::stitch::make_through_via;
@@ -97,10 +97,11 @@ impl ClosedLoop {
 /// interior cutouts offset outward) at the clamped ADR-0010 inset.
 pub(super) fn build_fence_loops(
     board: &Board,
+    net_id: NetId,
     emi_cfg: &EmiStitchingConfig,
     fence_cfg: &ViaFenceConfig,
 ) -> Result<Vec<ClosedLoop>, PourError> {
-    let via_copper_r = (board.rules.via_diameter.max(board.rules.via_drill).0 + 1) / 2;
+    let via_copper_r = effective_via_copper_radius_nm(board, net_id);
     let min_edge = board.rules.edge_clearance.0.max(0);
     let extra = emi_cfg.extra_clearance_nm.max(0);
     // Clamped legal minimum includes safety epsilon so rectangular outlines at exact
@@ -228,16 +229,15 @@ pub(super) fn run_via_fence_pass(
         return Ok(());
     }
 
-    let loops = build_fence_loops(board, emi_cfg, fence_cfg)?;
-    if loops.is_empty() {
-        return Ok(());
-    }
-
     let spacing_f = fence_cfg.spacing_nm as f64;
     let extra = emi_cfg.extra_clearance_nm.max(0);
     let mut placed = 0usize;
 
     'outer: for &net_id in target_nets {
+        let loops = build_fence_loops(board, net_id, emi_cfg, fence_cfg)?;
+        if loops.is_empty() {
+            continue;
+        }
         for lp in &loops {
             let Some((n, effective_step, max_slide, dedup_r)) =
                 fence_loop_subdivision(lp.total_len, spacing_f)

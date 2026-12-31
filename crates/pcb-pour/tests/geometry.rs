@@ -120,20 +120,37 @@ fn circumscribed_pad_halos_satisfy_exact_euclidean_clearance_for_all_shapes_and_
             height: Nm::from_mm(1.2),
             corner_radius: Nm::from_um(250),
         },
+        PadShape::Polygons(vec![Polygon::new(vec![
+            Point::mm(-1.2, -0.8),
+            Point::mm(1.2, -0.4),
+            Point::mm(1.2, 0.4),
+            Point::mm(-1.2, 0.8),
+        ])]),
+        PadShape::Polygons(vec![
+            Polygon::from_rect(Rect::from_mm(-0.5, -0.5, 0.5, 1.5)),
+            Polygon::from_rect(Rect::from_mm(-0.5, -0.5, 1.5, 0.5)),
+        ]),
     ];
 
-    for (si, &shape) in shapes.iter().enumerate() {
+    for (si, shape) in shapes.iter().enumerate() {
         for &rot_mdeg in &[0, 30_000, 45_000, 90_000, 137_500] {
             let pad = Pad {
                 id: PadId(si as u32),
                 name: format!("P{si}_{rot_mdeg}"),
+                identity: None,
+                property: pcb_core::PadProperty::None,
+                mask_layers: pcb_core::PadMaskSides::default(),
                 position: Point::mm(15.0, 15.0),
-                shape,
+                copper_offset: pcb_core::Point::ORIGIN,
+                shape: shape.clone(),
                 rotation_mdeg: rot_mdeg,
                 layers: pcb_core::LayerSet::Single(LayerId::TOP),
                 net: Some(pcb_core::NetId(1)),
                 drill: None,
                 zone_connect: None,
+                clearance: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             };
             let halo = circumscribed_pad_halo(&pad, clearance.0);
             let diff = difference_with_contours(&sheet, &[halo]);

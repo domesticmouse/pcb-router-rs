@@ -179,6 +179,20 @@ fn build_layer_rails(
         corridor_y.push(ko.rect.max.y.0.saturating_add(ko_margin));
     }
 
+    // 2b. Same-layer fixed netless Copper Graphic boundary rails.
+    let cg_margin = ko_margin.saturating_add(board.rules.clearance.0.max(0));
+    for cg in &board.copper_graphics {
+        if cg.layer != layer_id {
+            continue;
+        }
+        if let Some(bb) = cg.bbox() {
+            corridor_x.push(bb.min.x.0.saturating_sub(cg_margin));
+            corridor_x.push(bb.max.x.0.saturating_add(cg_margin));
+            corridor_y.push(bb.min.y.0.saturating_sub(cg_margin));
+            corridor_y.push(bb.max.y.0.saturating_add(cg_margin));
+        }
+    }
+
     // 3. Interior cutout boundary rails.
     for cutout in &board.cutouts {
         if let Some(bb) = cutout.bbox() {

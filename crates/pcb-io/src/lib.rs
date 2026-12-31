@@ -7,8 +7,9 @@ pub mod kicad;
 pub mod sexpr;
 
 pub use kicad::{
-    DesignRulesOverride, KicadError, KicadLoadOptions, KicadMetadata, LoadedKicadBoard,
-    NetRuleOverride, ParseWarning, RuleSource, load_kicad_pcb_file, parse_kicad_pcb_str,
-    tessellate_arc_mm,
+    DesignRulesOverride, KicadCoordTransform, KicadError, KicadExportOptions, KicadLoadOptions,
+    KicadMetadata, KicadNetEncoding, KicadUuidStyle, LoadedKicadBoard, NetRuleOverride,
+    ParseWarning, RuleSource, export_kicad_pcb_file, export_kicad_pcb_str, load_kicad_pcb_file,
+    parse_kicad_pcb_str, tessellate_arc_mm,
 };
 pub use sexpr::{SExpr, SExprError, parse_sexpr, skip_sexpr};

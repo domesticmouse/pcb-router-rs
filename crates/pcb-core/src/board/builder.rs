@@ -1,6 +1,6 @@
 use super::{
-    Board, DesignRules, Keepout, KeepoutRestrictions, Layer, LayerSet, Net, Pad, PadShape,
-    ZoneOutline,
+    Board, CopperGraphic, DesignRules, DrillShape, Keepout, KeepoutRestrictions, Layer, LayerSet,
+    Net, Pad, PadMaskSides, PadProperty, PadShape, ZoneOutline,
 };
 use crate::geom::{Point, Polygon, Rect};
 use crate::ids::{LayerId, NetId, PadId};
@@ -44,6 +44,7 @@ pub struct BoardBuilder {
     nets: Vec<Net>,
     pads: Vec<Pad>,
     keepouts: Vec<Keepout>,
+    copper_graphics: Vec<CopperGraphic>,
     zones: Vec<ZoneOutline>,
     rules: DesignRules,
 }
@@ -63,6 +64,7 @@ impl BoardBuilder {
             nets: Vec::new(),
             pads: Vec::new(),
             keepouts: Vec::new(),
+            copper_graphics: Vec::new(),
             zones: Vec::new(),
             rules: DesignRules::default(),
         }
@@ -130,6 +132,8 @@ impl BoardBuilder {
             trace_width,
             min_trace_width: None,
             clearance,
+            via_diameter: None,
+            via_drill: None,
         });
         id
     }
@@ -144,19 +148,51 @@ impl BoardBuilder {
         rotation_mdeg: i32,
         layers: LayerSet,
         net: Option<NetId>,
-        drill: Option<Nm>,
+        drill: Option<DrillShape>,
+    ) -> PadId {
+        self.add_pad_with_offset(
+            name,
+            position,
+            Point::ORIGIN,
+            shape,
+            rotation_mdeg,
+            layers,
+            net,
+            drill,
+        )
+    }
+
+    /// Add a pad with full geometry, pad-local copper offset, rotation, layers, and optional drill.
+    #[expect(clippy::too_many_arguments)]
+    pub fn add_pad_with_offset(
+        &mut self,
+        name: impl Into<String>,
+        position: Point,
+        copper_offset: Point,
+        shape: PadShape,
+        rotation_mdeg: i32,
+        layers: LayerSet,
+        net: Option<NetId>,
+        drill: Option<DrillShape>,
     ) -> PadId {
         let id = PadId(self.pads.len() as u32 + 1);
         self.pads.push(Pad {
             id,
             name: name.into(),
+            identity: None,
+            property: PadProperty::None,
+            mask_layers: PadMaskSides::default(),
             position,
+            copper_offset,
             shape,
             rotation_mdeg: rotation_mdeg.rem_euclid(360_000),
             layers,
             net,
             drill,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         id
     }
@@ -218,7 +254,7 @@ impl BoardBuilder {
             0,
             LayerSet::All,
             net,
-            Some(drill),
+            Some(DrillShape::Circle(drill)),
         )
     }
 
@@ -278,6 +314,29 @@ impl BoardBuilder {
         }
     }
 
+    /// Add a fixed, netless **Copper Graphic** primitive on a copper layer.
+    pub fn add_copper_graphic(&mut self, graphic: CopperGraphic) {
+        self.copper_graphics.push(graphic);
+    }
+
+    /// Add a stroked line-segment **Copper Graphic** on `layer`.
+    pub fn add_copper_graphic_segment(
+        &mut self,
+        layer: LayerId,
+        start: Point,
+        end: Point,
+        width: Nm,
+    ) {
+        self.copper_graphics
+            .push(CopperGraphic::segment(layer, start, end, width));
+    }
+
+    /// Add a solid filled polygon **Copper Graphic** on `layer`.
+    pub fn add_copper_graphic_polygon(&mut self, layer: LayerId, polygon: Polygon) {
+        self.copper_graphics
+            .push(CopperGraphic::polygon(layer, polygon));
+    }
+
     /// Add a copper zone outline definition with KiCad-defaulted pour rules.
     pub fn add_zone(&mut self, net: NetId, layer: LayerId, outline: Polygon, clearance: Nm) {
         self.zones
@@ -300,7 +359,9 @@ impl BoardBuilder {
             nets: self.nets,
             pads: self.pads,
             keepouts: self.keepouts,
+            copper_graphics: self.copper_graphics,
             zones: self.zones,
+            teardrop_pads: Vec::new(),
             rules: self.rules,
         }
     }

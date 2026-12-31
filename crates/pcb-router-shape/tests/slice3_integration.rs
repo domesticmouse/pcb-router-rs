@@ -292,7 +292,11 @@ fn smd_via_in_pad_gating_respects_board_rule() {
     let make_board = |allow_vip: bool| {
         let mut b =
             Board::builder("smd_vip", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).rules(DesignRules {
-                allow_via_in_pad: allow_vip,
+                via_in_pad: if allow_vip {
+                    pcb_core::ViaInPadPolicy::AllowAll
+                } else {
+                    pcb_core::ViaInPadPolicy::Disallow
+                },
                 ..Default::default()
             });
         let net = b.add_net("SIG");

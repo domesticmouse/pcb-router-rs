@@ -19,7 +19,9 @@ fn minimal_board(outline: Rect) -> Board {
         nets: Vec::new(),
         pads: Vec::new(),
         keepouts: Vec::new(),
+        copper_graphics: Vec::new(),
         zones: Vec::new(),
+        teardrop_pads: Vec::new(),
         rules: DesignRules {
             clearance: Nm(0),
             min_clearance: Some(Nm(0)),
@@ -33,13 +35,20 @@ fn make_pad(pos: Point, shape: PadShape, rotation_mdeg: i32) -> Pad {
     Pad {
         id: PadId(0),
         name: "P1".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         net: Some(NetId(0)),
         position: pos,
+        copper_offset: pcb_core::Point::ORIGIN,
         shape,
         layers: LayerSet::Single(LayerId(0)),
         drill: None,
         rotation_mdeg,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     }
 }
 
@@ -268,6 +277,11 @@ fn circumscribed_circle_and_halos_exact_geometry() {
         drill: Nm(150_000),
         start_layer: LayerId(0),
         end_layer: LayerId(0),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert_eq!(
         circumscribed_via_halo(&via, 50_000),
@@ -293,13 +307,32 @@ fn thermal_spokes_unrotated_circle_and_rotated_rect() {
     );
     let spokes = thermal_spokes_for_pad(&cpad, Nm(200_000), Nm(300_000), Nm(200_000));
     let gap_circ = circumscribed_radius(200_000, CIRCLE_SIDES);
-    // pad_hx = 300_000, overlap = max(100_000, 50_000) = 100_000, reach = 400_000 + gap_circ
-    let reach = 400_000 + gap_circ;
-    let half_w = 150_000;
-    assert_eq!(contour_bbox(&spokes[0]), (-half_w, -half_w, reach, half_w));
-    assert_eq!(contour_bbox(&spokes[1]), (-reach, -half_w, half_w, half_w));
-    assert_eq!(contour_bbox(&spokes[2]), (-half_w, -half_w, half_w, reach));
-    assert_eq!(contour_bbox(&spokes[3]), (-half_w, -reach, half_w, half_w));
+    // Circle pads emit 45°/135°/225°/315° default spokes (ADR 0021).
+    let reach = (400_000 + gap_circ) as f64;
+    let half_w = 150_000.0;
+    let c45 = std::f64::consts::FRAC_1_SQRT_2;
+    let min_diag = (-(half_w + half_w) * c45).round() as i64;
+    let max_diag = ((reach + half_w) * c45).round() as i64;
+    // +45° spoke
+    assert_eq!(
+        contour_bbox(&spokes[0]),
+        (min_diag, min_diag, max_diag, max_diag)
+    );
+    // +225° spoke (-X rotated +45°)
+    assert_eq!(
+        contour_bbox(&spokes[1]),
+        (-max_diag, -max_diag, -min_diag, -min_diag)
+    );
+    // +135° spoke (+Y rotated +45°)
+    assert_eq!(
+        contour_bbox(&spokes[2]),
+        (-max_diag, min_diag, -min_diag, max_diag)
+    );
+    // +315° spoke (-Y rotated +45°)
+    assert_eq!(
+        contour_bbox(&spokes[3]),
+        (min_diag, -max_diag, max_diag, -min_diag)
+    );
 
     // Rotated non-square rect pad (45 deg): verify distinct reach_x and reach_y.
     let rpad = make_pad(
@@ -742,27 +775,31 @@ fn ceil_half_i64_tht_drill_spoke_reach_and_overflow_guards() {
         },
         0,
     );
-    tht_pad.drill = Some(Nm(1_000_001));
+    tht_pad.drill = Some(pcb_core::DrillShape::Circle(Nm(1_000_001)));
     let spokes = thermal_spokes_for_pad(&tht_pad, Nm(200_000), Nm(300_000), Nm(200_000));
     let gap_circ = circumscribed_radius(200_000, CIRCLE_SIDES);
     // drill_r = ceil(1_000_001 / 2) = 500_001, overlap = max(100_000, 50_000) = 100_000
-    let expected_reach = 500_001 + gap_circ + 100_000;
-    let half_w = 150_000;
+    // Circle pads emit 45°/135°/225°/315° spokes (ADR 0021).
+    let expected_reach = (500_001 + gap_circ + 100_000) as f64;
+    let half_w = 150_000.0;
+    let c45 = std::f64::consts::FRAC_1_SQRT_2;
+    let min_diag = (-(half_w + half_w) * c45).round() as i64;
+    let max_diag = ((expected_reach + half_w) * c45).round() as i64;
     assert_eq!(
         contour_bbox(&spokes[0]),
-        (-half_w, -half_w, expected_reach, half_w)
+        (min_diag, min_diag, max_diag, max_diag)
     );
     assert_eq!(
         contour_bbox(&spokes[1]),
-        (-expected_reach, -half_w, half_w, half_w)
+        (-max_diag, -max_diag, -min_diag, -min_diag)
     );
     assert_eq!(
         contour_bbox(&spokes[2]),
-        (-half_w, -half_w, half_w, expected_reach)
+        (-max_diag, min_diag, -min_diag, max_diag)
     );
     assert_eq!(
         contour_bbox(&spokes[3]),
-        (-half_w, -expected_reach, half_w, half_w)
+        (min_diag, -max_diag, max_diag, -min_diag)
     );
 
     // i64::MIN in rules/net/zone/pad/track/via dimensions returns CoordinateOutOfRange without panicking.
@@ -780,6 +817,8 @@ fn ceil_half_i64_tht_drill_spoke_reach_and_overflow_guards() {
         trace_width: None,
         min_trace_width: None,
         clearance: Some(Nm(i64::MIN)),
+        via_diameter: None,
+        via_drill: None,
     });
     assert!(matches!(
         validate_board_coordinates(&b_net, &[], &[]),
@@ -794,7 +833,7 @@ fn ceil_half_i64_tht_drill_spoke_reach_and_overflow_guards() {
         },
         0,
     );
-    bad_pad.drill = Some(Nm(i64::MIN));
+    bad_pad.drill = Some(pcb_core::DrillShape::Circle(Nm(i64::MIN)));
     b_pad.pads.push(bad_pad);
     assert!(matches!(
         validate_board_coordinates(&b_pad, &[], &[]),
@@ -820,6 +859,11 @@ fn ceil_half_i64_tht_drill_spoke_reach_and_overflow_guards() {
         drill: Nm(300_000),
         start_layer: LayerId(0),
         end_layer: LayerId(0),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     assert!(matches!(
         validate_board_coordinates(&b_ok, &[], &[bad_via]),

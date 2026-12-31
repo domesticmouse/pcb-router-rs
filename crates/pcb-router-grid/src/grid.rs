@@ -276,44 +276,81 @@ impl HaloTable {
 /// - `r_tv = w_A/2 + via_d/2 + anchor_c`
 /// - `r_vt = via_d/2 + base_w/2 + anchor_c`
 /// - `r_vv = via_d + anchor_c`
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct NetRuleKey {
+    trace_width: Nm,
+    clearance: Nm,
+    via_diameter: Nm,
+    via_drill: Nm,
+}
+
 pub(crate) struct NetRuleHalos {
     pub(crate) trace_width: Nm,
     pub(crate) clearance: Nm,
+    pub(crate) via_diameter: Nm,
+    pub(crate) via_drill: Nm,
     pub(crate) r_tt: f64,
     pub(crate) r_tv: f64,
     pub(crate) r_vt: f64,
     pub(crate) r_vv: f64,
     pub(crate) table: HaloTable,
+    pub(crate) halo_via_drill: Vec<(i32, i32)>,
 }
 
 impl NetRuleHalos {
     fn new(
-        trace_width: Nm,
-        clearance: Nm,
-        base_w: Nm,
-        base_c: Nm,
-        via_d: Nm,
+        rule: NetRuleKey,
+        base: NetRuleKey,
+        min_hole_clr: Nm,
+        min_hole_to_hole: Nm,
         pitch_f: f64,
     ) -> Self {
-        let anchor_c = clearance.max(base_c).0 as f64;
-        let r_tt = trace_width.half_f64() + base_w.half_f64() + anchor_c;
-        let r_tv = trace_width.half_f64() + via_d.half_f64() + anchor_c;
-        let r_vt = via_d.half_f64() + base_w.half_f64() + anchor_c;
-        let r_vv = via_d.0 as f64 + anchor_c;
+        let anchor_c = rule.clearance.max(base.clearance).0 as f64;
+        let hole_c = min_hole_clr.0.max(0) as f64;
+        let h2h_c = min_hole_to_hole.0.max(0) as f64;
+        let r_tt = rule.trace_width.half_f64() + base.trace_width.half_f64() + anchor_c;
+        let r_tv = (rule.trace_width.half_f64() + base.via_diameter.half_f64() + anchor_c).max(
+            if hole_c > 0.0 {
+                rule.trace_width.half_f64() + base.via_drill.half_f64() + hole_c
+            } else {
+                0.0
+            },
+        );
+        let r_vt = (rule.via_diameter.half_f64() + base.trace_width.half_f64() + anchor_c).max(
+            if hole_c > 0.0 {
+                rule.via_drill.half_f64() + base.trace_width.half_f64() + hole_c
+            } else {
+                0.0
+            },
+        );
+        let r_vv = (rule.via_diameter.half_f64() + base.via_diameter.half_f64() + anchor_c)
+            .max(if hole_c > 0.0 {
+                (rule.via_diameter.half_f64() + base.via_drill.half_f64())
+                    .max(rule.via_drill.half_f64() + base.via_diameter.half_f64())
+                    + hole_c
+            } else {
+                0.0
+            })
+            .max(rule.via_drill.half_f64() + base.via_drill.half_f64() + h2h_c);
         let table = HaloTable::from_annuli((0.0, 0.0, 0.0, 0.0), (r_tt, r_tv, r_vt, r_vv), pitch_f);
+        let mut halo_via_drill = build_disk_halo(rule.via_drill.0 as f64 + h2h_c, pitch_f);
+        halo_via_drill.retain(|&(dx, dy)| dx != 0 || dy != 0);
         Self {
-            trace_width,
-            clearance,
+            trace_width: rule.trace_width,
+            clearance: rule.clearance,
+            via_diameter: rule.via_diameter,
+            via_drill: rule.via_drill,
             r_tt,
             r_tv,
             r_vt,
             r_vv,
             table,
+            halo_via_drill,
         }
     }
 
     fn heap_bytes(&self) -> usize {
-        self.table.heap_bytes()
+        self.table.heap_bytes() + self.halo_via_drill.len() * std::mem::size_of::<(i32, i32)>()
     }
 }
 
@@ -343,12 +380,38 @@ pub(crate) struct PairwiseAnnulusHalos {
 }
 
 impl PairwiseAnnulusHalos {
-    fn new(a: &NetRuleHalos, b: &NetRuleHalos, via_d: Nm, pitch_f: f64) -> Self {
+    fn new(
+        a: &NetRuleHalos,
+        b: &NetRuleHalos,
+        min_hole_clr: Nm,
+        min_hole_to_hole: Nm,
+        pitch_f: f64,
+    ) -> Self {
         let eff_c = a.clearance.max(b.clearance).0 as f64;
+        let hole_c = min_hole_clr.0.max(0) as f64;
+        let h2h_c = min_hole_to_hole.0.max(0) as f64;
         let req_tt = a.trace_width.half_f64() + b.trace_width.half_f64() + eff_c;
-        let req_tv = a.trace_width.half_f64() + via_d.half_f64() + eff_c;
-        let req_vt = via_d.half_f64() + b.trace_width.half_f64() + eff_c;
-        let req_vv = via_d.0 as f64 + eff_c;
+        let req_tv =
+            (a.trace_width.half_f64() + b.via_diameter.half_f64() + eff_c).max(if hole_c > 0.0 {
+                a.trace_width.half_f64() + b.via_drill.half_f64() + hole_c
+            } else {
+                0.0
+            });
+        let req_vt =
+            (a.via_diameter.half_f64() + b.trace_width.half_f64() + eff_c).max(if hole_c > 0.0 {
+                a.via_drill.half_f64() + b.trace_width.half_f64() + hole_c
+            } else {
+                0.0
+            });
+        let req_vv = (a.via_diameter.half_f64() + b.via_diameter.half_f64() + eff_c)
+            .max(if hole_c > 0.0 {
+                (a.via_diameter.half_f64() + b.via_drill.half_f64())
+                    .max(a.via_drill.half_f64() + b.via_diameter.half_f64())
+                    + hole_c
+            } else {
+                0.0
+            })
+            .max(a.via_drill.half_f64() + b.via_drill.half_f64() + h2h_c);
 
         let add_track = req_tt > a.r_tt + 1e-6;
         let add_via = req_tv > a.r_tv + 1e-6;
@@ -623,8 +686,12 @@ pub(crate) struct GridEngine<'a> {
     pub(crate) static_flags: Vec<u8>,
     /// Per-layer BVH of `tracks`-blocking keepouts for on-demand override & Tier-2 stub checks.
     pub(crate) track_keepout_trees: Vec<AabbTree>,
+    /// Per-layer BVH of `vias`-blocking keepouts for on-demand per-net via override checks.
+    pub(crate) via_keepout_trees: Vec<AabbTree>,
     /// Per-layer BVH of board pads for Tier-2 stub foreign-pad verification.
     pub(crate) pad_trees: Vec<AabbTree>,
+    /// Precomputed **Exposed Thermal Pad** flags (`exposed_thermal_pads.len() == board.pads.len()`).
+    pub(crate) exposed_thermal_pads: Vec<bool>,
     /// Pre-indexed non-rectangular outer board outline polygon (if any).
     pub(crate) outline_indexed: Option<IndexedPolygon<'a>>,
     /// Pre-indexed interior board cutouts (if any).
@@ -633,9 +700,13 @@ pub(crate) struct GridEngine<'a> {
     pub(crate) base_w: Nm,
     /// Board default clearance anchor (`board.rules.clearance`) for inter-net stamping.
     pub(crate) base_c: Nm,
+    /// Board default via outer diameter anchor (`board.rules.via_diameter`).
+    pub(crate) base_v: Nm,
+    /// Board default via drill diameter anchor (`board.rules.via_drill`).
+    pub(crate) base_vdr: Nm,
     /// Maximum clearance across all nets (for conservative BVH query padding).
     pub(crate) max_clr: Nm,
-    /// Cached default-anchored halos per distinct `(trace_width, clearance)` rule class.
+    /// Cached default-anchored halos per distinct `(trace_width, clearance, via_diameter, via_drill)` rule class.
     pub(crate) rule_halos: Vec<NetRuleHalos>,
     /// Cached pairwise additive/subtractive deltas indexed `[rule_a][rule_b]`.
     pub(crate) pairwise_annuli: Vec<Vec<PairwiseAnnulusHalos>>,
@@ -686,6 +757,8 @@ pub(crate) struct GridEngine<'a> {
     pub(crate) tree_epoch: u32,
     /// Per-layer track disallow mask (`LayerRole::Jumper` always; `LayerRole::Power` unless opt-in).
     pub(crate) layer_track_disallowed: [bool; 256],
+    /// Whether the board contains any NPTH oval slots (requiring exact capsule Signed Board Margin checks).
+    pub(crate) has_npth_oval_slots: bool,
     /// Per-layer orthogonal/diagonal soft penalty for opt-in `LayerRole::Power` track fallback.
     pub(crate) layer_power_penalty_ortho: [u32; 256],
     pub(crate) layer_power_penalty_diag: [u32; 256],
@@ -746,42 +819,65 @@ impl<'a> GridEngine<'a> {
         // tighter-clearance nets never pull down the anchor for default nets.
         let base_w = board.rules.trace_width;
         let base_c = board.rules.clearance;
+        let base_v = board.rules.via_diameter;
+        let base_vdr = board.rules.via_drill;
+        let min_hole_clr = board.rules.effective_min_hole_clearance();
+        let min_hole_to_hole = board.rules.effective_min_hole_to_hole();
+        let base_rule = NetRuleKey {
+            trace_width: base_w,
+            clearance: base_c,
+            via_diameter: base_v,
+            via_drill: base_vdr,
+        };
         let mut max_w = base_w;
-        let mut max_clr = base_c;
-        let mut distinct_rules: Vec<(Nm, Nm)> = vec![(base_w, base_c)];
+        let mut max_clr = base_c.max(min_hole_clr).max(min_hole_to_hole);
+        let mut distinct_rules: Vec<NetRuleKey> = vec![base_rule];
         for net in &board.nets {
-            let w = board.effective_trace_width(net.id);
-            let c = board.effective_clearance(Some(net.id), Some(net.id));
-            max_w = max_w.max(w);
-            max_clr = max_clr.max(c);
-            if !distinct_rules.contains(&(w, c)) {
-                distinct_rules.push((w, c));
+            let key = NetRuleKey {
+                trace_width: board.effective_trace_width(net.id),
+                clearance: board.effective_clearance(Some(net.id), Some(net.id)),
+                via_diameter: board.effective_via_diameter(net.id),
+                via_drill: board.effective_via_drill(net.id),
+            };
+            max_w = max_w.max(key.trace_width);
+            max_clr = max_clr.max(key.clearance);
+            if !distinct_rules.contains(&key) {
+                distinct_rules.push(key);
             }
         }
-        let via_d = board.rules.via_diameter;
+        let min_clr_floor = board.rules.effective_min_clearance();
+        for pad in &board.pads {
+            if let Some(c) = pad.clearance {
+                max_clr = max_clr.max(c.max(min_clr_floor));
+            }
+        }
         let pitch_f = pitch as f64;
 
         let rule_halos: Vec<NetRuleHalos> = distinct_rules
             .iter()
-            .map(|&(w, c)| NetRuleHalos::new(w, c, base_w, base_c, via_d, pitch_f))
+            .map(|&rule| {
+                NetRuleHalos::new(rule, base_rule, min_hole_clr, min_hole_to_hole, pitch_f)
+            })
             .collect();
         let pairwise_annuli: Vec<Vec<PairwiseAnnulusHalos>> = rule_halos
             .iter()
             .map(|a| {
                 rule_halos
                     .iter()
-                    .map(|b| PairwiseAnnulusHalos::new(a, b, via_d, pitch_f))
+                    .map(|b| {
+                        PairwiseAnnulusHalos::new(a, b, min_hole_clr, min_hole_to_hole, pitch_f)
+                    })
                     .collect()
             })
             .collect();
 
-        let mut halo_via_drill = build_disk_halo(board.rules.via_drill.0 as f64, pitch_f);
-        halo_via_drill.retain(|&(dx, dy)| dx != 0 || dy != 0);
+        let halo_via_drill = rule_halos[0].halo_via_drill.clone();
 
-        // Build per-layer BVHs for tracks-blocking keepouts and pads (for on-demand override & Tier-2 stub checks).
+        // Build per-layer BVHs for tracks-blocking and vias-blocking keepouts and pads.
         let mut ko_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl as usize];
+        let mut via_ko_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl as usize];
         for (ki, ko) in board.keepouts.iter().enumerate() {
-            if !ko.restrictions.tracks {
+            if !(ko.restrictions.tracks || ko.restrictions.vias) {
                 continue;
             }
             let entry = AabbEntry {
@@ -790,7 +886,12 @@ impl<'a> GridEngine<'a> {
             };
             for l in 0..nl {
                 if ko.layers.contains(board.layers[l as usize].id) {
-                    ko_entries_by_layer[l as usize].push(entry);
+                    if ko.restrictions.tracks {
+                        ko_entries_by_layer[l as usize].push(entry);
+                    }
+                    if ko.restrictions.vias {
+                        via_ko_entries_by_layer[l as usize].push(entry);
+                    }
                 }
             }
         }
@@ -798,31 +899,21 @@ impl<'a> GridEngine<'a> {
             .into_iter()
             .map(AabbTree::build)
             .collect();
+        let via_keepout_trees: Vec<AabbTree> = via_ko_entries_by_layer
+            .into_iter()
+            .map(AabbTree::build)
+            .collect();
 
         let mut pad_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl as usize];
         for (pi, pad) in board.pads.iter().enumerate() {
-            let mut flashed_bb = pad.bbox();
-            let drill_entry = pad.drill.map(|drill| {
-                let dbb = Rect::from_center_size(pad.position, drill, drill);
-                flashed_bb = Rect {
-                    min: Point::new(
-                        flashed_bb.min.x.min(dbb.min.x),
-                        flashed_bb.min.y.min(dbb.min.y),
-                    ),
-                    max: Point::new(
-                        flashed_bb.max.x.max(dbb.max.x),
-                        flashed_bb.max.y.max(dbb.max.y),
-                    ),
-                };
-                AabbEntry {
-                    bbox: dbb,
-                    index: pi as u32,
-                }
-            });
             let flashed_entry = AabbEntry {
-                bbox: flashed_bb,
+                bbox: pad.total_bbox(),
                 index: pi as u32,
             };
+            let drill_entry = pad.drill_bbox().map(|dbb| AabbEntry {
+                bbox: dbb,
+                index: pi as u32,
+            });
             for l in 0..nl {
                 if pad.layers.contains(board.layers[l as usize].id) {
                     pad_entries_by_layer[l as usize].push(flashed_entry);
@@ -916,6 +1007,8 @@ impl<'a> GridEngine<'a> {
         let fixed_copper = FixedCopperObstacles::new(geom, board, fixed_tracks, fixed_vias)?;
         let pour_penalties = PourPenaltyGrid::new(geom, board, cfg);
 
+        let exposed_thermal_pads = board.exposed_thermal_pad_flags();
+
         let mut engine = Self {
             board,
             cfg,
@@ -923,11 +1016,15 @@ impl<'a> GridEngine<'a> {
             pad_obstacles,
             static_flags: vec![0; total],
             track_keepout_trees,
+            via_keepout_trees,
             pad_trees,
+            exposed_thermal_pads,
             outline_indexed,
             cutouts_indexed,
             base_w,
             base_c,
+            base_v,
+            base_vdr,
             max_clr,
             rule_halos,
             pairwise_annuli,
@@ -964,6 +1061,7 @@ impl<'a> GridEngine<'a> {
             tree_gen: vec![0; total],
             tree_epoch: 0,
             layer_track_disallowed,
+            has_npth_oval_slots: board.pads.iter().any(pcb_core::Pad::is_npth_oval_slot),
             layer_power_penalty_ortho,
             layer_power_penalty_diag,
             pour_penalties,
@@ -990,7 +1088,7 @@ impl<'a> GridEngine<'a> {
 
         // Populate static_flags at base `board.rules.trace_width` (not global max_trace_w),
         // plus `PAD_EDGE_NEARBY` / `FIXED_EDGE_NEARBY` proximity bits at `(max_w, max_clr)`.
-        engine.populate_static_obstacles(board.rules.trace_width, via_d, max_w, max_clr);
+        engine.populate_static_obstacles(board.rules.trace_width, base_v, max_w, max_clr);
         engine.fixed_copper.stamp_drill_overlap_static_flags(
             engine.geom,
             engine.board,
@@ -1019,16 +1117,20 @@ impl<'a> GridEngine<'a> {
     pub(crate) fn rule_index_for_net(&self, net_id: NetId) -> usize {
         let w = self.board.effective_trace_width(net_id);
         let c = self.board.effective_clearance(Some(net_id), Some(net_id));
+        let vd = self.board.effective_via_diameter(net_id);
+        let vdr = self.board.effective_via_drill(net_id);
         self.rule_halos
             .iter()
-            .position(|r| r.trace_width == w && r.clearance == c)
+            .position(|r| {
+                r.trace_width == w && r.clearance == c && r.via_diameter == vd && r.via_drill == vdr
+            })
             .unwrap_or(0)
     }
 
     #[inline]
     pub(crate) fn needs_pairwise_delta(&self, rule_idx: usize) -> bool {
         let r = &self.rule_halos[rule_idx];
-        r.trace_width != self.base_w || r.clearance != self.base_c
+        r.trace_width != self.base_w || r.clearance != self.base_c || r.via_diameter != self.base_v
     }
 
     #[inline]
@@ -1092,7 +1194,10 @@ impl<'a> GridEngine<'a> {
         let pt = self.cell_point(x, y);
         let half_t = active_w.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
-        let margin = if self.outline_indexed.is_none() && self.cutouts_indexed.is_empty() {
+        let margin = if self.outline_indexed.is_none()
+            && self.cutouts_indexed.is_empty()
+            && !self.has_npth_oval_slots
+        {
             point_to_outline_margin_nm(pt, self.board.outline)
         } else {
             point_to_indexed_board_margin_closest_nm(
@@ -1117,6 +1222,141 @@ impl<'a> GridEngine<'a> {
                 }
             })
             .is_break()
+    }
+
+    /// Per-net static via-cell blocking check (board edges/cutouts, `vias`-blocking keepouts,
+    /// drilled-pad barrel overlap, SMD via-in-pad disallow, and fixed-via drill overlap).
+    ///
+    /// Uses `static_flags` in `O(1)` when `active_via_d == board.rules.via_diameter` and
+    /// `active_via_drill == board.rules.via_drill`, and runs monotonicity-filtered on-demand
+    /// exact checks otherwise.
+    #[inline]
+    pub(crate) fn is_via_cell_statically_blocked(
+        &self,
+        x: u32,
+        y: u32,
+        l: u8,
+        idx: usize,
+        active_via_d: Nm,
+        active_via_drill: Nm,
+    ) -> bool {
+        let base_flag = self.is_static_via_blocked(idx);
+        let base_v = self.base_v;
+        let base_vdr = self.base_vdr;
+        if active_via_d == base_v && active_via_drill == base_vdr {
+            return base_flag;
+        }
+        if active_via_d >= base_v && active_via_drill >= base_vdr && base_flag {
+            return true;
+        }
+        if active_via_d <= base_v && active_via_drill <= base_vdr && !base_flag {
+            return false;
+        }
+        let pt = self.cell_point(x, y);
+        let half_v = active_via_d.half_f64();
+        let edge_v = self.board.rules.edge_clearance.0 as f64 + half_v;
+        let margin = if self.outline_indexed.is_none()
+            && self.cutouts_indexed.is_empty()
+            && !self.has_npth_oval_slots
+        {
+            point_to_outline_margin_nm(pt, self.board.outline)
+        } else {
+            point_to_indexed_board_margin_closest_nm(
+                pt,
+                self.board,
+                self.outline_indexed.as_ref(),
+                &self.cutouts_indexed,
+            )
+            .margin_nm
+        };
+        if margin < edge_v {
+            return true;
+        }
+        let q_via = Rect::from_center_size(pt, active_via_d + Nm(4), active_via_d + Nm(4));
+        if self.via_keepout_trees[l as usize]
+            .query_while(q_via, |ki| {
+                let ko = &self.board.keepouts[ki as usize];
+                if point_to_keepout_distance_nm(pt, ko) < half_v {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+        {
+            return true;
+        }
+        let pad_reach = active_via_d.max(active_via_drill) + Nm(4);
+        let q_pad = Rect::from_center_size(pt, pad_reach, pad_reach);
+        let layer_id = self.board.layers[l as usize].id;
+        if self.pad_trees[l as usize]
+            .query_while(q_pad, |pi| {
+                let pad = &self.board.pads[pi as usize];
+                if pcb_core::distance::via_drill_to_pad_drill_separation_nm(
+                    pt,
+                    active_via_drill,
+                    pad,
+                )
+                .is_some_and(|(sep, _)| sep < 1.0)
+                {
+                    return ControlFlow::Break(());
+                }
+                if pad.is_smd()
+                    && !self.board.allows_via_in_pad(
+                        pad,
+                        self.exposed_thermal_pads[pi as usize],
+                        None,
+                    )
+                    && pad.layers.contains(layer_id)
+                    && pcb_core::distance::point_to_pad_distance_nm(pt, pad) < half_v + 1.0
+                {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            })
+            .is_break()
+        {
+            return true;
+        }
+        self.fixed_copper.has_drill_overlap(pt, l, active_via_drill)
+    }
+
+    /// Combined static + pad + fixed-copper via-blocking check for `(x, y, l)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-loop predicate avoids struct packing overhead across A* and Plane Trunk entry scans"
+    )]
+    #[inline]
+    pub(crate) fn is_via_cell_blocked(
+        &self,
+        x: u32,
+        y: u32,
+        l: u8,
+        idx: usize,
+        active_net: NetId,
+        active_via_d: Nm,
+        active_via_drill: Nm,
+        active_clr: Nm,
+    ) -> bool {
+        self.is_via_cell_statically_blocked(x, y, l, idx, active_via_d, active_via_drill)
+            || self.pad_obstacles.is_via_blocked(
+                self.geom,
+                self.board,
+                &self.pad_trees,
+                self.max_clr,
+                idx,
+                active_net,
+                active_via_d,
+                active_clr,
+            )
+            || self.fixed_copper.is_via_blocked(
+                self.geom,
+                self.board,
+                idx,
+                active_net,
+                active_via_d,
+                active_clr,
+            )
     }
 
     /// Per-net static diagonal-edge blocking check (non-rectangular board edges/cutouts +
@@ -1153,7 +1393,9 @@ impl<'a> GridEngine<'a> {
         };
         let half_t = active_w.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
-        if (self.outline_indexed.is_some() || !self.cutouts_indexed.is_empty())
+        if (self.outline_indexed.is_some()
+            || !self.cutouts_indexed.is_empty()
+            || self.has_npth_oval_slots)
             && !self.is_segment_board_margin_at_least(seg, edge_t)
         {
             return true;
@@ -1203,7 +1445,9 @@ impl<'a> GridEngine<'a> {
         };
         let half_t = active_w.half_f64();
         let edge_t = self.board.rules.edge_clearance.0 as f64 + half_t;
-        if (self.outline_indexed.is_some() || !self.cutouts_indexed.is_empty())
+        if (self.outline_indexed.is_some()
+            || !self.cutouts_indexed.is_empty()
+            || self.has_npth_oval_slots)
             && !self.is_segment_board_margin_at_least(seg, edge_t)
         {
             return true;
@@ -1229,7 +1473,10 @@ impl<'a> GridEngine<'a> {
         seg: Segment,
         min_margin_nm: f64,
     ) -> bool {
-        if self.outline_indexed.is_none() && self.cutouts_indexed.is_empty() {
+        if self.outline_indexed.is_none()
+            && self.cutouts_indexed.is_empty()
+            && !self.has_npth_oval_slots
+        {
             return segment_to_outline_margin_nm(seg, self.board.outline) >= min_margin_nm;
         }
         let ma = point_to_indexed_board_margin_closest_nm(
@@ -1266,6 +1513,17 @@ impl<'a> GridEngine<'a> {
                 .is_break();
             if hit {
                 return false;
+            }
+        }
+        if self.has_npth_oval_slots {
+            for p in &self.board.pads {
+                if p.is_npth_oval_slot()
+                    && p.drill_bbox().is_some_and(|dbb| q.intersects(dbb))
+                    && pcb_core::distance::segment_to_pad_drill_distance_nm(seg, p)
+                        .is_some_and(|d| d < min_margin_nm)
+                {
+                    return false;
+                }
             }
         }
         true
@@ -1398,7 +1656,7 @@ impl<'a> GridEngine<'a> {
             halos.trace_width,
             (0.0, halos.r_tt, 0.0, halos.r_tv),
             (0.0, halos.r_vt, 0.0, halos.r_vv),
-            self.board.rules.via_diameter,
+            halos.via_diameter,
             &mut self.stamped_t,
             &mut self.stamped_v,
             &mut self.stamped_slash,
@@ -1480,7 +1738,6 @@ impl<'a> GridEngine<'a> {
         }
 
         let geom = self.geom;
-        let via_d = self.board.rules.via_diameter;
 
         for (slot, maybe_route) in routes.iter().enumerate() {
             if slot == skip_slot {
@@ -1512,7 +1769,7 @@ impl<'a> GridEngine<'a> {
                     other_halos.trace_width,
                     ann.add_stub_radii,
                     ann.add_via_radii,
-                    via_d,
+                    other_halos.via_diameter,
                     &mut self.stamped_t,
                     &mut self.stamped_v,
                     &mut self.stamped_slash,
@@ -1558,7 +1815,7 @@ impl<'a> GridEngine<'a> {
                     other_halos.trace_width,
                     ann.sub_stub_radii,
                     ann.sub_via_radii,
-                    via_d,
+                    other_halos.via_diameter,
                     &mut self.stamped_t,
                     &mut self.stamped_v,
                     &mut self.stamped_slash,
@@ -1586,7 +1843,7 @@ impl<'a> GridEngine<'a> {
                         other_halos.trace_width,
                         ann.core_stub_radii,
                         ann.core_via_radii,
-                        via_d,
+                        other_halos.via_diameter,
                         &mut self.core_t,
                         &mut self.core_v,
                         &mut self.core_slash,
@@ -1664,7 +1921,6 @@ impl<'a> GridEngine<'a> {
         self_slot: usize,
     ) -> bool {
         let stub_half = stub.width.half_f64();
-        let via_half = self.board.rules.via_diameter.half_f64();
         for (slot, maybe_other) in routes.iter().enumerate() {
             if slot == self_slot {
                 continue;
@@ -1677,6 +1933,7 @@ impl<'a> GridEngine<'a> {
                 .effective_clearance(Some(net_id), Some(other.net_id))
                 .0 as f64;
             let other_half = self.rule_halos[other.rule_idx].trace_width.half_f64();
+            let other_via_half = self.rule_halos[other.rule_idx].via_diameter.half_f64();
             let req_track = stub_half + other_half + eff_clr;
             for path in &other.paths {
                 for w in path.windows(2) {
@@ -1699,7 +1956,14 @@ impl<'a> GridEngine<'a> {
                     }
                 }
             }
-            let req_via = stub_half + via_half + eff_clr;
+            let min_hole_clr = self.board.rules.effective_min_hole_clearance().0.max(0) as f64;
+            let other_via_drill_half = self.rule_halos[other.rule_idx].via_drill.half_f64();
+            let hole_req_via = if min_hole_clr > 0.0 {
+                stub_half + other_via_drill_half + min_hole_clr
+            } else {
+                0.0
+            };
+            let req_via = (stub_half + other_via_half + eff_clr).max(hole_req_via);
             for &(vx, vy, l_lo, l_hi) in &other.vias {
                 if stub.layer >= l_lo && stub.layer <= l_hi {
                     let vpos = self.cell_point(vx, vy);
@@ -1710,7 +1974,7 @@ impl<'a> GridEngine<'a> {
             }
             for &(vpos, diam, l_lo, l_hi) in &other.seeded_vias {
                 if stub.layer >= l_lo && stub.layer <= l_hi {
-                    let req = stub_half + diam.half_f64() + eff_clr;
+                    let req = stub_half + diam.half_f64() + eff_clr.max(min_hole_clr);
                     if point_to_segment_distance_nm(vpos, stub.seg) < req {
                         return true;
                     }
@@ -2971,6 +3235,11 @@ mod tests {
             drill: Nm::from_um(300),
             start_layer: LayerId(0),
             end_layer: LayerId(2),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let seed = RouteSeed {
             allow_power_layer_tracks: true,
@@ -3869,7 +4138,7 @@ mod tests {
             0,
             LayerSet::Single(LayerId(0)),
             Some(n_obs),
-            Some(Nm::from_mm(0.4)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.4))),
         );
         let _ = n_wide;
         let board = b.build();

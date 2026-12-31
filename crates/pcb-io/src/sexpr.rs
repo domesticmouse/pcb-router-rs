@@ -137,7 +137,7 @@ pub fn children_in<'a, 'b>(
 }
 
 /// Compute the 1-based line number of `rest` within `full`.
-fn line_number(full: &str, rest: &str) -> usize {
+pub(crate) fn line_number(full: &str, rest: &str) -> usize {
     let offset = full.len().saturating_sub(rest.len());
     1 + full.as_bytes()[..offset]
         .iter()
@@ -146,7 +146,7 @@ fn line_number(full: &str, rest: &str) -> usize {
 }
 
 /// Advance past ASCII whitespace and `#` line comments, returning the remaining slice.
-fn skip_ws_and_comments(mut input: &str) -> &str {
+pub(crate) fn skip_ws_and_comments(mut input: &str) -> &str {
     loop {
         let _: Result<&str, ContextError> =
             take_while(0.., |c: char| matches!(c, ' ' | '\t' | '\r' | '\n')).parse_next(&mut input);

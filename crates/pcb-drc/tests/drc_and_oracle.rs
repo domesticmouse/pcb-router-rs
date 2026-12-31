@@ -1,17 +1,19 @@
+use pcb_core::connectivity::CONTACT_EPS_NM;
 use pcb_core::distance::{
     pad_to_polygon_closest_nm, point_to_board_margin_closest_nm, point_to_keepout_closest_nm,
-    point_to_pad_closest_nm, point_to_polygon_closest_nm, point_to_segment_closest_nm,
-    polygon_overlaps_keepout_nm, polygon_to_board_margin_closest_nm, polygon_to_polygon_closest_nm,
+    point_to_pad_closest_nm, point_to_pad_distance_nm, point_to_polygon_closest_nm,
+    point_to_segment_closest_nm, point_to_segment_distance_nm, polygon_overlaps_keepout_nm,
+    polygon_to_board_margin_closest_nm, polygon_to_polygon_closest_nm,
     segment_to_board_margin_closest_nm, segment_to_keepout_closest_nm, segment_to_pad_closest_nm,
     segment_to_polygon_closest_nm, segment_to_segment_closest_nm,
 };
 use pcb_core::{
-    Board, FilledPolygon, FilledZone, LayerId, LayerSet, NetId, Nm, Point, Polygon, Rect,
-    RoutingSolution, Track, Via,
+    Board, FilledPolygon, FilledZone, LayerId, LayerSet, NetId, Nm, PadIdentity, PadMaskSides,
+    PadProperty, Point, Polygon, Rect, RoutingSolution, Track, Via, ViaInPadPolicy, ViaProtection,
 };
 use pcb_drc::connectivity::NetConnectivity;
 use pcb_drc::{
-    DrcReport, DrcViolation, RouteMetrics, Severity, ViolationKind, check_drc,
+    DrcReport, DrcViolation, RouteMetrics, Severity, ViaInPadReason, ViolationKind, check_drc,
     classify_stitching_vias,
 };
 
@@ -96,6 +98,11 @@ fn clean_via_bridge_passes_drc_and_connectivity() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n2,
@@ -104,6 +111,11 @@ fn clean_via_bridge_passes_drc_and_connectivity() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -243,6 +255,11 @@ fn via_in_pad_respects_design_rule_flag() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n1,
@@ -251,26 +268,235 @@ fn via_in_pad_respects_design_rule_flag() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
     };
 
-    // Default allow_via_in_pad = false -> should report 2 ViaInPad violations.
+    // Default ViaInPadPolicy::ThermalPadsOnly -> should report 2 PolicyDisallowed errors on regular SMD pads.
     let strict = check_drc(&board, &sol);
     assert_eq!(
         strict
             .violations
             .iter()
-            .filter(|v| matches!(v.kind, ViolationKind::ViaInPad { .. }))
+            .filter(|v| v.severity == Severity::Error
+                && matches!(
+                    v.kind,
+                    ViolationKind::ViaInPad {
+                        reason: ViaInPadReason::PolicyDisallowed,
+                        ..
+                    }
+                ))
             .count(),
         2
     );
 
-    // Enabling allow_via_in_pad = true -> clean!
-    board.rules.allow_via_in_pad = true;
+    // Enabling ViaInPadPolicy::AllowAll -> 0 errors (is_clean() == true), plus 2 VP-001 warnings!
+    board.rules.via_in_pad = ViaInPadPolicy::AllowAll;
     let relaxed = check_drc(&board, &sol);
-    assert!(relaxed.is_clean(), "unexpected: {:?}", relaxed.violations);
+    assert!(
+        relaxed.is_clean(),
+        "unexpected errors: {:?}",
+        relaxed.violations
+    );
+    assert_eq!(
+        relaxed
+            .violations
+            .iter()
+            .filter(|v| v.severity == Severity::Warning
+                && matches!(
+                    v.kind,
+                    ViolationKind::ViaInPad {
+                        reason: ViaInPadReason::SolderWickingRisk,
+                        ..
+                    }
+                ))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn vp001_truth_table_covers_all_policies_protections_and_buried_vias() {
+    // 4-layer board so we can test outer-layer SMD pads, bottom-layer SMD pads, and inner-layer buried vias.
+    let mut b = Board::builder("vp001_matrix", Rect::from_mm(0.0, 0.0, 40.0, 20.0)).layers(4);
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+    let b_net = b.add_net("BURIED");
+
+    // Pad 0: Explicit PadProperty::Heatsink Exposed Thermal Pad on F.Cu
+    b.add_smd_rect_pad(
+        "QFN.EP",
+        Point::mm(5.0, 10.0),
+        Nm::from_mm(4.0),
+        Nm::from_mm(4.0),
+        LayerId(0),
+        Some(gnd),
+    );
+    // Pad 1: Regular SMD pad on F.Cu with open F.Mask (default)
+    b.add_smd_rect_pad(
+        "U1.1",
+        Point::mm(15.0, 10.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(sig),
+    );
+    // Pad 2: Regular SMD pad on F.Cu with NO solder mask opening (closed mask)
+    b.add_smd_rect_pad(
+        "U1.2",
+        Point::mm(22.0, 10.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(1.2),
+        LayerId(0),
+        Some(sig),
+    );
+    // Pad 3: Inner-layer SMD pad on In1.Cu (for buried-via exemption check)
+    b.add_smd_rect_pad(
+        "IN.1",
+        Point::mm(30.0, 10.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(1.2),
+        LayerId(1),
+        Some(b_net),
+    );
+
+    let mut board = b.build();
+    board.rules.allow_blind_buried_vias = true;
+    board.pads[0].property = PadProperty::Heatsink;
+    board.pads[2].mask_layers = PadMaskSides {
+        front: false,
+        back: false,
+    };
+    board.pads[1].identity = Some(PadIdentity {
+        refdes: "U1".into(),
+        number: "1".into(),
+        dnp_or_board_only: false,
+    });
+
+    let filled_capped = ViaProtection {
+        tented_front: true,
+        tented_back: true,
+        filled: true,
+        capped: true,
+    };
+    let untented_front = ViaProtection {
+        tented_front: false,
+        tented_back: true,
+        filled: false,
+        capped: false,
+    };
+    let tented_unfilled = ViaProtection::default();
+
+    let mk_via = |net: NetId, pos: Point, lo: u8, hi: u8, protection: Option<ViaProtection>| {
+        let mut v = Via::standard(
+            net,
+            pos,
+            Nm::from_mm(0.6),
+            Nm::from_mm(0.3),
+            LayerId(lo),
+            LayerId(hi),
+        );
+        v.protection = protection;
+        v
+    };
+
+    // Helper: check a single via on a given policy + board default protection.
+    let eval =
+        |board: &mut Board, policy: ViaInPadPolicy, via: Via| -> Vec<(Severity, ViaInPadReason)> {
+            board.rules.via_in_pad = policy;
+            let sol = RoutingSolution {
+                tracks: vec![],
+                vias: vec![via],
+                zones: vec![],
+            };
+            check_drc(board, &sol)
+                .violations
+                .into_iter()
+                .filter_map(|v| match v.kind {
+                    ViolationKind::ViaInPad { reason, .. } => Some((v.severity, reason)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+    // 1. Exposed Thermal Pad: Disallow -> Error; ThermalPadsOnly / AllowFilledAndCapped / AllowAll -> empty (0 errors, 0 warnings).
+    let thermal_via = mk_via(gnd, Point::mm(5.0, 10.0), 0, 3, Some(untented_front));
+    assert_eq!(
+        eval(&mut board, ViaInPadPolicy::Disallow, thermal_via.clone()),
+        vec![(Severity::Error, ViaInPadReason::PolicyDisallowed)]
+    );
+    assert!(
+        eval(
+            &mut board,
+            ViaInPadPolicy::ThermalPadsOnly,
+            thermal_via.clone()
+        )
+        .is_empty()
+    );
+    assert!(
+        eval(
+            &mut board,
+            ViaInPadPolicy::AllowFilledAndCapped,
+            thermal_via.clone()
+        )
+        .is_empty()
+    );
+    assert!(eval(&mut board, ViaInPadPolicy::AllowAll, thermal_via).is_empty());
+
+    // 2. Regular open-mask SMD pad (U1.1):
+    let reg_tented = mk_via(sig, Point::mm(15.0, 10.0), 0, 3, Some(tented_unfilled));
+    let reg_fc = mk_via(sig, Point::mm(15.0, 10.0), 0, 3, Some(filled_capped));
+    assert_eq!(
+        eval(&mut board, ViaInPadPolicy::Disallow, reg_fc.clone()),
+        vec![(Severity::Error, ViaInPadReason::PolicyDisallowed)]
+    );
+    assert_eq!(
+        eval(&mut board, ViaInPadPolicy::ThermalPadsOnly, reg_fc.clone()),
+        vec![(Severity::Error, ViaInPadReason::PolicyDisallowed)]
+    );
+    assert_eq!(
+        eval(
+            &mut board,
+            ViaInPadPolicy::AllowFilledAndCapped,
+            reg_tented.clone()
+        ),
+        vec![(Severity::Error, ViaInPadReason::PolicyDisallowed)]
+    );
+    assert!(
+        eval(
+            &mut board,
+            ViaInPadPolicy::AllowFilledAndCapped,
+            reg_fc.clone()
+        )
+        .is_empty()
+    );
+    // Under AllowAll: filled+capped -> 0 warnings; tented+open-mask -> SolderWickingRisk warning!
+    assert!(eval(&mut board, ViaInPadPolicy::AllowAll, reg_fc).is_empty());
+    assert_eq!(
+        eval(&mut board, ViaInPadPolicy::AllowAll, reg_tented),
+        vec![(Severity::Warning, ViaInPadReason::SolderWickingRisk)]
+    );
+
+    // 3. Regular closed-mask SMD pad (U1.2) under AllowAll:
+    //    - tented on both outer sides -> 0 warnings
+    //    - untented on front -> SolderWickingRisk warning
+    let closed_tented = mk_via(sig, Point::mm(22.0, 10.0), 0, 3, Some(tented_unfilled));
+    let closed_untented = mk_via(sig, Point::mm(22.0, 10.0), 0, 3, Some(untented_front));
+    assert!(eval(&mut board, ViaInPadPolicy::AllowAll, closed_tented).is_empty());
+    assert_eq!(
+        eval(&mut board, ViaInPadPolicy::AllowAll, closed_untented),
+        vec![(Severity::Warning, ViaInPadReason::SolderWickingRisk)]
+    );
+
+    // 4. Inner-only buried via (In1.Cu..In2.Cu) inside inner SMD pad under AllowAll -> exempt from warning even if untented!
+    let buried_untented = mk_via(b_net, Point::mm(30.0, 10.0), 1, 2, Some(untented_front));
+    assert!(eval(&mut board, ViaInPadPolicy::AllowAll, buried_untented).is_empty());
 }
 
 #[test]
@@ -310,6 +536,11 @@ fn via_geometry_and_same_net_drill_overlap_are_reported() {
                 drill: Nm::from_um(300),
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Two same-net vias with overlapping drill holes
             Via {
@@ -319,6 +550,11 @@ fn via_geometry_and_same_net_drill_overlap_are_reported() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n1,
@@ -327,6 +563,11 @@ fn via_geometry_and_same_net_drill_overlap_are_reported() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -402,7 +643,7 @@ fn same_net_via_to_tht_drill_overlap_ignores_allow_via_in_pad_and_layer_span() {
         0,
         LayerSet::Single(LayerId(0)),
         Some(n1),
-        Some(Nm::from_mm(2.0)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(2.0))),
     );
     b.add_smd_circle_pad(
         "P2",
@@ -412,7 +653,7 @@ fn same_net_via_to_tht_drill_overlap_ignores_allow_via_in_pad_and_layer_span() {
         Some(n1),
     );
     let mut board = b.build();
-    board.rules.allow_via_in_pad = true;
+    board.rules.via_in_pad = ViaInPadPolicy::AllowAll;
     board.rules.allow_blind_buried_vias = true;
 
     // Blind via on L2..=L3 (disjoint from pad.layers = L0) at center_dist = 1.0mm < 0.15 + 1.0 = 1.15mm.
@@ -431,6 +672,11 @@ fn same_net_via_to_tht_drill_overlap_ignores_allow_via_in_pad_and_layer_span() {
             drill: board.rules.via_drill, // 0.3mm -> radius 0.15mm
             start_layer: LayerId(2),
             end_layer: LayerId(3),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![],
     };
@@ -472,7 +718,7 @@ fn same_net_via_to_tht_drill_overlap_ignores_allow_via_in_pad_and_layer_span() {
         Some(n2),
     );
     let board2 = b2.build();
-    assert!(!board2.rules.allow_via_in_pad);
+    assert_eq!(board2.rules.via_in_pad, ViaInPadPolicy::ThermalPadsOnly);
     let sol_clean = RoutingSolution {
         tracks: vec![Track {
             net: n2,
@@ -488,6 +734,11 @@ fn same_net_via_to_tht_drill_overlap_ignores_allow_via_in_pad_and_layer_span() {
             drill: board2.rules.via_drill,
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![],
     };
@@ -528,7 +779,7 @@ fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_ov
         0,
         LayerSet::Some(vec![LayerId(0), LayerId(3)]),
         Some(n2),
-        Some(Nm::from_mm(0.8)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
     );
     let mut board = b.build();
     board.rules.allow_blind_buried_vias = true;
@@ -550,6 +801,11 @@ fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_ov
             drill: board.rules.via_drill,
             start_layer: LayerId(1),
             end_layer: LayerId(2),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![],
     };
@@ -573,12 +829,12 @@ fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_ov
     assert_eq!(
         via_pad_clr.len(),
         1,
-        "expected unified Clearance on L1 for foreign buried via vs unflashed barrel, violations: {:?}",
+        "expected Clearance on L1 for foreign buried via vs unflashed barrel, violations: {:?}",
         rep_buried.violations
     );
     assert_eq!(
-        via_pad_drill, 0,
-        "foreign Via <-> Pad must not double-report DrillOverlap alongside Clearance: {:?}",
+        via_pad_drill, 1,
+        "generalized DrillOverlap must fire for physically intersecting foreign Via <-> Pad barrels (ADR 0019): {:?}",
         rep_buried.violations
     );
 
@@ -599,6 +855,11 @@ fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_ov
             drill: board.rules.via_drill,
             start_layer: LayerId(0),
             end_layer: LayerId(3),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![],
     };
@@ -621,8 +882,8 @@ fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_ov
         .count();
     assert_eq!(through_clr, 1, "violations: {:?}", rep_through.violations);
     assert_eq!(
-        through_drill, 0,
-        "should not double-report DrillOverlap alongside Clearance"
+        through_drill, 1,
+        "generalized DrillOverlap must fire for physically intersecting foreign through-via <-> THT barrels (ADR 0019)"
     );
 
     // Case 3: Unconnected drilled pad (`net: None`) with no copper layers -> unified Clearance
@@ -652,7 +913,7 @@ fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_ov
         0,
         LayerSet::Some(vec![]),
         None,
-        Some(Nm::from_mm(1.0)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
     );
     let board3 = b3.build();
     let sol_npth = RoutingSolution {
@@ -670,6 +931,11 @@ fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_ov
             drill: board3.rules.via_drill,
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![],
     };
@@ -692,8 +958,8 @@ fn foreign_partial_layer_tht_reports_clearance_without_double_reporting_drill_ov
         .count();
     assert_eq!(npth_clr, 1, "violations: {:?}", rep_npth.violations);
     assert_eq!(
-        npth_drill, 0,
-        "foreign/unconnected NPTH Via <-> Pad must not emit DrillOverlap: {:?}",
+        npth_drill, 1,
+        "generalized DrillOverlap must fire for physically intersecting Via <-> NPTH barrels (ADR 0019): {:?}",
         rep_npth.violations
     );
 }
@@ -736,6 +1002,11 @@ fn blind_buried_via_drill_overlap_uses_via_span_overlap() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(0),
                 end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n1,
@@ -744,6 +1015,11 @@ fn blind_buried_via_drill_overlap_uses_via_span_overlap() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(2),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -766,6 +1042,11 @@ fn blind_buried_via_drill_overlap_uses_via_span_overlap() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(0),
                 end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n1,
@@ -774,6 +1055,11 @@ fn blind_buried_via_drill_overlap_uses_via_span_overlap() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(1),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -1444,6 +1730,38 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
     }
 
     // 4. Track-to-Pad
+    let min_hole_clr = board.rules.effective_min_hole_clearance();
+    let min_hole_clr_f64 = min_hole_clr.0 as f64;
+    let min_hole_to_hole = board.rules.effective_min_hole_to_hole();
+    let min_hole_to_hole_f64 = min_hole_to_hole.0 as f64;
+    let is_barrel_only = |pad: &pcb_core::Pad, layer: LayerId| -> bool {
+        let Some(drill) = pad.drill else {
+            return false;
+        };
+        if !pad.layers.contains(layer) {
+            return true;
+        }
+        if pad.copper_offset != Point::ORIGIN {
+            return false;
+        }
+        match (drill, &pad.shape) {
+            (pcb_core::DrillShape::Circle(d), pcb_core::PadShape::Circle { diameter }) => {
+                *diameter <= d
+            }
+            (
+                pcb_core::DrillShape::Oval {
+                    width: dw,
+                    height: dh,
+                },
+                pcb_core::PadShape::Oval {
+                    width: sw,
+                    height: sh,
+                },
+            ) => *sw <= dw && *sh <= dh,
+            _ => false,
+        }
+    };
+
     for (ti, track) in solution.tracks.iter().enumerate() {
         if !track_valid[ti] {
             continue;
@@ -1453,49 +1771,193 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             if pad.net == Some(track.net) {
                 continue;
             }
-            let (actual, loc) = if pad.layers.contains(track.layer) {
-                let cp = segment_to_pad_closest_nm(track.segment(), pad);
-                let mut best_actual = cp.distance_nm - half_w;
-                let mut best_loc = cp.midpoint();
-                if let Some(drill) = pad.drill {
-                    let cp_drill = point_to_segment_closest_nm(pad.position, track.segment());
-                    let drill_edge = (cp_drill.distance_nm - drill.half_f64()).max(0.0);
-                    if drill_edge < cp.distance_nm {
-                        best_actual = drill_edge - half_w;
-                        best_loc = cp_drill.midpoint();
+            let copper_req = board.effective_pad_clearance(pad, Some(track.net)).0 as f64;
+            if is_barrel_only(pad, track.layer) {
+                let Some(drill) = pad.drill else {
+                    continue;
+                };
+                let (actual, loc) = match drill {
+                    pcb_core::DrillShape::Circle(d) => {
+                        let cp_drill = point_to_segment_closest_nm(pad.position, track.segment());
+                        (
+                            cp_drill.distance_nm - half_w - d.half_f64(),
+                            cp_drill.midpoint(),
+                        )
+                    }
+                    pcb_core::DrillShape::Oval { .. } => {
+                        let Some(cp_drill) = pcb_core::distance::segment_to_pad_drill_closest_nm(
+                            track.segment(),
+                            pad,
+                        ) else {
+                            continue;
+                        };
+                        (cp_drill.distance_nm - half_w, cp_drill.midpoint())
+                    }
+                };
+                let combined_req = copper_req.max(min_hole_clr_f64);
+                if actual + CLEARANCE_EPS_NM < combined_req {
+                    if min_hole_clr_f64 > 0.0 && min_hole_clr_f64 >= copper_req {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::HoleClearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: combined_req.round() as i64,
+                                layer: track.layer,
+                                item_a: format!("track#{ti}({})", track.net),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: loc,
+                            message: format!(
+                                "track#{ti}({}) / pad {} hole clearance {:.3}mm < {:.3}mm on {}",
+                                track.net,
+                                pad.name,
+                                actual / 1e6,
+                                combined_req / 1e6,
+                                track.layer
+                            ),
+                        });
+                    } else {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: combined_req.round() as i64,
+                                layer: track.layer,
+                                item_a: format!("track#{ti}({})", track.net),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: loc,
+                            message: format!(
+                                "track#{ti}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                                track.net,
+                                pad.name,
+                                actual / 1e6,
+                                combined_req / 1e6,
+                                track.layer
+                            ),
+                        });
                     }
                 }
-                (best_actual, best_loc)
-            } else if let Some(drill) = pad.drill {
-                let cp_drill = point_to_segment_closest_nm(pad.position, track.segment());
-                (
-                    cp_drill.distance_nm - half_w - drill.half_f64(),
-                    cp_drill.midpoint(),
-                )
-            } else {
                 continue;
-            };
-            let req = board.effective_clearance(Some(track.net), pad.net).0 as f64;
-            if actual + CLEARANCE_EPS_NM < req {
+            }
+            if !pad.layers.contains(track.layer) {
+                continue;
+            }
+            let cp = segment_to_pad_closest_nm(track.segment(), pad);
+            let actual_cu = cp.distance_nm - half_w;
+            if actual_cu + CLEARANCE_EPS_NM < copper_req {
                 violations.push(DrcViolation {
                     severity: Severity::Error,
                     kind: ViolationKind::Clearance {
-                        actual_nm: actual.round() as i64,
-                        required_nm: req.round() as i64,
+                        actual_nm: actual_cu.round() as i64,
+                        required_nm: copper_req.round() as i64,
                         layer: track.layer,
                         item_a: format!("track#{ti}({})", track.net),
                         item_b: format!("pad({})", pad.name),
                     },
-                    location: loc,
+                    location: cp.midpoint(),
                     message: format!(
                         "track#{ti}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
                         track.net,
                         pad.name,
-                        actual / 1e6,
-                        req / 1e6,
+                        actual_cu / 1e6,
+                        copper_req / 1e6,
                         track.layer
                     ),
                 });
+            }
+            if min_hole_clr_f64 > 0.0
+                && let Some(drill) = pad.drill
+            {
+                let (actual_hole, loc) = match drill {
+                    pcb_core::DrillShape::Circle(d) => {
+                        let cp_drill = point_to_segment_closest_nm(pad.position, track.segment());
+                        (
+                            cp_drill.distance_nm - half_w - d.half_f64(),
+                            cp_drill.midpoint(),
+                        )
+                    }
+                    pcb_core::DrillShape::Oval { .. } => {
+                        let Some(cp_drill) = pcb_core::distance::segment_to_pad_drill_closest_nm(
+                            track.segment(),
+                            pad,
+                        ) else {
+                            continue;
+                        };
+                        (cp_drill.distance_nm - half_w, cp_drill.midpoint())
+                    }
+                };
+                if actual_hole + CLEARANCE_EPS_NM < min_hole_clr_f64 {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::HoleClearance {
+                            actual_nm: actual_hole.round() as i64,
+                            required_nm: min_hole_clr.0,
+                            layer: track.layer,
+                            item_a: format!("track#{ti}({})", track.net),
+                            item_b: format!("pad({})", pad.name),
+                        },
+                        location: loc,
+                        message: format!(
+                            "track#{ti}({}) / pad {} hole clearance {:.3}mm < {:.3}mm on {}",
+                            track.net,
+                            pad.name,
+                            actual_hole / 1e6,
+                            min_hole_clr_f64 / 1e6,
+                            track.layer
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4b. Track-to-CopperGraphic (netless foreign copper, same layer)
+    if !board.copper_graphics.is_empty() {
+        for (ti, track) in solution.tracks.iter().enumerate() {
+            if !track_valid[ti] {
+                continue;
+            }
+            let req_nm = board.effective_clearance(Some(track.net), None);
+            let req = req_nm.0 as f64;
+            let half_w = track.width.half_f64();
+            for (cgi, cg) in board.copper_graphics.iter().enumerate() {
+                if cg.layer != track.layer {
+                    continue;
+                }
+                let (actual, loc) = match &cg.shape {
+                    pcb_core::CopperGraphicShape::Segment { start, end, width } => {
+                        let cp = segment_to_segment_closest_nm(
+                            track.segment(),
+                            pcb_core::Segment::new(*start, *end),
+                        );
+                        (cp.distance_nm - half_w - width.half_f64(), cp.midpoint())
+                    }
+                    pcb_core::CopperGraphicShape::Polygon(poly) => {
+                        let cp = segment_to_polygon_closest_nm(track.segment(), poly);
+                        (cp.distance_nm - half_w, cp.midpoint())
+                    }
+                };
+                if actual + CLEARANCE_EPS_NM < req {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req_nm.0,
+                            layer: track.layer,
+                            item_a: format!("track#{ti}({})", track.net),
+                            item_b: format!("copper_graphic#{cgi}"),
+                        },
+                        location: loc,
+                        message: format!(
+                            "track#{ti}({}) / copper_graphic#{cgi} clearance {:.3}mm < {:.3}mm on {}",
+                            track.net,
+                            actual / 1e6,
+                            req / 1e6,
+                            track.layer
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1511,7 +1973,8 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             }
             let req = board.effective_clearance(Some(track.net), Some(via.net)).0 as f64;
             let cp = point_to_segment_closest_nm(via.position, track.segment());
-            let actual = cp.distance_nm - track.width.half_f64() - via.diameter.half_f64();
+            let half_w = track.width.half_f64();
+            let actual = cp.distance_nm - half_w - via.diameter.half_f64();
             if actual + CLEARANCE_EPS_NM < req {
                 violations.push(DrcViolation {
                     severity: Severity::Error,
@@ -1533,6 +1996,30 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                     ),
                 });
             }
+            if min_hole_clr_f64 > 0.0 {
+                let actual_hole = cp.distance_nm - half_w - via.drill.half_f64();
+                if actual_hole + CLEARANCE_EPS_NM < min_hole_clr_f64 {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::HoleClearance {
+                            actual_nm: actual_hole.round() as i64,
+                            required_nm: min_hole_clr.0,
+                            layer: track.layer,
+                            item_a: format!("track#{ti}({})", track.net),
+                            item_b: format!("via#{vi}({})", via.net),
+                        },
+                        location: cp.midpoint(),
+                        message: format!(
+                            "track#{ti}({}) / via#{vi}({}) hole clearance {:.3}mm < {:.3}mm on {}",
+                            track.net,
+                            via.net,
+                            actual_hole / 1e6,
+                            min_hole_clr_f64 / 1e6,
+                            track.layer
+                        ),
+                    });
+                }
+            }
         }
     }
 
@@ -1541,112 +2028,282 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
         if !via_valid[vi] {
             continue;
         }
-        for pad in &board.pads {
-            if pad.net == Some(via.net) {
-                if let Some(pad_drill) = pad.drill {
-                    let center_dist = via.position.distance_nm(pad.position);
-                    let min_drill_sep = via.drill.half_f64() + pad_drill.half_f64();
-                    if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
-                        let loc = Point::nm(
-                            via.position.x.0.midpoint(pad.position.x.0),
-                            via.position.y.0.midpoint(pad.position.y.0),
-                        );
-                        violations.push(DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::DrillOverlap {
-                                item_a: format!("via#{vi}({})", via.net),
-                                item_b: format!("pad({})", pad.name),
-                                actual_nm: center_dist.round() as i64,
-                                required_nm: min_drill_sep.round() as i64,
-                            },
-                            location: loc,
-                            message: format!(
-                                "via#{vi}({}) / pad {} drills overlap ({:.3}mm < {:.3}mm)",
-                                via.net,
-                                pad.name,
-                                center_dist / 1e6,
-                                min_drill_sep / 1e6
+        for (pi, pad) in board.pads.iter().enumerate() {
+            if let Some(pad_drill) = pad.drill {
+                let (center_dist, min_drill_sep, barrel_sep, loc) = match pad_drill {
+                    pcb_core::DrillShape::Circle(d) => {
+                        let cd = via.position.distance_nm(pad.position);
+                        let mds = via.drill.half_f64() + d.half_f64();
+                        (
+                            cd,
+                            mds,
+                            cd - mds,
+                            Point::nm(
+                                via.position.x.0.midpoint(pad.position.x.0),
+                                via.position.y.0.midpoint(pad.position.y.0),
                             ),
-                        });
+                        )
                     }
-                } else if !board.rules.allow_via_in_pad
+                    pcb_core::DrillShape::Oval { width, height } => {
+                        let (sep, loc) = pcb_core::distance::via_drill_to_pad_drill_separation_nm(
+                            via.position,
+                            via.drill,
+                            pad,
+                        )
+                        .unwrap();
+                        let mds = via.drill.half_f64() + width.min(height).half_f64();
+                        ((sep + mds).max(0.0), mds, sep, loc)
+                    }
+                };
+                if barrel_sep + CLEARANCE_EPS_NM < 0.0 {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::DrillOverlap {
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("pad({})", pad.name),
+                            actual_nm: center_dist.round() as i64,
+                            required_nm: min_drill_sep.round() as i64,
+                        },
+                        location: loc,
+                        message: format!(
+                            "via#{vi}({}) / pad {} drills overlap ({:.3}mm < {:.3}mm)",
+                            via.net,
+                            pad.name,
+                            center_dist / 1e6,
+                            min_drill_sep / 1e6
+                        ),
+                    });
+                } else if min_hole_to_hole_f64 > 0.0
+                    && barrel_sep + CLEARANCE_EPS_NM < min_hole_to_hole_f64
+                {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::HoleToHole {
+                            actual_nm: barrel_sep.max(0.0).round() as i64,
+                            required_nm: min_hole_to_hole.0,
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("pad({})", pad.name),
+                        },
+                        location: loc,
+                        message: format!(
+                            "via#{vi}({}) / pad {} hole-to-hole clearance {:.3}mm < {:.3}mm",
+                            via.net,
+                            pad.name,
+                            barrel_sep.max(0.0) / 1e6,
+                            min_hole_to_hole_f64 / 1e6
+                        ),
+                    });
+                }
+            }
+
+            if pad.net == Some(via.net) {
+                if pad.is_smd()
                     && let Some(&shared_layer) = valid_layers
                         .iter()
                         .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
                 {
                     let cp = point_to_pad_closest_nm(via.position, pad);
                     if cp.distance_nm + CLEARANCE_EPS_NM < via.diameter.half_f64() {
-                        violations.push(DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::ViaInPad {
-                                layer: shared_layer,
-                                pad: pad.name.clone(),
-                                via: format!("via#{vi}({})", via.net),
-                            },
-                            location: cp.midpoint(),
-                            message: format!(
-                                "via#{vi}({}) overlaps same-net SMD pad {} on {} (allow_via_in_pad=false)",
-                                via.net, pad.name, shared_layer
-                            ),
-                        });
+                        let exposed = board.exposed_thermal_pad_flags();
+                        let is_thermal = exposed[pi];
+                        if !board.allows_via_in_pad(pad, is_thermal, Some(via)) {
+                            violations.push(DrcViolation {
+                                severity: Severity::Error,
+                                kind: ViolationKind::ViaInPad {
+                                    layer: shared_layer,
+                                    pad: pad.name.clone(),
+                                    via: format!("via#{vi}({})", via.net),
+                                    reason: ViaInPadReason::PolicyDisallowed,
+                                },
+                                location: cp.midpoint(),
+                                message: format!(
+                                    "via#{vi}({}) overlaps same-net SMD pad {} on {} (disallowed by {:?})",
+                                    via.net, pad.name, shared_layer, board.rules.via_in_pad
+                                ),
+                            });
+                        } else if board.rules.via_in_pad == ViaInPadPolicy::AllowAll && !is_thermal
+                        {
+                            let prot = via.effective_protection(board.rules.via_protection);
+                            let top = board.top_layer();
+                            let bot = board.bottom_layer().filter(|&b| Some(b) != top);
+                            let reaches_top = top.is_some_and(|l| via.spans_layer(l));
+                            let reaches_bot = bot.is_some_and(|l| via.spans_layer(l));
+                            let exposed_mask = (reaches_top
+                                && top.is_some_and(|l| pad.layers.contains(l))
+                                && pad.mask_layers.front)
+                                || (reaches_bot
+                                    && bot.is_some_and(|l| pad.layers.contains(l))
+                                    && pad.mask_layers.back);
+                            let untented = (reaches_top && !prot.tented_front)
+                                || (reaches_bot && !prot.tented_back);
+                            if !prot.is_filled_and_capped()
+                                && (reaches_top || reaches_bot)
+                                && (exposed_mask || untented)
+                            {
+                                violations.push(DrcViolation {
+                                    severity: Severity::Warning,
+                                    kind: ViolationKind::ViaInPad {
+                                        layer: shared_layer,
+                                        pad: pad.name.clone(),
+                                        via: format!("via#{vi}({})", via.net),
+                                        reason: ViaInPadReason::SolderWickingRisk,
+                                    },
+                                    location: cp.midpoint(),
+                                    message: format!(
+                                        "VP-001: via#{vi}({}) in SMD pad {} on {} risks solder wicking (not filled+capped and exposed on outer layer)",
+                                        via.net, pad.name, shared_layer
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
                 continue;
             }
             let via_r = via.diameter.half_f64();
-            let req = board.effective_clearance(Some(via.net), pad.net).0 as f64;
-            let (report_layer, actual, loc) = if let Some(&shared_layer) = valid_layers
+            let copper_req = board.effective_pad_clearance(pad, Some(via.net)).0 as f64;
+            let shared_flashed_layer = valid_layers
                 .iter()
-                .find(|&&l| via.spans_layer(l) && pad.layers.contains(l))
+                .copied()
+                .find(|&l| via.spans_layer(l) && pad.layers.contains(l));
+
+            if let Some(shared_layer) = shared_flashed_layer
+                && !is_barrel_only(pad, shared_layer)
             {
                 let cp = point_to_pad_closest_nm(via.position, pad);
-                let mut best_actual = cp.distance_nm - via_r;
-                let mut best_loc = cp.midpoint();
-                if let Some(pad_drill) = pad.drill {
-                    let drill_edge =
-                        (via.position.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0);
-                    if drill_edge < cp.distance_nm {
-                        best_actual = drill_edge - via_r;
-                        best_loc = Point::nm(
-                            via.position.x.0.midpoint(pad.position.x.0),
-                            via.position.y.0.midpoint(pad.position.y.0),
-                        );
+                let actual_cu = cp.distance_nm - via_r;
+                if actual_cu + CLEARANCE_EPS_NM < copper_req {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual_cu.round() as i64,
+                            required_nm: copper_req.round() as i64,
+                            layer: shared_layer,
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("pad({})", pad.name),
+                        },
+                        location: cp.midpoint(),
+                        message: format!(
+                            "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                            via.net,
+                            pad.name,
+                            actual_cu / 1e6,
+                            copper_req / 1e6,
+                            shared_layer
+                        ),
+                    });
+                }
+                if min_hole_clr_f64 > 0.0 {
+                    let mut best_hole = cp.distance_nm - via.drill.half_f64();
+                    let mut best_loc = cp.midpoint();
+                    if let Some(pad_drill) = pad.drill {
+                        let (sep_pad_drill, drill_loc) = match pad_drill {
+                            pcb_core::DrillShape::Circle(d) => (
+                                via.position.distance_nm(pad.position) - via_r - d.half_f64(),
+                                Point::nm(
+                                    via.position.x.0.midpoint(pad.position.x.0),
+                                    via.position.y.0.midpoint(pad.position.y.0),
+                                ),
+                            ),
+                            pcb_core::DrillShape::Oval { .. } => {
+                                let dcp = pcb_core::distance::point_to_pad_drill_closest_nm(
+                                    via.position,
+                                    pad,
+                                )
+                                .unwrap();
+                                (dcp.distance_nm - via_r, dcp.midpoint())
+                            }
+                        };
+                        if sep_pad_drill < best_hole {
+                            best_hole = sep_pad_drill;
+                            best_loc = drill_loc;
+                        }
+                    }
+                    if best_hole + CLEARANCE_EPS_NM < min_hole_clr_f64 {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::HoleClearance {
+                                actual_nm: best_hole.round() as i64,
+                                required_nm: min_hole_clr.0,
+                                layer: shared_layer,
+                                item_a: format!("via#{vi}({})", via.net),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: best_loc,
+                            message: format!(
+                                "via#{vi}({}) / pad {} hole clearance {:.3}mm < {:.3}mm on {}",
+                                via.net,
+                                pad.name,
+                                best_hole / 1e6,
+                                min_hole_clr_f64 / 1e6,
+                                shared_layer
+                            ),
+                        });
                     }
                 }
-                (shared_layer, best_actual, best_loc)
             } else if let Some(pad_drill) = pad.drill
-                && let Some(&via_layer) = valid_layers.iter().find(|&&l| via.spans_layer(l))
+                && let Some(report_layer) = shared_flashed_layer
+                    .or_else(|| valid_layers.iter().copied().find(|&l| via.spans_layer(l)))
             {
-                let center_dist = via.position.distance_nm(pad.position);
-                let actual = center_dist - via_r - pad_drill.half_f64();
-                let loc = Point::nm(
-                    via.position.x.0.midpoint(pad.position.x.0),
-                    via.position.y.0.midpoint(pad.position.y.0),
-                );
-                (via_layer, actual, loc)
-            } else {
-                continue;
-            };
-            if actual + CLEARANCE_EPS_NM < req {
-                violations.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::Clearance {
-                        actual_nm: actual.round() as i64,
-                        required_nm: req.round() as i64,
-                        layer: report_layer,
-                        item_a: format!("via#{vi}({})", via.net),
-                        item_b: format!("pad({})", pad.name),
-                    },
-                    location: loc,
-                    message: format!(
-                        "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
-                        via.net,
-                        pad.name,
-                        actual / 1e6,
-                        req / 1e6,
-                        report_layer
+                let (actual, loc) = match pad_drill {
+                    pcb_core::DrillShape::Circle(d) => (
+                        via.position.distance_nm(pad.position) - via_r - d.half_f64(),
+                        Point::nm(
+                            via.position.x.0.midpoint(pad.position.x.0),
+                            via.position.y.0.midpoint(pad.position.y.0),
+                        ),
                     ),
-                });
+                    pcb_core::DrillShape::Oval { .. } => {
+                        let dcp =
+                            pcb_core::distance::point_to_pad_drill_closest_nm(via.position, pad)
+                                .unwrap();
+                        (dcp.distance_nm - via_r, dcp.midpoint())
+                    }
+                };
+                let combined_req = copper_req.max(min_hole_clr_f64);
+                if actual + CLEARANCE_EPS_NM < combined_req {
+                    if min_hole_clr_f64 > 0.0 && min_hole_clr_f64 >= copper_req {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::HoleClearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: combined_req.round() as i64,
+                                layer: report_layer,
+                                item_a: format!("via#{vi}({})", via.net),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: loc,
+                            message: format!(
+                                "via#{vi}({}) / pad {} hole clearance {:.3}mm < {:.3}mm on {}",
+                                via.net,
+                                pad.name,
+                                actual / 1e6,
+                                combined_req / 1e6,
+                                report_layer
+                            ),
+                        });
+                    } else {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: combined_req.round() as i64,
+                                layer: report_layer,
+                                item_a: format!("via#{vi}({})", via.net),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: loc,
+                            message: format!(
+                                "via#{vi}({}) / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                                via.net,
+                                pad.name,
+                                actual / 1e6,
+                                combined_req / 1e6,
+                                report_layer
+                            ),
+                        });
+                    }
+                }
             }
         }
 
@@ -1654,34 +2311,55 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             if !via_valid[vj] {
                 continue;
             }
-            if via.net == other.net {
-                if via.spans_overlap(other) {
-                    let center_dist = via.position.distance_nm(other.position);
-                    let min_drill_sep = via.drill.half_f64() + other.drill.half_f64();
-                    if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
-                        let loc = Point::nm(
-                            via.position.x.0.midpoint(other.position.x.0),
-                            via.position.y.0.midpoint(other.position.y.0),
-                        );
+            if via.spans_overlap(other) {
+                let center_dist = via.position.distance_nm(other.position);
+                let min_drill_sep = via.drill.half_f64() + other.drill.half_f64();
+                let loc = Point::nm(
+                    via.position.x.0.midpoint(other.position.x.0),
+                    via.position.y.0.midpoint(other.position.y.0),
+                );
+                if center_dist + CLEARANCE_EPS_NM < min_drill_sep {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::DrillOverlap {
+                            item_a: format!("via#{vi}({})", via.net),
+                            item_b: format!("via#{vj}({})", other.net),
+                            actual_nm: center_dist.round() as i64,
+                            required_nm: min_drill_sep.round() as i64,
+                        },
+                        location: loc,
+                        message: format!(
+                            "via#{vi}({}) / via#{vj}({}) drills overlap ({:.3}mm < {:.3}mm)",
+                            via.net,
+                            other.net,
+                            center_dist / 1e6,
+                            min_drill_sep / 1e6
+                        ),
+                    });
+                } else if min_hole_to_hole_f64 > 0.0 {
+                    let barrel_sep = center_dist - min_drill_sep;
+                    if barrel_sep + CLEARANCE_EPS_NM < min_hole_to_hole_f64 {
                         violations.push(DrcViolation {
-                severity: Severity::Error,
-                            kind: ViolationKind::DrillOverlap {
+                            severity: Severity::Error,
+                            kind: ViolationKind::HoleToHole {
+                                actual_nm: barrel_sep.max(0.0).round() as i64,
+                                required_nm: min_hole_to_hole.0,
                                 item_a: format!("via#{vi}({})", via.net),
                                 item_b: format!("via#{vj}({})", other.net),
-                                actual_nm: center_dist.round() as i64,
-                                required_nm: min_drill_sep.round() as i64,
                             },
                             location: loc,
                             message: format!(
-                                "same-net via#{vi}({}) / via#{vj}({}) drills overlap ({:.3}mm < {:.3}mm)",
+                                "via#{vi}({}) / via#{vj}({}) hole-to-hole clearance {:.3}mm < {:.3}mm",
                                 via.net,
                                 other.net,
-                                center_dist / 1e6,
-                                min_drill_sep / 1e6
+                                barrel_sep.max(0.0) / 1e6,
+                                min_hole_to_hole_f64 / 1e6
                             ),
                         });
                     }
                 }
+            }
+            if via.net == other.net {
                 continue;
             }
             if let Some(&shared_layer) = valid_layers
@@ -1690,12 +2368,12 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             {
                 let req = board.effective_clearance(Some(via.net), Some(other.net)).0 as f64;
                 let center_dist = via.position.distance_nm(other.position);
+                let loc = Point::nm(
+                    via.position.x.0.midpoint(other.position.x.0),
+                    via.position.y.0.midpoint(other.position.y.0),
+                );
                 let actual = center_dist - via.diameter.half_f64() - other.diameter.half_f64();
                 if actual + CLEARANCE_EPS_NM < req {
-                    let loc = Point::nm(
-                        via.position.x.0 + (other.position.x.0 - via.position.x.0) / 2,
-                        via.position.y.0 + (other.position.y.0 - via.position.y.0) / 2,
-                    );
                     violations.push(DrcViolation {
                         severity: Severity::Error,
                         kind: ViolationKind::Clearance {
@@ -1715,6 +2393,109 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                             shared_layer
                         ),
                     });
+                }
+                if min_hole_clr_f64 > 0.0 {
+                    let sep_ab = center_dist - via.drill.half_f64() - other.diameter.half_f64();
+                    let sep_ba = center_dist - other.drill.half_f64() - via.diameter.half_f64();
+                    let actual_hole = sep_ab.min(sep_ba);
+                    if actual_hole + CLEARANCE_EPS_NM < min_hole_clr_f64 {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::HoleClearance {
+                                actual_nm: actual_hole.round() as i64,
+                                required_nm: min_hole_clr.0,
+                                layer: shared_layer,
+                                item_a: format!("via#{vi}({})", via.net),
+                                item_b: format!("via#{vj}({})", other.net),
+                            },
+                            location: loc,
+                            message: format!(
+                                "via#{vi}({}) / via#{vj}({}) hole clearance {:.3}mm < {:.3}mm on {}",
+                                via.net,
+                                other.net,
+                                actual_hole / 1e6,
+                                min_hole_clr_f64 / 1e6,
+                                shared_layer
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        // 6c. Via-to-CopperGraphic (all spanned layers)
+        if !board.copper_graphics.is_empty() {
+            let copper_req_nm = board.effective_clearance(Some(via.net), None);
+            let copper_req = copper_req_nm.0 as f64;
+            let via_r = via.diameter.half_f64();
+            let via_drill_r = via.drill.half_f64();
+            for &lid in &valid_layers {
+                if !via.spans_layer(lid) {
+                    continue;
+                }
+                for (cgi, cg) in board.copper_graphics.iter().enumerate() {
+                    if cg.layer != lid {
+                        continue;
+                    }
+                    let (actual_cu, actual_hole, loc) = match &cg.shape {
+                        pcb_core::CopperGraphicShape::Segment { start, end, width } => {
+                            let cp = point_to_segment_closest_nm(
+                                via.position,
+                                pcb_core::Segment::new(*start, *end),
+                            );
+                            let cg_half = width.half_f64();
+                            (
+                                cp.distance_nm - via_r - cg_half,
+                                cp.distance_nm - via_drill_r - cg_half,
+                                cp.midpoint(),
+                            )
+                        }
+                        pcb_core::CopperGraphicShape::Polygon(poly) => {
+                            let cp = point_to_polygon_closest_nm(via.position, poly);
+                            (
+                                cp.distance_nm - via_r,
+                                cp.distance_nm - via_drill_r,
+                                cp.midpoint(),
+                            )
+                        }
+                    };
+                    if actual_cu + CLEARANCE_EPS_NM < copper_req {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual_cu.round() as i64,
+                                required_nm: copper_req_nm.0,
+                                layer: lid,
+                                item_a: format!("via#{vi}({})", via.net),
+                                item_b: format!("copper_graphic#{cgi}"),
+                            },
+                            location: loc,
+                            message: format!(
+                                "via#{vi}({}) / copper_graphic#{cgi} clearance {:.3}mm < {:.3}mm on {lid}",
+                                via.net,
+                                actual_cu / 1e6,
+                                copper_req / 1e6,
+                            ),
+                        });
+                    }
+                    if min_hole_clr_f64 > 0.0 && actual_hole + CLEARANCE_EPS_NM < min_hole_clr_f64 {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::HoleClearance {
+                                actual_nm: actual_hole.round() as i64,
+                                required_nm: min_hole_clr.0,
+                                layer: lid,
+                                item_a: format!("via#{vi}({})", via.net),
+                                item_b: format!("copper_graphic#{cgi}"),
+                            },
+                            location: loc,
+                            message: format!(
+                                "via#{vi}({}) / copper_graphic#{cgi} hole clearance {:.3}mm < {:.3}mm on {lid}",
+                                via.net,
+                                actual_hole / 1e6,
+                                min_hole_clr_f64 / 1e6,
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -1840,49 +2621,137 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
             if pad.net == Some(znet) {
                 continue;
             }
-            let (actual, loc) = if pad.layers.contains(zlayer) {
-                let cp = pad_to_polygon_closest_nm(pad, zpoly);
-                let mut best_actual = cp.distance_nm;
-                let mut best_loc = cp.midpoint();
-                if let Some(drill) = pad.drill {
-                    let drill_r = drill.half_f64();
-                    let dcp = point_to_polygon_closest_nm(pad.position, zpoly);
-                    let drill_edge = (dcp.distance_nm - drill_r).max(0.0);
-                    if drill_edge < cp.distance_nm {
-                        best_actual = dcp.distance_nm - drill_r;
-                        best_loc = dcp.midpoint();
+            let copper_req = board.effective_pad_zone_clearance(pad, znet, zclr).0 as f64;
+            if is_barrel_only(pad, zlayer) {
+                let Some(drill) = pad.drill else {
+                    continue;
+                };
+                let (actual, loc) = match drill {
+                    pcb_core::DrillShape::Circle(d) => {
+                        let dcp = point_to_polygon_closest_nm(pad.position, zpoly);
+                        (dcp.distance_nm - d.half_f64(), dcp.midpoint())
+                    }
+                    pcb_core::DrillShape::Oval { .. } => {
+                        let iz = pcb_core::spatial::IndexedPolygon::new(zpoly);
+                        let dcp =
+                            pcb_core::distance::pad_drill_to_indexed_polygon_closest_within_nm(
+                                pad,
+                                &iz,
+                                f64::INFINITY,
+                            )
+                            .unwrap();
+                        (dcp.distance_nm, dcp.midpoint())
+                    }
+                };
+                let combined_req = copper_req.max(min_hole_clr_f64);
+                if actual + CLEARANCE_EPS_NM < combined_req {
+                    if min_hole_clr_f64 > 0.0 && min_hole_clr_f64 >= copper_req {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::HoleClearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: combined_req.round() as i64,
+                                layer: zlayer,
+                                item_a: label.clone(),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: loc,
+                            message: format!(
+                                "{label} / pad {} hole clearance {:.3}mm < {:.3}mm on {}",
+                                pad.name,
+                                actual / 1e6,
+                                combined_req / 1e6,
+                                zlayer
+                            ),
+                        });
+                    } else {
+                        violations.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::Clearance {
+                                actual_nm: actual.round() as i64,
+                                required_nm: combined_req.round() as i64,
+                                layer: zlayer,
+                                item_a: label.clone(),
+                                item_b: format!("pad({})", pad.name),
+                            },
+                            location: loc,
+                            message: format!(
+                                "{label} / pad {} clearance {:.3}mm < {:.3}mm on {}",
+                                pad.name,
+                                actual / 1e6,
+                                combined_req / 1e6,
+                                zlayer
+                            ),
+                        });
                     }
                 }
-                (best_actual, best_loc)
-            } else if let Some(drill) = pad.drill {
-                let dcp = point_to_polygon_closest_nm(pad.position, zpoly);
-                (dcp.distance_nm - drill.half_f64(), dcp.midpoint())
-            } else {
                 continue;
-            };
-            let req = board
-                .effective_clearance(Some(znet), pad.net)
-                .max(zclr.unwrap_or(Nm::ZERO))
-                .0 as f64;
-            if actual + CLEARANCE_EPS_NM < req {
+            }
+            if !pad.layers.contains(zlayer) {
+                continue;
+            }
+            let cp = pad_to_polygon_closest_nm(pad, zpoly);
+            let actual_cu = cp.distance_nm;
+            if actual_cu + CLEARANCE_EPS_NM < copper_req {
                 violations.push(DrcViolation {
                     severity: Severity::Error,
                     kind: ViolationKind::Clearance {
-                        actual_nm: actual.round() as i64,
-                        required_nm: req.round() as i64,
+                        actual_nm: actual_cu.round() as i64,
+                        required_nm: copper_req.round() as i64,
                         layer: zlayer,
                         item_a: label.clone(),
                         item_b: format!("pad({})", pad.name),
                     },
-                    location: loc,
+                    location: cp.midpoint(),
                     message: format!(
                         "{label} / pad {} clearance {:.3}mm < {:.3}mm on {}",
                         pad.name,
-                        actual / 1e6,
-                        req / 1e6,
+                        actual_cu / 1e6,
+                        copper_req / 1e6,
                         zlayer
                     ),
                 });
+            }
+            if min_hole_clr_f64 > 0.0
+                && let Some(drill) = pad.drill
+            {
+                let (actual_hole, loc) = match drill {
+                    pcb_core::DrillShape::Circle(d) => {
+                        let dcp = point_to_polygon_closest_nm(pad.position, zpoly);
+                        (dcp.distance_nm - d.half_f64(), dcp.midpoint())
+                    }
+                    pcb_core::DrillShape::Oval { .. } => {
+                        let iz = pcb_core::spatial::IndexedPolygon::new(zpoly);
+                        let dcp =
+                            pcb_core::distance::pad_drill_to_indexed_polygon_closest_within_nm(
+                                pad,
+                                &iz,
+                                f64::INFINITY,
+                            )
+                            .unwrap();
+                        (dcp.distance_nm, dcp.midpoint())
+                    }
+                };
+                if actual_hole + CLEARANCE_EPS_NM < min_hole_clr_f64 {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::HoleClearance {
+                            actual_nm: actual_hole.round() as i64,
+                            required_nm: min_hole_clr.0,
+                            layer: zlayer,
+                            item_a: label.clone(),
+                            item_b: format!("pad({})", pad.name),
+                        },
+                        location: loc,
+                        message: format!(
+                            "{label} / pad {} hole clearance {:.3}mm < {:.3}mm on {}",
+                            pad.name,
+                            actual_hole / 1e6,
+                            min_hole_clr_f64 / 1e6,
+                            zlayer
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1919,6 +2788,29 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                         zlayer
                     ),
                 });
+            }
+            if min_hole_clr_f64 > 0.0 {
+                let actual_hole = cp.distance_nm - via.drill.half_f64();
+                if actual_hole + CLEARANCE_EPS_NM < min_hole_clr_f64 {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::HoleClearance {
+                            actual_nm: actual_hole.round() as i64,
+                            required_nm: min_hole_clr.0,
+                            layer: zlayer,
+                            item_a: label.clone(),
+                            item_b: format!("via#{vi}({})", via.net),
+                        },
+                        location: cp.midpoint(),
+                        message: format!(
+                            "{label} / via#{vi}({}) hole clearance {:.3}mm < {:.3}mm on {}",
+                            via.net,
+                            actual_hole / 1e6,
+                            min_hole_clr_f64 / 1e6,
+                            zlayer
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1960,6 +2852,253 @@ fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport
                     ),
                 });
             }
+        }
+    }
+
+    // 7e2. Zone-to-CopperGraphic (netless foreign copper, same layer)
+    if !board.copper_graphics.is_empty() {
+        for &(zi, pi, znet, zlayer, zclr, zpoly) in &valid_zone_polys {
+            let req_nm = board
+                .effective_clearance(Some(znet), None)
+                .max(zclr.unwrap_or(Nm::ZERO));
+            let req = req_nm.0 as f64;
+            let label = format!("zone#{zi}[{pi}]({znet})");
+            for (cgi, cg) in board.copper_graphics.iter().enumerate() {
+                if cg.layer != zlayer {
+                    continue;
+                }
+                let (actual, loc) = match &cg.shape {
+                    pcb_core::CopperGraphicShape::Segment { start, end, width } => {
+                        let cp = segment_to_polygon_closest_nm(
+                            pcb_core::Segment::new(*start, *end),
+                            zpoly,
+                        );
+                        (cp.distance_nm - width.half_f64(), cp.midpoint())
+                    }
+                    pcb_core::CopperGraphicShape::Polygon(poly) => {
+                        let cp = polygon_to_polygon_closest_nm(zpoly, poly);
+                        (cp.distance_nm, cp.midpoint())
+                    }
+                };
+                if actual + CLEARANCE_EPS_NM < req {
+                    violations.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::Clearance {
+                            actual_nm: actual.round() as i64,
+                            required_nm: req_nm.0,
+                            layer: zlayer,
+                            item_a: label.clone(),
+                            item_b: format!("copper_graphic#{cgi}"),
+                        },
+                        location: loc,
+                        message: format!(
+                            "{label} / copper_graphic#{cgi} clearance {:.3}mm < {:.3}mm on {zlayer}",
+                            actual / 1e6,
+                            req / 1e6,
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 7h. TrackDangling and ViaDangling (unindexed brute-force oracle).
+    for (ti, track) in solution.tracks.iter().enumerate() {
+        if !track_valid[ti] {
+            continue;
+        }
+        let radius = track.width.half_f64() + CONTACT_EPS_NM;
+        let mut start_count = 0usize;
+        let mut end_count = 0usize;
+        let mut exempt = false;
+
+        for pad in &board.pads {
+            if pad.net != Some(track.net) || !pad.layers.contains(track.layer) {
+                continue;
+            }
+            let hit_s = point_to_pad_distance_nm(track.start, pad) <= radius;
+            let hit_e = point_to_pad_distance_nm(track.end, pad) <= radius;
+            if hit_s && hit_e {
+                exempt = true;
+                break;
+            }
+            if hit_s {
+                start_count += 1;
+            }
+            if hit_e {
+                end_count += 1;
+            }
+        }
+        if !exempt {
+            for (vi, via) in solution.vias.iter().enumerate() {
+                if !via_valid[vi] || via.net != track.net || !via.spans_layer(track.layer) {
+                    continue;
+                }
+                let thresh = radius + via.copper_diameter_on(track.layer).half_f64();
+                let hit_s = track.start.distance_nm(via.position) <= thresh;
+                let hit_e = track.end.distance_nm(via.position) <= thresh;
+                if hit_s && hit_e {
+                    exempt = true;
+                    break;
+                }
+                if hit_s {
+                    start_count += 1;
+                }
+                if hit_e {
+                    end_count += 1;
+                }
+            }
+        }
+        if !exempt {
+            for &(_, _, znet, zlayer, _, zpoly) in &valid_zone_polys {
+                if znet != track.net || zlayer != track.layer {
+                    continue;
+                }
+                let hit_s = point_to_polygon_closest_nm(track.start, zpoly).distance_nm <= radius;
+                let hit_e = point_to_polygon_closest_nm(track.end, zpoly).distance_nm <= radius;
+                if hit_s && hit_e {
+                    exempt = true;
+                    break;
+                }
+                if hit_s {
+                    start_count += 1;
+                }
+                if hit_e {
+                    end_count += 1;
+                }
+            }
+        }
+        if !exempt {
+            for (other_idx, other) in solution.tracks.iter().enumerate() {
+                if other_idx == ti
+                    || !track_valid[other_idx]
+                    || other.net != track.net
+                    || other.layer != track.layer
+                {
+                    continue;
+                }
+                let thresh = radius + other.width.half_f64();
+                let ds = point_to_segment_distance_nm(track.start, other.segment());
+                let de = point_to_segment_distance_nm(track.end, other.segment());
+                let hit_s = ds <= thresh;
+                let hit_e = de <= thresh;
+                if hit_s && hit_e {
+                    if ds <= de {
+                        start_count += 1;
+                    } else {
+                        end_count += 1;
+                    }
+                } else if hit_s {
+                    start_count += 1;
+                } else if hit_e {
+                    end_count += 1;
+                }
+            }
+        }
+        if !exempt && (start_count == 0 || end_count == 0) {
+            let loc = if start_count == 0 {
+                track.start
+            } else {
+                track.end
+            };
+            let label = format!("track#{ti}({})", track.net);
+            violations.push(DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::TrackDangling {
+                    layer: track.layer,
+                    net: track.net,
+                    item: label.clone(),
+                },
+                location: loc,
+                message: format!("{label} on {} has an unconnected end", track.layer),
+            });
+        }
+    }
+
+    for (vi, via) in solution.vias.iter().enumerate() {
+        if !via_valid[vi] {
+            continue;
+        }
+        let mut connected_layers = 0usize;
+        for &layer in &valid_layers {
+            if !via.spans_layer(layer) {
+                continue;
+            }
+            let via_r = via.copper_diameter_on(layer).half_f64();
+            let mut layer_connected = false;
+            for (ti, track) in solution.tracks.iter().enumerate() {
+                if track_valid[ti]
+                    && track.net == via.net
+                    && track.layer == layer
+                    && point_to_segment_distance_nm(via.position, track.segment())
+                        <= track.width.half_f64() + via_r + CONTACT_EPS_NM
+                {
+                    layer_connected = true;
+                    break;
+                }
+            }
+            if !layer_connected {
+                for pad in &board.pads {
+                    if pad.net == Some(via.net)
+                        && pad.layers.contains(layer)
+                        && point_to_pad_distance_nm(via.position, pad) <= via_r + CONTACT_EPS_NM
+                    {
+                        layer_connected = true;
+                        break;
+                    }
+                }
+            }
+            if !layer_connected {
+                for &(_, _, znet, zlayer, _, zpoly) in &valid_zone_polys {
+                    if znet == via.net
+                        && zlayer == layer
+                        && point_to_polygon_closest_nm(via.position, zpoly).distance_nm
+                            <= via_r + CONTACT_EPS_NM
+                    {
+                        layer_connected = true;
+                        break;
+                    }
+                }
+            }
+            if !layer_connected {
+                for (other_idx, other) in solution.vias.iter().enumerate() {
+                    if other_idx != vi
+                        && via_valid[other_idx]
+                        && other.net == via.net
+                        && other.spans_layer(layer)
+                        && via.position.distance_nm(other.position)
+                            <= via_r + other.copper_diameter_on(layer).half_f64() + CONTACT_EPS_NM
+                    {
+                        layer_connected = true;
+                        break;
+                    }
+                }
+            }
+            if layer_connected {
+                connected_layers += 1;
+                if connected_layers >= 2 {
+                    break;
+                }
+            }
+        }
+        if connected_layers <= 1 {
+            if connected_layers == 0
+                && via.net == NetId(0)
+                && !board.nets.iter().any(|n| n.id == NetId(0))
+            {
+                continue;
+            }
+            let label = format!("via#{vi}({})", via.net);
+            violations.push(DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::ViaDangling {
+                    net: via.net,
+                    item: label.clone(),
+                    connected_layers,
+                },
+                location: via.position,
+                message: format!("{label} is dangling (connected on {connected_layers} layer(s))"),
+            });
         }
     }
 
@@ -2144,7 +3283,7 @@ fn oracle_parity_on_dense_deterministic_random_board() {
             rot,
             layers,
             net,
-            drill,
+            drill.map(pcb_core::DrillShape::Circle),
         );
     }
 
@@ -2201,18 +3340,18 @@ fn oracle_parity_on_dense_deterministic_random_board() {
             2 => (LayerId(1), LayerId(2)),
             _ => (LayerId(2), LayerId(3)),
         };
-        vias.push(Via {
-            net: nets[rng.range_usize(nets.len())],
-            position: Point::mm(x, y),
-            diameter: if v % 19 == 0 {
+        vias.push(Via::standard(
+            nets[rng.range_usize(nets.len())],
+            Point::mm(x, y),
+            if v % 19 == 0 {
                 Nm::from_um(450)
             } else {
                 board.rules.via_diameter
             },
-            drill: board.rules.via_drill,
-            start_layer: s,
-            end_layer: e,
-        });
+            board.rules.via_drill,
+            s,
+            e,
+        ));
     }
 
     let sol = RoutingSolution {
@@ -2353,6 +3492,11 @@ fn oracle_parity_on_per_net_hv_overrides_both_directions() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // HV via before NORM via (tests query expansion on HV)
             Via {
@@ -2362,6 +3506,11 @@ fn oracle_parity_on_per_net_hv_overrides_both_directions() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: norm,
@@ -2370,6 +3519,11 @@ fn oracle_parity_on_per_net_hv_overrides_both_directions() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // HV via near NORM pad (0.50mm gap)
             Via {
@@ -2379,6 +3533,11 @@ fn oracle_parity_on_per_net_hv_overrides_both_directions() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // NORM via before HV via (tests stored excess on HV)
             Via {
@@ -2388,6 +3547,11 @@ fn oracle_parity_on_per_net_hv_overrides_both_directions() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: hv,
@@ -2396,6 +3560,11 @@ fn oracle_parity_on_per_net_hv_overrides_both_directions() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -2473,6 +3642,11 @@ fn oracle_parity_on_invalid_layers_excluded_from_pairwise_phases() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId(99),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Second invalid-layer via overlapping the first
             Via {
@@ -2482,6 +3656,11 @@ fn oracle_parity_on_invalid_layers_excluded_from_pairwise_phases() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(99),
                 end_layer: LayerId(99),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -2528,7 +3707,11 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
         pcb_core::Pad {
             id: pcb_core::PadId(1),
             name: "Z1".into(),
+            identity: None,
+            property: PadProperty::None,
+            mask_layers: PadMaskSides::default(),
             position: Point::mm(4.0, 10.0),
+            copper_offset: Point::ORIGIN,
             shape: pcb_core::PadShape::Circle {
                 diameter: Nm::from_mm(1.0),
             },
@@ -2537,11 +3720,18 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             net: Some(NetId(0)),
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(2),
             name: "Z2".into(),
+            identity: None,
+            property: PadProperty::None,
+            mask_layers: PadMaskSides::default(),
             position: Point::mm(20.0, 10.0),
+            copper_offset: Point::ORIGIN,
             shape: pcb_core::PadShape::Circle {
                 diameter: Nm::from_mm(1.0),
             },
@@ -2550,11 +3740,18 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             net: Some(NetId(0)),
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(3),
             name: "S1".into(),
+            identity: None,
+            property: PadProperty::None,
+            mask_layers: PadMaskSides::default(),
             position: Point::mm(10.0, 4.0),
+            copper_offset: Point::ORIGIN,
             shape: pcb_core::PadShape::Rect {
                 width: Nm::from_mm(1.2),
                 height: Nm::from_mm(0.8),
@@ -2564,11 +3761,18 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             net: Some(NetId(7)),
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         pcb_core::Pad {
             id: pcb_core::PadId(4),
             name: "S2".into(),
+            identity: None,
+            property: PadProperty::None,
+            mask_layers: PadMaskSides::default(),
             position: Point::mm(10.0, 16.0),
+            copper_offset: Point::ORIGIN,
             shape: pcb_core::PadShape::Rect {
                 width: Nm::from_mm(1.2),
                 height: Nm::from_mm(0.8),
@@ -2578,6 +3782,9 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             net: Some(NetId(7)),
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
 
@@ -2733,6 +3940,11 @@ fn oracle_parity_on_64_plus_vertex_keyhole_seam_zone_connectivity() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Via center strictly outside pour at x=9.7mm, copper radius 0.3mm touches outer rim at (10, 50)
             Via {
@@ -2742,6 +3954,11 @@ fn oracle_parity_on_64_plus_vertex_keyhole_seam_zone_connectivity() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![FilledZone {
@@ -2804,7 +4021,7 @@ fn oracle_parity_on_rotated_pads_and_multilayer_tht_npth() {
         0,
         LayerSet::Single(LayerId(0)),
         Some(n1),
-        Some(Nm::from_mm(1.8)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.8))),
     );
     // Unconnected NPTH
     b.add_pad(
@@ -2816,7 +4033,7 @@ fn oracle_parity_on_rotated_pads_and_multilayer_tht_npth() {
         0,
         LayerSet::Some(vec![]),
         None,
-        Some(Nm::from_mm(1.2)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.2))),
     );
     let board = b.build();
 
@@ -2837,6 +4054,11 @@ fn oracle_parity_on_rotated_pads_and_multilayer_tht_npth() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(2),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Via piercing NPTH drill barrel
             Via {
@@ -2846,6 +4068,11 @@ fn oracle_parity_on_rotated_pads_and_multilayer_tht_npth() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -2854,14 +4081,14 @@ fn oracle_parity_on_rotated_pads_and_multilayer_tht_npth() {
     let actual = check_drc(&board, &sol);
     let expected = brute_force_check_drc(&board, &sol);
     assert_eq!(actual, expected);
-    // Same-net Via 0 <-> THT_PARTIAL emits DrillOverlap; foreign Via 1 <-> NPTH emits Clearance.
+    // Both same-net Via 0 <-> THT_PARTIAL and foreign Via 1 <-> NPTH emit generalized DrillOverlap (ADR 0019).
     assert_eq!(
         actual
             .violations
             .iter()
             .filter(|v| matches!(v.kind, ViolationKind::DrillOverlap { .. }))
             .count(),
-        1
+        2
     );
     assert_eq!(
         actual
@@ -2920,6 +4147,11 @@ fn through_via_only_and_degenerate_via_rules_with_oracle_parity() {
         drill: board.rules.via_drill,
         start_layer: LayerId(s),
         end_layer: LayerId(e),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
 
     // 1. Through (L0..=L3) and reversed through (L3..=L0) are clean under both false and true.
@@ -2969,20 +4201,25 @@ fn through_via_only_and_degenerate_via_rules_with_oracle_parity() {
             actual_dis,
             brute_force_check_drc(&board_disallowed, &sol_dis)
         );
+        let errors: Vec<_> = actual_dis
+            .violations
+            .iter()
+            .filter(|v| v.severity == Severity::Error)
+            .collect();
         assert_eq!(
-            actual_dis.violations.len(),
+            errors.len(),
             1,
-            "{label} should produce exactly 1 ViaGeometry violation: {:?}",
+            "{label} should produce exactly 1 ViaGeometry error: {:?}",
             actual_dis.violations
         );
         assert!(
             matches!(
-                &actual_dis.violations[0].kind,
+                &errors[0].kind,
                 ViolationKind::ViaGeometry { reason, .. }
                     if reason.contains("blind/buried") && reason.contains("L0..=L3")
             ),
-            "unexpected violation for {label}: {:?}",
-            actual_dis.violations[0]
+            "unexpected error for {label}: {:?}",
+            errors[0]
         );
 
         let (board_allowed, n1_a) = make_4l_board(true);
@@ -3018,14 +4255,19 @@ fn through_via_only_and_degenerate_via_rules_with_oracle_parity() {
         );
         let actual = check_drc(&board, &sol);
         assert_eq!(actual, brute_force_check_drc(&board, &sol));
+        let errors: Vec<_> = actual
+            .violations
+            .iter()
+            .filter(|v| v.severity == Severity::Error)
+            .collect();
         assert_eq!(
-            actual.violations.len(),
+            errors.len(),
             1,
-            "degenerate same-layer via must report exactly 1 violation (allow={allow}): {:?}",
+            "degenerate same-layer via must report exactly 1 error (allow={allow}): {:?}",
             actual.violations
         );
         assert!(matches!(
-            &actual.violations[0].kind,
+            &errors[0].kind,
             ViolationKind::ViaGeometry { reason, .. } if reason.contains("degenerate same-layer")
         ));
     }
@@ -3148,14 +4390,19 @@ fn through_via_only_and_degenerate_via_rules_with_oracle_parity() {
         );
         let rep2_deg = check_drc(&board2, &sol2_deg);
         assert_eq!(rep2_deg, brute_force_check_drc(&board2, &sol2_deg));
+        let deg_errors: Vec<_> = rep2_deg
+            .violations
+            .iter()
+            .filter(|v| v.severity == Severity::Error)
+            .collect();
         assert_eq!(
-            rep2_deg.violations.len(),
+            deg_errors.len(),
             1,
-            "2-layer degenerate via must emit exactly 1 violation (allow={allow}): {:?}",
+            "2-layer degenerate via must emit exactly 1 error (allow={allow}): {:?}",
             rep2_deg.violations
         );
         assert!(matches!(
-            &rep2_deg.violations[0].kind,
+            &deg_errors[0].kind,
             ViolationKind::ViaGeometry { reason, .. } if reason.contains("degenerate same-layer")
         ));
     }
@@ -3276,6 +4523,11 @@ fn filled_zone_drc_and_oracle_parity_across_all_categories() {
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![
@@ -3462,6 +4714,11 @@ fn indexed_zone_helpers_catch_keepouts_board_edge_and_clearances() {
             drill: Nm::from_mm(0.3),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![
             FilledZone {
@@ -3837,6 +5094,11 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Via inside track-only (allowed)
             Via {
@@ -3846,6 +5108,11 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Through-via whose span overlaps L1 inside KO_VIA_ONLY (VIOLATION)
             Via {
@@ -3855,6 +5122,11 @@ fn keepout_restrictions_enforce_tracks_vias_pours_and_teardrops_with_oracle_pari
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![
@@ -3961,7 +5233,7 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
     b.add_pad(
         "P1",
         Point::mm(5.0, 10.0),
-        rect_pad,
+        rect_pad.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n1),
@@ -3970,7 +5242,7 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
     b.add_pad(
         "P2",
         Point::mm(25.0, 10.0),
-        rect_pad,
+        rect_pad.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n1),
@@ -3979,7 +5251,7 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
     b.add_pad(
         "P3",
         Point::mm(5.0, 15.0),
-        rect_pad,
+        rect_pad.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n1),
@@ -4002,6 +5274,11 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
             drill: Nm::from_mm(0.3),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![
             // Zone 0 touches P1
@@ -4049,7 +5326,7 @@ fn three_zone_bridge_connectivity_with_nonzero_offset_matches_oracle() {
     b2.add_pad(
         "Q1",
         Point::mm(5.0, 10.0),
-        rect_pad,
+        rect_pad.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(m1),
@@ -4169,6 +5446,11 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
                 drill: Nm(300_000),
                 start_layer: LayerId(0),
                 end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             }],
             zones: vec![
                 // Zone 0 (N1): board edge margin = edge_margin on left (x = edge_margin)
@@ -4245,10 +5527,12 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
             .violations
             .iter()
             .filter(|v| {
-                !matches!(
-                    v.kind,
-                    ViolationKind::UnconnectedNet { .. } | ViolationKind::DeadCopperIsland { .. }
-                )
+                v.severity == Severity::Error
+                    && !matches!(
+                        v.kind,
+                        ViolationKind::UnconnectedNet { .. }
+                            | ViolationKind::DeadCopperIsland { .. }
+                    )
             })
             .collect();
         assert_eq!(
@@ -4291,6 +5575,11 @@ fn zone_clearance_and_board_edge_exact_1nm_epsilon_and_zero_clearance_shorts() {
             drill: Nm(300_000),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![FilledZone {
             net: z_n1,
@@ -4496,6 +5785,11 @@ fn drc_enforces_floors_separately_from_targets_and_matches_oracle_for_tighter_ne
             drill: Nm::from_mm(0.20),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![],
     };
@@ -4543,6 +5837,11 @@ fn drc_enforces_floors_separately_from_targets_and_matches_oracle_for_tighter_ne
             drill: Nm::from_mm(0.30), // annular = 0.075mm < 0.10mm
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }],
         zones: vec![],
     };
@@ -4583,6 +5882,11 @@ fn drc_enforces_floors_separately_from_targets_and_matches_oracle_for_tighter_ne
                 drill: Nm::from_mm(0.20),
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: tight_a,
@@ -4591,6 +5895,11 @@ fn drc_enforces_floors_separately_from_targets_and_matches_oracle_for_tighter_ne
                 drill: Nm::from_mm(0.19),
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -4665,15 +5974,22 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
     board.pads.push(Pad {
         id: next_pad_id,
         name: "THT_UNFLASHED".into(),
+        identity: None,
+        property: PadProperty::None,
+        mask_layers: PadMaskSides::default(),
         position: Point::mm(25.0, 10.0),
+        copper_offset: Point::ORIGIN,
         shape: PadShape::Circle {
             diameter: Nm::from_mm(1.6),
         },
         rotation_mdeg: 0,
         layers: LayerSet::Some(vec![LayerId(0), LayerId(3)]),
         net: Some(gnd),
-        drill: Some(Nm::from_mm(0.8)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
 
     // Zone outlines:
@@ -4756,6 +6072,11 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Signal via for SIG at (12, 16) -> wait, P4 is at (12,16), put via at (12, 15) to avoid via-in-pad
             Via {
@@ -4765,6 +6086,11 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Stitching via for GND at (8, 5): touches NO track or pad, touches F.Cu & In1.Cu GND pours!
             Via {
@@ -4774,6 +6100,11 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![
@@ -4928,16 +6259,36 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
     // Both nets (GND and SIG) are now 100% electrically connected!
     assert_eq!(rep.metrics.routed_nets, 2);
     assert_eq!(rep.metrics.total_nets, 2);
-    // Exactly 1 Error (dead_bcu_small_err < 5mm^2) and 3 Warnings (LayerRoleViolation, dead_fcu_warn, dead_bcu_large_warn).
+    // Exactly 1 Error (dead_bcu_small_err < 5mm^2) and 7 Warnings:
+    // LayerRoleViolation (1), DeadCopperIsland (2), ReferencePlaneVoid (3 over in1_plane_cleared's
+    // cutout), and TrackDangling (1 for the floating Power-layer track#3).
     assert_eq!(rep.error_count(), 1, "violations: {:?}", rep.violations);
-    assert_eq!(rep.warning_count(), 3, "violations: {:?}", rep.violations);
+    assert_eq!(rep.warning_count(), 7, "violations: {:?}", rep.violations);
+    assert_eq!(
+        rep.violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. }))
+            .count(),
+        3,
+        "expected 3 ReferencePlaneVoid warnings over in1_plane_cleared cutout: {:?}",
+        rep.violations
+    );
+    assert_eq!(
+        rep.violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::TrackDangling { .. }))
+            .count(),
+        1,
+        "expected 1 TrackDangling warning for floating track#3: {:?}",
+        rep.violations
+    );
     assert!(!rep.is_clean());
     assert_eq!(rep.metrics.dead_copper_islands, 3);
-    assert_eq!(rep.metrics.drc_warnings, 3);
+    assert_eq!(rep.metrics.drc_warnings, 7);
     assert!((rep.metrics.signal_wirelength_mm - 8.0).abs() < 1e-6);
     assert!((rep.metrics.poured_net_wirelength_mm - 0.0).abs() < 1e-6);
 
-    // 3. Removing the small B.Cu dead island leaves 0 Errors and 3 Warnings -> is_clean() == true!
+    // 3. Removing the small B.Cu dead island leaves 0 Errors and 7 Warnings -> is_clean() == true!
     let mut sol_warn_only = sol_spoked.clone();
     sol_warn_only.zones[2].polygons.pop();
     let rep_clean = check_drc(&board, &sol_warn_only);
@@ -4947,7 +6298,7 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
         rep_clean.violations
     );
     assert_eq!(rep_clean.error_count(), 0);
-    assert_eq!(rep_clean.warning_count(), 3);
+    assert_eq!(rep_clean.warning_count(), 7);
     assert_eq!(rep_clean.metrics.dead_copper_islands, 2);
 }
 
@@ -5146,15 +6497,22 @@ fn unflashed_tht_drill_and_track_edge_contact_with_zone_pour() {
     board_tht.pads.push(Pad {
         id: PadId(1),
         name: "P1".to_string(),
+        identity: None,
+        property: PadProperty::None,
+        mask_layers: PadMaskSides::default(),
         position: Point::nm(5_000_000, 10_000_000),
+        copper_offset: Point::ORIGIN,
         shape: PadShape::Circle {
             diameter: Nm(1_000_000), // radius 500_000 nm
         },
         rotation_mdeg: 0,
         layers: LayerSet::Some(vec![LayerId(0), LayerId(2)]), // unflashed on LayerId(1)
-        drill: Some(Nm(400_000)),                             // drill radius 200_000 nm
+        drill: Some(pcb_core::DrillShape::Circle(Nm(400_000))), // drill radius 200_000 nm
         net: Some(n1),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
 
     for (delta_nm, expect_connected) in [(5_i64, true), (100_i64, false)] {
@@ -5368,6 +6726,11 @@ fn standalone_connectivity_multi_feature_bridges() {
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n3,
@@ -5376,6 +6739,11 @@ fn standalone_connectivity_multi_feature_bridges() {
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![FilledZone {
@@ -5417,6 +6785,11 @@ fn classify_stitching_vias_rejects_invalid_end_layer_and_custom_copper() {
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(99),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Via 1: valid span L0..=L2, touches L0 Pour + L1 CustomCopper (not L2 Pour) -> must NOT be stitching
             Via {
@@ -5426,6 +6799,11 @@ fn classify_stitching_vias_rejects_invalid_end_layer_and_custom_copper() {
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Via 2: valid span L0..=L2, touches L0 Pour + L2 Pour -> MUST be stitching
             Via {
@@ -5435,6 +6813,11 @@ fn classify_stitching_vias_rejects_invalid_end_layer_and_custom_copper() {
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![
@@ -5777,6 +7160,9 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
             via_diameter: Nm::from_um(600),
             via_drill: Nm::from_um(300),
             allow_blind_buried_vias: true,
+            allow_microvias: false,
+            min_microvia_diameter: None,
+            min_microvia_drill: None,
             ..Default::default()
         });
     let n1 = b.add_net("N1");
@@ -5793,7 +7179,7 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
         0,
         LayerSet::Some(vec![LayerId(0), LayerId(3)]),
         Some(n2),
-        Some(Nm::from_mm(0.8)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
     );
     // Flashed THT pad on N2 where drill (0.8 mm, r=0.4 mm) > shape (Circle 0.6 mm, r=0.3 mm).
     b.add_pad(
@@ -5805,7 +7191,7 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
         0,
         LayerSet::All,
         Some(n2),
-        Some(Nm::from_mm(0.8)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
     );
     // Unconnected flashed NPTH (shape == drill == 1.0 mm) to distinguish `<` vs `<=` tie-breaking.
     b.add_pad(
@@ -5817,7 +7203,7 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
         0,
         LayerSet::All,
         None,
-        Some(Nm::from_mm(1.0)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
     );
     let board = b.build();
 
@@ -5894,14 +7280,14 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
             ("track#4(N1)", "pad(NPTH_EQ)", LayerId(0), 125_000),
         ]
     );
-    // Verify NPTH_EQ tie-break preserves pad-edge midpoint (y = 10.625 mm, not center-midpoint 10.375 mm).
+    // Barrel-only NPTH_EQ uses the unified drill-center midpoint (y = 10.375 mm).
     let npth_loc = rep_tracks
         .violations
         .iter()
         .find(|v| matches!(&v.kind, ViolationKind::Clearance { item_b, .. } if item_b == "pad(NPTH_EQ)"))
         .unwrap()
         .location;
-    assert_eq!(npth_loc, Point::mm(26.0, 10.625));
+    assert_eq!(npth_loc, Point::mm(26.0, 10.375));
 
     // 2. Foreign Filled Copper Zones:
     //    - Zone 0 on unflashed L1 stopping at x = 10.595 mm (0.4 + 0.2 - 0.005) -> Violation against F_THT barrel
@@ -6019,6 +7405,11 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
                 drill: Nm::from_um(300),
                 start_layer: LayerId(1),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n1,
@@ -6027,6 +7418,11 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
                 drill: Nm::from_um(300),
                 start_layer: LayerId(1),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n1,
@@ -6035,6 +7431,11 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n1,
@@ -6043,6 +7444,11 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -6086,7 +7492,7 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
         .find(|v| matches!(&v.kind, ViolationKind::Clearance { item_b, .. } if item_b == "pad(NPTH_EQ)"))
         .unwrap()
         .location;
-    assert_eq!(via_npth_loc, Point::mm(26.70, 10.0));
+    assert_eq!(via_npth_loc, Point::mm(26.45, 10.0));
 
     // 4. Exact 1 nm CLEARANCE_EPS_NM boundary for same-net Via <-> THT DrillOverlap (550_000 nm)
     //    and foreign Via <-> unflashed THT Clearance (900_000 nm):
@@ -6103,6 +7509,11 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
                 drill: Nm::from_um(300),
                 start_layer: LayerId(1),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n2,
@@ -6111,6 +7522,11 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
                 drill: Nm::from_um(300),
                 start_layer: LayerId(1),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Foreign N1 vs F_THT on unflashed L1..=L2 (400_000 + 300_000 + 200_000 = 900_000):
             Via {
@@ -6120,6 +7536,11 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
                 drill: Nm::from_um(300),
                 start_layer: LayerId(1),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             Via {
                 net: n1,
@@ -6128,6 +7549,11 @@ fn unflashed_tht_barrel_clearances_for_tracks_zones_vias_and_drill_gt_shape_with
                 drill: Nm::from_um(300),
                 start_layer: LayerId(1),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![],
@@ -6298,6 +7724,11 @@ fn via_invalid_end_layer_reports_end_layer_and_indexed_board_margin_parity() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId(99),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Invalid start_layer, valid end_layer -> must report LayerId(88)!
             Via {
@@ -6307,6 +7738,11 @@ fn via_invalid_end_layer_reports_end_layer_and_indexed_board_margin_parity() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(88),
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Valid via violating cutout board edge margin
             Via {
@@ -6316,6 +7752,11 @@ fn via_invalid_end_layer_reports_end_layer_and_indexed_board_margin_parity() {
                 drill: board.rules.via_drill,
                 start_layer: LayerId::TOP,
                 end_layer: LayerId::BOTTOM,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         zones: vec![FilledZone {
@@ -6390,6 +7831,9 @@ fn seed_build_net_components_matches_drc_connectivity_for_unflashed_tht() {
         .layers(4)
         .rules(pcb_core::DesignRules {
             allow_blind_buried_vias: true,
+            allow_microvias: false,
+            min_microvia_diameter: None,
+            min_microvia_drill: None,
             ..Default::default()
         });
     let n1 = b.add_net("N1");
@@ -6402,7 +7846,7 @@ fn seed_build_net_components_matches_drc_connectivity_for_unflashed_tht() {
         0,
         LayerSet::Some(vec![LayerId(0), LayerId(3)]),
         Some(n1),
-        Some(Nm::from_mm(0.6)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
     );
     b.add_smd_circle_pad(
         "S2",
@@ -6422,6 +7866,11 @@ fn seed_build_net_components_matches_drc_connectivity_for_unflashed_tht() {
         drill: Nm::from_mm(0.3),
         start_layer: LayerId(1),
         end_layer: LayerId(2),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let track = Track {
         net: n1,
@@ -6533,4 +7982,1220 @@ fn seed_build_net_components_matches_drc_connectivity_for_unflashed_tht() {
     );
     assert_eq!(seed_comps_c.len(), 1);
     assert_eq!(drc_conn_c[0].component_count, 1);
+}
+
+#[test]
+fn hole_clearance_across_tracks_pads_vias_and_zones_with_barrel_deduplication_and_oracle_parity() {
+    // 4-layer board with copper clearance = 0.20mm and min_hole_clearance = 0.40mm
+    // so we can cleanly distinguish Clearance (copper-to-copper) from HoleClearance (drill-to-copper).
+    let mut b = Board::builder("hole_clr_suite", Rect::from_mm(0.0, 0.0, 60.0, 30.0))
+        .layers(4)
+        .rules(pcb_core::DesignRules {
+            trace_width: Nm::from_mm(0.20),
+            clearance: Nm::from_mm(0.20),
+            via_diameter: Nm::from_mm(0.60),
+            via_drill: Nm::from_mm(0.30),
+            edge_clearance: Nm::from_mm(0.50),
+            min_hole_clearance: Some(Nm::from_mm(0.40)),
+            allow_blind_buried_vias: true,
+            allow_microvias: false,
+            min_microvia_diameter: None,
+            min_microvia_drill: None,
+            ..pcb_core::DesignRules::default()
+        });
+    let n1 = b.add_net("N1");
+    let n2 = b.add_net("N2");
+
+    // 1. Flashed THT pad on L0/L3 (copper diam=1.0mm -> r=0.5mm, drill=0.8mm -> r=0.4mm), unflashed on L1/L2.
+    b.add_pad(
+        "P_THT",
+        Point::mm(10.0, 15.0),
+        pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        0,
+        LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        Some(n2),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
+    );
+    // 2. NPTH mounting hole (diam=drill=1.0mm -> r=0.5mm) on all layers.
+    b.add_pad(
+        "P_NPTH",
+        Point::mm(25.0, 15.0),
+        pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        0,
+        LayerSet::All,
+        None,
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
+    );
+    // 3. Flashed SMD pad on L0 (diam=1.0mm -> r=0.5mm) for via.drill <-> pad.copper test.
+    b.add_smd_circle_pad(
+        "P_SMD",
+        Point::mm(40.0, 15.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(n2),
+    );
+    // Keep N1/N2 connected-pad counts simple (single pad each on N1 is fine).
+    b.add_smd_circle_pad(
+        "P_N1",
+        Point::mm(5.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId(0),
+        Some(n1),
+    );
+    let board = b.build();
+
+    // Case A: Tracks vs flashed THT, unflashed THT, NPTH, and foreign Via.
+    // - track#0 on L0 at y=15.85 (0.85mm from P_THT center):
+    //   copper sep = 0.85 - 0.10 - 0.50 = 0.25mm (>= 0.20mm -> NO Clearance)
+    //   hole sep   = 0.85 - 0.10 - 0.40 = 0.35mm (< 0.40mm -> HoleClearance!)
+    // - track#1 on L1 (unflashed) at y=15.65 (0.65mm from P_THT center):
+    //   barrel-only sep = 0.65 - 0.10 - 0.40 = 0.15mm (< both 0.20mm and 0.40mm)
+    //   -> MUST emit ONLY 1 HoleClearance (required=0.40mm), NO Clearance!
+    // - track#2 on L0 at y=15.75 (0.75mm from P_NPTH center):
+    //   barrel-only sep = 0.75 - 0.10 - 0.50 = 0.15mm (< both 0.20mm and 0.40mm)
+    //   -> MUST emit ONLY 1 HoleClearance (required=0.40mm), NO Clearance!
+    // - track#3 on L0 near foreign via#0 at (50, 15) (via diam=0.60 -> r=0.30, drill=0.30 -> r=0.15):
+    //   track at y=15.62 (0.62mm from via center):
+    //   copper sep = 0.62 - 0.10 - 0.30 = 0.22mm (>= 0.20mm -> NO Clearance)
+    //   hole sep   = 0.62 - 0.10 - 0.15 = 0.37mm (< 0.40mm -> HoleClearance!)
+    let sol = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(8.0, 15.85),
+                end: Point::mm(12.0, 15.85),
+                width: Nm::from_mm(0.20),
+            },
+            Track {
+                net: n1,
+                layer: LayerId(1),
+                start: Point::mm(8.0, 15.65),
+                end: Point::mm(12.0, 15.65),
+                width: Nm::from_mm(0.20),
+            },
+            Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(23.0, 15.75),
+                end: Point::mm(27.0, 15.75),
+                width: Nm::from_mm(0.20),
+            },
+            Track {
+                net: n1,
+                layer: LayerId(0),
+                start: Point::mm(48.0, 15.62),
+                end: Point::mm(52.0, 15.62),
+                width: Nm::from_mm(0.20),
+            },
+        ],
+        vias: vec![
+            // via#0 (N2) at (50, 15) for track#3 and via#1
+            Via {
+                net: n2,
+                position: Point::mm(50.0, 15.0),
+                diameter: Nm::from_mm(0.60),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+            // via#1 (N1) at (50.82, 15.0): 0.82mm from via#0
+            // copper sep = 0.82 - 0.30 - 0.30 = 0.22mm (>= 0.20mm -> NO Clearance)
+            // hole sep   = 0.82 - 0.15 - 0.30 = 0.37mm (< 0.40mm -> HoleClearance!)
+            Via {
+                net: n1,
+                position: Point::mm(50.82, 15.0),
+                diameter: Nm::from_mm(0.60),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+            // via#2 (N1) at (41.02, 15.0): 1.02mm from P_SMD (r=0.50)
+            // copper sep = 1.02 - 0.50 - 0.30 = 0.22mm (>= 0.20mm -> NO Clearance)
+            // via.drill <-> P_SMD copper = 1.02 - 0.50 - 0.15 = 0.37mm (< 0.40mm -> HoleClearance!)
+            Via {
+                net: n1,
+                position: Point::mm(41.02, 15.0),
+                diameter: Nm::from_mm(0.60),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+        ],
+        zones: vec![
+            // Zone#0 (N1) on L0: box [10.75..13.0, 14.0..16.0] -> 0.75mm from P_THT center
+            // copper sep = 0.75 - 0.50 = 0.25mm (>= 0.20mm -> NO Clearance)
+            // hole sep   = 0.75 - 0.40 = 0.35mm (< 0.40mm -> HoleClearance!)
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    10.75, 14.0, 13.0, 16.0,
+                )))],
+            },
+            // Zone#1 (N1) on L0: box [48.0..49.48, 13.0..14.0] -> wait: put at x=[47.0..49.48], y=[14.0..16.0]
+            // 0.52mm from via#0 (50, 15):
+            // copper sep = 0.52 - 0.30 = 0.22mm (>= 0.20mm -> NO Clearance)
+            // hole sep   = 0.52 - 0.15 = 0.37mm (< 0.40mm -> HoleClearance!)
+            FilledZone {
+                net: n1,
+                layer: LayerId(0),
+                kind: pcb_core::FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                    47.0, 14.0, 49.48, 16.0,
+                )))],
+            },
+        ],
+    };
+
+    let rep = check_drc(&board, &sol);
+    assert_eq!(rep, brute_force_check_drc(&board, &sol));
+    assert!(!rep.is_clean());
+
+    let clearances: Vec<_> = rep
+        .violations
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::Clearance { .. }))
+        .collect();
+    assert!(
+        clearances.is_empty(),
+        "expected zero Clearance violations (all copper seps pass or deduplicated on barrel-only pads), got: {clearances:?}"
+    );
+
+    let hole_clrs: Vec<_> = rep
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::HoleClearance {
+                item_a,
+                item_b,
+                layer,
+                actual_nm,
+                required_nm,
+            } => {
+                assert_eq!(v.severity, Severity::Error);
+                Some((
+                    item_a.as_str(),
+                    item_b.as_str(),
+                    *layer,
+                    *actual_nm,
+                    *required_nm,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        hole_clrs,
+        vec![
+            ("track#0(N1)", "pad(P_THT)", LayerId(0), 350_000, 400_000),
+            ("track#1(N1)", "pad(P_THT)", LayerId(1), 150_000, 400_000),
+            ("track#2(N1)", "pad(P_NPTH)", LayerId(0), 150_000, 400_000),
+            ("track#3(N1)", "via#0(N2)", LayerId(0), 370_000, 400_000),
+            ("via#0(N2)", "via#1(N1)", LayerId(0), 370_000, 400_000),
+            ("via#2(N1)", "pad(P_SMD)", LayerId(0), 370_000, 400_000),
+            ("zone#0[0](N1)", "pad(P_THT)", LayerId(0), 350_000, 400_000),
+            ("zone#1[0](N1)", "via#0(N2)", LayerId(0), 370_000, 400_000),
+        ]
+    );
+}
+
+#[test]
+fn hole_to_hole_and_drill_overlap_clean_partition_span_and_pad_exemptions_with_oracle_parity() {
+    let mut b = Board::builder("h2h_partition", Rect::from_mm(0.0, 0.0, 50.0, 30.0))
+        .layers(4)
+        .rules(pcb_core::DesignRules {
+            trace_width: Nm::from_mm(0.20),
+            clearance: Nm::from_mm(0.10),
+            via_diameter: Nm::from_mm(0.50),
+            via_drill: Nm::from_mm(0.30),
+            edge_clearance: Nm::from_mm(0.50),
+            min_hole_to_hole: Some(Nm::from_mm(0.35)),
+            allow_blind_buried_vias: true,
+            allow_microvias: false,
+            min_microvia_diameter: None,
+            min_microvia_drill: None,
+            ..pcb_core::DesignRules::default()
+        });
+    let n1 = b.add_net("N1");
+    let n2 = b.add_net("N2");
+
+    // Fixed input pad <-> pad pair with tiny 0.05mm barrel separation -> MUST BE EXEMPT!
+    b.add_tht_pad(
+        "P1",
+        Point::mm(5.0, 15.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(0.8),
+        Some(n1),
+    );
+    b.add_tht_pad(
+        "P2",
+        Point::mm(5.85, 15.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(0.8),
+        Some(n1),
+    );
+    // NPTH pad at (20, 15) with drill=0.8mm (r=0.4mm).
+    b.add_pad(
+        "NPTH",
+        Point::mm(20.0, 15.0),
+        pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(0.8),
+        },
+        0,
+        LayerSet::All,
+        None,
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
+    );
+    let board = b.build();
+
+    let sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![
+            // via#0 (N1) & via#1 (N1): same-net overlapping-span, center_dist=0.50mm
+            // drill_r_sum = 0.30mm -> barrel_sep = 0.20mm (< 0.35mm) -> HoleToHole ONLY (no DrillOverlap)
+            Via {
+                net: n1,
+                position: Point::mm(30.0, 10.0),
+                diameter: Nm::from_mm(0.50),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+            Via {
+                net: n1,
+                position: Point::mm(30.50, 10.0),
+                diameter: Nm::from_mm(0.50),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+            // via#2 (N1) & via#3 (N2): different-net overlapping-span, center_dist=0.20mm < 0.30mm
+            // -> DrillOverlap ONLY (no HoleToHole!)
+            Via {
+                net: n1,
+                position: Point::mm(35.0, 20.0),
+                diameter: Nm::from_mm(0.50),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+            Via {
+                net: n2,
+                position: Point::mm(35.20, 20.0),
+                diameter: Nm::from_mm(0.50),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+            // via#4 (N1, L0..=L1) & via#5 (N1, L2..=L3): disjoint Blind/Buried Via spans at same XY
+            // -> EXEMPT from both DrillOverlap and HoleToHole!
+            Via {
+                net: n1,
+                position: Point::mm(42.0, 15.0),
+                diameter: Nm::from_mm(0.50),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+            Via {
+                net: n1,
+                position: Point::mm(42.0, 15.0),
+                diameter: Nm::from_mm(0.50),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(2),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+            // via#6 (N1) near NPTH (20, 15): center_dist = 0.80mm
+            // drill_r_sum = 0.40 + 0.15 = 0.55mm -> barrel_sep = 0.25mm (< 0.35mm) -> HoleToHole!
+            // copper sep = 0.80 - 0.40 - 0.25 = 0.15mm (>= 0.10mm -> NO Clearance)
+            Via {
+                net: n1,
+                position: Point::mm(20.80, 15.0),
+                diameter: Nm::from_mm(0.50),
+                drill: Nm::from_mm(0.30),
+                start_layer: LayerId(0),
+                end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
+            },
+        ],
+        zones: vec![],
+    };
+
+    let rep = check_drc(&board, &sol);
+    assert_eq!(rep, brute_force_check_drc(&board, &sol));
+
+    let drill_overlaps: Vec<_> = rep
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::DrillOverlap {
+                item_a,
+                item_b,
+                actual_nm,
+                required_nm,
+            } => Some((item_a.as_str(), item_b.as_str(), *actual_nm, *required_nm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drill_overlaps,
+        vec![("via#2(N1)", "via#3(N2)", 200_000, 300_000)]
+    );
+
+    let hole_to_holes: Vec<_> = rep
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::HoleToHole {
+                item_a,
+                item_b,
+                actual_nm,
+                required_nm,
+            } => {
+                assert_eq!(v.severity, Severity::Error);
+                Some((item_a.as_str(), item_b.as_str(), *actual_nm, *required_nm))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        hole_to_holes,
+        vec![
+            ("via#0(N1)", "via#1(N1)", 200_000, 350_000),
+            ("via#6(N1)", "pad(NPTH)", 250_000, 350_000),
+        ]
+    );
+}
+
+#[test]
+fn local_pad_clearance_tier_override_tracks_vias_zones_and_hole_independence() {
+    use pcb_core::{
+        DesignRules, FilledPolygon, FilledZone, FilledZoneKind, PadShape, Polygon, Track, Via,
+    };
+
+    // Board: default clearance = 0.25mm, min_clearance = 0.10mm, min_hole_clearance = 0.25mm.
+    // Net HV has clearance = 0.50mm.
+    let mut b = Board::builder("local_pad_clr_drc", Rect::from_mm(0.0, 0.0, 40.0, 30.0))
+        .layers(2)
+        .rules(DesignRules {
+            clearance: Nm::from_mm(0.25),
+            min_clearance: Some(Nm::from_mm(0.10)),
+            min_hole_clearance: Some(Nm::from_mm(0.25)),
+            ..Default::default()
+        });
+    let n_sig = b.add_net("SIG");
+    let n_hv = b.add_net_with_rules("HV", None, Some(Nm::from_mm(0.50)));
+
+    // 0: Tightened SMD pad (clearance 0.12mm < default 0.25mm and < HV 0.50mm) at (5, 10), diam 1.0 (r=0.5)
+    b.add_smd_circle_pad(
+        "TIGHT_SMD",
+        Point::mm(5.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n_sig),
+    );
+    // 1: Enlarged fiducial SMD pad (clearance 0.60mm > default 0.25mm and > HV 0.50mm) at (15, 10), diam 1.0 (r=0.5)
+    b.add_smd_circle_pad(
+        "BIG_FID",
+        Point::mm(15.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        None,
+    );
+    // 2: Tightened THT pad (clearance 0.12mm, flashed diam 1.0, drill 0.8 -> r_cu=0.5, r_drill=0.4) at (25, 10)
+    //    Hole-to-Copper Clearance must STILL enforce min_hole_clearance = 0.25mm!
+    b.add_tht_pad(
+        "TIGHT_THT",
+        Point::mm(25.0, 10.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(0.8),
+        Some(n_sig),
+    );
+    // 3: Enlarged NPTH pad (clearance 0.60mm > min_hole_clearance 0.25mm, drill 1.0 -> r=0.5) at (33, 10)
+    b.add_pad(
+        "BIG_NPTH",
+        Point::mm(33.0, 10.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        0,
+        LayerSet::All,
+        None,
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
+    );
+
+    let mut board = b.build();
+    board.pads[0].clearance = Some(Nm::from_mm(0.12));
+    board.pads[1].clearance = Some(Nm::from_mm(0.60));
+    board.pads[2].clearance = Some(Nm::from_mm(0.12));
+    board.pads[3].clearance = Some(Nm::from_mm(0.60));
+
+    // A) Passing solution for tightened SMD (HV track at 0.14mm gap >= 0.12mm, HV via at 0.14mm gap >= 0.12mm,
+    //    HV zone with zone_clearance=0.30mm at 0.14mm gap >= 0.12mm).
+    //    Track width = 0.20 (half = 0.10): edge at x = 5.0 + 0.5 + 0.14 + 0.10 = 5.74.
+    //    Via diam = 0.60 (r = 0.30): center at y = 10.0 + 0.5 + 0.14 + 0.30 = 10.94.
+    //    Zone edge at y = 10.0 - 0.5 - 0.14 = 9.36 (below pad).
+    let sol_pass = RoutingSolution {
+        tracks: vec![Track {
+            net: n_hv,
+            layer: LayerId::TOP,
+            start: Point::mm(5.74, 8.0),
+            end: Point::mm(5.74, 12.0),
+            width: Nm::from_mm(0.20),
+        }],
+        vias: vec![Via::standard(
+            n_hv,
+            Point::mm(5.0, 10.94),
+            Nm::from_mm(0.60),
+            Nm::from_mm(0.30),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        )],
+        zones: vec![FilledZone {
+            net: n_hv,
+            layer: LayerId::TOP,
+            kind: FilledZoneKind::Pour,
+            clearance: Some(Nm::from_mm(0.30)),
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                3.0, 7.0, 5.2, 9.36,
+            )))],
+        }],
+    };
+    let rep_pass = check_drc(&board, &sol_pass);
+    let clr_errs: Vec<_> = rep_pass
+        .violations
+        .iter()
+        .filter(|v| {
+            matches!(
+                v.kind,
+                ViolationKind::Clearance { .. } | ViolationKind::HoleClearance { .. }
+            )
+        })
+        .collect();
+    assert!(
+        clr_errs.is_empty(),
+        "tightened pad clearance 0.12mm must override HV (0.50mm) and zone (0.30mm): {clr_errs:?}"
+    );
+
+    // B) Violating cases:
+    //    - HV track at 0.45mm from BIG_FID (r=0.5, track half=0.10 -> x = 15 + 0.5 + 0.45 + 0.10 = 16.05):
+    //      0.45mm < 0.60mm -> Clearance error (even though BVH default is 0.25mm and HV is 0.50mm!)
+    //    - HV zone at 0.45mm below BIG_FID (y_max = 10 - 0.5 - 0.45 = 9.05): 0.45mm < 0.60mm -> Clearance error.
+    //    - HV track at 0.13mm from TIGHT_THT copper (r_cu=0.5, r_drill=0.4, half=0.10 -> x = 25 + 0.5 + 0.13 + 0.10 = 25.73):
+    //      copper gap = 0.13mm >= 0.12mm (NO copper Clearance error),
+    //      hole gap = 25.73 - 25.0 - 0.4 - 0.10 = 0.23mm < 0.25mm -> HoleClearance error!
+    //    - HV track at 0.45mm from BIG_NPTH barrel (r=0.5, half=0.10 -> x = 33 + 0.5 + 0.45 + 0.10 = 34.05):
+    //      gap = 0.45mm < max(0.60, 0.25) = 0.60mm -> single Clearance error (no double-report with HoleClearance).
+    let sol_fail = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: n_hv,
+                layer: LayerId::TOP,
+                start: Point::mm(16.05, 8.0),
+                end: Point::mm(16.05, 12.0),
+                width: Nm::from_mm(0.20),
+            },
+            Track {
+                net: n_hv,
+                layer: LayerId::TOP,
+                start: Point::mm(25.73, 8.0),
+                end: Point::mm(25.73, 12.0),
+                width: Nm::from_mm(0.20),
+            },
+            Track {
+                net: n_hv,
+                layer: LayerId::TOP,
+                start: Point::mm(34.05, 8.0),
+                end: Point::mm(34.05, 12.0),
+                width: Nm::from_mm(0.20),
+            },
+        ],
+        vias: vec![],
+        zones: vec![FilledZone {
+            net: n_hv,
+            layer: LayerId::TOP,
+            kind: FilledZoneKind::Pour,
+            clearance: Some(Nm::from_mm(0.20)),
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                13.0, 7.0, 15.5, 9.05,
+            )))],
+        }],
+    };
+    let rep_fail = check_drc(&board, &sol_fail);
+    let mut clr_pairs: Vec<(&str, &str, i64)> = Vec::new();
+    let mut hole_pairs: Vec<(&str, &str, i64)> = Vec::new();
+    for v in &rep_fail.violations {
+        match &v.kind {
+            ViolationKind::Clearance {
+                item_a,
+                item_b,
+                required_nm,
+                ..
+            } => clr_pairs.push((item_a.as_str(), item_b.as_str(), *required_nm)),
+            ViolationKind::HoleClearance {
+                item_a,
+                item_b,
+                required_nm,
+                ..
+            } => hole_pairs.push((item_a.as_str(), item_b.as_str(), *required_nm)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        clr_pairs,
+        vec![
+            ("track#0(N2)", "pad(BIG_FID)", 600_000),
+            ("track#2(N2)", "pad(BIG_NPTH)", 600_000),
+            ("zone#0[0](N2)", "pad(BIG_FID)", 600_000),
+        ]
+    );
+    assert_eq!(hole_pairs, vec![("track#1(N2)", "pad(TIGHT_THT)", 250_000)]);
+    assert_eq!(rep_pass, brute_force_check_drc(&board, &sol_pass));
+    assert_eq!(rep_fail, brute_force_check_drc(&board, &sol_fail));
+}
+
+#[test]
+fn drc_validates_microvia_rules_and_adjacent_layer_span() {
+    let mut b = Board::builder("microvia_drc", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    let n1 = b.add_net("N1");
+    let mut board = b.build();
+    board.layers = vec![
+        pcb_core::Layer::new(LayerId(0), "F.Cu"),
+        pcb_core::Layer::new(LayerId(1), "In1.Cu"),
+        pcb_core::Layer::new(LayerId(2), "In2.Cu"),
+        pcb_core::Layer::new(LayerId(3), "B.Cu"),
+    ];
+    board.rules.via_diameter = Nm::from_mm(0.60);
+    board.rules.via_drill = Nm::from_mm(0.30);
+    board.rules.min_via_diameter = Some(Nm::from_mm(0.45));
+    board.rules.min_via_drill = Some(Nm::from_mm(0.30));
+    board.rules.min_via_annular_ring = Some(Nm::from_mm(0.05));
+    board.rules.min_microvia_diameter = Some(Nm::from_mm(0.20));
+    board.rules.min_microvia_drill = Some(Nm::from_mm(0.10));
+    board.rules.allow_blind_buried_vias = false;
+    board.rules.allow_microvias = true;
+
+    let mk_micro = |x: f64, diam: f64, drill: f64, s: u8, e: u8| {
+        let mut v = Via::standard(
+            n1,
+            Point::mm(x, 10.0),
+            Nm::from_mm(diam),
+            Nm::from_mm(drill),
+            LayerId(s),
+            LayerId(e),
+        );
+        v.kind = pcb_core::ViaKind::Micro;
+        v
+    };
+
+    // 1. Valid adjacent microvia passes cleanly even when allow_blind_buried_vias = false.
+    let valid_sol = RoutingSolution {
+        tracks: Vec::new(),
+        vias: vec![mk_micro(5.0, 0.25, 0.10, 0, 1)],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board, &valid_sol);
+    assert!(
+        rep.is_clean(),
+        "valid microvia should pass DRC cleanly: {:?}",
+        rep.violations
+    );
+
+    // 2. allow_microvias = false rejects microvia with ViaGeometry.
+    let mut disallowed_board = board.clone();
+    disallowed_board.rules.allow_microvias = false;
+    let rep = check_drc(&disallowed_board, &valid_sol);
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::ViaGeometry { reason, .. } if reason.contains("allow_microvias=false")
+        )),
+        "expected allow_microvias ViaGeometry error, got {:?}",
+        rep.violations
+    );
+
+    // 3. Non-adjacent microvia span (F.Cu -> In2.Cu) rejected with ViaGeometry.
+    let non_adj_sol = RoutingSolution {
+        tracks: Vec::new(),
+        vias: vec![mk_micro(5.0, 0.25, 0.10, 0, 2)],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board, &non_adj_sol);
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::ViaGeometry { reason, .. } if reason.contains("adjacent")
+        )),
+        "expected adjacent-layer ViaGeometry error, got {:?}",
+        rep.violations
+    );
+
+    // 4. Microvia below min_microvia_drill (0.08 < 0.10) rejected with ViaGeometry.
+    let small_drill_sol = RoutingSolution {
+        tracks: Vec::new(),
+        vias: vec![mk_micro(5.0, 0.25, 0.08, 0, 1)],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board, &small_drill_sol);
+    assert!(
+        rep.violations
+            .iter()
+            .any(|v| matches!(&v.kind, ViolationKind::ViaGeometry { .. })),
+        "expected small microvia drill ViaGeometry error"
+    );
+
+    // 5. Microvia below min_microvia_diameter (0.18 < 0.20) or min_via_annular_ring (0.04 < 0.05) rejected.
+    let small_diam_sol = RoutingSolution {
+        tracks: Vec::new(),
+        vias: vec![mk_micro(5.0, 0.18, 0.10, 0, 1)],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board, &small_diam_sol);
+    assert!(
+        rep.violations
+            .iter()
+            .any(|v| matches!(&v.kind, ViolationKind::ViaGeometry { .. })),
+        "expected small microvia diameter/annular ViaGeometry error"
+    );
+}
+
+#[test]
+fn drc_measures_unflashed_via_layers_from_drill_radius() {
+    let mut b = Board::builder("unflashed_via_drc", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+    let n1 = b.add_net("N1");
+    let n2 = b.add_net("N2");
+    let mut board = b.build();
+    board.layers = vec![
+        pcb_core::Layer::new(LayerId(0), "F.Cu"),
+        pcb_core::Layer::new(LayerId(1), "In1.Cu"),
+        pcb_core::Layer::new(LayerId(2), "In2.Cu"),
+        pcb_core::Layer::new(LayerId(3), "B.Cu"),
+    ];
+    board.rules.trace_width = Nm::from_mm(0.20);
+    board.rules.clearance = Nm::from_mm(0.20);
+    board.rules.min_hole_clearance = Some(Nm::from_mm(0.25));
+
+    let mut via = Via::standard(
+        n1,
+        Point::mm(10.0, 10.0),
+        Nm::from_mm(1.0), // flashed radius = 0.50mm
+        Nm::from_mm(0.3), // drill radius = 0.15mm
+        LayerId(0),
+        LayerId(3),
+    );
+    via.flashed_layers = Some(LayerSet::Some(vec![LayerId(0), LayerId(3)]));
+    via.remove_unused_layers = true;
+    via.keep_end_layers = true;
+
+    // Foreign track (w=0.20, hw=0.10) on unflashed In1.Cu at x=10.51:
+    // dist from center = 0.51 -> from drill edge = 0.51 - 0.10 - 0.15 = 0.26 >= 0.25 (CLEAN!)
+    // (Would short if flashed: 0.51 - 0.10 - 0.50 = -0.09 < 0.20!)
+    let clean_sol = RoutingSolution {
+        tracks: vec![Track {
+            net: n2,
+            layer: LayerId(1),
+            start: Point::mm(10.51, 5.0),
+            end: Point::mm(10.51, 15.0),
+            width: Nm::from_mm(0.20),
+        }],
+        vias: vec![via.clone()],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board, &clean_sol);
+    assert!(
+        rep.is_clean(),
+        "foreign track clearing unflashed via drill barrel must pass DRC: {:?}",
+        rep.violations
+    );
+
+    // Same track moved to x=10.49 -> from drill edge = 0.24 < 0.25 -> single HoleClearance (no double-report).
+    let tight_sol = RoutingSolution {
+        tracks: vec![Track {
+            net: n2,
+            layer: LayerId(1),
+            start: Point::mm(10.49, 5.0),
+            end: Point::mm(10.49, 15.0),
+            width: Nm::from_mm(0.20),
+        }],
+        vias: vec![via.clone()],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board, &tight_sol);
+    let tight_errors: Vec<_> = rep
+        .violations
+        .iter()
+        .filter(|v| v.severity == Severity::Error)
+        .collect();
+    assert_eq!(
+        tight_errors.len(),
+        1,
+        "must not double-report barrel-only error: {:?}",
+        rep.violations
+    );
+    assert!(
+        matches!(tight_errors[0].kind, ViolationKind::HoleClearance { .. }),
+        "expected HoleClearance on unflashed via barrel, got {:?}",
+        tight_errors[0]
+    );
+
+    // Same track at x=10.51 on FLASHED F.Cu -> must fail with Clearance!
+    let flashed_sol = RoutingSolution {
+        tracks: vec![Track {
+            net: n2,
+            layer: LayerId(0),
+            start: Point::mm(10.51, 5.0),
+            end: Point::mm(10.51, 15.0),
+            width: Nm::from_mm(0.20),
+        }],
+        vias: vec![via.clone()],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board, &flashed_sol);
+    assert!(
+        rep.violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::Clearance { .. })),
+        "foreign track on flashed outer layer must fail Clearance: {:?}",
+        rep.violations
+    );
+
+    // Disjoint flashed layers: THT pad flashed ONLY on In1.Cu (size 1.0, drill 0.6) next to
+    // through-via flashed ONLY on F.Cu/B.Cu (size 1.0, drill 0.3) at dx = 1.0mm:
+    // - On In1.Cu: via.drill/2 (0.15) + pad.copper/2 (0.50) = 0.65 -> sep = 0.35 >= 0.25 (clean)
+    // - On F.Cu:   via.copper/2 (0.50) + pad.drill/2 (0.30) = 0.80 -> sep = 0.20 < 0.25 (MUST catch HoleClearance!)
+    let mut board_disjoint = board.clone();
+    board_disjoint.pads.push(pcb_core::Pad {
+        id: pcb_core::PadId(1),
+        name: "THT_IN1".into(),
+        position: Point::mm(11.0, 10.0),
+        copper_offset: Point::ORIGIN,
+        shape: pcb_core::PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        rotation_mdeg: 0,
+        layers: LayerSet::Single(LayerId(1)),
+        net: Some(n2),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
+        zone_connect: None,
+        clearance: None,
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
+        remove_unused_layers: true,
+        keep_end_layers: false,
+    });
+    let disjoint_sol = RoutingSolution {
+        tracks: Vec::new(),
+        vias: vec![via.clone()],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board_disjoint, &disjoint_sol);
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            v.kind,
+            ViolationKind::HoleClearance {
+                layer: LayerId(0),
+                ..
+            }
+        )),
+        "disjoint flashed THT pad vs via must still catch via.copper vs pad.drill on L0: {:?}",
+        rep.violations
+    );
+
+    // Single-unflashed via-to-via: through-via (flashed F.Cu/B.Cu, drill 0.3) next to buried via
+    // (L1..=L2, flashed L1/L2, diam 0.6, drill 0.3) at dx = 0.65mm:
+    // Shared layers are L1/L2 where through-via is barrel-only (r=0.15) and buried is flashed (r=0.30).
+    // sep = 0.65 - 0.15 - 0.30 = 0.20 < 0.25 -> MUST emit single HoleClearance (no Clearance double-report).
+    let mut board_bb = board.clone();
+    board_bb.rules.allow_blind_buried_vias = true;
+    let buried = Via::standard(
+        n2,
+        Point::mm(10.65, 10.0),
+        Nm::from_mm(0.6),
+        Nm::from_mm(0.3),
+        LayerId(1),
+        LayerId(2),
+    );
+    let vv_sol = RoutingSolution {
+        tracks: Vec::new(),
+        vias: vec![via, buried],
+        zones: Vec::new(),
+    };
+    let rep = check_drc(&board_bb, &vv_sol);
+    let vv_errors: Vec<_> = rep
+        .violations
+        .iter()
+        .filter(|v| v.severity == Severity::Error)
+        .collect();
+    assert_eq!(
+        vv_errors.len(),
+        1,
+        "single-unflashed via-to-via must not double-report Clearance + HoleClearance: {:?}",
+        rep.violations
+    );
+    assert!(
+        matches!(vv_errors[0].kind, ViolationKind::HoleClearance { .. }),
+        "expected HoleClearance, got {:?}",
+        vv_errors[0]
+    );
+}
+
+#[test]
+fn copper_graphics_enforce_clearance_and_hole_clearance_without_edge_clearance() {
+    use pcb_core::{DesignRules, FilledZoneKind};
+
+    let mut b = Board::builder("cg-drc", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).rules(DesignRules {
+        trace_width: Nm::from_um(250),
+        clearance: Nm::from_um(200),
+        via_diameter: Nm::from_um(600),
+        via_drill: Nm::from_um(300),
+        edge_clearance: Nm::from_um(500),
+        min_hole_clearance: Some(Nm::from_um(400)),
+        ..DesignRules::default()
+    });
+    let n1 = b.add_net("SIG");
+    b.add_smd_circle_pad(
+        "U1.1",
+        Point::mm(2.0, 10.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n1),
+    );
+    // 0: Segment on F.Cu at y = 10.0, x in [6.0, 12.0], width = 0.40 mm (half = 0.20 mm)
+    b.add_copper_graphic_segment(
+        LayerId::TOP,
+        Point::mm(6.0, 10.0),
+        Point::mm(12.0, 10.0),
+        Nm::from_um(400),
+    );
+    // 1: Filled polygon on F.Cu: [16.0, 18.0] x [9.0, 11.0]
+    b.add_copper_graphic_polygon(
+        LayerId::TOP,
+        Polygon::from_rect(Rect::from_mm(16.0, 9.0, 18.0, 11.0)),
+    );
+    // 2: Fixed Copper Graphic right on the board edge (must NOT trigger BoardEdge!)
+    b.add_copper_graphic_segment(
+        LayerId::TOP,
+        Point::mm(0.0, 0.0),
+        Point::mm(5.0, 0.0),
+        Nm::from_um(200),
+    );
+    let board = b.build();
+    assert!(board.validate().is_ok());
+
+    // Empty solution: fixed Copper Graphic at the board edge must NOT emit BoardEdge.
+    let empty_rep = check_drc(&board, &RoutingSolution::default());
+    assert!(
+        empty_rep.is_clean(),
+        "fixed copper graphic on board edge must not trigger BoardEdge: {:?}",
+        empty_rep.violations
+    );
+
+    // Track violating Segment (0.20 half_cg + 0.125 half_tr + 0.20 clr = 0.525; place at y=10.45 -> actual=0.125 < 0.20)
+    // Track violating Polygon (x=18.25, half_tr=0.125 -> actual=0.125 < 0.20)
+    // Via passing copper clearance (0.30 + 0.20 = 0.50) to Polygon at x=18.51 (actual_cu=0.21 >= 0.20),
+    //   but violating HoleClearance (0.15 + 0.40 = 0.55; actual_hole = 0.51 - 0.15 = 0.36 < 0.40)!
+    // Zone violating Segment on F.Cu (gap = 0.10 < 0.20)
+    let sol = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(7.0, 10.45),
+                end: Point::mm(11.0, 10.45),
+                width: Nm::from_um(250),
+            },
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(18.25, 9.0),
+                end: Point::mm(18.25, 11.0),
+                width: Nm::from_um(250),
+            },
+        ],
+        vias: vec![Via::standard(
+            n1,
+            Point::mm(18.51, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        )],
+        zones: vec![FilledZone {
+            net: n1,
+            layer: LayerId::TOP,
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                7.0, 8.0, 11.0, 9.70,
+            )))],
+        }],
+    };
+    let rep = check_drc(&board, &sol);
+    assert_eq!(rep, brute_force_check_drc(&board, &sol));
+    let clearances: Vec<_> = rep
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::Clearance {
+                item_a,
+                item_b,
+                actual_nm,
+                required_nm,
+                ..
+            } => Some((item_a.as_str(), item_b.as_str(), *actual_nm, *required_nm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clearances,
+        vec![
+            ("track#0(N1)", "copper_graphic#0", 125_000, 200_000),
+            ("track#1(N1)", "copper_graphic#1", 125_000, 200_000),
+            ("zone#0[0](N1)", "copper_graphic#0", 100_000, 200_000),
+        ]
+    );
+    let hole_clrs: Vec<_> = rep
+        .violations
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViolationKind::HoleClearance {
+                item_a,
+                item_b,
+                actual_nm,
+                required_nm,
+                ..
+            } => Some((item_a.as_str(), item_b.as_str(), *actual_nm, *required_nm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        hole_clrs,
+        vec![("via#0(N1)", "copper_graphic#1", 360_000, 400_000)]
+    );
+}
+
+#[test]
+fn slotted_oval_drills_npth_slots_and_offset_pads_match_brute_force_oracle() {
+    use pcb_core::{DesignRules, PadShape};
+    let rules = DesignRules {
+        clearance: Nm::from_mm(0.2),
+        min_clearance: Some(Nm::from_mm(0.2)),
+        edge_clearance: Nm::from_mm(0.5),
+        min_hole_clearance: Some(Nm::from_mm(0.25)),
+        min_hole_to_hole: Some(Nm::from_mm(0.25)),
+        ..DesignRules::default()
+    };
+
+    let mut b = Board::builder(
+        "slotted_and_offset_drc",
+        Rect::from_mm(0.0, 0.0, 40.0, 20.0),
+    )
+    .rules(rules);
+    let n1 = b.add_net("N1");
+    let n2 = b.add_net("N2");
+
+    // 1. Rotated circle pad with copper_offset (+1.0, -0.5) rotated +90 deg CCW -> copper_center (10.5, 11.0).
+    b.add_pad_with_offset(
+        "OFFSET_CIRC",
+        Point::mm(10.0, 10.0),
+        Point::mm(1.0, -0.5),
+        PadShape::Circle {
+            diameter: Nm::from_mm(2.0),
+        },
+        90_000,
+        LayerSet::All,
+        Some(n1),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
+    );
+    // 2. PTH slotted oval pad at (20, 10) rotated 90 deg CCW: horizontal drill 3.0 x 1.0 mm,
+    //    flashed ONLY on F.Cu so B.Cu exposes the slotted barrel.
+    b.add_pad(
+        "SLOT_PTH",
+        Point::mm(20.0, 10.0),
+        PadShape::Oval {
+            width: Nm::from_mm(1.8),
+            height: Nm::from_mm(3.8),
+        },
+        90_000,
+        LayerSet::Single(LayerId::TOP),
+        Some(n1),
+        Some(pcb_core::DrillShape::Oval {
+            width: Nm::from_mm(1.0),
+            height: Nm::from_mm(3.0),
+        }),
+    );
+    // 3. NPTH oval slot at (30, 10), vertical 1.5 x 3.0 mm (x in [29.25, 30.75], y in [8.5, 11.5]).
+    b.add_pad(
+        "SLOT_NPTH",
+        Point::mm(30.0, 10.0),
+        PadShape::Oval {
+            width: Nm::from_mm(1.5),
+            height: Nm::from_mm(3.0),
+        },
+        0,
+        LayerSet::All,
+        None,
+        Some(pcb_core::DrillShape::Oval {
+            width: Nm::from_mm(1.5),
+            height: Nm::from_mm(3.0),
+        }),
+    );
+    // Anchor pad for N2 so N2 is connected.
+    b.add_smd_circle_pad(
+        "P2",
+        Point::mm(5.0, 5.0),
+        Nm::from_mm(1.0),
+        LayerId::TOP,
+        Some(n2),
+    );
+    let board = b.build();
+
+    let sol = RoutingSolution {
+        tracks: vec![
+            // Track#0: 0.1 mm from OFFSET_CIRC shifted copper top edge (y=12.0, track half 0.1 -> y=12.2).
+            Track {
+                start: Point::mm(9.5, 12.2),
+                end: Point::mm(11.5, 12.2),
+                width: Nm::from_mm(0.2),
+                layer: LayerId::TOP,
+                net: n2,
+            },
+            // Track#1 on B.Cu (unflashed layer of SLOT_PTH): 0.15 mm from horizontal slot end (x=21.5 -> x=21.75).
+            Track {
+                start: Point::mm(21.75, 9.0),
+                end: Point::mm(21.75, 11.0),
+                width: Nm::from_mm(0.2),
+                layer: LayerId::BOTTOM,
+                net: n2,
+            },
+            // Track#2: 0.30 mm from NPTH oval slot right edge (x=30.75 -> x=31.15; < edge_clearance 0.50 mm!).
+            Track {
+                start: Point::mm(31.15, 8.5),
+                end: Point::mm(31.15, 11.5),
+                width: Nm::from_mm(0.2),
+                layer: LayerId::TOP,
+                net: n2,
+            },
+        ],
+        vias: vec![
+            // Via#0: drill 0.4 mm (r=0.2) at (21.6, 10.0) -> overlaps SLOT_PTH horizontal slot end (x=21.5)!
+            Via::standard(
+                n1,
+                Point::mm(21.6, 10.0),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.4),
+                LayerId::TOP,
+                LayerId::BOTTOM,
+            ),
+            // Via#1: drill 0.4 mm (r=0.2) at (18.2, 10.0) -> 0.1 mm barrel sep from SLOT_PTH left end (x=18.5) -> HoleToHole!
+            Via::standard(
+                n1,
+                Point::mm(18.2, 10.0),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.4),
+                LayerId::TOP,
+                LayerId::BOTTOM,
+            ),
+        ],
+        zones: vec![],
+    };
+
+    let rep = check_drc(&board, &sol);
+    let oracle = brute_force_check_drc(&board, &sol);
+    assert_eq!(
+        rep, oracle,
+        "pcb-drc must match brute-force oracle bit-for-bit"
+    );
+
+    assert!(rep.violations.iter().any(|v| matches!(
+        &v.kind,
+        ViolationKind::Clearance { item_a, item_b, actual_nm, .. }
+        if item_a == "track#0(N2)" && item_b == "pad(OFFSET_CIRC)" && (*actual_nm - 100_000).abs() <= 1
+    )), "expected offset pad Clearance: {:?}", rep.violations);
+    assert!(rep.violations.iter().any(|v| matches!(
+        &v.kind,
+        ViolationKind::HoleClearance { item_a, item_b, actual_nm, .. }
+        if item_a == "track#1(N2)" && item_b == "pad(SLOT_PTH)" && (*actual_nm - 150_000).abs() <= 1
+    )), "expected slotted drill HoleClearance: {:?}", rep.violations);
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::BoardEdge { item, actual_nm, required_nm, .. }
+            if item == "track#2(N2)" && (*actual_nm - 300_000).abs() <= 1 && *required_nm == 500_000
+        )),
+        "expected NPTH oval slot BoardEdge violation: {:?}",
+        rep.violations
+    );
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::DrillOverlap { item_a, item_b, .. }
+            if item_a == "via#0(N1)" && item_b == "pad(SLOT_PTH)"
+        )),
+        "expected slotted drill DrillOverlap: {:?}",
+        rep.violations
+    );
+    assert!(rep.violations.iter().any(|v| matches!(
+        &v.kind,
+        ViolationKind::HoleToHole { item_a, item_b, actual_nm, .. }
+        if item_a == "via#1(N1)" && item_b == "pad(SLOT_PTH)" && (*actual_nm - 100_000).abs() <= 1
+    )), "expected slotted drill HoleToHole: {:?}", rep.violations);
 }

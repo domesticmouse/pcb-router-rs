@@ -93,6 +93,10 @@ pub struct Net {
     pub min_trace_width: Option<Nm>,
     /// Per-net **Edge-to-Edge Clearance** requirement.
     pub clearance: Option<Nm>,
+    /// Preferred **Routing Target** via outer diameter for this net.
+    pub via_diameter: Option<Nm>,
+    /// Preferred **Routing Target** via drill diameter for this net.
+    pub via_drill: Option<Nm>,
 }
 
 impl Net {
@@ -104,12 +108,14 @@ impl Net {
             trace_width: None,
             min_trace_width: None,
             clearance: None,
+            via_diameter: None,
+            via_drill: None,
         }
     }
 }
 
-/// Pad copper geometry (centered on `Pad::position`, in pad-local unrotated coordinates).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Pad copper geometry (centered on `Pad::copper_center()`, in pad-local unrotated coordinates).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PadShape {
     /// Circular pad with outer copper `diameter`.
     Circle {
@@ -139,32 +145,63 @@ pub enum PadShape {
         /// Corner fillet radius (`0 <= corner_radius <= min(width, height) / 2`).
         corner_radius: Nm,
     },
+    /// Non-empty list of valid polygons in pad-local unrotated math coordinates
+    /// (rotated by `Pad::rotation_mdeg` around `Pad::copper_center()`).
+    ///
+    /// Represents KiCad `trapezoid` pads (1 polygon), `(clearance convexhull)` custom pads
+    /// (1 convex-hull polygon), and `(clearance outline)` custom pads (anchor + primitive
+    /// polygon list).
+    Polygons(Vec<Polygon>),
 }
 
 impl PadShape {
     /// Unrotated bounding rectangle centered on `pos`.
     pub fn bbox(&self, pos: Point) -> Rect {
-        match *self {
-            Self::Circle { diameter } => Rect::from_center_size(pos, diameter, diameter),
+        match self {
+            Self::Circle { diameter } => Rect::from_center_size(pos, *diameter, *diameter),
             Self::Rect { width, height }
             | Self::Oval { width, height }
-            | Self::RoundRect { width, height, .. } => Rect::from_center_size(pos, width, height),
+            | Self::RoundRect { width, height, .. } => Rect::from_center_size(pos, *width, *height),
+            Self::Polygons(polys) => {
+                let mut min_x = i64::MAX;
+                let mut min_y = i64::MAX;
+                let mut max_x = i64::MIN;
+                let mut max_y = i64::MIN;
+                for poly in polys {
+                    for v in &poly.vertices {
+                        min_x = min_x.min(v.x.0);
+                        min_y = min_y.min(v.y.0);
+                        max_x = max_x.max(v.x.0);
+                        max_y = max_y.max(v.y.0);
+                    }
+                }
+                if min_x > max_x {
+                    return Rect::from_center_size(pos, Nm::ZERO, Nm::ZERO);
+                }
+                Rect::new(
+                    Point::nm(pos.x.0 + min_x, pos.y.0 + min_y),
+                    Point::nm(pos.x.0 + max_x, pos.y.0 + max_y),
+                )
+            }
         }
     }
 
-    /// Rotated axis-aligned bounding rectangle centered on `pos` for CCW `rotation_mdeg`.
+    /// Rotated axis-aligned bounding rectangle around `pos` for CCW `rotation_mdeg`.
     pub fn rotated_bbox(&self, pos: Point, rotation_mdeg: i32) -> Rect {
         let norm = rotation_mdeg.rem_euclid(360_000);
-        if norm == 0 || norm == 180_000 {
+        if norm == 0 {
             return self.bbox(pos);
         }
-        match *self {
-            Self::Circle { diameter } => Rect::from_center_size(pos, diameter, diameter),
+        match self {
+            Self::Circle { diameter } => Rect::from_center_size(pos, *diameter, *diameter),
             Self::Rect { width, height }
             | Self::Oval { width, height }
             | Self::RoundRect { width, height, .. } => {
+                if norm == 180_000 {
+                    return Rect::from_center_size(pos, *width, *height);
+                }
                 if norm == 90_000 || norm == 270_000 {
-                    return Rect::from_center_size(pos, height, width);
+                    return Rect::from_center_size(pos, *height, *width);
                 }
                 let rad = (norm as f64 / 1000.0).to_radians();
                 let c = rad.cos().abs();
@@ -175,34 +212,109 @@ impl PadShape {
                 let rh = Nm((w * s + h * c).ceil() as i64);
                 Rect::from_center_size(pos, rw, rh)
             }
+            Self::Polygons(polys) => {
+                let mut min_x = i64::MAX;
+                let mut min_y = i64::MAX;
+                let mut max_x = i64::MIN;
+                let mut max_y = i64::MIN;
+                match norm {
+                    90_000 => {
+                        for poly in polys {
+                            for v in &poly.vertices {
+                                let rx = -v.y.0;
+                                let ry = v.x.0;
+                                min_x = min_x.min(rx);
+                                min_y = min_y.min(ry);
+                                max_x = max_x.max(rx);
+                                max_y = max_y.max(ry);
+                            }
+                        }
+                    }
+                    180_000 => {
+                        for poly in polys {
+                            for v in &poly.vertices {
+                                let rx = -v.x.0;
+                                let ry = -v.y.0;
+                                min_x = min_x.min(rx);
+                                min_y = min_y.min(ry);
+                                max_x = max_x.max(rx);
+                                max_y = max_y.max(ry);
+                            }
+                        }
+                    }
+                    270_000 => {
+                        for poly in polys {
+                            for v in &poly.vertices {
+                                let rx = v.y.0;
+                                let ry = -v.x.0;
+                                min_x = min_x.min(rx);
+                                min_y = min_y.min(ry);
+                                max_x = max_x.max(rx);
+                                max_y = max_y.max(ry);
+                            }
+                        }
+                    }
+                    _ => {
+                        let rad = (norm as f64) * std::f64::consts::PI / 180_000.0;
+                        let (sin, cos) = rad.sin_cos();
+                        for poly in polys {
+                            for v in &poly.vertices {
+                                let fx = v.x.0 as f64;
+                                let fy = v.y.0 as f64;
+                                let rx = fx * cos - fy * sin;
+                                let ry = fx * sin + fy * cos;
+                                min_x = min_x.min(rx.floor() as i64);
+                                min_y = min_y.min(ry.floor() as i64);
+                                max_x = max_x.max(rx.ceil() as i64);
+                                max_y = max_y.max(ry.ceil() as i64);
+                            }
+                        }
+                    }
+                }
+                if min_x > max_x {
+                    return Rect::from_center_size(pos, Nm::ZERO, Nm::ZERO);
+                }
+                Rect::new(
+                    Point::nm(pos.x.0 + min_x, pos.y.0 + min_y),
+                    Point::nm(pos.x.0 + max_x, pos.y.0 + max_y),
+                )
+            }
         }
     }
 
     /// Largest unrotated copper dimension (`diameter` for circles, `max(width, height)` otherwise).
     #[inline]
     pub fn max_extent(&self) -> Nm {
-        match *self {
-            Self::Circle { diameter } => diameter,
+        match self {
+            Self::Circle { diameter } => *diameter,
             Self::Rect { width, height }
             | Self::Oval { width, height }
-            | Self::RoundRect { width, height, .. } => width.max(height),
+            | Self::RoundRect { width, height, .. } => (*width).max(*height),
+            Self::Polygons(_) => {
+                let bb = self.bbox(Point::ORIGIN);
+                bb.width().max(bb.height())
+            }
         }
     }
 
     /// Smallest unrotated copper dimension (`diameter` for circles, `min(width, height)` otherwise).
     #[inline]
     pub fn min_extent(&self) -> Nm {
-        match *self {
-            Self::Circle { diameter } => diameter,
+        match self {
+            Self::Circle { diameter } => *diameter,
             Self::Rect { width, height }
             | Self::Oval { width, height }
-            | Self::RoundRect { width, height, .. } => width.min(height),
+            | Self::RoundRect { width, height, .. } => (*width).min(*height),
+            Self::Polygons(_) => {
+                let bb = self.bbox(Point::ORIGIN);
+                bb.width().min(bb.height())
+            }
         }
     }
 
-    /// Approximate outer radius (used for fast bounding checks).
+    /// Approximate outer radius around the pad-local origin (used for fast bounding checks).
     pub fn bounding_radius_nm(&self) -> f64 {
-        match *self {
+        match self {
             Self::Circle { diameter } => diameter.half_f64(),
             Self::Rect { width, height }
             | Self::Oval { width, height }
@@ -211,6 +323,202 @@ impl PadShape {
                 let hh = height.half_f64();
                 (hw * hw + hh * hh).sqrt()
             }
+            Self::Polygons(polys) => {
+                let mut max_r2 = 0.0_f64;
+                for poly in polys {
+                    for v in &poly.vertices {
+                        let fx = v.x.0 as f64;
+                        let fy = v.y.0 as f64;
+                        max_r2 = max_r2.max(fx * fx + fy * fy);
+                    }
+                }
+                max_r2.sqrt()
+            }
+        }
+    }
+}
+
+/// Structured KiCad footprint/pad identity attached to a [`Pad`] when imported from a
+/// component footprint (`None` on synthetic pads without footprint structure).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadIdentity {
+    /// Footprint reference designator (e.g., `"U1"`, `"R3"`).
+    pub refdes: String,
+    /// Pad number/pin identifier within the footprint (e.g., `"1"`, `"EP"`, `"0"`).
+    pub number: String,
+    /// `true` when the parent footprint is marked `dnp` or `board_only` in KiCad `(attr ...)`.
+    pub dnp_or_board_only: bool,
+}
+
+/// Explicit KiCad pad fabrication property (`(property pad_prop_*)`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PadProperty {
+    /// Standard pad with no special fabrication property.
+    #[default]
+    None,
+    /// Explicit **Exposed Thermal Pad** / heatsink pad (`pad_prop_heatsink`).
+    Heatsink,
+    /// Ball-grid array pad (`pad_prop_bga`).
+    Bga,
+    /// Test-point pad (`pad_prop_testpoint`).
+    TestPoint,
+    /// Global or local fiducial pad (`pad_prop_fiducial_glob` / `pad_prop_fiducial_loc`).
+    Fiducial,
+    /// Castellated edge pad (`pad_prop_castellated`).
+    Castellated,
+    /// Mechanical pad (`pad_prop_mechanical`).
+    Mechanical,
+    /// Press-fit connector pad (`pad_prop_pressfit`).
+    Pressfit,
+}
+
+/// Outer-side solder-mask aperture flags for a [`Pad`] (`F.Mask` / `B.Mask` / `*.Mask`).
+///
+/// Defaults to `{ front: true, back: true }` and is gated by outer copper layer presence
+/// so synthetic SMD pads work out of the box without explicit mask configuration.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PadMaskSides {
+    /// `true` when the pad opens the front solder mask (`F.Mask`, `*.Mask`, or `F&B.Mask`).
+    pub front: bool,
+    /// `true` when the pad opens the back solder mask (`B.Mask`, `*.Mask`, or `F&B.Mask`).
+    pub back: bool,
+}
+
+impl Default for PadMaskSides {
+    fn default() -> Self {
+        Self {
+            front: true,
+            back: true,
+        }
+    }
+}
+
+/// Granular board policy governing via-in-pad placement on same-net **Surface-Mount Pads (SMD)**.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ViaInPadPolicy {
+    /// Disallow vias inside all same-net **Surface-Mount Pads (SMD)**, including **Exposed Thermal Pads**.
+    Disallow,
+    /// Permit vias inside **Exposed Thermal Pads** only; disallow in regular SMD pads (default).
+    #[default]
+    ThermalPadsOnly,
+    /// Permit vias inside **Exposed Thermal Pads**, and inside regular SMD pads only when the via
+    /// is IPC-4761 Type VII filled and capped (`filled && capped`).
+    AllowFilledAndCapped,
+    /// Permit vias inside all same-net SMD pads (`0` errors; `pcb-drc` emits `VP-001`
+    /// `SolderWickingRisk` warnings for unprotected vias in regular SMD pads).
+    AllowAll,
+}
+
+/// IPC-4761 / KiCad 10 via solder-mask tenting, filling, and capping protection properties.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ViaProtection {
+    /// `true` when the front solder mask tents (covers) the via annular ring and barrel.
+    pub tented_front: bool,
+    /// `true` when the back solder mask tents (covers) the via annular ring and barrel.
+    pub tented_back: bool,
+    /// `true` when the via barrel is resin/epoxy/copper filled (`(filling yes)`).
+    pub filled: bool,
+    /// `true` when the filled via is plated/capped flat (`(capping yes)`).
+    pub capped: bool,
+}
+
+impl ViaProtection {
+    /// Returns `true` when the via is IPC-4761 Type VII filled and capped (`filled && capped`).
+    #[inline]
+    pub const fn is_filled_and_capped(self) -> bool {
+        self.filled && self.capped
+    }
+}
+
+impl Default for ViaProtection {
+    fn default() -> Self {
+        // KiCad default when `(tenting ...)` / `(filling ...)` / `(capping ...)` are omitted.
+        Self {
+            tented_front: true,
+            tented_back: true,
+            filled: false,
+            capped: false,
+        }
+    }
+}
+
+/// Drill hole geometry of a **Through-Hole Pad (THT)** or **Non-Plated Through-Hole (NPTH)**,
+/// centered on `Pad::position` in pad-local unrotated coordinates.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DrillShape {
+    /// Circular drilled hole with diameter `Nm`.
+    Circle(Nm),
+    /// Slotted / oblong drilled hole inscribed in `width x height`, rotated by
+    /// `Pad::rotation_mdeg`.
+    Oval {
+        /// Overall slot width along the pad-local X axis.
+        width: Nm,
+        /// Overall slot height along the pad-local Y axis.
+        height: Nm,
+    },
+}
+
+impl DrillShape {
+    /// Returns `true` when every dimension of this drill shape is strictly positive.
+    #[inline]
+    pub const fn is_positive(self) -> bool {
+        match self {
+            Self::Circle(d) => d.0 > 0,
+            Self::Oval { width, height } => width.0 > 0 && height.0 > 0,
+        }
+    }
+
+    /// Returns `true` when this drill is a slotted oval (`DrillShape::Oval`).
+    #[inline]
+    pub const fn is_oval(self) -> bool {
+        matches!(self, Self::Oval { .. })
+    }
+
+    /// Largest unrotated drill dimension (`d` for circles, `max(width, height)` for oval slots).
+    #[inline]
+    pub fn max_extent(self) -> Nm {
+        match self {
+            Self::Circle(d) => d,
+            Self::Oval { width, height } => width.max(height),
+        }
+    }
+
+    /// Smallest unrotated drill dimension (`d` for circles, `min(width, height)` for oval slots).
+    #[inline]
+    pub fn min_extent(self) -> Nm {
+        match self {
+            Self::Circle(d) => d,
+            Self::Oval { width, height } => width.min(height),
+        }
+    }
+
+    /// Outer bounding radius around `Pad::position` in nanometers.
+    #[inline]
+    pub fn bounding_radius_nm(self) -> f64 {
+        self.max_extent().abs().half_f64()
+    }
+
+    /// Convert to the geometrically equivalent [`PadShape`] (`Circle` or `Oval`).
+    #[inline]
+    pub const fn as_pad_shape(self) -> PadShape {
+        match self {
+            Self::Circle(diameter) => PadShape::Circle { diameter },
+            Self::Oval { width, height } => PadShape::Oval { width, height },
+        }
+    }
+
+    /// Rotated axis-aligned bounding rectangle centered on `pos` for CCW `rotation_mdeg`.
+    #[inline]
+    pub fn rotated_bbox(self, pos: Point, rotation_mdeg: i32) -> Rect {
+        self.as_pad_shape().rotated_bbox(pos, rotation_mdeg)
+    }
+}
+
+impl std::fmt::Display for DrillShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Circle(d) => write!(f, "{d}"),
+            Self::Oval { width, height } => write!(f, "oval({width} x {height})"),
         }
     }
 }
@@ -222,9 +530,18 @@ pub struct Pad {
     pub id: PadId,
     /// Human-readable pad reference (e.g., `"U1.1"`).
     pub name: String,
-    /// Center position of the pad in board coordinates.
+    /// Optional structured footprint/pad identity (`Some` on KiCad-imported pads; `None` on synthetic pads).
+    pub identity: Option<PadIdentity>,
+    /// Explicit KiCad pad fabrication property (defaults to [`PadProperty::None`]).
+    pub property: PadProperty,
+    /// Outer-side solder-mask aperture flags (defaults to `{ front: true, back: true }`).
+    pub mask_layers: PadMaskSides,
+    /// Drill/anchor center position of the pad in board coordinates.
     pub position: Point,
-    /// Unrotated pad copper geometry.
+    /// Pad-local copper offset `(ox, oy)` in mathematical (+Y up) coordinates relative to
+    /// `position` (rotated by `rotation_mdeg` even for [`PadShape::Circle`]).
+    pub copper_offset: Point,
+    /// Unrotated pad copper geometry (centered on [`Pad::copper_center`]).
     pub shape: PadShape,
     /// Pad orientation in millidegrees CCW in mathematical (+Y up) coordinates,
     /// normalized to `[0, 360_000)`.
@@ -233,11 +550,41 @@ pub struct Pad {
     pub layers: LayerSet,
     /// Assigned electrical net (`None` for unconnected pads and **Non-Plated Through-Holes (NPTH)**).
     pub net: Option<NetId>,
-    /// Optional drill hole diameter (`Some` for THT/NPTH pads, `None` for SMD pads).
-    pub drill: Option<Nm>,
+    /// Optional drill hole geometry (`Some` for THT/NPTH pads, `None` for SMD pads).
+    pub drill: Option<DrillShape>,
     /// Optional per-pad **Zone Outline** connection override (flattened from pad/footprint
     /// `(zone_connect ...)` in KiCad; `None` inherits the zone's `pad_connection`).
     pub zone_connect: Option<PadConnection>,
+    /// Optional local **Edge-to-Edge Clearance** override (flattened from positive pad/footprint
+    /// `(clearance ...)` in KiCad; `None` inherits netclass and zone clearance rules).
+    pub clearance: Option<Nm>,
+    /// Preserved KiCad `(remove_unused_layers yes|no)` padstack flag for surgical round-trip export.
+    pub remove_unused_layers: bool,
+    /// Preserved KiCad `(keep_end_layers yes|no)` padstack flag for surgical round-trip export.
+    pub keep_end_layers: bool,
+}
+
+#[inline]
+fn rotate_local_vec(v: Point, rotation_mdeg: i32) -> Point {
+    let ox = v.x.0;
+    let oy = v.y.0;
+    let (rx, ry) = match rotation_mdeg.rem_euclid(360_000) {
+        0 => (ox, oy),
+        90_000 => (-oy, ox),
+        180_000 => (-ox, -oy),
+        270_000 => (oy, -ox),
+        rem => {
+            let rad = (rem as f64) * std::f64::consts::PI / 180_000.0;
+            let (sin, cos) = rad.sin_cos();
+            let fx = ox as f64;
+            let fy = oy as f64;
+            (
+                (fx * cos - fy * sin).round() as i64,
+                (fx * sin + fy * cos).round() as i64,
+            )
+        }
+    };
+    Point::nm(rx, ry)
 }
 
 impl Pad {
@@ -245,6 +592,114 @@ impl Pad {
     #[inline]
     pub fn is_smd(&self) -> bool {
         self.drill.is_none()
+    }
+
+    /// Returns `true` when this pad has a drill barrel and its copper shape does not extend
+    /// beyond that barrel (`copper_offset == Point::ORIGIN` and shape dimensions `<=` drill).
+    #[inline]
+    pub fn copper_enclosed_by_drill(&self) -> bool {
+        self.copper_offset == Point::ORIGIN
+            && match (self.drill, &self.shape) {
+                (Some(DrillShape::Circle(d)), PadShape::Circle { diameter }) => *diameter <= d,
+                (
+                    Some(DrillShape::Oval {
+                        width: dw,
+                        height: dh,
+                    }),
+                    PadShape::Oval {
+                        width: sw,
+                        height: sh,
+                    },
+                ) => *sw <= dw && *sh <= dh,
+                _ => false,
+            }
+    }
+
+    /// Returns `true` when this pad represents a **Non-Plated Through-Hole (NPTH)**
+    /// (unconnected, zero copper offset, and pad shape enclosed by the drill barrel).
+    #[inline]
+    pub fn is_npth(&self) -> bool {
+        self.net.is_none() && self.copper_enclosed_by_drill()
+    }
+
+    /// Returns `true` when this pad is a **Non-Plated Through-Hole (NPTH)** oval slot
+    /// (`(pad ... np_thru_hole oval (drill oval a b))`), which KiCad enforces against
+    /// `edge_clearance` as part of the board boundary.
+    #[inline]
+    pub fn is_npth_oval_slot(&self) -> bool {
+        self.is_npth() && matches!(self.drill, Some(DrillShape::Oval { .. }))
+    }
+
+    /// World-space center of this pad's copper geometry: `position + rot(rotation_mdeg) * copper_offset`.
+    ///
+    /// Applies `rotation_mdeg` to `copper_offset` even for [`PadShape::Circle`].
+    #[inline]
+    pub fn copper_center(&self) -> Point {
+        if self.copper_offset == Point::ORIGIN {
+            return self.position;
+        }
+        let rotated = rotate_local_vec(self.copper_offset, self.rotation_mdeg);
+        Point::nm(
+            self.position.x.0 + rotated.x.0,
+            self.position.y.0 + rotated.y.0,
+        )
+    }
+
+    /// Transform a pad-local unrotated point (relative to [`Pad::copper_center`]) into world
+    /// board coordinates by applying `self.rotation_mdeg` CCW and translating by
+    /// `self.copper_center()`.
+    #[inline]
+    pub fn transform_local_point(&self, local: Point) -> Point {
+        let center = self.copper_center();
+        let rotated = rotate_local_vec(local, self.rotation_mdeg);
+        Point::nm(center.x.0 + rotated.x.0, center.y.0 + rotated.y.0)
+    }
+
+    /// Transform [`PadShape::Polygons`] into world board coordinates, returning `None` for
+    /// non-polygonal pad shapes.
+    pub fn world_polygons(&self) -> Option<Vec<Polygon>> {
+        let PadShape::Polygons(polys) = &self.shape else {
+            return None;
+        };
+        let center = self.copper_center();
+        let norm = self.rotation_mdeg.rem_euclid(360_000);
+        let trig = match norm {
+            0 | 90_000 | 180_000 | 270_000 => None,
+            rem => {
+                let rad = (rem as f64) * std::f64::consts::PI / 180_000.0;
+                Some(rad.sin_cos())
+            }
+        };
+        Some(
+            polys
+                .iter()
+                .map(|poly| {
+                    let vertices = poly
+                        .vertices
+                        .iter()
+                        .map(|&v| {
+                            let (rx, ry) = match (norm, trig) {
+                                (0, _) => (v.x.0, v.y.0),
+                                (90_000, _) => (-v.y.0, v.x.0),
+                                (180_000, _) => (-v.x.0, -v.y.0),
+                                (270_000, _) => (v.y.0, -v.x.0),
+                                (_, Some((sin, cos))) => {
+                                    let fx = v.x.0 as f64;
+                                    let fy = v.y.0 as f64;
+                                    (
+                                        (fx * cos - fy * sin).round() as i64,
+                                        (fx * sin + fy * cos).round() as i64,
+                                    )
+                                }
+                                (_, None) => unreachable!(),
+                            };
+                            Point::nm(center.x.0 + rx, center.y.0 + ry)
+                        })
+                        .collect();
+                    Polygon::new(vertices)
+                })
+                .collect(),
+        )
     }
 
     /// Pad orientation in degrees CCW (math +Y up).
@@ -259,10 +714,35 @@ impl Pad {
         self.rotation_deg().to_radians()
     }
 
-    /// Axis-aligned bounding rectangle accounting for pad rotation.
+    /// Axis-aligned bounding rectangle of the pad's copper geometry accounting for
+    /// `copper_offset` and `rotation_mdeg`.
     #[inline]
     pub fn bbox(&self) -> Rect {
-        self.shape.rotated_bbox(self.position, self.rotation_mdeg)
+        self.shape
+            .rotated_bbox(self.copper_center(), self.rotation_mdeg)
+    }
+
+    /// Axis-aligned bounding rectangle of the pad's drilled barrel (if any), centered on
+    /// `position` and accounting for `rotation_mdeg`.
+    #[inline]
+    pub fn drill_bbox(&self) -> Option<Rect> {
+        self.drill
+            .map(|d| d.rotated_bbox(self.position, self.rotation_mdeg))
+    }
+
+    /// Axis-aligned bounding rectangle enclosing both the pad's copper geometry and its
+    /// drilled barrel (when present).
+    #[inline]
+    pub fn total_bbox(&self) -> Rect {
+        let bb = self.bbox();
+        if let Some(dbb) = self.drill_bbox() {
+            Rect {
+                min: Point::new(bb.min.x.min(dbb.min.x), bb.min.y.min(dbb.min.y)),
+                max: Point::new(bb.max.x.max(dbb.max.x), bb.max.y.max(dbb.max.y)),
+            }
+        } else {
+            bb
+        }
     }
 }
 
@@ -311,6 +791,68 @@ pub struct Keepout {
     pub layers: LayerSet,
     /// Independent per-feature restriction flags (tracks/teardrops, vias, copper pours).
     pub restrictions: KeepoutRestrictions,
+}
+
+/// Geometric shape of a netless **Copper Graphic** primitive on a copper layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopperGraphicShape {
+    /// Stroked copper line segment (from open `gr_line`/`fp_line`, tessellated arcs/curves,
+    /// or perimeter edges of unfilled closed primitives).
+    Segment {
+        /// Segment start point in board coordinates.
+        start: Point,
+        /// Segment end point in board coordinates.
+        end: Point,
+        /// Stroke width (`>= 0 nm`; `0 nm` represents a hairline copper stroke).
+        width: Nm,
+    },
+    /// Solid filled copper polygon (from filled `rect`/`circle`/`poly`, inflated outward
+    /// by `stroke.width / 2` when `stroke.width > 0`).
+    Polygon(Polygon),
+}
+
+/// Fixed, netless **Copper Graphic** primitive placed on a single copper layer.
+///
+/// Acts as a foreign copper obstacle for **Edge-to-Edge Clearance**,
+/// **Hole-to-Copper Clearance**, and **Anti-Pads**, distinct from a [`Keepout`]
+/// or **Filled Copper Zone** (ADR 0020).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopperGraphic {
+    /// Copper layer on which this **Copper Graphic** resides.
+    pub layer: LayerId,
+    /// Geometric primitive (`Segment` or `Polygon`).
+    pub shape: CopperGraphicShape,
+}
+
+impl CopperGraphic {
+    /// Construct a stroked line-segment **Copper Graphic** on `layer`.
+    #[inline]
+    pub const fn segment(layer: LayerId, start: Point, end: Point, width: Nm) -> Self {
+        Self {
+            layer,
+            shape: CopperGraphicShape::Segment { start, end, width },
+        }
+    }
+
+    /// Construct a solid filled polygon **Copper Graphic** on `layer`.
+    #[inline]
+    pub const fn polygon(layer: LayerId, polygon: Polygon) -> Self {
+        Self {
+            layer,
+            shape: CopperGraphicShape::Polygon(polygon),
+        }
+    }
+
+    /// Raw (uninflated) copper axis-aligned bounding box of this **Copper Graphic**.
+    pub fn bbox(&self) -> Option<Rect> {
+        match &self.shape {
+            CopperGraphicShape::Segment { start, end, width } => {
+                let half_w = Nm(width.0.max(0)).half_ceil();
+                Some(Rect::new(*start, *end).expand_saturating(half_w))
+            }
+            CopperGraphicShape::Polygon(poly) => poly.bbox(),
+        }
+    }
 }
 
 /// How same-net pads connect to a poured **Filled Copper Zone**.
@@ -364,6 +906,9 @@ pub struct ZoneOutline {
     pub thermal_bridge_width: Nm,
     /// Policy for removing or retaining isolated **Dead Copper** islands.
     pub island_removal: IslandRemoval,
+    /// Optional per-zone minimum number of resolved **Thermal Relief** spokes
+    /// (`None` inherits [`DesignRules::min_resolved_spokes`]; `Some(0)` disables the check).
+    pub min_resolved_spokes: Option<u8>,
 }
 
 impl ZoneOutline {
@@ -378,7 +923,8 @@ impl ZoneOutline {
 
     /// Construct a **Zone Outline** with KiCad-defaulted pour rules (`priority = 0`,
     /// [`PadConnection::Thermal`], `min_thickness = 0.25 mm`, `thermal_gap = 0.5 mm`,
-    /// `thermal_bridge_width = 0.5 mm`, [`IslandRemoval::Always`]).
+    /// `thermal_bridge_width = 0.5 mm`, [`IslandRemoval::Always`],
+    /// `min_resolved_spokes = None`).
     pub fn new(net: NetId, layer: LayerId, outline: Polygon, clearance: Nm) -> Self {
         Self {
             net,
@@ -391,6 +937,43 @@ impl ZoneOutline {
             thermal_gap: Self::DEFAULT_THERMAL_GAP,
             thermal_bridge_width: Self::DEFAULT_THERMAL_BRIDGE_WIDTH,
             island_removal: IslandRemoval::default(),
+            min_resolved_spokes: None,
+        }
+    }
+
+    /// Effective minimum number of resolved **Thermal Relief** spokes required for this zone
+    /// (`self.min_resolved_spokes.or(rules.min_resolved_spokes).unwrap_or(0)`).
+    #[inline]
+    pub const fn effective_min_resolved_spokes(&self, rules: &DesignRules) -> u8 {
+        match self.min_resolved_spokes {
+            Some(v) => v,
+            None => match rules.min_resolved_spokes {
+                Some(v) => v,
+                None => 0,
+            },
+        }
+    }
+
+    /// Resolve a pad's effective connection mode against this zone's default `pad_connection`
+    /// (flattening [`PadConnection::ThruHoleOnly`] into [`PadConnection::Thermal`] for drilled
+    /// pads and [`PadConnection::Solid`] for SMD pads).
+    #[inline]
+    pub const fn effective_pad_connection(&self, pad: &Pad) -> PadConnection {
+        let mode = match pad.zone_connect {
+            Some(m) => m,
+            None => self.pad_connection,
+        };
+        match mode {
+            PadConnection::Thermal => PadConnection::Thermal,
+            PadConnection::Solid => PadConnection::Solid,
+            PadConnection::ThruHoleOnly => {
+                if pad.drill.is_some() {
+                    PadConnection::Thermal
+                } else {
+                    PadConnection::Solid
+                }
+            }
+            PadConnection::None => PadConnection::None,
         }
     }
 }
@@ -425,13 +1008,33 @@ pub struct DesignRules {
     /// Hard **DRC Floor** minimum via annular ring (`None` falls back to
     /// `(via_diameter - via_drill) / 2`).
     pub min_via_annular_ring: Option<Nm>,
-    /// When `false` (default), vias may not overlap same-net SMD pad copper
-    /// (enforces dog-bone fanout instead of via-in-pad).
-    pub allow_via_in_pad: bool,
+    /// Hard **DRC Floor** minimum **Hole-to-Copper Clearance** from drilled barrels
+    /// to foreign copper (`None` falls back to `0 nm`).
+    pub min_hole_clearance: Option<Nm>,
+    /// Hard **DRC Floor** minimum **Hole-to-Hole Clearance** between overlapping-span
+    /// drilled barrels (`None` falls back to `0 nm`).
+    pub min_hole_to_hole: Option<Nm>,
+    /// Granular policy governing vias overlapping same-net **Surface-Mount Pads (SMD)**
+    /// (defaults to [`ViaInPadPolicy::ThermalPadsOnly`]).
+    pub via_in_pad: ViaInPadPolicy,
+    /// Board-wide default via tenting/filling/capping protection (`VP-001`),
+    /// inherited by any [`crate::Via`] with `protection: None`.
+    pub via_protection: ViaProtection,
     /// When `false` (default), every via must be a **Through-Via** spanning from
     /// the outermost top copper layer to the outermost bottom copper layer;
     /// **Blind/Buried Vias** are disallowed.
     pub allow_blind_buried_vias: bool,
+    /// When `false` (default), **Microvias** (`ViaKind::Micro`) are disallowed by DRC.
+    pub allow_microvias: bool,
+    /// Hard **DRC Floor** minimum **Microvia** outer diameter (`None` falls back to
+    /// [`Self::effective_min_via_diameter`]).
+    pub min_microvia_diameter: Option<Nm>,
+    /// Hard **DRC Floor** minimum **Microvia** drill diameter (`None` falls back to
+    /// [`Self::effective_min_via_drill`]).
+    pub min_microvia_drill: Option<Nm>,
+    /// Optional board-wide minimum number of resolved **Thermal Relief** spokes per pad
+    /// (`None` or `Some(0)` disables starved-thermal checking; KiCad `.kicad_pro` typically loads `Some(2)`).
+    pub min_resolved_spokes: Option<u8>,
 }
 
 impl DesignRules {
@@ -484,6 +1087,46 @@ impl DesignRules {
             }
         }
     }
+
+    /// Effective **DRC Floor** minimum **Hole-to-Copper Clearance**
+    /// (`min_hole_clearance.unwrap_or(Nm::ZERO)`).
+    #[inline]
+    pub const fn effective_min_hole_clearance(&self) -> Nm {
+        match self.min_hole_clearance {
+            Some(v) => v,
+            None => Nm::ZERO,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum **Hole-to-Hole Clearance**
+    /// (`min_hole_to_hole.unwrap_or(Nm::ZERO)`).
+    #[inline]
+    pub const fn effective_min_hole_to_hole(&self) -> Nm {
+        match self.min_hole_to_hole {
+            Some(v) => v,
+            None => Nm::ZERO,
+        }
+    }
+
+    /// Effective **DRC Floor** minimum **Microvia** outer diameter
+    /// (`min_microvia_diameter.unwrap_or_else(|| self.effective_min_via_diameter())`).
+    #[inline]
+    pub const fn effective_min_microvia_diameter(&self) -> Nm {
+        match self.min_microvia_diameter {
+            Some(v) => v,
+            None => self.effective_min_via_diameter(),
+        }
+    }
+
+    /// Effective **DRC Floor** minimum **Microvia** drill diameter
+    /// (`min_microvia_drill.unwrap_or_else(|| self.effective_min_via_drill())`).
+    #[inline]
+    pub const fn effective_min_microvia_drill(&self) -> Nm {
+        match self.min_microvia_drill {
+            Some(v) => v,
+            None => self.effective_min_via_drill(),
+        }
+    }
 }
 
 impl Default for DesignRules {
@@ -499,8 +1142,15 @@ impl Default for DesignRules {
             min_via_diameter: None,
             min_via_drill: None,
             min_via_annular_ring: None,
-            allow_via_in_pad: false,
+            min_hole_clearance: None,
+            min_hole_to_hole: None,
+            via_in_pad: ViaInPadPolicy::default(),
+            via_protection: ViaProtection::default(),
             allow_blind_buried_vias: false,
+            allow_microvias: false,
+            min_microvia_diameter: None,
+            min_microvia_drill: None,
+            min_resolved_spokes: None,
         }
     }
 }

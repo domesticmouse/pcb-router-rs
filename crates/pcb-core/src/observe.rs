@@ -249,6 +249,11 @@ mod tests {
             drill: Nm::from_um(300),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: crate::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let zone = FilledZone {
             net: NetId(1),
@@ -398,6 +403,11 @@ mod tests {
             drill: Nm(300_000),
             start_layer: LayerId(0),
             end_layer: LayerId(3),
+            protection: None,
+            kind: crate::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let expected_via: ViaMultiKey = (4, 100, 200, 600_000, 300_000, 0, 3);
         assert_eq!(via_multi_key(&via), expected_via);

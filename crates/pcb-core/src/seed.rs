@@ -11,7 +11,8 @@ use crate::connectivity::{
     via_touches_via,
 };
 use crate::distance::{
-    pad_to_polygon_distance_nm, point_to_filled_polygon_distance_nm, segment_to_pad_distance_nm,
+    pad_drill_to_filled_polygon_distance_nm, pad_to_polygon_distance_nm,
+    point_to_filled_polygon_distance_nm, segment_to_pad_distance_nm,
     segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
 };
 use crate::geom::Rect;
@@ -43,7 +44,8 @@ pub fn resolve_via_span_indices(board: &Board, via: &Via) -> Result<(u8, u8), Ro
 
 /// Returns `true` if `pad` achieves **Electrical Contact** (`<= CONTACT_EPS_NM`) with `fp`.
 pub fn pad_contacts_filled_polygon(pad: &Pad, fp: &FilledPolygon) -> bool {
-    if let Some(hole) = fp.holes.iter().find(|h| h.contains_point(pad.position)) {
+    let center = pad.copper_center();
+    if let Some(hole) = fp.holes.iter().find(|h| h.contains_point(center)) {
         // Center is inside an interior hole: contact if pad copper reaches the hole perimeter.
         let best = hole
             .edges()
@@ -269,12 +271,11 @@ pub fn build_net_components(
                     .polygons
                     .iter()
                     .any(|fp| pad_contacts_filled_polygon(pad, fp))
-            } else if let Some(drill) = pad.drill {
-                let threshold = drill.half_f64() + CONTACT_EPS_NM;
-                trunk
-                    .polygons
-                    .iter()
-                    .any(|fp| point_to_filled_polygon_distance_nm(pad.position, fp) <= threshold)
+            } else if pad.drill.is_some() {
+                trunk.polygons.iter().any(|fp| {
+                    pad_drill_to_filled_polygon_distance_nm(pad, fp)
+                        .is_some_and(|d| d <= CONTACT_EPS_NM)
+                })
             } else {
                 false
             };
@@ -293,13 +294,13 @@ pub fn build_net_components(
             }
         }
         for &(v, v_node) in &all_vias {
-            if v.spans_layer(trunk.layer)
-                && trunk
-                    .polygons
-                    .iter()
-                    .any(|fp| via_contacts_filled_polygon(v, fp))
-            {
-                uf.union(v_node, tn);
+            if v.spans_layer(trunk.layer) {
+                let via_r = v.copper_diameter_on(trunk.layer).half_f64();
+                if trunk.polygons.iter().any(|fp| {
+                    point_to_filled_polygon_distance_nm(v.position, fp) - via_r <= CONTACT_EPS_NM
+                }) {
+                    uf.union(v_node, tn);
+                }
             }
         }
     }
@@ -466,13 +467,20 @@ mod tests {
         Pad {
             id: PadId(0),
             name: String::from("P"),
+            identity: None,
+            property: crate::board::PadProperty::None,
+            mask_layers: crate::board::PadMaskSides::default(),
             position: pos,
+            copper_offset: Point::ORIGIN,
             shape: PadShape::Circle { diameter: diam },
             rotation_mdeg: 0,
             layers: LayerSet::Single(layer),
             net: Some(net),
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }
     }
 
@@ -480,13 +488,20 @@ mod tests {
         Pad {
             id: PadId(0),
             name: String::from("T"),
+            identity: None,
+            property: crate::board::PadProperty::None,
+            mask_layers: crate::board::PadMaskSides::default(),
             position: pos,
+            copper_offset: Point::ORIGIN,
             shape: PadShape::Circle { diameter: diam },
             rotation_mdeg: 0,
             layers: LayerSet::All,
             net: Some(net),
-            drill: Some(Nm(diam.0 / 2)),
+            drill: Some(crate::board::DrillShape::Circle(Nm(diam.0 / 2))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }
     }
 
@@ -501,14 +516,7 @@ mod tests {
     }
 
     fn make_via(pos: Point, diam: Nm, drill: Nm, lo: LayerId, hi: LayerId, net: NetId) -> Via {
-        Via {
-            position: pos,
-            diameter: diam,
-            drill,
-            start_layer: lo,
-            end_layer: hi,
-            net,
-        }
+        Via::standard(net, pos, diam, drill, lo, hi)
     }
 
     #[test]
@@ -1272,7 +1280,7 @@ mod tests {
             0,
             LayerSet::Single(LayerId(0)),
             Some(gnd3c),
-            Some(Nm::from_mm(0.5)),
+            Some(crate::board::DrillShape::Circle(Nm::from_mm(0.5))),
         );
         b3c.add_pad(
             "T2",
@@ -1283,7 +1291,7 @@ mod tests {
             0,
             LayerSet::Single(LayerId(0)),
             Some(gnd3c),
-            Some(Nm::from_mm(0.5)),
+            Some(crate::board::DrillShape::Circle(Nm::from_mm(0.5))),
         );
         // One SMD pad on B.Cu -> F.Cu has 0 SMDs < B.Cu's 1 SMD -> F.Cu wins!
         b3c.add_smd_circle_pad(
@@ -1316,7 +1324,7 @@ mod tests {
         // Partial-layer THT pad: flashed on F.Cu & B.Cu only, shape diameter 1.6 mm (r=0.8 mm),
         // drill diameter 0.6 mm (r=0.3 mm).
         let mut pad_tht = make_tht_pad(Point::mm(10.0, 10.0), Nm::from_mm(1.6), net);
-        pad_tht.drill = Some(Nm::from_mm(0.6));
+        pad_tht.drill = Some(crate::board::DrillShape::Circle(Nm::from_mm(0.6)));
         pad_tht.layers = LayerSet::Some(vec![F_CU, B_CU]);
 
         let pad_remote = make_smd_pad(Point::mm(16.0, 10.0), Nm::from_mm(0.8), IN1_CU, net);

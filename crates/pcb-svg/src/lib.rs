@@ -138,7 +138,7 @@ fn write_pad_shape<F>(
 ) where
     F: Fn(Point) -> (f64, f64),
 {
-    let (cx, cy) = map_pt(pad.position);
+    let (cx, cy) = map_pt(pad.copper_center());
     let net_label = pad
         .net
         .and_then(|id| board.net(id))
@@ -155,7 +155,7 @@ fn write_pad_shape<F>(
         String::new()
     };
 
-    match pad.shape {
+    match &pad.shape {
         PadShape::Circle { diameter } => {
             let r = (diameter.as_mm() * scale) / 2.0;
             let _ = writeln!(
@@ -206,6 +206,29 @@ fn write_pad_shape<F>(
                 escape_xml(&pad.name),
                 escape_xml(net_label)
             );
+        }
+        PadShape::Polygons(_) => {
+            if let Some(world_polys) = pad.world_polygons() {
+                for poly in &world_polys {
+                    if poly.vertices.len() < 3 {
+                        continue;
+                    }
+                    let mut pts = String::new();
+                    for (i, &v) in poly.vertices.iter().enumerate() {
+                        if i > 0 {
+                            pts.push(' ');
+                        }
+                        let (vx, vy) = map_pt(v);
+                        let _ = write!(pts, "{vx:.2},{vy:.2}");
+                    }
+                    let _ = writeln!(
+                        svg,
+                        r##"    <polygon points="{pts}" fill="{fill}" fill-opacity="0.92" stroke="#f8fafc" stroke-width="0.7"><title>{} ({})</title></polygon>"##,
+                        escape_xml(&pad.name),
+                        escape_xml(net_label)
+                    );
+                }
+            }
         }
     }
 }
@@ -661,11 +684,34 @@ pub fn render_svg(
         let _ = writeln!(svg, r#"  <g id="pad-drills">"#);
         for (pad, drill) in drilled_pads {
             let (cx, cy) = map_pt(pad.position);
-            let dr = (drill.as_mm() * scale) / 2.0;
-            let _ = writeln!(
-                svg,
-                r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{dr:.2}" fill="#0f172a"/>"##
-            );
+            match drill {
+                pcb_core::DrillShape::Circle(d) => {
+                    let dr = (d.as_mm() * scale) / 2.0;
+                    let _ = writeln!(
+                        svg,
+                        r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{dr:.2}" fill="#0f172a"/>"##
+                    );
+                }
+                pcb_core::DrillShape::Oval { width, height } => {
+                    let rw = width.as_mm() * scale;
+                    let rh = height.as_mm() * scale;
+                    let rx = rw.min(rh) / 2.0;
+                    let rot_attr = if pad.rotation_mdeg % 360_000 != 0 {
+                        format!(
+                            r#" transform="rotate({:.3} {cx:.2} {cy:.2})""#,
+                            -pad.rotation_deg()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        svg,
+                        r##"    <rect x="{:.2}" y="{:.2}" width="{rw:.2}" height="{rh:.2}" rx="{rx:.2}" ry="{rx:.2}"{rot_attr} fill="#0f172a"/>"##,
+                        cx - rw / 2.0,
+                        cy - rh / 2.0,
+                    );
+                }
+            }
         }
         let _ = writeln!(svg, "  </g>");
     }
@@ -679,7 +725,7 @@ pub fn render_svg(
     if show_labels && !board.pads.is_empty() {
         let _ = writeln!(svg, r#"  <g id="pad-labels">"#);
         for pad in &board.pads {
-            let (cx, cy) = map_pt(pad.position);
+            let (cx, cy) = map_pt(pad.copper_center());
             let _ = writeln!(
                 svg,
                 r##"    <text x="{cx:.2}" y="{:.2}" fill="#e2e8f0" font-size="8" font-family="monospace" text-anchor="middle">{}</text>"##,
@@ -1164,6 +1210,11 @@ mod tests {
                     drill: board.rules.via_drill,
                     start_layer: LayerId(0),
                     end_layer: LayerId(1),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 // Stitching via for GND at (10, 5) touching both F.Cu and B.Cu GND pours
                 Via {
@@ -1173,6 +1224,11 @@ mod tests {
                     drill: board.rules.via_drill,
                     start_layer: LayerId(0),
                     end_layer: LayerId(1),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
             ],
             zones: vec![
@@ -1202,10 +1258,19 @@ mod tests {
         assert!(svg_no_drc.contains(r#"data-via-kind="stitching"><title>Stitching Via"#));
         assert!(svg_no_drc.contains(r#"data-via-kind="signal"><title>Via"#));
 
-        // 2. Warning-only DRC report -> PASS (1 warn) header + drc-warnings group (no drc-violations).
+        // 2. Warning-only DRC report (1 LayerRoleViolation + 2 ReferencePlaneVoid over y=17) ->
+        //    PASS (3 warn) header + drc-warnings group (no drc-violations).
         let report_warn = check_drc(&board, &sol);
         assert!(report_warn.is_clean());
-        assert_eq!(report_warn.warning_count(), 1);
+        assert_eq!(report_warn.warning_count(), 3);
+        assert_eq!(
+            report_warn
+                .violations
+                .iter()
+                .filter(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. }))
+                .count(),
+            2
+        );
         let svg_warn = render_svg(
             &board,
             Some(&sol),
@@ -1213,11 +1278,11 @@ mod tests {
             None,
             &SvgOptions::default(),
         );
-        assert!(svg_warn.contains("PASS (1 warn)"));
+        assert!(svg_warn.contains("PASS (3 warn)"));
         assert!(svg_warn.contains(r#"id="drc-warnings""#));
         assert!(!svg_warn.contains(r#"id="drc-violations""#));
 
-        // 3. Mixed Error + Warning report -> FAIL (1 err, 1 warn) + both marker groups.
+        // 3. Mixed Error + Warning report -> FAIL (1 err, 3 warn) + both marker groups.
         let mut report_mixed = report_warn.clone();
         report_mixed.violations.push(DrcViolation {
             severity: Severity::Error,
@@ -1237,7 +1302,7 @@ mod tests {
             None,
             &SvgOptions::default(),
         );
-        assert!(svg_mixed.contains("FAIL (1 err, 1 warn)"));
+        assert!(svg_mixed.contains("FAIL (1 err, 3 warn)"));
         assert!(svg_mixed.contains(r#"id="drc-warnings""#));
         assert!(svg_mixed.contains(r#"id="drc-violations""#));
     }
@@ -1348,7 +1413,7 @@ mod tests {
             0,
             LayerSet::Some(vec![LayerId(0), LayerId(1)]),
             Some(n1),
-            Some(Nm::from_mm(0.8)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         );
         // Through-Hole Pad (THT) spanning all copper layers
         b.add_tht_pad(
@@ -1368,7 +1433,7 @@ mod tests {
             0,
             LayerSet::All,
             None,
-            Some(Nm::from_mm(3.0)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(3.0))),
         );
         let board = b.build();
 
@@ -1403,6 +1468,11 @@ mod tests {
                 drill: board.rules.via_drill,
                 start_layer: LayerId(0),
                 end_layer: LayerId(3),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             }],
             zones: vec![
                 make_zone(LayerId(0)),
@@ -1663,6 +1733,94 @@ mod tests {
             header_group(&render_svg(&narrow, None, None, None, &overflow_opts))
                 .contains(r#"height="52.00""#),
             "25-char title + 26-char badge should stack to two rows at svg_w=420"
+        );
+    }
+
+    #[test]
+    fn renders_slotted_oval_drills_and_offset_pad_copper() {
+        let mut b = Board::builder("svg_slotted_offset", Rect::from_mm(0.0, 0.0, 20.0, 10.0));
+        let n1 = b.add_net("N1");
+        b.add_pad_with_offset(
+            "SLOT_OFF",
+            Point::mm(10.0, 5.0),
+            Point::mm(1.0, 0.0),
+            PadShape::Circle {
+                diameter: Nm::from_mm(3.0),
+            },
+            90_000,
+            LayerSet::All,
+            Some(n1),
+            Some(pcb_core::DrillShape::Oval {
+                width: Nm::from_mm(1.0),
+                height: Nm::from_mm(2.0),
+            }),
+        );
+        let board = b.build();
+        let svg = render_svg(&board, None, None, None, &SvgOptions::default());
+
+        let pad_drills = svg
+            .split_once(r#"<g id="pad-drills">"#)
+            .and_then(|(_, rest)| rest.split_once("</g>"))
+            .map(|(g, _)| g)
+            .expect("missing pad-drills group");
+        assert!(
+            pad_drills.contains("<rect ")
+                && pad_drills.contains(r#"transform="rotate(-90.000 "#)
+                && pad_drills.contains(r##"fill="#0f172a""##),
+            "expected rotated oval drill rect in pad-drills:\n{pad_drills}"
+        );
+
+        let pads_tht = svg
+            .split_once(r#"<g id="pads-tht">"#)
+            .and_then(|(_, rest)| rest.split_once("</g>"))
+            .map(|(g, _)| g)
+            .expect("missing pads-tht group");
+        assert!(
+            pads_tht.contains("<title>SLOT_OFF (N1)</title>"),
+            "expected offset copper pad in pads-tht:\n{pads_tht}"
+        );
+    }
+
+    #[test]
+    fn renders_polygonal_trapezoid_and_custom_pads() {
+        let mut b = Board::builder("poly_svg", Rect::from_mm(0.0, 0.0, 20.0, 12.0));
+        let n1 = b.add_net("N1");
+        b.add_pad(
+            "U1.TRAP",
+            Point::mm(6.0, 6.0),
+            PadShape::Polygons(vec![Polygon::new(vec![
+                Point::mm(-2.0, -1.5),
+                Point::mm(2.0, -0.5),
+                Point::mm(2.0, 0.5),
+                Point::mm(-2.0, 1.5),
+            ])]),
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Some(n1),
+            None,
+        );
+        b.add_pad(
+            "U1.CUST",
+            Point::mm(14.0, 6.0),
+            PadShape::Polygons(vec![
+                Polygon::from_rect(Rect::from_mm(-0.5, -0.5, 0.5, 1.5)),
+                Polygon::from_rect(Rect::from_mm(-0.5, -0.5, 1.5, 0.5)),
+            ]),
+            90_000,
+            LayerSet::Single(LayerId::TOP),
+            Some(n1),
+            None,
+        );
+        let board = b.build();
+        let svg = render_svg(&board, None, None, None, &SvgOptions::default());
+        assert!(
+            svg.contains("<polygon points=") && svg.contains("<title>U1.TRAP (N1)</title>"),
+            "expected trapezoid <polygon> in SVG"
+        );
+        assert_eq!(
+            svg.matches("<title>U1.CUST (N1)</title>").count(),
+            2,
+            "expected 2 <polygon> elements for 2-primitive custom pad"
         );
     }
 }

@@ -11,11 +11,14 @@ mod zones;
 use rustc_hash::FxHashSet;
 
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon, IndexedPolygon};
-use pcb_core::{Board, FilledZoneKind, LayerId, NetId, Nm, Point, Rect, RoutingSolution};
+use pcb_core::{
+    Board, CopperGraphicShape, FilledZoneKind, LayerId, NetId, Nm, Point, Rect, RoutingSolution,
+};
 
 pub use crate::connectivity::classify_stitching_vias;
 use crate::connectivity::{
-    check_connectivity_and_dead_copper_with_index, classify_stitching_vias_with_index,
+    check_connectivity_and_dead_copper_with_index, check_dangling_tracks_and_vias,
+    classify_stitching_vias_with_index,
 };
 use crate::spatial::{IndexedZonePoly, NetIndex};
 
@@ -41,6 +44,8 @@ pub(crate) struct DrcContext<'a> {
     pub(crate) via_bboxes: Vec<Rect>,
     pub(crate) keepout_trees: Vec<AabbTree>,
     pub(crate) keepout_tree_all: AabbTree,
+    pub(crate) copper_graphic_trees: Vec<AabbTree>,
+    pub(crate) copper_graphic_indexed: Vec<Option<IndexedPolygon<'a>>>,
     pub(crate) outline_indexed: Option<IndexedPolygon<'a>>,
     pub(crate) cutout_indexed: Vec<IndexedPolygon<'a>>,
 }
@@ -60,6 +65,16 @@ pub enum Severity {
     Error,
     /// Advisory diagnostic that does not fail [`DrcReport::is_clean`].
     Warning,
+}
+
+/// Classification of a [`ViolationKind::ViaInPad`] diagnostic (`VP-001`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ViaInPadReason {
+    /// Via placement inside this pad is disallowed by the board's [`pcb_core::ViaInPadPolicy`].
+    PolicyDisallowed,
+    /// Via is permitted under [`pcb_core::ViaInPadPolicy::AllowAll`] but risks solder wicking
+    /// because it is not IPC-4761 VII filled-and-capped and is exposed on an outer layer.
+    SolderWickingRisk,
 }
 
 /// Classification of a single DRC or connectivity diagnostic.
@@ -116,7 +131,8 @@ pub enum ViolationKind {
         /// Label identifying the offending feature.
         item: String,
     },
-    /// Via overlapping a same-net **Surface-Mount Pad (SMD)** when `allow_via_in_pad` is `false`.
+    /// Via overlapping a same-net **Surface-Mount Pad (SMD)** violating [`pcb_core::ViaInPadPolicy`]
+    /// or triggering a `VP-001` solder-wicking warning.
     ViaInPad {
         /// Shared copper layer where the overlap occurs.
         layer: LayerId,
@@ -124,6 +140,8 @@ pub enum ViolationKind {
         pad: String,
         /// Label identifying the violating via.
         via: String,
+        /// Whether the diagnostic is a hard policy error or an advisory solder-wicking warning.
+        reason: ViaInPadReason,
     },
     /// Via violating diameter, drill, annular ring, or **Via Span** rules.
     ViaGeometry {
@@ -132,7 +150,9 @@ pub enum ViolationKind {
         /// Explanation of the violated via rule.
         reason: String,
     },
-    /// Mechanical **Drill Overlap** between two same-net drilled barrels with intersecting vertical spans.
+    /// Mechanical **Drill Overlap** between two drilled barrels (same-net or different-net)
+    /// with intersecting vertical spans whose **Centerline Distance** is smaller than the
+    /// sum of their drill radii (negative **Hole-to-Hole Clearance**).
     DrillOverlap {
         /// Label identifying the first drilled feature.
         item_a: String,
@@ -142,6 +162,32 @@ pub enum ViolationKind {
         actual_nm: i64,
         /// Required minimum drill centerline separation in nanometers.
         required_nm: i64,
+    },
+    /// **Hole-to-Copper Clearance** shortfall between a drilled barrel and foreign copper
+    /// (different net or netless) on a shared spanned layer.
+    HoleClearance {
+        /// Measured **Hole-to-Copper Clearance** in nanometers.
+        actual_nm: i64,
+        /// Required minimum **Hole-to-Copper Clearance** in nanometers.
+        required_nm: i64,
+        /// Copper layer where the hole-to-copper clearance violation occurs.
+        layer: LayerId,
+        /// Label identifying the first feature.
+        item_a: String,
+        /// Label identifying the second feature.
+        item_b: String,
+    },
+    /// **Hole-to-Hole Clearance** shortfall between two non-overlapping drilled barrels
+    /// (same-net or different-net) with intersecting vertical spans (`0 <= actual_nm < required_nm`).
+    HoleToHole {
+        /// Measured edge-to-edge barrel separation in nanometers.
+        actual_nm: i64,
+        /// Required minimum **Hole-to-Hole Clearance** in nanometers.
+        required_nm: i64,
+        /// Label identifying the first drilled feature.
+        item_a: String,
+        /// Label identifying the second drilled feature.
+        item_b: String,
     },
     /// Net whose pads are split into multiple electrically disconnected components.
     UnconnectedNet {
@@ -172,6 +218,76 @@ pub enum ViolationKind {
         net: NetId,
         /// Label identifying the offending track.
         item: String,
+    },
+    /// **Thermal Relief** pad resolved fewer spokes into a poured **Filled Copper Zone**
+    /// than required by `min_resolved_spokes`.
+    StarvedThermal {
+        /// Copper layer of the poured zone.
+        layer: LayerId,
+        /// Electrical net of the pad and zone.
+        net: NetId,
+        /// Name of the starved pad.
+        pad: String,
+        /// Number of thermal relief spokes detected.
+        resolved_spokes: u8,
+        /// Minimum required number of thermal relief spokes.
+        required_spokes: u8,
+    },
+    /// Signal track segment routed over a void or slot in its adjacent **Reference Plane**
+    /// with no poured reference copper within `0.5 mm` (outside via **Anti-Pad** exemptions).
+    ReferencePlaneVoid {
+        /// Copper layer of the signal track.
+        layer: LayerId,
+        /// Adjacent **Reference Plane** layer lacking copper beneath the track.
+        reference_layer: LayerId,
+        /// Electrical net of the signal track.
+        net: NetId,
+        /// Label identifying the signal track.
+        item: String,
+    },
+    /// Connected signal track segments transitioning between different poured nets across a
+    /// **Split Plane** boundary on their adjacent **Reference Plane**.
+    ReferencePlaneSplitCrossing {
+        /// Copper layer of the signal track.
+        layer: LayerId,
+        /// Adjacent **Reference Plane** layer containing the **Split Plane** boundary.
+        reference_layer: LayerId,
+        /// Electrical net of the signal track.
+        net: NetId,
+        /// Poured reference-plane net on the first side of the split.
+        ref_net_a: NetId,
+        /// Poured reference-plane net on the second side of the split.
+        ref_net_b: NetId,
+        /// Label identifying the signal track at the crossing point.
+        item: String,
+    },
+    /// Track segment with at least one unconnected endpoint lacking same-net copper contact.
+    TrackDangling {
+        /// Copper layer of the dangling track.
+        layer: LayerId,
+        /// Electrical net of the dangling track.
+        net: NetId,
+        /// Label identifying the dangling track.
+        item: String,
+    },
+    /// Via with **Electrical Contact** to same-net copper on at most one copper layer.
+    ViaDangling {
+        /// Electrical net of the dangling via.
+        net: NetId,
+        /// Label identifying the dangling via.
+        item: String,
+        /// Number of distinct copper layers where the via has same-net **Electrical Contact**
+        /// (`0` or `1`).
+        connected_layers: usize,
+    },
+    /// Acute outward-pointing convex **Copper Sliver** wedge on a copper layer's unioned copper.
+    CopperSliver {
+        /// Copper layer where the **Copper Sliver** occurs.
+        layer: LayerId,
+        /// Apex angle of the sliver tip in millidegrees (`< 20_000` mdeg under KiCad 10 defaults).
+        angle_mdeg: u32,
+        /// Chord length across the sliver mouth (`|pt_after - pt_prior|`) in nanometers.
+        chord_nm: i64,
     },
 }
 
@@ -328,22 +444,7 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         }
     }
 
-    let pad_bboxes: Vec<Rect> = board
-        .pads
-        .iter()
-        .map(|p| {
-            let bb = p.bbox();
-            if let Some(drill) = p.drill {
-                let drill_bb = Rect::from_center_size(p.position, drill, drill);
-                Rect {
-                    min: Point::new(bb.min.x.min(drill_bb.min.x), bb.min.y.min(drill_bb.min.y)),
-                    max: Point::new(bb.max.x.max(drill_bb.max.x), bb.max.y.max(drill_bb.max.y)),
-                }
-            } else {
-                bb
-            }
-        })
-        .collect();
+    let pad_bboxes: Vec<Rect> = board.pads.iter().map(pcb_core::Pad::total_bbox).collect();
     let track_bboxes: Vec<Rect> = solution
         .tracks
         .iter()
@@ -415,6 +516,32 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         .collect();
     let keepout_tree_all = AabbTree::build(keepout_entries_all);
 
+    // Copper Graphic BVHs store raw (uninflated) copper bboxes per layer; polygon graphics are
+    // pre-indexed into `IndexedPolygon` for fast narrowphase queries.
+    let mut cg_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); layer_count];
+    let mut copper_graphic_indexed: Vec<Option<IndexedPolygon<'_>>> =
+        Vec::with_capacity(board.copper_graphics.len());
+    for (cgi, cg) in board.copper_graphics.iter().enumerate() {
+        let indexed = match &cg.shape {
+            CopperGraphicShape::Segment { .. } => None,
+            CopperGraphicShape::Polygon(poly) => Some(IndexedPolygon::new(poly)),
+        };
+        copper_graphic_indexed.push(indexed);
+        let slot = layer_slot_by_id[cg.layer.0 as usize];
+        if slot != INVALID_LAYER_SLOT
+            && let Some(bbox) = cg.bbox()
+        {
+            cg_entries_by_layer[slot as usize].push(AabbEntry {
+                bbox,
+                index: cgi as u32,
+            });
+        }
+    }
+    let copper_graphic_trees: Vec<AabbTree> = cg_entries_by_layer
+        .into_iter()
+        .map(AabbTree::build)
+        .collect();
+
     let needs_board_margin_index =
         !solution.tracks.is_empty() || !solution.vias.is_empty() || !solution.zones.is_empty();
     let outline_indexed = if needs_board_margin_index {
@@ -439,12 +566,14 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         via_bboxes,
         keepout_trees,
         keepout_tree_all,
+        copper_graphic_trees,
+        copper_graphic_indexed,
         outline_indexed,
         cutout_indexed,
     };
 
     let feature_trees = checks::check_tracks_vias_and_pads(&ctx, &mut violations);
-    zones::check_filled_zones(
+    let zone_trees = zones::check_filled_zones(
         &ctx,
         &feature_trees,
         &indexed_zones,
@@ -452,6 +581,14 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         &zone_poly_ranges,
         &mut violations,
     );
+    check_dangling_tracks_and_vias(
+        &ctx,
+        &feature_trees,
+        &indexed_zones,
+        &zone_trees,
+        &mut violations,
+    );
+    zones::check_copper_slivers(&ctx, &indexed_zones, &mut violations);
 
     // 8. Electrical connectivity, ratsnest, and Dead Copper island detection.
     let (conn, dead_islands) = check_connectivity_and_dead_copper_with_index(

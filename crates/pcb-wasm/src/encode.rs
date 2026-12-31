@@ -222,12 +222,14 @@ pub fn push_roundrect(
     ]);
 }
 
-/// Pack a [`Pad`]'s outer copper shape into `out` using the universal `8 × f32` SDF layout.
+/// Pack a [`Pad`]'s outer copper shape (centered at [`Pad::copper_center`]) into `out`
+/// using the universal `8 × f32` SDF layout.
 pub fn push_pad_shape(out: &mut Vec<f32>, pad: &Pad, origin_nm: (i64, i64)) {
-    let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
-    let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
+    let center = pad.copper_center();
+    let cx = nm_to_rel_mm(center.x.0, origin_nm.0);
+    let cy = nm_to_rel_mm(center.y.0, origin_nm.1);
 
-    match pad.shape {
+    match &pad.shape {
         PadShape::Circle { diameter } => {
             push_circle(out, cx, cy, nm_half_to_mm(diameter.0));
         }
@@ -254,6 +256,23 @@ pub fn push_pad_shape(out: &mut Vec<f32>, pad: &Pad, origin_nm: (i64, i64)) {
             let corner_r = nm_len_to_mm(corner_radius.0).clamp(0.0, half_w.min(half_h));
             let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
             push_roundrect(out, cx, cy, half_w, half_h, corner_r, cos_t, sin_t);
+        }
+        // Intentional SDF approximation: the WebGL2 SDF instance buffer only supports
+        // `CIRCLE`/`CAPSULE`/`ROUNDRECT` tags, so each polygon primitive is packed as its
+        // pad-local bounding rectangle rotated by `pad.rotation_mdeg`.
+        PadShape::Polygons(polys) => {
+            let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
+            for poly in polys {
+                let Some(bb) = poly.bbox() else {
+                    continue;
+                };
+                let world_c = pad.transform_local_point(bb.center());
+                let pcx = nm_to_rel_mm(world_c.x.0, origin_nm.0);
+                let pcy = nm_to_rel_mm(world_c.y.0, origin_nm.1);
+                let half_w = nm_half_to_mm(bb.width().0);
+                let half_h = nm_half_to_mm(bb.height().0);
+                push_roundrect(out, pcx, pcy, half_w, half_h, 0.0, cos_t, sin_t);
+            }
         }
     }
 }
@@ -474,26 +493,28 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
     let mut smd_buckets: BTreeMap<LayerId, Vec<&Pad>> = BTreeMap::new();
     let mut tht_list: Vec<&Pad> = Vec::new();
     let mut multi_buckets: BTreeMap<Vec<u8>, Vec<&Pad>> = BTreeMap::new();
-    let mut tht_drill_list: Vec<(&Pad, i64)> = Vec::new();
-    let mut smd_drill_buckets: BTreeMap<LayerId, Vec<(&Pad, i64)>> = BTreeMap::new();
-    let mut multi_drill_buckets: BTreeMap<Vec<u8>, Vec<(&Pad, i64)>> = BTreeMap::new();
+    let mut tht_drill_list: Vec<(&Pad, pcb_core::DrillShape)> = Vec::new();
+    let mut smd_drill_buckets: BTreeMap<LayerId, Vec<(&Pad, pcb_core::DrillShape)>> =
+        BTreeMap::new();
+    let mut multi_drill_buckets: BTreeMap<Vec<u8>, Vec<(&Pad, pcb_core::DrillShape)>> =
+        BTreeMap::new();
 
     for pad in &board.pads {
-        let positive_drill = pad.drill.map(|d| d.0).filter(|&d| d > 0);
+        let positive_drill = pad.drill.filter(|d| d.is_positive());
         match &pad.layers {
             LayerSet::Single(layer) => {
                 smd_buckets.entry(*layer).or_default().push(pad);
-                if let Some(drill_nm) = positive_drill {
+                if let Some(drill) = positive_drill {
                     smd_drill_buckets
                         .entry(*layer)
                         .or_default()
-                        .push((pad, drill_nm));
+                        .push((pad, drill));
                 }
             }
             LayerSet::All => {
                 tht_list.push(pad);
-                if let Some(drill_nm) = positive_drill {
-                    tht_drill_list.push((pad, drill_nm));
+                if let Some(drill) = positive_drill {
+                    tht_drill_list.push((pad, drill));
                 }
             }
             LayerSet::Some(ids) => {
@@ -501,11 +522,11 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
                 key.sort_unstable();
                 key.dedup();
                 if !key.is_empty() {
-                    if let Some(drill_nm) = positive_drill {
+                    if let Some(drill) = positive_drill {
                         multi_drill_buckets
                             .entry(key.clone())
                             .or_default()
-                            .push((pad, drill_nm));
+                            .push((pad, drill));
                     }
                     multi_buckets.entry(key).or_default().push(pad);
                 }
@@ -556,11 +577,26 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
         }
     }
 
-    let drill_all_start = instance_count(&sdf_instances);
-    for (pad, drill_nm) in tht_drill_list {
+    let push_drill = |out: &mut Vec<f32>, pad: &Pad, drill: pcb_core::DrillShape| {
         let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
         let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
-        push_circle(&mut sdf_instances, cx, cy, nm_half_to_mm(drill_nm));
+        match drill {
+            pcb_core::DrillShape::Circle(d) => {
+                push_circle(out, cx, cy, nm_half_to_mm(d.0));
+            }
+            pcb_core::DrillShape::Oval { width, height } => {
+                let half_w = nm_half_to_mm(width.0);
+                let half_h = nm_half_to_mm(height.0);
+                let corner_r = half_w.min(half_h);
+                let (sin_t, cos_t) = pad_sin_cos(pad.rotation_mdeg);
+                push_roundrect(out, cx, cy, half_w, half_h, corner_r, cos_t, sin_t);
+            }
+        }
+    };
+
+    let drill_all_start = instance_count(&sdf_instances);
+    for (pad, drill) in tht_drill_list {
+        push_drill(&mut sdf_instances, pad, drill);
     }
     let pad_drills_all = InstanceRange {
         offset: drill_all_start,
@@ -571,10 +607,8 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
     for layer_id in ordered_layer_ids(board, &smd_drill_buckets) {
         if let Some(drills) = smd_drill_buckets.get(&layer_id) {
             let start = instance_count(&sdf_instances);
-            for &(pad, drill_nm) in drills {
-                let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
-                let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
-                push_circle(&mut sdf_instances, cx, cy, nm_half_to_mm(drill_nm));
+            for &(pad, drill) in drills {
+                push_drill(&mut sdf_instances, pad, drill);
             }
             let count = instance_count(&sdf_instances) - start;
             if count > 0 {
@@ -590,10 +624,8 @@ pub fn encode_static_board(board: &Board, origin_nm: (i64, i64)) -> StaticBoardD
     let mut pad_drills_multi_layer = Vec::with_capacity(multi_drill_buckets.len());
     for (layer_ids, drills) in multi_drill_buckets {
         let start = instance_count(&sdf_instances);
-        for (pad, drill_nm) in drills {
-            let cx = nm_to_rel_mm(pad.position.x.0, origin_nm.0);
-            let cy = nm_to_rel_mm(pad.position.y.0, origin_nm.1);
-            push_circle(&mut sdf_instances, cx, cy, nm_half_to_mm(drill_nm));
+        for (pad, drill) in drills {
+            push_drill(&mut sdf_instances, pad, drill);
         }
         let count = instance_count(&sdf_instances) - start;
         if count > 0 {
@@ -1120,7 +1152,11 @@ mod tests {
         board.pads.push(Pad {
             id: PadId(0),
             name: "P1".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(12.0, 13.0),
+            copper_offset: Point::default(),
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(2.0),
             },
@@ -1129,12 +1165,19 @@ mod tests {
             net: None,
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // SMD Rect rotated 90 deg on F.Cu
         board.pads.push(Pad {
             id: PadId(1),
             name: "P2".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(14.0, 10.0),
+            copper_offset: Point::default(),
             shape: PadShape::Rect {
                 width: Nm::from_mm(4.0),
                 height: Nm::from_mm(2.0),
@@ -1144,12 +1187,19 @@ mod tests {
             net: None,
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // THT Oval with drill
         board.pads.push(Pad {
             id: PadId(2),
             name: "P3".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(10.0, 10.0),
+            copper_offset: Point::default(),
             shape: PadShape::Oval {
                 width: Nm::from_mm(3.0),
                 height: Nm::from_mm(1.5),
@@ -1157,14 +1207,21 @@ mod tests {
             rotation_mdeg: 0,
             layers: LayerSet::All,
             net: None,
-            drill: Some(Nm::from_mm(0.8)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // Multi-layer RoundRect on layers [2, 0] (unsorted input -> sorted [0, 2])
         board.pads.push(Pad {
             id: PadId(3),
             name: "P4".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(8.0, 9.0),
+            copper_offset: Point::default(),
             shape: PadShape::RoundRect {
                 width: Nm::from_mm(2.0),
                 height: Nm::from_mm(1.0),
@@ -1175,6 +1232,9 @@ mod tests {
             net: None,
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // Rectangular keepout
         board.keepouts.push(Keepout {
@@ -1258,70 +1318,105 @@ mod tests {
         board.pads.push(Pad {
             id: PadId(0),
             name: "THT".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(10.0, 10.0),
+            copper_offset: Point::default(),
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.6),
             },
             rotation_mdeg: 0,
             layers: LayerSet::All,
             net: None,
-            drill: Some(Nm::from_mm(0.8)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // LayerSet::Single(1) with drill
         board.pads.push(Pad {
             id: PadId(1),
             name: "SINGLE_DRILL".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(12.0, 10.0),
+            copper_offset: Point::default(),
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.4),
             },
             rotation_mdeg: 0,
             layers: LayerSet::Single(LayerId(1)),
             net: None,
-            drill: Some(Nm::from_mm(0.6)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // LayerSet::Some([3, 0, 3]) with drill
         board.pads.push(Pad {
             id: PadId(2),
             name: "MULTI_DRILL".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(14.0, 10.0),
+            copper_offset: Point::default(),
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.8),
             },
             rotation_mdeg: 0,
             layers: LayerSet::Some(vec![LayerId(3), LayerId(0), LayerId(3)]),
             net: None,
-            drill: Some(Nm::from_mm(1.0)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // Zero-diameter drill and empty LayerSet::Some are ignored
         board.pads.push(Pad {
             id: PadId(3),
             name: "ZERO_DRILL".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(16.0, 10.0),
+            copper_offset: Point::default(),
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.2),
             },
             rotation_mdeg: 0,
             layers: LayerSet::Single(LayerId(0)),
             net: None,
-            drill: Some(Nm::ZERO),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::ZERO)),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         board.pads.push(Pad {
             id: PadId(4),
             name: "EMPTY_SOME".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(18.0, 10.0),
+            copper_offset: Point::default(),
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.2),
             },
             rotation_mdeg: 0,
             layers: LayerSet::Some(Vec::new()),
             net: None,
-            drill: Some(Nm::from_mm(0.5)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.5))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
 
         let encoded = encode_static_board(&board, origin);
@@ -1358,20 +1453,31 @@ mod tests {
         board.pads.push(Pad {
             id: PadId(0),
             name: "EXTRA_SMD".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(5.0, 5.0),
+            copper_offset: Point::default(),
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.0),
             },
             rotation_mdeg: 0,
             layers: LayerSet::Single(LayerId(9)),
             net: None,
-            drill: Some(Nm::from_mm(0.4)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.4))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         board.pads.push(Pad {
             id: PadId(1),
             name: "EXTRA_SOME".into(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(8.0, 8.0),
+            copper_offset: Point::default(),
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.0),
             },
@@ -1380,6 +1486,9 @@ mod tests {
             net: None,
             drill: None,
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         board.zones.push(pcb_core::ZoneOutline::new(
             NetId(1),
@@ -1461,6 +1570,11 @@ mod tests {
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(1),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             }],
         });
         let zone = Arc::new(FilledZone {

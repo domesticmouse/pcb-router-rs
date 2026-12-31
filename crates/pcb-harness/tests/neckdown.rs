@@ -35,8 +35,15 @@ fn synthetic_fine_pitch_pad_entry_neckdown_preserves_full_width_trunk() {
             min_via_diameter: Some(Nm::from_um(400)),
             min_via_drill: Some(Nm::from_um(200)),
             min_via_annular_ring: Some(Nm::from_um(100)),
-            allow_via_in_pad: false,
+            min_hole_clearance: None,
+            min_hole_to_hole: None,
+            via_in_pad: pcb_core::ViaInPadPolicy::Disallow,
+            via_protection: pcb_core::ViaProtection::default(),
             allow_blind_buried_vias: false,
+            allow_microvias: false,
+            min_microvia_diameter: None,
+            min_microvia_drill: None,
+            min_resolved_spokes: None,
         },
     );
 
@@ -197,8 +204,15 @@ fn synthetic_plane_fanout_escape_stub_neckdown_uses_ladder_width() {
             min_via_diameter: Some(Nm::from_um(400)),
             min_via_drill: Some(Nm::from_um(200)),
             min_via_annular_ring: Some(Nm::from_um(100)),
-            allow_via_in_pad: false,
+            min_hole_clearance: None,
+            min_hole_to_hole: None,
+            via_in_pad: pcb_core::ViaInPadPolicy::Disallow,
+            via_protection: pcb_core::ViaProtection::default(),
             allow_blind_buried_vias: false,
+            allow_microvias: false,
+            min_microvia_diameter: None,
+            min_microvia_drill: None,
+            min_resolved_spokes: None,
         });
 
     let vcc = b.add_net("VCC_PWR");
@@ -316,10 +330,13 @@ fn synthetic_plane_fanout_escape_stub_neckdown_uses_ladder_width() {
         "expected 0 DRC errors, got: {:?}",
         drc.violations
     );
-    assert_eq!(
-        drc.warning_count(),
-        0,
-        "expected 0 DRC warnings, got: {:?}",
+    assert!(
+        !drc.violations.iter().any(|v| matches!(
+            v.kind,
+            pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+        )),
+        "expected 0 DeadCopperIsland/LayerRoleViolation warnings, got: {:?}",
         drc.violations
     );
     assert_eq!(drc.metrics.routed_nets, drc.metrics.total_nets);

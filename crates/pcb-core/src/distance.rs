@@ -13,11 +13,13 @@
 //! `point < segment < rect < pad < polygon < keepout < outline / board`.
 
 mod board;
+mod copper_graphic;
 mod pad;
 mod polygon;
 mod segment;
 
 pub use self::board::*;
+pub use self::copper_graphic::*;
 pub use self::pad::*;
 pub use self::polygon::*;
 pub use self::segment::*;

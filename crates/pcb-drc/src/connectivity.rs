@@ -4,15 +4,20 @@ use pcb_core::connectivity::{
     CONTACT_EPS_NM, build_net_connectivity, pad_connectivity_bbox, pad_touches_via, prim_mst_edges,
     track_connectivity_bbox, track_touches_via, via_connectivity_bbox, via_touches_zone_poly,
 };
-use pcb_core::distance::indexed_filled_polygon_within_polygon_nm;
+use pcb_core::distance::{
+    indexed_filled_polygon_within_polygon_nm, point_to_indexed_filled_polygon_closest_within_nm,
+    point_to_pad_distance_nm, point_to_segment_distance_nm,
+};
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
 use pcb_core::{
     Board, FilledZoneKind, IslandRemoval, LayerId, NetId, Nm, Pad, Point, Rect, RoutingSolution,
     Track, Via,
 };
 
-use crate::Severity;
 use crate::spatial::{IndexedZonePoly, NetIndex};
+use crate::{
+    DrcContext, DrcViolation, INVALID_LAYER_SLOT, LayerFeatureTrees, Severity, ViolationKind,
+};
 
 /// Result of checking connectivity for a single net.
 #[derive(Clone, Debug)]
@@ -578,6 +583,290 @@ pub(crate) fn classify_stitching_vias_with_index(
     is_stitching
 }
 
+/// Check KiCad 10-parity `TrackDangling` and `ViaDangling` diagnostics (`Severity::Warning`,
+/// ADR-0022).
+///
+/// - `TrackDangling`: tests each valid-layer track's `start` and `end` endpoints (radius
+///   `width / 2 + CONTACT_EPS_NM`) against same-net copper on the track's layer (pads, vias,
+///   filled copper zones including teardrops, and other tracks; `pcb_core::CopperGraphic` is
+///   strictly netless per `GLOSSARY.md` and cannot form same-net contact). Exempts tracks whose
+///   endpoints both hit a single same-net pad, via, or filled zone (`aIgnoreTracksInPads = true`);
+///   when both endpoints hit a single neighbor track, credits only the closer endpoint so
+///   overhanging stubs still fire.
+/// - `ViaDangling`: fires when a valid-layer via has **Electrical Contact** with same-net copper
+///   (tracks, pads, filled zones, or overlapping vias) on `<= 1` copper layer (exempting
+///   isolated no-net `NetId(0)` vias not present in `board.nets`, matching KiCad 10).
+pub(crate) fn check_dangling_tracks_and_vias(
+    ctx: &DrcContext<'_>,
+    feature_trees: &LayerFeatureTrees,
+    indexed_zones: &[IndexedZonePoly<'_>],
+    zone_trees: &[AabbTree],
+    violations: &mut Vec<DrcViolation>,
+) {
+    let eps = Nm(CONTACT_EPS_NM.ceil() as i64);
+
+    #[derive(Default)]
+    struct TrackEndpointState {
+        start_connected: bool,
+        end_connected: bool,
+        exempt: bool,
+    }
+
+    impl TrackEndpointState {
+        #[inline]
+        fn is_resolved(&self) -> bool {
+            self.exempt || (self.start_connected && self.end_connected)
+        }
+
+        #[inline]
+        fn record_containment_hit(&mut self, hit_s: bool, hit_e: bool) -> ControlFlow<()> {
+            if hit_s && hit_e {
+                self.exempt = true;
+                return ControlFlow::Break(());
+            }
+            self.start_connected |= hit_s;
+            self.end_connected |= hit_e;
+            if self.is_resolved() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    // 1. TrackDangling.
+    for (ti, track) in ctx.solution.tracks.iter().enumerate() {
+        let l_slot = ctx.layer_slot_by_id[track.layer.0 as usize];
+        if l_slot == INVALID_LAYER_SLOT {
+            continue;
+        }
+        let l_idx = l_slot as usize;
+        let radius = track.width.half_f64() + CONTACT_EPS_NM;
+        let query_bb = ctx.track_bboxes[ti].expand(eps);
+        let mut state = TrackEndpointState::default();
+
+        // Same-net pads on track.layer (single-pad containment exempts the track).
+        let _ = feature_trees.pad_trees[l_idx].query_while(query_bb, |pi_u32| {
+            let pad = &ctx.board.pads[pi_u32 as usize];
+            if pad.net != Some(track.net) || !pad.layers.contains(track.layer) {
+                return ControlFlow::Continue(());
+            }
+            let hit_s = point_to_pad_distance_nm(track.start, pad) <= radius;
+            let hit_e = point_to_pad_distance_nm(track.end, pad) <= radius;
+            state.record_containment_hit(hit_s, hit_e)
+        });
+
+        // Same-net vias spanning track.layer (single-via containment exempts the track).
+        if !state.is_resolved() {
+            let _ = feature_trees.via_trees[l_idx].query_while(query_bb, |vi_u32| {
+                let via = &ctx.solution.vias[vi_u32 as usize];
+                if via.net != track.net || !via.spans_layer(track.layer) {
+                    return ControlFlow::Continue(());
+                }
+                let thresh = radius + via.copper_diameter_on(track.layer).half_f64();
+                let hit_s = track.start.distance_nm(via.position) <= thresh;
+                let hit_e = track.end.distance_nm(via.position) <= thresh;
+                state.record_containment_hit(hit_s, hit_e)
+            });
+        }
+
+        // Same-net Filled Copper Zones (Pour and Teardrop) on track.layer (single-zone
+        // containment exempts the track).
+        if !state.is_resolved() && !zone_trees.is_empty() {
+            let _ = zone_trees[l_idx].query_while(query_bb, |zi_u32| {
+                let zp = &indexed_zones[zi_u32 as usize];
+                if zp.net != track.net || zp.layer != track.layer {
+                    return ControlFlow::Continue(());
+                }
+                let hit_s = point_to_indexed_filled_polygon_closest_within_nm(
+                    track.start,
+                    &zp.indexed,
+                    radius,
+                )
+                .is_some();
+                let hit_e = point_to_indexed_filled_polygon_closest_within_nm(
+                    track.end,
+                    &zp.indexed,
+                    radius,
+                )
+                .is_some();
+                state.record_containment_hit(hit_s, hit_e)
+            });
+        }
+
+        // Same-net neighbor tracks on track.layer (when both endpoints overlap one neighbor
+        // track, credit ONLY the closer endpoint so overhanging stubs still fire).
+        if !state.is_resolved() {
+            let _ = feature_trees.track_trees[l_idx].query_while(query_bb, |other_u32| {
+                let other_idx = other_u32 as usize;
+                if other_idx == ti {
+                    return ControlFlow::Continue(());
+                }
+                let other = &ctx.solution.tracks[other_idx];
+                if other.net != track.net || other.layer != track.layer {
+                    return ControlFlow::Continue(());
+                }
+                let thresh = radius + other.width.half_f64();
+                let ds = point_to_segment_distance_nm(track.start, other.segment());
+                let de = point_to_segment_distance_nm(track.end, other.segment());
+                let hit_s = ds <= thresh;
+                let hit_e = de <= thresh;
+                if hit_s && hit_e {
+                    if ds <= de {
+                        state.start_connected = true;
+                    } else {
+                        state.end_connected = true;
+                    }
+                } else if hit_s {
+                    state.start_connected = true;
+                } else if hit_e {
+                    state.end_connected = true;
+                }
+                if state.is_resolved() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+        }
+
+        if !state.is_resolved() {
+            let loc = if !state.start_connected {
+                track.start
+            } else {
+                track.end
+            };
+            let label = format!("track#{ti}({})", track.net);
+            violations.push(DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::TrackDangling {
+                    layer: track.layer,
+                    net: track.net,
+                    item: label.clone(),
+                },
+                location: loc,
+                message: format!("{label} on {} has an unconnected end", track.layer),
+            });
+        }
+    }
+
+    // 2. ViaDangling.
+    for (vi, via) in ctx.solution.vias.iter().enumerate() {
+        if ctx.layer_slot_by_id[via.start_layer.0 as usize] == INVALID_LAYER_SLOT
+            || ctx.layer_slot_by_id[via.end_layer.0 as usize] == INVALID_LAYER_SLOT
+        {
+            continue;
+        }
+        let vbb = via_connectivity_bbox(via, eps);
+        let mut connected_layers = 0usize;
+
+        for (l_idx, &layer) in ctx.valid_layers.iter().enumerate() {
+            if !via.spans_layer(layer) {
+                continue;
+            }
+            let via_r = via.copper_diameter_on(layer).half_f64();
+
+            let mut layer_connected = feature_trees.track_trees[l_idx]
+                .query_while(vbb, |ti_u32| {
+                    let track = &ctx.solution.tracks[ti_u32 as usize];
+                    if track.net == via.net
+                        && track.layer == layer
+                        && point_to_segment_distance_nm(via.position, track.segment())
+                            <= track.width.half_f64() + via_r + CONTACT_EPS_NM
+                    {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+
+            if !layer_connected {
+                layer_connected = feature_trees.pad_trees[l_idx]
+                    .query_while(vbb, |pi_u32| {
+                        let pad = &ctx.board.pads[pi_u32 as usize];
+                        if pad.net == Some(via.net)
+                            && pad.layers.contains(layer)
+                            && point_to_pad_distance_nm(via.position, pad) <= via_r + CONTACT_EPS_NM
+                        {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .is_break();
+            }
+
+            if !layer_connected && !zone_trees.is_empty() {
+                layer_connected = zone_trees[l_idx]
+                    .query_while(vbb, |zi_u32| {
+                        let zp = &indexed_zones[zi_u32 as usize];
+                        if zp.net == via.net
+                            && zp.layer == layer
+                            && via_touches_zone_poly(via, vbb, layer, &zp.indexed)
+                        {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .is_break();
+            }
+
+            if !layer_connected {
+                layer_connected = feature_trees.via_trees[l_idx]
+                    .query_while(vbb, |other_u32| {
+                        let other_idx = other_u32 as usize;
+                        if other_idx == vi {
+                            return ControlFlow::Continue(());
+                        }
+                        let other = &ctx.solution.vias[other_idx];
+                        if other.net == via.net
+                            && other.spans_layer(layer)
+                            && via.position.distance_nm(other.position)
+                                <= via_r
+                                    + other.copper_diameter_on(layer).half_f64()
+                                    + CONTACT_EPS_NM
+                        {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .is_break();
+            }
+
+            if layer_connected {
+                connected_layers += 1;
+                if connected_layers >= 2 {
+                    break;
+                }
+            }
+        }
+
+        if connected_layers <= 1 {
+            // KiCad 10 does not flag isolated no-net (net 0) vias as via_dangling.
+            if connected_layers == 0
+                && via.net == NetId(0)
+                && ctx.net_index.slot(NetId(0)).is_none()
+            {
+                continue;
+            }
+            let label = format!("via#{vi}({})", via.net);
+            violations.push(DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::ViaDangling {
+                    net: via.net,
+                    item: label.clone(),
+                    connected_layers,
+                },
+                location: via.position,
+                message: format!("{label} is dangling (connected on {connected_layers} layer(s))"),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +917,11 @@ mod tests {
                     drill: Nm::from_mm(0.3),
                     start_layer: LayerId(0),
                     end_layer: LayerId(1),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 Via {
                     net: n1,
@@ -636,6 +930,11 @@ mod tests {
                     drill: Nm::from_mm(0.3),
                     start_layer: LayerId(0),
                     end_layer: LayerId(1),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
             ],
             zones: vec![FilledZone {
@@ -770,6 +1069,11 @@ mod tests {
                 drill: Nm::from_mm(0.3),
                 start_layer: LayerId(0),
                 end_layer: LayerId(99),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             }],
             zones: vec![],
         };
@@ -792,5 +1096,378 @@ mod tests {
             &[Point::mm(5.0, 5.0)],
         );
         assert_eq!((pa, pb), (Point::mm(0.0, 0.0), Point::mm(5.0, 5.0)));
+    }
+
+    fn std_via(net: NetId, pos: Point) -> Via {
+        Via {
+            net,
+            position: pos,
+            diameter: Nm::from_mm(0.6),
+            drill: Nm::from_mm(0.3),
+            start_layer: LayerId(0),
+            end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        }
+    }
+
+    #[test]
+    fn track_dangling_flags_free_end_and_overhanging_stub_and_exempts_single_pad_via_zone() {
+        use crate::{ViolationKind, check_drc};
+
+        let mut b = Board::builder("track_dangling", Rect::from_mm(0.0, 0.0, 40.0, 30.0)).layers(2);
+        let n_free = b.add_net("FREE");
+        let n_stub = b.add_net("STUB");
+        let n_exempt = b.add_net("EXEMPT");
+        let n_clean = b.add_net("CLEAN");
+
+        // FREE: 1 pad + track with unconnected end at (10, 5).
+        b.add_smd_circle_pad(
+            "P_FREE",
+            Point::mm(4.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_free),
+        );
+
+        // STUB: horizontal trunk from P_S1 (4, 10) to P_S2 (16, 10), plus a short overhanging
+        // stub from (10, 10) to (10, 10.2) whose BOTH endpoints fall within width/2 + trunk_w/2
+        // of the trunk — crediting only the closer endpoint must still flag the overhanging end!
+        b.add_smd_circle_pad(
+            "P_S1",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_stub),
+        );
+        b.add_smd_circle_pad(
+            "P_S2",
+            Point::mm(16.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_stub),
+        );
+
+        // EXEMPT: pad (4, 16) containing a short internal track, plus a zone containing a track
+        // whose both ends lie inside the zone, plus a via containing a short internal track.
+        b.add_smd_circle_pad(
+            "P_EX",
+            Point::mm(4.0, 16.0),
+            Nm::from_mm(2.0),
+            LayerId(0),
+            Some(n_exempt),
+        );
+        b.add_smd_circle_pad(
+            "P_EX2",
+            Point::mm(18.0, 16.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(n_exempt),
+        );
+
+        // CLEAN: pad-to-pad with T-junction branch into a teardrop + grazing pad edge within w/2.
+        b.add_smd_circle_pad(
+            "P_C1",
+            Point::mm(4.0, 24.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_clean),
+        );
+        b.add_smd_circle_pad(
+            "P_C2",
+            Point::mm(16.0, 24.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_clean),
+        );
+
+        let board = b.build();
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                // track#0: FREE dangling track -> flags at (10, 5)
+                Track {
+                    net: n_free,
+                    layer: LayerId(0),
+                    start: Point::mm(4.0, 5.0),
+                    end: Point::mm(10.0, 5.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // track#1: STUB trunk (clean)
+                Track {
+                    net: n_stub,
+                    layer: LayerId(0),
+                    start: Point::mm(4.0, 10.0),
+                    end: Point::mm(16.0, 10.0),
+                    width: Nm::from_mm(0.3),
+                },
+                // track#2: STUB short overhanging stub -> both ends within 0.3 mm of trunk,
+                // start is at 0 mm, end is at 0.2 mm -> flags at (10, 10.2)!
+                Track {
+                    net: n_stub,
+                    layer: LayerId(0),
+                    start: Point::mm(10.0, 10.0),
+                    end: Point::mm(10.0, 10.2),
+                    width: Nm::from_mm(0.3),
+                },
+                // track#3: EXEMPT short segment entirely inside P_EX (both ends hit P_EX)
+                Track {
+                    net: n_exempt,
+                    layer: LayerId(0),
+                    start: Point::mm(3.6, 16.0),
+                    end: Point::mm(4.4, 16.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // track#4: EXEMPT track with both ends inside a same-net filled zone
+                Track {
+                    net: n_exempt,
+                    layer: LayerId(0),
+                    start: Point::mm(11.0, 16.0),
+                    end: Point::mm(14.0, 16.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // track#5: EXEMPT short segment entirely inside a same-net via
+                Track {
+                    net: n_exempt,
+                    layer: LayerId(0),
+                    start: Point::mm(14.9, 16.0),
+                    end: Point::mm(15.1, 16.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // track#6: CLEAN track connecting P_EX to zone on F.Cu
+                Track {
+                    net: n_exempt,
+                    layer: LayerId(0),
+                    start: Point::mm(4.0, 16.0),
+                    end: Point::mm(11.0, 16.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // track#7: CLEAN B.Cu track connecting via#0 to P_EX2
+                Track {
+                    net: n_exempt,
+                    layer: LayerId(1),
+                    start: Point::mm(15.0, 16.0),
+                    end: Point::mm(18.0, 16.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // track#8: CLEAN track grazing P_C2 edge (pad radius 0.5 mm, track w/2 = 0.125 mm,
+                // endpoint 0.55 mm from pad center -> 0.05 mm gap < 0.125 mm -> connected!)
+                Track {
+                    net: n_clean,
+                    layer: LayerId(0),
+                    start: Point::mm(4.0, 24.0),
+                    end: Point::mm(15.45, 24.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // track#9: CLEAN T-junction from track#8 into a same-net Teardrop zone
+                Track {
+                    net: n_clean,
+                    layer: LayerId(0),
+                    start: Point::mm(10.0, 24.0),
+                    end: Point::mm(10.0, 26.5),
+                    width: Nm::from_mm(0.25),
+                },
+            ],
+            vias: vec![
+                // Connects EXEMPT zone on F.Cu to P_EX2 on B.Cu (2 layers -> not dangling).
+                std_via(n_exempt, Point::mm(15.0, 16.0)),
+            ],
+            zones: vec![
+                FilledZone {
+                    net: n_exempt,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                        10.0, 14.5, 16.0, 17.5,
+                    )))],
+                },
+                FilledZone {
+                    net: n_clean,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Teardrop,
+                    clearance: None,
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                        9.5, 26.0, 10.5, 27.0,
+                    )))],
+                },
+            ],
+        };
+
+        let rep = check_drc(&board, &sol);
+        assert!(
+            rep.is_clean(),
+            "TrackDangling must be Severity::Warning and keep is_clean() == true: {:?}",
+            rep.violations
+        );
+
+        let dangling: Vec<_> = rep
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::TrackDangling { .. }))
+            .collect();
+        assert_eq!(
+            dangling.len(),
+            2,
+            "expected exactly 2 TrackDangling warnings (track#0 free end + track#2 overhanging stub): {:?}",
+            rep.violations
+        );
+        assert!(dangling.iter().all(|v| v.severity == Severity::Warning));
+        assert!(dangling.iter().any(|v| {
+            matches!(&v.kind, ViolationKind::TrackDangling { net, item, .. }
+                if *net == n_free && item == "track#0(N1)")
+                && v.location == Point::mm(10.0, 5.0)
+        }));
+        assert!(dangling.iter().any(|v| {
+            matches!(&v.kind, ViolationKind::TrackDangling { net, item, .. }
+                if *net == n_stub && item == "track#2(N2)")
+                && v.location == Point::mm(10.0, 10.2)
+        }));
+        assert!(rep.metrics.drc_warnings >= 2);
+    }
+
+    #[test]
+    fn via_dangling_counts_distinct_connected_layers_and_exempts_multilayer_contacts() {
+        use crate::{ViolationKind, check_drc};
+
+        let mut b = Board::builder("via_dangling", Rect::from_mm(0.0, 0.0, 40.0, 30.0)).layers(2);
+        let n_zero = b.add_net("ZERO_LAYERS");
+        let n_one = b.add_net("ONE_LAYER");
+        let n_two_tracks = b.add_net("TWO_TRACKS");
+        let n_stitch = b.add_net("STITCH");
+
+        b.add_smd_circle_pad(
+            "P_ONE",
+            Point::mm(4.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_one),
+        );
+        b.add_smd_circle_pad(
+            "P_T1",
+            Point::mm(4.0, 16.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_two_tracks),
+        );
+        b.add_smd_circle_pad(
+            "P_T2",
+            Point::mm(16.0, 16.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(n_two_tracks),
+        );
+        b.add_smd_circle_pad(
+            "P_ST",
+            Point::mm(25.0, 22.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_stitch),
+        );
+
+        let board = b.build();
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                // ONE_LAYER: connects P_ONE to via#1 on F.Cu only
+                Track {
+                    net: n_one,
+                    layer: LayerId(0),
+                    start: Point::mm(4.0, 10.0),
+                    end: Point::mm(10.0, 10.0),
+                    width: Nm::from_mm(0.25),
+                },
+                // TWO_TRACKS: F.Cu to via#2, B.Cu from via#2 to P_T2 (2 layers -> clean)
+                Track {
+                    net: n_two_tracks,
+                    layer: LayerId(0),
+                    start: Point::mm(4.0, 16.0),
+                    end: Point::mm(10.0, 16.0),
+                    width: Nm::from_mm(0.25),
+                },
+                Track {
+                    net: n_two_tracks,
+                    layer: LayerId(1),
+                    start: Point::mm(10.0, 16.0),
+                    end: Point::mm(16.0, 16.0),
+                    width: Nm::from_mm(0.25),
+                },
+            ],
+            vias: vec![
+                // via#0: isolated (0 connected layers) -> ViaDangling { connected_layers: 0 }
+                std_via(n_zero, Point::mm(10.0, 5.0)),
+                // via#1: connected only on F.Cu -> ViaDangling { connected_layers: 1 }
+                std_via(n_one, Point::mm(10.0, 10.0)),
+                // via#2: connected on F.Cu and B.Cu -> clean
+                std_via(n_two_tracks, Point::mm(10.0, 16.0)),
+                // via#3: stitching via between F.Cu and B.Cu zones -> clean
+                std_via(n_stitch, Point::mm(28.0, 22.0)),
+                // via#4: no-net isolated via (NetId(0), not in board.nets) -> KiCad exempts!
+                std_via(NetId(0), Point::mm(34.0, 5.0)),
+            ],
+            zones: vec![
+                FilledZone {
+                    net: n_stitch,
+                    layer: LayerId(0),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                        24.0, 20.0, 30.0, 24.0,
+                    )))],
+                },
+                FilledZone {
+                    net: n_stitch,
+                    layer: LayerId(1),
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                        24.0, 20.0, 30.0, 24.0,
+                    )))],
+                },
+            ],
+        };
+
+        let rep = check_drc(&board, &sol);
+        assert!(
+            rep.is_clean(),
+            "ViaDangling must be Severity::Warning and keep is_clean() == true: {:?}",
+            rep.violations
+        );
+
+        let dangling: Vec<_> = rep
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::ViaDangling { .. }))
+            .collect();
+        assert_eq!(
+            dangling.len(),
+            2,
+            "expected exactly 2 ViaDangling warnings (via#0 @ 0 layers, via#1 @ 1 layer): {:?}",
+            rep.violations
+        );
+        assert!(dangling.iter().all(|v| v.severity == Severity::Warning));
+        assert!(dangling.iter().any(|v| {
+            matches!(
+                &v.kind,
+                ViolationKind::ViaDangling {
+                    net,
+                    item,
+                    connected_layers: 0,
+                } if *net == n_zero && item == "via#0(N1)"
+            ) && v.location == Point::mm(10.0, 5.0)
+        }));
+        assert!(dangling.iter().any(|v| {
+            matches!(
+                &v.kind,
+                ViolationKind::ViaDangling {
+                    net,
+                    item,
+                    connected_layers: 1,
+                } if *net == n_one && item == "via#1(N2)"
+            ) && v.location == Point::mm(10.0, 10.0)
+        }));
     }
 }

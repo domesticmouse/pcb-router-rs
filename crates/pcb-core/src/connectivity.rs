@@ -6,9 +6,10 @@ use std::ops::ControlFlow;
 use crate::board::Pad;
 use crate::distance::{
     indexed_filled_polygons_within_distance_nm, pad_to_pad_distance_nm, point_to_pad_distance_nm,
-    point_to_segment_distance_nm, segment_to_pad_distance_nm, segment_to_segment_distance_nm,
+    point_to_segment_distance_nm, segment_to_pad_distance_nm, segment_to_pad_drill_distance_nm,
+    segment_to_segment_distance_nm,
 };
-use crate::geom::{Point, Rect};
+use crate::geom::Rect;
 use crate::ids::LayerId;
 use crate::solution::{Track, Via};
 use crate::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
@@ -187,15 +188,7 @@ where
 /// including its drilled barrel (`pad.drill`) when present.
 #[inline]
 pub fn pad_connectivity_bbox(pad: &Pad, eps: Nm) -> Rect {
-    let mut bb = pad.bbox();
-    if let Some(drill) = pad.drill {
-        let drill_bb = Rect::from_center_size(pad.position, drill, drill);
-        bb = Rect {
-            min: Point::new(bb.min.x.min(drill_bb.min.x), bb.min.y.min(drill_bb.min.y)),
-            max: Point::new(bb.max.x.max(drill_bb.max.x), bb.max.y.max(drill_bb.max.y)),
-        };
-    }
-    bb.expand(eps)
+    pad.total_bbox().expand(eps)
 }
 
 /// Conservative contact-query bounding box for a [`Track`] expanded by
@@ -235,10 +228,14 @@ pub fn pad_touches_track(pad: &Pad, track: &Track) -> bool {
 /// Returns `true` if same-net `pad` and `via` make **Electrical Contact**
 /// (`<= CONTACT_EPS_NM`) on at least one shared copper layer in `layers`.
 pub fn pad_touches_via(pad: &Pad, via: &Via, layers: &[LayerId]) -> bool {
-    layers
-        .iter()
-        .any(|&l| pad.layers.contains(l) && via.spans_layer(l))
-        && point_to_pad_distance_nm(via.position, pad) <= via.diameter.half_f64() + CONTACT_EPS_NM
+    let mut best_r: Option<f64> = None;
+    for &l in layers {
+        if pad.layers.contains(l) && via.spans_layer(l) {
+            let r = via.copper_diameter_on(l).half_f64();
+            best_r = Some(best_r.map_or(r, |prev| prev.max(r)));
+        }
+    }
+    best_r.is_some_and(|r| point_to_pad_distance_nm(via.position, pad) <= r + CONTACT_EPS_NM)
 }
 
 /// Returns `true` if same-net tracks `a` and `b` make **Electrical Contact**
@@ -254,15 +251,22 @@ pub fn track_touches_track(a: &Track, b: &Track) -> bool {
 pub fn track_touches_via(track: &Track, via: &Via) -> bool {
     via.spans_layer(track.layer)
         && point_to_segment_distance_nm(via.position, track.segment())
-            <= track.width.half_f64() + via.diameter.half_f64() + CONTACT_EPS_NM
+            <= track.width.half_f64()
+                + via.copper_diameter_on(track.layer).half_f64()
+                + CONTACT_EPS_NM
 }
 
 /// Returns `true` if same-net vias `a` and `b` make **Electrical Contact**
 /// (`<= CONTACT_EPS_NM`) on at least one shared copper layer in `layers`.
 pub fn via_touches_via(a: &Via, b: &Via, layers: &[LayerId]) -> bool {
-    layers.iter().any(|&l| a.spans_layer(l) && b.spans_layer(l))
-        && a.position.distance_nm(b.position)
-            <= a.diameter.half_f64() + b.diameter.half_f64() + CONTACT_EPS_NM
+    let mut best_r_sum: Option<f64> = None;
+    for &l in layers {
+        if a.spans_layer(l) && b.spans_layer(l) {
+            let r_sum = a.copper_diameter_on(l).half_f64() + b.copper_diameter_on(l).half_f64();
+            best_r_sum = Some(best_r_sum.map_or(r_sum, |prev| prev.max(r_sum)));
+        }
+    }
+    best_r_sum.is_some_and(|r_sum| a.position.distance_nm(b.position) <= r_sum + CONTACT_EPS_NM)
 }
 
 /// Returns `true` if same-net `pad` makes **Electrical Contact** (`<= CONTACT_EPS_NM`)
@@ -279,7 +283,7 @@ pub fn pad_touches_zone_poly(
     poly: &IndexedFilledPolygon<'_>,
 ) -> bool {
     if pad.layers.contains(layer) {
-        if poly.contains_point(pad.position) {
+        if poly.contains_point(pad.copper_center()) {
             return true;
         }
         let edge_query = pad_bbox.expand(Nm(1));
@@ -294,15 +298,15 @@ pub fn pad_touches_zone_poly(
             .is_break();
     }
     // Solid-flooded unflashed Through-Hole Pad (THT) plated barrel pierces all layers.
-    if let Some(drill) = pad.drill {
+    if pad.drill.is_some() {
         if poly.contains_point(pad.position) {
             return true;
         }
-        let threshold = drill.half_f64() + CONTACT_EPS_NM;
         let edge_query = pad_bbox.expand(Nm(1));
         return poly
             .query_all_edges_while(edge_query, |edge| {
-                if point_to_segment_distance_nm(pad.position, edge) <= threshold {
+                if segment_to_pad_drill_distance_nm(edge, pad).is_some_and(|d| d <= CONTACT_EPS_NM)
+                {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -363,7 +367,7 @@ pub fn via_touches_zone_poly(
     if poly.contains_point(via.position) {
         return true;
     }
-    let threshold = via.diameter.half_f64() + CONTACT_EPS_NM;
+    let threshold = via.copper_diameter_on(layer).half_f64() + CONTACT_EPS_NM;
     let edge_query = via_bbox.expand(Nm(1));
     poly.query_all_edges_while(edge_query, |edge| {
         if point_to_segment_distance_nm(via.position, edge) <= threshold {
@@ -615,6 +619,7 @@ pub fn build_net_connectivity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Point;
 
     #[test]
     fn union_find_merges_tracks_roots_and_halves_paths() {
@@ -700,13 +705,20 @@ mod tests {
         Pad {
             id: crate::ids::PadId(id),
             name: format!("P{id}"),
+            identity: None,
+            property: crate::board::PadProperty::None,
+            mask_layers: crate::board::PadMaskSides::default(),
             position: Point::nm(x, y),
+            copper_offset: Point::ORIGIN,
             shape: crate::board::PadShape::Circle { diameter: Nm(size) },
             rotation_mdeg: 0,
-            drill: drill.map(Nm),
+            drill: drill.map(|d| crate::board::DrillShape::Circle(Nm(d))),
             layers,
             net: Some(crate::ids::NetId(1)),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }
     }
 
@@ -721,14 +733,14 @@ mod tests {
     }
 
     fn mk_via(x: i64, y: i64, diameter: i64, drill: i64, start: LayerId, end: LayerId) -> Via {
-        Via {
-            position: Point::nm(x, y),
-            diameter: Nm(diameter),
-            drill: Nm(drill),
-            start_layer: start,
-            end_layer: end,
-            net: crate::ids::NetId(1),
-        }
+        Via::standard(
+            crate::ids::NetId(1),
+            Point::nm(x, y),
+            Nm(diameter),
+            Nm(drill),
+            start,
+            end,
+        )
     }
 
     fn mk_square(x0: i64, y0: i64, x1: i64, y1: i64) -> crate::solution::FilledPolygon {

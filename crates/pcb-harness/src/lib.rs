@@ -1,4 +1,5 @@
 pub mod fixtures;
+pub mod kicad_cli;
 pub mod scenarios;
 
 use std::cmp::Reverse;
@@ -17,9 +18,12 @@ use rayon::prelude::*;
 
 pub use fixtures::{
     EngineFixtureOverride, FixtureExpectation, FixtureOutcome, FixtureStatus, FixtureSuiteReport,
-    FixtureSummary, KicadFixture, ReferenceComparison, assert_kicad_fixtures, default_fixtures_dir,
-    list_manifest_fixtures, load_fixture_board, load_kicad_fixtures, load_kicad_fixtures_filtered,
-    run_kicad_fixture, run_kicad_suite, try_write_reference_svg, write_reference_svg,
+    FixtureSummary, KicadFixture, ReferenceComparison, SyntheticFixturePaths,
+    SyntheticKicadFixture, assert_kicad_fixtures, default_fixtures_dir,
+    default_synthetic_fixtures_dir, discover_synthetic_kicad_fixtures, list_manifest_fixtures,
+    load_fixture_board, load_kicad_fixtures, load_kicad_fixtures_filtered,
+    load_synthetic_kicad_fixture, load_synthetic_kicad_fixtures, run_kicad_fixture,
+    run_kicad_suite, try_write_reference_svg, write_reference_svg,
 };
 pub use scenarios::Scenario;
 
@@ -457,16 +461,28 @@ pub fn assert_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
     report
 }
 
+/// Returns `true` when a poured-board scenario outcome has `0` DRC errors and `0`
+/// pour-integrity warnings (`DeadCopperIsland` or `LayerRoleViolation`), while still
+/// allowing informational DFM/EMC diagnostics such as `ReferencePlaneVoid`.
+pub fn pour_outcome_is_clean(outcome: &ScenarioOutcome) -> bool {
+    outcome.passed()
+        && !outcome.drc.violations.iter().any(|v| {
+            matches!(
+                v.kind,
+                pcb_drc::ViolationKind::DeadCopperIsland { .. }
+                    | pcb_drc::ViolationKind::LayerRoleViolation { .. }
+            )
+        })
+}
+
 /// Convenience assertion for poured-board router integration tests: runs all canonical
 /// `pour_scenarios()`, emits SVGs + gallery under `<base>/pour/<router>/`, and panics with a
-/// formatted report if any fail (requiring `0` DRC errors and `0` DRC warnings).
+/// formatted report if any fail (requiring `0` DRC errors and `0` `DeadCopperIsland` /
+/// `LayerRoleViolation` warnings).
 pub fn assert_pour_suite_clean<R: Router + ?Sized>(router: &R) -> SuiteReport {
     let cfg = HarnessConfig::default().with_suite_subdir("pour");
     let report = run_suite(router, &scenarios::pour_scenarios(), &cfg);
-    let all_clean = report
-        .outcomes
-        .iter()
-        .all(|o| o.passed() && o.drc.warning_count() == 0);
+    let all_clean = report.outcomes.iter().all(pour_outcome_is_clean);
     assert!(
         all_clean,
         "Pour routing suite failed:\n{}",
@@ -563,7 +579,9 @@ mod tests {
     use super::*;
     use pcb_core::{Board, LayerId, Nm, Point, Rect};
     use pcb_drc::ViolationKind;
-    use pcb_io::{KicadMetadata, RuleSource};
+    use pcb_io::{
+        KicadCoordTransform, KicadMetadata, KicadNetEncoding, KicadUuidStyle, RuleSource,
+    };
 
     /// Minimal straight-line stub router for exercising harness runners, SVG
     /// emission, and DRC failure reporting in unit tests.
@@ -745,6 +763,10 @@ mod tests {
                 keepouts_count: 0,
                 edge_cuts_loops: 0,
                 original_origin_mm: (0.0, 0.0),
+                coord_transform: KicadCoordTransform::default(),
+                layer_names: std::collections::BTreeMap::new(),
+                net_encoding: KicadNetEncoding::ByName,
+                uuid_style: KicadUuidStyle::Uuid,
             },
             expectation: FixtureExpectation::default(),
             warnings: Vec::new(),
@@ -1038,7 +1060,15 @@ mod tests {
                     "min_clearance_mm": 0.1,
                     "min_via_diameter_mm": 0.45,
                     "min_via_drill_mm": 0.2,
-                    "min_via_annular_ring_mm": 0.1
+                    "min_via_annular_ring_mm": 0.1,
+                    "min_hole_clearance_mm": 0.25,
+                    "min_hole_to_hole_mm": 0.3,
+                    "nets": {
+                      "SIG": {
+                        "via_diameter_mm": 0.9,
+                        "via_drill_mm": 0.45
+                      }
+                    }
                   }
                 }
               }
@@ -1078,6 +1108,22 @@ mod tests {
         assert_eq!(
             explicit.board.rules.min_via_annular_ring,
             Some(Nm::from_mm(0.1))
+        );
+        let sig_net = explicit
+            .board
+            .nets
+            .iter()
+            .find(|n| n.name == "SIG")
+            .expect("SIG net");
+        assert_eq!(sig_net.via_diameter, Some(Nm::from_mm(0.9)));
+        assert_eq!(sig_net.via_drill, Some(Nm::from_mm(0.45)));
+        assert_eq!(
+            explicit.board.rules.min_hole_clearance,
+            Some(Nm::from_mm(0.25))
+        );
+        assert_eq!(
+            explicit.board.rules.min_hole_to_hole,
+            Some(Nm::from_mm(0.3))
         );
     }
 
@@ -1131,6 +1177,7 @@ mod tests {
                             | ViolationKind::BoardEdge { .. }
                             | ViolationKind::DeadCopperIsland { .. }
                             | ViolationKind::UnconnectedNet { .. }
+                            | ViolationKind::StarvedThermal { .. }
                     )
                 })
                 .count();
@@ -1280,6 +1327,10 @@ mod tests {
                 keepouts_count: 0,
                 edge_cuts_loops: 0,
                 original_origin_mm: (0.0, 0.0),
+                coord_transform: KicadCoordTransform::default(),
+                layer_names: std::collections::BTreeMap::new(),
+                net_encoding: KicadNetEncoding::ByName,
+                uuid_style: KicadUuidStyle::Uuid,
             },
             expectation: FixtureExpectation {
                 expect_pass: true,

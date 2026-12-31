@@ -420,24 +420,22 @@ impl<'a> GridEngine<'a> {
     ) -> Option<u32> {
         let active_net = ctx.net_id;
         let active_clr = ctx.active_clr;
+        let active_via_d = ctx.active_via_d;
+        let active_via_drill = ctx.active_via_drill;
         let present_penalty = ctx.present_penalty;
         let mut via_congestion = 0u32;
         for sl in lo..=hi {
             let sidx = self.idx(x, y, sl);
-            if self.is_static_via_blocked(sidx)
-                || self.pad_obstacles.is_via_blocked(
-                    self.geom,
-                    self.board,
-                    &self.pad_trees,
-                    self.max_clr,
-                    sidx,
-                    active_net,
-                    active_clr,
-                )
-                || self
-                    .fixed_copper
-                    .is_via_blocked(self.geom, self.board, sidx, active_net, active_clr)
-            {
+            if self.is_via_cell_blocked(
+                x,
+                y,
+                sl,
+                sidx,
+                active_net,
+                active_via_d,
+                active_via_drill,
+                active_clr,
+            ) {
                 return None;
             }
             let occ = self.occ_via[sidx] as u32;

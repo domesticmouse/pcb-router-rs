@@ -372,7 +372,9 @@ impl<'a> ForeignPowerZoneIndex<'a> {
             return true;
         }
 
-        let cand_copper_r = (board.rules.via_diameter.max(board.rules.via_drill).0 + 1) / 2;
+        let cand_copper_r = crate::geom::effective_via_copper_radius_nm(board, cand_net);
+        let cand_drill_r = crate::geom::ceil_half_i64(board.effective_via_drill(cand_net).0);
+        let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0);
 
         for pz in &self.zones {
             if pz.net == cand_net {
@@ -385,8 +387,14 @@ impl<'a> ForeignPowerZoneIndex<'a> {
                 .0
                 .max(pz.clearance_nm);
             // Match filler.rs's outward-conservative circumscribed Anti-Pad radius.
-            let cand_antipad_r_nm =
-                circumscribed_radius(cand_copper_r.saturating_add(eff_clr), CIRCLE_SIDES);
+            let raw_antipad_r = cand_copper_r
+                .saturating_add(eff_clr)
+                .max(if min_hole_clr > 0 {
+                    cand_drill_r.saturating_add(min_hole_clr)
+                } else {
+                    0
+                });
+            let cand_antipad_r_nm = circumscribed_radius(raw_antipad_r, CIRCLE_SIDES);
             let cand_antipad_r = cand_antipad_r_nm as f64;
             let min_web = pz.min_thickness_nm as f64;
             let check_radius_nm = cand_antipad_r_nm
@@ -462,15 +470,22 @@ impl<'a> ForeignPowerZoneIndex<'a> {
                             return ControlFlow::Continue(());
                         }
                         let other_copper_r = (other.diameter.max(other.drill).0 + 1) / 2;
+                        let other_drill_r = (other.drill.0 + 1) / 2;
                         let other_clr = legality
                             .net_clearances()
                             .effective_clearance(Some(pz.net), Some(other.net))
                             .0
                             .max(pz.clearance_nm);
-                        let other_antipad_r = circumscribed_radius(
-                            other_copper_r.saturating_add(other_clr),
-                            CIRCLE_SIDES,
-                        ) as f64;
+                        let raw_other_antipad_r =
+                            other_copper_r
+                                .saturating_add(other_clr)
+                                .max(if min_hole_clr > 0 {
+                                    other_drill_r.saturating_add(min_hole_clr)
+                                } else {
+                                    0
+                                });
+                        let other_antipad_r =
+                            circumscribed_radius(raw_other_antipad_r, CIRCLE_SIDES) as f64;
                         let req_dist =
                             cand_antipad_r + other_antipad_r + min_web + LEGAL_SAFETY_EPS_NM;
                         if pos.distance_nm(other.position) < req_dist {

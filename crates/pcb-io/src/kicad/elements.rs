@@ -1,19 +1,25 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pcb_core::{
-    IslandRemoval, Layer, LayerId, LayerRole, LayerSet, Net, NetId, Nm, PadConnection, PadShape,
-    ZoneOutline,
+    DrillShape, IslandRemoval, Layer, LayerId, LayerRole, LayerSet, Net, NetId, Nm, PadConnection,
+    PadIdentity, PadMaskSides, PadProperty, PadShape, Point, ViaKind, ViaProtection, ZoneOutline,
 };
 
 use crate::sexpr::{SExpr, children_in, find_child_in};
 
-use super::geometry::{parse_at_opt_rot, parse_pts_mm, parse_xy, transform_fp_point};
+use super::KicadNetEncoding;
+use super::geometry::{
+    build_custom_pad_polygons, build_trapezoid_pad_polygon, parse_at_opt_rot, parse_pts_mm,
+    parse_xy, transform_fp_point,
+};
 
 pub(super) struct NetRegistry<'a> {
     ignored: HashSet<&'a str>,
     nets: Vec<Net>,
     id_map: HashMap<u32, NetId>,
     name_map: HashMap<String, NetId>,
+    kicad_net_ids: BTreeMap<String, u32>,
+    saw_integer_nets: bool,
 }
 
 impl<'a> NetRegistry<'a> {
@@ -23,11 +29,18 @@ impl<'a> NetRegistry<'a> {
             nets: Vec::new(),
             id_map: HashMap::new(),
             name_map: HashMap::new(),
+            kicad_net_ids: BTreeMap::new(),
+            saw_integer_nets: false,
         }
     }
 
     pub(super) fn register_declared(&mut self, k_num: u32, name: &str) {
-        if k_num == 0 || name.is_empty() || self.ignored.contains(name) {
+        self.saw_integer_nets = true;
+        if k_num == 0 || name.is_empty() {
+            return;
+        }
+        self.kicad_net_ids.entry(name.to_string()).or_insert(k_num);
+        if self.ignored.contains(name) {
             return;
         }
         if let Some(id) = self.intern_name(name) {
@@ -54,17 +67,23 @@ impl<'a> NetRegistry<'a> {
         let expr = net_expr?;
         let first = expr.get(1)?;
         if let Some(k_num) = first.as_u32() {
+            if self.saw_integer_nets || expr.get(2).is_some() {
+                self.saw_integer_nets = true;
+            }
             if k_num == 0 {
                 return None;
             }
             if let Some(&id) = self.id_map.get(&k_num) {
                 return Some(id);
             }
-            if let Some(name) = expr.get(2).and_then(SExpr::as_atom)
-                && let Some(id) = self.intern_name(name)
-            {
-                self.id_map.insert(k_num, id);
-                return Some(id);
+            if let Some(name) = expr.get(2).and_then(SExpr::as_atom) {
+                if !name.is_empty() {
+                    self.kicad_net_ids.entry(name.to_string()).or_insert(k_num);
+                }
+                if let Some(id) = self.intern_name(name) {
+                    self.id_map.insert(k_num, id);
+                    return Some(id);
+                }
             }
             return None;
         }
@@ -72,8 +91,13 @@ impl<'a> NetRegistry<'a> {
         self.intern_name(name)
     }
 
-    pub(super) fn into_parts(self) -> (Vec<Net>, HashMap<String, NetId>) {
-        (self.nets, self.name_map)
+    pub(super) fn into_parts(self) -> (Vec<Net>, HashMap<String, NetId>, KicadNetEncoding) {
+        let encoding = if self.saw_integer_nets {
+            KicadNetEncoding::IntegerIds(self.kicad_net_ids)
+        } else {
+            KicadNetEncoding::ByName
+        };
+        (self.nets, self.name_map, encoding)
     }
 }
 
@@ -134,14 +158,48 @@ pub(super) fn parse_keepout_zone(
 
 pub(super) struct RawPad {
     pub(super) name: String,
+    pub(super) identity: Option<PadIdentity>,
+    pub(super) property: PadProperty,
+    pub(super) mask_layers: PadMaskSides,
     pub(super) pos: (f64, f64),
+    pub(super) copper_offset: Point,
     pub(super) shape: PadShape,
     pub(super) rotation_mdeg: i32,
     pub(super) layers: LayerSet,
     pub(super) net: Option<NetId>,
-    pub(super) drill: Option<Nm>,
+    pub(super) drill: Option<DrillShape>,
     pub(super) is_plated_tht: bool,
     pub(super) zone_connect: Option<PadConnection>,
+    pub(super) clearance: Option<Nm>,
+    pub(super) remove_unused_layers: bool,
+    pub(super) keep_end_layers: bool,
+    pub(super) teardrops_enabled: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub(super) struct RawViaProtectionOverride {
+    pub(super) tented_front: Option<bool>,
+    pub(super) tented_back: Option<bool>,
+    pub(super) filled: Option<bool>,
+    pub(super) capped: Option<bool>,
+}
+
+impl RawViaProtectionOverride {
+    pub(super) fn resolve(self, board_default: ViaProtection) -> Option<ViaProtection> {
+        if self.tented_front.is_none()
+            && self.tented_back.is_none()
+            && self.filled.is_none()
+            && self.capped.is_none()
+        {
+            return None;
+        }
+        Some(ViaProtection {
+            tented_front: self.tented_front.unwrap_or(board_default.tented_front),
+            tented_back: self.tented_back.unwrap_or(board_default.tented_back),
+            filled: self.filled.unwrap_or(board_default.filled),
+            capped: self.capped.unwrap_or(board_default.capped),
+        })
+    }
 }
 
 pub(super) struct RawTrack {
@@ -159,6 +217,30 @@ pub(super) struct RawVia {
     pub(super) drill_mm: f64,
     pub(super) start_layer: LayerId,
     pub(super) end_layer: LayerId,
+    pub(super) protection_override: RawViaProtectionOverride,
+    pub(super) kind: ViaKind,
+    pub(super) remove_unused_layers: bool,
+    pub(super) keep_end_layers: bool,
+}
+
+/// Parse a KiCad boolean child flag supporting both KiCad 8–10 `(tag yes|no)` and
+/// KiCad 6–7 bare `(tag)` presence syntax.
+pub(super) fn parse_kicad_bool_flag(parent: &[SExpr<'_>], tag: &str) -> Option<bool> {
+    let expr = find_child_in(parent, tag)?;
+    match expr.get(1).and_then(SExpr::as_atom) {
+        None => Some(true),
+        Some("yes" | "true") => Some(true),
+        Some("no" | "false") => Some(false),
+        Some(_) => None,
+    }
+}
+
+/// Parse the optional via kind atom at index 1 of `(via [blind|micro] ...)`.
+pub(super) fn parse_via_kind(via: &[SExpr<'_>]) -> ViaKind {
+    match via.get(1).and_then(SExpr::as_atom) {
+        Some("micro") => ViaKind::Micro,
+        _ => ViaKind::Standard,
+    }
 }
 
 pub(super) struct RawKeepout {
@@ -179,6 +261,7 @@ pub(super) struct RawZoneOutline {
     pub(super) thermal_gap_mm: f64,
     pub(super) thermal_bridge_width_mm: f64,
     pub(super) island_removal: IslandRemoval,
+    pub(super) min_resolved_spokes: Option<u8>,
 }
 
 pub(super) struct ZonePourRules {
@@ -189,6 +272,7 @@ pub(super) struct ZonePourRules {
     pub(super) thermal_gap_mm: f64,
     pub(super) thermal_bridge_width_mm: f64,
     pub(super) island_removal: IslandRemoval,
+    pub(super) min_resolved_spokes: Option<u8>,
 }
 
 /// KiCad default minimum island area (`10.0 mm²`) when `island_removal_mode == 2`
@@ -252,6 +336,26 @@ pub(super) fn parse_zone_pour_rules(
     let mut thermal_gap_mm = default_tg;
     let mut thermal_bridge_width_mm = default_tbw;
     let mut island_removal = IslandRemoval::Always;
+    let parse_min_spokes = |parent: &[SExpr<'_>],
+                            ctx_label: &str,
+                            warnings: &mut Vec<String>|
+     -> Option<u8> {
+        let expr = find_child_in(parent, "min_resolved_spokes")?;
+        match expr
+            .get(1)
+            .and_then(SExpr::as_u32)
+            .and_then(|v| u8::try_from(v).ok())
+        {
+            Some(v) => Some(v),
+            None => {
+                warnings.push(format!(
+                        "{zone_desc} has invalid {ctx_label}(min_resolved_spokes ...); ignoring override"
+                    ));
+                None
+            }
+        }
+    };
+    let mut min_resolved_spokes = parse_min_spokes(zone, "", warnings);
 
     if let Some(fill) = find_child_in(zone, "fill") {
         if let Some(mode) = find_child_in(fill, "mode").and_then(|m| m.get(1)?.as_atom())
@@ -312,6 +416,9 @@ pub(super) fn parse_zone_pour_rules(
                 }
             }
         }
+        if min_resolved_spokes.is_none() {
+            min_resolved_spokes = parse_min_spokes(fill, "fill ", warnings);
+        }
     }
 
     ZonePourRules {
@@ -322,6 +429,7 @@ pub(super) fn parse_zone_pour_rules(
         thermal_gap_mm,
         thermal_bridge_width_mm,
         island_removal,
+        min_resolved_spokes,
     }
 }
 
@@ -521,15 +629,139 @@ pub(super) fn extract_footprint_ref(fp: &[SExpr<'_>], index: usize) -> String {
     format!("FP{index}")
 }
 
+/// Parse a positive local `(clearance <mm>)` override on a footprint or pad.
+///
+/// In KiCad, `(clearance 0)` (or omitted) means "inherit from parent footprint / netclass",
+/// and non-positive or non-finite values are ignored.
+pub(super) fn parse_clearance_override(expr: &[SExpr<'_>]) -> Option<Nm> {
+    let val_mm = find_child_in(expr, "clearance")?.get(1)?.as_f64()?;
+    if val_mm.is_finite() && val_mm > 0.0 {
+        let nm = Nm::from_mm(val_mm);
+        (nm > Nm::ZERO).then_some(nm)
+    } else {
+        None
+    }
+}
+
+pub(super) fn parse_footprint_dnp_or_board_only(fp: &[SExpr<'_>]) -> bool {
+    if let Some(attr) = find_child_in(fp, "attr")
+        && attr
+            .iter()
+            .skip(1)
+            .filter_map(SExpr::as_atom)
+            .any(|tok| matches!(tok, "dnp" | "board_only"))
+    {
+        return true;
+    }
+    if let Some(dnp) = find_child_in(fp, "dnp")
+        && dnp.get(1).and_then(SExpr::as_atom) == Some("yes")
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn parse_via_protection_tokens(
+    node: &[SExpr<'_>],
+    tenting_none_means_untented: bool,
+) -> RawViaProtectionOverride {
+    let mut ov = RawViaProtectionOverride::default();
+    if let Some(tenting) = find_child_in(node, "tenting") {
+        let front_node = find_child_in(tenting, "front");
+        let back_node = find_child_in(tenting, "back");
+        if front_node.is_some() || back_node.is_some() {
+            if let Some(val) = front_node
+                .and_then(|n| n.get(1)?.as_atom())
+                .and_then(parse_yes_no)
+            {
+                ov.tented_front = Some(val);
+            }
+            if let Some(val) = back_node
+                .and_then(|n| n.get(1)?.as_atom())
+                .and_then(parse_yes_no)
+            {
+                ov.tented_back = Some(val);
+            }
+        } else {
+            let atoms: Vec<&str> = tenting.iter().skip(1).filter_map(SExpr::as_atom).collect();
+            if atoms.contains(&"none") {
+                if tenting_none_means_untented {
+                    ov.tented_front = Some(false);
+                    ov.tented_back = Some(false);
+                }
+            } else if atoms.contains(&"front") || atoms.contains(&"back") {
+                ov.tented_front = Some(atoms.contains(&"front"));
+                ov.tented_back = Some(atoms.contains(&"back"));
+            }
+        }
+    }
+    if let Some(val) = find_child_in(node, "filling")
+        .and_then(|n| n.get(1)?.as_atom())
+        .and_then(parse_yes_no)
+    {
+        ov.filled = Some(val);
+    }
+    if let Some(val) = find_child_in(node, "capping")
+        .and_then(|n| n.get(1)?.as_atom())
+        .and_then(parse_yes_no)
+    {
+        ov.capped = Some(val);
+    }
+    ov
+}
+
+pub(super) fn parse_via_protection_override(via: &[SExpr<'_>]) -> RawViaProtectionOverride {
+    // In KiCad 10, `(via ... (tenting none))` means "inherit board default".
+    parse_via_protection_tokens(via, false)
+}
+
+pub(super) fn parse_yes_no(atom: &str) -> Option<bool> {
+    match atom {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_pad_property(pad: &[SExpr<'_>]) -> PadProperty {
+    let Some(prop) = find_child_in(pad, "property").and_then(|p| p.get(1)?.as_atom()) else {
+        return PadProperty::None;
+    };
+    match prop {
+        "pad_prop_heatsink" => PadProperty::Heatsink,
+        "pad_prop_bga" => PadProperty::Bga,
+        "pad_prop_testpoint" => PadProperty::TestPoint,
+        "pad_prop_fiducial_glob" | "pad_prop_fiducial_loc" => PadProperty::Fiducial,
+        "pad_prop_castellated" => PadProperty::Castellated,
+        "pad_prop_mechanical" => PadProperty::Mechanical,
+        "pad_prop_pressfit" => PadProperty::Pressfit,
+        _ => PadProperty::None,
+    }
+}
+
+fn parse_pad_mask_sides(layers_names: &[&str]) -> PadMaskSides {
+    let front = layers_names
+        .iter()
+        .any(|&l| matches!(l, "F.Mask" | "*.Mask" | "F&B.Mask"));
+    let back = layers_names
+        .iter()
+        .any(|&l| matches!(l, "B.Mask" | "*.Mask" | "F&B.Mask"));
+    PadMaskSides { front, back }
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(super) fn parse_raw_pad(
     pad: &[SExpr<'_>],
     refdes: &str,
+    fp_dnp_or_board_only: bool,
     fp_pose: (f64, f64, f64),
     fp_zone_connect: Option<PadConnection>,
+    fp_clearance: Option<Nm>,
     layer_map: &HashMap<String, LayerId>,
     total_layers: usize,
     net_registry: &mut NetRegistry<'_>,
+    arc_tol: f64,
+    arc_cap_hits: &mut usize,
     pad_warnings: &mut usize,
     warnings: &mut Vec<String>,
 ) -> Option<RawPad> {
@@ -543,17 +775,43 @@ pub(super) fn parse_raw_pad(
     let rotation_mdeg = ((abs_rot_deg * 1000.0).round() as i32).rem_euclid(360_000);
 
     let (w_mm, h_mm) = parse_xy(find_child_in(pad, "size"))?;
-    let drill_mm = parse_pad_drill_mm(find_child_in(pad, "drill"));
+    let (parsed_drill, drill_offset) = parse_pad_drill(find_child_in(pad, "drill"));
+    // KiCad encodes `(offset ox oy)` inside `(drill ...)` (and defensively check pad-level).
+    // KiCad pad-local Y is +Y down; flip Y into canonical math (+Y up) coordinates: `(+ox, -oy)`.
+    let copper_offset = drill_offset
+        .or_else(|| parse_xy(find_child_in(pad, "offset")))
+        .filter(|(ox, oy)| ox.is_finite() && oy.is_finite())
+        .map(|(ox, oy)| Point::nm(Nm::from_mm(ox).0, -Nm::from_mm(oy).0))
+        .unwrap_or(Point::ORIGIN);
+    // Positive pad-level `(clearance X)` overrides footprint-level `(clearance X)`.
+    let clearance = parse_clearance_override(pad).or(fp_clearance);
 
     let layers_names: Vec<&str> = find_child_in(pad, "layers")
         .map(|l| l.iter().skip(1).filter_map(SExpr::as_atom).collect())
         .unwrap_or_default();
+    let property = parse_pad_property(pad);
+    let mask_layers = parse_pad_mask_sides(&layers_names);
+    let identity = Some(PadIdentity {
+        refdes: refdes.to_string(),
+        number: pad_num.to_string(),
+        dnp_or_board_only: fp_dnp_or_board_only,
+    });
 
-    // Non-plated through-holes (mounting holes) have no copper, but their drill hole
-    // still acts as an all-layer mechanical obstacle.
+    // Non-plated through-holes (mounting holes and NPTH oval slots) have no copper, but
+    // their drill hole acts as an all-layer mechanical obstacle (honoring local clearance
+    // overrides and, for NPTH oval slots, board edge_clearance via Signed Board Margin).
     if pad_type == "np_thru_hole" {
-        let d = Nm::from_mm(drill_mm.unwrap_or(w_mm.max(h_mm)));
-        if d <= Nm::ZERO {
+        let drill_shape = parsed_drill.unwrap_or_else(|| {
+            if shape_str == "oval" && (w_mm - h_mm).abs() >= 1e-6 {
+                DrillShape::Oval {
+                    width: Nm::from_mm(w_mm),
+                    height: Nm::from_mm(h_mm),
+                }
+            } else {
+                DrillShape::Circle(Nm::from_mm(w_mm.max(h_mm)))
+            }
+        });
+        if !drill_shape.is_positive() {
             return None;
         }
         let name = if pad_num.is_empty() {
@@ -561,16 +819,29 @@ pub(super) fn parse_raw_pad(
         } else {
             format!("{refdes}.{pad_num}")
         };
+        let npth_rot = if drill_shape.is_oval() {
+            rotation_mdeg
+        } else {
+            0
+        };
         return Some(RawPad {
             name,
+            identity,
+            property,
+            mask_layers,
             pos,
-            shape: PadShape::Circle { diameter: d },
-            rotation_mdeg: 0,
+            copper_offset: Point::ORIGIN,
+            shape: drill_shape.as_pad_shape(),
+            rotation_mdeg: npth_rot,
             layers: LayerSet::All,
             net: None,
-            drill: Some(d),
+            drill: Some(drill_shape),
             is_plated_tht: false,
             zone_connect: None,
+            clearance,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+            teardrops_enabled: false,
         });
     }
 
@@ -617,8 +888,35 @@ pub(super) fn parse_raw_pad(
                 }
             }
         }
+        "trapezoid" => {
+            let (dx_mm, dy_mm) = parse_xy(find_child_in(pad, "rect_delta")).unwrap_or((0.0, 0.0));
+            if let Some(poly) = build_trapezoid_pad_polygon(w_mm, h_mm, dx_mm, dy_mm) {
+                PadShape::Polygons(vec![poly])
+            } else {
+                PadShape::Rect {
+                    width: Nm::from_mm(w_mm),
+                    height: Nm::from_mm(h_mm),
+                }
+            }
+        }
+        "custom" => {
+            if let Some(polys) = build_custom_pad_polygons(pad, w_mm, h_mm, arc_tol, arc_cap_hits) {
+                PadShape::Polygons(polys)
+            } else {
+                if *pad_warnings < MAX_PAD_WARNINGS {
+                    *pad_warnings += 1;
+                    warnings.push(format!(
+                        "approximated 'custom' pad {refdes}.{pad_num} as bounding rect"
+                    ));
+                }
+                PadShape::Rect {
+                    width: Nm::from_mm(w_mm),
+                    height: Nm::from_mm(h_mm),
+                }
+            }
+        }
         other => {
-            if (other == "custom" || other == "trapezoid") && *pad_warnings < MAX_PAD_WARNINGS {
+            if *pad_warnings < MAX_PAD_WARNINGS {
                 *pad_warnings += 1;
                 warnings.push(format!(
                     "approximated '{other}' pad {refdes}.{pad_num} as bounding rect"
@@ -632,7 +930,7 @@ pub(super) fn parse_raw_pad(
     };
 
     let drill = if pad_type == "thru_hole" {
-        drill_mm.map(Nm::from_mm).filter(|&d| d > Nm::ZERO)
+        parsed_drill.filter(|d| d.is_positive())
     } else {
         None
     };
@@ -660,9 +958,19 @@ pub(super) fn parse_raw_pad(
         ));
     }
 
+    let remove_unused_layers = parse_kicad_bool_flag(pad, "remove_unused_layers").unwrap_or(false);
+    let keep_end_layers = parse_kicad_bool_flag(pad, "keep_end_layers").unwrap_or(false);
+    let teardrops_enabled = find_child_in(pad, "teardrops")
+        .and_then(|td| parse_kicad_bool_flag(td, "enabled"))
+        .unwrap_or(false);
+
     Some(RawPad {
         name,
+        identity,
+        property,
+        mask_layers,
         pos,
+        copper_offset,
         shape,
         rotation_mdeg,
         layers,
@@ -670,17 +978,34 @@ pub(super) fn parse_raw_pad(
         drill,
         is_plated_tht,
         zone_connect,
+        clearance,
+        remove_unused_layers,
+        keep_end_layers,
+        teardrops_enabled,
     })
 }
 
-fn parse_pad_drill_mm(drill_expr: Option<&[SExpr<'_>]>) -> Option<f64> {
-    let list = drill_expr?;
-    let first = list.get(1)?;
-    if first.as_atom() == Some("oval") {
-        let a = list.get(2).and_then(SExpr::as_f64)?;
-        let b = list.get(3).and_then(SExpr::as_f64).unwrap_or(a);
-        Some(a.max(b))
+fn parse_pad_drill(drill_expr: Option<&[SExpr<'_>]>) -> (Option<DrillShape>, Option<(f64, f64)>) {
+    let Some(list) = drill_expr else {
+        return (None, None);
+    };
+    let offset = parse_xy(find_child_in(list, "offset"));
+    let Some(first) = list.get(1) else {
+        return (None, offset);
+    };
+    let shape = if first.as_atom() == Some("oval") {
+        let a = list.get(2).and_then(SExpr::as_f64);
+        let b = list.get(3).and_then(SExpr::as_f64);
+        match (a, b) {
+            (Some(w), Some(h)) if (w - h).abs() >= 1e-6 => Some(DrillShape::Oval {
+                width: Nm::from_mm(w),
+                height: Nm::from_mm(h),
+            }),
+            (Some(d), _) => Some(DrillShape::Circle(Nm::from_mm(d))),
+            _ => None,
+        }
     } else {
-        first.as_f64()
-    }
+        first.as_f64().map(|d| DrillShape::Circle(Nm::from_mm(d)))
+    };
+    (shape, offset)
 }

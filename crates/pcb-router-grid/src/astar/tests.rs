@@ -27,11 +27,15 @@ impl<'a> GridEngine<'a> {
         let active_clr = self
             .board
             .effective_clearance(Some(active_net), Some(active_net));
+        let active_via_d = self.board.effective_via_diameter(active_net);
+        let active_via_drill = self.board.effective_via_drill(active_net);
         self.astar_search_to_tree(
             NetSearchContext {
                 net_id: active_net,
                 active_w,
                 active_clr,
+                active_via_d,
+                active_via_drill,
                 present_penalty,
                 observer: None,
             },
@@ -64,7 +68,7 @@ fn via_legality_refuses_tht_disallowed_smd_foreign_pad_and_same_net_halo() {
     //    under `allow_via_in_pad = true`.
     let mut b = Board::builder("via_legality_a", Rect::from_mm(0.0, 0.0, 20.0, 14.0)).layers(2);
     b = b.rules(pcb_core::DesignRules {
-        allow_via_in_pad: true,
+        via_in_pad: pcb_core::ViaInPadPolicy::AllowAll,
         ..Default::default()
     });
     let sig = b.add_net("SIG");
@@ -78,7 +82,7 @@ fn via_legality_refuses_tht_disallowed_smd_foreign_pad_and_same_net_halo() {
         0,
         LayerSet::Single(LayerId(0)),
         Some(sig),
-        Some(Nm::from_mm(0.8)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
     );
     b.add_smd_circle_pad(
         "FOREIGN_L1",
@@ -196,7 +200,10 @@ fn via_legality_refuses_tht_disallowed_smd_foreign_pad_and_same_net_halo() {
         Some(sig2),
     );
     let board_b = b2.build();
-    assert!(!board_b.rules.allow_via_in_pad);
+    assert_eq!(
+        board_b.rules.via_in_pad,
+        pcb_core::ViaInPadPolicy::ThermalPadsOnly
+    );
     let mut engine_b = GridEngine::new(&board_b, &cfg).expect("engine_b");
     engine_b
         .pad_obstacles
@@ -397,6 +404,8 @@ fn reversed_astar_seeds_linear_in_pins_on_100_pin_net_and_handles_tree_gen_wrapa
                 net_id: gnd,
                 active_w: board.rules.trace_width,
                 active_clr: board.rules.clearance,
+                active_via_d: board.rules.via_diameter,
+                active_via_drill: board.rules.via_drill,
                 present_penalty: 400,
                 observer: None,
             },
@@ -441,6 +450,8 @@ fn reversed_astar_seeds_linear_in_pins_on_100_pin_net_and_handles_tree_gen_wrapa
                 net_id: gnd,
                 active_w: board.rules.trace_width,
                 active_clr: board.rules.clearance,
+                active_via_d: board.rules.via_diameter,
+                active_via_drill: board.rules.via_drill,
                 present_penalty: 400,
                 observer: None,
             },
@@ -475,6 +486,8 @@ fn reversed_astar_seeds_linear_in_pins_on_100_pin_net_and_handles_tree_gen_wrapa
                 net_id: gnd,
                 active_w: board.rules.trace_width,
                 active_clr: board.rules.clearance,
+                active_via_d: board.rules.via_diameter,
+                active_via_drill: board.rules.via_drill,
                 present_penalty: 400,
                 observer: None,
             },
@@ -536,7 +549,11 @@ fn layer_bbox_octile_heuristic_prim_mst_and_conflict_helpers() {
     let mk_pad = |id: u32, x: f64, y: f64| Pad {
         id: pcb_core::PadId(id),
         name: format!("P{id}"),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(x, y),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: PadShape::Circle {
             diameter: Nm::from_mm(0.5),
         },
@@ -545,6 +562,9 @@ fn layer_bbox_octile_heuristic_prim_mst_and_conflict_helpers() {
         net: None,
         drill: None,
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let p0 = mk_pad(0, 0.0, 0.0);
     let p1 = mk_pad(1, 10.0, 0.0);
@@ -935,6 +955,8 @@ fn pad_entry_tiers_stub_clear_and_astar_diag_and_seed_costs() {
                 net_id: n1,
                 active_w: w,
                 active_clr: clr,
+                active_via_d: Nm::from_um(600),
+                active_via_drill: Nm::from_um(300),
                 present_penalty: 400,
                 observer: None,
             },
@@ -955,6 +977,8 @@ fn pad_entry_tiers_stub_clear_and_astar_diag_and_seed_costs() {
                 net_id: n1,
                 active_w: w,
                 active_clr: clr,
+                active_via_d: Nm::from_um(600),
+                active_via_drill: Nm::from_um(300),
                 present_penalty: 400,
                 observer: None,
             },
@@ -980,6 +1004,8 @@ fn pad_entry_tiers_stub_clear_and_astar_diag_and_seed_costs() {
                 net_id: n1,
                 active_w: w,
                 active_clr: clr,
+                active_via_d: Nm::from_um(600),
+                active_via_drill: Nm::from_um(300),
                 present_penalty: 400,
                 observer: None,
             },
@@ -1004,6 +1030,8 @@ fn pad_entry_tiers_stub_clear_and_astar_diag_and_seed_costs() {
                 net_id: n1,
                 active_w: w,
                 active_clr: clr,
+                active_via_d: Nm::from_um(600),
+                active_via_drill: Nm::from_um(300),
                 present_penalty: 400,
                 observer: None,
             },
@@ -1029,6 +1057,8 @@ fn pad_entry_tiers_stub_clear_and_astar_diag_and_seed_costs() {
                 net_id: n1,
                 active_w: w,
                 active_clr: clr,
+                active_via_d: Nm::from_um(600),
+                active_via_drill: Nm::from_um(300),
                 present_penalty: 400,
                 observer: None,
             },
@@ -1054,6 +1084,8 @@ fn pad_entry_tiers_stub_clear_and_astar_diag_and_seed_costs() {
                 net_id: n1,
                 active_w: board1.rules.trace_width,
                 active_clr: clr,
+                active_via_d: board1.rules.via_diameter,
+                active_via_drill: board1.rules.via_drill,
                 present_penalty: 400,
                 observer: None,
             },
@@ -1090,7 +1122,7 @@ fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel()
     b.add_pad(
         "SW0",
         Point::mm(2.0, 2.0),
-        pad_circle,
+        pad_circle.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n_slash_sw),
@@ -1099,7 +1131,7 @@ fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel()
     b.add_pad(
         "SW1",
         Point::mm(4.0, 4.0),
-        pad_circle,
+        pad_circle.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n_slash_sw),
@@ -1109,7 +1141,7 @@ fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel()
     b.add_pad(
         "NE0",
         Point::mm(4.0, 8.0),
-        pad_circle,
+        pad_circle.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n_slash_ne),
@@ -1118,7 +1150,7 @@ fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel()
     b.add_pad(
         "NE1",
         Point::mm(2.0, 6.0),
-        pad_circle,
+        pad_circle.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n_slash_ne),
@@ -1128,7 +1160,7 @@ fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel()
     b.add_pad(
         "SE0",
         Point::mm(8.0, 2.0),
-        pad_circle,
+        pad_circle.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n_bslash_se),
@@ -1137,7 +1169,7 @@ fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel()
     b.add_pad(
         "SE1",
         Point::mm(6.0, 4.0),
-        pad_circle,
+        pad_circle.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n_bslash_se),
@@ -1147,7 +1179,7 @@ fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel()
     b.add_pad(
         "NW0",
         Point::mm(6.0, 8.0),
-        pad_circle,
+        pad_circle.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(n_bslash_nw),
@@ -1192,7 +1224,7 @@ fn route_net_records_directional_diagonals_and_respects_pad_blocked_via_barrel()
             via_diameter: Nm::from_mm(0.4),
             via_drill: Nm::from_mm(0.2),
             edge_clearance: Nm::from_mm(0.3),
-            allow_via_in_pad: true,
+            via_in_pad: pcb_core::ViaInPadPolicy::AllowAll,
             ..Default::default()
         });
     let n_main = b3.add_net_with_rules("MAIN", Some(Nm::from_mm(1.0)), None);
@@ -1355,6 +1387,11 @@ fn collect_route_conflicts_and_initial_ripup_route_and_run_preservation() {
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let seed = RouteSeed {
         allow_ripup: true,
@@ -1492,6 +1529,11 @@ fn collect_route_conflicts_and_initial_ripup_route_and_run_preservation() {
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let seed_v = RouteSeed {
         allow_ripup: true,
@@ -1527,6 +1569,9 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
                 via_drill: Nm::from_um(300),
                 edge_clearance: Nm::from_um(300),
                 allow_blind_buried_vias: allow_bb,
+                allow_microvias: false,
+                min_microvia_diameter: None,
+                min_microvia_drill: None,
                 ..Default::default()
             });
         let n1 = b.add_net("N1");
@@ -1616,7 +1661,7 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
             0,
             LayerSet::All,
             Some(n1),
-            Some(Nm::from_mm(0.4)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.4))),
         );
         // - Keepout-covered THT pad at (18.0, 6.0) (keepout on F.Cu and B.Cu -> Tier 3)
         b.add_pad(
@@ -1628,7 +1673,7 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
             0,
             LayerSet::All,
             Some(n1),
-            Some(Nm::from_mm(0.4)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.4))),
         );
         b.add_keepout("KO_T3", Rect::from_mm(16.5, 4.5, 19.5, 7.5), LayerSet::All);
         // - SMD pad ONLY on In1.Cu (Power layer) at (18.0, 9.0)
@@ -1704,6 +1749,11 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Fixed via of n1 at (4.0, 6.0) inside KO_VIA
             Via {
@@ -1713,6 +1763,11 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Fixed via of n1 at (6.0, 6.0) on FP_VIA
             Via {
@@ -1722,6 +1777,11 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Fixed via of n1 at (8.0, 6.0) on foreign fixed track
             Via {
@@ -1731,6 +1791,11 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Foreign fixed via blocking Power trunk at (13.0, 12.0) on F.Cu..B.Cu
             Via {
@@ -1740,6 +1805,11 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
             // Foreign fixed via blocking Power trunk at (17.0, 12.0) on In1.Cu..B.Cu
             Via {
@@ -1749,6 +1819,11 @@ fn stamp_component_seeded_targets_and_resolve_pad_entries_edge_cases() {
                 drill: Nm::from_um(300),
                 start_layer: LayerId(1),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             },
         ],
         plane_trunks: vec![
@@ -2154,6 +2229,7 @@ fn wide_trace_via_does_not_land_on_track_blocked_non_target_cell() {
             eng.max_clr,
             landing_l1,
             n_wide,
+            board.effective_via_diameter(n_wide),
             active_clr,
         ),
         "landing cell must be via-legal to exercise the wide-trace via-landing bug"
@@ -2646,7 +2722,7 @@ fn is_stub_clear_enforces_unflashed_barrel_and_entries_remain_flashed_only() {
         0,
         pcb_core::LayerSet::Some(vec![pcb_core::LayerId(0), pcb_core::LayerId(3)]),
         Some(n1),
-        Some(Nm::from_mm(0.6)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
     );
     b.add_smd_circle_pad(
         "N1_END",
@@ -2666,7 +2742,7 @@ fn is_stub_clear_enforces_unflashed_barrel_and_entries_remain_flashed_only() {
         0,
         pcb_core::LayerSet::Some(vec![pcb_core::LayerId(0), pcb_core::LayerId(3)]),
         Some(n2),
-        Some(Nm::from_mm(0.8)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
     );
     // Foreign flashed THT pad with drill (1.0 mm) > shape (0.6 mm) at (14.0, 6.0).
     b.add_pad(
@@ -2678,7 +2754,7 @@ fn is_stub_clear_enforces_unflashed_barrel_and_entries_remain_flashed_only() {
         0,
         pcb_core::LayerSet::All,
         Some(n2),
-        Some(Nm::from_mm(1.0)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
     );
     let board = b.build();
     let cfg = crate::GridConfig::default();
@@ -3604,6 +3680,8 @@ fn astar_edge_nearby_bit_guards_and_tier3_source_fixed_copper_boundary() {
                 net_id: n1,
                 active_w: w,
                 active_clr: clr,
+                active_via_d: Nm::from_um(600),
+                active_via_drill: Nm::from_um(300),
                 present_penalty: 400,
                 observer: None,
             },
@@ -3625,6 +3703,8 @@ fn astar_edge_nearby_bit_guards_and_tier3_source_fixed_copper_boundary() {
             net_id: n1,
             active_w: w,
             active_clr: clr,
+            active_via_d: Nm::from_um(600),
+            active_via_drill: Nm::from_um(300),
             present_penalty: 400,
             observer: None,
         },

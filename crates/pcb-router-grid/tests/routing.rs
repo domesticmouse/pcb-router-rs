@@ -666,7 +666,7 @@ fn symmetric_smd_via_in_pad_offgrid_stubs_and_converging_dedup() {
     // contact-only stub emission produces ZERO redundant L0 off-grid stubs.
     let mut b = Board::builder("offgrid_vip", Rect::from_mm(0.0, 0.0, 20.0, 14.0)).layers(2);
     b = b.rules(pcb_core::DesignRules {
-        allow_via_in_pad: true,
+        via_in_pad: pcb_core::ViaInPadPolicy::AllowAll,
         ..Default::default()
     });
     let n1 = b.add_net("N1");
@@ -1667,7 +1667,7 @@ fn fine_pitch_pad_entry_neckdown_emits_narrow_stub_and_full_width_trunk() {
     b.add_pad(
         "U1.1",
         Point::mm(4.5, 6.0),
-        fine_shape,
+        fine_shape.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(sig_l),
@@ -1676,7 +1676,7 @@ fn fine_pitch_pad_entry_neckdown_emits_narrow_stub_and_full_width_trunk() {
     b.add_pad(
         "U1.2",
         Point::mm(5.0, 6.0),
-        fine_shape,
+        fine_shape.clone(),
         0,
         LayerSet::Single(LayerId(0)),
         Some(pwr),
@@ -2061,7 +2061,7 @@ fn ortho_sagitta_cutout_keepout_pad_and_small_pad_diagonal_tunneling_pass_drc() 
         0,
         LayerSet::Some(vec![LayerId(0), LayerId(2)]),
         Some(n_small_obs),
-        Some(Nm::from_mm(0.15)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.15))),
     );
 
     let out2 = run_scenario(
@@ -2078,5 +2078,84 @@ fn ortho_sagitta_cutout_keepout_pad_and_small_pad_diagonal_tunneling_pass_drc() 
         out2.drc.is_clean(),
         "expected 0 DRC violations on small-pad diagonal tunneling board, got: {:?}",
         out2.drc.violations
+    );
+}
+
+#[test]
+fn grid_router_respects_min_hole_clearance_and_min_hole_to_hole() {
+    let mut b = Board::builder("grid_hole_clr", Rect::from_mm(0.0, 0.0, 20.0, 14.0))
+        .layers(2)
+        .rules(pcb_core::DesignRules {
+            trace_width: Nm::from_mm(0.20),
+            clearance: Nm::from_mm(0.15),
+            via_diameter: Nm::from_mm(0.60),
+            via_drill: Nm::from_mm(0.30),
+            edge_clearance: Nm::from_mm(0.50),
+            min_hole_clearance: Some(Nm::from_mm(0.45)),
+            min_hole_to_hole: Some(Nm::from_mm(0.45)),
+            ..Default::default()
+        });
+    let n1 = b.add_net("N1");
+    let n2 = b.add_net("N2");
+    b.add_smd_circle_pad(
+        "A1",
+        Point::mm(3.0, 7.0),
+        Nm::from_mm(0.8),
+        LayerId(0),
+        Some(n1),
+    );
+    b.add_smd_circle_pad(
+        "A2",
+        Point::mm(17.0, 7.0),
+        Nm::from_mm(0.8),
+        LayerId(0),
+        Some(n1),
+    );
+    // NPTH obstacle directly on the straight line between A1 and A2.
+    b.add_pad(
+        "NPTH1",
+        Point::mm(10.0, 7.0),
+        PadShape::Circle {
+            diameter: Nm::from_mm(1.2),
+        },
+        0,
+        LayerSet::All,
+        None,
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.2))),
+    );
+    // Crossing net N2 requiring a via near a THT pad.
+    b.add_tht_pad(
+        "B1",
+        Point::mm(10.0, 3.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(0.7),
+        Some(n2),
+    );
+    b.add_smd_circle_pad(
+        "B2",
+        Point::mm(10.0, 11.0),
+        Nm::from_mm(0.8),
+        LayerId(1),
+        Some(n2),
+    );
+
+    let router = GridRouter::new(GridConfig {
+        pitch: Nm::from_um(250),
+        ..Default::default()
+    });
+    let out = run_scenario(
+        &router,
+        &Scenario {
+            id: "grid_hole_clr",
+            description: "GridRouter must respect min_hole_clearance and min_hole_to_hole",
+            board: b.build(),
+        },
+        &quiet_harness_cfg(),
+    );
+    assert!(out.error.is_none(), "route error: {:?}", out.error);
+    assert!(
+        out.drc.is_clean(),
+        "expected 0 DRC violations with min_hole_clearance & min_hole_to_hole, got: {:?}",
+        out.drc.violations
     );
 }

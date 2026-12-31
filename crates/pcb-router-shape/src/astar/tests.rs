@@ -796,14 +796,14 @@ fn walkaround_push_helpers_cover_all_blocker_types_and_deduplicate() {
             layer: LayerId::TOP,
             net: n2,
         }],
-        locked_vias: vec![Via {
-            position: Point::mm(15.0, 20.0),
-            diameter: Nm(601_001),
-            drill: Nm(300_000),
-            start_layer: LayerId::TOP,
-            end_layer: LayerId::BOTTOM,
-            net: n2,
-        }],
+        locked_vias: vec![Via::standard(
+            n2,
+            Point::mm(15.0, 20.0),
+            Nm(601_001),
+            Nm(300_000),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        )],
         ..RouteSeed::default()
     };
     let static_idx = StaticIndex::build(&board, &seed).unwrap();
@@ -1259,7 +1259,7 @@ fn astar_walkaround_cross_layer_dogleg_tht_and_via_in_pad_paths() {
             0,
             LayerSet::Some(vec![LayerId::TOP, LayerId(1)]),
             Some(n1),
-            Some(Nm::from_mm(0.6)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
         );
         let board = b.build();
         let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
@@ -1336,7 +1336,7 @@ fn astar_walkaround_cross_layer_dogleg_tht_and_via_in_pad_paths() {
     {
         let mut b = Board::builder("via_in_pad_escape", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(
             DesignRules {
-                allow_via_in_pad: false,
+                via_in_pad: pcb_core::ViaInPadPolicy::Disallow,
                 clearance: Nm(150_000),
                 trace_width: Nm(200_000),
                 via_diameter: Nm(600_000),
@@ -1556,7 +1556,7 @@ fn layer_aware_heuristic_long_range_dogleg_guard_and_via_in_pad_center_guard() {
         edge_clearance: Nm::from_um(500),
         via_diameter: Nm::from_um(600),
         via_drill: Nm::from_um(300),
-        allow_via_in_pad: false,
+        via_in_pad: pcb_core::ViaInPadPolicy::Disallow,
         ..Default::default()
     });
     let n1 = b.add_net("N1");
@@ -2468,7 +2468,7 @@ fn partial_layer_tht_walkaround_via_suppression_and_plane_trunk_retention() {
         0,
         LayerSet::Some(vec![LayerId(0), LayerId(3)]),
         Some(n1),
-        Some(Nm::from_mm(0.6)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
     );
     // Foreign partial-layer THT pad on N2 flashed on L0 & L3 only (shape=2.0mm, drill=0.8mm)
     // placed at (14.0, 7.0) right on an In2.Cu (L2) path!
@@ -2481,7 +2481,7 @@ fn partial_layer_tht_walkaround_via_suppression_and_plane_trunk_retention() {
         0,
         LayerSet::Some(vec![LayerId(0), LayerId(3)]),
         Some(n2),
-        Some(Nm::from_mm(0.8)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
     );
     let board = b.build();
     let si = StaticIndex::build(&board, &RouteSeed::default()).unwrap();

@@ -244,6 +244,11 @@ fn canonicalize_solution_drops_zero_length_tracks_and_sorts_dedups() {
         drill: Nm::from_um(300),
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let v_b = Via {
         net: n1,
@@ -252,6 +257,11 @@ fn canonicalize_solution_drops_zero_length_tracks_and_sorts_dedups() {
         drill: Nm::from_um(300),
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
 
     let mut tracks = vec![t_b.clone(), t_zero, t_a.clone(), t_a.clone()];
@@ -621,6 +631,11 @@ fn rip_up_and_restore_net_recycle_coarse_bin_grid_slots() {
         drill: Nm::from_um(300),
         start_layer: LayerId::TOP,
         end_layer: LayerId::BOTTOM,
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let mut state = NetRouteState {
         net: n1,
@@ -900,7 +915,7 @@ fn pathfinder_multi_iter_ripup_stagnation_recovery_and_overlays() {
             edge_clearance: Nm::from_um(500),
             via_diameter: Nm::from_um(600),
             via_drill: Nm::from_um(300),
-            allow_via_in_pad: true,
+            via_in_pad: pcb_core::ViaInPadPolicy::AllowAll,
             ..Default::default()
         });
     let nv = b3.add_net("NV");
@@ -1421,6 +1436,11 @@ fn slice5_seeded_router_locked_warm_start_ripup_components_and_early_exit() {
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(2),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let warm_tr = Track {
         net: n_warm,
@@ -1764,22 +1784,22 @@ fn slice5_seeded_unit_boundaries_absorb_cap_midpoint_winding_and_via_warm_start(
         end: Point::mm(6.0, 4.0),
         width: Nm::from_um(200),
     };
-    let locked_v_top = Via {
-        net: n1,
-        position: Point::mm(6.0, 4.0),
-        diameter: Nm::from_um(600),
-        drill: Nm::from_um(300),
-        start_layer: LayerId(0),
-        end_layer: LayerId(1), // spans 0..=1, NOT 2
-    };
-    let locked_v_bot = Via {
-        net: n1,
-        position: Point::mm(8.0, 4.0),
-        diameter: Nm::from_um(600),
-        drill: Nm::from_um(300),
-        start_layer: LayerId(1),
-        end_layer: LayerId(2), // spans 1..=2, NOT 0
-    };
+    let locked_v_top = Via::standard(
+        n1,
+        Point::mm(6.0, 4.0),
+        Nm::from_um(600),
+        Nm::from_um(300),
+        LayerId(0),
+        LayerId(1), // spans 0..=1, NOT 2
+    );
+    let locked_v_bot = Via::standard(
+        n1,
+        Point::mm(8.0, 4.0),
+        Nm::from_um(600),
+        Nm::from_um(300),
+        LayerId(1),
+        LayerId(2), // spans 1..=2, NOT 0
+    );
     let warm_via = Via {
         net: n_via_warm,
         position: Point::mm(20.0, 15.0),
@@ -1787,6 +1807,11 @@ fn slice5_seeded_unit_boundaries_absorb_cap_midpoint_winding_and_via_warm_start(
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(2),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let foreign_via = Via {
         net: n2,
@@ -1795,6 +1820,11 @@ fn slice5_seeded_unit_boundaries_absorb_cap_midpoint_winding_and_via_warm_start(
         drill: Nm::from_um(300),
         start_layer: LayerId(0),
         end_layer: LayerId(2),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     };
     let seed = RouteSeed {
         locked_tracks: vec![locked_tr_f],
@@ -2883,6 +2913,11 @@ mod slice6_engine_tests {
             drill: Nm::from_um(300),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let v2 = Via {
             net: NetId(2),
@@ -2891,6 +2926,11 @@ mod slice6_engine_tests {
             drill: Nm::from_um(300),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
 
         let locked_tracks = vec![
@@ -3618,6 +3658,11 @@ mod slice6_engine_tests {
             drill: Nm::from_um(300),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let pre_tr = Track {
             net: pre_tr_only,
@@ -3633,6 +3678,11 @@ mod slice6_engine_tests {
             drill: Nm::from_um(300),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
 
         struct NetEventRecorder(Vec<NetId>);

@@ -69,6 +69,7 @@ pub fn compute_pad_escapes(
 
     let mut set = PadEscapeSet::default();
 
+    let pad_center = pad.copper_center();
     // 1. Check full Routing Target width across all eligible layers first.
     let mut blocked_layers: Vec<u8> = Vec::new();
     for &li in routable_layers {
@@ -76,11 +77,11 @@ pub fn compute_pad_escapes(
         if !pad.layers.contains(layer_id) {
             continue;
         }
-        let zero_seg = Segment::new(pad.position, pad.position);
+        let zero_seg = Segment::new(pad_center, pad_center);
         if check_segment_static_counted(static_idx, zero_seg, active_w, li, net, counters).is_ok() {
             set.full_width.push(PadEscape {
                 layer_idx: li,
-                handoff: pad.position,
+                handoff: pad_center,
                 stubs: Vec::new(),
             });
         } else {
@@ -98,7 +99,7 @@ pub fn compute_pad_escapes(
     for &li in &blocked_layers {
         if let Some(escapes) = find_necked_escapes_on_layer(
             static_idx,
-            pad.position,
+            pad_center,
             active_w,
             &narrow_widths,
             li,
@@ -139,6 +140,7 @@ pub fn compute_necked_fallback(
         return Vec::new();
     }
 
+    let pad_center = pad.copper_center();
     let mut out = Vec::new();
     for &li in routable_layers {
         let layer_id = board.layers[li as usize].id;
@@ -147,7 +149,7 @@ pub fn compute_necked_fallback(
         }
         if let Some(escapes) = find_necked_escapes_on_layer(
             static_idx,
-            pad.position,
+            pad_center,
             active_w,
             &narrow_widths,
             li,

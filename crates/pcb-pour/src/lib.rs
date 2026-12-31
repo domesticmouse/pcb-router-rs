@@ -20,7 +20,7 @@ mod pipeline;
 mod recovery;
 mod stitch;
 
-use pcb_core::{Board, FilledPolygon, FilledZone, LayerId, NetId, RoutingSolution};
+use pcb_core::{Board, FilledPolygon, FilledZone, LayerId, NetId, PadId, RoutingSolution};
 
 pub use crate::config::{
     DEFAULT_ISLAND_STITCH_SPACING_NM, DEFAULT_MAX_RECOVERY_ITERATIONS,
@@ -78,6 +78,38 @@ pub struct DeadCopperIsland {
     pub pruned: bool,
 }
 
+/// A **Thermal Relief** pad that resolved fewer spokes than required by `min_resolved_spokes`.
+///
+/// Exposed diagnostically in [`PourResult::starved_thermals`] without silently falling back
+/// to [`pcb_core::PadConnection::Solid`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StarvedThermalPad {
+    /// Identifier of the starved pad.
+    pub pad: PadId,
+    /// Copper layer of the zone pour.
+    pub layer: LayerId,
+    /// Electrical net of the pad and zone.
+    pub net: NetId,
+    /// Number of thermal relief spokes that resolved (`0..=4`).
+    pub resolved_spokes: u8,
+    /// Required minimum number of resolved spokes (`> resolved_spokes`).
+    pub required_spokes: u8,
+}
+
+/// A pre-union single-pad isolated thermal island detected on a layer enforcing
+/// `min_resolved_spokes > 0` before spoke-to-pour unioning fuses separate islands across pads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IsolatedThermalIsland {
+    /// Electrical net of the pad and zone.
+    pub(crate) net: NetId,
+    /// Copper layer of the zone pour.
+    pub(crate) layer: LayerId,
+    /// Sole pad touching this isolated island.
+    pub(crate) pad: PadId,
+    /// Polygon of the isolated island before spoke unioning.
+    pub(crate) polygon: FilledPolygon,
+}
+
 /// Complete output of filling a board's **Zone Outlines**.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PourResult {
@@ -85,6 +117,11 @@ pub struct PourResult {
     pub zones: Vec<FilledZone>,
     /// Isolated **Dead Copper** islands detected (both pruned and retained).
     pub dead_copper: Vec<DeadCopperIsland>,
+    /// **Thermal Relief** pads that resolved fewer spokes than required by `min_resolved_spokes`.
+    pub starved_thermals: Vec<StarvedThermalPad>,
+    /// Pre-union single-pad isolated thermal islands detected on layers enforcing
+    /// `min_resolved_spokes > 0` before spoke-to-pour unioning fuses them across pads.
+    pub(crate) isolated_thermal_islands: Vec<IsolatedThermalIsland>,
 }
 
 /// Convenience wrapper around [`fill_zones`] taking a [`RoutingSolution`]'s tracks and vias.
@@ -230,6 +267,7 @@ mod tests {
             thermal_gap: Nm::from_mm(0.2),
             thermal_bridge_width: Nm::from_mm(0.3),
             island_removal: IslandRemoval::Always,
+            min_resolved_spokes: None,
         });
         let sol = RoutingSolution::default();
         let res = fill_solution_zones(&board, &sol).unwrap();
@@ -320,6 +358,7 @@ mod tests {
                 thermal_gap: Nm::from_mm(0.2),
                 thermal_bridge_width: Nm::from_mm(0.3),
                 island_removal: IslandRemoval::Always,
+                min_resolved_spokes: None,
             });
         }
         let tracks = vec![pcb_core::Track {

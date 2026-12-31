@@ -328,14 +328,11 @@ fn place_smd_fanout_vias(
         let pad_layer = task.pad_layer;
 
         let eff_clr = board.effective_clearance(Some(net_id), None);
-        let via_d = board.rules.via_diameter.0;
+        let eff_via_d = board.effective_via_diameter(net_id);
+        let via_d = eff_via_d.0;
         let track_w = task.track_w;
-        let max_radius = resolve_escape_max_radius_nm(
-            config.fanout_max_radius_nm,
-            board.rules.via_diameter,
-            track_w,
-            eff_clr,
-        );
+        let max_radius =
+            resolve_escape_max_radius_nm(config.fanout_max_radius_nm, eff_via_d, track_w, eff_clr);
 
         let pad_layer_trackable =
             layer_allows_tracks(board, pad_layer, config.allow_power_layer_tracks);
@@ -357,6 +354,7 @@ fn place_smd_fanout_vias(
                 let query_rect = Rect::new(pt, pt).expand(query_margin);
                 // Reject points falling inside an already-placed foreign fanout via's effective
                 // Anti-Pad on layer `l` (every Stage 0 fanout via is a full-stackup Through-Via).
+                let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
                 dyn_idx
                     .query_vias_while(query_rect, |vi| {
                         let v = &placed_vias[vi as usize];
@@ -369,7 +367,13 @@ fn place_smd_fanout_vias(
                             .effective_clearance(Some(net_id), Some(v.net))
                             .max(zone_clr)
                             .0 as f64;
-                        if pt.distance_nm(v.position) < foreign_via_r + clr + LEGAL_SAFETY_EPS_NM {
+                        let cu_req = foreign_via_r + clr + LEGAL_SAFETY_EPS_NM;
+                        let hole_req = if min_hole_clr > 0.0 {
+                            v.drill.half_f64() + min_hole_clr + LEGAL_SAFETY_EPS_NM
+                        } else {
+                            0.0
+                        };
+                        if pt.distance_nm(v.position) < cu_req.max(hole_req) {
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())
@@ -379,8 +383,8 @@ fn place_smd_fanout_vias(
             })
         };
 
-        // Priority 1: Via-in-pad when `allow_via_in_pad == true`.
-        if board.rules.allow_via_in_pad
+        // Priority 1: Via-in-pad when permitted by `Board::allows_via_in_pad`.
+        if board.allows_via_in_pad(pad, legality.is_exposed_thermal_pad(task.pad_idx), None)
             && hits_target(pad.position, &out.vias, &dynamic)
             && legality.is_via_legal_indexed(
                 board,

@@ -99,8 +99,8 @@ impl<'a, H: DynamicCostHook> AstarSearch<'a, H> {
         let board = query.static_idx.board();
         let num_layers = board.layers.len();
         let last_layer = (num_layers.saturating_sub(1)) as u8;
-        let via_diam = board.rules.via_diameter;
-        let via_drill = board.rules.via_drill;
+        let via_diam = board.effective_via_diameter(query.net);
+        let via_drill = board.effective_via_drill(query.net);
         let multi_layer = query.routable_layers.len() > 1;
 
         scratch.clear_for_next_search();
@@ -117,7 +117,11 @@ impl<'a, H: DynamicCostHook> AstarSearch<'a, H> {
         let mut tht_layers: FxHashMap<(i64, i64), LayerSet> = FxHashMap::default();
         for pad in board.pads_on_net(query.net) {
             if pad.drill.is_some() {
-                tht_layers.insert((pad.position.x.0, pad.position.y.0), pad.layers.clone());
+                let c = pad.copper_center();
+                tht_layers.insert((c.x.0, c.y.0), pad.layers.clone());
+                if c != pad.position {
+                    tht_layers.insert((pad.position.x.0, pad.position.y.0), pad.layers.clone());
+                }
             }
         }
 

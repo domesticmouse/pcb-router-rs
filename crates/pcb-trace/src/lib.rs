@@ -603,27 +603,9 @@ mod tests {
         let mut board = Board::builder("trace_test", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
         // Use 1-based and non-contiguous NetIds to verify slot mapping.
         board.nets = vec![
-            Net {
-                id: NetId(1),
-                name: "GND".to_string(),
-                trace_width: None,
-                min_trace_width: None,
-                clearance: None,
-            },
-            Net {
-                id: NetId(7),
-                name: "SIG_A".to_string(),
-                trace_width: None,
-                min_trace_width: None,
-                clearance: None,
-            },
-            Net {
-                id: NetId(42),
-                name: "SIG_B".to_string(),
-                trace_width: None,
-                min_trace_width: None,
-                clearance: None,
-            },
+            Net::new(NetId(1), "GND"),
+            Net::new(NetId(7), "SIG_A"),
+            Net::new(NetId(42), "SIG_B"),
         ];
         board
     }
@@ -646,6 +628,11 @@ mod tests {
             drill: Nm::from_um(300),
             start_layer: LayerId::TOP,
             end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         }
     }
 

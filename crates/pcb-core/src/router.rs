@@ -256,6 +256,11 @@ mod tests {
             drill: crate::Nm::from_um(300),
             start_layer: LayerId(0),
             end_layer: LayerId(1),
+            protection: None,
+            kind: crate::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         };
         let bad_via = Via {
             end_layer: LayerId(99),

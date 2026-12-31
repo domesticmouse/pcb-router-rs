@@ -14,13 +14,16 @@ use std::ops::ControlFlow;
 use pcb_core::distance::{
     point_to_indexed_board_margin_closest_nm, point_to_indexed_filled_polygon_closest_within_nm,
     point_to_indexed_polygon_closest_within_nm, point_to_keepout_distance_nm,
-    point_to_outline_margin_nm, point_to_pad_distance_nm, point_to_segment_distance_nm,
-    segment_to_indexed_filled_polygon_closest_within_nm,
+    point_to_outline_margin_nm, point_to_pad_distance_nm, point_to_pad_drill_distance_nm,
+    point_to_pad_drill_signed_margin_nm, point_to_polygon_distance_nm,
+    point_to_segment_distance_nm, segment_to_indexed_filled_polygon_closest_within_nm,
     segment_to_indexed_polygon_closest_within_nm, segment_to_keepout_distance_nm,
-    segment_to_outline_margin_nm, segment_to_pad_distance_nm, segment_to_segment_distance_nm,
+    segment_to_outline_margin_nm, segment_to_pad_distance_nm, segment_to_pad_drill_distance_nm,
+    segment_to_polygon_distance_nm, segment_to_segment_distance_nm,
+    via_drill_to_pad_drill_separation_nm,
 };
 use pcb_core::spatial::IndexedPolygon;
-use pcb_core::{NetId, Nm, Point, Rect, Segment};
+use pcb_core::{CopperGraphicShape, NetId, Nm, Point, Rect, Segment};
 
 use crate::spatial::StaticIndex;
 
@@ -47,6 +50,8 @@ pub enum StaticBlocker {
     DrillOverlapLockedVia(usize),
     /// Violated copper clearance to foreign locked filled zone island `index`.
     LockedZone(usize),
+    /// Violated copper or hole clearance to fixed netless **Copper Graphic** `index`.
+    CopperGraphic(usize),
 }
 
 /// Lightweight always-on narrowphase telemetry counters (ADR-0015 / #179).
@@ -119,6 +124,25 @@ fn check_segment_board_margin(
         if let Some(b) = blocked {
             return Err(b);
         }
+    }
+
+    let drill_tree = static_idx.drill_tree();
+    if !drill_tree.is_empty() {
+        let q_slot = sbb.expand_saturating(Nm(edge_req_ceil));
+        let mut slot_hit = Ok(());
+        let _ = drill_tree.query_while(q_slot, |pi_u32| {
+            let pad = &board.pads[pi_u32 as usize];
+            if !pad.is_npth_oval_slot() {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            if segment_to_pad_drill_distance_nm(seg, pad).is_some_and(|d| d < edge_req) {
+                slot_hit = Err(StaticBlocker::BoardEdge);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        slot_hit?;
     }
 
     Ok(())
@@ -201,6 +225,25 @@ fn check_via_board_margin(
         }
     }
 
+    let drill_tree = static_idx.drill_tree();
+    if !drill_tree.is_empty() {
+        let q_slot = Rect::new(pos, pos).expand_saturating(Nm(edge_req_ceil));
+        let mut slot_hit = Ok(());
+        let _ = drill_tree.query_while(q_slot, |pi_u32| {
+            let pad = &board.pads[pi_u32 as usize];
+            if !pad.is_npth_oval_slot() {
+                return ControlFlow::Continue(());
+            }
+            counters.dist_calls += 1;
+            if point_to_pad_drill_signed_margin_nm(pos, pad).is_some_and(|m| m < edge_req) {
+                slot_hit = Err(StaticBlocker::BoardEdge);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        slot_hit?;
+    }
+
     Ok(())
 }
 
@@ -263,6 +306,7 @@ pub fn check_segment_static_counted(
         .saturating_add(static_idx.max_board_clearance_nm())
         .saturating_add(1);
     let q_clr = sbb.expand_saturating(Nm(clr_expand));
+    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
 
     // 3. Foreign & unconnected pads (SMD, THT, NPTH) and unflashed drill barrels on layer_idx.
     let layer_id = board.layers[li].id;
@@ -277,25 +321,57 @@ pub fn check_segment_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = static_idx.effective_clearance_nm(Some(net), pad.net) as f64;
-            let actual = if pad.layers.contains(layer_id) {
-                let shape_d = segment_to_pad_distance_nm(seg, pad);
-                let dist = if let Some(drill) = pad.drill {
-                    let drill_d = (point_to_segment_distance_nm(pad.position, seg)
-                        - drill.half_f64())
-                    .max(0.0);
-                    shape_d.min(drill_d)
-                } else {
-                    shape_d
-                };
-                dist - half_w
-            } else if let Some(drill) = pad.drill {
-                point_to_segment_distance_nm(pad.position, seg) - drill.half_f64() - half_w
-            } else {
-                return ControlFlow::Continue(());
+            let req = board.effective_pad_clearance(pad, Some(net)).0 as f64;
+            if pad.layers.contains(layer_id) && segment_to_pad_distance_nm(seg, pad) - half_w < req
+            {
+                blocked = Some(StaticBlocker::Pad(pi));
+                return ControlFlow::Break(());
+            }
+            if let Some(drill_dist) = segment_to_pad_drill_distance_nm(seg, pad) {
+                let drill_req = req.max(min_hole_clr);
+                if drill_dist - half_w < drill_req {
+                    blocked = Some(StaticBlocker::Pad(pi));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 3b. Fixed netless Copper Graphics on layer_idx.
+    let cg_tree = &static_idx.copper_graphic_trees()[li];
+    if !cg_tree.is_empty() {
+        counters.aabb_queries += 1;
+        let req = static_idx.effective_clearance_nm(Some(net), None) as f64;
+        let poly_thresh = (half_w + req).max(0.0);
+        let mut blocked = None;
+        let _ = cg_tree.query_while(q_clr, |cgi_u32| {
+            let cgi = cgi_u32 as usize;
+            let cg = &board.copper_graphics[cgi];
+            counters.dist_calls += 1;
+            let actual = match &cg.shape {
+                CopperGraphicShape::Segment { start, end, width } => {
+                    segment_to_segment_distance_nm(seg, Segment::new(*start, *end))
+                        - width.half_f64()
+                        - half_w
+                }
+                CopperGraphicShape::Polygon(poly) => {
+                    let dist = if let Some(ip) = &static_idx.copper_graphic_polys()[cgi]
+                        && ip.is_indexed()
+                    {
+                        segment_to_indexed_polygon_closest_within_nm(seg, ip, poly_thresh)
+                            .map_or(f64::INFINITY, |cp| cp.distance_nm)
+                    } else {
+                        segment_to_polygon_distance_nm(seg, poly)
+                    };
+                    dist - half_w
+                }
             };
             if actual < req {
-                blocked = Some(StaticBlocker::Pad(pi));
+                blocked = Some(StaticBlocker::CopperGraphic(cgi));
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
@@ -345,10 +421,11 @@ pub fn check_segment_static_counted(
             }
             counters.dist_calls += 1;
             let req = static_idx.effective_clearance_nm(Some(net), Some(lv.via.net)) as f64;
-            let actual = point_to_segment_distance_nm(lv.via.position, seg)
-                - half_w
-                - lv.via.diameter.half_f64();
-            if actual < req {
+            let dist = point_to_segment_distance_nm(lv.via.position, seg);
+            let actual = dist - half_w - lv.via.diameter.half_f64();
+            let hole_violated =
+                min_hole_clr > 0.0 && (dist - half_w - lv.via.drill.half_f64() < min_hole_clr);
+            if actual < req || hole_violated {
                 blocked = Some(StaticBlocker::LockedVia(vi));
                 return ControlFlow::Break(());
             }
@@ -481,19 +558,23 @@ pub fn check_via_static_counted(
         }
     }
 
-    // 3. Drill Overlap against ALL drilled pads (THT & NPTH, any net, full stackup).
+    // 3. Drill Overlap & Hole-to-Hole Clearance against ALL drilled pads (THT & NPTH, any net, full stackup).
+    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
+    let min_hole_to_hole_nm = board.rules.effective_min_hole_to_hole().0.max(0);
+    let min_hole_to_hole = min_hole_to_hole_nm as f64;
     let drill_tree = static_idx.drill_tree();
     if !drill_tree.is_empty() {
         counters.aabb_queries += 1;
-        let q_drill = pos_rect.expand_saturating(Nm(via_drill_radius_ceil + 1));
+        let q_drill = pos_rect.expand_saturating(Nm(via_drill_radius_ceil
+            .saturating_add(min_hole_to_hole_nm)
+            .saturating_add(1)));
         let mut blocked = None;
         let _ = drill_tree.query_while(q_drill, |pi_u32| {
             let pi = pi_u32 as usize;
             let pad = &board.pads[pi];
-            if let Some(pad_drill) = pad.drill {
+            if let Some((sep, _)) = via_drill_to_pad_drill_separation_nm(pos, drill, pad) {
                 counters.dist_calls += 1;
-                let min_sep = via_drill_radius + pad_drill.half_f64();
-                if pos.distance_nm(pad.position) < min_sep {
+                if sep < min_hole_to_hole {
                     blocked = Some(StaticBlocker::DrillOverlapPad(pi));
                     return ControlFlow::Break(());
                 }
@@ -511,7 +592,7 @@ pub fn check_via_static_counted(
     let q_clr = pos_rect.expand_saturating(Nm(clr_expand));
 
     // 4. Pads on each spanned layer: foreign/unconnected clearance (flashed shape ∪ drill
-    //    and unflashed drilled barrels) + same-net SMD via-in-pad.
+    //    and unflashed drilled barrels), Hole-to-Copper Clearance, + same-net SMD via-in-pad.
     for li in (lo as usize)..=(hi as usize) {
         let layer_id = board.layers[li].id;
         let pad_tree = &static_idx.pad_trees()[li];
@@ -524,7 +605,9 @@ pub fn check_via_static_counted(
             let pi = pi_u32 as usize;
             let pad = &board.pads[pi];
             if pad.net == Some(net) {
-                if pad.is_smd() && !board.rules.allow_via_in_pad {
+                if pad.is_smd()
+                    && !board.allows_via_in_pad(pad, static_idx.is_exposed_thermal_pad(pi), None)
+                {
                     counters.dist_calls += 1;
                     if point_to_pad_distance_nm(pos, pad) < via_radius {
                         blocked = Some(StaticBlocker::ViaInPad(pi));
@@ -534,23 +617,69 @@ pub fn check_via_static_counted(
                 return ControlFlow::Continue(());
             }
             counters.dist_calls += 1;
-            let req = static_idx.effective_clearance_nm(Some(net), pad.net) as f64;
-            let actual = if pad.layers.contains(layer_id) {
+            let req = board.effective_pad_clearance(pad, Some(net)).0 as f64;
+            if pad.layers.contains(layer_id) {
                 let shape_d = point_to_pad_distance_nm(pos, pad);
-                let dist = if let Some(drill) = pad.drill {
-                    let drill_d = (pos.distance_nm(pad.position) - drill.half_f64()).max(0.0);
-                    shape_d.min(drill_d)
-                } else {
-                    shape_d
-                };
-                dist - via_radius
-            } else if let Some(drill) = pad.drill {
-                pos.distance_nm(pad.position) - drill.half_f64() - via_radius
-            } else {
-                return ControlFlow::Continue(());
+                if shape_d - via_radius < req
+                    || (min_hole_clr > 0.0 && shape_d - via_drill_radius < min_hole_clr)
+                {
+                    blocked = Some(StaticBlocker::Pad(pi));
+                    return ControlFlow::Break(());
+                }
+            }
+            if let Some(drill_dist) = point_to_pad_drill_distance_nm(pos, pad) {
+                let drill_req = req.max(min_hole_clr);
+                if drill_dist - via_radius < drill_req {
+                    blocked = Some(StaticBlocker::Pad(pi));
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(b) = blocked {
+            return Err(b);
+        }
+    }
+
+    // 4b. Fixed netless Copper Graphics on each spanned layer (copper + Hole-to-Copper Clearance).
+    let cg_cu_req = static_idx.effective_clearance_nm(Some(net), None) as f64;
+    let cg_thresh = (via_radius + cg_cu_req)
+        .max(if min_hole_clr > 0.0 {
+            via_drill_radius + min_hole_clr
+        } else {
+            0.0
+        })
+        .max(0.0);
+    for li in (lo as usize)..=(hi as usize) {
+        let cg_tree = &static_idx.copper_graphic_trees()[li];
+        if cg_tree.is_empty() {
+            continue;
+        }
+        counters.aabb_queries += 1;
+        let mut blocked = None;
+        let _ = cg_tree.query_while(q_clr, |cgi_u32| {
+            let cgi = cgi_u32 as usize;
+            let cg = &board.copper_graphics[cgi];
+            counters.dist_calls += 1;
+            let dist_edge = match &cg.shape {
+                CopperGraphicShape::Segment { start, end, width } => {
+                    point_to_segment_distance_nm(pos, Segment::new(*start, *end)) - width.half_f64()
+                }
+                CopperGraphicShape::Polygon(poly) => {
+                    if let Some(ip) = &static_idx.copper_graphic_polys()[cgi]
+                        && ip.is_indexed()
+                    {
+                        point_to_indexed_polygon_closest_within_nm(pos, ip, cg_thresh)
+                            .map_or(f64::INFINITY, |cp| cp.distance_nm)
+                    } else {
+                        point_to_polygon_distance_nm(pos, poly)
+                    }
+                }
             };
-            if actual < req {
-                blocked = Some(StaticBlocker::Pad(pi));
+            if dist_edge - via_radius < cg_cu_req
+                || (min_hole_clr > 0.0 && dist_edge - via_drill_radius < min_hole_clr)
+            {
+                blocked = Some(StaticBlocker::CopperGraphic(cgi));
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
@@ -576,10 +705,12 @@ pub fn check_via_static_counted(
             }
             counters.dist_calls += 1;
             let req = static_idx.effective_clearance_nm(Some(net), Some(lt.track.net)) as f64;
-            let actual = point_to_segment_distance_nm(pos, lt.track.segment())
-                - via_radius
-                - lt.track.width.half_f64();
-            if actual < req {
+            let dist = point_to_segment_distance_nm(pos, lt.track.segment());
+            let lt_hw = lt.track.width.half_f64();
+            let actual = dist - via_radius - lt_hw;
+            let hole_violated =
+                min_hole_clr > 0.0 && (dist - via_drill_radius - lt_hw < min_hole_clr);
+            if actual < req || hole_violated {
                 blocked = Some(StaticBlocker::LockedTrack(ti));
                 return ControlFlow::Break(());
             }
@@ -603,7 +734,7 @@ pub fn check_via_static_counted(
             }
             counters.dist_calls += 1;
             let center_dist = pos.distance_nm(lv.via.position);
-            let min_drill_sep = via_drill_radius + lv.via.drill.half_f64();
+            let min_drill_sep = via_drill_radius + lv.via.drill.half_f64() + min_hole_to_hole;
             if center_dist < min_drill_sep {
                 blocked = Some(StaticBlocker::DrillOverlapLockedVia(vi));
                 return ControlFlow::Break(());
@@ -611,7 +742,11 @@ pub fn check_via_static_counted(
             if lv.via.net != net {
                 let req = static_idx.effective_clearance_nm(Some(net), Some(lv.via.net)) as f64;
                 let actual = center_dist - via_radius - lv.via.diameter.half_f64();
-                if actual < req {
+                let hole_violated = min_hole_clr > 0.0
+                    && ((center_dist - via_drill_radius - lv.via.diameter.half_f64())
+                        .min(center_dist - via_radius - lv.via.drill.half_f64())
+                        < min_hole_clr);
+                if actual < req || hole_violated {
                     blocked = Some(StaticBlocker::LockedVia(vi));
                     return ControlFlow::Break(());
                 }
@@ -641,10 +776,15 @@ pub fn check_via_static_counted(
             let req = static_idx
                 .effective_clearance_nm(Some(net), Some(lz.net))
                 .max(lz.clearance.map_or(0, |c| c.0)) as f64;
-            let threshold = req + via_radius;
+            let threshold = (req + via_radius).max(if min_hole_clr > 0.0 {
+                min_hole_clr + via_drill_radius
+            } else {
+                0.0
+            });
             if let Some(cp) =
                 point_to_indexed_filled_polygon_closest_within_nm(pos, &lz.poly, threshold)
-                && cp.distance_nm - via_radius < req
+                && (cp.distance_nm - via_radius < req
+                    || (min_hole_clr > 0.0 && cp.distance_nm - via_drill_radius < min_hole_clr))
             {
                 blocked = Some(StaticBlocker::LockedZone(zi));
                 return ControlFlow::Break(());
@@ -720,7 +860,7 @@ pub fn has_same_net_tht_pad_covering_layers(
             let pad = &board.pads[pi_u32 as usize];
             if pad.net == Some(net)
                 && pad.drill.is_some()
-                && pad.position == pos
+                && (pad.position == pos || pad.copper_center() == pos)
                 && layer_indices
                     .iter()
                     .all(|&li| pad.layers.contains(board.layers[li as usize].id))
@@ -749,7 +889,7 @@ mod tests {
             via_diameter: Nm::from_um(600),
             via_drill: Nm::from_um(300),
             edge_clearance: Nm::from_um(500),
-            allow_via_in_pad: false,
+            via_in_pad: pcb_core::ViaInPadPolicy::Disallow,
             ..Default::default()
         }
     }
@@ -1129,13 +1269,64 @@ mod tests {
             Err(StaticBlocker::DrillOverlapPad(2))
         );
 
-        // With allow_via_in_pad = true, same-net SMD via-in-pad is permitted.
+        // With AllowAll, same-net SMD via-in-pad is permitted.
         let mut board_vip = board;
-        board_vip.rules.allow_via_in_pad = true;
+        board_vip.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
         let idx_vip = StaticIndex::build(&board_vip, &RouteSeed::default()).expect("static index");
         assert_eq!(
             check_via_static(
                 &idx_vip,
+                Point::mm(5.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+
+        // With ThermalPadsOnly, an Exposed Thermal Pad (Heatsink) permits via-in-pad while a regular SMD pad is blocked.
+        let mut board_tp = board_vip.clone();
+        board_tp.rules.via_in_pad = pcb_core::ViaInPadPolicy::ThermalPadsOnly;
+        board_tp.pads[0].property = pcb_core::PadProperty::Heatsink;
+        let idx_tp = StaticIndex::build(&board_tp, &RouteSeed::default()).expect("static index");
+        assert_eq!(
+            check_via_static(
+                &idx_tp,
+                Point::mm(5.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Ok(())
+        );
+
+        // With AllowFilledAndCapped on a regular SMD pad, permitted iff board default is filled && capped.
+        board_tp.pads[0].property = pcb_core::PadProperty::None;
+        board_tp.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowFilledAndCapped;
+        let idx_fc_off =
+            StaticIndex::build(&board_tp, &RouteSeed::default()).expect("static index");
+        assert_eq!(
+            check_via_static(
+                &idx_fc_off,
+                Point::mm(5.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            Err(StaticBlocker::ViaInPad(0))
+        );
+        board_tp.rules.via_protection.filled = true;
+        board_tp.rules.via_protection.capped = true;
+        let idx_fc_on = StaticIndex::build(&board_tp, &RouteSeed::default()).expect("static index");
+        assert_eq!(
+            check_via_static(
+                &idx_fc_on,
                 Point::mm(5.0, 5.0),
                 Nm::from_um(600),
                 Nm::from_um(300),
@@ -1174,6 +1365,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(0),
                     end_layer: LayerId(1),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 // Same-net locked via on layers 2..=3 belonging to N1 at (14, 5) mm.
                 Via {
@@ -1183,6 +1379,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(2),
                     end_layer: LayerId(3),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
             ],
             ..Default::default()
@@ -1355,7 +1556,10 @@ mod tests {
         let non_conn_errors: Vec<_> = drc
             .violations
             .iter()
-            .filter(|v| !matches!(v.kind, pcb_drc::ViolationKind::UnconnectedNet { .. }))
+            .filter(|v| {
+                v.severity == pcb_drc::Severity::Error
+                    && !matches!(v.kind, pcb_drc::ViolationKind::UnconnectedNet { .. })
+            })
             .collect();
         assert!(
             non_conn_errors.is_empty(),
@@ -2087,6 +2291,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(1),
                     end_layer: LayerId(2),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 // Interior-span same-net buried via on layers 1..=2.
                 Via {
@@ -2096,6 +2305,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(1),
                     end_layer: LayerId(2),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
             ],
             ..Default::default()
@@ -2490,7 +2704,7 @@ mod tests {
             0,
             LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             Some(n2),
-            Some(Nm::from_mm(0.8)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         );
         // Pad 1: Foreign flashed THT with drill (0.8mm) > shape (0.6mm).
         b.add_pad(
@@ -2502,7 +2716,7 @@ mod tests {
             0,
             LayerSet::All,
             Some(n2),
-            Some(Nm::from_mm(0.8)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         );
         // Pad 2: Same-net partial-layer THT (flashed on L0 & L3 only).
         b.add_pad(
@@ -2514,7 +2728,7 @@ mod tests {
             0,
             LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             Some(n1),
-            Some(Nm::from_mm(0.6)),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
         );
         let board = b.build();
         let idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
@@ -2635,5 +2849,296 @@ mod tests {
             n1,
             &[0, 3],
         ));
+    }
+
+    #[test]
+    fn narrowphase_enforces_min_hole_clearance_and_min_hole_to_hole() {
+        let mut b = Board::builder("shape_hole_clr", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .layers(2)
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(150),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                edge_clearance: Nm::from_um(500),
+                min_hole_clearance: Some(Nm::from_um(400)),
+                min_hole_to_hole: Some(Nm::from_um(350)),
+                ..DesignRules::default()
+            });
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        // Flashed THT pad at (10, 10): copper r=0.50mm, drill r=0.40mm.
+        b.add_tht_pad(
+            "THT",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.8),
+            Some(n2),
+        );
+        let board = b.build();
+        let idx = StaticIndex::build(&board, &pcb_core::RouteSeed::default()).unwrap();
+
+        // 1. Track (w=0.20mm -> half=0.10mm) at y=10.85mm from THT:
+        //    copper sep = 0.85 - 0.10 - 0.50 = 0.25mm (>= 0.15mm copper clr)
+        //    hole sep   = 0.85 - 0.10 - 0.40 = 0.35mm (< 0.40mm min_hole_clearance -> blocked!)
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(8.0, 10.85), Point::mm(12.0, 10.85)),
+                Nm::from_um(200),
+                0,
+                n1,
+            ),
+            Err(StaticBlocker::Pad(0))
+        );
+        // At y=10.90mm: hole sep = 0.40mm >= 0.40mm -> legal!
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(8.0, 10.90), Point::mm(12.0, 10.90)),
+                Nm::from_um(200),
+                0,
+                n1,
+            ),
+            Ok(())
+        );
+
+        // 2. Same-net via (drill r=0.15mm) near THT (drill r=0.40mm):
+        //    min center dist = 0.40 + 0.15 + 0.35 = 0.90mm.
+        //    At 0.85mm: blocked by DrillOverlapPad(0); at 0.90mm: legal!
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(10.85, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n2,
+            ),
+            Err(StaticBlocker::DrillOverlapPad(0))
+        );
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(10.90, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n2,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn narrowphase_enforces_local_pad_clearance_tier_override_and_hole_independence() {
+        let mut b = Board::builder("shape_local_clr", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .layers(2)
+            .rules(pcb_core::DesignRules {
+                clearance: Nm::from_mm(0.25),
+                min_clearance: Some(Nm::from_mm(0.10)),
+                min_hole_clearance: Some(Nm::from_mm(0.25)),
+                ..Default::default()
+            });
+        let n_hv = b.add_net_with_rules("HV", None, Some(Nm::from_mm(0.50)));
+        let n_sig = b.add_net("SIG");
+
+        // 0: Tightened SMD (0.12mm < HV 0.50mm) at (6, 10), diam 1.0 (r=0.5)
+        b.add_smd_circle_pad(
+            "TIGHT_SMD",
+            Point::mm(6.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n_sig),
+        );
+        // 1: Enlarged fiducial SMD (0.65mm > HV 0.50mm) at (15, 10), diam 1.0 (r=0.5)
+        b.add_smd_circle_pad(
+            "BIG_FID",
+            Point::mm(15.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            None,
+        );
+        // 2: Tightened THT (0.12mm, diam 1.0, drill 0.8 -> r_cu=0.5, r_drill=0.4) at (24, 10)
+        b.add_tht_pad(
+            "TIGHT_THT",
+            Point::mm(24.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.8),
+            Some(n_sig),
+        );
+        let mut board = b.build();
+        board.pads[0].clearance = Some(Nm::from_mm(0.12));
+        board.pads[1].clearance = Some(Nm::from_mm(0.65));
+        board.pads[2].clearance = Some(Nm::from_mm(0.12));
+
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+        assert_eq!(idx.max_board_clearance_nm(), 650_000);
+
+        // HV track (w=0.20, half=0.10) at 0.14mm gap from TIGHT_SMD (y=10.74): legal!
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(4.0, 10.74), Point::mm(8.0, 10.74)),
+                Nm::from_mm(0.20),
+                0,
+                n_hv,
+            ),
+            Ok(())
+        );
+        // HV track at 0.10mm gap from TIGHT_SMD (y=10.70): blocked (< 0.12mm)!
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(4.0, 10.70), Point::mm(8.0, 10.70)),
+                Nm::from_mm(0.20),
+                0,
+                n_hv,
+            ),
+            Err(StaticBlocker::Pad(0))
+        );
+        // HV track at 0.60mm gap from BIG_FID (y=11.20): blocked (< 0.65mm)!
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(13.0, 11.20), Point::mm(17.0, 11.20)),
+                Nm::from_mm(0.20),
+                0,
+                n_hv,
+            ),
+            Err(StaticBlocker::Pad(1))
+        );
+        // HV via (diam=0.60, r=0.30) at 0.60mm gap from BIG_FID (y=11.40): blocked (< 0.65mm)!
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(15.0, 11.40),
+                Nm::from_mm(0.60),
+                Nm::from_mm(0.30),
+                0,
+                1,
+                n_hv,
+            ),
+            Err(StaticBlocker::Pad(1))
+        );
+        // HV track at 0.13mm copper gap from TIGHT_THT (y=10.73 -> hole gap 0.23 < 0.25): blocked!
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(22.0, 10.73), Point::mm(26.0, 10.73)),
+                Nm::from_mm(0.20),
+                0,
+                n_hv,
+            ),
+            Err(StaticBlocker::Pad(2))
+        );
+        // HV track at 0.16mm copper gap from TIGHT_THT (y=10.76 -> hole gap 0.26 >= 0.25): legal!
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(22.0, 10.76), Point::mm(26.0, 10.76)),
+                Nm::from_mm(0.20),
+                0,
+                n_hv,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn shape_router_and_narrowphase_enforce_copper_graphics() {
+        use pcb_core::{DesignRules, LayerId, Polygon, Router};
+
+        let mut b =
+            Board::builder("shape-cg", Rect::from_mm(0.0, 0.0, 24.0, 14.0)).rules(DesignRules {
+                trace_width: Nm::from_um(250),
+                clearance: Nm::from_um(200),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                edge_clearance: Nm::from_um(500),
+                min_hole_clearance: Some(Nm::from_um(400)),
+                ..DesignRules::default()
+            });
+        let n1 = b.add_net("SIG1");
+        b.add_smd_circle_pad(
+            "U1.1",
+            Point::mm(3.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "U2.1",
+            Point::mm(21.0, 7.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n1),
+        );
+        // 0: Vertical Segment wall blocking the direct path on F.Cu.
+        b.add_copper_graphic_segment(
+            LayerId::TOP,
+            Point::mm(9.0, 4.0),
+            Point::mm(9.0, 10.0),
+            Nm::from_um(400),
+        );
+        // 1: Filled Polygon block on F.Cu further along the direct path.
+        b.add_copper_graphic_polygon(
+            LayerId::TOP,
+            Polygon::from_rect(Rect::from_mm(14.0, 5.0, 16.0, 9.0)),
+        );
+        let board = b.build();
+
+        let idx = StaticIndex::build(&board, &RouteSeed::default()).expect("static index");
+        // Narrowphase rejects segment crossing CopperGraphic(0) and via violating HoleClearance vs CopperGraphic(1).
+        assert_eq!(
+            check_segment_static(
+                &idx,
+                Segment::new(Point::mm(7.0, 7.0), Point::mm(11.0, 7.0)),
+                Nm::from_um(250),
+                0,
+                n1,
+            ),
+            Err(StaticBlocker::CopperGraphic(0))
+        );
+        // Via at (16.51, 7.0): copper dist = 0.51 - 0.30 = 0.21 >= 0.20, but hole dist = 0.51 - 0.15 = 0.36 < 0.40!
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(16.51, 7.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+            ),
+            Err(StaticBlocker::CopperGraphic(1))
+        );
+        // Via at (16.56, 7.0): hole dist = 0.56 - 0.15 = 0.41 >= 0.40 -> Ok!
+        assert_eq!(
+            check_via_static(
+                &idx,
+                Point::mm(16.56, 7.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1,
+            ),
+            Ok(())
+        );
+
+        let router = crate::ShapeRouter::default();
+        let out = router
+            .route(&board)
+            .expect("ShapeRouter should route around copper graphics");
+        assert!(!out.solution.tracks.is_empty());
+        let drc = pcb_drc::check_drc(&board, &out.solution);
+        assert!(
+            drc.is_clean(),
+            "ShapeRouter output around copper graphics must be DRC clean: {:?}",
+            drc.violations
+        );
     }
 }

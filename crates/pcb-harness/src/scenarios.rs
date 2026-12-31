@@ -456,7 +456,7 @@ pub fn single_layer_pour_thermals() -> Scenario {
         0,
         LayerSet::All,
         None,
-        Some(Nm::from_mm(2.0)),
+        Some(pcb_core::DrillShape::Circle(Nm::from_mm(2.0))),
     );
 
     // Copper-pour-only Keepout on B.Cu.

@@ -57,8 +57,8 @@ impl ShapeEngine<'_> {
 
         let net = state.net;
         let active_w = self.board.effective_trace_width(net);
-        let via_diam = self.board.rules.via_diameter;
-        let via_drill = self.board.rules.via_drill;
+        let via_diam = self.board.effective_via_diameter(net);
+        let via_drill = self.board.effective_via_drill(net);
         let top_layer = self.board.layers[0].id;
         let bottom_layer = self.board.layers[self.board.layers.len() - 1].id;
         let last_layer_idx = (self.board.layers.len() - 1) as u8;
@@ -694,6 +694,11 @@ impl ShapeEngine<'_> {
                 drill: session.via_drill,
                 start_layer: session.top_layer,
                 end_layer: session.bottom_layer,
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             });
         }
 

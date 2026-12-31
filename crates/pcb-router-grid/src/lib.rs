@@ -385,7 +385,7 @@ mod tests {
             Some(nv),
         );
         let mut board_v = bv.build();
-        board_v.rules.allow_via_in_pad = true;
+        board_v.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
         let out_v = GridRouter::new(GridConfig {
             pitch: Nm::from_mm(1.0),
             via_cost: 1,

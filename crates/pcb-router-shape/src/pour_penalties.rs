@@ -237,7 +237,7 @@ impl<'a> PourPenalties<'a> {
                 for pad in &board.pads {
                     if let Some(drill) = pad.drill {
                         let r = (pad.shape.bounding_radius_nm().ceil() as i64)
-                            .max((drill.0.max(0) + 1) / 2);
+                            .max((drill.max_extent().0.max(0) + 1) / 2);
                         max_drilled_pad_radius_nm = max_drilled_pad_radius_nm.max(r);
                     }
                 }
@@ -406,26 +406,30 @@ impl<'a> PourPenalties<'a> {
                         return ControlFlow::Continue(());
                     }
 
-                    let eff_clr_pad = zone
-                        .clearance
-                        .0
-                        .max(static_idx.effective_clearance_nm(Some(zone.net), pad.net))
-                        as f64;
+                    let eff_clr_pad = board
+                        .effective_pad_zone_clearance(pad, zone.net, Some(zone.clearance))
+                        .0 as f64;
                     let pad_on_layer = pad.layers.contains(layer_id);
                     let edge_dist = if pad_on_layer {
                         point_to_pad_distance_nm(pos, pad)
                     } else {
-                        (pos.distance_nm(pad.position) - pad_drill.half_f64()).max(0.0)
+                        pcb_core::distance::point_to_pad_drill_distance_nm(pos, pad)
+                            .unwrap_or(f64::INFINITY)
                     };
                     let edge_thresh = eff_clr_pad + r_antipad_cand + min_thick;
                     if edge_dist < edge_thresh {
                         let pad_outer_r = if pad_on_layer {
                             pad.shape.bounding_radius_nm()
                         } else {
-                            pad_drill.half_f64()
+                            pad_drill.bounding_radius_nm()
+                        };
+                        let anchor_pt = if pad_on_layer {
+                            pad.copper_center()
+                        } else {
+                            pad.position
                         };
                         let r_antipad_pad = pad_outer_r + eff_clr_pad;
-                        if point_punches_zone(pad.position, zone, r_antipad_pad, board) {
+                        if point_punches_zone(anchor_pt, zone, r_antipad_pad, board) {
                             total_neighbors = total_neighbors.saturating_add(1);
                             if total_neighbors >= 2 {
                                 return ControlFlow::Break(());
@@ -865,6 +869,11 @@ mod tests {
                 drill: Nm::from_um(300),
                 start_layer: LayerId(0),
                 end_layer: LayerId(2),
+                protection: None,
+                kind: pcb_core::ViaKind::Standard,
+                flashed_layers: None,
+                remove_unused_layers: false,
+                keep_end_layers: false,
             }],
             ..Default::default()
         };
@@ -1221,59 +1230,87 @@ mod tests {
         board.pads.push(Pad {
             id: PadId(0),
             name: "UNFL1".to_string(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(15.0, 10.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.2),
             },
             rotation_mdeg: 0,
             layers: LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             net: Some(sig2),
-            drill: Some(Nm::from_um(600)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_um(600))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // 2. Second unflashed THT pad at (17.0, 10.0) so (16.0, 10.0) sees 2 THT pads (kills >= -> <).
         board.pads.push(Pad {
             id: PadId(1),
             name: "UNFL2".to_string(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(17.0, 10.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm::from_mm(1.2),
             },
             rotation_mdeg: 0,
             layers: LayerSet::Some(vec![LayerId(0), LayerId(3)]),
             net: Some(sig2),
-            drill: Some(Nm::from_um(600)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_um(600))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // 3. THT pad OUTSIDE zone at (9.6, 15.0) (0.4mm outside x=10), flashed on In1.Cu, diam=600um ->
         // r_antipad_pad = 300 + 300 = 600um >= 400um -> punches zone!
         board.pads.push(Pad {
             id: PadId(2),
             name: "EDGE_IN".to_string(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(9.6, 15.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm::from_um(600),
             },
             rotation_mdeg: 0,
             layers: LayerSet::All,
             net: Some(sig2),
-            drill: Some(Nm::from_um(300)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_um(300))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
         // 4. THT pad OUTSIDE zone at (9.3, 20.0) (0.7mm outside x=10), flashed on In1.Cu, diam=600um ->
         // r_antipad_pad = 600um < 700um -> does NOT punch zone!
         board.pads.push(Pad {
             id: PadId(3),
             name: "EDGE_OUT".to_string(),
+            identity: None,
+            property: pcb_core::PadProperty::None,
+            mask_layers: pcb_core::PadMaskSides::default(),
             position: Point::mm(9.3, 20.0),
+            copper_offset: pcb_core::Point::ORIGIN,
             shape: PadShape::Circle {
                 diameter: Nm::from_um(600),
             },
             rotation_mdeg: 0,
             layers: LayerSet::All,
             net: Some(sig2),
-            drill: Some(Nm::from_um(300)),
+            drill: Some(pcb_core::DrillShape::Circle(Nm::from_um(300))),
             zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         });
 
         // Locked vias:
@@ -1291,6 +1328,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(1),
                     end_layer: LayerId(1),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 Via {
                     net: sig2,
@@ -1299,6 +1341,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(1),
                     end_layer: LayerId(1),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 Via {
                     net: gnd,
@@ -1307,6 +1354,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(0),
                     end_layer: LayerId(3),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 Via {
                     net: sig2,
@@ -1315,6 +1367,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(0),
                     end_layer: LayerId(0),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 Via {
                     net: sig2,
@@ -1323,6 +1380,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(2),
                     end_layer: LayerId(3),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
                 Via {
                     net: sig2,
@@ -1331,6 +1393,11 @@ mod tests {
                     drill: Nm::from_um(300),
                     start_layer: LayerId(0),
                     end_layer: LayerId(3),
+                    protection: None,
+                    kind: pcb_core::ViaKind::Standard,
+                    flashed_layers: None,
+                    remove_unused_layers: false,
+                    keep_end_layers: false,
                 },
             ],
             ..Default::default()

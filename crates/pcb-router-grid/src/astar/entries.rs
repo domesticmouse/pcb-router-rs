@@ -1,8 +1,8 @@
 use std::ops::ControlFlow;
 
 use pcb_core::distance::{
-    point_to_pad_distance_nm, point_to_segment_distance_nm, segment_to_keepout_distance_nm,
-    segment_to_pad_distance_nm,
+    point_to_pad_distance_nm, point_to_segment_distance_nm, segment_to_copper_graphic_distance_nm,
+    segment_to_keepout_distance_nm, segment_to_pad_distance_nm,
 };
 use pcb_core::{CONTACT_EPS_NM, NetId, Nm, Rect, SeededComponent, Segment};
 
@@ -117,6 +117,8 @@ impl<'a> GridEngine<'a> {
         let allow_bb = self.board.rules.allow_blind_buried_vias;
         let nl = self.geom.nl;
         let mut trunk_cells: Vec<usize> = Vec::new();
+        let active_via_d = self.board.effective_via_diameter(active_net);
+        let active_via_drill = self.board.effective_via_drill(active_net);
         for &ti in &comp.trunk_indices {
             let trunk_l = self.plane_trunks[ti].layer_idx;
             let trunk_track_allowed = !self.layer_track_disallowed[trunk_l as usize];
@@ -133,35 +135,29 @@ impl<'a> GridEngine<'a> {
                     for x in x0..=x1 {
                         let id = self.idx(x, y, trunk_l);
                         let via_ok = if allow_bb {
-                            !self.is_static_via_blocked(id)
-                                && !self.pad_obstacles.is_via_blocked(
-                                    self.geom,
-                                    self.board,
-                                    &self.pad_trees,
-                                    self.max_clr,
-                                    id,
-                                    active_net,
-                                    active_clr,
-                                )
-                                && !self.fixed_copper.is_via_blocked(
-                                    self.geom, self.board, id, active_net, active_clr,
-                                )
+                            !self.is_via_cell_blocked(
+                                x,
+                                y,
+                                trunk_l,
+                                id,
+                                active_net,
+                                active_via_d,
+                                active_via_drill,
+                                active_clr,
+                            )
                         } else {
                             (0..nl).all(|sl| {
                                 let sid = self.idx(x, y, sl);
-                                !self.is_static_via_blocked(sid)
-                                    && !self.pad_obstacles.is_via_blocked(
-                                        self.geom,
-                                        self.board,
-                                        &self.pad_trees,
-                                        self.max_clr,
-                                        sid,
-                                        active_net,
-                                        active_clr,
-                                    )
-                                    && !self.fixed_copper.is_via_blocked(
-                                        self.geom, self.board, sid, active_net, active_clr,
-                                    )
+                                !self.is_via_cell_blocked(
+                                    x,
+                                    y,
+                                    sl,
+                                    sid,
+                                    active_net,
+                                    active_via_d,
+                                    active_via_drill,
+                                    active_clr,
+                                )
                             })
                         };
                         let track_ok = trunk_track_allowed
@@ -256,7 +252,8 @@ impl<'a> GridEngine<'a> {
         let cap_r = (max_neck_f / pitch_f).floor() as i32;
         let tier2_radius = req_r.max(2).min(cap_r.max(2));
 
-        let (gx, gy) = self.snap_point(pad.position);
+        let pad_center = pad.copper_center();
+        let (gx, gy) = self.snap_point(pad_center);
         let (t1_x0, t1_x1, t1_y0, t1_y1) = self.geom.bbox_cell_range(pad.bbox(), active_half_t);
 
         let ladder = self.board.neckdown_width_ladder(net_id, pad);
@@ -307,7 +304,7 @@ impl<'a> GridEngine<'a> {
                         });
                     } else if d <= active_half_t
                         && self.is_stub_clear(
-                            Segment::new(pt, pad.position),
+                            Segment::new(pt, pad_center),
                             l,
                             net_id,
                             active_w,
@@ -463,11 +460,11 @@ impl<'a> GridEngine<'a> {
                     continue;
                 }
                 let pt = self.cell_point(nx, ny);
-                let d = pt.distance_nm(pad.position);
+                let d = pt.distance_nm(pad.copper_center());
                 if d > max_neck_f {
                     continue;
                 }
-                let seg = Segment::new(pt, pad.position);
+                let seg = Segment::new(pt, pad.copper_center());
                 if self.is_stub_clear(seg, center.l, net_id, candidate_w, active_clr, edge_t) {
                     min_dist = min_dist.min(d);
                     candidates.push((d, cell_idx));
@@ -499,41 +496,58 @@ impl<'a> GridEngine<'a> {
         active_clr: Nm,
     ) -> bool {
         let active_half_t = active_w.half_f64();
+        let min_hole_clr = self.board.rules.effective_min_hole_clearance().0.max(0) as f64;
         let lid = self.board.layers[l as usize].id;
         let pad_q = seg.bbox().expand_saturating(Nm(active_w
             .half_ceil()
             .0
             .saturating_add(active_clr.max(self.max_clr).0)
             .saturating_add(4)));
-        self.pad_trees[l as usize]
+        if self.pad_trees[l as usize]
             .query_while(pad_q, |pi| {
                 let other = &self.board.pads[pi as usize];
                 if other.net == Some(net_id) {
                     return ControlFlow::Continue(());
                 }
-                let req_clr = self.board.effective_clearance(Some(net_id), other.net).0 as f64;
-                let dist = if other.layers.contains(lid) {
-                    let shape_d = segment_to_pad_distance_nm(seg, other);
-                    if let Some(drill) = other.drill {
-                        let drill_d = (point_to_segment_distance_nm(other.position, seg)
-                            - drill.half_f64())
-                        .max(0.0);
-                        shape_d.min(drill_d)
-                    } else {
-                        shape_d
-                    }
-                } else if let Some(drill) = other.drill {
-                    (point_to_segment_distance_nm(other.position, seg) - drill.half_f64()).max(0.0)
-                } else {
-                    return ControlFlow::Continue(());
-                };
-                if dist < active_half_t + req_clr {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
+                let req_clr = self.board.effective_pad_clearance(other, Some(net_id)).0 as f64;
+                if other.layers.contains(lid)
+                    && segment_to_pad_distance_nm(seg, other) < active_half_t + req_clr
+                {
+                    return ControlFlow::Break(());
                 }
+                if let Some(drill_d) =
+                    pcb_core::distance::segment_to_pad_drill_distance_nm(seg, other)
+                    && drill_d < active_half_t + req_clr.max(min_hole_clr)
+                {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
             })
             .is_break()
+        {
+            return true;
+        }
+
+        let cg_tree = &self.pad_obstacles.copper_graphic_trees()[l as usize];
+        if !cg_tree.is_empty() {
+            let req_clr = self.board.effective_clearance(Some(net_id), None).0 as f64;
+            let req = active_half_t + req_clr;
+            if cg_tree
+                .query_while(pad_q, |cgi| {
+                    let cg = &self.board.copper_graphics[cgi as usize];
+                    if segment_to_copper_graphic_distance_nm(seg, cg) < req {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break()
+            {
+                return true;
+            }
+        }
+
+        false
     }
 
     /// Exact clearance check for a straight Tier-2 off-grid pad stub against board edges,

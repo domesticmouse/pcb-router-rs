@@ -137,22 +137,22 @@ fn single_layer_pour_thermals() {
     );
     assert!(!pour.zones.is_empty(), "expected at least one filled zone");
 
-    // Verify thermal relief air-gap exists around thermal pad J1.1 (diagonal point in gap is void)
-    // while solid pad J2.1 has solid copper at the same diagonal offset!
+    // Verify thermal relief air-gap exists around circular thermal pad J1.1 (0° axis in gap is void,
+    // 45° diagonal has spoke per ADR 0021) while solid pad J2.1 has solid copper everywhere!
     let main_poly = &pour.zones[0].polygons[0];
-    let diag_offset_mm = 0.9 + 0.2; // pad radius 0.9mm + halfway into 0.4mm thermal gap
-    let d = diag_offset_mm / std::f64::consts::SQRT_2;
+    let gap_mid_mm = 0.9 + 0.2; // pad radius 0.9mm + halfway into 0.4mm thermal gap
+    let d = gap_mid_mm / std::f64::consts::SQRT_2;
     assert!(
-        !main_poly.contains_point(Point::mm(8.0 + d, 15.0 + d)),
-        "thermal pad J1.1 must have an air-gap void on its diagonal"
+        !main_poly.contains_point(Point::mm(8.0 + gap_mid_mm, 15.0)),
+        "circular thermal pad J1.1 must have an air-gap void on its +X axis"
     );
     assert!(
-        main_poly.contains_point(Point::mm(8.0 + diag_offset_mm, 15.0)),
-        "thermal pad J1.1 must have a +X thermal relief spoke"
+        main_poly.contains_point(Point::mm(8.0 + d, 15.0 + d)),
+        "circular thermal pad J1.1 must have a 45° thermal relief spoke"
     );
     assert!(
-        main_poly.contains_point(Point::mm(32.0 + d, 15.0 + d)),
-        "solid-override pad J2.1 must be solidly flooded on its diagonal"
+        main_poly.contains_point(Point::mm(32.0 + gap_mid_mm, 15.0)),
+        "solid-override pad J2.1 must be solidly flooded on its +X axis"
     );
     // Verify NPTH center and Keepout interior are void of copper.
     assert!(!main_poly.contains_point(Point::mm(20.0, 18.0)));
@@ -210,30 +210,44 @@ fn unflashed_tht_antipad_and_same_net_via_solid_connection() {
     board.pads.push(Pad {
         id: next_pad_id,
         name: "THT_GND_UNFLASHED".to_string(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(22.0, 10.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: PadShape::Circle {
             diameter: Nm::from_mm(1.6),
         },
         rotation_mdeg: 0,
         layers: LayerSet::Some(vec![LayerId(0), LayerId(3)]),
         net: Some(gnd),
-        drill: Some(Nm::from_mm(0.8)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
     // Foreign unflashed THT pad (flashed only on F.Cu and B.Cu, NOT In1.Cu) -> Anti-Pad on In1.Cu!
     let next_pad_id2 = PadId(board.pads.len() as u32);
     board.pads.push(Pad {
         id: next_pad_id2,
         name: "THT_SIG_UNFLASHED".to_string(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
         position: Point::mm(14.0, 10.0),
+        copper_offset: pcb_core::Point::ORIGIN,
         shape: PadShape::Circle {
             diameter: Nm::from_mm(1.6),
         },
         rotation_mdeg: 0,
         layers: LayerSet::Some(vec![LayerId(0), LayerId(3)]),
         net: Some(sig),
-        drill: Some(Nm::from_mm(0.8)),
+        drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
     });
 
     board.zones.push(ZoneOutline::new(
@@ -259,6 +273,11 @@ fn unflashed_tht_antipad_and_same_net_via_solid_connection() {
             drill: Nm::from_um(300),
             start_layer: LayerId(0),
             end_layer: LayerId(3),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
         // Foreign Through-Via at (14, 15) -> must get an Anti-Pad on In1.Cu!
         Via {
@@ -268,6 +287,11 @@ fn unflashed_tht_antipad_and_same_net_via_solid_connection() {
             drill: Nm::from_um(300),
             start_layer: LayerId(0),
             end_layer: LayerId(3),
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
         },
     ];
 
@@ -295,10 +319,17 @@ fn unflashed_tht_antipad_and_same_net_via_solid_connection() {
     );
     assert_eq!(
         report.warning_count(),
-        0,
-        "warnings: {:?}",
+        1,
+        "expected only ViaDangling warning for standalone foreign anti-pad test via#1: {:?}",
         report.violations
     );
+    assert!(matches!(
+        report.violations[0].kind,
+        pcb_drc::ViolationKind::ViaDangling {
+            connected_layers: 0,
+            ..
+        }
+    ));
     assert_eq!(report.metrics.routed_nets, report.metrics.total_nets);
 }
 
@@ -586,12 +617,14 @@ fn thru_hole_only_and_invalid_zone_errors() {
 
     let pour = fill_zones(&board, &[], &[]).expect("fill_zones must succeed");
     let poly = &pour.zones[0].polygons[0];
-    // THT1 gets thermal relief (diagonal in gap is void).
-    let d_tht = (0.9 + 0.2) / std::f64::consts::SQRT_2;
-    assert!(!poly.contains_point(Point::mm(8.0 + d_tht, 10.0 + d_tht)));
-    // SMD1 gets solid flood (diagonal outside pad is solid copper).
-    let d_smd = (0.7 + 0.2) / std::f64::consts::SQRT_2;
-    assert!(poly.contains_point(Point::mm(22.0 + d_smd, 10.0 + d_smd)));
+    // Circular THT1 gets 45° thermal relief (+X axis in gap is void, 45° diagonal has spoke).
+    let gap_mid_tht = 0.9 + 0.2;
+    let d_tht = gap_mid_tht / std::f64::consts::SQRT_2;
+    assert!(!poly.contains_point(Point::mm(8.0 + gap_mid_tht, 10.0)));
+    assert!(poly.contains_point(Point::mm(8.0 + d_tht, 10.0 + d_tht)));
+    // SMD1 gets solid flood (+X outside pad is solid copper).
+    let gap_mid_smd = 0.7 + 0.2;
+    assert!(poly.contains_point(Point::mm(22.0 + gap_mid_smd, 10.0)));
 
     let report = check_drc(
         &board,

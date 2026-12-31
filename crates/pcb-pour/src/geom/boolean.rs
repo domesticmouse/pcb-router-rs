@@ -136,7 +136,7 @@ impl IntBbox {
     }
 
     /// Compute the union AABB of all outer contours in `shapes`.
-    pub(crate) fn from_shapes(shapes: &IntShapes<i64>) -> Option<Self> {
+    pub(crate) fn from_shapes(shapes: &[IntShape<i64>]) -> Option<Self> {
         let mut acc: Option<Self> = None;
         for shape in shapes {
             if let Some(bb) = Self::from_shape(shape) {
@@ -200,7 +200,7 @@ impl IntBbox {
 ///
 /// Uses exact inclusive AABB culling to skip shapes and interior holes that cannot overlap the
 /// opposing operand's bounding box, preserving bit-identical intersection geometry.
-pub fn intersect_shapes(a: &IntShapes<i64>, b: &IntShapes<i64>) -> IntShapes<i64> {
+pub fn intersect_shapes(a: &[IntShape<i64>], b: &[IntShape<i64>]) -> IntShapes<i64> {
     let (Some(bb_a), Some(bb_b)) = (IntBbox::from_shapes(a), IntBbox::from_shapes(b)) else {
         return Vec::new();
     };

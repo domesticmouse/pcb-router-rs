@@ -695,7 +695,7 @@ impl<H: DynamicCostHook> AstarSearch<'_, H> {
                         // sites). Guard on `cur.pos == pad.position` so boundary points never
                         // re-trigger infinite ray bounces around the same pad envelope.
                         let pad = &self.board.pads[pi];
-                        if !allow_via_in_pad_escape(cur.pos, pad.position) {
+                        if !allow_via_in_pad_escape(cur.pos, pad.copper_center()) {
                             return;
                         }
                         let via_r_ceil = self.via_diam.half_ceil().0.max(0);
@@ -972,15 +972,35 @@ pub(super) fn push_static_blocker_walkaround(
     let board = static_idx.board();
     let half_w_ceil = width.half_ceil().0.max(0);
     let edge_clr = board.rules.edge_clearance.0;
+    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0);
 
     match blocker {
         StaticBlocker::Pad(pi) => {
             let pad = &board.pads[pi];
-            let clr = static_idx.effective_clearance_nm(Some(net), pad.net);
+            let clr = board.effective_pad_clearance(pad, Some(net)).0;
             let layer_id = board.layers[layer_idx as usize].id;
-            if let Some(env) =
-                OctEnvelope::from_pad_on_layer(pad, layer_id, Nm(half_w_ceil.saturating_add(clr)))
+            let drill_clr = clr.max(min_hole_clr);
+            let drill_exceeds_copper = pad.drill.is_some_and(|drill| {
+                !pad.layers.contains(layer_id)
+                    || pad.copper_offset != Point::ORIGIN
+                    || drill.max_extent().half_ceil().0.saturating_add(drill_clr)
+                        > pad.shape.min_extent().half_ceil().0.saturating_add(clr)
+            });
+            if pad.layers.contains(layer_id)
+                && let Some(env) = OctEnvelope::from_pad_on_layer(
+                    pad,
+                    layer_id,
+                    Nm(half_w_ceil.saturating_add(clr)),
+                )
             {
+                push_envelope_walkaround(&env, layer_idx, seen, out);
+            }
+            if drill_exceeds_copper && let Some(drill) = pad.drill {
+                let env = OctEnvelope::from_pad_drill(
+                    pad,
+                    drill,
+                    Nm(half_w_ceil.saturating_add(drill_clr)),
+                );
                 push_envelope_walkaround(&env, layer_idx, seen, out);
             }
         }
@@ -1020,12 +1040,20 @@ pub(super) fn push_static_blocker_walkaround(
             }
         }
         StaticBlocker::BoardEdge => {
+            let offset = Nm(edge_clr.saturating_add(half_w_ceil));
             if let Some(poly) = &board.outline_polygon {
-                let offset = Nm(edge_clr.saturating_add(half_w_ceil));
                 for v in polygon_walkaround_vertices(poly, offset, OffsetSide::Inward) {
                     if seen.insert((v.x.0, v.y.0)) {
                         out.push((v, layer_idx));
                     }
+                }
+            }
+            for pad in &board.pads {
+                if pad.is_npth_oval_slot()
+                    && let Some(drill) = pad.drill
+                {
+                    let env = OctEnvelope::from_pad_drill(pad, drill, offset);
+                    push_envelope_walkaround(&env, layer_idx, seen, out);
                 }
             }
         }
@@ -1050,12 +1078,49 @@ pub(super) fn push_static_blocker_walkaround(
             let lv = &static_idx.locked_vias()[vi];
             let clr = static_idx.effective_clearance_nm(Some(net), Some(lv.via.net));
             let lv_r = lv.via.diameter.half_ceil().0.max(0);
+            let cu_off = lv_r.saturating_add(clr);
+            let hole_off = if min_hole_clr > 0 {
+                lv.via
+                    .drill
+                    .half_ceil()
+                    .0
+                    .max(0)
+                    .saturating_add(min_hole_clr)
+            } else {
+                0
+            };
             let env = OctEnvelope::from_circle(
                 lv.via.position,
-                Nm(lv_r),
-                Nm(half_w_ceil.saturating_add(clr)),
+                Nm(cu_off.max(hole_off)),
+                Nm(half_w_ceil),
             );
             push_envelope_walkaround(&env, layer_idx, seen, out);
+        }
+        StaticBlocker::CopperGraphic(cgi) => {
+            let cg = &board.copper_graphics[cgi];
+            let clr = static_idx.effective_clearance_nm(Some(net), None);
+            let offset = Nm(half_w_ceil.saturating_add(clr));
+            match &cg.shape {
+                pcb_core::CopperGraphicShape::Segment { start, end, width } => {
+                    let cg_hw = width.half_ceil().0.max(0);
+                    let env =
+                        OctEnvelope::from_segment(Segment::new(*start, *end), Nm(cg_hw), offset);
+                    push_envelope_walkaround(&env, layer_idx, seen, out);
+                }
+                pcb_core::CopperGraphicShape::Polygon(poly) => {
+                    if is_polygon_convex(poly) {
+                        if let Some(env) = OctEnvelope::from_convex_polygon(poly, offset) {
+                            push_envelope_walkaround(&env, layer_idx, seen, out);
+                        }
+                    } else {
+                        for v in polygon_walkaround_vertices(poly, offset, OffsetSide::Outward) {
+                            if seen.insert((v.x.0, v.y.0)) {
+                                out.push((v, layer_idx));
+                            }
+                        }
+                    }
+                }
+            }
         }
         StaticBlocker::DrillOverlapPad(_)
         | StaticBlocker::ViaInPad(_)

@@ -1,3 +1,4 @@
+use crate::board::{LayerSet, ViaProtection};
 use crate::geom::{Point, Polygon, Rect, Segment};
 use crate::ids::{LayerId, NetId};
 use crate::units::Nm;
@@ -31,6 +32,20 @@ impl Track {
     }
 }
 
+/// Classification of a plated via (**Standard** through/blind/buried vs. laser-drilled **Microvia**).
+///
+/// Through vs. blind/buried classification for [`ViaKind::Standard`] remains derived from
+/// `start_layer..=end_layer` via [`Via::is_through`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ViaKind {
+    /// Standard mechanically drilled **Through-Via** or **Blind/Buried Via** (default).
+    #[default]
+    Standard,
+    /// Laser-drilled **Microvia** connecting two adjacent copper layers, governed by
+    /// dedicated microvia **DRC Floors**.
+    Micro,
+}
+
 /// A plated via connecting copper layers `start_layer..=end_layer`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Via {
@@ -46,15 +61,91 @@ pub struct Via {
     pub start_layer: LayerId,
     /// Opposite endpoint of this via's **Via Span**.
     pub end_layer: LayerId,
+    /// Optional per-via tenting/filling/capping override (`None` inherits [`crate::DesignRules::via_protection`]).
+    pub protection: Option<ViaProtection>,
+    /// Via classification ([`ViaKind::Standard`] or [`ViaKind::Micro`]).
+    pub kind: ViaKind,
+    /// Optional explicit set of copper layers on which this via's annular ring is flashed.
+    ///
+    /// When `None` (default), every layer in `start_layer..=end_layer` is flashed.
+    /// When `Some(set)` (populated on import when KiCad `(remove_unused_layers yes)` is set),
+    /// spanned layers absent from `set` have their annular ring stripped and are measured from
+    /// `drill / 2` in DRC and copper pours.
+    pub flashed_layers: Option<LayerSet>,
+    /// Preserved KiCad `(remove_unused_layers yes|no)` padstack flag for surgical round-trip export.
+    pub remove_unused_layers: bool,
+    /// Preserved KiCad `(keep_end_layers yes|no)` padstack flag for surgical round-trip export.
+    pub keep_end_layers: bool,
 }
 
 impl Via {
-    /// Returns `true` if this via has copper on `layer`.
+    /// Construct a standard all-spanned-layers-flashed [`Via`] with `protection = None`,
+    /// `remove_unused_layers = false`, and `keep_end_layers = false`.
+    #[inline]
+    pub const fn standard(
+        net: NetId,
+        position: Point,
+        diameter: Nm,
+        drill: Nm,
+        start_layer: LayerId,
+        end_layer: LayerId,
+    ) -> Self {
+        Self {
+            net,
+            position,
+            diameter,
+            drill,
+            start_layer,
+            end_layer,
+            protection: None,
+            kind: ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        }
+    }
+
+    /// Resolve this via's effective [`ViaProtection`], falling back to `board_default` when `protection` is `None`.
+    #[inline]
+    pub const fn effective_protection(&self, board_default: ViaProtection) -> ViaProtection {
+        match self.protection {
+            Some(p) => p,
+            None => board_default,
+        }
+    }
+
+    /// Returns `true` if this via's **Via Span** includes `layer`.
     #[inline]
     pub fn spans_layer(&self, layer: LayerId) -> bool {
         let lo = self.start_layer.min(self.end_layer);
         let hi = self.start_layer.max(self.end_layer);
         layer >= lo && layer <= hi
+    }
+
+    /// Returns `true` if this via has a flashed annular copper ring on `layer`.
+    ///
+    /// Always `false` for layers outside `start_layer..=end_layer`. When `flashed_layers` is
+    /// `None`, every spanned layer is flashed; when `Some(set)`, only layers in `set` are flashed.
+    #[inline]
+    pub fn is_flashed_on(&self, layer: LayerId) -> bool {
+        if !self.spans_layer(layer) {
+            return false;
+        }
+        match &self.flashed_layers {
+            None => true,
+            Some(set) => set.contains(layer),
+        }
+    }
+
+    /// Effective outer copper diameter of this via on `layer`: `self.diameter` when flashed
+    /// on `layer`, or `self.drill` when unflashed (barrel-only).
+    #[inline]
+    pub fn copper_diameter_on(&self, layer: LayerId) -> Nm {
+        if self.is_flashed_on(layer) {
+            self.diameter
+        } else {
+            self.drill
+        }
     }
 
     /// Returns `true` if this via's **Via Span** shares at least one copper layer with `other`.
@@ -357,13 +448,15 @@ mod tests {
 
     #[test]
     fn via_spans_overlap_checks_inclusive_layer_ranges() {
-        let make_via = |start: u8, end: u8| Via {
-            net: NetId(1),
-            position: Point::mm(5.0, 5.0),
-            diameter: Nm::from_um(600),
-            drill: Nm::from_um(300),
-            start_layer: LayerId(start),
-            end_layer: LayerId(end),
+        let make_via = |start: u8, end: u8| {
+            Via::standard(
+                NetId(1),
+                Point::mm(5.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                LayerId(start),
+                LayerId(end),
+            )
         };
 
         // Disjoint blind/buried spans: L0..=L1 and L2..=L3
@@ -405,13 +498,15 @@ mod tests {
 
     #[test]
     fn via_is_through_checks_full_stackup_and_reversed_spans() {
-        let make_via = |start: u8, end: u8| Via {
-            net: NetId(1),
-            position: Point::mm(5.0, 5.0),
-            diameter: Nm::from_um(600),
-            drill: Nm::from_um(300),
-            start_layer: LayerId(start),
-            end_layer: LayerId(end),
+        let make_via = |start: u8, end: u8| {
+            Via::standard(
+                NetId(1),
+                Point::mm(5.0, 5.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                LayerId(start),
+                LayerId(end),
+            )
         };
 
         // 1-layer board (top == bottom == L0)
@@ -438,14 +533,14 @@ mod tests {
 
     #[test]
     fn via_spans_layer_and_debug_overlay() {
-        let buried = Via {
-            net: NetId(1),
-            position: Point::mm(1.0, 1.0),
-            diameter: Nm::from_um(600),
-            drill: Nm::from_um(300),
-            start_layer: LayerId(2),
-            end_layer: LayerId(1),
-        };
+        let buried = Via::standard(
+            NetId(1),
+            Point::mm(1.0, 1.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId(2),
+            LayerId(1),
+        );
         assert!(!buried.spans_layer(LayerId(0)));
         assert!(buried.spans_layer(LayerId(1)));
         assert!(buried.spans_layer(LayerId(2)));
@@ -499,5 +594,36 @@ mod tests {
         let mut overlay = DebugOverlay::new();
         overlay.push_layer(layer);
         assert_eq!(overlay.layers.len(), 1);
+    }
+
+    #[test]
+    fn via_is_flashed_on_and_copper_diameter_on_respect_flashed_layers() {
+        let mut via = Via::standard(
+            NetId(1),
+            Point::mm(5.0, 5.0),
+            Nm::from_um(1000),
+            Nm::from_um(300),
+            LayerId(0),
+            LayerId(3),
+        );
+        // Default: all spanned layers flashed.
+        for l in 0..=3 {
+            assert!(via.is_flashed_on(LayerId(l)));
+            assert_eq!(via.copper_diameter_on(LayerId(l)), Nm::from_um(1000));
+        }
+        assert!(!via.is_flashed_on(LayerId(4)));
+
+        // Explicit flashed subset: only outer layers F.Cu (0) and B.Cu (3) flashed.
+        via.flashed_layers = Some(LayerSet::Some(vec![LayerId(0), LayerId(3)]));
+        via.remove_unused_layers = true;
+        via.keep_end_layers = true;
+        assert!(via.is_flashed_on(LayerId(0)));
+        assert!(!via.is_flashed_on(LayerId(1)));
+        assert!(!via.is_flashed_on(LayerId(2)));
+        assert!(via.is_flashed_on(LayerId(3)));
+        assert_eq!(via.copper_diameter_on(LayerId(0)), Nm::from_um(1000));
+        assert_eq!(via.copper_diameter_on(LayerId(1)), Nm::from_um(300));
+        assert_eq!(via.copper_diameter_on(LayerId(2)), Nm::from_um(300));
+        assert_eq!(via.copper_diameter_on(LayerId(3)), Nm::from_um(1000));
     }
 }
