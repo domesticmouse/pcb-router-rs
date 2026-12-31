@@ -67,7 +67,7 @@ impl<'a> NetRegistry<'a> {
         let expr = net_expr?;
         let first = expr.get(1)?;
         if let Some(k_num) = first.as_u32() {
-            if self.saw_integer_nets || expr.get(2).is_some() {
+            if expr.get(2).is_some() {
                 self.saw_integer_nets = true;
             }
             if k_num == 0 {
@@ -635,12 +635,8 @@ pub(super) fn extract_footprint_ref(fp: &[SExpr<'_>], index: usize) -> String {
 /// and non-positive or non-finite values are ignored.
 pub(super) fn parse_clearance_override(expr: &[SExpr<'_>]) -> Option<Nm> {
     let val_mm = find_child_in(expr, "clearance")?.get(1)?.as_f64()?;
-    if val_mm.is_finite() && val_mm > 0.0 {
-        let nm = Nm::from_mm(val_mm);
-        (nm > Nm::ZERO).then_some(nm)
-    } else {
-        None
-    }
+    let nm = Nm::from_mm(val_mm);
+    (nm > Nm::ZERO).then_some(nm)
 }
 
 pub(super) fn parse_footprint_dnp_or_board_only(fp: &[SExpr<'_>]) -> bool {
@@ -780,7 +776,6 @@ pub(super) fn parse_raw_pad(
     // KiCad pad-local Y is +Y down; flip Y into canonical math (+Y up) coordinates: `(+ox, -oy)`.
     let copper_offset = drill_offset
         .or_else(|| parse_xy(find_child_in(pad, "offset")))
-        .filter(|(ox, oy)| ox.is_finite() && oy.is_finite())
         .map(|(ox, oy)| Point::nm(Nm::from_mm(ox).0, -Nm::from_mm(oy).0))
         .unwrap_or(Point::ORIGIN);
     // Positive pad-level `(clearance X)` overrides footprint-level `(clearance X)`.
@@ -1008,4 +1003,293 @@ fn parse_pad_drill(drill_expr: Option<&[SExpr<'_>]>) -> (Option<DrillShape>, Opt
         first.as_f64().map(|d| DrillShape::Circle(Nm::from_mm(d)))
     };
     (shape, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sexpr::parse_sexpr;
+
+    fn with_list<T>(src: &str, f: impl FnOnce(&[SExpr<'_>]) -> T) -> T {
+        let expr = parse_sexpr(src).expect("valid sexpr");
+        f(expr.as_list().expect("expected list"))
+    }
+
+    #[test]
+    fn net_registry_declared_and_ad_hoc_resolution() {
+        let mut reg = NetRegistry::new(&[]);
+        // k_num == 0 with non-empty name is ignored; k_num != 0 with empty name is ignored.
+        reg.register_declared(0, "UNCONNECTED");
+        reg.register_declared(1, "");
+        reg.register_declared(2, "VCC");
+        let (nets, _, enc) = reg.into_parts();
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].name, "VCC");
+        assert!(
+            matches!(enc, KicadNetEncoding::IntegerIds(ref m) if m.len() == 1 && m.get("VCC") == Some(&2))
+        );
+
+        // Ad-hoc (net 5 "AD_HOC") records integer id; (net 6 "") does not record empty key.
+        let mut reg2 = NetRegistry::new(&[]);
+        assert!(with_list(r#"(net 5 "AD_HOC")"#, |e| reg2.resolve_expr(Some(e))).is_some());
+        assert!(with_list(r#"(net 6 "")"#, |e| reg2.resolve_expr(Some(e))).is_none());
+        let (_, _, enc2) = reg2.into_parts();
+        match enc2 {
+            KicadNetEncoding::IntegerIds(map) => {
+                assert_eq!(map.get("AD_HOC"), Some(&5));
+                assert!(!map.contains_key(""));
+            }
+            KicadNetEncoding::ByName => panic!("expected IntegerIds"),
+        }
+    }
+
+    #[test]
+    fn via_protection_override_resolve_and_token_parsing() {
+        let base = ViaProtection::default();
+        assert_eq!(RawViaProtectionOverride::default().resolve(base), None);
+        assert_eq!(
+            RawViaProtectionOverride {
+                capped: Some(true),
+                ..Default::default()
+            }
+            .resolve(base),
+            Some(ViaProtection {
+                capped: true,
+                ..base
+            })
+        );
+        assert_eq!(
+            RawViaProtectionOverride {
+                filled: Some(true),
+                ..Default::default()
+            }
+            .resolve(base),
+            Some(ViaProtection {
+                filled: true,
+                ..base
+            })
+        );
+
+        let ov_f = with_list("(via (tenting (front yes)))", |n| {
+            parse_via_protection_tokens(n, false)
+        });
+        assert_eq!(ov_f.tented_front, Some(true));
+        assert_eq!(ov_f.tented_back, None);
+
+        let ov_b = with_list("(via (tenting (back no)))", |n| {
+            parse_via_protection_tokens(n, false)
+        });
+        assert_eq!(ov_b.tented_front, None);
+        assert_eq!(ov_b.tented_back, Some(false));
+
+        let ov_ff = with_list("(via (tenting front))", |n| {
+            parse_via_protection_tokens(n, false)
+        });
+        assert_eq!(ov_ff.tented_front, Some(true));
+        assert_eq!(ov_ff.tented_back, Some(false));
+
+        let ov_fb = with_list("(via (tenting back))", |n| {
+            parse_via_protection_tokens(n, false)
+        });
+        assert_eq!(ov_fb.tented_front, Some(false));
+        assert_eq!(ov_fb.tented_back, Some(true));
+    }
+
+    #[test]
+    fn parse_clearance_dnp_pad_properties_and_drill_variants() {
+        assert_eq!(
+            with_list("(pad (clearance 0.2))", parse_clearance_override),
+            Some(Nm::from_mm(0.2))
+        );
+        assert_eq!(
+            with_list("(pad (clearance 0))", parse_clearance_override),
+            None
+        );
+        assert_eq!(
+            with_list("(pad (clearance -0.1))", parse_clearance_override),
+            None
+        );
+        assert_eq!(
+            with_list("(pad (clearance 1e-12))", parse_clearance_override),
+            None
+        );
+        assert_eq!(
+            with_list("(pad (clearance inf))", parse_clearance_override),
+            None
+        );
+
+        assert!(with_list(
+            "(footprint (dnp yes))",
+            parse_footprint_dnp_or_board_only
+        ));
+        assert!(!with_list(
+            "(footprint (dnp no))",
+            parse_footprint_dnp_or_board_only
+        ));
+
+        assert_eq!(
+            with_list(
+                "(pad (property pad_prop_fiducial_glob))",
+                parse_pad_property
+            ),
+            PadProperty::Fiducial
+        );
+        assert_eq!(
+            with_list("(pad (property pad_prop_fiducial_loc))", parse_pad_property),
+            PadProperty::Fiducial
+        );
+        assert_eq!(
+            with_list("(pad (property pad_prop_castellated))", parse_pad_property),
+            PadProperty::Castellated
+        );
+        assert_eq!(
+            with_list("(pad (property pad_prop_mechanical))", parse_pad_property),
+            PadProperty::Mechanical
+        );
+        assert_eq!(
+            with_list("(pad (property pad_prop_pressfit))", parse_pad_property),
+            PadProperty::Pressfit
+        );
+
+        // parse_pad_drill: oval with w != h, oval with w == h -> Circle, oval with single dim -> Circle.
+        assert_eq!(
+            with_list("(drill oval 2.0 1.0)", |l| parse_pad_drill(Some(l)).0),
+            Some(DrillShape::Oval {
+                width: Nm::from_mm(2.0),
+                height: Nm::from_mm(1.0),
+            })
+        );
+        assert_eq!(
+            with_list("(drill oval 1.5 1.5)", |l| parse_pad_drill(Some(l)).0),
+            Some(DrillShape::Circle(Nm::from_mm(1.5)))
+        );
+        assert_eq!(
+            with_list("(drill oval 1.2)", |l| parse_pad_drill(Some(l)).0),
+            Some(DrillShape::Circle(Nm::from_mm(1.2)))
+        );
+    }
+
+    #[test]
+    fn parse_raw_pad_npth_fallback_nonfinite_offset_and_custom_warning_cap() {
+        let mut layer_map = HashMap::new();
+        layer_map.insert("F.Cu".to_string(), LayerId(0));
+        let mut net_reg = NetRegistry::new(&[]);
+        let mut arc_cap_hits = 0usize;
+        let mut pad_warnings = 0usize;
+        let mut warnings = Vec::new();
+
+        // Non-finite offset (inf, 1.0) and (1.0, NaN) must fall back to Point::ORIGIN.
+        let rp_inf = with_list(
+            r#"(pad "1" smd rect (at 0 0) (size 1 1) (offset inf 1.0) (layers "F.Cu"))"#,
+            |p| {
+                parse_raw_pad(
+                    p,
+                    "U1",
+                    false,
+                    (0.0, 0.0, 0.0),
+                    None,
+                    None,
+                    &layer_map,
+                    1,
+                    &mut net_reg,
+                    0.05,
+                    &mut arc_cap_hits,
+                    &mut pad_warnings,
+                    &mut warnings,
+                )
+            },
+        )
+        .expect("pad should parse");
+        assert_eq!(rp_inf.copper_offset, Point::ORIGIN);
+
+        let rp_nan = with_list(
+            r#"(pad "2" smd rect (at 0 0) (size 1 1) (offset 1.0 NaN) (layers "F.Cu"))"#,
+            |p| {
+                parse_raw_pad(
+                    p,
+                    "U1",
+                    false,
+                    (0.0, 0.0, 0.0),
+                    None,
+                    None,
+                    &layer_map,
+                    1,
+                    &mut net_reg,
+                    0.05,
+                    &mut arc_cap_hits,
+                    &mut pad_warnings,
+                    &mut warnings,
+                )
+            },
+        )
+        .expect("pad should parse");
+        assert_eq!(rp_nan.copper_offset, Point::ORIGIN);
+
+        // NPTH without (drill ...): oval w!=h -> Oval, oval w==h -> Circle, rect w!=h -> Circle.
+        for (src, expected) in [
+            (
+                r#"(pad "" np_thru_hole oval (at 0 0) (size 2.0 1.0) (layers "*.Cu"))"#,
+                DrillShape::Oval {
+                    width: Nm::from_mm(2.0),
+                    height: Nm::from_mm(1.0),
+                },
+            ),
+            (
+                r#"(pad "" np_thru_hole oval (at 0 0) (size 2.0 2.0) (layers "*.Cu"))"#,
+                DrillShape::Circle(Nm::from_mm(2.0)),
+            ),
+            (
+                r#"(pad "" np_thru_hole rect (at 0 0) (size 2.0 1.0) (layers "*.Cu"))"#,
+                DrillShape::Circle(Nm::from_mm(2.0)),
+            ),
+        ] {
+            let rp = with_list(src, |expr| {
+                parse_raw_pad(
+                    expr,
+                    "H1",
+                    false,
+                    (0.0, 0.0, 0.0),
+                    None,
+                    None,
+                    &layer_map,
+                    1,
+                    &mut net_reg,
+                    0.05,
+                    &mut arc_cap_hits,
+                    &mut pad_warnings,
+                    &mut warnings,
+                )
+            })
+            .expect("npth should parse");
+            assert_eq!(rp.drill, Some(expected));
+        }
+
+        // Custom pad fallback warning cap: 18 degenerate custom pads -> exactly MAX_PAD_WARNINGS (16).
+        with_list(
+            r#"(pad "1" smd custom (at 0 0) (size 0 0) (layers "F.Cu") (primitives))"#,
+            |custom_expr| {
+                for _ in 0..(MAX_PAD_WARNINGS + 2) {
+                    let rp = parse_raw_pad(
+                        custom_expr,
+                        "U2",
+                        false,
+                        (0.0, 0.0, 0.0),
+                        None,
+                        None,
+                        &layer_map,
+                        1,
+                        &mut net_reg,
+                        0.05,
+                        &mut arc_cap_hits,
+                        &mut pad_warnings,
+                        &mut warnings,
+                    )
+                    .expect("custom pad should fall back to rect");
+                    assert!(matches!(rp.shape, PadShape::Rect { .. }));
+                }
+            },
+        );
+        assert_eq!(pad_warnings, MAX_PAD_WARNINGS);
+        assert_eq!(warnings.len(), MAX_PAD_WARNINGS);
+    }
 }

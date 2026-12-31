@@ -424,9 +424,6 @@ fn try_inflate_convex_poly_mm(
         let dx = b.0 - a.0;
         let dy = b.1 - a.1;
         let len = dx.hypot(dy);
-        if len < 1e-9 {
-            return None;
-        }
         // With positive shoelace area, the outward normal is (dy / len, -dx / len).
         normals.push((dy / len, -dx / len));
     }
@@ -921,19 +918,14 @@ fn ring_mm_to_ccw_polygon(pts_math: &[PtMm]) -> Option<Polygon> {
             verts.push(pt);
         }
     }
-    while verts.len() >= 2 && verts.first() == verts.last() {
-        verts.pop();
-    }
     if verts.len() < 3 {
         return None;
     }
     let mut poly = Polygon::new(verts);
-    let area2 = poly.twice_signed_area_i128();
-    if area2 == 0 {
-        return None;
-    }
-    if area2 < 0 {
-        poly.vertices.reverse();
+    match poly.twice_signed_area_i128().cmp(&0) {
+        std::cmp::Ordering::Equal => return None,
+        std::cmp::Ordering::Less => poly.vertices.reverse(),
+        std::cmp::Ordering::Greater => {}
     }
     Some(poly)
 }
@@ -1735,5 +1727,783 @@ mod tests {
             min_tol_pts.len()
         );
         assert!(min_tol_pts.len() > default_pts.len());
+    }
+
+    fn with_sexpr_list<T>(src: &str, f: impl FnOnce(&[SExpr<'_>]) -> T) -> T {
+        let expr = crate::sexpr::parse_sexpr(src).expect("valid sexpr");
+        f(expr.as_list().expect("expected list"))
+    }
+
+    #[test]
+    fn graphic_helper_parsers_cover_layers_stroke_and_fill() {
+        let layers = vec![
+            pcb_core::Layer::new(LayerId(0), "F.Cu"),
+            pcb_core::Layer::new(LayerId(1), "In1.Cu"),
+            pcb_core::Layer::new(LayerId(2), "B.Cu"),
+        ];
+        let layer_map: HashMap<String, LayerId> =
+            layers.iter().map(|l| (l.name.clone(), l.id)).collect();
+
+        // Deduplicated layers, *.Cu, and F&B.Cu.
+        let l_dup = with_sexpr_list(r#"(gr_line (layers "F.Cu" "F.Cu" "F.SilkS"))"#, |n| {
+            parse_graphic_copper_layers(n, &layer_map, &layers)
+        });
+        assert_eq!(l_dup, vec![LayerId(0)]);
+        let l_wild = with_sexpr_list(r#"(gr_line (layer "*.Cu"))"#, |n| {
+            parse_graphic_copper_layers(n, &layer_map, &layers)
+        });
+        assert_eq!(l_wild, vec![LayerId(0), LayerId(1), LayerId(2)]);
+        let l_fb = with_sexpr_list(r#"(gr_line (layer "F&B.Cu"))"#, |n| {
+            parse_graphic_copper_layers(n, &layer_map, &layers)
+        });
+        assert_eq!(l_fb, vec![LayerId(0), LayerId(2)]);
+
+        // Stroke width: positive, zero, negative, non-finite.
+        assert_eq!(
+            with_sexpr_list(
+                "(gr_line (stroke (width 0.25)))",
+                parse_graphic_stroke_width_mm
+            ),
+            0.25
+        );
+        assert_eq!(
+            with_sexpr_list("(gr_line (width 0.0))", parse_graphic_stroke_width_mm),
+            0.0
+        );
+        assert!(
+            with_sexpr_list("(gr_line (width -0.0))", parse_graphic_stroke_width_mm)
+                .is_sign_positive()
+        );
+        assert_eq!(
+            with_sexpr_list("(gr_line (width -0.5))", parse_graphic_stroke_width_mm),
+            0.0
+        );
+        assert_eq!(
+            with_sexpr_list("(gr_line (width inf))", parse_graphic_stroke_width_mm),
+            0.0
+        );
+
+        // Filled: yes, solid, no, none, default true/false.
+        assert!(with_sexpr_list("(gr_rect (fill yes))", |n| {
+            parse_graphic_filled(n, false)
+        }));
+        assert!(with_sexpr_list("(gr_rect (fill solid))", |n| {
+            parse_graphic_filled(n, false)
+        }));
+        assert!(!with_sexpr_list("(gr_rect (fill no))", |n| {
+            parse_graphic_filled(n, true)
+        }));
+        assert!(!with_sexpr_list("(gr_rect (fill none))", |n| {
+            parse_graphic_filled(n, true)
+        }));
+        assert!(!with_sexpr_list("(gr_rect)", |n| parse_graphic_filled(
+            n, false
+        )));
+        assert!(with_sexpr_list("(gr_rect)", |n| parse_graphic_filled(
+            n, true
+        )));
+    }
+
+    #[test]
+    fn cubic_bezier_tessellation_accuracy_zero_chord_and_cap() {
+        // 1. Flat straight line with non-zero origin and diagonal direction -> 2 points, no cap hit.
+        let mut caps = 0;
+        let line = tessellate_cubic_bezier_mm(
+            (10.0, 20.0),
+            (11.0, 22.0),
+            (12.0, 24.0),
+            (13.0, 26.0),
+            0.01,
+            &mut caps,
+        );
+        assert_eq!(line, vec![(10.0, 20.0), (13.0, 26.0)]);
+        assert_eq!(caps, 0);
+
+        // 1b. Non-zero origin curves where ONLY p1 or ONLY p2 deviates from a diagonal chord:
+        // verifies perpendicular distance formula (d1, d2, dx, dy, chord_sq, inv_len).
+        // Negative dx (-1.0, dy=0) kills `dx * dx` -> `dx + dx` (which makes chord_sq = -2 < 1e-18).
+        let rev_flat = tessellate_cubic_bezier_mm(
+            (10.0, 20.0),
+            (9.5, 20.0),
+            (9.2, 20.0),
+            (9.0, 20.0),
+            0.01,
+            &mut caps,
+        );
+        assert_eq!(rev_flat.len(), 2);
+        // Negative dy (dx=0, dy=-1.0) kills `dy * dy` -> `dy + dy` (which makes chord_sq = -2 < 1e-18).
+        let rev_vert = tessellate_cubic_bezier_mm(
+            (10.0, 20.0),
+            (10.0, 19.5),
+            (10.0, 19.2),
+            (10.0, 19.0),
+            0.01,
+            &mut caps,
+        );
+        assert_eq!(rev_vert.len(), 2);
+        // p2 within tol=0.01 under `* inv_len` (0.008 <= 0.01) but > 0.01 under `/ inv_len` (0.2):
+        let only_p2_flat = tessellate_cubic_bezier_mm(
+            (10.0, 20.0),
+            (11.0, 20.0),
+            (12.0, 20.008),
+            (15.0, 20.0),
+            0.01,
+            &mut caps,
+        );
+        assert_eq!(only_p2_flat.len(), 2);
+        let only_p1_flat = tessellate_cubic_bezier_mm(
+            (10.0, 20.0),
+            (11.0, 21.005),
+            (12.0, 22.0),
+            (13.0, 23.0),
+            0.01,
+            &mut caps,
+        );
+        assert_eq!(only_p1_flat.len(), 2);
+        let only_p1_curved = tessellate_cubic_bezier_mm(
+            (10.0, 20.0),
+            (11.0, 22.0),
+            (12.0, 22.0),
+            (13.0, 23.0),
+            0.01,
+            &mut caps,
+        );
+        assert!(only_p1_curved.len() > 2 && only_p1_curved.len() < 40);
+        let only_p2_curved = tessellate_cubic_bezier_mm(
+            (10.0, 20.0),
+            (11.0, 21.0),
+            (12.0, 23.0),
+            (13.0, 23.0),
+            0.01,
+            &mut caps,
+        );
+        assert!(only_p2_curved.len() > 2 && only_p2_curved.len() < 40);
+
+        // 1c. Exact chord_sq == 1e-18 boundary (dx = 1e-9, dy = 0): falls into `else` branch
+        // where collinear p1 has 0 perpendicular distance -> 2 points (not subdivided).
+        let boundary_chord = tessellate_cubic_bezier_mm(
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (0.0, 0.0),
+            (1e-9, 0.0),
+            0.01,
+            &mut caps,
+        );
+        assert_eq!(boundary_chord.len(), 2);
+
+        // 2. Curved Bezier: verify exact midpoint B(0.5) and curve fidelity.
+        let p0 = (0.0, 0.0);
+        let p1 = (1.0, 4.0);
+        let p2 = (3.0, -2.0);
+        let p3 = (4.0, 1.0);
+        let pts = tessellate_cubic_bezier_mm(p0, p1, p2, p3, 0.01, &mut caps);
+        assert_eq!(caps, 0);
+        assert_eq!(pts.first(), Some(&p0));
+        assert_eq!(pts.last(), Some(&p3));
+        assert!(pts.len() >= 10);
+        // Analytical B(0.5) = (p0 + 3*p1 + 3*p2 + p3) / 8 = (16/8, 7/8) = (2.0, 0.875).
+        let mid_expected = (2.0_f64, 0.875_f64);
+        let min_dist_to_mid = pts
+            .iter()
+            .map(|&(x, y)| (x - mid_expected.0).hypot(y - mid_expected.1))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_dist_to_mid < 0.02,
+            "expected curve to pass near B(0.5)={mid_expected:?}, min_dist={min_dist_to_mid}"
+        );
+        // Also verify every point lies within 0.02mm of the true curve sampled densely.
+        let dense: Vec<PtMm> = (0..=400)
+            .map(|k| {
+                let t = k as f64 / 400.0;
+                let u = 1.0 - t;
+                let x = u * u * u * p0.0
+                    + 3.0 * u * u * t * p1.0
+                    + 3.0 * u * t * t * p2.0
+                    + t * t * t * p3.0;
+                let y = u * u * u * p0.1
+                    + 3.0 * u * u * t * p1.1
+                    + 3.0 * u * t * t * p2.1
+                    + t * t * t * p3.1;
+                (x, y)
+            })
+            .collect();
+        for &(x, y) in &pts {
+            let d = dense
+                .iter()
+                .map(|&(dx, dy)| (x - dx).hypot(y - dy))
+                .fold(f64::INFINITY, f64::min);
+            assert!(d < 0.02, "point ({x}, {y}) drifted {d}mm from Bezier");
+        }
+
+        // 3. Zero-chord loop (p0 == p3): flat when control points within tol, subdivided otherwise.
+        let flat_loop = tessellate_cubic_bezier_mm(
+            (5.0, 5.0),
+            (5.0, 5.005),
+            (5.005, 5.0),
+            (5.0, 5.0),
+            0.01,
+            &mut caps,
+        );
+        assert_eq!(flat_loop, vec![(5.0, 5.0)]);
+        assert_eq!(caps, 0);
+
+        let big_loop = tessellate_cubic_bezier_mm(
+            (0.0, 0.0),
+            (0.0, 4.0),
+            (4.0, 0.0),
+            (0.0, 0.0),
+            0.05,
+            &mut caps,
+        );
+        assert!(big_loop.len() >= 8);
+        assert_eq!(big_loop.first(), Some(&(0.0, 0.0)));
+        assert_eq!(big_loop.last(), Some(&(0.0, 0.0)));
+        assert_eq!(caps, 0);
+
+        // 4. Huge curve with tiny tol hits MAX_ARC_STEPS / depth cap and still ends at p3.
+        let huge = tessellate_cubic_bezier_mm(
+            (0.0, 0.0),
+            (5000.0, 10000.0),
+            (10000.0, -10000.0),
+            (15000.0, 0.0),
+            MIN_ARC_TOL_MM,
+            &mut caps,
+        );
+        assert_eq!(caps, 1);
+        assert_eq!(huge.last(), Some(&(15000.0, 0.0)));
+        assert!(huge.len() >= MAX_ARC_STEPS);
+
+        // 5. Sharp local kink near start (left recursion hits depth == 10 with << MAX_ARC_STEPS pts)
+        //    and near end (right recursion hits depth == 10 with << MAX_ARC_STEPS pts):
+        //    kills `depth + 1` -> `depth * 1` on both recursive calls.
+        let mut caps_left = 0;
+        let kink_left = tessellate_cubic_bezier_mm(
+            (0.0, 0.0),
+            (0.0, 1e6),
+            (0.0, 0.0),
+            (1000.0, 0.0),
+            0.01,
+            &mut caps_left,
+        );
+        assert_eq!(caps_left, 1);
+        assert!(
+            kink_left.len() < MAX_ARC_STEPS,
+            "left kink should stop at depth==10, len={}",
+            kink_left.len()
+        );
+        let mut caps_right = 0;
+        let kink_right = tessellate_cubic_bezier_mm(
+            (0.0, 0.0),
+            (1000.0, 0.0),
+            (1000.0, 1e6),
+            (1000.0, 0.0),
+            0.01,
+            &mut caps_right,
+        );
+        assert_eq!(caps_right, 1);
+        assert!(
+            kink_right.len() < MAX_ARC_STEPS,
+            "right kink should stop at depth==10, len={}",
+            kink_right.len()
+        );
+    }
+
+    #[test]
+    fn clean_ring_signed_area_and_inflate_convex_poly() {
+        // clean_closed_ring_mm: removes consecutive and wrap-around duplicates (non-zero coords, 1e-5 boundary).
+        assert!(clean_closed_ring_mm(&[]).is_empty());
+        assert_eq!(clean_closed_ring_mm(&[(1.0, 2.0)]), vec![(1.0, 2.0)]);
+        let cleaned = clean_closed_ring_mm(&[
+            (5.0, 6.0),
+            (5.0, 6.0),
+            (7.0, 6.0),
+            (7.0, 9.0),
+            (5.0, 9.0),
+            (5.0, 6.0 + 1e-6),
+        ]);
+        assert_eq!(cleaned.len(), 4);
+        // Exact 1e-5 distance at wrap-around is NOT popped (< 1e-5, not <= 1e-5).
+        let boundary_ring =
+            clean_closed_ring_mm(&[(0.0, 6.0), (7.0, 6.0), (7.0, 9.0), (1e-5, 6.0)]);
+        assert_eq!(boundary_ring.len(), 4);
+
+        // twice_signed_area_mm2: < 3 -> 0, 3-vertex triangle != 0, CCW positive, CW negative.
+        assert_eq!(twice_signed_area_mm2(&[(0.0, 0.0), (1.0, 0.0)]), 0.0);
+        let tri = [(0.0, 0.0), (2.0, 0.0), (0.0, 3.0)];
+        assert!((twice_signed_area_mm2(&tri) - 6.0).abs() < 1e-9);
+        let ccw_rect = [(10.0, 20.0), (12.0, 20.0), (12.0, 23.0), (10.0, 23.0)];
+        assert!((twice_signed_area_mm2(&ccw_rect) - 12.0).abs() < 1e-9);
+        let mut cw_rect = ccw_rect;
+        cw_rect.reverse();
+        assert!((twice_signed_area_mm2(&cw_rect) + 12.0).abs() < 1e-9);
+
+        // try_inflate_convex_poly_mm: degenerate & concave return None; 3-vertex triangle & area2==1e-9 succeed.
+        let mut caps = 0;
+        assert!(
+            try_inflate_convex_poly_mm(&[(0.0, 0.0), (1.0, 0.0)], 0.5, 0.01, &mut caps).is_none()
+        );
+        assert!(
+            try_inflate_convex_poly_mm(&[(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)], 0.5, 0.01, &mut caps)
+                .is_none()
+        );
+        assert!(try_inflate_convex_poly_mm(&tri, 0.5, 0.01, &mut caps).is_some());
+        // Exact area2 == 1e-9 (not < 1e-9) with all edges >= 1e-5 succeeds.
+        let tiny_tri = [(0.0, 0.0), (1e-4, 0.0), (0.0, 1e-5)];
+        assert!(try_inflate_convex_poly_mm(&tiny_tri, 0.1, 0.01, &mut caps).is_some());
+        // Tilted concave polygon (all edge components non-zero) & reflex vertex at index 0.
+        let concave_tilted = [(1.0, 1.0), (4.0, 0.5), (3.5, 3.5), (2.0, 2.0), (0.5, 3.5)];
+        assert!(try_inflate_convex_poly_mm(&concave_tilted, 0.5, 0.01, &mut caps).is_none());
+        // Reflex vertex at index 3 of a 5-gon tests `(i + n - 1) % n` vs `/ n`
+        // (with `/`, prev = ring[1] makes every triangle CCW!).
+        let concave_idx3 = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (2.5, 3.5), (0.0, 4.0)];
+        assert!(try_inflate_convex_poly_mm(&concave_idx3, 0.5, 0.01, &mut caps).is_none());
+        // Exact cross == -1e-9 boundary (not < -1e-9) succeeds.
+        let exact_cross_eps = [(0.0, 0.0), (1.0, 0.0), (2.0, -1e-9), (2.0, 2.0), (0.0, 2.0)];
+        assert!(try_inflate_convex_poly_mm(&exact_cross_eps, 0.5, 0.01, &mut caps).is_some());
+
+        // Inflate CW rectangle [1,4] x [2,6] by half_w = 0.5 -> bbox [0.5,4.5] x [1.5,6.5],
+        // area ~= 3*4 + 2*(3+4)*0.5 + pi*0.25 = 19.7854.
+        let cw_box = [(1.0, 2.0), (1.0, 6.0), (4.0, 6.0), (4.0, 2.0)];
+        let inf = try_inflate_convex_poly_mm(&cw_box, 0.5, 0.005, &mut caps)
+            .expect("convex CW rect should inflate");
+        assert_eq!(caps, 0);
+        let area = twice_signed_area_mm2(&inf) * 0.5;
+        let expected_area = 12.0 + 7.0 + std::f64::consts::FRAC_PI_4;
+        assert!(
+            (area - expected_area).abs() < 0.05,
+            "area={area}, expected={expected_area}"
+        );
+        let min_x = inf.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let max_x = inf.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = inf.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_y = inf.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_x - 0.5).abs() < 1e-3);
+        assert!((max_x - 4.5).abs() < 1e-3);
+        assert!((min_y - 1.5).abs() < 1e-3);
+        assert!((max_y - 6.5).abs() < 1e-3);
+
+        // Collinear midpoint on a tilted non-unit edge (length 5) exercises sweep < 1e-6 and exact normal scaling.
+        // Edge (0,0)->(3,4)->(6,8) has outward normal (4/5, -3/5) = (0.8, -0.6).
+        // With half_w = 0.5, vertex (3,4) offsets to (3 + 0.4, 4 - 0.3) = (3.4, 3.7).
+        let with_mid = [(0.0, 0.0), (3.0, 4.0), (6.0, 8.0), (0.0, 10.0)];
+        let inf_mid =
+            try_inflate_convex_poly_mm(&with_mid, 0.5, 0.01, &mut caps).expect("inflate with mid");
+        assert!(
+            inf_mid
+                .iter()
+                .any(|&(x, y)| (x - 3.4).abs() < 1e-6 && (y - 3.7).abs() < 1e-6),
+            "expected offset midpoint (3.4, 3.7)"
+        );
+
+        // Micro-concave midpoint (cross = -1e-10 >= -1e-9) produces sweep = tau - 2e-10 so `(tau - sweep) < 1e-6`
+        // fires while `sweep < 1e-6` is false -> must NOT wrap a full 360-degree loop inside the square.
+        let micro_concave = [(0.0, 0.0), (1.0, 1e-10), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
+        let inf_mc = try_inflate_convex_poly_mm(&micro_concave, 0.5, 0.01, &mut caps)
+            .expect("micro-concave within eps should inflate");
+        assert!(
+            !inf_mc
+                .iter()
+                .any(|&(x, y)| x > 0.5 && x < 1.5 && y > 0.1 && y < 1.9),
+            "micro-concave midpoint must not emit a 360-deg loop into interior"
+        );
+        // Tiny positive turn sweep = 5e-7 < 1e-6 with large half_w = 50.0 (arc span 2.5e-5 > 1e-5 dedup)
+        // takes straight-edge branch (single point) instead of 2-step arc (3 points).
+        let small_turn = [(0.0, 0.0), (1.0, 0.0), (2.0, 5e-7), (2.0, 2.0), (0.0, 2.0)];
+        let inf_st = try_inflate_convex_poly_mm(&small_turn, 50.0, 0.01, &mut caps).unwrap();
+        let near_mid_st = inf_st
+            .iter()
+            .filter(|&&(x, y)| (x - 1.0).abs() < 0.01 && y < -49.0)
+            .count();
+        assert_eq!(near_mid_st, 1);
+
+        // Huge half_w triggers arc_cap_hits.
+        let _ = try_inflate_convex_poly_mm(&cw_box, 1000.0, MIN_ARC_TOL_MM, &mut caps)
+            .expect("huge inflate");
+        assert!(caps > 0);
+    }
+
+    #[test]
+    fn ring_circle_capsule_hull_and_trapezoid_helpers() {
+        // ring_mm_to_ccw_polygon: <3, non-finite, collinear, wrap-around, CW reversal.
+        assert!(ring_mm_to_ccw_polygon(&[(0.0, 0.0), (1.0, 0.0)]).is_none());
+        assert!(ring_mm_to_ccw_polygon(&[(f64::NAN, 0.0), (1.0, 0.0), (0.0, 1.0)]).is_none());
+        assert!(ring_mm_to_ccw_polygon(&[(0.0, f64::INFINITY), (1.0, 0.0), (0.0, 1.0)]).is_none());
+        assert!(ring_mm_to_ccw_polygon(&[(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)]).is_none());
+        let cw_tri = [(0.0, 0.0), (0.0, 2.0), (2.0, 0.0)];
+        let tri = ring_mm_to_ccw_polygon(&cw_tri).expect("valid triangle");
+        assert!(tri.twice_signed_area_i128() > 0);
+
+        // circle_mm_to_polygon: invalid radii (including negative), exact geometry & starting vertex, cap_hit.
+        let mut caps = 0;
+        assert!(circle_mm_to_polygon((0.0, 0.0), 0.0, 0.01, &mut caps).is_none());
+        assert!(circle_mm_to_polygon((0.0, 0.0), -2.0, 0.01, &mut caps).is_none());
+        assert!(circle_mm_to_polygon((0.0, 0.0), 1e-6, 0.01, &mut caps).is_none());
+        assert!(circle_mm_to_polygon((0.0, 0.0), f64::NAN, 0.01, &mut caps).is_none());
+        let circ = circle_mm_to_polygon((3.0, -4.0), 2.0, 0.005, &mut caps).expect("valid circle");
+        assert_eq!(caps, 0);
+        assert!(circ.twice_signed_area_i128() > 0);
+        assert_eq!(circ.vertices[0], Point::mm(5.0, -4.0));
+        let q1 = circ.vertices[circ.vertices.len() / 4];
+        assert!(q1.y > Nm::from_mm(-4.0));
+        for v in &circ.vertices {
+            let x = v.x.0 as f64 / 1e6;
+            let y = v.y.0 as f64 / 1e6;
+            assert!(((x - 3.0).hypot(y + 4.0) - 2.0).abs() < 1e-4);
+        }
+        let _ = circle_mm_to_polygon((0.0, 0.0), 250.0, 0.001, &mut caps).expect("huge circle");
+        assert_eq!(caps, 1);
+
+        // capsule_mm_to_polygon: invalid radii (including negative), zero-length & 1e-7 boundary, diagonal & horizontal, cap_hit.
+        caps = 0;
+        assert!(capsule_mm_to_polygon((0.0, 0.0), (2.0, 0.0), 0.0, 0.01, &mut caps).is_none());
+        assert!(capsule_mm_to_polygon((0.0, 0.0), (2.0, 0.0), -2.0, 0.01, &mut caps).is_none());
+        assert!(capsule_mm_to_polygon((0.0, 0.0), (2.0, 0.0), 1e-6, 0.01, &mut caps).is_none());
+        assert!(capsule_mm_to_polygon((0.0, 0.0), (2.0, 0.0), f64::NAN, 0.01, &mut caps).is_none());
+        // Sub-threshold distance 5e-8 < 1e-7 takes circle path (starts at +X); exact 1e-7 takes capsule path (starts at -Y).
+        let sub_cap = capsule_mm_to_polygon((1.0, 2.0), (1.0 + 5e-8, 2.0), 0.5, 0.01, &mut caps)
+            .expect("sub");
+        assert_eq!(sub_cap.vertices[0], Point::mm(1.5, 2.0));
+        let eq_cap =
+            capsule_mm_to_polygon((0.0, 2.0), (1e-7, 2.0), 0.5, 0.01, &mut caps).expect("eq");
+        assert_eq!(eq_cap.vertices[0], Point::mm(0.0, 1.5));
+        let horiz =
+            capsule_mm_to_polygon((1.0, 2.0), (5.0, 2.0), 0.5, 0.005, &mut caps).expect("horiz");
+        let hb = horiz.bbox().unwrap();
+        assert!((hb.min.x.0 - Nm::from_mm(0.5).0).abs() <= 10_000);
+        assert!((hb.max.x.0 - Nm::from_mm(5.5).0).abs() <= 10_000);
+        assert!((hb.min.y.0 - Nm::from_mm(1.5).0).abs() <= 10_000);
+        assert!((hb.max.y.0 - Nm::from_mm(2.5).0).abs() <= 10_000);
+        let area_h = horiz.twice_signed_area_i128() as f64 / 2e12;
+        let expected_h = 4.0 * 1.0 + std::f64::consts::PI * 0.25;
+        assert!((area_h - expected_h).abs() < 0.05);
+        let diag =
+            capsule_mm_to_polygon((1.0, 1.0), (4.0, 5.0), 1.0, 0.005, &mut caps).expect("diag");
+        let area_d = diag.twice_signed_area_i128() as f64 / 2e12;
+        let expected_d = 5.0 * 2.0 + std::f64::consts::PI;
+        assert!((area_d - expected_d).abs() < 0.08);
+        let _ = capsule_mm_to_polygon((0.0, 0.0), (1.0, 0.0), 1000.0, 0.001, &mut caps)
+            .expect("huge capsule");
+        assert_eq!(caps, 1);
+
+        // convex_hull_polygons: <3, 3-vertex triangle, duplicates, collinear, non-convex L-shape.
+        assert!(convex_hull_polygons(&[]).is_none());
+        let tri_hull = convex_hull_polygons(&[tri]).expect("3-vertex hull");
+        assert_eq!(tri_hull.vertices.len(), 3);
+        let dup_poly = Polygon::new(vec![Point::mm(0.0, 0.0); 4]);
+        assert!(convex_hull_polygons(&[dup_poly]).is_none());
+        let col_poly = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(1.0, 0.0),
+            Point::mm(2.0, 0.0),
+        ]);
+        assert!(convex_hull_polygons(&[col_poly]).is_none());
+        let l_poly = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(4.0, 0.0),
+            Point::mm(4.0, 1.0),
+            Point::mm(1.0, 1.0),
+            Point::mm(1.0, 4.0),
+            Point::mm(0.0, 4.0),
+        ]);
+        let hull = convex_hull_polygons(&[l_poly]).expect("hull");
+        assert_eq!(hull.vertices.len(), 5);
+        assert_eq!(hull.twice_signed_area_i128(), 2 * 11_500_000_000_000_i128);
+
+        // build_trapezoid_pad_polygon: invalid sizes (including negative), NaN delta -> rect, valid delta.
+        assert!(build_trapezoid_pad_polygon(0.0, 1.0, 0.0, 0.0).is_none());
+        assert!(build_trapezoid_pad_polygon(1.0, 0.0, 0.0, 0.0).is_none());
+        assert!(build_trapezoid_pad_polygon(-2.0, 1.0, 0.0, 0.0).is_none());
+        assert!(build_trapezoid_pad_polygon(2.0, -1.0, 0.0, 0.0).is_none());
+        assert!(build_trapezoid_pad_polygon(f64::NAN, 1.0, 0.0, 0.0).is_none());
+        let trap_nan = build_trapezoid_pad_polygon(2.0, 1.0, f64::NAN, f64::NAN).expect("rect");
+        assert_eq!(
+            trap_nan.twice_signed_area_i128(),
+            2 * 2_000_000_000_000_i128
+        );
+        let trap = build_trapezoid_pad_polygon(2.0, 1.0, 0.4, 0.2).expect("trap");
+        assert_eq!(trap.vertices.len(), 4);
+    }
+
+    #[test]
+    fn copper_graphic_collector_covers_arcs_rects_circles_and_polys() {
+        let layers = vec![
+            pcb_core::Layer::new(LayerId(0), "F.Cu"),
+            pcb_core::Layer::new(LayerId(1), "B.Cu"),
+        ];
+        let layer_map: HashMap<String, LayerId> =
+            layers.iter().map(|l| (l.name.clone(), l.id)).collect();
+
+        let src = r#"(kicad_pcb
+            (gr_arc (start 0 0) (mid 100 100) (end 200 0) (width 0.2) (layer "F.Cu"))
+            (gr_arc (start 0 0) (mid 1 1) (end 2 0) (width 0.2) (layer "F.SilkS"))
+            (gr_rect (start 1 2) (end 1 5) (width 0.2) (fill yes) (layer "F.Cu"))
+            (gr_rect (start 1 2) (end 5 2) (width 0.2) (fill yes) (layer "F.Cu"))
+            (gr_rect (start 1 2) (end 5 4) (width 0.4) (fill yes) (layer "F.Cu"))
+            (gr_rect (start 0 2) (end 0.000001 4) (width 0.0) (fill yes) (layer "F.Cu"))
+            (gr_rect (start 1 0) (end 5 0.000001) (width 0.0) (fill yes) (layer "F.Cu"))
+            (gr_rect (start 1 2) (end 5 4) (width 0.000002) (fill yes) (layer "F.Cu"))
+            (gr_rect (start 10 20) (end 14 22) (width 0.2) (fill no) (layer "F.Cu"))
+            (gr_circle (center 5 5) (end 7 5) (width 0.4) (fill yes) (layer "F.Cu"))
+            (gr_circle (center 0 5) (end 0.0001 5) (width 0.0) (fill yes) (layer "F.Cu"))
+            (gr_circle (center 5 5) (end 7 5) (width 0.2) (fill no) (layer "F.Cu"))
+            (gr_circle (center 0 5) (end 0.0001 5) (width 0.3) (fill no) (layer "F.Cu"))
+            (gr_circle (center 5 5) (end 5 5) (width 0.0) (fill no) (layer "F.Cu"))
+            (gr_poly (pts (xy 0 0) (xy 1 0)) (width 0.2) (fill yes) (layer "F.Cu"))
+            (gr_poly (pts (xy 0 0) (xy 4 0) (xy 0 4)) (width 0.4) (fill yes) (layer "F.Cu"))
+            (gr_poly (pts (xy 0 0) (xy 4 0) (xy 4 1) (xy 1 1) (xy 1 4) (xy 0 4)) (width 0.4) (fill yes) (layer "F.Cu"))
+            (gr_poly (pts (xy 0 0) (xy 4 0) (xy 4 4) (xy 0 4)) (width 0.000002) (fill yes) (layer "F.Cu"))
+            (gr_poly (pts (xy 0 0) (xy 4 0) (xy 4 4) (xy 0 4)) (width 0.2) (fill no) (layer "F.Cu"))
+        )"#;
+        let root = crate::sexpr::parse_sexpr(src).expect("parse");
+        let mut coll = CopperGraphicCollector::new(&layer_map, &layers, MIN_ARC_TOL_MM);
+        coll.collect_root(&root, "gr_");
+        assert!(coll.arc_cap_hits >= 1, "huge gr_arc should trigger cap hit");
+
+        let seg_count = coll
+            .out
+            .iter()
+            .filter(|g| matches!(g, RawCopperGraphic::Segment { .. }))
+            .count();
+        let poly_count = coll
+            .out
+            .iter()
+            .filter(|g| matches!(g, RawCopperGraphic::Polygon { .. }))
+            .count();
+        // Polygons: 4 filled rects + 1 filled circle + 3 filled polys = 8 polygons.
+        assert_eq!(poly_count, 8);
+        assert!(seg_count > 20);
+        // No 0-width segments emitted (kills `width_mm > 0.0` -> `>= 0.0` on dot circle).
+        assert!(coll.out.iter().all(|g| match g {
+            RawCopperGraphic::Segment { width_mm, .. } => *width_mm > 0.0,
+            RawCopperGraphic::Polygon { .. } => true,
+        }));
+        // Exact 4 edges of unfilled gr_rect (10,20)-(14,22) verify emit_closed_ring_segments wrap-around.
+        for (a, b) in [
+            ((10.0, 20.0), (14.0, 20.0)),
+            ((14.0, 20.0), (14.0, 22.0)),
+            ((14.0, 22.0), (10.0, 22.0)),
+            ((10.0, 22.0), (10.0, 20.0)),
+        ] {
+            assert!(coll.out.iter().any(|g| matches!(
+                g,
+                RawCopperGraphic::Segment { start, end, .. } if *start == a && *end == b
+            )));
+        }
+        // Verify dot circle at r==1e-4 emitted a zero-length segment with width 0.3 at (0,5).
+        assert!(coll.out.iter().any(|g| matches!(
+            g,
+            RawCopperGraphic::Segment { start, end, width_mm, .. }
+            if *start == (0.0, 5.0) && *end == (0.0, 5.0) && (*width_mm - 0.3).abs() < 1e-9
+        )));
+        // Verify filled circle with r=2 + width/2=0.2 starts at (7.2, 5.0) and goes CCW (+Y at quarter turn).
+        assert!(coll.out.iter().any(|g| match g {
+            RawCopperGraphic::Polygon { pts, .. } if pts.len() >= MIN_CIRCLE_STEPS => {
+                let starts_east = (pts[0].0 - 7.2).abs() < 1e-6 && (pts[0].1 - 5.0).abs() < 1e-6;
+                let quarter_north = pts[pts.len() / 4].1 > 5.0;
+                starts_east && quarter_north
+            }
+            _ => false,
+        }));
+        // Verify half_w == 1e-6 (width 2e-6) filled rect and poly are NOT inflated (exact 4 vertices).
+        assert!(coll.out.iter().any(|g| match g {
+            RawCopperGraphic::Polygon { pts, .. } => {
+                pts.len() == 4 && pts[0] == (1.0, 2.0) && pts[2] == (5.0, 4.0)
+            }
+            _ => false,
+        }));
+        assert!(coll.out.iter().any(|g| match g {
+            RawCopperGraphic::Polygon { pts, .. } => {
+                pts.len() == 4 && pts[0] == (0.0, 0.0) && pts[2] == (4.0, 4.0)
+            }
+            _ => false,
+        }));
+        // Verify filled triangle gr_poly with width 0.4 expanded by half_w = 0.2 (min_x ~= -0.2, not -0.9 or -0.8).
+        assert!(coll.out.iter().any(|g| match g {
+            RawCopperGraphic::Polygon { pts, .. } if pts.len() > 4 => {
+                let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                (min_x + 0.2).abs() < 1e-3 && (max_x - 4.2).abs() < 1e-3
+            }
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn build_custom_pad_polygons_covers_all_primitives_and_options() {
+        let eval = |src: &str, w: f64, h: f64, tol: f64| -> (Option<Vec<Polygon>>, usize) {
+            let mut caps = 0;
+            let res = with_sexpr_list(src, |pad| {
+                build_custom_pad_polygons(pad, w, h, tol, &mut caps)
+            });
+            (res, caps)
+        };
+
+        // 1. Anchor options: circle vs rect, zero/negative/NaN dimensions skipped (including with anchor circle).
+        let (p_circ, _) = eval(
+            r#"(pad "1" smd custom (at 0 0) (size 1 0.6) (layers "F.Cu") (options (anchor circle)))"#,
+            1.0,
+            0.6,
+            0.01,
+        );
+        let p_circ = p_circ.unwrap();
+        assert_eq!(p_circ.len(), 1);
+        assert!(p_circ[0].vertices.len() >= MIN_CIRCLE_STEPS);
+        assert!((p_circ[0].bbox().unwrap().max.x.0 - Nm::from_mm(0.5).0).abs() <= 10_000);
+        let (p_rect, _) = eval(
+            r#"(pad "1" smd custom (at 0 0) (size 1 0.6) (layers "F.Cu") (options (anchor rect)))"#,
+            1.0,
+            0.6,
+            0.01,
+        );
+        assert_eq!(p_rect.unwrap()[0].vertices.len(), 4);
+        let circ_opt =
+            r#"(pad "1" smd custom (at 0 0) (size 1 1) (layers "F.Cu") (options (anchor circle)))"#;
+        assert!(eval(circ_opt, 0.0, 1.0, 0.01).0.is_none());
+        assert!(eval(circ_opt, 1.0, 0.0, 0.01).0.is_none());
+        assert!(eval(circ_opt, -1.0, 1.0, 0.01).0.is_none());
+        assert!(eval(circ_opt, 1.0, -1.0, 0.01).0.is_none());
+        assert!(eval(circ_opt, f64::NAN, 1.0, 0.01).0.is_none());
+        assert!(eval(circ_opt, 1.0, f64::NAN, 0.01).0.is_none());
+
+        // 2. gr_line & gr_arc & gr_curve individually (stroke > 0 vs stroke == 0).
+        assert!(
+            eval(
+                r#"(pad "1" smd custom (primitives (gr_line (start 0 0) (end 2 0) (width 0))))"#,
+                0.0,
+                0.0,
+                0.01
+            )
+            .0
+            .is_none()
+        );
+        assert_eq!(
+            eval(
+                r#"(pad "1" smd custom (primitives (gr_line (start 0 0) (end 2 0) (width 0.2))))"#,
+                0.0,
+                0.0,
+                0.01
+            )
+            .0
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(eval(r#"(pad "1" smd custom (primitives (gr_arc (start 0 0) (mid 1 1) (end 2 0) (width 0))))"#, 0.0, 0.0, 0.01).0.is_none());
+        let (arc_p, arc_caps) = eval(
+            r#"(pad "1" smd custom (primitives (gr_arc (start 0 0) (mid 100 100) (end 200 0) (width 0.2))))"#,
+            0.0,
+            0.0,
+            MIN_ARC_TOL_MM,
+        );
+        assert!(arc_p.unwrap().len() >= 10 && arc_caps == 1);
+        assert!(eval(r#"(pad "1" smd custom (primitives (gr_curve (pts (xy 0 0) (xy 1 2) (xy 2 -1) (xy 3 0)) (width 0))))"#, 0.0, 0.0, 0.01).0.is_none());
+        assert!(eval(r#"(pad "1" smd custom (primitives (gr_curve (pts (xy 0 0) (xy 1 2) (xy 2 -1)) (width 0.2))))"#, 0.0, 0.0, 0.01).0.is_none());
+        assert!(eval(r#"(pad "1" smd custom (primitives (gr_curve (pts (xy 0 0) (xy 1 2) (xy 2 -1) (xy 3 0)) (width 0.2))))"#, 0.0, 0.0, 0.01).0.unwrap().len() >= 4);
+
+        // 3. gr_rect: filled+stroke (inflated), filled+0 (exact 4 verts), unfilled+stroke (4 ring capsules with wrap-around), unfilled+0 (None).
+        let r_inf = eval(r#"(pad "1" smd custom (primitives (gr_rect (start 0 0) (end 2 1) (width 0.2) (fill yes))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(r_inf.len(), 1);
+        assert!(r_inf[0].vertices.len() > 4);
+        let r_exact = eval(r#"(pad "1" smd custom (primitives (gr_rect (start 0 0) (end 2 1) (width 0.0) (fill yes))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(r_exact.len(), 1);
+        assert_eq!(r_exact[0].vertices.len(), 4);
+        let r_unfilled = eval(r#"(pad "1" smd custom (primitives (gr_rect (start 0 0) (end 2 1) (width 0.2) (fill no))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(r_unfilled.len(), 4);
+        // 4th capsule closes (0,0) back to (0,-1) -> bbox covers x=-0.1..0.1, y=-1.1..0.1.
+        let closing_bb = r_unfilled[3].bbox().unwrap();
+        assert!((closing_bb.min.x.0 - Nm::from_mm(-0.1).0).abs() <= 10_000);
+        assert!((closing_bb.max.x.0 - Nm::from_mm(0.1).0).abs() <= 10_000);
+        assert!((closing_bb.min.y.0 - Nm::from_mm(-1.1).0).abs() <= 10_000);
+        assert!((closing_bb.max.y.0 - Nm::from_mm(0.1).0).abs() <= 10_000);
+        assert!(eval(r#"(pad "1" smd custom (primitives (gr_rect (start 0 0) (end 2 1) (width 0.0) (fill no))))"#, 0.0, 0.0, 0.01).0.is_none());
+
+        // 4. gr_circle with non-zero center (3, 4) -> math (3, -4):
+        //    filled (r + half_w), unfilled r <= half_w (single disk of r + half_w), unfilled r > half_w (ring capsules), unfilled width=0 (None).
+        let c_fill = eval(r#"(pad "1" smd custom (primitives (gr_circle (center 3 4) (end 5 4) (width 0.4) (fill yes))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(c_fill.len(), 1);
+        let c_fill_bb = c_fill[0].bbox().unwrap();
+        assert!((c_fill_bb.max.x.0 - Nm::from_mm(5.2).0).abs() <= 10_000);
+        assert!((c_fill_bb.min.y.0 - Nm::from_mm(-6.2).0).abs() <= 10_000);
+
+        let c_small = eval(r#"(pad "1" smd custom (primitives (gr_circle (center 0 4) (end 0.2 4) (width 0.4) (fill no))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(c_small.len(), 1); // r == half_w == 0.2 -> single filled disk of radius 0.4!
+        let c_small_bb = c_small[0].bbox().unwrap();
+        assert!((c_small_bb.max.x.0 - Nm::from_mm(0.4).0).abs() <= 10_000);
+
+        let (c_ring, c_caps) = eval(
+            r#"(pad "1" smd custom (primitives (gr_circle (center 3 4) (end 5 4) (width 0.2) (fill no))))"#,
+            0.0,
+            0.0,
+            0.01,
+        );
+        let c_ring = c_ring.unwrap();
+        assert_eq!(c_caps, 0);
+        assert!(c_ring.len() >= MIN_CIRCLE_STEPS);
+        // Combined bbox of ring capsules around (3, -4) with r=2, half_w=0.1 is [0.9, 5.1] x [-6.1, -1.9].
+        let min_x = c_ring
+            .iter()
+            .map(|p| p.bbox().unwrap().min.x.0)
+            .min()
+            .unwrap();
+        let max_x = c_ring
+            .iter()
+            .map(|p| p.bbox().unwrap().max.x.0)
+            .max()
+            .unwrap();
+        let min_y = c_ring
+            .iter()
+            .map(|p| p.bbox().unwrap().min.y.0)
+            .min()
+            .unwrap();
+        let max_y = c_ring
+            .iter()
+            .map(|p| p.bbox().unwrap().max.y.0)
+            .max()
+            .unwrap();
+        assert!((min_x - Nm::from_mm(0.9).0).abs() <= 20_000);
+        assert!((max_x - Nm::from_mm(5.1).0).abs() <= 20_000);
+        assert!((min_y - Nm::from_mm(-6.1).0).abs() <= 20_000);
+        assert!((max_y - Nm::from_mm(-1.9).0).abs() <= 20_000);
+        // Verify ring starts at +X (5, -4) and goes CCW (+Y at quarter turn) around (3, -4).
+        assert!(c_ring[0].bbox().unwrap().max.x > Nm::from_mm(4.5));
+        assert!(c_ring[c_ring.len() / 4].bbox().unwrap().max.y > Nm::from_mm(-2.5));
+        let (_, c_huge_caps) = eval(
+            r#"(pad "1" smd custom (primitives (gr_circle (center 0 0) (end 250 0) (width 0.2) (fill no))))"#,
+            0.0,
+            0.0,
+            MIN_ARC_TOL_MM,
+        );
+        assert_eq!(c_huge_caps, 1);
+        assert!(eval(r#"(pad "1" smd custom (primitives (gr_circle (center 3 4) (end 5 4) (width 0.0) (fill no))))"#, 0.0, 0.0, 0.01).0.is_none());
+
+        // 5. gr_poly: filled+stroke convex (inflated), filled+stroke concave (interior+capsules), filled+0 (exact),
+        //    unfilled+stroke >= 2 pts (ring capsules), unfilled+stroke < 2 pts (None), unfilled+0 (None).
+        let p_conv = eval(r#"(pad "1" smd custom (primitives (gr_poly (pts (xy 0 0) (xy 2 0) (xy 2 2) (xy 0 2)) (width 0.2) (fill yes))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(p_conv.len(), 1);
+        assert!(p_conv[0].vertices.len() > 4);
+        let p_conc = eval(r#"(pad "1" smd custom (primitives (gr_poly (pts (xy 0 0) (xy 4 0) (xy 4 1) (xy 1 1) (xy 1 4) (xy 0 4)) (width 0.2) (fill yes))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(p_conc.len(), 7); // 1 interior + 6 perimeter capsules
+        let p_zero = eval(r#"(pad "1" smd custom (primitives (gr_poly (pts (xy 0 0) (xy 2 0) (xy 2 2) (xy 0 2)) (width 0.0) (fill yes))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(p_zero.len(), 1);
+        assert_eq!(p_zero[0].vertices.len(), 4);
+        let p_unf2 = eval(r#"(pad "1" smd custom (primitives (gr_poly (pts (xy 0 0) (xy 2 0)) (width 0.2) (fill no))))"#, 0.0, 0.0, 0.01).0.unwrap();
+        assert_eq!(p_unf2.len(), 2);
+        assert!(eval(r#"(pad "1" smd custom (primitives (gr_poly (pts (xy 0 0)) (width 0.2) (fill no))))"#, 0.0, 0.0, 0.01).0.is_none());
+        assert!(eval(r#"(pad "1" smd custom (primitives (gr_poly (pts (xy 0 0) (xy 2 0)) (width 0.0) (fill no))))"#, 0.0, 0.0, 0.01).0.is_none());
+
+        // 6. Convexhull mode collapses multiple polygons into 1 convex hull.
+        let src_hull = r#"(pad "1" smd custom (at 0 0) (size 0 0) (layers "F.Cu")
+            (options (clearance convexhull) (anchor rect))
+            (primitives
+                (gr_rect (start 0 0) (end 2 1) (width 0.0) (fill yes))
+                (gr_rect (start 3 2) (end 5 3) (width 0.0) (fill yes))
+            )
+        )"#;
+        let (hull, _) = eval(src_hull, 0.0, 0.0, 0.01);
+        let hull = hull.expect("convexhull should succeed");
+        assert_eq!(hull.len(), 1);
+        let hb = hull[0].bbox().unwrap();
+        assert_eq!(hb.min, Point::mm(0.0, -3.0));
+        assert_eq!(hb.max, Point::mm(5.0, 0.0));
     }
 }
