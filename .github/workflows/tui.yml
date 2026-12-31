@@ -1,0 +1,131 @@
+name: Terminal PCB Workbench CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/pcb-tui/**"
+      - "crates/pcb-workbench/**"
+      - "crates/pcb-core/**"
+      - "crates/pcb-trace/**"
+      - "crates/pcb-pour/**"
+      - "crates/pcb-router-*/**"
+      - "crates/pcb-io/**"
+      - "crates/pcb-svg/**"
+      - "crates/pcb-drc/**"
+      - "crates/pcb-harness/**"
+      - "fixtures/kicad/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/tui.yml"
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "tui-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect relevant path changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only -z "${BASE_SHA}...HEAD" > changed.lst
+          run=false
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              crates/pcb-tui/*|crates/pcb-workbench/*|crates/pcb-core/*|crates/pcb-trace/*|crates/pcb-pour/*|crates/pcb-router-*/*|crates/pcb-io/*|crates/pcb-svg/*|crates/pcb-drc/*|crates/pcb-harness/*|fixtures/kicad/*|Cargo.toml|Cargo.lock|.github/workflows/tui.yml)
+                run=true
+                break
+                ;;
+            esac
+          done < changed.lst
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
+  pcb-tui-ci:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/pcb-tui
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
+        with:
+          tool: cargo-deny
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path crates/pcb-tui/Cargo.toml -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --manifest-path crates/pcb-tui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --manifest-path crates/pcb-tui/Cargo.toml -- --nocapture
+
+      - name: Check pcb-tui licenses with cargo-deny
+        run: cargo deny --locked --manifest-path crates/pcb-tui/Cargo.toml check licenses
+
+  pcb-tui:
+    needs: [changes, pcb-tui-ci]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify Terminal PCB Workbench CI gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_TUI: ${{ needs.changes.outputs.run }}
+          CI_RESULT: ${{ needs.pcb-tui-ci.result }}
+        run: |
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "::error::Path-filter job finished with result: ${CHANGES_RESULT}"
+            exit 1
+          fi
+          if [ "${RUN_TUI}" != "true" ]; then
+            echo "Terminal PCB Workbench CI skipped (no relevant paths changed)."
+            exit 0
+          fi
+          if [ "${CI_RESULT}" != "success" ]; then
+            echo "::error::Terminal PCB Workbench CI job finished with result: ${CI_RESULT}"
+            exit 1
+          fi
+          echo "Terminal PCB Workbench CI passed."

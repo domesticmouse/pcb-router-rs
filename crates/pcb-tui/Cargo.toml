@@ -1,0 +1,48 @@
+[package]
+name = "pcb-tui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/domesticmouse/pcb-router-rs"
+description = "Interactive terminal PCB viewer and live routing workbench for pcb-router-rs"
+publish = false
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive", "env"] }
+pcb-core = { path = "../pcb-core" }
+pcb-trace = { path = "../pcb-trace" }
+pcb-workbench = { path = "../pcb-workbench" }
+tgk = { version = "0.2.1", default-features = false }
+thiserror = "2"
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
+
+[dev-dependencies]
+tempfile = "3"
+tgk-protocol = { version = "0.2.1", features = ["model"] }
+tgk-term = { version = "0.2.1", features = ["harness"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+clone_on_ref_ptr = "warn"
+lossy_float_literal = "warn"
+inefficient_to_string = "warn"
+manual_assert = "warn"
+explicit_iter_loop = "warn"
+semicolon_if_nothing_returned = "warn"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
