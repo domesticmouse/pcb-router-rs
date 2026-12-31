@@ -59,6 +59,13 @@ struct MmAabb {
 }
 
 impl MmAabb {
+    const EMPTY: Self = Self {
+        min_x: f32::INFINITY,
+        min_y: f32::INFINITY,
+        max_x: f32::NEG_INFINITY,
+        max_y: f32::NEG_INFINITY,
+    };
+
     const fn new(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Self {
         Self {
             min_x,
@@ -68,11 +75,84 @@ impl MmAabb {
         }
     }
 
+    fn expand_point(&mut self, x: f32, y: f32) {
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+    }
+
+    fn expand_rect(&mut self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) {
+        self.min_x = self.min_x.min(min_x);
+        self.min_y = self.min_y.min(min_y);
+        self.max_x = self.max_x.max(max_x);
+        self.max_y = self.max_y.max(max_y);
+    }
+
     fn intersects(&self, other: &Self) -> bool {
         self.max_x >= other.min_x
             && self.min_x <= other.max_x
             && self.max_y >= other.min_y
             && self.min_y <= other.max_y
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ViewTransform {
+    pan_x_mm: f64,
+    pan_y_mm: f64,
+    zoom: f64,
+}
+
+impl ViewTransform {
+    #[inline]
+    fn from_camera(camera: &Camera, origin_nm: (i64, i64)) -> Self {
+        Self {
+            pan_x_mm: (camera.pan_x_nm - origin_nm.0 as f64) * 1e-6,
+            pan_y_mm: (camera.pan_y_nm - origin_nm.1 as f64) * 1e-6,
+            zoom: camera.zoom_px_per_nm * 1e6,
+        }
+    }
+
+    #[inline]
+    fn world_to_screen_affine(self) -> Affine {
+        Affine::new([
+            self.zoom,
+            0.0,
+            0.0,
+            -self.zoom,
+            -self.pan_x_mm * self.zoom,
+            self.pan_y_mm * self.zoom,
+        ])
+    }
+
+    #[inline]
+    fn visible_mm_aabb(self, vw: f64, vh: f64) -> MmAabb {
+        let inv_zoom = 1.0 / self.zoom;
+        let min_x = self.pan_x_mm as f32;
+        let max_x = (self.pan_x_mm + vw.max(0.0) * inv_zoom) as f32;
+        let max_y = self.pan_y_mm as f32;
+        let min_y = (self.pan_y_mm - vh.max(0.0) * inv_zoom) as f32;
+        MmAabb::new(min_x, min_y, max_x, max_y)
+    }
+
+    #[inline]
+    fn mm_to_screen(self, cx: f32, cy: f32) -> (f64, f64) {
+        (
+            (f64::from(cx) - self.pan_x_mm) * self.zoom,
+            (self.pan_y_mm - f64::from(cy)) * self.zoom,
+        )
+    }
+
+    #[inline]
+    fn rotated_translate(self, cx: f32, cy: f32, rotation_mdeg: i32) -> Affine {
+        let (sx, sy) = self.mm_to_screen(cx, cy);
+        if rotation_mdeg % 360_000 == 0 {
+            Affine::translate((sx, sy))
+        } else {
+            let rad = -(f64::from(rotation_mdeg) / 1000.0).to_radians();
+            Affine::translate((sx, sy)) * Affine::rotate(rad)
+        }
     }
 }
 
@@ -110,25 +190,6 @@ fn nm_half_to_mm(len_nm: i64) -> f32 {
     (len_nm as f64 * 0.5e-6) as f32
 }
 
-#[inline]
-fn camera_rel_mm_transform(camera: &Camera, origin_nm: (i64, i64)) -> (f64, f64, f64) {
-    let pan_x_mm = (camera.pan_x_nm - origin_nm.0 as f64) * 1e-6;
-    let pan_y_mm = (camera.pan_y_nm - origin_nm.1 as f64) * 1e-6;
-    let zoom_px_per_mm = camera.zoom_px_per_nm * 1e6;
-    (pan_x_mm, pan_y_mm, zoom_px_per_mm)
-}
-
-#[inline]
-fn visible_mm_aabb(camera: &Camera, origin_nm: (i64, i64), vw: f64, vh: f64) -> MmAabb {
-    let (pan_x_mm, pan_y_mm, zoom_px_per_mm) = camera_rel_mm_transform(camera, origin_nm);
-    let inv_zoom = 1.0 / zoom_px_per_mm;
-    let min_x = pan_x_mm as f32;
-    let max_x = (pan_x_mm + vw.max(0.0) * inv_zoom) as f32;
-    let max_y = pan_y_mm as f32;
-    let min_y = (pan_y_mm - vh.max(0.0) * inv_zoom) as f32;
-    MmAabb::new(min_x, min_y, max_x, max_y)
-}
-
 fn validate_viewport(surface_size: PixelSize, board_rect: PixelRect) -> Result<(), RenderError> {
     if surface_size.is_empty()
         || surface_size.width > u32::from(u16::MAX)
@@ -154,22 +215,12 @@ fn fill_backdrop(pixels: &mut [u8]) {
     }
 }
 
-fn ring_to_path(verts: &[WorldPoint], origin_nm: (i64, i64)) -> Option<(MmAabb, BezPath)> {
-    if verts.len() < 3 {
-        return None;
-    }
-    let mut path = BezPath::new();
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
+fn append_ring(path: &mut BezPath, verts: &[WorldPoint], origin_nm: (i64, i64)) -> MmAabb {
+    let mut aabb = MmAabb::EMPTY;
     for (i, &p) in verts.iter().enumerate() {
         let x = nm_to_rel_mm(p.x.0, origin_nm.0);
         let y = nm_to_rel_mm(p.y.0, origin_nm.1);
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
+        aabb.expand_point(x, y);
         let kp = KPoint::new(f64::from(x), f64::from(y));
         if i == 0 {
             path.move_to(kp);
@@ -178,26 +229,34 @@ fn ring_to_path(verts: &[WorldPoint], origin_nm: (i64, i64)) -> Option<(MmAabb, 
         }
     }
     path.close_path();
-    Some((MmAabb::new(min_x, min_y, max_x, max_y), path))
+    aabb
+}
+
+fn ring_to_path(verts: &[WorldPoint], origin_nm: (i64, i64)) -> Option<(MmAabb, BezPath)> {
+    if verts.len() < 3 {
+        return None;
+    }
+    let mut path = BezPath::new();
+    let aabb = append_ring(&mut path, verts, origin_nm);
+    Some((aabb, path))
+}
+
+fn rect_to_path(r: pcb_core::Rect, origin_nm: (i64, i64)) -> Option<(MmAabb, BezPath)> {
+    let corners = [
+        WorldPoint::new(r.min.x, r.min.y),
+        WorldPoint::new(r.max.x, r.min.y),
+        WorldPoint::new(r.max.x, r.max.y),
+        WorldPoint::new(r.min.x, r.max.y),
+    ];
+    ring_to_path(&corners, origin_nm)
 }
 
 fn filled_poly_to_path(fp: &FilledPolygon, origin_nm: (i64, i64)) -> Option<(MmAabb, BezPath)> {
     let (aabb, mut path) = ring_to_path(&fp.outer.vertices, origin_nm)?;
     for hole in &fp.holes {
-        if hole.vertices.len() < 3 {
-            continue;
+        if hole.vertices.len() >= 3 {
+            let _ = append_ring(&mut path, &hole.vertices, origin_nm);
         }
-        for (i, &p) in hole.vertices.iter().enumerate() {
-            let x = f64::from(nm_to_rel_mm(p.x.0, origin_nm.0));
-            let y = f64::from(nm_to_rel_mm(p.y.0, origin_nm.1));
-            let kp = KPoint::new(x, y);
-            if i == 0 {
-                path.move_to(kp);
-            } else {
-                path.line_to(kp);
-            }
-        }
-        path.close_path();
     }
     Some((aabb, path))
 }
@@ -300,14 +359,7 @@ impl StaticScene {
             .as_ref()
             .and_then(|p| ring_to_path(&p.vertices, origin_nm))
             .unwrap_or_else(|| {
-                let r = board.outline;
-                let corners = [
-                    WorldPoint::new(r.min.x, r.min.y),
-                    WorldPoint::new(r.max.x, r.min.y),
-                    WorldPoint::new(r.max.x, r.max.y),
-                    WorldPoint::new(r.min.x, r.max.y),
-                ];
-                ring_to_path(&corners, origin_nm).expect("4 corners form a valid outline")
+                rect_to_path(board.outline, origin_nm).expect("4 corners form a valid outline")
             });
 
         let cutouts = board
@@ -323,16 +375,7 @@ impl StaticScene {
                 ko.polygon
                     .as_ref()
                     .and_then(|p| ring_to_path(&p.vertices, origin_nm))
-                    .or_else(|| {
-                        let r = ko.rect;
-                        let corners = [
-                            WorldPoint::new(r.min.x, r.min.y),
-                            WorldPoint::new(r.max.x, r.min.y),
-                            WorldPoint::new(r.max.x, r.max.y),
-                            WorldPoint::new(r.min.x, r.max.y),
-                        ];
-                        ring_to_path(&corners, origin_nm)
-                    })
+                    .or_else(|| rect_to_path(ko.rect, origin_nm))
             })
             .collect();
 
@@ -564,21 +607,13 @@ impl BoardRenderer {
 
                 let entry = grouped
                     .entry((t.layer, cell, t.width.0))
-                    .or_insert_with(|| {
-                        (
-                            MmAabb::new(
-                                f32::INFINITY,
-                                f32::INFINITY,
-                                f32::NEG_INFINITY,
-                                f32::NEG_INFINITY,
-                            ),
-                            BezPath::new(),
-                        )
-                    });
-                entry.0.min_x = entry.0.min_x.min(x0.min(x1) - hw);
-                entry.0.min_y = entry.0.min_y.min(y0.min(y1) - hw);
-                entry.0.max_x = entry.0.max_x.max(x0.max(x1) + hw);
-                entry.0.max_y = entry.0.max_y.max(y0.max(y1) + hw);
+                    .or_insert_with(|| (MmAabb::EMPTY, BezPath::new()));
+                entry.0.expand_rect(
+                    x0.min(x1) - hw,
+                    y0.min(y1) - hw,
+                    x0.max(x1) + hw,
+                    y0.max(y1) + hw,
+                );
                 entry.1.move_to(KPoint::new(f64::from(x0), f64::from(y0)));
                 entry.1.line_to(KPoint::new(f64::from(x1), f64::from(y1)));
             }
@@ -667,297 +702,41 @@ impl BoardRenderer {
         };
 
         let static_scene = self.static_scene.as_ref().expect("checked is_some above");
-        let (pan_x_mm, pan_y_mm, zoom) =
-            camera_rel_mm_transform(&self.camera, static_scene.origin_nm);
-        let world_to_screen =
-            Affine::new([zoom, 0.0, 0.0, -zoom, -pan_x_mm * zoom, pan_y_mm * zoom]);
-        let visible_aabb = visible_mm_aabb(
-            &self.camera,
-            static_scene.origin_nm,
-            f64::from(bw),
-            f64::from(bh),
+        let view = ViewTransform::from_camera(&self.camera, static_scene.origin_nm);
+        let visible_aabb = view.visible_mm_aabb(f64::from(bw), f64::from(bh));
+
+        Self::draw_substrate(
+            ctx,
+            static_scene,
+            &self.visibility,
+            view,
+            visible_aabb,
+            backdrop_color,
         );
-
-        // Stage 1: Board substrate, outline, and interior cutouts
-        ctx.set_transform(world_to_screen);
-        ctx.set_fill_rule(Fill::EvenOdd);
-        if self.visibility.outline {
-            ctx.set_paint(srgb_rgb(rgb_bytes(BOARD_SUBSTRATE_RGB)));
-            ctx.fill_path(&static_scene.outline_path);
-
-            ctx.set_paint(backdrop_color);
-            for (aabb, path) in &static_scene.cutouts {
-                if aabb.intersects(&visible_aabb) {
-                    ctx.fill_path(path);
-                }
-            }
-
-            ctx.set_paint(srgb_rgb(rgb_bytes(BOARD_OUTLINE_RGB)));
-            ctx.set_stroke(
-                Stroke::new(f64::from(OUTLINE_STROKE_PX) / zoom)
-                    .with_caps(Cap::Round)
-                    .with_join(Join::Round),
-            );
-            ctx.stroke_path(&static_scene.outline_path);
-
-            if !static_scene.cutouts.is_empty() {
-                ctx.set_stroke(
-                    Stroke::new(f64::from(CUTOUT_STROKE_PX) / zoom)
-                        .with_caps(Cap::Round)
-                        .with_join(Join::Round),
-                );
-                for (aabb, path) in &static_scene.cutouts {
-                    if aabb.intersects(&visible_aabb) {
-                        ctx.stroke_path(path);
-                    }
-                }
-            }
-        }
-
-        // Stage 2: Filled Copper Zones (bottom-to-top by layer, seam-free push_opacity_layer)
-        if self.visibility.pours
-            && let Some((_, cached)) = &self.cached_pours
-        {
-            ctx.set_fill_rule(Fill::EvenOdd);
-            let pour_opacity = f32::from(POUR_ALPHA) / 255.0;
-            for &layer_id in &static_scene.layer_order {
-                if !self.visibility.is_layer_visible(layer_id) {
-                    continue;
-                }
-                let Some(polys) = cached.by_layer.get(&layer_id) else {
-                    continue;
-                };
-                if polys.is_empty() {
-                    continue;
-                }
-                ctx.push_opacity_layer(pour_opacity);
-                ctx.set_paint(srgb_rgb(static_scene.layer_color(layer_id)));
-                for (aabb, path) in polys {
-                    if aabb.intersects(&visible_aabb) {
-                        ctx.fill_path(path);
-                    }
-                }
-                ctx.pop_layer();
-            }
-        }
-
-        // Stage 3: Keepouts (seam-free fill 0x38 + stroke 1.0 px)
-        if self.visibility.keepouts && !static_scene.keepouts.is_empty() {
-            ctx.set_fill_rule(Fill::EvenOdd);
-            ctx.push_opacity_layer(f32::from(KEEPOUT_FILL_ALPHA) / 255.0);
-            ctx.set_paint(srgb_rgb(rgb_bytes(KEEPOUT_FILL_RGB)));
-            for (aabb, path) in &static_scene.keepouts {
-                if aabb.intersects(&visible_aabb) {
-                    ctx.fill_path(path);
-                }
-            }
-            ctx.pop_layer();
-
-            ctx.set_paint(srgb_rgb(rgb_bytes(KEEPOUT_STROKE_RGB)));
-            ctx.set_stroke(
-                Stroke::new(f64::from(KEEPOUT_STROKE_PX) / zoom)
-                    .with_caps(Cap::Round)
-                    .with_join(Join::Round),
-            );
-            for (aabb, path) in &static_scene.keepouts {
-                if aabb.intersects(&visible_aabb) {
-                    ctx.stroke_path(path);
-                }
-            }
-        }
-
-        // Stage 4: Copper Tracks (bottom-to-top by layer, seam-free 0xe6, round caps, >= 1.0 px)
-        if let Some(dyn_scene) = &self.dynamic_scene {
-            let track_opacity = f32::from(TRACK_ALPHA) / 255.0;
-            let min_width_mm = f64::from(MIN_COPPER_STROKE_PX) / zoom;
-            for &layer_id in &static_scene.layer_order {
-                if !self.visibility.is_layer_visible(layer_id) {
-                    continue;
-                }
-                let Some(batches) = dyn_scene.track_batches_by_layer.get(&layer_id) else {
-                    continue;
-                };
-                if batches.is_empty() {
-                    continue;
-                }
-                ctx.push_opacity_layer(track_opacity);
-                ctx.set_paint(srgb_rgb(static_scene.layer_color(layer_id)));
-                for batch in batches {
-                    if !batch.aabb.intersects(&visible_aabb) {
-                        continue;
-                    }
-                    let stroke_w = batch.width_mm.max(min_width_mm);
-                    ctx.set_stroke(Stroke::new(stroke_w).with_caps(Cap::Round));
-                    ctx.stroke_path(&batch.path);
-                }
-                ctx.pop_layer();
-            }
-        }
-
-        // Stage 5: Pads (SMD/THT/NPTH @ 0xeb, seam-free multi-polygon PadShape::Polygons) & Drills
-        if self.visibility.pads {
-            let pad_opacity = f32::from(PAD_ALPHA) / 255.0;
-            let mut pad_shape_path = BezPath::new();
-            for pad in &static_scene.pads {
-                if !pad.is_visible(&self.visibility) || !pad.aabb.intersects(&visible_aabb) {
-                    continue;
-                }
-                match &pad.geom {
-                    PadGeom::Circle { cx, cy, r } => {
-                        let sx = (f64::from(*cx) - pan_x_mm) * zoom;
-                        let sy = (pan_y_mm - f64::from(*cy)) * zoom;
-                        let sr = (f64::from(*r) * zoom).max(f64::from(MIN_COPPER_CIRCLE_RADIUS_PX));
-                        ctx.set_paint(srgb_rgba(pad.color, PAD_ALPHA));
-                        ctx.set_transform(Affine::IDENTITY);
-                        pad_shape_path.truncate(0);
-                        pad_shape_path.extend(Circle::new((sx, sy), sr).path_elements(0.1));
-                        ctx.fill_path(&pad_shape_path);
-                    }
-                    PadGeom::RoundRect {
-                        cx,
-                        cy,
-                        half_w,
-                        half_h,
-                        corner_r,
-                        rotation_mdeg,
-                    } => {
-                        let sx = (f64::from(*cx) - pan_x_mm) * zoom;
-                        let sy = (pan_y_mm - f64::from(*cy)) * zoom;
-                        let hw =
-                            (f64::from(*half_w) * zoom).max(0.5 * f64::from(MIN_COPPER_STROKE_PX));
-                        let hh =
-                            (f64::from(*half_h) * zoom).max(0.5 * f64::from(MIN_COPPER_STROKE_PX));
-                        let cr = (f64::from(*corner_r) * zoom).clamp(0.0, hw.min(hh));
-                        let rot = if *rotation_mdeg % 360_000 == 0 {
-                            Affine::translate((sx, sy))
-                        } else {
-                            let rad = -(*rotation_mdeg as f64 / 1000.0).to_radians();
-                            Affine::translate((sx, sy)) * Affine::rotate(rad)
-                        };
-                        ctx.set_paint(srgb_rgba(pad.color, PAD_ALPHA));
-                        ctx.set_transform(rot);
-                        if cr <= 0.05 {
-                            ctx.fill_rect(&KRect::new(-hw, -hh, hw, hh));
-                        } else {
-                            pad_shape_path.truncate(0);
-                            pad_shape_path
-                                .extend(RoundedRect::new(-hw, -hh, hw, hh, cr).path_elements(0.1));
-                            ctx.fill_path(&pad_shape_path);
-                        }
-                    }
-                    PadGeom::Polygons(paths) => {
-                        ctx.set_transform(world_to_screen);
-                        ctx.set_fill_rule(Fill::EvenOdd);
-                        if paths.len() > 1 {
-                            ctx.push_opacity_layer(pad_opacity);
-                            ctx.set_paint(srgb_rgb(pad.color));
-                            for path in paths {
-                                ctx.fill_path(path);
-                            }
-                            ctx.pop_layer();
-                        } else if let Some(path) = paths.first() {
-                            ctx.set_paint(srgb_rgba(pad.color, PAD_ALPHA));
-                            ctx.fill_path(path);
-                        }
-                    }
-                }
-            }
-
-            // Pad drills (`< 0.5 px` culled, never clamped up).
-            ctx.set_paint(srgb_rgb(rgb_bytes(DRILL_HOLE_RGB)));
-            for pad in &static_scene.pads {
-                let Some(drill) = pad.drill else {
-                    continue;
-                };
-                if !pad.is_visible(&self.visibility) || !pad.aabb.intersects(&visible_aabb) {
-                    continue;
-                }
-                match drill {
-                    DrillGeom::Circle { cx, cy, r } => {
-                        let sr = f64::from(r) * zoom;
-                        if sr < f64::from(MIN_DRILL_RADIUS_PX) {
-                            continue;
-                        }
-                        let sx = (f64::from(cx) - pan_x_mm) * zoom;
-                        let sy = (pan_y_mm - f64::from(cy)) * zoom;
-                        ctx.set_transform(Affine::IDENTITY);
-                        pad_shape_path.truncate(0);
-                        pad_shape_path.extend(Circle::new((sx, sy), sr).path_elements(0.1));
-                        ctx.fill_path(&pad_shape_path);
-                    }
-                    DrillGeom::Oval {
-                        cx,
-                        cy,
-                        half_w,
-                        half_h,
-                        rotation_mdeg,
-                    } => {
-                        let min_r = f64::from(half_w.min(half_h)) * zoom;
-                        if min_r < f64::from(MIN_DRILL_RADIUS_PX) {
-                            continue;
-                        }
-                        let sx = (f64::from(cx) - pan_x_mm) * zoom;
-                        let sy = (pan_y_mm - f64::from(cy)) * zoom;
-                        let hw =
-                            (f64::from(half_w) * zoom).max(0.5 * f64::from(MIN_COPPER_STROKE_PX));
-                        let hh =
-                            (f64::from(half_h) * zoom).max(0.5 * f64::from(MIN_COPPER_STROKE_PX));
-                        let cr = hw.min(hh);
-                        let rot = if rotation_mdeg % 360_000 == 0 {
-                            Affine::translate((sx, sy))
-                        } else {
-                            let rad = -(rotation_mdeg as f64 / 1000.0).to_radians();
-                            Affine::translate((sx, sy)) * Affine::rotate(rad)
-                        };
-                        ctx.set_transform(rot);
-                        pad_shape_path.truncate(0);
-                        pad_shape_path
-                            .extend(RoundedRect::new(-hw, -hh, hw, hh, cr).path_elements(0.1));
-                        ctx.fill_path(&pad_shape_path);
-                    }
-                }
-            }
-        }
-
-        // Stage 6: Through-Vias (outer ring >= 0.75 px, drill culled < 0.5 px)
-        if self.visibility.vias
-            && let Some(dyn_scene) = &self.dynamic_scene
-        {
-            ctx.set_transform(Affine::IDENTITY);
-            let mut outer_path = BezPath::new();
-            let mut drill_path = BezPath::new();
-            for v in &dyn_scene.vias {
-                let aabb = MmAabb::new(
-                    v.cx - v.outer_r,
-                    v.cy - v.outer_r,
-                    v.cx + v.outer_r,
-                    v.cy + v.outer_r,
-                );
-                if !aabb.intersects(&visible_aabb) {
-                    continue;
-                }
-                let sx = (f64::from(v.cx) - pan_x_mm) * zoom;
-                let sy = (pan_y_mm - f64::from(v.cy)) * zoom;
-                let outer_r =
-                    (f64::from(v.outer_r) * zoom).max(f64::from(MIN_COPPER_CIRCLE_RADIUS_PX));
-                outer_path.extend(Circle::new((sx, sy), outer_r).path_elements(0.1));
-
-                if v.drill_r > 0.0 {
-                    let dr = f64::from(v.drill_r) * zoom;
-                    if dr >= f64::from(MIN_DRILL_RADIUS_PX) {
-                        drill_path.extend(Circle::new((sx, sy), dr).path_elements(0.1));
-                    }
-                }
-            }
-            if !outer_path.elements().is_empty() {
-                ctx.set_paint(srgb_rgb(rgb_bytes(VIA_OUTER_RGB)));
-                ctx.fill_path(&outer_path);
-            }
-            if !drill_path.elements().is_empty() {
-                ctx.set_paint(srgb_rgb(rgb_bytes(DRILL_HOLE_RGB)));
-                ctx.fill_path(&drill_path);
-            }
-        }
+        Self::draw_pours(
+            ctx,
+            static_scene,
+            self.cached_pours.as_ref().map(|(_, c)| c),
+            &self.visibility,
+            visible_aabb,
+        );
+        Self::draw_keepouts(ctx, static_scene, &self.visibility, view, visible_aabb);
+        Self::draw_tracks(
+            ctx,
+            static_scene,
+            self.dynamic_scene.as_ref(),
+            &self.visibility,
+            view,
+            visible_aabb,
+        );
+        Self::draw_pads(ctx, static_scene, &self.visibility, view, visible_aabb);
+        Self::draw_vias(
+            ctx,
+            self.dynamic_scene.as_ref(),
+            &self.visibility,
+            view,
+            visible_aabb,
+        );
 
         ctx.flush();
 
@@ -987,6 +766,319 @@ impl BoardRenderer {
         };
         buffer.damage_mut().set_rect(damage);
         Ok(self.pool.lease(buffer))
+    }
+
+    fn draw_substrate(
+        ctx: &mut RenderContext,
+        static_scene: &StaticScene,
+        visibility: &LayerVisibility,
+        view: ViewTransform,
+        visible_aabb: MmAabb,
+        backdrop_color: AlphaColor<Srgb>,
+    ) {
+        ctx.set_transform(view.world_to_screen_affine());
+        ctx.set_fill_rule(Fill::EvenOdd);
+        if !visibility.outline {
+            return;
+        }
+        ctx.set_paint(srgb_rgb(rgb_bytes(BOARD_SUBSTRATE_RGB)));
+        ctx.fill_path(&static_scene.outline_path);
+
+        ctx.set_paint(backdrop_color);
+        for (aabb, path) in &static_scene.cutouts {
+            if aabb.intersects(&visible_aabb) {
+                ctx.fill_path(path);
+            }
+        }
+
+        ctx.set_paint(srgb_rgb(rgb_bytes(BOARD_OUTLINE_RGB)));
+        ctx.set_stroke(
+            Stroke::new(f64::from(OUTLINE_STROKE_PX) / view.zoom)
+                .with_caps(Cap::Round)
+                .with_join(Join::Round),
+        );
+        ctx.stroke_path(&static_scene.outline_path);
+
+        if !static_scene.cutouts.is_empty() {
+            ctx.set_stroke(
+                Stroke::new(f64::from(CUTOUT_STROKE_PX) / view.zoom)
+                    .with_caps(Cap::Round)
+                    .with_join(Join::Round),
+            );
+            for (aabb, path) in &static_scene.cutouts {
+                if aabb.intersects(&visible_aabb) {
+                    ctx.stroke_path(path);
+                }
+            }
+        }
+    }
+
+    fn draw_pours(
+        ctx: &mut RenderContext,
+        static_scene: &StaticScene,
+        cached_pours: Option<&CachedPours>,
+        visibility: &LayerVisibility,
+        visible_aabb: MmAabb,
+    ) {
+        if !visibility.pours {
+            return;
+        }
+        let Some(cached) = cached_pours else {
+            return;
+        };
+        ctx.set_fill_rule(Fill::EvenOdd);
+        let pour_opacity = f32::from(POUR_ALPHA) / 255.0;
+        for &layer_id in &static_scene.layer_order {
+            if !visibility.is_layer_visible(layer_id) {
+                continue;
+            }
+            let Some(polys) = cached.by_layer.get(&layer_id) else {
+                continue;
+            };
+            if polys.is_empty() {
+                continue;
+            }
+            ctx.push_opacity_layer(pour_opacity);
+            ctx.set_paint(srgb_rgb(static_scene.layer_color(layer_id)));
+            for (aabb, path) in polys {
+                if aabb.intersects(&visible_aabb) {
+                    ctx.fill_path(path);
+                }
+            }
+            ctx.pop_layer();
+        }
+    }
+
+    fn draw_keepouts(
+        ctx: &mut RenderContext,
+        static_scene: &StaticScene,
+        visibility: &LayerVisibility,
+        view: ViewTransform,
+        visible_aabb: MmAabb,
+    ) {
+        if !visibility.keepouts || static_scene.keepouts.is_empty() {
+            return;
+        }
+        ctx.set_fill_rule(Fill::EvenOdd);
+        ctx.push_opacity_layer(f32::from(KEEPOUT_FILL_ALPHA) / 255.0);
+        ctx.set_paint(srgb_rgb(rgb_bytes(KEEPOUT_FILL_RGB)));
+        for (aabb, path) in &static_scene.keepouts {
+            if aabb.intersects(&visible_aabb) {
+                ctx.fill_path(path);
+            }
+        }
+        ctx.pop_layer();
+
+        ctx.set_paint(srgb_rgb(rgb_bytes(KEEPOUT_STROKE_RGB)));
+        ctx.set_stroke(
+            Stroke::new(f64::from(KEEPOUT_STROKE_PX) / view.zoom)
+                .with_caps(Cap::Round)
+                .with_join(Join::Round),
+        );
+        for (aabb, path) in &static_scene.keepouts {
+            if aabb.intersects(&visible_aabb) {
+                ctx.stroke_path(path);
+            }
+        }
+    }
+
+    fn draw_tracks(
+        ctx: &mut RenderContext,
+        static_scene: &StaticScene,
+        dynamic_scene: Option<&DynamicScene>,
+        visibility: &LayerVisibility,
+        view: ViewTransform,
+        visible_aabb: MmAabb,
+    ) {
+        let Some(dyn_scene) = dynamic_scene else {
+            return;
+        };
+        let track_opacity = f32::from(TRACK_ALPHA) / 255.0;
+        let min_width_mm = f64::from(MIN_COPPER_STROKE_PX) / view.zoom;
+        for &layer_id in &static_scene.layer_order {
+            if !visibility.is_layer_visible(layer_id) {
+                continue;
+            }
+            let Some(batches) = dyn_scene.track_batches_by_layer.get(&layer_id) else {
+                continue;
+            };
+            if batches.is_empty() {
+                continue;
+            }
+            ctx.push_opacity_layer(track_opacity);
+            ctx.set_paint(srgb_rgb(static_scene.layer_color(layer_id)));
+            for batch in batches {
+                if !batch.aabb.intersects(&visible_aabb) {
+                    continue;
+                }
+                let stroke_w = batch.width_mm.max(min_width_mm);
+                ctx.set_stroke(Stroke::new(stroke_w).with_caps(Cap::Round));
+                ctx.stroke_path(&batch.path);
+            }
+            ctx.pop_layer();
+        }
+    }
+
+    fn draw_pads(
+        ctx: &mut RenderContext,
+        static_scene: &StaticScene,
+        visibility: &LayerVisibility,
+        view: ViewTransform,
+        visible_aabb: MmAabb,
+    ) {
+        if !visibility.pads {
+            return;
+        }
+        let world_to_screen = view.world_to_screen_affine();
+        let pad_opacity = f32::from(PAD_ALPHA) / 255.0;
+        let mut pad_shape_path = BezPath::new();
+        for pad in &static_scene.pads {
+            if !pad.is_visible(visibility) || !pad.aabb.intersects(&visible_aabb) {
+                continue;
+            }
+            match &pad.geom {
+                PadGeom::Circle { cx, cy, r } => {
+                    let (sx, sy) = view.mm_to_screen(*cx, *cy);
+                    let sr =
+                        (f64::from(*r) * view.zoom).max(f64::from(MIN_COPPER_CIRCLE_RADIUS_PX));
+                    ctx.set_paint(srgb_rgba(pad.color, PAD_ALPHA));
+                    ctx.set_transform(Affine::IDENTITY);
+                    pad_shape_path.truncate(0);
+                    pad_shape_path.extend(Circle::new((sx, sy), sr).path_elements(0.1));
+                    ctx.fill_path(&pad_shape_path);
+                }
+                PadGeom::RoundRect {
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    corner_r,
+                    rotation_mdeg,
+                } => {
+                    let hw =
+                        (f64::from(*half_w) * view.zoom).max(0.5 * f64::from(MIN_COPPER_STROKE_PX));
+                    let hh =
+                        (f64::from(*half_h) * view.zoom).max(0.5 * f64::from(MIN_COPPER_STROKE_PX));
+                    let cr = (f64::from(*corner_r) * view.zoom).clamp(0.0, hw.min(hh));
+                    ctx.set_paint(srgb_rgba(pad.color, PAD_ALPHA));
+                    ctx.set_transform(view.rotated_translate(*cx, *cy, *rotation_mdeg));
+                    if cr <= 0.05 {
+                        ctx.fill_rect(&KRect::new(-hw, -hh, hw, hh));
+                    } else {
+                        pad_shape_path.truncate(0);
+                        pad_shape_path
+                            .extend(RoundedRect::new(-hw, -hh, hw, hh, cr).path_elements(0.1));
+                        ctx.fill_path(&pad_shape_path);
+                    }
+                }
+                PadGeom::Polygons(paths) => {
+                    ctx.set_transform(world_to_screen);
+                    ctx.set_fill_rule(Fill::EvenOdd);
+                    if paths.len() > 1 {
+                        ctx.push_opacity_layer(pad_opacity);
+                        ctx.set_paint(srgb_rgb(pad.color));
+                        for path in paths {
+                            ctx.fill_path(path);
+                        }
+                        ctx.pop_layer();
+                    } else if let Some(path) = paths.first() {
+                        ctx.set_paint(srgb_rgba(pad.color, PAD_ALPHA));
+                        ctx.fill_path(path);
+                    }
+                }
+            }
+        }
+
+        // Pad drills (`< 0.5 px` culled, never clamped up).
+        ctx.set_paint(srgb_rgb(rgb_bytes(DRILL_HOLE_RGB)));
+        for pad in &static_scene.pads {
+            let Some(drill) = pad.drill else {
+                continue;
+            };
+            if !pad.is_visible(visibility) || !pad.aabb.intersects(&visible_aabb) {
+                continue;
+            }
+            match drill {
+                DrillGeom::Circle { cx, cy, r } => {
+                    let sr = f64::from(r) * view.zoom;
+                    if sr < f64::from(MIN_DRILL_RADIUS_PX) {
+                        continue;
+                    }
+                    let (sx, sy) = view.mm_to_screen(cx, cy);
+                    ctx.set_transform(Affine::IDENTITY);
+                    pad_shape_path.truncate(0);
+                    pad_shape_path.extend(Circle::new((sx, sy), sr).path_elements(0.1));
+                    ctx.fill_path(&pad_shape_path);
+                }
+                DrillGeom::Oval {
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    rotation_mdeg,
+                } => {
+                    let hw = f64::from(half_w) * view.zoom;
+                    let hh = f64::from(half_h) * view.zoom;
+                    if hw.min(hh) < f64::from(MIN_DRILL_RADIUS_PX) {
+                        continue;
+                    }
+                    let cr = hw.min(hh);
+                    ctx.set_transform(view.rotated_translate(cx, cy, rotation_mdeg));
+                    pad_shape_path.truncate(0);
+                    pad_shape_path
+                        .extend(RoundedRect::new(-hw, -hh, hw, hh, cr).path_elements(0.1));
+                    ctx.fill_path(&pad_shape_path);
+                }
+            }
+        }
+    }
+
+    fn draw_vias(
+        ctx: &mut RenderContext,
+        dynamic_scene: Option<&DynamicScene>,
+        visibility: &LayerVisibility,
+        view: ViewTransform,
+        visible_aabb: MmAabb,
+    ) {
+        if !visibility.vias {
+            return;
+        }
+        let Some(dyn_scene) = dynamic_scene else {
+            return;
+        };
+        ctx.set_transform(Affine::IDENTITY);
+        let mut outer_path = BezPath::new();
+        let mut drill_path = BezPath::new();
+        for v in &dyn_scene.vias {
+            let aabb = MmAabb::new(
+                v.cx - v.outer_r,
+                v.cy - v.outer_r,
+                v.cx + v.outer_r,
+                v.cy + v.outer_r,
+            );
+            if !aabb.intersects(&visible_aabb) {
+                continue;
+            }
+            let (sx, sy) = view.mm_to_screen(v.cx, v.cy);
+            let outer_r =
+                (f64::from(v.outer_r) * view.zoom).max(f64::from(MIN_COPPER_CIRCLE_RADIUS_PX));
+            outer_path.extend(Circle::new((sx, sy), outer_r).path_elements(0.1));
+
+            if v.drill_r > 0.0 {
+                let dr = f64::from(v.drill_r) * view.zoom;
+                if dr >= f64::from(MIN_DRILL_RADIUS_PX) {
+                    drill_path.extend(Circle::new((sx, sy), dr).path_elements(0.1));
+                }
+            }
+        }
+        if !outer_path.elements().is_empty() {
+            ctx.set_paint(srgb_rgb(rgb_bytes(VIA_OUTER_RGB)));
+            ctx.fill_path(&outer_path);
+        }
+        if !drill_path.elements().is_empty() {
+            ctx.set_paint(srgb_rgb(rgb_bytes(DRILL_HOLE_RGB)));
+            ctx.fill_path(&drill_path);
+        }
     }
 
     fn rebuild_pours(&mut self, origin_nm: (i64, i64), frame: &FrameSnapshot) {
@@ -1247,7 +1339,7 @@ mod tests {
         let gnd = b.add_net("GND");
         let board = Arc::new(b.build());
 
-        // Single-ring KiCad Keyhole Seam polygon: outer [2..18]x[2..18] with a seam slit into
+        // Single-ring KiCad Keyhole Seam polygon: outer [2..18]x[2..18] with a Keyhole Seam into
         // inner hole [7..13]x[7..13] wound back around, verified via Fill::EvenOdd.
         let keyhole_outer = Polygon::new(vec![
             Point::mm(2.0, 2.0),

@@ -170,26 +170,16 @@ impl TerminalCheckReport {
             .or_else(|| caps.effective_cell_size())
             .map(|c| (c.width_px, c.height_px));
 
-        let tmux = match &caps.tmux {
-            Some(t) if t.passthrough => TmuxStatus::PassthroughEnabled {
-                outer: t.outer.as_ref().map(ToString::to_string),
-            },
-            Some(_) => TmuxStatus::PassthroughDisabled,
-            None if caps.environment.tmux => TmuxStatus::PassthroughDisabled,
-            None => TmuxStatus::NotDetected,
-        };
-
-        let diagnostic = if caps.passthrough_off() || tmux == TmuxStatus::PassthroughDisabled {
-            Some(TerminalDiagnostic::NoPassthrough)
-        } else if !graphics_supported {
-            Some(TerminalDiagnostic::NoGraphics {
-                terminal: terminal_opt,
-            })
-        } else if effective_cell.is_none() {
-            Some(TerminalDiagnostic::NoCellSize)
-        } else {
-            None
-        };
+        let (tmux, diagnostic) = classify_readiness(
+            caps.tmux
+                .as_ref()
+                .map(|t| (t.passthrough, t.outer.as_ref().map(ToString::to_string))),
+            caps.environment.tmux,
+            caps.passthrough_off(),
+            graphics_supported,
+            effective_cell.is_some(),
+            terminal_opt,
+        );
 
         Self {
             terminal,
@@ -307,6 +297,35 @@ impl TerminalCheckReport {
         }
         out
     }
+}
+
+/// Pure readiness classifier shared by [`TerminalCheckReport::from_capabilities`] and unit tests.
+fn classify_readiness(
+    probed_tmux: Option<(bool, Option<String>)>,
+    env_tmux: bool,
+    passthrough_off: bool,
+    graphics_supported: bool,
+    has_cell_size: bool,
+    terminal: Option<String>,
+) -> (TmuxStatus, Option<TerminalDiagnostic>) {
+    let tmux = match probed_tmux {
+        Some((true, outer)) => TmuxStatus::PassthroughEnabled { outer },
+        Some((false, _)) => TmuxStatus::PassthroughDisabled,
+        None if !graphics_supported && env_tmux => TmuxStatus::PassthroughDisabled,
+        None => TmuxStatus::NotDetected,
+    };
+
+    let diagnostic = if passthrough_off || (!graphics_supported && env_tmux) {
+        Some(TerminalDiagnostic::NoPassthrough)
+    } else if !graphics_supported {
+        Some(TerminalDiagnostic::NoGraphics { terminal })
+    } else if !has_cell_size {
+        Some(TerminalDiagnostic::NoCellSize)
+    } else {
+        None
+    };
+
+    (tmux, diagnostic)
 }
 
 /// Extract the best human-readable terminal identity from probed capabilities.
@@ -468,5 +487,61 @@ mod tests {
         assert!(!not_tty.is_ready());
         assert_eq!(not_tty.exit_code(), EXIT_UNSUPPORTED_TERMINAL);
         assert!(not_tty.format_plain().contains("not a TTY"));
+    }
+
+    #[test]
+    fn classify_readiness_allows_inherited_tmux_env_on_working_native_terminal() {
+        // Native Kitty/Ghostty launched from a tmux shell inherits TMUX=1, but direct graphics
+        // probe succeeds and probed_tmux is None -> must be Ready (not false-positive NoPassthrough).
+        let (tmux, diag) = classify_readiness(
+            None,
+            true,
+            false,
+            true,
+            true,
+            Some("ghostty 1.4.0".to_string()),
+        );
+        assert_eq!(tmux, TmuxStatus::NotDetected);
+        assert_eq!(diag, None);
+
+        // Actually blocked inside tmux (probed passthrough_off = true) -> NoPassthrough.
+        let (tmux, diag) = classify_readiness(
+            Some((false, None)),
+            true,
+            true,
+            false,
+            true,
+            Some("tmux 3.5a".to_string()),
+        );
+        assert_eq!(tmux, TmuxStatus::PassthroughDisabled);
+        assert_eq!(diag, Some(TerminalDiagnostic::NoPassthrough));
+
+        // tmux with passthrough enabled + outer Ghostty + working graphics -> Ready.
+        let (tmux, diag) = classify_readiness(
+            Some((true, Some("ghostty 1.4.0".to_string()))),
+            true,
+            false,
+            true,
+            true,
+            Some("ghostty 1.4.0".to_string()),
+        );
+        assert_eq!(
+            tmux,
+            TmuxStatus::PassthroughEnabled {
+                outer: Some("ghostty 1.4.0".to_string())
+            }
+        );
+        assert_eq!(diag, None);
+
+        // Missing cell size on graphics-capable terminal -> NoCellSize.
+        let (_, diag) = classify_readiness(
+            None,
+            false,
+            false,
+            true,
+            false,
+            Some("kitty 0.51".to_string()),
+        );
+        assert_eq!(diag, Some(TerminalDiagnostic::NoCellSize));
     }
 }
