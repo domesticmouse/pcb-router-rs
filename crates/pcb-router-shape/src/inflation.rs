@@ -1426,4 +1426,38 @@ mod tests {
         assert!(OctEnvelope::from_pad_on_layer(&smd, LayerId(0), inflate).is_some());
         assert!(OctEnvelope::from_pad_on_layer(&smd, LayerId(1), inflate).is_none());
     }
+
+    #[test]
+    fn from_shape_at_polygons_exact_bounds_at_non_origin_center() {
+        let poly = Polygon::new(vec![
+            Point::nm(-200_000, -100_000),
+            Point::nm(300_000, -100_000),
+            Point::nm(300_000, 400_000),
+            Point::nm(-200_000, 400_000),
+        ]);
+        let shape = PadShape::Polygons(vec![poly]);
+        let center = Point::nm(10_000_000, 20_000_000);
+        let inflate = Nm(100_000);
+        let env = OctEnvelope::from_shape_at(center, &shape, 0.0, inflate);
+
+        let inf = 100_000.0_f64;
+        let inf_d = std::f64::consts::SQRT_2 * inf;
+        let x_min = 9_800_000.0_f64;
+        let x_max = 10_300_000.0_f64;
+        let y_min = 19_900_000.0_f64;
+        let y_max = 20_400_000.0_f64;
+        let u_min = x_min + y_min;
+        let u_max = x_max + y_max;
+        let v_min = x_min - y_max;
+        let v_max = x_max - y_min;
+
+        assert_eq!(env.x_min, (x_min - inf).floor() as i64 - 1);
+        assert_eq!(env.x_max, (x_max + inf).ceil() as i64 + 1);
+        assert_eq!(env.y_min, (y_min - inf).floor() as i64 - 1);
+        assert_eq!(env.y_max, (y_max + inf).ceil() as i64 + 1);
+        assert_eq!(env.u_min, (u_min - inf_d).floor() as i64 - 2);
+        assert_eq!(env.u_max, (u_max + inf_d).ceil() as i64 + 2);
+        assert_eq!(env.v_min, (v_min - inf_d).floor() as i64 - 2);
+        assert_eq!(env.v_max, (v_max + inf_d).ceil() as i64 + 2);
+    }
 }

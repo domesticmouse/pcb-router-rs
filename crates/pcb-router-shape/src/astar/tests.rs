@@ -3037,3 +3037,530 @@ fn walkaround_doglegs_evaluate_both_and_select_cheaper_second_dogleg() {
         path.chain
     );
 }
+
+#[test]
+fn push_static_blocker_walkaround_drill_exceeds_copper_and_locked_via_hole_clr() {
+    use pcb_core::{DrillShape, Pad, PadId, PadMaskSides, PadProperty};
+
+    let make_pad =
+        |id: u32, layers: LayerSet, copper_offset: Point, diameter_um: i64, drill_um: i64| Pad {
+            id: PadId(id),
+            name: format!("P{id}"),
+            identity: None,
+            property: PadProperty::None,
+            mask_layers: PadMaskSides::default(),
+            position: Point::mm(10.0, 10.0),
+            copper_offset,
+            shape: PadShape::Circle {
+                diameter: Nm::from_um(diameter_um),
+            },
+            rotation_mdeg: 0,
+            layers,
+            net: Some(NetId(1)),
+            drill: Some(DrillShape::Circle(Nm::from_um(drill_um))),
+            zone_connect: None,
+            clearance: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        };
+
+    // 1. Pad flashed only on F.Cu (layer 0), queried on B.Cu (layer 1):
+    //    `!pad.layers.contains(layer_id)` is true while offset == 0 and drill < copper.
+    {
+        let (mut board, n1, _) = two_layer_board();
+        board.pads.push(make_pad(
+            0,
+            LayerSet::Single(LayerId::TOP),
+            Point::ORIGIN,
+            1400,
+            800,
+        ));
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        push_static_blocker_walkaround(
+            &static_idx,
+            StaticBlocker::Pad(0),
+            Nm::from_um(200),
+            n1,
+            1,
+            &mut seen,
+            &mut out,
+        );
+        assert!(
+            !out.is_empty(),
+            "unflashed THT drill on B.Cu must emit drill walkaround vertices"
+        );
+    }
+
+    // 2. Pad flashed on F.Cu with non-zero copper_offset and drill_r+drill_clr <= cu_r+clr
+    //    (but drill_clr > clr): must emit drill walkaround at drill_clr (kills != -> ==).
+    {
+        let (mut board, n1, _) = two_layer_board();
+        // clr=150um, cu_r=700um -> cu_r+clr=850um.
+        // drill_r=400um, min_hole_clr=400um -> drill_r+drill_clr=800um <= 850um (line 987 is false).
+        // Without drill_exceeds_copper, from_pad_on_layer inflates drill by clr=150um (x_min ~ 9.35mm).
+        // With drill_exceeds_copper, from_pad_drill inflates drill by drill_clr=400um (x_min ~ 9.10mm).
+        board.rules.min_hole_clearance = Some(Nm::from_um(400));
+        board
+            .pads
+            .push(make_pad(0, LayerSet::All, Point::mm(2.0, 0.0), 1400, 800));
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        push_static_blocker_walkaround(
+            &static_idx,
+            StaticBlocker::Pad(0),
+            Nm::from_um(200),
+            n1,
+            0,
+            &mut seen,
+            &mut out,
+        );
+        let min_x = out.iter().map(|(p, _)| p.x.0).min().unwrap();
+        assert!(
+            min_x < 9_200_000,
+            "offset pad must emit drill walkaround inflated by drill_clr: min_x={min_x}, out={out:?}"
+        );
+    }
+
+    // 3. Concentric Rect pad on F.Cu: boundary between `drill_r + drill_clr == cu_min_r + clr`
+    //    vs `drill_r + drill_clr > cu_min_r + clr` (Rect vs Circle corners distinguish > from >=).
+    {
+        let (mut board, n1, _) = two_layer_board();
+        // clr = 150um, rect height = 1000um -> min_extent/2 = 500um -> cu_min_r + clr = 650um.
+        // drill_r = 300um -> min_hole_clr = 350um gives equality (650um == 650um);
+        // min_hole_clr = 500um gives strict > (800um > 650um).
+        let mut rect_pad = make_pad(0, LayerSet::All, Point::ORIGIN, 1000, 600);
+        rect_pad.shape = PadShape::Rect {
+            width: Nm::from_um(2000),
+            height: Nm::from_um(1000),
+        };
+        board.pads.push(rect_pad);
+
+        board.rules.min_hole_clearance = Some(Nm::from_um(350));
+        let idx_eq = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut seen_eq = FxHashSet::default();
+        let mut out_eq = Vec::new();
+        push_static_blocker_walkaround(
+            &idx_eq,
+            StaticBlocker::Pad(0),
+            Nm::from_um(200),
+            n1,
+            0,
+            &mut seen_eq,
+            &mut out_eq,
+        );
+
+        board.rules.min_hole_clearance = Some(Nm::from_um(500));
+        let idx_gt = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut seen_gt = FxHashSet::default();
+        let mut out_gt = Vec::new();
+        push_static_blocker_walkaround(
+            &idx_gt,
+            StaticBlocker::Pad(0),
+            Nm::from_um(200),
+            n1,
+            0,
+            &mut seen_gt,
+            &mut out_gt,
+        );
+
+        // At equality only copper envelope (8 corners) is emitted; when strictly > both
+        // copper and larger drill envelope are emitted (larger max y along short axis).
+        let max_y_eq = out_eq.iter().map(|(p, _)| p.y.0).max().unwrap();
+        let max_y_gt = out_gt.iter().map(|(p, _)| p.y.0).max().unwrap();
+        assert_eq!(
+            out_eq.len(),
+            8,
+            "equality must not emit extra drill envelope"
+        );
+        assert!(
+            max_y_gt > max_y_eq + 100_000,
+            "strictly larger drill clearance must expand walkaround: eq={max_y_eq} gt={max_y_gt}"
+        );
+    }
+
+    // 4. StaticBlocker::LockedVia with min_hole_clr > 0 vs == 0 (kills > -> ==/< / >=).
+    {
+        let (mut board, n1, n2) = two_layer_board();
+        let seed_via = Via {
+            net: n2,
+            position: Point::mm(10.0, 10.0),
+            diameter: Nm::from_um(600),
+            drill: Nm::from_um(400),
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        };
+        let mut seed = RouteSeed::default();
+        seed.locked_vias.push(seed_via);
+
+        board.rules.min_hole_clearance = Some(Nm::from_um(600));
+        let idx_hi = StaticIndex::build(&board, &seed).unwrap();
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        push_static_blocker_walkaround(
+            &idx_hi,
+            StaticBlocker::LockedVia(0),
+            Nm::from_um(200),
+            n1,
+            0,
+            &mut seen,
+            &mut out,
+        );
+        // hole_off = 200k + 600k = 800k > cu_off = 300k + 150k = 450k; + half_w=100k -> x_max >= 10.9mm.
+        let max_x = out.iter().map(|(p, _)| p.x.0).max().unwrap();
+        assert!(
+            max_x >= 10_900_000,
+            "expected hole_off expansion, got {max_x}"
+        );
+
+        // With min_hole_clearance = None (0) and drill > diameter, hole_off must stay 0 (kills > -> >=).
+        board.rules.min_hole_clearance = None;
+        let mut seed_zero = RouteSeed::default();
+        seed_zero.locked_vias.push(Via {
+            net: n2,
+            position: Point::mm(10.0, 10.0),
+            diameter: Nm::ZERO,
+            drill: Nm::from_um(800),
+            start_layer: LayerId::TOP,
+            end_layer: LayerId::BOTTOM,
+            protection: None,
+            kind: pcb_core::ViaKind::Standard,
+            flashed_layers: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+        });
+        let idx_zero = StaticIndex::build(&board, &seed_zero).unwrap();
+        let mut seen0 = FxHashSet::default();
+        let mut out0 = Vec::new();
+        push_static_blocker_walkaround(
+            &idx_zero,
+            StaticBlocker::LockedVia(0),
+            Nm::from_um(200),
+            n1,
+            0,
+            &mut seen0,
+            &mut out0,
+        );
+        // cu_off = 0 + 150k, + half_w = 100k -> ~10.25mm (if >= 0 were used, hole_off=400k -> ~10.5mm).
+        let max_x0 = out0.iter().map(|(p, _)| p.x.0).max().unwrap();
+        assert!(
+            max_x0 < 10_350_000,
+            "min_hole_clr == 0 must not apply hole_off: got {max_x0}"
+        );
+    }
+}
+
+#[test]
+fn strict_dynamic_evaluator_hole_clearance_and_hole_to_hole_boundaries() {
+    // 1. eval_segment vs dynamic via with min_hole_clearance > 0 and == 0.
+    {
+        let (mut board, n1, n2) = two_layer_board();
+        board.rules.clearance = Nm::from_um(150);
+        board.rules.min_hole_clearance = Some(Nm::from_um(500));
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut dyn_idx = CoarseBinGrid::new(board.outline, 2, DEFAULT_BIN_SIZE_NM);
+        let dv_pos = Point::mm(10.0, 10.0);
+        dyn_idx.insert_via(dv_pos, Nm::from_um(600), Nm::from_um(400), 0, 1, n2);
+        let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+
+        // half_w = 100k, dv.r = 300k, dv.drill_r = 200k, clr = 150k, min_hole_clr = 500k.
+        // cu_req = 550k, hole_req = 800k.
+        let seg_at_800 = Segment::new(
+            Point::nm(8_000_000, 10_800_000),
+            Point::nm(12_000_000, 10_800_000),
+        );
+        assert_eq!(
+            eval.eval_segment(seg_at_800, Nm::from_um(200), 0, n1),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+        let seg_at_850 = Segment::new(
+            Point::nm(8_000_000, 10_850_000),
+            Point::nm(12_000_000, 10_850_000),
+        );
+        assert_eq!(
+            eval.eval_segment(seg_at_850, Nm::from_um(200), 0, n1),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+        let seg_at_799 = Segment::new(
+            Point::nm(8_000_000, 10_799_000),
+            Point::nm(12_000_000, 10_799_000),
+        );
+        let expected_env = OctEnvelope::from_circle(dv_pos, Nm(700_000), Nm(100_000));
+        assert_eq!(
+            eval.eval_segment(seg_at_799, Nm::from_um(200), 0, n1),
+            DynamicEval::Block(Some(expected_env))
+        );
+    }
+    {
+        // min_hole_clearance == 0 with drill > diameter (kills > -> >= at lines 133 & 137).
+        let (mut board, n1, n2) = two_layer_board();
+        board.rules.clearance = Nm::from_um(150);
+        board.rules.min_hole_clearance = None;
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut dyn_idx = CoarseBinGrid::new(board.outline, 2, DEFAULT_BIN_SIZE_NM);
+        let dv_pos = Point::mm(10.0, 10.0);
+        dyn_idx.insert_via(dv_pos, Nm::ZERO, Nm::from_um(800), 0, 1, n2);
+        let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+
+        // cu_req = 100k + 0 + 150k = 250k; drill_r + half_w = 500k.
+        let seg_ok = Segment::new(
+            Point::nm(8_000_000, 10_300_000),
+            Point::nm(12_000_000, 10_300_000),
+        );
+        assert_eq!(
+            eval.eval_segment(seg_ok, Nm::from_um(200), 0, n1),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+        let seg_cu_hit = Segment::new(
+            Point::nm(8_000_000, 10_200_000),
+            Point::nm(12_000_000, 10_200_000),
+        );
+        let expected_cu_env = OctEnvelope::from_circle(dv_pos, Nm(150_000), Nm(100_000));
+        assert_eq!(
+            eval.eval_segment(seg_cu_hit, Nm::from_um(200), 0, n1),
+            DynamicEval::Block(Some(expected_cu_env))
+        );
+    }
+
+    // 2. eval_via vs same-net dynamic via with min_hole_to_hole > 0 (kills line 195 + -> -).
+    {
+        let (mut board, n1, _) = two_layer_board();
+        board.rules.min_hole_to_hole = Some(Nm::from_um(400));
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut dyn_idx = CoarseBinGrid::new(board.outline, 2, DEFAULT_BIN_SIZE_NM);
+        dyn_idx.insert_via(
+            Point::mm(10.0, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            0,
+            1,
+            n1,
+        );
+        let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+
+        // min_drill_sep = 150k + 150k + 400k = 700k.
+        assert_eq!(
+            eval.eval_via(
+                Point::nm(10_699_000, 10_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Block(None)
+        );
+        assert_eq!(
+            eval.eval_via(
+                Point::nm(10_700_000, 10_000_000),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+    }
+
+    // 3. eval_via vs foreign dynamic via: both asymmetric hole-to-copper branches (lines 205-208).
+    {
+        let (mut board, n1, n2) = two_layer_board();
+        board.rules.clearance = Nm::from_um(150);
+        board.rules.min_hole_clearance = Some(Nm::from_um(500));
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+
+        // Branch A: candidate drill -> foreign via copper dominates (150k + 500k + 500k = 1_150k).
+        let mut dyn_a = CoarseBinGrid::new(board.outline, 2, DEFAULT_BIN_SIZE_NM);
+        dyn_a.insert_via(
+            Point::mm(10.0, 10.0),
+            Nm::from_um(1000),
+            Nm::from_um(200),
+            0,
+            1,
+            n2,
+        );
+        let mut eval_a = StrictDynamicEvaluator::new(&static_idx, &mut dyn_a);
+        assert_eq!(
+            eval_a.eval_via(
+                Point::nm(11_149_000, 10_000_000),
+                Nm::from_um(400),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Block(None)
+        );
+        assert_eq!(
+            eval_a.eval_via(
+                Point::nm(11_150_000, 10_000_000),
+                Nm::from_um(400),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+        assert_eq!(
+            eval_a.eval_via(
+                Point::nm(11_200_000, 10_000_000),
+                Nm::from_um(400),
+                Nm::from_um(300),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+
+        // Branch B: candidate copper -> foreign via drill dominates (500k + 150k + 500k = 1_150k).
+        let mut dyn_b = CoarseBinGrid::new(board.outline, 2, DEFAULT_BIN_SIZE_NM);
+        dyn_b.insert_via(
+            Point::mm(10.0, 10.0),
+            Nm::from_um(400),
+            Nm::from_um(300),
+            0,
+            1,
+            n2,
+        );
+        let mut eval_b = StrictDynamicEvaluator::new(&static_idx, &mut dyn_b);
+        assert_eq!(
+            eval_b.eval_via(
+                Point::nm(11_149_000, 10_000_000),
+                Nm::from_um(1000),
+                Nm::from_um(200),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Block(None)
+        );
+        assert_eq!(
+            eval_b.eval_via(
+                Point::nm(11_150_000, 10_000_000),
+                Nm::from_um(1000),
+                Nm::from_um(200),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+    }
+    {
+        // min_hole_clearance == 0 with candidate drill > diameter (kills line 205 > -> >=).
+        let (mut board, n1, n2) = two_layer_board();
+        board.rules.clearance = Nm::from_um(150);
+        board.rules.min_hole_clearance = None;
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut dyn_idx = CoarseBinGrid::new(board.outline, 2, DEFAULT_BIN_SIZE_NM);
+        dyn_idx.insert_via(
+            Point::mm(10.0, 10.0),
+            Nm::from_um(400),
+            Nm::from_um(100),
+            0,
+            1,
+            n2,
+        );
+        let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        // drill sep = 300k + 50k = 350k; cu req = 0 + 200k + 150k = 350k; hole term = 300k + 200k = 500k.
+        assert_eq!(
+            eval.eval_via(
+                Point::nm(10_400_000, 10_000_000),
+                Nm::ZERO,
+                Nm::from_um(600),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+    }
+
+    // 4. eval_via vs foreign dynamic track with min_hole_clearance > 0 and == 0 (line 241).
+    {
+        let (mut board, n1, n2) = two_layer_board();
+        board.rules.clearance = Nm::from_um(150);
+        board.rules.min_hole_clearance = Some(Nm::from_um(500));
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut dyn_idx = CoarseBinGrid::new(board.outline, 2, DEFAULT_BIN_SIZE_NM);
+        dyn_idx.insert_track(
+            Segment::new(Point::mm(8.0, 10.0), Point::mm(12.0, 10.0)),
+            Nm::from_um(200),
+            0,
+            n2,
+        );
+        let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+
+        // dt_hw=100k, via_r=300k, via_drill_r=200k, clr=150k, min_hole_clr=500k.
+        // cu_req = 550k, hole_req = 800k.
+        assert_eq!(
+            eval.eval_via(
+                Point::nm(10_000_000, 10_799_000),
+                Nm::from_um(600),
+                Nm::from_um(400),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Block(None)
+        );
+        assert_eq!(
+            eval.eval_via(
+                Point::nm(10_000_000, 10_800_000),
+                Nm::from_um(600),
+                Nm::from_um(400),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+        assert_eq!(
+            eval.eval_via(
+                Point::nm(10_000_000, 10_850_000),
+                Nm::from_um(600),
+                Nm::from_um(400),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+    }
+    {
+        // min_hole_clearance == 0 with candidate drill > diameter (kills line 241 > -> >=).
+        let (mut board, n1, n2) = two_layer_board();
+        board.rules.clearance = Nm::from_um(150);
+        board.rules.min_hole_clearance = None;
+        let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let mut dyn_idx = CoarseBinGrid::new(board.outline, 2, DEFAULT_BIN_SIZE_NM);
+        dyn_idx.insert_track(
+            Segment::new(Point::mm(8.0, 10.0), Point::mm(12.0, 10.0)),
+            Nm::from_um(200),
+            0,
+            n2,
+        );
+        let mut eval = StrictDynamicEvaluator::new(&static_idx, &mut dyn_idx);
+        assert_eq!(
+            eval.eval_via(
+                Point::nm(10_000_000, 10_300_000),
+                Nm::ZERO,
+                Nm::from_um(800),
+                0,
+                1,
+                n1
+            ),
+            DynamicEval::Allow { extra_cost_nm: 0 }
+        );
+    }
+}

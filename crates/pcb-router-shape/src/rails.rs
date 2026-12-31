@@ -473,4 +473,34 @@ mod tests {
         emit_pad_rail_hops(&rails, pos, 500, |p, d| pad_none.push((p, d)));
         assert!(pad_none.is_empty());
     }
+
+    #[test]
+    fn build_layer_rails_filters_copper_graphics_by_layer() {
+        let mut bb = Board::builder("cg_rails", Rect::from_mm(0.0, 0.0, 30.0, 30.0));
+        bb.add_net("N1");
+        let mut board = bb.build();
+        board.copper_graphics.push(pcb_core::CopperGraphic {
+            layer: LayerId::TOP,
+            shape: pcb_core::CopperGraphicShape::Segment {
+                start: Point::mm(10.0, 12.0),
+                end: Point::mm(16.0, 12.0),
+                width: Nm::from_um(200),
+            },
+        });
+        let rails_top = build_layer_rails(&board, LayerId::TOP, 350_000, 100_000);
+        let rails_bot = build_layer_rails(&board, LayerId::BOTTOM, 350_000, 100_000);
+        // F.Cu gets corridor rails around the copper graphic; B.Cu must not.
+        assert!(
+            rails_top.corridor_x.len() > rails_bot.corridor_x.len(),
+            "top={:?} bot={:?}",
+            rails_top.corridor_x,
+            rails_bot.corridor_x
+        );
+        assert!(
+            rails_top.corridor_y.len() > rails_bot.corridor_y.len(),
+            "top={:?} bot={:?}",
+            rails_top.corridor_y,
+            rails_bot.corridor_y
+        );
+    }
 }
