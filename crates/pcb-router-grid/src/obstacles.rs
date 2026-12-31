@@ -122,8 +122,7 @@ fn is_point_blocked_by_foreign_pad(
                 if d_shape < half_p + req_clr {
                     return ControlFlow::Break(());
                 }
-                if min_hole_clr > 0.0
-                    && let Some(p_drill) = probe_drill
+                if let Some(p_drill) = probe_drill
                     && d_shape < p_drill.half_f64() + min_hole_clr
                 {
                     return ControlFlow::Break(());
@@ -174,13 +173,9 @@ fn is_point_blocked_by_copper_graphic(
     let query_clr = req_clr.max(min_hole_clr);
     let half_p = probe_w.half_f64();
     let cu_req = half_p + req_clr.0 as f64;
-    let hole_req = if min_hole_clr > Nm::ZERO
-        && let Some(p_drill) = probe_drill
-    {
-        p_drill.half_f64() + min_hole_clr.0 as f64
-    } else {
-        0.0
-    };
+    let hole_req = probe_drill.map_or(0.0, |p_drill| {
+        p_drill.half_f64() + min_hole_clr.0.max(0) as f64
+    });
     let req = cu_req.max(hole_req);
     let q = Rect::new(pt, pt).expand_saturating(Nm(probe_w
         .half_ceil()
@@ -218,12 +213,8 @@ fn visit_copper_graphic_base_cells(
         .max(board.rules.effective_min_clearance());
     let base_req_t = board.rules.trace_width.half_f64() + base_clr.0 as f64;
     let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
-    let base_req_v =
-        (board.rules.via_diameter.half_f64() + base_clr.0 as f64).max(if min_hole_clr > 0.0 {
-            board.rules.via_drill.half_f64() + min_hole_clr
-        } else {
-            0.0
-        });
+    let base_req_v = (board.rules.via_diameter.half_f64() + base_clr.0 as f64)
+        .max(board.rules.via_drill.half_f64() + min_hole_clr);
     let max_reach = base_req_t.max(base_req_v);
     let (x0, x1, y0, y1) = geom.bbox_cell_range(bbox, max_reach);
     for y in y0..=y1 {
@@ -256,11 +247,7 @@ fn visit_pad_base_cells(
     let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
     let base_req_t = base_half_t + clr;
     let base_req_v = half_v + clr;
-    let via_drill_req_shape = if min_hole_clr > 0.0 {
-        half_v_drill + min_hole_clr
-    } else {
-        0.0
-    };
+    let via_drill_req_shape = half_v_drill + min_hole_clr;
     let drill_clr = clr.max(min_hole_clr);
     let drill_req_t = base_half_t + drill_clr;
     let drill_req_v = half_v + drill_clr;
@@ -296,7 +283,7 @@ fn visit_pad_base_cells(
                 let pt = geom.cell_point(x, y);
                 let d_shape = point_to_pad_distance_nm(pt, pad);
                 let mut blocks_track = d_shape < base_req_t;
-                let mut blocks_via = d_shape < base_req_v || d_shape < via_drill_req_shape;
+                let mut blocks_via = d_shape < base_req_v.max(via_drill_req_shape);
                 if let Some(d_drill) = point_to_pad_drill_distance_nm(pt, pad) {
                     if d_drill < drill_req_t {
                         blocks_track = true;
@@ -683,16 +670,8 @@ impl PadObstacleGrid {
         let base_half_v_drill = base_via_drill.half_f64();
         let active_half_v_drill = active_via_drill.half_f64();
         let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
-        let base_via_drill_req_shape = if min_hole_clr > 0.0 {
-            base_half_v_drill + min_hole_clr
-        } else {
-            0.0
-        };
-        let active_via_drill_req_shape = if min_hole_clr > 0.0 {
-            active_half_v_drill + min_hole_clr
-        } else {
-            0.0
-        };
+        let base_via_drill_req_shape = base_half_v_drill + min_hole_clr;
+        let active_via_drill_req_shape = active_half_v_drill + min_hole_clr;
         let mut flashed_layers = [0u8; 256];
         let mut unflashed_layers = [0u8; 256];
 
@@ -820,36 +799,31 @@ impl PadObstacleGrid {
             let cg_base_req_v = (base_half_v + cg_base_clr.0 as f64).max(base_via_drill_req_shape);
             let cg_ov_req_v =
                 (active_half_v + cg_active_clr.0 as f64).max(active_via_drill_req_shape);
-            let cg_need_t = cg_ov_req_t > cg_base_req_t;
-            let cg_need_v = cg_ov_req_v > cg_base_req_v;
-            if cg_need_t || cg_need_v {
-                let cg_max_req = cg_ov_req_t.max(cg_ov_req_v);
-                for cg in &board.copper_graphics {
-                    let Some(l_idx) = board.layers.iter().position(|layer| layer.id == cg.layer)
-                    else {
-                        continue;
-                    };
-                    let Some(bbox) = cg.bbox() else {
-                        continue;
-                    };
-                    let l = l_idx as u8;
-                    let (x0, x1, y0, y1) = geom.bbox_cell_range(bbox, cg_max_req);
-                    for y in y0..=y1 {
-                        for x in x0..=x1 {
-                            let pt = geom.cell_point(x, y);
-                            let d = point_to_copper_graphic_distance_nm(pt, cg);
-                            let ring_t = cg_need_t && d >= cg_base_req_t && d < cg_ov_req_t;
-                            let ring_v = cg_need_v && d >= cg_base_req_v && d < cg_ov_req_v;
-                            if ring_t || ring_v {
-                                let id = geom.idx(x, y, l);
-                                if ring_t {
-                                    inc_refcount(&mut self.pad_occ_track, id, "track")?;
-                                    self.temp_override_track.push(id);
-                                }
-                                if ring_v {
-                                    inc_refcount(&mut self.pad_occ_via, id, "via")?;
-                                    self.temp_override_via.push(id);
-                                }
+            let cg_max_req = cg_ov_req_t.max(cg_ov_req_v);
+            for cg in &board.copper_graphics {
+                let Some(l_idx) = board.layers.iter().position(|layer| layer.id == cg.layer) else {
+                    continue;
+                };
+                let Some(bbox) = cg.bbox() else {
+                    continue;
+                };
+                let l = l_idx as u8;
+                let (x0, x1, y0, y1) = geom.bbox_cell_range(bbox, cg_max_req);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let pt = geom.cell_point(x, y);
+                        let d = point_to_copper_graphic_distance_nm(pt, cg);
+                        let ring_t = d >= cg_base_req_t && d < cg_ov_req_t;
+                        let ring_v = d >= cg_base_req_v && d < cg_ov_req_v;
+                        if ring_t || ring_v {
+                            let id = geom.idx(x, y, l);
+                            if ring_t {
+                                inc_refcount(&mut self.pad_occ_track, id, "track")?;
+                                self.temp_override_track.push(id);
+                            }
+                            if ring_v {
+                                inc_refcount(&mut self.pad_occ_via, id, "via")?;
+                                self.temp_override_via.push(id);
                             }
                         }
                     }
@@ -1188,7 +1162,7 @@ impl<'a> GridEngine<'a> {
             let Some(dbb) = pad.drill_bbox() else {
                 continue;
             };
-            let reach = half_via_drill + min_hole_to_hole + 1.0;
+            let reach = half_via_drill + min_hole_to_hole;
             let (x0, x1, y0, y1) = self.geom.bbox_cell_range(dbb, reach);
 
             for y in y0..=y1 {
@@ -2987,5 +2961,594 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn foreign_pad_and_copper_graphic_exact_point_and_base_cell_boundaries() {
+        use pcb_core::{DrillShape, LayerId, LayerSet, PadShape};
+
+        let mut b =
+            Board::builder("obs_exact_bounds", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(2);
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        // Foreign SMD pad on F.Cu at (3.0, 5.0), r = 200um.
+        b.add_smd_circle_pad(
+            "P_SMD",
+            Point::mm(3.0, 5.0),
+            Nm::from_um(400),
+            LayerId(0),
+            Some(n2),
+        );
+        // Foreign THT pad at (9.0, 5.0): pad r = 300um, drill r = 250um.
+        b.add_pad(
+            "P_THT",
+            Point::mm(9.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_um(600),
+            },
+            0,
+            LayerSet::All,
+            Some(n2),
+            Some(DrillShape::Circle(Nm::from_um(500))),
+        );
+        // Copper graphic horizontal zero-width segment along y = 9.0mm on B.Cu (layer 1!).
+        b.add_copper_graphic_segment(LayerId(1), Point::mm(2.0, 9.0), Point::mm(10.0, 9.0), Nm(0));
+
+        let mut board = b.build();
+        board.rules.trace_width = Nm::from_um(200); // half = 100um
+        board.rules.clearance = Nm::from_um(200);
+        board.rules.via_diameter = Nm::from_um(600); // half = 300um
+        board.rules.via_drill = Nm::from_um(400); // half = 200um
+        board.rules.min_hole_clearance = Some(Nm::from_um(800));
+
+        let cfg = GridConfig::default(); // pitch = 0.25mm
+        let eng = GridEngine::new(&board, &cfg).expect("engine");
+        let geom = eng.geom;
+
+        // 1. is_point_blocked_by_foreign_pad with min_hole_clr:
+        // probe_w=500um (half=250um, cu_req=450um), probe_drill=400um (half=200um, hole_req=1000um).
+        // Pad center (3.0, 5.0), r=200um -> d_shape = dx - 200um.
+        assert!(is_point_blocked_by_foreign_pad(
+            &board,
+            &eng.pad_trees,
+            eng.max_clr,
+            Point::mm(4.15, 5.0), // d_shape = 950um < 1000um
+            0,
+            n1,
+            Nm::from_um(500),
+            Some(Nm::from_um(400)),
+            Nm::from_um(200),
+        ));
+        assert!(!is_point_blocked_by_foreign_pad(
+            &board,
+            &eng.pad_trees,
+            eng.max_clr,
+            Point::mm(4.20, 5.0), // d_shape = 1000um == hole_req -> NOT blocked
+            0,
+            n1,
+            Nm::from_um(500),
+            Some(Nm::from_um(400)),
+            Nm::from_um(200),
+        ));
+
+        // 2. is_point_blocked_by_copper_graphic (track + via hole_req):
+        let cg_trees = eng.pad_obstacles.copper_graphic_trees();
+        // Track: probe_w=200um (half=100um), req_clr=200um => cu_req = 300um.
+        assert!(is_point_blocked_by_copper_graphic(
+            &board,
+            cg_trees,
+            Point::mm(5.0, 9.25), // d = 250um < 300um
+            1,
+            n1,
+            Nm::from_um(200),
+            None,
+        ));
+        assert!(!is_point_blocked_by_copper_graphic(
+            &board,
+            cg_trees,
+            Point::mm(5.0, 9.30), // d = 300um == cu_req -> NOT blocked
+            1,
+            n1,
+            Nm::from_um(200),
+            None,
+        ));
+        // Via: probe_w=500um (cu_req=450um), probe_drill=400um (hole_req=200+800=1000um).
+        assert!(is_point_blocked_by_copper_graphic(
+            &board,
+            cg_trees,
+            Point::mm(5.0, 9.75), // d = 750um < 1000um
+            1,
+            n1,
+            Nm::from_um(500),
+            Some(Nm::from_um(400)),
+        ));
+        assert!(!is_point_blocked_by_copper_graphic(
+            &board,
+            cg_trees,
+            Point::mm(5.0, 10.00), // d = 1000um == hole_req -> NOT blocked
+            1,
+            n1,
+            Nm::from_um(500),
+            Some(Nm::from_um(400)),
+        ));
+
+        // 3. visit_copper_graphic_base_cells:
+        // On layer 1 (B.Cu): base_req_t = 100 + 200 = 300um, base_req_v = max(300+200, 200+800) = 1000um.
+        let (cx, cy_250) = geom.snap_point(Point::mm(5.0, 9.25)); // d = 250um -> track & via
+        let (_, cy_500) = geom.snap_point(Point::mm(5.0, 9.50)); // d = 500um -> via only (NOT track)
+        let (_, cy_750) = geom.snap_point(Point::mm(5.0, 9.75)); // d = 750um -> via only (hole_req!)
+        let (_, cy_1000) = geom.snap_point(Point::mm(5.0, 10.00)); // d = 1000um == base_req_v -> neither
+        assert!(eng.pad_obstacles.pad_occ_track[geom.idx(cx, cy_250, 1)] > 0);
+        assert!(eng.pad_obstacles.pad_occ_via[geom.idx(cx, cy_250, 1)] > 0);
+        assert_eq!(eng.pad_obstacles.pad_occ_track[geom.idx(cx, cy_500, 1)], 0);
+        assert!(eng.pad_obstacles.pad_occ_via[geom.idx(cx, cy_500, 1)] > 0);
+        assert!(eng.pad_obstacles.pad_occ_via[geom.idx(cx, cy_750, 1)] > 0);
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(cx, cy_1000, 1)], 0);
+        // Layer 0 (F.Cu) has NO copper graphic at y=9.25 -> 0! (kills `layer.id == cg.layer` -> `!=`)
+        assert_eq!(eng.pad_obstacles.pad_occ_track[geom.idx(cx, cy_250, 0)], 0);
+
+        // Also test visit_copper_graphic_base_cells with min_hole_clr = 0 and exact base_req_t / base_req_v:
+        let mut board_no_hole = board.clone();
+        board_no_hole.rules.min_hole_clearance = None;
+        board_no_hole.rules.clearance = Nm::from_um(400);
+        board_no_hole.rules.trace_width = Nm::from_um(200); // base_req_t = 500um exact
+        board_no_hole.rules.via_diameter = Nm::from_um(1200); // base_req_v = 600+400 = 1000um exact
+        let mut visited_t = std::collections::HashSet::new();
+        let mut visited_v = std::collections::HashSet::new();
+        visit_copper_graphic_base_cells(
+            geom,
+            &board_no_hole,
+            &board_no_hole.copper_graphics[0],
+            |id, bt, bv| {
+                if bt {
+                    visited_t.insert(id);
+                }
+                if bv {
+                    visited_v.insert(id);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(visited_t.contains(&geom.idx(cx, cy_250, 1)));
+        assert!(!visited_t.contains(&geom.idx(cx, cy_500, 1))); // d == 500um == base_req_t -> false
+        assert!(visited_v.contains(&geom.idx(cx, cy_750, 1))); // d == 750um < 1000um -> true
+        assert!(!visited_v.contains(&geom.idx(cx, cy_1000, 1))); // d == 1000um == base_req_v -> false
+
+        // 4. visit_pad_base_cells exact boundary on P_THT at (9.0, 5.0):
+        // drill r = 250um, pad r = 300um; trace_w/2=100um, clr=200um, min_hole=800um:
+        // drill_req_t = 100 + 800 = 900um -> at (10.15, 5.0)?? Use pitch=0.25mm with min_hole=650um:
+        let mut board_tht = board.clone();
+        board_tht.rules.min_hole_clearance = Some(Nm::from_um(650)); // drill_req_t = 750um, base_req_v = max(500, 200+650=850)
+        let mut tht_t = std::collections::HashSet::new();
+        let mut tht_v = std::collections::HashSet::new();
+        visit_pad_base_cells(
+            geom,
+            &board_tht,
+            &board_tht.pads[1],
+            Nm::from_um(200),
+            |id, bt, bv| {
+                if bt {
+                    tht_t.insert(id);
+                }
+                if bv {
+                    tht_v.insert(id);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        // (10.0, 5.0) is 1000um from (9.0, 5.0): d_drill = 750um == drill_req_t (NOT blocked for track!),
+        // d_shape = 700um < 850um (blocked for via via via_drill/2 + min_hole_clr!).
+        let (tx, ty) = geom.snap_point(Point::mm(10.0, 5.0));
+        assert!(!tht_t.contains(&geom.idx(tx, ty, 0)));
+        assert!(tht_v.contains(&geom.idx(tx, ty, 0)));
+    }
+
+    #[test]
+    fn pad_obstacle_grid_is_via_blocked_and_apply_net_overrides_custom_via_and_copper_graphics() {
+        use pcb_core::{DrillShape, LayerId, LayerSet, PadShape};
+
+        let mut b =
+            Board::builder("obs_overrides_exact", Rect::from_mm(0.0, 0.0, 14.0, 14.0)).layers(2);
+        let n_foreign = b.add_net("FOREIGN");
+        let n_shrink_v = b.add_net("SHRINK_V");
+        let n_shrink_dr = b.add_net("SHRINK_DR");
+        let n_expand_v = b.add_net("EXPAND_V");
+        let n_expand_dr = b.add_net("EXPAND_DR");
+        let n_wide_tight =
+            b.add_net_with_rules("WIDE_TIGHT", Some(Nm::from_um(600)), Some(Nm::from_um(100)));
+        let n_wide_via_tight = b.add_net_with_rules(
+            "WIDE_VIA_TIGHT",
+            Some(Nm::from_um(200)),
+            Some(Nm::from_um(100)),
+        );
+
+        // Foreign SMD pad on F.Cu at (3.0, 5.0), r = 200um.
+        b.add_smd_circle_pad(
+            "F_SMD",
+            Point::mm(3.0, 5.0),
+            Nm::from_um(400),
+            LayerId(0),
+            Some(n_foreign),
+        );
+        // Foreign THT pad at (9.0, 5.0): pad r = 250um, drill r = 250um.
+        b.add_pad(
+            "F_THT",
+            Point::mm(9.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm::from_um(500),
+            },
+            0,
+            LayerSet::All,
+            Some(n_foreign),
+            Some(DrillShape::Circle(Nm::from_um(500))),
+        );
+        // Copper graphic along y = 10.0mm on B.Cu (layer 1).
+        b.add_copper_graphic_segment(
+            LayerId(1),
+            Point::mm(2.0, 10.0),
+            Point::mm(12.0, 10.0),
+            Nm(0),
+        );
+
+        let mut board = b.build();
+        board.rules.trace_width = Nm::from_um(200); // half = 100um
+        board.rules.clearance = Nm::from_um(300);
+        board.rules.min_clearance = Some(Nm::from_um(100));
+        board.rules.via_diameter = Nm::from_um(800); // half = 400um
+        board.rules.via_drill = Nm::from_um(400); // half = 200um
+        board.rules.min_hole_clearance = Some(Nm::from_um(650));
+        // Give FOREIGN tighter clearance (100um) so WIDE_TIGHT has eff_clr = 100um < base_clr = 300um!
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_foreign)
+            .unwrap()
+            .clearance = Some(Nm::from_um(100));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_shrink_v)
+            .unwrap()
+            .via_diameter = Some(Nm::from_um(400));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_shrink_dr)
+            .unwrap()
+            .via_drill = Some(Nm::from_um(100));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_expand_v)
+            .unwrap()
+            .via_diameter = Some(Nm::from_um(1600));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_expand_dr)
+            .unwrap()
+            .via_drill = Some(Nm::from_um(800));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_wide_tight)
+            .unwrap()
+            .trace_width = Some(Nm::from_um(700));
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_wide_via_tight)
+            .unwrap()
+            .via_diameter = Some(Nm::from_um(1200));
+
+        let cfg = GridConfig::default(); // pitch = 0.25mm
+        let mut eng = GridEngine::new(&board, &cfg).expect("engine");
+        let geom = eng.geom;
+
+        // 1. is_via_blocked: shrinking active_via_d unblocks cell blocked at base via_d (when min_hole_clr=0):
+        let mut b_no_hole = board.clone();
+        b_no_hole.rules.min_hole_clearance = None;
+        let eng_nh = GridEngine::new(&b_no_hole, &cfg).expect("eng_nh");
+        // F_SMD at (3.0, 5.0) r=200um: base_req_v = 400+300 = 700um. Cell (3.75, 5.0) has d_shape = 550um < 700um.
+        // For n_shrink_v (via_d=400um, half=200um): req_v = 200+300 = 500um <= 550um -> NOT blocked!
+        let (sx, sy) = geom.snap_point(Point::mm(3.75, 5.0));
+        assert!(eng_nh.pad_obstacles.pad_occ_via[geom.idx(sx, sy, 0)] > 0);
+        assert!(!eng_nh.pad_obstacles.is_via_blocked(
+            geom,
+            &b_no_hole,
+            &eng_nh.pad_trees,
+            eng_nh.max_clr,
+            geom.idx(sx, sy, 0),
+            n_shrink_v,
+            Nm::from_um(400),
+            Nm::from_um(300),
+        ));
+
+        // 2. is_via_blocked: shrinking active_via_drill unblocks cell blocked ONLY by base via_drill + min_hole_clr:
+        let mut b_big_hole = board.clone();
+        b_big_hole.rules.clearance = Nm::from_um(100);
+        b_big_hole.rules.via_diameter = Nm::from_um(600); // half=300, cu_req = 400um
+        b_big_hole.rules.via_drill = Nm::from_um(600); // half=300, hole_req = 300+600 = 900um
+        b_big_hole
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_shrink_dr)
+            .unwrap()
+            .via_drill = Some(Nm::from_um(100)); // hole_req = 650um
+        let eng_bh = GridEngine::new(&b_big_hole, &cfg).expect("eng_bh");
+        // Cell (4.0, 5.0) has d_shape = 800um (< 900um base, >= 650um shrink_dr).
+        let (dx, dy) = geom.snap_point(Point::mm(4.0, 5.0));
+        assert!(eng_bh.pad_obstacles.pad_occ_via[geom.idx(dx, dy, 0)] > 0);
+        assert!(!eng_bh.pad_obstacles.is_via_blocked(
+            geom,
+            &b_big_hole,
+            &eng_bh.pad_trees,
+            eng_bh.max_clr,
+            geom.idx(dx, dy, 0),
+            n_shrink_dr,
+            Nm::from_um(600),
+            Nm::from_um(100),
+        ));
+
+        // 3. apply_net_overrides:
+        // 3a. n_expand_v (ONLY via_d expands from 800um -> 1600um; trace_w, clr, via_drill unchanged):
+        // On CG at y=10.0mm (layer 1): base_req_v = max(400+300, 200+600) = 800um, ov_req_v = max(800+300, 800) = 1100um.
+        // At y=11.0mm (d=1000um): in [800, 1100) -> stamped! At y=11.25mm (d=1250um) -> NOT stamped!
+        let (cgx, cgy_1000) = geom.snap_point(Point::mm(5.0, 11.0));
+        let (_, cgy_1250) = geom.snap_point(Point::mm(5.0, 11.25));
+        let (_, cgy_750) = geom.snap_point(Point::mm(5.0, 10.75));
+        eng.pad_obstacles
+            .begin_net(geom, &board, n_expand_v)
+            .unwrap();
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_1000, 1)], 1);
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_1250, 1)], 0);
+        // Must NOT double-stamp inner cell y=10.75 (d=750 < 800 base): stays at 1 (from base), not 2!
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_750, 1)], 1);
+        // Layer 0 (wrong layer for CG) stays 0!
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_1000, 0)], 0);
+        eng.pad_obstacles.end_net(geom, &board, n_expand_v);
+
+        // 3b. n_expand_dr (ONLY via_drill expands from 400um -> 800um; trace_w, clr, via_d unchanged):
+        // base_via_drill_req_shape = 200+650 = 850um, active_via_drill_req_shape = 400+650 = 1050um.
+        // On F_SMD at (3.0, 5.0) r=200um: cell (4.0, 5.0) has d_shape = 800um (< 850 base);
+        // cell (4.25, 5.0) has d_shape = 1050um (== 1050); check (4.0, 5.0) with min_hole_clr=600 or
+        // check CG at y=11.0 (d=1000um in [850, 1050)): stamped!
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_1000, 1)], 0);
+        eng.pad_obstacles
+            .begin_net(geom, &board, n_expand_dr)
+            .unwrap();
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_1000, 1)], 1);
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_1250, 1)], 0);
+        eng.pad_obstacles.end_net(geom, &board, n_expand_dr);
+
+        // 3c. n_wide_tight (active_w=700um half=350um, active_clr=100um vs base_w=200um half=100um, base_clr=300um):
+        // Against F_THT (pad_anchor_clr=300um, eff_clr=100um, min_hole_clr=650um):
+        // base_req_t = 100+300 = 400um, override_req_t = 350+100 = 450um? Wait: keep active_w=600um (half=300)
+        // for need_track_ring drill-only branch AND test exact boundaries with active_w=700um:
+        // First: exact boundaries with active_w=700um (base_drill_req_t=750um, override_drill_req_t=1000um):
+        let (tx_in, ty) = geom.snap_point(Point::mm(9.75, 5.0)); // d_drill = 500um (< 750um base, >= 400um shape)
+        let (tx, _) = geom.snap_point(Point::mm(10.0, 5.0)); // d_drill = 750um == base_drill_req_t!
+        let (tx_out, _) = geom.snap_point(Point::mm(10.25, 5.0)); // d_drill = 1000um == override_drill_req_t!
+        assert_eq!(eng.pad_obstacles.pad_occ_track[geom.idx(tx_in, ty, 0)], 1);
+        assert_eq!(eng.pad_obstacles.pad_occ_track[geom.idx(tx, ty, 0)], 0);
+        eng.pad_obstacles
+            .begin_net(geom, &board, n_wide_tight)
+            .unwrap();
+        // Inner cell stays 1 (not double-stamped! kills 690 `+` -> `-` and 732 `<` -> `==`).
+        assert_eq!(eng.pad_obstacles.pad_occ_track[geom.idx(tx_in, ty, 0)], 1);
+        // Exact lower boundary d_drill == 750um -> stamped (kills 732 `<` -> `<=`).
+        assert_eq!(eng.pad_obstacles.pad_occ_track[geom.idx(tx, ty, 0)], 1);
+        // Exact upper boundary d_drill == 1000um -> NOT stamped (kills 734 `<` -> `<=`).
+        assert_eq!(eng.pad_obstacles.pad_occ_track[geom.idx(tx_out, ty, 0)], 0);
+        eng.pad_obstacles.end_net(geom, &board, n_wide_tight);
+
+        // Drill-only need_track_ring (override_req_t = 300+100 = 400 == base_req_t = 400,
+        // while override_drill_req_t = 300+650 = 950 > base_drill_req_t = 750):
+        let mut b_drill_only = board.clone();
+        b_drill_only
+            .nets
+            .iter_mut()
+            .find(|n| n.id == n_wide_tight)
+            .unwrap()
+            .trace_width = Some(Nm::from_um(600));
+        let mut eng_do = GridEngine::new(&b_drill_only, &cfg).expect("eng_do");
+        eng_do
+            .pad_obstacles
+            .begin_net(geom, &b_drill_only, n_wide_tight)
+            .unwrap();
+        assert_eq!(eng_do.pad_obstacles.pad_occ_track[geom.idx(tx, ty, 0)], 1);
+        eng_do
+            .pad_obstacles
+            .end_net(geom, &b_drill_only, n_wide_tight);
+
+        // 3d. n_wide_via_tight (active_v=1200um half=600um, active_clr=100um vs base_v=800um half=400um, base_clr=300um):
+        // Against F_THT: base_req_v = max(400+300, 850)=850, ov_req_v = max(600+100, 850)=850 (NOT > base_req_v!).
+        // base_drill_req_v = 400+650=1050um, ov_drill_req_v = 600+650=1250um (> base_drill_req_v!).
+        // At (10.25, 5.0): d_drill = 1000um (< 1050 base, >= 850 base_req_v) -> stays 1 (not 2! kills 692 `+` -> `-`).
+        // At (10.50, 5.0): d_drill = 1250um? Use min_hole=600 (base_drill_req_v=1000, ov_drill_req_v=1200) for ring cell!
+        let (tx_1000, _) = geom.snap_point(Point::mm(10.25, 5.0)); // d_drill = 1000um
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(tx_1000, ty, 0)], 1);
+        eng.pad_obstacles
+            .begin_net(geom, &board, n_wide_via_tight)
+            .unwrap();
+        assert_eq!(eng.pad_obstacles.pad_occ_via[geom.idx(tx_1000, ty, 0)], 1);
+        eng.pad_obstacles.end_net(geom, &board, n_wide_via_tight);
+        let mut b_vdo = board.clone();
+        b_vdo.rules.min_hole_clearance = Some(Nm::from_um(600));
+        let mut eng_vdo = GridEngine::new(&b_vdo, &cfg).expect("eng_vdo");
+        assert_eq!(
+            eng_vdo.pad_obstacles.pad_occ_via[geom.idx(tx_1000, ty, 0)],
+            0
+        );
+        eng_vdo
+            .pad_obstacles
+            .begin_net(geom, &b_vdo, n_wide_via_tight)
+            .unwrap();
+        assert_eq!(
+            eng_vdo.pad_obstacles.pad_occ_via[geom.idx(tx_1000, ty, 0)],
+            1
+        );
+        eng_vdo
+            .pad_obstacles
+            .end_net(geom, &b_vdo, n_wide_via_tight);
+
+        // 3e. Copper graphic track & via ring exact boundaries with min_hole_clearance = None:
+        let mut b_cg = board.clone();
+        b_cg.rules.min_hole_clearance = None;
+        b_cg.nets[0].trace_width = Some(Nm::from_um(1200));
+        b_cg.nets[0].clearance = Some(Nm::from_um(400));
+        b_cg.nets[0].via_diameter = Some(Nm::from_um(1700)); // half=850 -> cg_ov_req_v = 1250um exact!
+        let mut eng_cg = GridEngine::new(&b_cg, &cfg).expect("eng_cg");
+        // base_req_t = 100+300 = 400um; ov_req_t = 600+400 = 1000um.
+        // base_req_v = 400+300 = 700um; ov_req_v = 850+400 = 1250um.
+        let (_, cgy_250) = geom.snap_point(Point::mm(5.0, 10.25));
+        let (_, cgy_500) = geom.snap_point(Point::mm(5.0, 10.50));
+        eng_cg
+            .pad_obstacles
+            .begin_net(geom, &b_cg, n_foreign)
+            .unwrap();
+        assert_eq!(
+            eng_cg.pad_obstacles.pad_occ_track[geom.idx(cgx, cgy_250, 1)],
+            1
+        );
+        assert_eq!(
+            eng_cg.pad_obstacles.pad_occ_track[geom.idx(cgx, cgy_500, 1)],
+            1
+        );
+        assert_eq!(
+            eng_cg.pad_obstacles.pad_occ_track[geom.idx(cgx, cgy_1000, 1)],
+            0
+        );
+        // Inner via cell d=500um (< 700um base_req_v, > 400-300=100um) stays 1 (not 2! kills 793 `+` -> `-`).
+        assert_eq!(
+            eng_cg.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_500, 1)],
+            1
+        );
+        assert_eq!(
+            eng_cg.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_1000, 1)],
+            1
+        );
+        // Exact upper boundary d=1250um == cg_ov_req_v -> NOT stamped (kills 815 `<` -> `<=`).
+        assert_eq!(
+            eng_cg.pad_obstacles.pad_occ_via[geom.idx(cgx, cgy_1250, 1)],
+            0
+        );
+        eng_cg.pad_obstacles.end_net(geom, &b_cg, n_foreign);
+    }
+
+    #[test]
+    fn populate_static_obstacles_copper_graphic_edge_nearby_and_drill_smd_boundaries() {
+        use pcb_core::{DrillShape, LayerId, LayerSet, PadShape};
+
+        let mut b =
+            Board::builder("pop_static_exact", Rect::from_mm(0.0, 0.0, 12.0, 12.0)).layers(2);
+        let n1 = b.add_net("N1");
+        // Copper graphic on B.Cu (layer 1) positioned at exact `pad_edge_reach` above y = 2.0mm:
+        let cfg = GridConfig::default(); // pitch = 0.25mm
+        let cg_w = Nm::from_um(200);
+        let cg_clr = Nm::from_um(500);
+        let exact_reach = edge_nearby_reach_nm(cg_w, cg_clr, cfg.pitch.0) as i64;
+        let y_cg = Nm::from_mm(2.0).0 + exact_reach;
+        b.add_copper_graphic_segment(
+            LayerId(1),
+            Point::nm(Nm::from_mm(2.0).0, y_cg),
+            Point::nm(Nm::from_mm(10.0).0, y_cg),
+            Nm(0),
+        );
+        // THT pad at (5.0, 7.0), drill r = 250um.
+        b.add_pad(
+            "THT",
+            Point::mm(5.0, 7.0),
+            PadShape::Circle {
+                diameter: Nm::from_um(600),
+            },
+            0,
+            LayerSet::All,
+            Some(n1),
+            Some(DrillShape::Circle(Nm::from_um(500))),
+        );
+        // SMD pad at (9.0, 9.0), r = 250um.
+        b.add_smd_circle_pad(
+            "SMD",
+            Point::mm(9.0, 9.0),
+            Nm::from_um(500),
+            LayerId(0),
+            Some(n1),
+        );
+
+        let mut board = b.build();
+        board.rules.trace_width = cg_w;
+        board.rules.clearance = cg_clr;
+        board.rules.min_hole_clearance = None;
+        // Odd via_drill = 300_001 nm (half = 150_000.5 nm), min_hole_to_hole = 349_999 nm:
+        // reach = 150_000.5 + 349_999 + 1.0 = 500_000.5 nm!
+        // At (5.75, 7.0): dx = 750_000, dbb.max.x = 5.25mm, x - dbb.max.x = 500_000,
+        // sep = 500_000 - 150_000.5 = 349_999.5 < 350_000.0 -> STATIC_VIA_BLOCKED = true!
+        // Kills `reach` `+ 1.0` -> `- 1.0` / `* 1.0` AND `+ min_hole_to_hole` -> `-`!
+        board.rules.via_drill = Nm(300_001);
+        board.rules.min_hole_to_hole = Some(Nm(349_999));
+        // via_diameter = 499_998 nm (half_v = 249_999 nm, smd_via_block = 250_000.0 nm):
+        // At (9.5, 9.0): d_to_smd = 500_000 - 250_000 = 250_000.0 == smd_via_block -> NOT blocked!
+        // Kills `point_to_pad_distance_nm < smd_via_block` -> `<=`!
+        board.rules.via_diameter = Nm(499_998);
+
+        let eng = GridEngine::new(&board, &cfg).expect("engine");
+        let geom = eng.geom;
+
+        // 1. PAD_EDGE_NEARBY on B.Cu (layer 1) near CG, NOT on F.Cu (layer 0), and exact boundary at y = 2.0mm:
+        let (cx, cy_exact) = geom.snap_point(Point::mm(5.0, 2.0));
+        let (_, cy_in) = geom.snap_point(Point::mm(5.0, 2.25));
+        assert_ne!(
+            eng.static_flags[geom.idx(cx, cy_in, 1)] & PAD_EDGE_NEARBY,
+            0
+        );
+        assert_eq!(
+            eng.static_flags[geom.idx(cx, cy_in, 0)] & PAD_EDGE_NEARBY,
+            0
+        );
+        // Exact boundary: distance == pad_edge_reach -> NOT stamped (kills `<` -> `<=` on line 1145).
+        assert_eq!(
+            eng.static_flags[geom.idx(cx, cy_exact, 1)] & PAD_EDGE_NEARBY,
+            0
+        );
+
+        // 2. THT drill hole-to-hole boundary:
+        let (tx, ty) = geom.snap_point(Point::mm(5.75, 7.0));
+        assert_ne!(
+            eng.static_flags[geom.idx(tx, ty, 0)] & STATIC_VIA_BLOCKED,
+            0
+        );
+        // Exact boundary test for `sep < min_hole_to_hole + 1.0` -> `<=`:
+        // With even via_drill = 300_000 nm and min_hole_to_hole = 349_999 nm:
+        // sep at (5.75, 7.0) = 750_000 - (250_000 + 150_000) = 350_000 == 349_999 + 1.0 -> NOT blocked!
+        let mut board_eq = board.clone();
+        board_eq.rules.via_drill = Nm(300_000);
+        let eng_eq = GridEngine::new(&board_eq, &cfg).expect("eng_eq");
+        assert_eq!(
+            eng_eq.static_flags[geom.idx(tx, ty, 0)] & STATIC_VIA_BLOCKED,
+            0
+        );
+
+        // 3. SMD via-in-pad exact boundary at (9.5, 9.0):
+        let (sx, sy) = geom.snap_point(Point::mm(9.5, 9.0));
+        assert_eq!(
+            eng.static_flags[geom.idx(sx, sy, 0)] & STATIC_VIA_BLOCKED,
+            0
+        );
+
+        // 4. `reach = half_via_drill + min_hole_to_hole` with min_hole_to_hole == 0 and large via_drill:
+        // If `+` is mutated to `*`, reach becomes 0.0 and bbox_cell_range misses (6.0, 7.0) (dx=1000um,
+        // dbb.max.x=5.25mm, x - dbb.max.x = 750um < half_via_drill = 800um -> sep = -50um < 1.0 -> blocked!).
+        let mut board_zero_h2h = board.clone();
+        board_zero_h2h.rules.min_hole_to_hole = Some(Nm::ZERO);
+        board_zero_h2h.rules.via_drill = Nm::from_um(1600);
+        let eng_z = GridEngine::new(&board_zero_h2h, &cfg).expect("eng_z");
+        let (zx, _) = geom.snap_point(Point::mm(6.0, 7.0));
+        assert_ne!(
+            eng_z.static_flags[geom.idx(zx, ty, 0)] & STATIC_VIA_BLOCKED,
+            0
+        );
     }
 }

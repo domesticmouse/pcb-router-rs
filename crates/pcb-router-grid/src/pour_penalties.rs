@@ -1198,4 +1198,95 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn antipad_web_grid_custom_via_diameter_grid_and_temp_stamps() {
+        let mut b = Board::builder("antipad_custom_via", Rect::from_mm(0.0, 0.0, 16.0, 12.0))
+            .custom_layers(vec![
+                Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+                Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+                Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+            ]);
+        let gnd = b.add_net("GND");
+        let sig_wide = b.add_net("SIG_WIDE");
+        let sig2 = b.add_net("SIG2");
+
+        let mut zone = ZoneOutline::new(
+            gnd,
+            LayerId(1),
+            rect_poly(6.0, 4.0, 12.0, 10.0),
+            Nm::from_um(500),
+        );
+        // 250_001 nm so that for sig_wide (d=1.4mm, r=700um):
+        // thresh = 700_000 + 500_000 + 300_000 + 500_000 + 250_001 = 2_250_001 nm.
+        // Base via (d=0.6mm, r=300um) has thresh_base = 1_850_001 nm.
+        zone.min_thickness = Nm(250_001);
+        b.add_zone_outline(zone);
+        let mut board = b.build();
+        board
+            .nets
+            .iter_mut()
+            .find(|n| n.id == sig_wide)
+            .unwrap()
+            .via_diameter = Some(Nm::from_um(1400));
+
+        let cfg = GridConfig::default(); // pitch=0.25mm, antipad_web_cost=150
+        let geom = GridGeom::try_new(board.outline, board.layers.len(), cfg.pitch).unwrap();
+        let mut grid = AntipadWebGrid::new(geom, &board, &cfg, &[]);
+        assert!(grid.is_active());
+
+        let (vx, vy) = geom.snap_point(Point::mm(8.0, 6.0));
+        // 2.00mm away (inside wide thresh 2.250001mm, outside base thresh 1.850001mm,
+        // and > thresh - 2 * min_term = 1.749999mm so every `+` -> `-` misses it).
+        let (x_in_ring, y_in_ring) = geom.snap_point(Point::mm(10.0, 6.0));
+        // 2.25mm away = 2_250_000 nm => dist + 1.0 == 2_250_001 == thresh (NOT < thresh).
+        let (x_exact, y_exact) = geom.snap_point(Point::mm(10.25, 6.0));
+        // Outside zone (x=5.75mm < 6.0mm), within thresh of (6.5, 6.0).
+        let (x_near_edge, y_near_edge) = geom.snap_point(Point::mm(6.5, 6.0));
+        let (x_out_zone, y_out_zone) = geom.snap_point(Point::mm(5.75, 6.0));
+        let out_xy = (y_out_zone as usize) * (geom.nx as usize) + (x_out_zone as usize);
+
+        // 1. stamp_grid_via with custom via diameter delegates to stamp_seeded_via.
+        grid.stamp_grid_via(geom, &board, vx, vy, 0, 2, sig_wide, 1);
+        assert_eq!(
+            grid.via_penalty(geom, x_in_ring, y_in_ring, 0, 2, sig2, &board),
+            150
+        );
+        assert_eq!(
+            grid.via_penalty(geom, x_exact, y_exact, 0, 2, sig2, &board),
+            0
+        );
+        grid.stamp_grid_via(geom, &board, vx, vy, 0, 2, sig_wide, -1);
+        assert_eq!(
+            grid.via_penalty(geom, x_in_ring, y_in_ring, 0, 2, sig2, &board),
+            0
+        );
+
+        // 2. stamp_temp_via with custom via diameter stamps exact wide threshold & respects zone_owner.
+        grid.stamp_temp_via(geom, &board, vx, vy, 0, 2, &[false; 256], sig_wide);
+        assert_eq!(
+            grid.via_penalty(geom, x_in_ring, y_in_ring, 0, 2, sig2, &board),
+            150
+        );
+        assert_eq!(
+            grid.via_penalty(geom, x_exact, y_exact, 0, 2, sig2, &board),
+            0
+        );
+        grid.stamp_temp_via(
+            geom,
+            &board,
+            x_near_edge,
+            y_near_edge,
+            0,
+            2,
+            &[false; 256],
+            sig_wide,
+        );
+        assert_eq!(grid.planes[0].dyn_count[out_xy], 0);
+        grid.rollback_temp_vias();
+        assert_eq!(
+            grid.via_penalty(geom, x_in_ring, y_in_ring, 0, 2, sig2, &board),
+            0
+        );
+    }
 }
