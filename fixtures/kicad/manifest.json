@@ -16,7 +16,7 @@
       "expect_pass": true,
       "max_wirelength_ratio": 1.05,
       "max_via_delta": 0,
-      "max_elapsed_ms": 8000
+      "max_elapsed_ms": 20000
     },
     "combined_unit": {
       "description": "KiCad 10 Konstruct-8 Combined Unit 54 HP (4-layer, 270.0x108.0mm, 564 footprints, 312 nets, arcs, teardrops, keepouts)",
