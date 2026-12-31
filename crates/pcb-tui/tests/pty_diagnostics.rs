@@ -1,22 +1,15 @@
 //! Tier C headless PTY and non-TTY subprocess tests for `pcb-tui` diagnostics,
 //! `--check-terminal`, `--list-fixtures`, and unsupported-terminal remediation.
 
+mod common;
+
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
+use common::{TIMEOUT, assert_termios_restored};
 use tgk_term::harness::{Harness, Profile};
-
-const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn pcb_tui_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pcb-tui")
-}
-
-fn assert_termios_restored(termios_debug: &str) {
-    assert!(
-        termios_debug.contains("ICANON") && termios_debug.contains("ECHO"),
-        "expected canonical+echo Termios to be restored, got: {termios_debug}"
-    );
 }
 
 fn contains_alt_screen(output: &[u8]) -> bool {

@@ -44,14 +44,17 @@ pub const WHEEL_ZOOM_FACTOR: f64 = 1.12;
 pub const TIMELINE_COARSE_STEP: usize = 10;
 
 /// Fixed dark-CAD chrome colors (independent of terminal light/dark scheme).
-const PANEL_BG_RGB: u32 = 0x1e293b;
-const ACTIVE_PILL_BG_RGB: u32 = 0x334155;
-const MODAL_BG_RGB: u32 = 0x1e293b;
-const MODAL_BORDER_RGB: u32 = 0x475569;
-const PRIMARY_TEXT_RGB: u32 = 0xe2e8f0;
-const MUTED_TEXT_RGB: u32 = 0x94a3b8;
-const ACCENT_TEXT_RGB: u32 = 0x38bdf8;
-const LIVE_DOT_RGB: u32 = 0x4ade80;
+const CANVAS_BACKDROP: Rgba8 = rgb8(CANVAS_BACKDROP_RGB);
+const ERROR_BANNER_BG: Rgba8 = rgb8(ERROR_BANNER_BG_RGB);
+const ERROR_BANNER_TEXT: Rgba8 = rgb8(ERROR_BANNER_TEXT_RGB);
+const PANEL_BG: Rgba8 = rgb8(0x1e293b);
+const ACTIVE_PILL_BG: Rgba8 = rgb8(0x334155);
+const MODAL_BG: Rgba8 = rgb8(0x1e293b);
+const MODAL_BORDER: Rgba8 = rgb8(0x475569);
+const PRIMARY_TEXT: Rgba8 = rgb8(0xe2e8f0);
+const MUTED_TEXT: Rgba8 = rgb8(0x94a3b8);
+const ACCENT_TEXT: Rgba8 = rgb8(0x38bdf8);
+const LIVE_DOT: Rgba8 = rgb8(0x4ade80);
 
 const fn cell_rect(col: u16, row: u16, cols: u16, rows: u16) -> CellRect {
     CellRect::new(CellPos::new(col, row), GridSize::new(cols, rows))
@@ -69,23 +72,15 @@ pub const fn rgb8(rgb: u32) -> Rgba8 {
 
 /// Minimal text-cell painting surface implemented by [`tgk::TextLayer`] and in-memory test grids.
 pub trait TextSurface {
-    /// Grid dimensions in columns and rows.
-    fn size(&self) -> GridSize;
     /// Clear all cells back to transparent.
     fn clear(&mut self);
     /// Write `text` at `(col, row)` clipped to at most `cols` columns, returning columns written.
     fn print_within(&mut self, col: u16, row: u16, cols: u16, text: &str, style: TextStyle) -> u16;
     /// Fill `rect` with `ch` in `style`.
     fn fill(&mut self, rect: CellRect, ch: char, style: TextStyle);
-    /// Clear cells in `rect` back to transparent.
-    fn erase(&mut self, rect: CellRect);
 }
 
 impl TextSurface for TextLayer {
-    fn size(&self) -> GridSize {
-        Self::size(self)
-    }
-
     fn clear(&mut self) {
         Self::clear(self);
     }
@@ -96,10 +91,6 @@ impl TextSurface for TextLayer {
 
     fn fill(&mut self, rect: CellRect, ch: char, style: TextStyle) {
         Self::fill(self, rect, ch, style);
-    }
-
-    fn erase(&mut self, rect: CellRect) {
-        Self::erase(self, rect);
     }
 }
 
@@ -319,7 +310,7 @@ pub enum OverlayKind {
     Vias,
     /// Keepout regions (`K`).
     Keepouts,
-    /// Filled copper pour zones (`C`).
+    /// Filled Copper Zones (`C`).
     Pours,
 }
 
@@ -622,6 +613,9 @@ impl WorkbenchState {
         let candidate_id = candidate.selection_id();
         match self.selection.apply_load_result(&candidate_id, result) {
             Ok(board) => {
+                if self.status.is_active() {
+                    effects.stop_run = true;
+                }
                 self.visibility = LayerVisibility::for_board(&board);
                 self.board = Some(board);
                 self.current_source = Some(candidate);
@@ -781,9 +775,9 @@ impl WorkbenchState {
             return effects;
         }
 
-        // Two-stage Ctrl+C: stop active run first; quit when idle.
+        // Two-stage Ctrl+C: stop a Running run first; quit when idle or pressed again while Stopping.
         if !is_repeat && mods == Modifiers::CTRL && matches!(event.key, Key::Char('c' | 'C')) {
-            if self.status.is_active() {
+            if matches!(self.status, RunStatus::Running) {
                 effects.stop_run = true;
                 effects.mark_chrome();
             } else {
@@ -811,14 +805,7 @@ impl WorkbenchState {
         // Non-repeatable single-press bindings.
         match (event.key, mods) {
             (Key::Escape, Modifiers::NONE) => {
-                if self.error_banner.take().is_some() {
-                    let prev_rect = self.layout.board_rect;
-                    self.recompute_layout();
-                    if self.layout.board_rect != prev_rect {
-                        effects.board_dirty = true;
-                    }
-                    effects.mark_chrome();
-                }
+                self.dismiss_error_banner(&mut effects);
             }
             (Key::Char('q'), Modifiers::NONE) => {
                 effects.quit = true;
@@ -877,15 +864,7 @@ impl WorkbenchState {
                 }
             }
             (Key::Char(' '), Modifiers::NONE) => {
-                if self.mode.is_routed() {
-                    if self.scrub_mode.is_live() {
-                        let cur = self.scrub_mode.effective_frame(self.total_events);
-                        self.scrub_mode = ScrubMode::Pinned(cur);
-                    } else {
-                        self.scrub_mode.follow_live();
-                    }
-                    effects.mark_both();
-                }
+                self.toggle_scrub_live(&mut effects);
             }
             _ => {
                 // Shifted / symbol bindings that may arrive as either Kitty unshifted+SHIFT or
@@ -895,21 +874,8 @@ impl WorkbenchState {
                     effects.mark_chrome();
                 } else if is_shifted_char(event, mods, 'M', 'm') {
                     self.cycle_mode(-1, &mut effects);
-                } else if is_shifted_char(event, mods, 'O', 'o') {
-                    self.visibility.outline = !self.visibility.outline;
-                    effects.mark_both();
-                } else if is_shifted_char(event, mods, 'P', 'p') {
-                    self.visibility.pads = !self.visibility.pads;
-                    effects.mark_both();
-                } else if is_shifted_char(event, mods, 'V', 'v') {
-                    self.visibility.vias = !self.visibility.vias;
-                    effects.mark_both();
-                } else if is_shifted_char(event, mods, 'K', 'k') {
-                    self.visibility.keepouts = !self.visibility.keepouts;
-                    effects.mark_both();
-                } else if is_shifted_char(event, mods, 'C', 'c') {
-                    self.visibility.pours = !self.visibility.pours;
-                    effects.mark_both();
+                } else if let Some(kind) = overlay_key_for_event(event, mods) {
+                    self.toggle_overlay(kind, &mut effects);
                 }
             }
         }
@@ -939,14 +905,10 @@ impl WorkbenchState {
                 effects.board_dirty = true;
             }
             (Key::Char('='), Modifiers::NONE) if bw > 0.0 && bh > 0.0 => {
-                self.camera
-                    .zoom_at_local_px(bw * 0.5, bh * 0.5, KEY_ZOOM_FACTOR);
-                effects.board_dirty = true;
+                self.zoom_center(bw, bh, KEY_ZOOM_FACTOR, &mut effects);
             }
             (Key::Char('-'), Modifiers::NONE) if bw > 0.0 && bh > 0.0 => {
-                self.camera
-                    .zoom_at_local_px(bw * 0.5, bh * 0.5, 1.0 / KEY_ZOOM_FACTOR);
-                effects.board_dirty = true;
+                self.zoom_center(bw, bh, 1.0 / KEY_ZOOM_FACTOR, &mut effects);
             }
             (Key::Left, Modifiers::NONE) if self.mode.is_routed() => {
                 self.scrub_mode.step_back(self.total_events);
@@ -970,9 +932,7 @@ impl WorkbenchState {
             }
             _ => {
                 if is_shifted_char(event, mods, '+', '=') && bw > 0.0 && bh > 0.0 {
-                    self.camera
-                        .zoom_at_local_px(bw * 0.5, bh * 0.5, KEY_ZOOM_FACTOR);
-                    effects.board_dirty = true;
+                    self.zoom_center(bw, bh, KEY_ZOOM_FACTOR, &mut effects);
                 }
             }
         }
@@ -1021,6 +981,9 @@ impl WorkbenchState {
                     self.modal = None;
                     effects.mark_chrome();
                     if let Some(source) = chosen {
+                        if self.status.is_active() {
+                            effects.stop_run = true;
+                        }
                         effects.load_board = Some(source);
                     }
                 }
@@ -1068,6 +1031,9 @@ impl WorkbenchState {
                                 self.modal = None;
                                 effects.mark_chrome();
                                 if let Some(source) = source {
+                                    if self.status.is_active() {
+                                        effects.stop_run = true;
+                                    }
                                     effects.load_board = Some(source);
                                 }
                             }
@@ -1231,8 +1197,8 @@ impl WorkbenchState {
         }
 
         // Paint centered modal last so its hit targets win on overlap.
-        match self.modal.clone() {
-            Some(ModalState::FixturePicker(picker)) => self.paint_fixture_picker(surface, &picker),
+        match &self.modal {
+            Some(ModalState::FixturePicker(_)) => self.paint_fixture_picker(surface),
             Some(ModalState::Help) => self.paint_help_modal(surface),
             None => {}
         }
@@ -1240,9 +1206,7 @@ impl WorkbenchState {
 
     fn paint_too_small(&self, surface: &mut impl TextSurface) {
         let grid = self.layout.grid;
-        let bg = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(CANVAS_BACKDROP_RGB));
+        let bg = TextStyle::new().fg(PRIMARY_TEXT).bg(CANVAS_BACKDROP);
         surface.fill(cell_rect(0, 0, grid.cols, grid.rows), ' ', bg);
         let msg = "Terminal too small (min 40×10)";
         let msg_w = TextLayer::width_of(msg);
@@ -1252,57 +1216,121 @@ impl WorkbenchState {
     }
 
     fn paint_toolbar(&mut self, surface: &mut impl TextSurface, rect: CellRect) {
-        let base = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(PANEL_BG_RGB));
-        let muted = TextStyle::new()
-            .fg(rgb8(MUTED_TEXT_RGB))
-            .bg(rgb8(PANEL_BG_RGB));
-        let pill_active = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(ACTIVE_PILL_BG_RGB))
-            .bold();
-        let pill_idle = TextStyle::new()
-            .fg(rgb8(MUTED_TEXT_RGB))
-            .bg(rgb8(PANEL_BG_RGB));
+        let base = TextStyle::new().fg(PRIMARY_TEXT).bg(PANEL_BG);
+        let muted = TextStyle::new().fg(MUTED_TEXT).bg(PANEL_BG);
+        let pill_active = TextStyle::new().fg(PRIMARY_TEXT).bg(ACTIVE_PILL_BG).bold();
+        let pill_idle = TextStyle::new().fg(MUTED_TEXT).bg(PANEL_BG);
 
         surface.fill(rect, ' ', base);
 
         let cols = rect.cols;
         let row = rect.row;
 
-        // Progressive elision thresholds as width narrows toward 40 cols:
-        // drop [?] -> events -> elapsed -> phase -> Fit
-        let show_help = cols >= 96;
-        let show_events = cols >= 88;
-        let show_elapsed = cols >= 76;
-        let show_phase = cols >= 64;
-        let show_fit = cols >= 54;
+        let run_label = if self.status.is_active() {
+            "[Stop]"
+        } else {
+            "[Run]"
+        };
+        let active_mode_label = match self.mode {
+            EngineMode::KiCadReference => " Ref ",
+            EngineMode::GridRouter => " Grid ",
+            EngineMode::ShapeRouter => " Shape ",
+        };
 
-        // Build right-side status cluster first so we know how much space remains for left side.
-        let status_dot_style = TextStyle::new()
-            .fg(rgb8(status_color_rgb(&self.status)))
-            .bg(rgb8(PANEL_BG_RGB));
-        let mut right_parts: Vec<String> = vec![self.status.label().to_string()];
-        if show_phase && let Some(phase) = self.current_phase {
-            right_parts.push(format_phase(phase).to_string());
+        // Progressive elision strictly in spec order until everything fits cleanly without
+        // clipping: drop [?] -> events -> elapsed -> phase -> Fit -> inactive mode pills.
+        let mut show_help = true;
+        let mut show_events = self.mode.is_routed();
+        let mut show_elapsed = self.mode.is_routed();
+        let mut show_phase = self.current_phase.is_some();
+        let mut show_fit = true;
+        let mut show_all_modes = true;
+
+        let min_title_w: u16 = 6;
+        let build_right_text = |s_phase: bool, s_elapsed: bool, s_events: bool| -> String {
+            let mut parts: Vec<String> = vec![self.status.label().to_string()];
+            if s_phase && let Some(phase) = self.current_phase {
+                parts.push(format_phase(phase).to_string());
+            }
+            if s_elapsed {
+                parts.push(format_elapsed(self.elapsed));
+            }
+            if s_events {
+                parts.push(format!("{} ev", self.total_events));
+            }
+            parts.join(" · ")
+        };
+
+        let compute_needed = |s_help: bool,
+                              s_events: bool,
+                              s_elapsed: bool,
+                              s_phase: bool,
+                              s_fit: bool,
+                              s_all_modes: bool|
+         -> (String, u16, u16) {
+            let status_text = build_right_text(s_phase, s_elapsed, s_events);
+            let help_w = if s_help { 4 } else { 0 }; // " [?]"
+            let right_w = 3u16 // " ● "
+                .saturating_add(TextLayer::width_of(&status_text))
+                .saturating_add(help_w)
+                .saturating_add(1);
+            let modes_w = if s_all_modes {
+                5 + 6 + 7 // " Ref " " Grid " " Shape "
+            } else {
+                TextLayer::width_of(active_mode_label)
+            };
+            let left_controls_w = 1 // space after title
+                + modes_w
+                + 1
+                + TextLayer::width_of(run_label)
+                + if s_fit { 6 } else { 0 }; // " [Fit]"
+            (status_text, left_controls_w, right_w)
+        };
+
+        let (mut status_text, mut fixed_controls_w, mut right_w) = compute_needed(
+            show_help,
+            show_events,
+            show_elapsed,
+            show_phase,
+            show_fit,
+            show_all_modes,
+        );
+
+        let fits = |left_ctrl: u16, rw: u16| -> bool {
+            1u16.saturating_add(min_title_w)
+                .saturating_add(left_ctrl)
+                .saturating_add(1)
+                .saturating_add(rw)
+                <= cols
+        };
+
+        for step in 0..6 {
+            if fits(fixed_controls_w, right_w) {
+                break;
+            }
+            match step {
+                0 => show_help = false,
+                1 => show_events = false,
+                2 => show_elapsed = false,
+                3 => show_phase = false,
+                4 => show_fit = false,
+                _ => show_all_modes = false,
+            }
+            (status_text, fixed_controls_w, right_w) = compute_needed(
+                show_help,
+                show_events,
+                show_elapsed,
+                show_phase,
+                show_fit,
+                show_all_modes,
+            );
         }
-        if show_elapsed && self.mode.is_routed() {
-            right_parts.push(format_elapsed(self.elapsed));
-        }
-        if show_events && self.mode.is_routed() {
-            right_parts.push(format!("{} ev", self.total_events));
-        }
-        let status_text = right_parts.join(" · ");
-        let help_label = if show_help { " [?]" } else { "" };
-        // " ● " (3 cols) + status_text + help_label + 1 trailing space
-        let right_w = 3u16
-            .saturating_add(TextLayer::width_of(&status_text))
-            .saturating_add(TextLayer::width_of(help_label))
-            .saturating_add(1);
-        let right_start = cols.saturating_sub(right_w);
 
         // Paint right cluster.
+        let status_dot_style = TextStyle::new()
+            .fg(rgb8(status_color_rgb(&self.status)))
+            .bg(PANEL_BG);
+        let right_start = cols.saturating_sub(right_w);
         let mut rx = right_start;
         rx = rx.saturating_add(surface.print_within(
             rx,
@@ -1335,45 +1363,22 @@ impl WorkbenchState {
         // Paint left cluster within [0, right_start).
         let left_limit = right_start.saturating_sub(1);
         let mut x: u16 = 1;
-
-        // Mode pills + Run/Stop + Fit widths to budget board title cleanly.
-        let show_all_modes = cols >= 54;
-        let run_label = if self.status.is_active() {
-            "[Stop]"
-        } else {
-            "[Run]"
-        };
-        let active_mode_label = match self.mode {
-            EngineMode::KiCadReference => " Ref ",
-            EngineMode::GridRouter => " Grid ",
-            EngineMode::ShapeRouter => " Shape ",
-        };
-        let modes_w: u16 = if show_all_modes {
-            5 + 6 + 7 // " Ref " " Grid " " Shape "
-        } else {
-            TextLayer::width_of(active_mode_label)
-        };
-        let fixed_controls_w: u16 = 1 // space
-            + modes_w
-            + 1 + TextLayer::width_of(run_label)
-            + if show_fit { 6 } else { 0 };
-        let title_budget = left_limit.saturating_sub(x + fixed_controls_w).max(6);
+        let title_budget = left_limit
+            .saturating_sub(x + fixed_controls_w)
+            .max(min_title_w);
         let title = TextLayer::truncate(&self.board_title(), title_budget);
         let title_w = surface.print_within(
             x,
             row,
             left_limit.saturating_sub(x),
             &title,
-            TextStyle::new()
-                .fg(rgb8(ACCENT_TEXT_RGB))
-                .bg(rgb8(PANEL_BG_RGB))
-                .bold(),
+            TextStyle::new().fg(ACCENT_TEXT).bg(PANEL_BG).bold(),
         );
         self.hit_map
             .push(cell_rect(x, row, title_w, 1), HitTarget::OpenPicker);
         x = x.saturating_add(title_w).saturating_add(1);
 
-        // Mode pills: all 3 ("Ref", "Grid", "Shape") when >= 54 cols, or active mode pill on narrow viewports.
+        // Mode pills: all 3 ("Ref", "Grid", "Shape") when room permits, or active mode pill on narrow viewports.
         if show_all_modes {
             for (mode, label) in [
                 (EngineMode::KiCadReference, " Ref "),
@@ -1423,7 +1428,7 @@ impl WorkbenchState {
             x = x.saturating_add(w);
         }
 
-        // Fit button (elided first among left controls)
+        // Fit button (elided after phase)
         if show_fit {
             x = x.saturating_add(1);
             if x < left_limit {
@@ -1437,8 +1442,8 @@ impl WorkbenchState {
 
     fn paint_error_banner(&mut self, surface: &mut impl TextSurface, rect: CellRect) {
         let style = TextStyle::new()
-            .fg(rgb8(ERROR_BANNER_TEXT_RGB))
-            .bg(rgb8(ERROR_BANNER_BG_RGB))
+            .fg(ERROR_BANNER_TEXT)
+            .bg(ERROR_BANNER_BG)
             .bold();
         surface.fill(rect, ' ', style);
         let dismiss = " [Esc]";
@@ -1453,16 +1458,9 @@ impl WorkbenchState {
     }
 
     fn paint_sidebar(&mut self, surface: &mut impl TextSurface, rect: CellRect) {
-        let bg = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(PANEL_BG_RGB));
-        let header = TextStyle::new()
-            .fg(rgb8(MUTED_TEXT_RGB))
-            .bg(rgb8(PANEL_BG_RGB))
-            .bold();
-        let muted = TextStyle::new()
-            .fg(rgb8(MUTED_TEXT_RGB))
-            .bg(rgb8(PANEL_BG_RGB));
+        let bg = TextStyle::new().fg(PRIMARY_TEXT).bg(PANEL_BG);
+        let header = TextStyle::new().fg(MUTED_TEXT).bg(PANEL_BG).bold();
+        let muted = TextStyle::new().fg(MUTED_TEXT).bg(PANEL_BG);
 
         surface.fill(rect, ' ', bg);
 
@@ -1510,9 +1508,7 @@ impl WorkbenchState {
                 .take(visible_layer_slots)
             {
                 let visible = self.visibility.is_layer_visible(*layer_id);
-                let swatch_style = TextStyle::new()
-                    .fg(rgb8(*swatch_rgb))
-                    .bg(rgb8(PANEL_BG_RGB));
+                let swatch_style = TextStyle::new().fg(rgb8(*swatch_rgb)).bg(PANEL_BG);
                 let row_style = if visible { bg } else { muted };
                 let check = if visible { "[x]" } else { "[ ]" };
                 let hint = if offset < 9 {
@@ -1604,15 +1600,9 @@ impl WorkbenchState {
     }
 
     fn paint_timeline(&mut self, surface: &mut impl TextSurface, rect: CellRect) {
-        let bg = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(PANEL_BG_RGB));
-        let muted = TextStyle::new()
-            .fg(rgb8(MUTED_TEXT_RGB))
-            .bg(rgb8(PANEL_BG_RGB));
-        let pill = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(ACTIVE_PILL_BG_RGB));
+        let bg = TextStyle::new().fg(PRIMARY_TEXT).bg(PANEL_BG);
+        let muted = TextStyle::new().fg(MUTED_TEXT).bg(PANEL_BG);
+        let pill = TextStyle::new().fg(PRIMARY_TEXT).bg(ACTIVE_PILL_BG);
 
         surface.fill(rect, ' ', bg);
 
@@ -1643,10 +1633,7 @@ impl WorkbenchState {
             "[Live]"
         };
         let live_style = if self.scrub_mode.is_live() {
-            TextStyle::new()
-                .fg(rgb8(LIVE_DOT_RGB))
-                .bg(rgb8(ACTIVE_PILL_BG_RGB))
-                .bold()
+            TextStyle::new().fg(LIVE_DOT).bg(ACTIVE_PILL_BG).bold()
         } else {
             pill
         };
@@ -1705,9 +1692,7 @@ impl WorkbenchState {
                 row,
                 track_w,
                 &bar,
-                TextStyle::new()
-                    .fg(rgb8(ACCENT_TEXT_RGB))
-                    .bg(rgb8(PANEL_BG_RGB)),
+                TextStyle::new().fg(ACCENT_TEXT).bg(PANEL_BG),
             );
             self.hit_map.push(track_rect, HitTarget::TimelineScrubTrack);
         }
@@ -1731,7 +1716,14 @@ impl WorkbenchState {
         }
     }
 
-    fn paint_fixture_picker(&mut self, surface: &mut impl TextSurface, picker: &PickerState) {
+    fn paint_fixture_picker(&mut self, surface: &mut impl TextSurface) {
+        let Some(ModalState::FixturePicker(picker)) = &self.modal else {
+            return;
+        };
+        let query = picker.query.clone();
+        let selected_raw = picker.selected;
+        let scroll_raw = picker.scroll;
+
         let grid = self.layout.grid;
         let modal_w = (grid.cols.saturating_sub(4)).clamp(34, 64).min(grid.cols);
         let modal_h = (grid.rows.saturating_sub(2)).clamp(8, 18).min(grid.rows);
@@ -1739,19 +1731,10 @@ impl WorkbenchState {
         let row = grid.rows.saturating_sub(modal_h) / 2;
         let modal_rect = cell_rect(col, row, modal_w, modal_h);
 
-        let bg = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(MODAL_BG_RGB));
-        let border = TextStyle::new()
-            .fg(rgb8(MODAL_BORDER_RGB))
-            .bg(rgb8(MODAL_BG_RGB));
-        let muted = TextStyle::new()
-            .fg(rgb8(MUTED_TEXT_RGB))
-            .bg(rgb8(MODAL_BG_RGB));
-        let selected_style = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(ACTIVE_PILL_BG_RGB))
-            .bold();
+        let bg = TextStyle::new().fg(PRIMARY_TEXT).bg(MODAL_BG);
+        let border = TextStyle::new().fg(MODAL_BORDER).bg(MODAL_BG);
+        let muted = TextStyle::new().fg(MUTED_TEXT).bg(MODAL_BG);
+        let selected_style = TextStyle::new().fg(PRIMARY_TEXT).bg(ACTIVE_PILL_BG).bold();
 
         paint_modal_box(surface, modal_rect, " Open Board / Fixture ", bg, border);
         self.hit_map.push(modal_rect, HitTarget::ModalBody);
@@ -1761,19 +1744,17 @@ impl WorkbenchState {
 
         // Search input row
         let search_row = row + 1;
-        let search_line = format!("> {}_", picker.query);
+        let search_line = format!("> {query}_");
         let search_trunc = TextLayer::truncate(&search_line, inner_w);
         surface.print_within(
             inner_col,
             search_row,
             inner_w,
             &search_trunc,
-            TextStyle::new()
-                .fg(rgb8(ACCENT_TEXT_RGB))
-                .bg(rgb8(MODAL_BG_RGB)),
+            TextStyle::new().fg(ACCENT_TEXT).bg(MODAL_BG),
         );
 
-        let entries = self.filtered_picker_entries(&picker.query);
+        let entries = self.filtered_picker_entries(&query);
         let list_top = row + 3;
         let footer_row = row + modal_h.saturating_sub(2);
         let list_slots = usize::from(footer_row.saturating_sub(list_top));
@@ -1783,14 +1764,18 @@ impl WorkbenchState {
                 surface.print_within(inner_col, list_top, inner_w, "No matching boards", muted);
             }
         } else if list_slots > 0 {
-            let selected = picker.selected.min(entries.len() - 1);
-            let scroll = if selected < picker.scroll {
+            let selected = selected_raw.min(entries.len() - 1);
+            let scroll = if selected < scroll_raw {
                 selected
-            } else if selected >= picker.scroll + list_slots {
+            } else if selected >= scroll_raw + list_slots {
                 selected + 1 - list_slots
             } else {
-                picker.scroll
+                scroll_raw
             };
+            if let Some(ModalState::FixturePicker(picker)) = &mut self.modal {
+                picker.selected = selected;
+                picker.scroll = scroll;
+            }
 
             for (i, entry) in entries.iter().enumerate().skip(scroll).take(list_slots) {
                 let r = list_top + (i - scroll) as u16;
@@ -1827,19 +1812,10 @@ impl WorkbenchState {
         let row = grid.rows.saturating_sub(modal_h) / 2;
         let modal_rect = cell_rect(col, row, modal_w, modal_h);
 
-        let bg = TextStyle::new()
-            .fg(rgb8(PRIMARY_TEXT_RGB))
-            .bg(rgb8(MODAL_BG_RGB));
-        let border = TextStyle::new()
-            .fg(rgb8(MODAL_BORDER_RGB))
-            .bg(rgb8(MODAL_BG_RGB));
-        let heading = TextStyle::new()
-            .fg(rgb8(ACCENT_TEXT_RGB))
-            .bg(rgb8(MODAL_BG_RGB))
-            .bold();
-        let muted = TextStyle::new()
-            .fg(rgb8(MUTED_TEXT_RGB))
-            .bg(rgb8(MODAL_BG_RGB));
+        let bg = TextStyle::new().fg(PRIMARY_TEXT).bg(MODAL_BG);
+        let border = TextStyle::new().fg(MODAL_BORDER).bg(MODAL_BG);
+        let heading = TextStyle::new().fg(ACCENT_TEXT).bg(MODAL_BG).bold();
+        let muted = TextStyle::new().fg(MUTED_TEXT).bg(MODAL_BG);
 
         paint_modal_box(surface, modal_rect, " Keyboard & Mouse Help ", bg, border);
         self.hit_map.push(modal_rect, HitTarget::ModalBody);
@@ -2028,28 +2004,14 @@ impl WorkbenchState {
                 effects.mark_chrome();
             }
             HitTarget::DismissError => {
-                if self.error_banner.take().is_some() {
-                    let prev_rect = self.layout.board_rect;
-                    self.recompute_layout();
-                    if self.layout.board_rect != prev_rect {
-                        effects.board_dirty = true;
-                    }
-                    effects.mark_chrome();
-                }
+                self.dismiss_error_banner(effects);
             }
             HitTarget::ToggleLayer(layer_id) => {
                 self.visibility.toggle_layer(layer_id);
                 effects.mark_both();
             }
             HitTarget::ToggleOverlay(kind) => {
-                match kind {
-                    OverlayKind::Outline => self.visibility.outline = !self.visibility.outline,
-                    OverlayKind::Pads => self.visibility.pads = !self.visibility.pads,
-                    OverlayKind::Vias => self.visibility.vias = !self.visibility.vias,
-                    OverlayKind::Keepouts => self.visibility.keepouts = !self.visibility.keepouts,
-                    OverlayKind::Pours => self.visibility.pours = !self.visibility.pours,
-                }
-                effects.mark_both();
+                self.toggle_overlay(kind, effects);
             }
             HitTarget::TimelineStepBack => {
                 if self.mode.is_routed() {
@@ -2070,15 +2032,7 @@ impl WorkbenchState {
                 }
             }
             HitTarget::TimelineToggleLive => {
-                if self.mode.is_routed() {
-                    if self.scrub_mode.is_live() {
-                        let cur = self.scrub_mode.effective_frame(self.total_events);
-                        self.scrub_mode = ScrubMode::Pinned(cur);
-                    } else {
-                        self.scrub_mode.follow_live();
-                    }
-                    effects.mark_both();
-                }
+                self.toggle_scrub_live(effects);
             }
             HitTarget::PickerItem(_) | HitTarget::ModalBody => {}
         }
@@ -2118,6 +2072,45 @@ impl WorkbenchState {
             }
         };
         self.set_pointer_shape(next, effects);
+    }
+
+    fn dismiss_error_banner(&mut self, effects: &mut WorkbenchEffects) {
+        if self.error_banner.take().is_some() {
+            let prev_rect = self.layout.board_rect;
+            self.recompute_layout();
+            if self.layout.board_rect != prev_rect {
+                effects.board_dirty = true;
+            }
+            effects.mark_chrome();
+        }
+    }
+
+    fn toggle_scrub_live(&mut self, effects: &mut WorkbenchEffects) {
+        if self.mode.is_routed() {
+            if self.scrub_mode.is_live() {
+                let cur = self.scrub_mode.effective_frame(self.total_events);
+                self.scrub_mode = ScrubMode::Pinned(cur);
+            } else {
+                self.scrub_mode.follow_live();
+            }
+            effects.mark_both();
+        }
+    }
+
+    fn toggle_overlay(&mut self, kind: OverlayKind, effects: &mut WorkbenchEffects) {
+        match kind {
+            OverlayKind::Outline => self.visibility.outline = !self.visibility.outline,
+            OverlayKind::Pads => self.visibility.pads = !self.visibility.pads,
+            OverlayKind::Vias => self.visibility.vias = !self.visibility.vias,
+            OverlayKind::Keepouts => self.visibility.keepouts = !self.visibility.keepouts,
+            OverlayKind::Pours => self.visibility.pours = !self.visibility.pours,
+        }
+        effects.mark_both();
+    }
+
+    fn zoom_center(&mut self, bw: f64, bh: f64, factor: f64, effects: &mut WorkbenchEffects) {
+        self.camera.zoom_at_local_px(bw * 0.5, bh * 0.5, factor);
+        effects.board_dirty = true;
     }
 
     fn set_pointer_shape(&mut self, next: PointerShape, effects: &mut WorkbenchEffects) {
@@ -2162,6 +2155,22 @@ fn paint_modal_box(
         &title_trunc,
         bg.bold(),
     );
+}
+
+fn overlay_key_for_event(event: &KeyEvent, mods: Modifiers) -> Option<OverlayKind> {
+    if is_shifted_char(event, mods, 'O', 'o') {
+        Some(OverlayKind::Outline)
+    } else if is_shifted_char(event, mods, 'P', 'p') {
+        Some(OverlayKind::Pads)
+    } else if is_shifted_char(event, mods, 'V', 'v') {
+        Some(OverlayKind::Vias)
+    } else if is_shifted_char(event, mods, 'K', 'k') {
+        Some(OverlayKind::Keepouts)
+    } else if is_shifted_char(event, mods, 'C', 'c') {
+        Some(OverlayKind::Pours)
+    } else {
+        None
+    }
 }
 
 fn is_shifted_char(event: &KeyEvent, mods: Modifiers, shifted: char, unshifted: char) -> bool {
@@ -2248,10 +2257,6 @@ mod tests {
     }
 
     impl TextSurface for MockTextSurface {
-        fn size(&self) -> GridSize {
-            self.size
-        }
-
         fn clear(&mut self) {
             self.cells.fill(' ');
         }
@@ -2288,10 +2293,6 @@ mod tests {
                     self.cells[idx] = ch;
                 }
             }
-        }
-
-        fn erase(&mut self, rect: CellRect) {
-            self.fill(rect, ' ', TextStyle::new());
         }
     }
 
@@ -2408,6 +2409,17 @@ mod tests {
         assert!(row_wide.contains("1.5s"), "wide: {row_wide}");
         assert!(row_wide.contains("42 ev"), "wide: {row_wide}");
         assert!(row_wide.contains("[?]"), "wide: {row_wide}");
+
+        // Medium (64 cols): drops phase before [Fit] so [Fit] is never clipped while phase shows.
+        state.handle_resize(GridSize::new(64, 24), CellSize::new(10, 20));
+        let mut med = MockTextSurface::new(64, 24);
+        state.paint_chrome(&mut med);
+        let row_med = med.row_text(0);
+        assert!(row_med.contains("[Fit]"), "med (64 cols): {row_med}");
+        assert!(
+            !row_med.contains("Signal Routing"),
+            "med (64 cols): {row_med}"
+        );
 
         // Narrow (42 cols): drops [?], events, elapsed, phase, [Fit], keeps board + mode + Stop + status.
         state.handle_resize(GridSize::new(42, 24), CellSize::new(10, 20));
@@ -2545,11 +2557,15 @@ mod tests {
                 && !state.visibility.pours
         );
 
-        // Two-stage Ctrl+C: stops when active, quits when idle.
+        // Two-stage Ctrl+C: stops when Running; quits when Stopping or Idle.
         state.status = RunStatus::Running;
         let stop_eff = state.handle_key(&KeyEvent::press(Key::Char('c'), Modifiers::CTRL));
         assert!(stop_eff.stop_run);
         assert!(!stop_eff.quit);
+
+        state.status = RunStatus::Stopping;
+        let second_ctrl_c = state.handle_key(&KeyEvent::press(Key::Char('c'), Modifiers::CTRL));
+        assert!(second_ctrl_c.quit);
 
         state.status = RunStatus::Idle;
         let quit_eff = state.handle_key(&KeyEvent::press(Key::Char('c'), Modifiers::CTRL));

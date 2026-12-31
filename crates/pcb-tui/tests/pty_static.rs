@@ -2,22 +2,14 @@
 //!
 //! Each `#[test]` invokes `tgk_term::harness::Harness` at most once (libtest re-exec constraint).
 
-use std::time::Duration;
+mod common;
 
+use common::{TIMEOUT, assert_termios_restored};
 use pcb_tui::app::{default_app_options, run_cli_with_options};
 use pcb_tui::cli::Cli;
 use tgk::Transport;
 use tgk_protocol::model::{Geometry, Model, Rule};
 use tgk_term::harness::{Harness, Profile};
-
-const TIMEOUT: Duration = Duration::from_secs(15);
-
-fn assert_termios_restored(termios_debug: &str) {
-    assert!(
-        termios_debug.contains("ICANON") && termios_debug.contains("ECHO"),
-        "expected canonical+echo Termios to be restored, got: {termios_debug}"
-    );
-}
 
 fn assert_no_protocol_violations(output: &[u8], cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
     let mut model = Model::new(Geometry {
@@ -92,6 +84,11 @@ fn ghostty_static_render_zero_violations_and_clean_quit() {
     assert!(
         outcome.output.windows(3).any(|w| w == b"\x1b_G"),
         "expected Kitty TGP graphics upload sequences"
+    );
+    let output_text = String::from_utf8_lossy(&outcome.output);
+    assert!(
+        output_text.contains("COPPER LAYERS") && output_text.contains("OVERLAYS"),
+        "expected opaque sidebar chrome outside board_rect"
     );
     assert_no_protocol_violations(&outcome.output, 120, 30, cell.width_px, cell.height_px);
 }
