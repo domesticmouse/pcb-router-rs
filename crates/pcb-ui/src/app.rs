@@ -18,15 +18,16 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px, rgb,
 };
 use pcb_core::{Board, LayerId, RoutePhase};
-use pcb_harness::FixtureSummary;
 use pcb_trace::{TimelineStore, format_phase};
-
-use crate::canvas::{BoardCanvas, parse_hex_rgb};
-use crate::platform::{self, RunController, RunHandle};
-use crate::state::{
-    EngineMode, FixtureSelection, KeyShortcut, LayerVisibility, RunStatus, ScrubMode,
-    resolve_key_shortcut,
+use pcb_workbench::palette::{
+    ERROR_BANNER_BG_RGB, ERROR_BANNER_BORDER_RGB, ERROR_BANNER_TEXT_RGB, parse_hex_rgb,
+    status_color_rgb,
 };
+use pcb_workbench::state::{EngineMode, FixtureSelection, LayerVisibility, RunStatus, ScrubMode};
+
+use crate::canvas::BoardCanvas;
+use crate::platform::{self, FixtureSummary, RunController, RunHandle};
+use crate::state::{KeyShortcut, resolve_key_shortcut};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const ELAPSED_UPDATE_STEP_MS: u64 = 250; // 4 Hz elapsed display cadence during silent passes
@@ -576,14 +577,7 @@ impl PcbViewerApp {
             .as_ref()
             .map(|r| format!("{:.1}s", r.elapsed().as_secs_f64()));
 
-        let status_color = match &status {
-            RunStatus::Running => rgb(0x38bdf8),
-            RunStatus::Stopping => rgb(0xfbbf24),
-            RunStatus::Finished => rgb(0x4ade80),
-            RunStatus::Cancelled => rgb(0x94a3b8),
-            RunStatus::Error(_) => rgb(0xf87171),
-            RunStatus::Idle => rgb(0x94a3b8),
-        };
+        let status_color = rgb(status_color_rgb(&status));
 
         let mut badge_parts = vec![status.label().to_string()];
         if self.mode.is_routed() {
@@ -940,11 +934,11 @@ impl PcbViewerApp {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .bg(rgb(0x450a0a))
+                .bg(rgb(ERROR_BANNER_BG_RGB))
                 .border_b_1()
-                .border_color(rgb(0x991b1b))
+                .border_color(rgb(ERROR_BANNER_BORDER_RGB))
                 .text_xs()
-                .text_color(rgb(0xfecaca))
+                .text_color(rgb(ERROR_BANNER_TEXT_RGB))
                 .child(msg)
                 .child(dismiss_btn)
                 .into_any_element(),

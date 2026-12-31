@@ -6,7 +6,7 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 
 ## Subdirectories & System Boundaries
 
-- `crates`: [./crates/README.md](./crates/README.md) - All 11 workspace crates (plus the excluded `pcb-ui` macOS desktop viewer and `pcb-wasm` WebAssembly bridge) implementing the domain model, routing timeline, DRC verifier, KiCad I/O, SVG renderer, copper-pour pipeline, grid and shape-based routers, test harness, benchmark site generator, and Criterion microbenchmarks:
+- `crates`: [./crates/README.md](./crates/README.md) - All 12 workspace crates (plus the excluded `pcb-ui` macOS desktop viewer, `pcb-tui` terminal workbench, and `pcb-wasm` WebAssembly bridge) implementing the domain model, routing timeline, DRC verifier, KiCad I/O, SVG renderer, copper-pour pipeline, grid and shape-based routers, shared workbench state, test harness, benchmark site generator, and Criterion microbenchmarks:
   - `crates/pcb-core`: [./crates/pcb-core/README.md](./crates/pcb-core/README.md) - Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), BVH spatial indices, distance/margin kernels, `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, opt-in `RouteObserver`/`RouteEvent`/`RoutePhase` observation seam, seeding helpers, and pluggable `Router` / `SeededRouter` traits (`Send + Sync`).
   - `crates/pcb-trace`: [./crates/pcb-trace/README.md](./crates/pcb-trace/README.md) - `std`-only in-memory indexed routing timeline (`TimelineStore`), owned `FrameSnapshot` random-access seeking, per-zone pour deduplication, and `RecordingObserver`.
   - `crates/pcb-drc`: [./crates/pcb-drc/README.md](./crates/pcb-drc/README.md) - Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), dead-copper & stitching-via classification, ratsnest generation, and routing metrics.
@@ -18,7 +18,9 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
   - `crates/pcb-harness`: [./crates/pcb-harness/README.md](./crates/pcb-harness/README.md) - Reusable TDD scenario ladder (9 core + 6 pour scenarios), `.kicad_pcb` fixture loader & reference-comparison runner (`fixtures/kicad/`), DRC assertion helpers, and SVG + HTML gallery emitter.
   - `crates/pcb-bench`: [./crates/pcb-bench/README.md](./crates/pcb-bench/README.md) - Static evidence site generator CLI producing a side-by-side comparison dashboard (`index.html`), `metrics.json`, `.nojekyll`, canonical scenario galleries, and KiCad fixture comparisons against existing routed copper for GitHub Pages.
   - `crates/pcb-microbench`: [./crates/pcb-microbench/README.md](./crates/pcb-microbench/README.md) - Isolated Tier 3 Criterion microbenchmarks for DRC, grid routing, shape routing/kernels, copper pours, and spatial queries.
+  - `crates/pcb-workbench`: [./crates/pcb-workbench/README.md](./crates/pcb-workbench/README.md) - Zero-external-dependency shared workbench state (`EngineMode`, `ScrubMode`, `LayerVisibility`, `RunStatus`, `FixtureSelection`), pure-math 2D `Camera`, dark-theme `palette`, local `.kicad_pcb` loader, and persistent `RunController` worker shared by `pcb-ui` and `pcb-tui`.
   - `crates/pcb-ui` (excluded from workspace): [./crates/pcb-ui/README.md](./crates/pcb-ui/README.md) - Interactive GPUI-Kit desktop PCB viewer and live scrubbable routing timeline (`macos-latest` CI via [`.github/workflows/ui.yml`](.github/workflows/ui.yml)).
+  - `crates/pcb-tui` (excluded from workspace): [./crates/pcb-tui/README.md](./crates/pcb-tui/README.md) - Interactive full-screen terminal PCB viewer and live scrubbable routing workbench powered by `tgk` + pure-Rust CPU `vello_cpu` (`ubuntu-latest` + `macos-latest` CI via [`.github/workflows/tui.yml`](.github/workflows/tui.yml)).
   - `crates/pcb-wasm` (excluded from workspace): [./crates/pcb-wasm/README.md](./crates/pcb-wasm/README.md) - WebAssembly (`wasm-bindgen`) Web Worker bridge providing KiCad board parsing, `earcutr` polygon triangulation, `serde`-free WebGL2 SDF/mesh binary encoding, and throttled live routing sessions for `web/` (`ubuntu-latest` CI via [`.github/workflows/web.yml`](.github/workflows/web.yml)).
 - `web`: [./web/](./web/) - Self-contained Svelte 5 + TypeScript + Vite 8 + WebGL2 interactive browser PCB viewer (see [ADR-0016](docs/adr/0016-web-frontend-stack-and-js-dependency-policy.md)), built by [`.github/actions/build-web/action.yml`](.github/actions/build-web/action.yml) and published alongside the evidence site at `./viewer/` on GitHub Pages.
 
@@ -56,6 +58,7 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 cargo test --workspace -- --nocapture
 cargo run --release -p pcb-bench -- --out target/pcb-pages
 cargo run --release --manifest-path crates/pcb-ui/Cargo.toml
+cargo run --release --manifest-path crates/pcb-tui/Cargo.toml
 pnpm --dir web install --frozen-lockfile && pnpm --dir web run dev
 ```
 
@@ -86,6 +89,29 @@ PCB_FIXTURES_DIR=/path/to/fixtures cargo run --release --manifest-path crates/pc
   - `Left` / `Right` — Step backward / forward one timeline event
   - `1`–`9` — Toggle copper layers 1–9
   - `Cmd+Q` — Cancel any active run and quit cleanly
+
+### Interactive Terminal Workbench (`pcb-tui`)
+
+`crates/pcb-tui` is an excluded crate built with `tgk` and pure-Rust CPU `vello_cpu` rendering (zero GPU/Mesa/Vulkan prerequisites) providing a full-screen interactive PCB viewer and live scrubbable routing workbench on macOS and Linux terminals supporting the Kitty Terminal Graphics Protocol (Kitty, Ghostty, iTerm2, SSH, and `tmux` with `allow-passthrough on`).
+
+Run directly from source or install onto `$PATH`:
+
+```bash
+# Default repo fixture (sample_breakout)
+cargo run --release --manifest-path crates/pcb-tui/Cargo.toml
+
+# Open any local .kicad_pcb (auto-loads sibling .kicad_pro)
+cargo run --release --manifest-path crates/pcb-tui/Cargo.toml -- path/to/board.kicad_pcb
+
+# Check Kitty TGP / tmux passthrough readiness (exit 0 if ready, 3 otherwise)
+cargo run --release --manifest-path crates/pcb-tui/Cargo.toml -- --check-terminal
+
+# Optional local install
+cargo install --locked --path crates/pcb-tui
+pcb-tui --fixtures-dir /path/to/fixtures   # or set PCB_FIXTURES_DIR
+```
+
+- **Keymap:** `h`/`j`/`k`/`l` pan, `+`/`=`/`-` zoom, `f`/`0` Fit, `1`–`9` copper layers, `O`/`P`/`V`/`K`/`C` overlays, `b` sidebar, `z` zen mode, `o` Fixture Picker, `m`/`M` cycle engine mode, `r`/`x` Run/Stop, `Left`/`Right` (`±1`) and `[`/`]` (`±10`) scrub, `Home`/`End` first/live, `Space` Live/Pinned, `?` Help, `Esc` dismiss, `Ctrl+C` two-stage stop-then-quit, `q`/`Ctrl+Q` quit. See [`crates/pcb-tui/README.md`](./crates/pcb-tui/README.md) for full details.
 
 ### Interactive Web Viewer (`crates/pcb-wasm`, `web/`, & `./viewer/`)
 

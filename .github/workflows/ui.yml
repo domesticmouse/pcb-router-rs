@@ -5,6 +5,7 @@ on:
     branches: ["main"]
     paths:
       - "crates/pcb-ui/**"
+      - "crates/pcb-workbench/**"
       - "crates/pcb-core/**"
       - "crates/pcb-trace/**"
       - "crates/pcb-pour/**"
@@ -54,7 +55,7 @@ jobs:
           run=false
           while IFS= read -r -d '' f; do
             case "$f" in
-              crates/pcb-ui/*|crates/pcb-core/*|crates/pcb-trace/*|crates/pcb-pour/*|crates/pcb-router-*/*|crates/pcb-io/*|crates/pcb-svg/*|crates/pcb-drc/*|crates/pcb-harness/*|Cargo.toml|Cargo.lock|.github/workflows/ui.yml)
+              crates/pcb-ui/*|crates/pcb-workbench/*|crates/pcb-core/*|crates/pcb-trace/*|crates/pcb-pour/*|crates/pcb-router-*/*|crates/pcb-io/*|crates/pcb-svg/*|crates/pcb-drc/*|crates/pcb-harness/*|Cargo.toml|Cargo.lock|.github/workflows/ui.yml)
                 run=true
                 break
                 ;;

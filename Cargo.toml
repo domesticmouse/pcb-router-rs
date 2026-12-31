@@ -10,10 +10,11 @@ members = [
     "crates/pcb-pour",
     "crates/pcb-router-grid",
     "crates/pcb-router-shape",
+    "crates/pcb-workbench",
     "crates/pcb-bench",
     "crates/pcb-microbench",
 ]
-exclude = ["crates/pcb-ui", "crates/pcb-wasm"]
+exclude = ["crates/pcb-ui", "crates/pcb-wasm", "crates/pcb-tui"]
 
 [workspace.package]
 version = "0.1.0"

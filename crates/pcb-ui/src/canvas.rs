@@ -17,206 +17,34 @@ use pcb_core::{
     Track, Via,
 };
 use pcb_trace::{FrameSnapshot, TimelineStore};
+use pcb_workbench::camera::{Camera, WorldAabb};
+use pcb_workbench::palette::{
+    BOARD_OUTLINE_RGB, BOARD_SUBSTRATE_RGB, CANVAS_BACKDROP_RGB, CUTOUT_FILL_RGB, DRILL_HOLE_RGB,
+    FALLBACK_LAYER_RGB, KEEPOUT_FILL_ALPHA, KEEPOUT_FILL_RGB, KEEPOUT_STROKE_RGB,
+    MIN_COPPER_CIRCLE_RADIUS_PX, MIN_COPPER_STROKE_PX, MULTI_LAYER_PAD_RGB, PAD_ALPHA, POUR_ALPHA,
+    TRACK_ALPHA, VIA_OUTER_RGB, drill_radius_px, parse_hex_rgb,
+};
+use pcb_workbench::state::LayerVisibility;
 
-use crate::state::LayerVisibility;
-
-/// Minimum allowed camera zoom (`px / nm`).
-pub const MIN_ZOOM_PX_PER_NM: f64 = 1e-8;
-/// Maximum allowed camera zoom (`px / nm`).
-pub const MAX_ZOOM_PX_PER_NM: f64 = 1e-2;
-/// Fit-to-board padding factor on each side (`5%` per side -> `1.10` total span).
-const FIT_PADDING_FACTOR: f64 = 1.10;
 /// Number of line segments used to approximate a circle/oval arc in `PathBuilder`.
 const CIRCLE_SEGMENTS: usize = 20;
 /// Maximum number of cached copper pour meshes before sweeping dead entries / oldest eviction.
 const POUR_MESH_CACHE_CAP: usize = 1_024;
-/// Minimum screen-space radius (px) for copper circles (pads and via outer rings).
-const MIN_COPPER_CIRCLE_RADIUS_PX: f32 = 0.75;
-/// Minimum screen-space radius (px) below which drill holes are skipped rather than clamped up.
-const MIN_DRILL_RADIUS_PX: f32 = 0.5;
 
-/// Axis-aligned bounding box in world nanometers (`f64`).
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct WorldAabb {
-    /// Minimum X coordinate in nanometers.
-    pub min_x: f64,
-    /// Minimum Y coordinate in nanometers.
-    pub min_y: f64,
-    /// Maximum X coordinate in nanometers.
-    pub max_x: f64,
-    /// Maximum Y coordinate in nanometers.
-    pub max_y: f64,
-}
-
-impl WorldAabb {
-    /// Create a bounding box from min/max nanometer bounds.
-    pub const fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
-        Self {
-            min_x,
-            min_y,
-            max_x,
-            max_y,
-        }
-    }
-
-    /// Construct from a `pcb_core::Rect`.
-    pub const fn from_rect(r: Rect) -> Self {
-        Self {
-            min_x: r.min.x.0 as f64,
-            min_y: r.min.y.0 as f64,
-            max_x: r.max.x.0 as f64,
-            max_y: r.max.y.0 as f64,
-        }
-    }
-
-    /// Compute the bounding box of a polygon vertex slice.
-    pub fn from_points(pts: &[WorldPoint]) -> Option<Self> {
-        let first = pts.first()?;
-        let mut min_x = first.x.0 as f64;
-        let mut min_y = first.y.0 as f64;
-        let mut max_x = min_x;
-        let mut max_y = min_y;
-        for p in &pts[1..] {
-            let x = p.x.0 as f64;
-            let y = p.y.0 as f64;
-            if x < min_x {
-                min_x = x;
-            }
-            if y < min_y {
-                min_y = y;
-            }
-            if x > max_x {
-                max_x = x;
-            }
-            if y > max_y {
-                max_y = y;
-            }
-        }
-        Some(Self {
-            min_x,
-            min_y,
-            max_x,
-            max_y,
-        })
-    }
-
-    /// Returns `true` if `self` and `other` overlap (inclusive of shared edges).
-    pub fn intersects(&self, other: &Self) -> bool {
-        self.max_x >= other.min_x
-            && self.min_x <= other.max_x
-            && self.max_y >= other.min_y
-            && self.min_y <= other.max_y
-    }
-}
-
-/// 2D orthographic camera mapping `pcb-core` nanometers (`+Y` up) to GPUI pixels (`+Y` down).
-///
-/// Subtraction from `(pan_x_nm, pan_y_nm)` happens in `f64` prior to scaling so large nanometer
-/// coordinates never lose `f32` precision.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Camera {
-    /// World X coordinate (nm) aligned with the canvas left edge (`bounds.origin.x`).
-    pub pan_x_nm: f64,
-    /// World Y coordinate (nm) aligned with the canvas top edge (`bounds.origin.y`).
-    pub pan_y_nm: f64,
-    /// Scale factor in screen pixels per nanometer, clamped to `[1e-8, 1e-2]`.
-    pub zoom_px_per_nm: f64,
-}
-
-impl Default for Camera {
-    fn default() -> Self {
-        Self {
-            pan_x_nm: 0.0,
-            pan_y_nm: 0.0,
-            zoom_px_per_nm: 1e-5, // 10 px / mm
-        }
-    }
-}
-
-impl Camera {
-    /// Project a world coordinate `(wx_nm, wy_nm)` to local canvas pixels `(lx, ly)` relative to
-    /// `bounds.origin`.
-    pub fn world_to_local_px(&self, wx_nm: f64, wy_nm: f64) -> (f64, f64) {
-        let lx = (wx_nm - self.pan_x_nm) * self.zoom_px_per_nm;
-        let ly = (self.pan_y_nm - wy_nm) * self.zoom_px_per_nm;
-        (lx, ly)
-    }
-
-    /// Unproject a local canvas pixel `(lx, ly)` (relative to `bounds.origin`) to world `(nm, nm)`.
-    pub fn local_px_to_world(&self, lx: f64, ly: f64) -> (f64, f64) {
-        let wx = self.pan_x_nm + lx / self.zoom_px_per_nm;
-        let wy = self.pan_y_nm - ly / self.zoom_px_per_nm;
-        (wx, wy)
-    }
-
+/// GPUI window-coordinate projection helper for [`Camera`].
+trait CameraGpuiExt {
     /// Project a world point into absolute GPUI window pixels inside `bounds`.
-    pub fn world_to_window(&self, p: WorldPoint, bounds: Bounds<Pixels>) -> GpuiPoint<Pixels> {
+    fn world_to_window(&self, p: WorldPoint, bounds: Bounds<Pixels>) -> GpuiPoint<Pixels>;
+}
+
+impl CameraGpuiExt for Camera {
+    fn world_to_window(&self, p: WorldPoint, bounds: Bounds<Pixels>) -> GpuiPoint<Pixels> {
         let (lx, ly) = self.world_to_local_px(p.x.0 as f64, p.y.0 as f64);
         gpui_point(
             bounds.origin.x + px(lx as f32),
             bounds.origin.y + px(ly as f32),
         )
     }
-
-    /// Pan the camera by a screen-space drag delta `(dx_px, dy_px)`.
-    pub fn pan_by_px(&mut self, dx_px: f64, dy_px: f64) {
-        self.pan_x_nm -= dx_px / self.zoom_px_per_nm;
-        self.pan_y_nm += dy_px / self.zoom_px_per_nm;
-    }
-
-    /// Zoom around a local canvas cursor point `(cursor_lx, cursor_ly)` by `factor`, keeping the
-    /// world coordinate under the cursor invariant.
-    pub fn zoom_at_local_px(&mut self, cursor_lx: f64, cursor_ly: f64, factor: f64) {
-        if !factor.is_finite() || factor <= 0.0 {
-            return;
-        }
-        let (wx, wy) = self.local_px_to_world(cursor_lx, cursor_ly);
-        let new_zoom = (self.zoom_px_per_nm * factor).clamp(MIN_ZOOM_PX_PER_NM, MAX_ZOOM_PX_PER_NM);
-        self.zoom_px_per_nm = new_zoom;
-        self.pan_x_nm = wx - cursor_lx / new_zoom;
-        self.pan_y_nm = wy + cursor_ly / new_zoom;
-    }
-
-    /// Fit `outline` into a viewport of `(viewport_w_px, viewport_h_px)` with 5% padding on each
-    /// side. Returns `false` and leaves the camera unchanged for degenerate `<= 0` viewports.
-    pub fn fit_board(&mut self, outline: Rect, viewport_w_px: f64, viewport_h_px: f64) -> bool {
-        if !viewport_w_px.is_finite()
-            || !viewport_h_px.is_finite()
-            || viewport_w_px <= 0.0
-            || viewport_h_px <= 0.0
-        {
-            return false;
-        }
-        let bw = (outline.width().0 as f64).max(1.0);
-        let bh = (outline.height().0 as f64).max(1.0);
-        let zoom_x = viewport_w_px / (bw * FIT_PADDING_FACTOR);
-        let zoom_y = viewport_h_px / (bh * FIT_PADDING_FACTOR);
-        let zoom = zoom_x
-            .min(zoom_y)
-            .clamp(MIN_ZOOM_PX_PER_NM, MAX_ZOOM_PX_PER_NM);
-
-        let cx = (outline.min.x.0 as f64 + outline.max.x.0 as f64) * 0.5;
-        let cy = (outline.min.y.0 as f64 + outline.max.y.0 as f64) * 0.5;
-        self.zoom_px_per_nm = zoom;
-        self.pan_x_nm = cx - (viewport_w_px * 0.5) / zoom;
-        self.pan_y_nm = cy + (viewport_h_px * 0.5) / zoom;
-        true
-    }
-
-    /// Compute the visible world-space AABB for a viewport of `(viewport_w_px, viewport_h_px)`.
-    pub fn visible_world_aabb(&self, viewport_w_px: f64, viewport_h_px: f64) -> WorldAabb {
-        let min_x = self.pan_x_nm;
-        let max_x = self.pan_x_nm + viewport_w_px.max(0.0) / self.zoom_px_per_nm;
-        let max_y = self.pan_y_nm;
-        let min_y = self.pan_y_nm - viewport_h_px.max(0.0) / self.zoom_px_per_nm;
-        WorldAabb::new(min_x, min_y, max_x, max_y)
-    }
-}
-
-/// Parse a `#rrggbb` hex string (such as `pcb_core::layer_color` output) into a `0xRRGGBB` u32.
-pub fn parse_hex_rgb(hex: &str) -> u32 {
-    let trimmed = hex.trim_start_matches('#');
-    u32::from_str_radix(trimmed, 16).unwrap_or(0x94a3b8)
 }
 
 fn color_with_alpha(rgb_u32: u32, alpha: u8) -> Hsla {
@@ -330,7 +158,7 @@ impl StaticBoardCache {
                         .get(l)
                         .copied()
                         .unwrap_or_else(|| parse_hex_rgb(pcb_core::layer_color(board, *l))),
-                    LayerSet::All | LayerSet::Some(_) => 0xd4a017,
+                    LayerSet::All | LayerSet::Some(_) => MULTI_LAYER_PAD_RGB,
                 };
                 let copper_center = pad.copper_center();
                 let bb = pad.total_bbox();
@@ -369,7 +197,10 @@ impl StaticBoardCache {
     }
 
     fn layer_color_rgb(&self, layer: LayerId) -> u32 {
-        self.layer_colors.get(&layer).copied().unwrap_or(0x94a3b8)
+        self.layer_colors
+            .get(&layer)
+            .copied()
+            .unwrap_or(FALLBACK_LAYER_RGB)
     }
 }
 
@@ -780,16 +611,6 @@ fn paint_polygon_stroke(
     }
 }
 
-/// Compute the screen-space drill hole radius in pixels, returning `None` when `drill_nm <= 0`
-/// or when the projected radius is below [`MIN_DRILL_RADIUS_PX`].
-fn drill_radius_px(drill_nm: i64, zoom_px_per_nm: f64) -> Option<f32> {
-    if drill_nm <= 0 {
-        return None;
-    }
-    let r = ((drill_nm as f64) * zoom_px_per_nm * 0.5) as f32;
-    (r >= MIN_DRILL_RADIUS_PX).then_some(r)
-}
-
 fn paint_circle_fill(
     center: GpuiPoint<Pixels>,
     radius_px: f32,
@@ -913,7 +734,8 @@ fn paint_track(
         return;
     }
 
-    let w_px = ((track.width.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
+    let w_px =
+        ((track.width.0 as f64) * cam.zoom_px_per_nm).max(f64::from(MIN_COPPER_STROKE_PX)) as f32;
     let p1 = cam.world_to_window(track.start, bounds);
     let p2 = cam.world_to_window(track.end, bounds);
 
@@ -965,12 +787,12 @@ fn paint_board_scene(
     let visible_aabb = cam.visible_world_aabb(vw, vh);
 
     // Canvas backdrop
-    window.paint_quad(fill(bounds, rgb(0x0f172a)));
+    window.paint_quad(fill(bounds, rgb(CANVAS_BACKDROP_RGB)));
 
     // 1. Board outline & interior cutouts
     if vis.outline {
-        let substrate_color: Hsla = rgb(0x0d2219).into();
-        let border_color: Hsla = rgb(0xfacc15).into();
+        let substrate_color: Hsla = rgb(BOARD_SUBSTRATE_RGB).into();
+        let border_color: Hsla = rgb(BOARD_OUTLINE_RGB).into();
         if let Some(poly) = &static_cache.outline_polygon {
             paint_polygon_fill(poly, cam, bounds, substrate_color, window);
             paint_polygon_stroke(poly, cam, bounds, px(1.5), border_color, window);
@@ -1012,7 +834,7 @@ fn paint_board_scene(
             paint_polygon_stroke(&corners, cam, bounds, px(1.5), border_color, window);
         }
 
-        let cutout_fill: Hsla = rgb(0x0f172a).into();
+        let cutout_fill: Hsla = rgb(CUTOUT_FILL_RGB).into();
         for (verts, aabb) in &static_cache.cutouts {
             if !aabb.intersects(&visible_aabb) {
                 continue;
@@ -1028,7 +850,7 @@ fn paint_board_scene(
             if !vis.is_layer_visible(layer_id) {
                 continue;
             }
-            let fill_color = color_with_alpha(static_cache.layer_color_rgb(layer_id), 0x40);
+            let fill_color = color_with_alpha(static_cache.layer_color_rgb(layer_id), POUR_ALPHA);
             for zone in &snapshot.pours {
                 if zone.layer != layer_id {
                     continue;
@@ -1076,8 +898,8 @@ fn paint_board_scene(
 
     // 3. Keepouts
     if vis.keepouts {
-        let ko_fill = color_with_alpha(0xf97316, 0x38);
-        let ko_stroke: Hsla = rgb(0xfb923c).into();
+        let ko_fill = color_with_alpha(KEEPOUT_FILL_RGB, KEEPOUT_FILL_ALPHA);
+        let ko_stroke: Hsla = rgb(KEEPOUT_STROKE_RGB).into();
         for ko in &static_cache.keepouts {
             if !ko.aabb.intersects(&visible_aabb) {
                 continue;
@@ -1109,7 +931,7 @@ fn paint_board_scene(
         if !vis.is_layer_visible(layer_id) {
             continue;
         }
-        let color = color_with_alpha(static_cache.layer_color_rgb(layer_id), 0xe6);
+        let color = color_with_alpha(static_cache.layer_color_rgb(layer_id), TRACK_ALPHA);
         for chunk in snapshot.locked.iter().chain(snapshot.nets.iter()) {
             for track in &chunk.tracks {
                 if track.layer == layer_id {
@@ -1121,13 +943,13 @@ fn paint_board_scene(
 
     // 5. Pads (SMD in layer color, THT in #d4a017, drills in #0f172a)
     if vis.pads {
-        let drill_color: Hsla = rgb(0x0f172a).into();
+        let drill_color: Hsla = rgb(DRILL_HOLE_RGB).into();
         for pad in &static_cache.pads {
             if !pad.is_visible(vis) || !pad.aabb.intersects(&visible_aabb) {
                 continue;
             }
             let center = cam.world_to_window(pad.copper_center, bounds);
-            let pad_color = color_with_alpha(pad.color_rgb, 0xeb);
+            let pad_color = color_with_alpha(pad.color_rgb, PAD_ALPHA);
             let is_axis_aligned = pad.rotation_mdeg % 360_000 == 0;
 
             match &pad.shape {
@@ -1200,12 +1022,12 @@ fn paint_board_scene(
                 let drill_center = cam.world_to_window(pad.position, bounds);
                 match drill {
                     pcb_core::DrillShape::Circle(d) => {
-                        if let Some(dr_px) = drill_radius_px(d.0, cam.zoom_px_per_nm) {
+                        if let Some(dr_px) = drill_radius_px(d, cam.zoom_px_per_nm) {
                             paint_circle_fill(drill_center, dr_px, 0.0, drill_color, window);
                         }
                     }
                     pcb_core::DrillShape::Oval { width, height } => {
-                        if drill_radius_px(width.min(height).0, cam.zoom_px_per_nm).is_some() {
+                        if drill_radius_px(width.min(height), cam.zoom_px_per_nm).is_some() {
                             let w_px = ((width.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
                             let h_px = ((height.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
                             let r_px = w_px.min(h_px) * 0.5;
@@ -1227,8 +1049,8 @@ fn paint_board_scene(
 
     // 6. Vias (uniformly styled: #e2e8f0 outer ring, #0f172a drill)
     if vis.vias {
-        let via_outer: Hsla = rgb(0xe2e8f0).into();
-        let via_drill: Hsla = rgb(0x0f172a).into();
+        let via_outer: Hsla = rgb(VIA_OUTER_RGB).into();
+        let via_drill: Hsla = rgb(DRILL_HOLE_RGB).into();
         for chunk in snapshot.locked.iter().chain(snapshot.nets.iter()) {
             for via in &chunk.vias {
                 if !via_aabb(via).intersects(&visible_aabb) {
@@ -1243,7 +1065,7 @@ fn paint_board_scene(
                     via_outer,
                     window,
                 );
-                if let Some(inner_r) = drill_radius_px(via.drill.0, cam.zoom_px_per_nm) {
+                if let Some(inner_r) = drill_radius_px(via.drill, cam.zoom_px_per_nm) {
                     paint_circle_fill(center, inner_r, 0.0, via_drill, window);
                 }
             }
@@ -1266,7 +1088,7 @@ impl Render for BoardCanvas {
             .id("board-canvas")
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x0f172a))
+            .bg(rgb(CANVAS_BACKDROP_RGB))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
@@ -1376,7 +1198,7 @@ impl Render for BoardCanvas {
                                 };
                                 paint_board_scene(&input, &mut pour_guard, window);
                             } else {
-                                window.paint_quad(fill(bounds, rgb(0x0f172a)));
+                                window.paint_quad(fill(bounds, rgb(CANVAS_BACKDROP_RGB)));
                             }
                         });
                     },
@@ -1407,84 +1229,6 @@ mod tests {
             clearance: None,
             polygons: vec![FilledPolygon::solid(rect)],
         })
-    }
-
-    #[test]
-    fn camera_projection_unprojection_round_trips_and_flips_y() {
-        let cam = Camera {
-            pan_x_nm: -5_000_000.0,
-            pan_y_nm: 30_000_000.0,
-            zoom_px_per_nm: 2e-5, // 20 px / mm
-        };
-        let wx = 12_500_000.0;
-        let wy = 7_250_000.0;
-        let (lx, ly) = cam.world_to_local_px(wx, wy);
-        let (wx2, wy2) = cam.local_px_to_world(lx, ly);
-        assert!((wx - wx2).abs() < 1e-3);
-        assert!((wy - wy2).abs() < 1e-3);
-
-        // Increasing world Y must decrease screen Y (+Y up -> +Y down).
-        let (_, ly_low) = cam.world_to_local_px(wx, 0.0);
-        let (_, ly_high) = cam.world_to_local_px(wx, 10_000_000.0);
-        assert!(ly_high < ly_low);
-    }
-
-    #[test]
-    fn camera_fit_board_handles_degenerate_zero_viewport() {
-        let mut cam = Camera::default();
-        let before = cam;
-        let outline = Rect::from_mm(0.0, 0.0, 50.0, 30.0);
-        assert!(!cam.fit_board(outline, 0.0, 0.0));
-        assert!(!cam.fit_board(outline, 800.0, 0.0));
-        assert!(!cam.fit_board(outline, -10.0, 600.0));
-        assert_eq!(cam, before);
-
-        // Non-zero viewport fits board centered with 5% padding.
-        assert!(cam.fit_board(outline, 1000.0, 600.0));
-        assert!(cam.zoom_px_per_nm >= MIN_ZOOM_PX_PER_NM);
-        assert!(cam.zoom_px_per_nm <= MAX_ZOOM_PX_PER_NM);
-        let (cx, cy) = cam.world_to_local_px(25_000_000.0, 15_000_000.0);
-        assert!((cx - 500.0).abs() < 1e-6);
-        assert!((cy - 300.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn camera_cursor_anchored_zoom_preserves_world_point_under_cursor() {
-        let mut cam = Camera::default();
-        let outline = Rect::from_mm(0.0, 0.0, 100.0, 80.0);
-        assert!(cam.fit_board(outline, 1200.0, 800.0));
-
-        let cursor_lx = 342.5;
-        let cursor_ly = 617.25;
-        let before = cam.local_px_to_world(cursor_lx, cursor_ly);
-
-        cam.zoom_at_local_px(cursor_lx, cursor_ly, 1.35);
-        let after_in = cam.local_px_to_world(cursor_lx, cursor_ly);
-        assert!((before.0 - after_in.0).abs() < 1e-3);
-        assert!((before.1 - after_in.1).abs() < 1e-3);
-
-        cam.zoom_at_local_px(cursor_lx, cursor_ly, 0.6);
-        let after_out = cam.local_px_to_world(cursor_lx, cursor_ly);
-        assert!((before.0 - after_out.0).abs() < 1e-3);
-        assert!((before.1 - after_out.1).abs() < 1e-3);
-    }
-
-    #[test]
-    fn world_aabb_culling_intersects_and_rejects_offscreen() {
-        let mut cam = Camera::default();
-        let outline = Rect::from_mm(0.0, 0.0, 40.0, 40.0);
-        assert!(cam.fit_board(outline, 400.0, 400.0));
-        let vis = cam.visible_world_aabb(400.0, 400.0);
-
-        let inside = WorldAabb::from_rect(Rect::from_mm(10.0, 10.0, 20.0, 20.0));
-        let edge_touching = WorldAabb::new(vis.max_x, vis.min_y, vis.max_x + 1000.0, vis.max_y);
-        let far_right = WorldAabb::from_rect(Rect::from_mm(200.0, 10.0, 210.0, 20.0));
-        let far_below = WorldAabb::from_rect(Rect::from_mm(10.0, -200.0, 20.0, -190.0));
-
-        assert!(inside.intersects(&vis));
-        assert!(edge_touching.intersects(&vis));
-        assert!(!far_right.intersects(&vis));
-        assert!(!far_below.intersects(&vis));
     }
 
     #[test]
@@ -1650,24 +1394,6 @@ mod tests {
         assert!(!Rc::ptr_eq(&f0, &f0_post_compact));
         assert_eq!(f0_post_compact.nets.len(), 1);
         assert_eq!(f0_post_compact.nets[0].tracks, vec![t_new]);
-    }
-
-    #[test]
-    fn drill_radius_px_guards_non_positive_and_skips_subpixel_drills() {
-        // Zero and negative drills are never painted.
-        assert_eq!(drill_radius_px(0, 1e-4), None);
-        assert_eq!(drill_radius_px(-100_000, 1e-4), None);
-
-        // Zoomed out: 0.3 mm drill at 2e-6 px/nm -> radius = 0.3 px < 0.5 px -> skipped so it
-        // cannot be clamped up to 0.75 px and erase the via ring or swallow a THT pad.
-        assert_eq!(drill_radius_px(300_000, 2e-6), None);
-
-        // Exactly at threshold (0.5 px) and above: returned unclamped.
-        let at_threshold = drill_radius_px(1_000_000, 1e-6).expect("0.5 px should render");
-        assert!((at_threshold - 0.5).abs() < 1e-6);
-
-        let zoomed_in = drill_radius_px(300_000, 2e-5).expect("3.0 px should render");
-        assert!((zoomed_in - 3.0).abs() < 1e-6);
     }
 
     #[test]

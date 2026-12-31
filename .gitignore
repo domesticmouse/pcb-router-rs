@@ -1,6 +1,7 @@
 /target
 /crates/pcb-ui/target
 /crates/pcb-wasm/target
+/crates/pcb-tui/target
 web/src/wasm-pkg/
 web/node_modules/
 web/dist/

@@ -11,14 +11,8 @@ publish = false
 earcutr = "0.4"
 gpui-kit = "1"
 pcb-core = { path = "../pcb-core" }
-pcb-harness = { path = "../pcb-harness" }
-pcb-pour = { path = "../pcb-pour" }
-pcb-router-grid = { path = "../pcb-router-grid" }
-pcb-router-shape = { path = "../pcb-router-shape" }
 pcb-trace = { path = "../pcb-trace" }
-
-[dev-dependencies]
-tempfile = "3"
+pcb-workbench = { path = "../pcb-workbench" }
 
 [lints.rust]
 unsafe_code = "forbid"
