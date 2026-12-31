@@ -1,0 +1,38 @@
+# THROWAWAY PROTOTYPE — Ticket #358 (Map #345)
+# Head-to-head CPU RGBA8 PCB renderer benchmark:
+#   1. Purpose-built 64x64-tile analytic-SDF + even-odd scanline rasterizer
+#   2. vello_cpu 0.5.0 (u8_pipeline + multithreading)
+# Not part of the root workspace; never merged to main.
+
+[workspace]
+
+[package]
+name = "pcb-tui-proto"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "PROTOTYPE: CPU renderer benchmark harness for pcb-tui (ticket #358)"
+publish = false
+
+[features]
+default = ["vello"]
+vello = ["dep:vello_cpu"]
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+pcb-harness = { path = "../pcb-harness" }
+pcb-trace = { path = "../pcb-trace" }
+rayon = "1"
+tgk = { version = "0.2.1", default-features = false }
+thiserror = "2"
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"], optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
