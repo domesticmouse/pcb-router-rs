@@ -172,6 +172,18 @@ struct RunRequest {
     cancel_flag: Arc<AtomicBool>,
 }
 
+impl RunRequest {
+    fn cancel(self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        mark_terminal(
+            &self.status,
+            &self.finished_elapsed,
+            self.started_at,
+            RunStatus::Cancelled,
+        );
+    }
+}
+
 #[derive(Clone)]
 struct ActiveRunControl {
     cancel_flag: Arc<AtomicBool>,
@@ -254,13 +266,7 @@ impl RunController {
         };
 
         if let Some(dropped) = dropped {
-            dropped.cancel_flag.store(true, Ordering::Release);
-            mark_terminal(
-                &dropped.status,
-                &dropped.finished_elapsed,
-                dropped.started_at,
-                RunStatus::Cancelled,
-            );
+            dropped.cancel();
         }
         if let Some(active) = active {
             request_cancel(&active.cancel_flag, &active.status);
@@ -345,13 +351,7 @@ impl RunController {
         };
 
         if let Some(superseded) = superseded {
-            superseded.cancel_flag.store(true, Ordering::Release);
-            mark_terminal(
-                &superseded.status,
-                &superseded.finished_elapsed,
-                superseded.started_at,
-                RunStatus::Cancelled,
-            );
+            superseded.cancel();
         }
         if let Some(prev) = prev_active {
             request_cancel(&prev.cancel_flag, &prev.status);
@@ -401,12 +401,7 @@ impl RunController {
         };
 
         if let Some(dropped) = dropped {
-            mark_terminal(
-                &dropped.status,
-                &dropped.finished_elapsed,
-                dropped.started_at,
-                RunStatus::Cancelled,
-            );
+            dropped.cancel();
         }
 
         if exited && let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()

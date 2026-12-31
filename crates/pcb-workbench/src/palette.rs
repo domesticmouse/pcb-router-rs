@@ -1,5 +1,7 @@
 //! Shared dark-theme RGB/alpha palette and legibility clamping constants for PCB viewers.
 
+use pcb_core::Nm;
+
 use crate::state::RunStatus;
 
 /// Canvas backdrop color (`#0f172a`), also used for board cutouts and drill holes.
@@ -78,13 +80,13 @@ pub const fn status_color_rgb(status: &RunStatus) -> u32 {
     }
 }
 
-/// Compute the screen-space drill hole radius in pixels, returning `None` when `drill_nm <= 0`
+/// Compute the screen-space drill hole radius in pixels, returning `None` when `drill <= Nm(0)`
 /// or when the projected radius is below [`MIN_DRILL_RADIUS_PX`].
-pub fn drill_radius_px(drill_nm: i64, zoom_px_per_nm: f64) -> Option<f32> {
-    if drill_nm <= 0 {
+pub fn drill_radius_px(drill: Nm, zoom_px_per_nm: f64) -> Option<f32> {
+    if drill.0 <= 0 {
         return None;
     }
-    let r = ((drill_nm as f64) * zoom_px_per_nm * 0.5) as f32;
+    let r = ((drill.0 as f64) * zoom_px_per_nm * 0.5) as f32;
     (r >= MIN_DRILL_RADIUS_PX).then_some(r)
 }
 
@@ -116,17 +118,17 @@ mod tests {
 
     #[test]
     fn drill_radius_px_guards_non_positive_and_skips_subpixel_drills() {
-        assert_eq!(drill_radius_px(0, 1e-4), None);
-        assert_eq!(drill_radius_px(-100_000, 1e-4), None);
+        assert_eq!(drill_radius_px(Nm(0), 1e-4), None);
+        assert_eq!(drill_radius_px(Nm(-100_000), 1e-4), None);
 
         // Zoomed out: 0.3 mm drill at 2e-6 px/nm -> radius = 0.3 px < 0.5 px -> skipped.
-        assert_eq!(drill_radius_px(300_000, 2e-6), None);
+        assert_eq!(drill_radius_px(Nm::from_um(300), 2e-6), None);
 
         // Exactly at threshold (0.5 px) and above: returned unclamped.
-        let at_threshold = drill_radius_px(1_000_000, 1e-6).expect("0.5 px should render");
+        let at_threshold = drill_radius_px(Nm::from_mm(1.0), 1e-6).expect("0.5 px should render");
         assert!((at_threshold - 0.5).abs() < 1e-6);
 
-        let zoomed_in = drill_radius_px(300_000, 2e-5).expect("3.0 px should render");
+        let zoomed_in = drill_radius_px(Nm::from_um(300), 2e-5).expect("3.0 px should render");
         assert!((zoomed_in - 3.0).abs() < 1e-6);
     }
 }

@@ -1022,12 +1022,12 @@ fn paint_board_scene(
                 let drill_center = cam.world_to_window(pad.position, bounds);
                 match drill {
                     pcb_core::DrillShape::Circle(d) => {
-                        if let Some(dr_px) = drill_radius_px(d.0, cam.zoom_px_per_nm) {
+                        if let Some(dr_px) = drill_radius_px(d, cam.zoom_px_per_nm) {
                             paint_circle_fill(drill_center, dr_px, 0.0, drill_color, window);
                         }
                     }
                     pcb_core::DrillShape::Oval { width, height } => {
-                        if drill_radius_px(width.min(height).0, cam.zoom_px_per_nm).is_some() {
+                        if drill_radius_px(width.min(height), cam.zoom_px_per_nm).is_some() {
                             let w_px = ((width.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
                             let h_px = ((height.0 as f64) * cam.zoom_px_per_nm).max(1.0) as f32;
                             let r_px = w_px.min(h_px) * 0.5;
@@ -1065,7 +1065,7 @@ fn paint_board_scene(
                     via_outer,
                     window,
                 );
-                if let Some(inner_r) = drill_radius_px(via.drill.0, cam.zoom_px_per_nm) {
+                if let Some(inner_r) = drill_radius_px(via.drill, cam.zoom_px_per_nm) {
                     paint_circle_fill(center, inner_r, 0.0, via_drill, window);
                 }
             }
