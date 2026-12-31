@@ -660,7 +660,7 @@ pub(crate) fn check_dangling_tracks_and_vias(
         if !state.is_resolved() {
             let _ = feature_trees.via_trees[l_idx].query_while(query_bb, |vi_u32| {
                 let via = &ctx.solution.vias[vi_u32 as usize];
-                if via.net != track.net || !via.spans_layer(track.layer) {
+                if via.net != track.net {
                     return ControlFlow::Continue(());
                 }
                 let thresh = radius + via.copper_diameter_on(track.layer).half_f64();
@@ -711,16 +711,12 @@ pub(crate) fn check_dangling_tracks_and_vias(
                 let de = point_to_segment_distance_nm(track.end, other.segment());
                 let hit_s = ds <= thresh;
                 let hit_e = de <= thresh;
-                if hit_s && hit_e {
+                if hit_s || hit_e {
                     if ds <= de {
                         state.start_connected = true;
                     } else {
                         state.end_connected = true;
                     }
-                } else if hit_s {
-                    state.start_connected = true;
-                } else if hit_e {
-                    state.end_connected = true;
                 }
                 if state.is_resolved() {
                     ControlFlow::Break(())
@@ -1469,5 +1465,126 @@ mod tests {
                 } if *net == n_one && item == "via#1(N2)"
             ) && v.location == Point::mm(10.0, 10.0)
         }));
+    }
+
+    #[test]
+    fn via_dangling_contact_epsilon_and_near_miss_boundaries() {
+        use crate::check_drc;
+
+        let mut b = Board::builder(
+            "via-dangling-boundaries",
+            Rect::from_mm(0.0, 0.0, 30.0, 20.0),
+        )
+        .layers(2);
+        let n_tangent = b.add_net("TANGENT");
+        let n_near_pad = b.add_net("NEAR_PAD");
+        let n_near_vias = b.add_net("NEAR_VIAS");
+
+        // Circular pad on L1 at (5.0, 5.0), radius 0.5mm. Via at (5.7, 5.0) with radius 0.2mm
+        // is at exact tangency (dist = 0.7mm - 0.5mm = 0.2mm == via_r).
+        b.add_smd_circle_pad(
+            "U1.1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(n_tangent),
+        );
+        // Circular pad on L0 at (15.0, 5.0), radius 0.5mm. Via at (15.5, 5.5) with radius 0.2mm
+        // has overlapping bbox, but point_to_pad_distance = 0.5*(sqrt(2)-1) ≈ 0.2071mm > 0.20001mm.
+        b.add_smd_circle_pad(
+            "U2.1",
+            Point::mm(15.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(0),
+            Some(n_near_pad),
+        );
+
+        let mut board = b.build();
+        board.rules.min_via_diameter = Some(Nm::from_mm(0.4));
+        board.rules.min_via_drill = Some(Nm::from_mm(0.2));
+
+        let sol = RoutingSolution {
+            tracks: vec![
+                // Track on L0 at y=5.3, width 0.2mm (half_w=0.1mm).
+                // Via#0 at (5.7, 5.0) has radius 0.2mm, so dist = 0.3mm == half_w + via_r (exact tangency).
+                Track {
+                    net: n_tangent,
+                    layer: LayerId(0),
+                    width: Nm::from_mm(0.2),
+                    start: Point::mm(4.0, 5.3),
+                    end: Point::mm(7.0, 5.3),
+                },
+            ],
+            vias: vec![
+                // via#0: exact tangency to track on L0 and pad on L1 -> NOT dangling.
+                Via::standard(
+                    n_tangent,
+                    Point::mm(5.7, 5.0),
+                    Nm::from_mm(0.4),
+                    Nm::from_mm(0.2),
+                    LayerId(0),
+                    LayerId(1),
+                ),
+                // via#1: bbox overlaps circular pad on L0, but gap > CONTACT_EPS_NM -> 0 connected layers.
+                Via::standard(
+                    n_near_pad,
+                    Point::mm(15.5, 5.5),
+                    Nm::from_mm(0.4),
+                    Nm::from_mm(0.2),
+                    LayerId(0),
+                    LayerId(1),
+                ),
+                // via#2 and via#3: bboxes overlap at diagonal offset (0.35, 0.35), center dist ≈ 0.495mm
+                // > 0.2 + 0.2 + 0.00001mm -> neither connects to the other (0 connected layers each).
+                Via::standard(
+                    n_near_vias,
+                    Point::mm(22.0, 5.0),
+                    Nm::from_mm(0.4),
+                    Nm::from_mm(0.2),
+                    LayerId(0),
+                    LayerId(1),
+                ),
+                Via::standard(
+                    n_near_vias,
+                    Point::mm(22.35, 5.35),
+                    Nm::from_mm(0.4),
+                    Nm::from_mm(0.2),
+                    LayerId(0),
+                    LayerId(1),
+                ),
+            ],
+            zones: vec![],
+        };
+
+        let rep = check_drc(&board, &sol);
+        let dangling_vias: Vec<(NetId, usize)> = rep
+            .violations
+            .iter()
+            .filter_map(|v| match v.kind {
+                ViolationKind::ViaDangling {
+                    net,
+                    connected_layers,
+                    ..
+                } => Some((net, connected_layers)),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            !dangling_vias.iter().any(|&(net, _)| net == n_tangent),
+            "exact-tangency via on L0 (track) + L1 (pad) must not be ViaDangling: {dangling_vias:?}"
+        );
+        assert!(
+            dangling_vias.contains(&(n_near_pad, 0)),
+            "via near circular pad corner must not connect on L0: {dangling_vias:?}"
+        );
+        assert_eq!(
+            dangling_vias
+                .iter()
+                .filter(|&&(net, layers)| net == n_near_vias && layers == 0)
+                .count(),
+            2,
+            "two near-miss vias must both report 0 connected layers: {dangling_vias:?}"
+        );
     }
 }
