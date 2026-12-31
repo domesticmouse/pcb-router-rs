@@ -10,6 +10,7 @@ members = [
     "crates/pcb-pour",
     "crates/pcb-router-grid",
     "crates/pcb-router-shape",
+    "crates/pcb-workbench",
     "crates/pcb-bench",
     "crates/pcb-microbench",
 ]

@@ -4988,12 +4988,21 @@ dependencies = [
  "earcutr",
  "gpui-kit",
  "pcb-core",
+ "pcb-trace",
+ "pcb-workbench",
+]
+
+[[package]]
+name = "pcb-workbench"
+version = "0.1.0"
+dependencies = [
+ "pcb-core",
  "pcb-harness",
+ "pcb-io",
  "pcb-pour",
  "pcb-router-grid",
  "pcb-router-shape",
  "pcb-trace",
- "tempfile",
 ]
 
 [[package]]

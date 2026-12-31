@@ -580,6 +580,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcb-workbench"
+version = "0.1.0"
+dependencies = [
+ "pcb-core",
+ "pcb-harness",
+ "pcb-io",
+ "pcb-pour",
+ "pcb-router-grid",
+ "pcb-router-shape",
+ "pcb-trace",
+ "tempfile",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

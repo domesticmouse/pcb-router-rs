@@ -1,0 +1,23 @@
+[package]
+name = "pcb-workbench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared frontend-agnostic PCB workbench state, camera math, palette, fixture/file loaders, and background routing controller."
+publish = false
+
+[dependencies]
+pcb-core = { path = "../pcb-core" }
+pcb-harness = { path = "../pcb-harness" }
+pcb-io = { path = "../pcb-io" }
+pcb-pour = { path = "../pcb-pour" }
+pcb-router-grid = { path = "../pcb-router-grid" }
+pcb-router-shape = { path = "../pcb-router-shape" }
+pcb-trace = { path = "../pcb-trace" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
