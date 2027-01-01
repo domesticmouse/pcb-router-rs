@@ -36,6 +36,8 @@ const ALPHA_PAD = 0xeb / 255;
 
 const SDF_STRIDE_FLOATS = 8;
 const SDF_STRIDE_BYTES = SDF_STRIDE_FLOATS * 4;
+const SDF_TAG_CIRCLE = 1;
+const SDF_TAG_ROUNDRECT = 2;
 const MIN_VISIBLE_DRILL_RADIUS_PX = 0.5;
 const QUAD_VERTS = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
 
@@ -70,16 +72,18 @@ interface BlitProgram {
   uAlpha: WebGLUniformLocation;
 }
 
-interface FrameTransform {
-  readonly panXMm: number;
-  readonly panYMm: number;
-  readonly zoomPxPerMm: number;
-  readonly pxMm: number;
-}
-
 interface SdfBufferBinding {
   readonly vao: WebGLVertexArrayObject;
   readonly vbo: WebGLBuffer;
+}
+
+interface DynamicSdfBufferBinding extends SdfBufferBinding {
+  capacityBytes: number;
+}
+
+interface DynamicBuffer {
+  readonly buffer: WebGLBuffer;
+  capacityBytes: number;
 }
 
 interface GlResources {
@@ -93,10 +97,10 @@ interface GlResources {
   staticPolyIbo: WebGLBuffer;
   staticSdf: SdfBufferBinding;
   pourPolyVao: WebGLVertexArrayObject;
-  pourPolyVbo: WebGLBuffer;
-  pourPolyIbo: WebGLBuffer;
-  tracksSdf: SdfBufferBinding;
-  viasSdf: SdfBufferBinding;
+  pourPolyVbo: DynamicBuffer;
+  pourPolyIbo: DynamicBuffer;
+  tracksSdf: DynamicSdfBufferBinding;
+  viasSdf: DynamicSdfBufferBinding;
   msaaFbo: WebGLFramebuffer | null;
   msaaRb: WebGLRenderbuffer | null;
   resolveFbo: WebGLFramebuffer;
@@ -107,12 +111,18 @@ interface GlResources {
   maxTextureSize: number;
 }
 
-function maxCircleRadiusMm(buffer: Float32Array, range: InstanceRange): number {
+function maxDrillRadiusMm(buffer: Float32Array, range: InstanceRange): number {
   let maxR = 0;
   const start = range.offset * SDF_STRIDE_FLOATS;
   const end = Math.min(buffer.length, (range.offset + range.count) * SDF_STRIDE_FLOATS);
-  for (let i = start + 2; i < end; i += SDF_STRIDE_FLOATS) {
-    const r = buffer[i] ?? 0;
+  for (let i = start; i + SDF_STRIDE_FLOATS <= end; i += SDF_STRIDE_FLOATS) {
+    const tag = Math.round(buffer[i + 6] ?? 0);
+    let r = 0;
+    if (tag === SDF_TAG_CIRCLE) {
+      r = buffer[i + 2] ?? 0;
+    } else if (tag === SDF_TAG_ROUNDRECT) {
+      r = Math.min(buffer[i + 2] ?? 0, buffer[i + 3] ?? 0);
+    }
     if (r > maxR) {
       maxR = r;
     }
@@ -241,6 +251,12 @@ export class WebGL2BoardRenderer implements BoardRenderer {
   private layerColors = new Map<number, readonly [number, number, number]>();
   private bottomToTopLayerIds: number[] = [];
 
+  // Precomputed max drill radii (mm) per drill bucket so render() never rescans buffers
+  private padDrillMaxAll = 0;
+  private padDrillMaxByLayer = new Map<number, number>();
+  private padDrillMaxMultiLayer: number[] = [];
+  private viaDrillMaxRadius = 0;
+
   private visibility: LayerVisibility = {
     layers: {},
     outline: true,
@@ -301,6 +317,10 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     this.activePours = null;
     this.layerColors.clear();
     this.bottomToTopLayerIds = [];
+    this.padDrillMaxAll = 0;
+    this.padDrillMaxByLayer.clear();
+    this.padDrillMaxMultiLayer = [];
+    this.viaDrillMaxRadius = 0;
 
     if (scene) {
       for (const layer of scene.layers) {
@@ -308,14 +328,24 @@ export class WebGL2BoardRenderer implements BoardRenderer {
       }
       // `scene.layers` is top-to-bottom stackup order; render bottom-to-top.
       this.bottomToTopLayerIds = [...scene.layers].reverse().map((l) => l.id);
+
+      this.padDrillMaxAll = maxDrillRadiusMm(scene.sdfInstances, scene.padDrills.all);
+      for (const range of scene.padDrills.byLayer) {
+        this.padDrillMaxByLayer.set(range.layerId, maxDrillRadiusMm(scene.sdfInstances, range));
+      }
+      this.padDrillMaxMultiLayer = scene.padDrills.multiLayer.map((bucket) =>
+        maxDrillRadiusMm(scene.sdfInstances, bucket),
+      );
     }
 
     this.uploadStaticBuffers();
+    this.uploadDynamicBuffers();
     this.uploadPourBuffers();
   }
 
   setFrame(frame: DynamicFrameScene | null): void {
     this.dynamicFrame = frame;
+    this.viaDrillMaxRadius = frame ? maxDrillRadiusMm(frame.viasBuffer, frame.drillRange) : 0;
     if (frame === null) {
       this.activePours = null;
       this.uploadPourBuffers();
@@ -390,21 +420,30 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
     // Compute board-center-relative pan in f64 mm on CPU before uploading f32 uniforms.
     const zoomPxPerMm = this.camera.zoomPxPerNm * 1e6;
-    const transform: FrameTransform = {
-      panXMm: (this.camera.panXNm - scene.originNm[0]) * 1e-6,
-      panYMm: (this.camera.panYNm - scene.originNm[1]) * 1e-6,
-      zoomPxPerMm,
-      pxMm: 1.0 / (zoomPxPerMm * this.dpr),
-    };
+    const panXMm = (this.camera.panXNm - scene.originNm[0]) * 1e-6;
+    const panYMm = (this.camera.panYNm - scene.originNm[1]) * 1e-6;
+    const pxMm = 1.0 / (zoomPxPerMm * this.dpr);
+
+    // Hoist frame-invariant uniforms once per program per render() call.
+    gl.useProgram(res.poly.program);
+    gl.uniform2f(res.poly.uPanMm, panXMm, panYMm);
+    gl.uniform1f(res.poly.uZoomPxPerMm, zoomPxPerMm);
+    gl.uniform2f(res.poly.uViewportPx, this.cssWidth, this.cssHeight);
+
+    gl.useProgram(res.sdf.program);
+    gl.uniform2f(res.sdf.uPanMm, panXMm, panYMm);
+    gl.uniform1f(res.sdf.uZoomPxPerMm, zoomPxPerMm);
+    gl.uniform2f(res.sdf.uViewportPx, this.cssWidth, this.cssHeight);
+    gl.uniform1f(res.sdf.uPxMm, pxMm);
 
     const vis = this.visibility;
 
     // ── Stage 1: Board Substrate, Board Outline, interior cutouts ──────────────
     if (vis.outline) {
-      this.drawPolyRange(res.staticPolyVao, scene.substrate, COLOR_SUBSTRATE, transform);
-      this.drawSdfRange(res.staticSdf, scene.outlineStrokes, COLOR_OUTLINE, 1.5, transform);
-      this.drawPolyRange(res.staticPolyVao, scene.cutouts, COLOR_BACKDROP, transform);
-      this.drawSdfRange(res.staticSdf, scene.cutoutStrokes, COLOR_OUTLINE, 1.3, transform);
+      this.drawPolyRange(res.staticPolyVao, scene.substrate, COLOR_SUBSTRATE);
+      this.drawSdfRange(res.staticSdf, scene.outlineStrokes, COLOR_OUTLINE, 1.5);
+      this.drawPolyRange(res.staticPolyVao, scene.cutouts, COLOR_BACKDROP);
+      this.drawSdfRange(res.staticSdf, scene.cutoutStrokes, COLOR_OUTLINE, 1.3);
     }
 
     // ── Stage 2: Filled Copper Zones (bottom-to-top, 4x MSAA FBO composite) ──
@@ -416,7 +455,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
         const rgb = this.layerColors.get(layerId) ?? FALLBACK_LAYER_RGB;
         this.renderIntoMsaaAndBlit(ALPHA_POUR, () => {
-          this.drawPolyRange(res.pourPolyVao, pourRange, [rgb[0], rgb[1], rgb[2], 1.0], transform);
+          this.drawPolyRange(res.pourPolyVao, pourRange, [rgb[0], rgb[1], rgb[2], 1.0]);
         });
       }
     }
@@ -425,15 +464,15 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     if (vis.keepouts) {
       if (scene.keepoutFills.indexCount > 0) {
         this.renderIntoMsaaAndBlit(COLOR_KEEPOUT_FILL[3], () => {
-          this.drawPolyRange(
-            res.staticPolyVao,
-            scene.keepoutFills,
-            [COLOR_KEEPOUT_FILL[0], COLOR_KEEPOUT_FILL[1], COLOR_KEEPOUT_FILL[2], 1.0],
-            transform,
-          );
+          this.drawPolyRange(res.staticPolyVao, scene.keepoutFills, [
+            COLOR_KEEPOUT_FILL[0],
+            COLOR_KEEPOUT_FILL[1],
+            COLOR_KEEPOUT_FILL[2],
+            1.0,
+          ]);
         });
       }
-      this.drawSdfRange(res.staticSdf, scene.keepoutStrokes, COLOR_KEEPOUT_STROKE, 1.0, transform);
+      this.drawSdfRange(res.staticSdf, scene.keepoutStrokes, COLOR_KEEPOUT_STROKE, 1.0);
     }
 
     // ── Stage 4: Round-capped tracks (bottom-to-top, 4x MSAA FBO composite) ──
@@ -446,13 +485,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
         const rgb = this.layerColors.get(layerId) ?? FALLBACK_LAYER_RGB;
         this.renderIntoMsaaAndBlit(ALPHA_TRACK, () => {
-          this.drawSdfRange(
-            res.tracksSdf,
-            trackRange,
-            [rgb[0], rgb[1], rgb[2], 1.0],
-            1.0,
-            transform,
-          );
+          this.drawSdfRange(res.tracksSdf, trackRange, [rgb[0], rgb[1], rgb[2], 1.0], 1.0);
         });
       }
     }
@@ -464,43 +497,43 @@ export class WebGL2BoardRenderer implements BoardRenderer {
         const smdRange = scene.smdPadsByLayer.find((r) => r.layerId === layerId);
         if (!smdRange || smdRange.count === 0) continue;
         const rgb = this.layerColors.get(layerId) ?? FALLBACK_LAYER_RGB;
-        this.drawSdfRange(
-          res.staticSdf,
-          smdRange,
-          [rgb[0], rgb[1], rgb[2], ALPHA_PAD],
-          1.0,
-          transform,
-        );
+        this.drawSdfRange(res.staticSdf, smdRange, [rgb[0], rgb[1], rgb[2], ALPHA_PAD], 1.0);
       }
 
-      this.drawSdfRange(res.staticSdf, scene.thtPads, COLOR_THT_PAD, 1.0, transform);
+      this.drawSdfRange(res.staticSdf, scene.thtPads, COLOR_THT_PAD, 1.0);
 
       for (const bucket of scene.multiLayerPads) {
         if (bucket.count === 0) continue;
         if (!isMultiLayerPadVisible(vis, bucket.layerIds)) continue;
-        this.drawSdfRange(res.staticSdf, bucket, COLOR_THT_PAD, 1.0, transform);
+        this.drawSdfRange(res.staticSdf, bucket, COLOR_THT_PAD, 1.0);
       }
 
       for (const layerId of this.orderedRenderLayerIds(scene.padDrills.byLayer)) {
         if (!this.isLayerVisible(layerId)) continue;
         const drillRange = scene.padDrills.byLayer.find((r) => r.layerId === layerId);
         if (!drillRange || drillRange.count === 0) continue;
-        this.drawDrillRange(res.staticSdf, scene.sdfInstances, drillRange, transform);
+        this.drawDrillRange(
+          res.staticSdf,
+          drillRange,
+          this.padDrillMaxByLayer.get(layerId) ?? 0,
+          zoomPxPerMm,
+        );
       }
 
-      this.drawDrillRange(res.staticSdf, scene.sdfInstances, scene.padDrills.all, transform);
+      this.drawDrillRange(res.staticSdf, scene.padDrills.all, this.padDrillMaxAll, zoomPxPerMm);
 
-      for (const bucket of scene.padDrills.multiLayer) {
+      for (let i = 0; i < scene.padDrills.multiLayer.length; i++) {
+        const bucket = scene.padDrills.multiLayer[i]!;
         if (bucket.count === 0) continue;
         if (!isMultiLayerPadVisible(vis, bucket.layerIds)) continue;
-        this.drawDrillRange(res.staticSdf, scene.sdfInstances, bucket, transform);
+        this.drawDrillRange(res.staticSdf, bucket, this.padDrillMaxMultiLayer[i] ?? 0, zoomPxPerMm);
       }
     }
 
     // ── Stage 6: Through-Vias (outer ring #e2e8f0, drill #0f172a) ────────────
     if (vis.vias && frame) {
-      this.drawSdfRange(res.viasSdf, frame.outerRange, COLOR_VIA_OUTER, 1.5, transform);
-      this.drawDrillRange(res.viasSdf, frame.viasBuffer, frame.drillRange, transform);
+      this.drawSdfRange(res.viasSdf, frame.outerRange, COLOR_VIA_OUTER, 1.5);
+      this.drawDrillRange(res.viasSdf, frame.drillRange, this.viaDrillMaxRadius, zoomPxPerMm);
     }
   }
 
@@ -534,8 +567,8 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     gl.deleteBuffer(r.staticPolyVbo);
     gl.deleteBuffer(r.staticPolyIbo);
     gl.deleteBuffer(r.staticSdf.vbo);
-    gl.deleteBuffer(r.pourPolyVbo);
-    gl.deleteBuffer(r.pourPolyIbo);
+    gl.deleteBuffer(r.pourPolyVbo.buffer);
+    gl.deleteBuffer(r.pourPolyIbo.buffer);
     gl.deleteBuffer(r.tracksSdf.vbo);
     gl.deleteBuffer(r.viasSdf.vbo);
     if (r.msaaFbo !== null) {
@@ -625,12 +658,12 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
     const staticSdf = createSdfBinding();
 
-    const pourPolyVbo = createBuf();
-    const pourPolyIbo = createBuf();
-    const pourPolyVao = createPolyVao(gl, pourPolyVbo, pourPolyIbo);
+    const pourPolyVbo: DynamicBuffer = { buffer: createBuf(), capacityBytes: 0 };
+    const pourPolyIbo: DynamicBuffer = { buffer: createBuf(), capacityBytes: 0 };
+    const pourPolyVao = createPolyVao(gl, pourPolyVbo.buffer, pourPolyIbo.buffer);
 
-    const tracksSdf = createSdfBinding();
-    const viasSdf = createSdfBinding();
+    const tracksSdf: DynamicSdfBufferBinding = { ...createSdfBinding(), capacityBytes: 0 };
+    const viasSdf: DynamicSdfBufferBinding = { ...createSdfBinding(), capacityBytes: 0 };
 
     const rawMaxSamples = Number(gl.getParameter(gl.MAX_SAMPLES));
     const maxSamples =
@@ -761,20 +794,47 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     );
   }
 
+  private uploadDynamicBuffer(
+    target: number,
+    buffer: WebGLBuffer,
+    state: { capacityBytes: number },
+    data: ArrayBufferView | null,
+  ): void {
+    const gl = this.gl;
+    gl.bindBuffer(target, buffer);
+    if (data === null) {
+      gl.bufferData(target, new Uint8Array(0), gl.DYNAMIC_DRAW);
+      state.capacityBytes = 0;
+      return;
+    }
+    if (data.byteLength === 0) {
+      return;
+    }
+    if (data.byteLength <= state.capacityBytes) {
+      gl.bufferSubData(target, 0, data);
+    } else {
+      gl.bufferData(target, data, gl.DYNAMIC_DRAW);
+      state.capacityBytes = data.byteLength;
+    }
+  }
+
   private uploadDynamicBuffers(): void {
     if (!this.res || this.contextLost) return;
     const gl = this.gl;
     const frame = this.dynamicFrame;
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.tracksSdf.vbo);
-    gl.bufferData(
+    this.uploadDynamicBuffer(
       gl.ARRAY_BUFFER,
-      frame ? frame.tracksBuffer : new Float32Array(0),
-      gl.DYNAMIC_DRAW,
+      this.res.tracksSdf.vbo,
+      this.res.tracksSdf,
+      frame ? frame.tracksBuffer : null,
     );
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.viasSdf.vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, frame ? frame.viasBuffer : new Float32Array(0), gl.DYNAMIC_DRAW);
+    this.uploadDynamicBuffer(
+      gl.ARRAY_BUFFER,
+      this.res.viasSdf.vbo,
+      this.res.viasSdf,
+      frame ? frame.viasBuffer : null,
+    );
   }
 
   private uploadPourBuffers(): void {
@@ -782,31 +842,26 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     const gl = this.gl;
     const pours = this.activePours;
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.res.pourPolyVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, pours ? pours.vertices : new Float32Array(0), gl.DYNAMIC_DRAW);
-
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.res.pourPolyIbo);
-    gl.bufferData(
+    this.uploadDynamicBuffer(
+      gl.ARRAY_BUFFER,
+      this.res.pourPolyVbo.buffer,
+      this.res.pourPolyVbo,
+      pours ? pours.vertices : null,
+    );
+    this.uploadDynamicBuffer(
       gl.ELEMENT_ARRAY_BUFFER,
-      pours ? pours.indices : new Uint32Array(0),
-      gl.DYNAMIC_DRAW,
+      this.res.pourPolyIbo.buffer,
+      this.res.pourPolyIbo,
+      pours ? pours.indices : null,
     );
   }
 
-  private drawPolyRange(
-    vao: WebGLVertexArrayObject,
-    range: IndexRange,
-    color: Rgba,
-    transform: FrameTransform,
-  ): void {
+  private drawPolyRange(vao: WebGLVertexArrayObject, range: IndexRange, color: Rgba): void {
     if (!this.res || range.indexCount === 0) return;
     const gl = this.gl;
     const p = this.res.poly;
 
     gl.useProgram(p.program);
-    gl.uniform2f(p.uPanMm, transform.panXMm, transform.panYMm);
-    gl.uniform1f(p.uZoomPxPerMm, transform.zoomPxPerMm);
-    gl.uniform2f(p.uViewportPx, this.cssWidth, this.cssHeight);
     gl.uniform4f(p.uColor, color[0], color[1], color[2], color[3]);
 
     gl.bindVertexArray(vao);
@@ -819,18 +874,13 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     range: InstanceRange,
     color: Rgba,
     minWidthPx: number,
-    transform: FrameTransform,
   ): void {
     if (!this.res || range.count === 0) return;
     const gl = this.gl;
     const s = this.res.sdf;
 
     gl.useProgram(s.program);
-    gl.uniform2f(s.uPanMm, transform.panXMm, transform.panYMm);
-    gl.uniform1f(s.uZoomPxPerMm, transform.zoomPxPerMm);
-    gl.uniform2f(s.uViewportPx, this.cssWidth, this.cssHeight);
     gl.uniform1f(s.uMinWidthPx, minWidthPx);
-    gl.uniform1f(s.uPxMm, transform.pxMm);
     gl.uniform4f(s.uColor, color[0], color[1], color[2], color[3]);
 
     gl.bindVertexArray(binding.vao);
@@ -846,15 +896,15 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
   private drawDrillRange(
     binding: SdfBufferBinding,
-    buffer: Float32Array,
     range: InstanceRange,
-    transform: FrameTransform,
+    maxRadiusMm: number,
+    zoomPxPerMm: number,
   ): void {
     if (!this.res || range.count === 0) return;
-    if (maxCircleRadiusMm(buffer, range) * transform.zoomPxPerMm < MIN_VISIBLE_DRILL_RADIUS_PX) {
+    if (maxRadiusMm * zoomPxPerMm < MIN_VISIBLE_DRILL_RADIUS_PX) {
       return;
     }
-    this.drawSdfRange(binding, range, COLOR_DRILL, 0.0, transform);
+    this.drawSdfRange(binding, range, COLOR_DRILL, 0.0);
   }
 
   private renderIntoMsaaAndBlit(alpha: number, drawFullOpacity: () => void): void {
