@@ -79,25 +79,19 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
-fn format_polygon_points<F>(vertices: &[Point], map_pt: &F) -> String
-where
-    F: Fn(Point) -> (f64, f64),
-{
+fn format_polygon_points(vertices: &[Point], vp: &SvgViewport) -> String {
     let mut s = String::with_capacity(vertices.len() * 14);
     for (i, &p) in vertices.iter().enumerate() {
         if i > 0 {
             s.push(' ');
         }
-        let (x, y) = map_pt(p);
+        let (x, y) = vp.map_pt(p);
         let _ = write!(s, "{x:.2},{y:.2}");
     }
     s
 }
 
-fn append_ring_path<F>(d: &mut String, vertices: &[Point], map_pt: &F)
-where
-    F: Fn(Point) -> (f64, f64),
-{
+fn append_ring_path(d: &mut String, vertices: &[Point], vp: &SvgViewport) {
     if vertices.len() < 3 {
         return;
     }
@@ -105,7 +99,7 @@ where
         d.push(' ');
     }
     for (i, &p) in vertices.iter().enumerate() {
-        let (x, y) = map_pt(p);
+        let (x, y) = vp.map_pt(p);
         if i == 0 {
             let _ = write!(d, "M {x:.2} {y:.2}");
         } else {
@@ -115,30 +109,19 @@ where
     d.push_str(" Z");
 }
 
-fn format_filled_polygon_path<F>(outer: &Polygon, holes: &[Polygon], map_pt: &F) -> String
-where
-    F: Fn(Point) -> (f64, f64),
-{
+fn format_filled_polygon_path(outer: &Polygon, holes: &[Polygon], vp: &SvgViewport) -> String {
     let total_verts = outer.vertices.len() + holes.iter().map(|h| h.vertices.len()).sum::<usize>();
     let mut d = String::with_capacity(total_verts * 16);
-    append_ring_path(&mut d, &outer.vertices, map_pt);
+    append_ring_path(&mut d, &outer.vertices, vp);
     for hole in holes {
-        append_ring_path(&mut d, &hole.vertices, map_pt);
+        append_ring_path(&mut d, &hole.vertices, vp);
     }
     d
 }
 
-fn write_pad_shape<F>(
-    svg: &mut String,
-    board: &Board,
-    pad: &Pad,
-    fill: &str,
-    scale: f64,
-    map_pt: &F,
-) where
-    F: Fn(Point) -> (f64, f64),
-{
-    let (cx, cy) = map_pt(pad.copper_center());
+fn write_pad_shape(svg: &mut String, board: &Board, pad: &Pad, fill: &str, vp: &SvgViewport) {
+    let scale = vp.scale;
+    let (cx, cy) = vp.map_pt(pad.copper_center());
     let net_label = pad
         .net
         .and_then(|id| board.net(id))
@@ -218,7 +201,7 @@ fn write_pad_shape<F>(
                         if i > 0 {
                             pts.push(' ');
                         }
-                        let (vx, vy) = map_pt(v);
+                        let (vx, vy) = vp.map_pt(v);
                         let _ = write!(pts, "{vx:.2},{vy:.2}");
                     }
                     let _ = writeln!(
@@ -440,7 +423,6 @@ fn write_substrate_and_grid(
     options: &SvgOptions,
     vp: &SvgViewport,
 ) {
-    let map_pt = |p: Point| vp.map_pt(p);
     let bx = vp.map_x(board.outline.min.x.as_mm());
     let by = vp.map_y(board.outline.max.y.as_mm());
     let bw = vp.w_mm * vp.scale;
@@ -449,7 +431,7 @@ fn write_substrate_and_grid(
     let outline_pts = board
         .outline_polygon
         .as_ref()
-        .map(|poly| format_polygon_points(&poly.vertices, &map_pt));
+        .map(|poly| format_polygon_points(&poly.vertices, vp));
     if let Some(pts) = &outline_pts {
         let _ = writeln!(
             svg,
@@ -513,7 +495,7 @@ fn write_substrate_and_grid(
 
     // Interior board cutouts
     for cutout in &board.cutouts {
-        let pts = format_polygon_points(&cutout.vertices, &map_pt);
+        let pts = format_polygon_points(&cutout.vertices, vp);
         let _ = writeln!(
             svg,
             r##"    <polygon points="{pts}" fill="#0f172a" stroke="#facc15" stroke-width="1.3"/>"##
@@ -523,7 +505,6 @@ fn write_substrate_and_grid(
 }
 
 fn write_debug_overlays(svg: &mut String, overlay: &DebugOverlay, vp: &SvgViewport) {
-    let map_pt = |p: Point| vp.map_pt(p);
     for dbg_layer in &overlay.layers {
         let _ = writeln!(svg, r#"  <g id="debug-{}">"#, escape_xml(&dbg_layer.name));
         for prim in &dbg_layer.primitives {
@@ -597,7 +578,7 @@ fn write_debug_overlays(svg: &mut String, overlay: &DebugOverlay, vp: &SvgViewpo
                     if outer.vertices.len() < 3 {
                         continue;
                     }
-                    let d = format_filled_polygon_path(outer, holes, &map_pt);
+                    let d = format_filled_polygon_path(outer, holes, vp);
                     let stroke_attr = match stroke {
                         Some(s) => format!(
                             r#" stroke="{}" stroke-opacity="{opacity:.2}" stroke-width="1.2"{}"#,
@@ -626,7 +607,6 @@ fn write_keepouts(svg: &mut String, board: &Board, vp: &SvgViewport) {
     if board.keepouts.is_empty() {
         return;
     }
-    let map_pt = |p: Point| vp.map_pt(p);
     let _ = writeln!(svg, r#"  <g id="keepouts">"#);
     for ko in &board.keepouts {
         let rx = vp.map_x(ko.rect.min.x.as_mm());
@@ -634,7 +614,7 @@ fn write_keepouts(svg: &mut String, board: &Board, vp: &SvgViewport) {
         let rw = ko.rect.width().as_mm() * vp.scale;
         let rh = ko.rect.height().as_mm() * vp.scale;
         if let Some(poly) = &ko.polygon {
-            let pts = format_polygon_points(&poly.vertices, &map_pt);
+            let pts = format_polygon_points(&poly.vertices, vp);
             let _ = writeln!(
                 svg,
                 r##"    <polygon points="{pts}" fill="#f97316" fill-opacity="0.22" stroke="#fb923c" stroke-width="1.2" stroke-dasharray="4 3"><title>Keepout: {}</title></polygon>"##,
@@ -664,7 +644,6 @@ fn write_copper_layers(
     solution: Option<&RoutingSolution>,
     vp: &SvgViewport,
 ) {
-    let map_pt = |p: Point| vp.map_pt(p);
     // Copper layers rendered bottom-to-top so upper-layer copper never hides under lower-layer pads:
     // for each layer: zones-{layer} -> tracks-{layer} -> SMD & partial-layer pads on {layer}.
     for layer in board.layers.iter().rev() {
@@ -684,7 +663,7 @@ fn write_copper_layers(
                         if poly.outer.vertices.len() < 3 {
                             continue;
                         }
-                        let d = format_filled_polygon_path(&poly.outer, &poly.holes, &map_pt);
+                        let d = format_filled_polygon_path(&poly.outer, &poly.holes, vp);
                         let _ = writeln!(
                             svg,
                             r#"    <path d="{d}" fill-rule="evenodd"><title>Zone {} on {}</title></path>"#,
@@ -740,7 +719,7 @@ fn write_copper_layers(
         if layer_pads.peek().is_some() {
             let _ = writeln!(svg, r#"  <g id="pads-{}">"#, escape_xml(&layer.name));
             for pad in layer_pads {
-                write_pad_shape(svg, board, pad, color, vp.scale, &map_pt);
+                write_pad_shape(svg, board, pad, color, vp);
             }
             let _ = writeln!(svg, "  </g>");
         }
@@ -753,7 +732,6 @@ fn write_tht_drills_and_labels(
     options: &SvgOptions,
     vp: &SvgViewport,
 ) {
-    let map_pt = |p: Point| vp.map_pt(p);
     // Through-hole pads (LayerSet::All annular rings) rendered above all copper layers.
     let mut tht_pads = board
         .pads
@@ -763,7 +741,7 @@ fn write_tht_drills_and_labels(
     if tht_pads.peek().is_some() {
         let _ = writeln!(svg, r#"  <g id="pads-tht">"#);
         for pad in tht_pads {
-            write_pad_shape(svg, board, pad, "#d4a017", vp.scale, &map_pt);
+            write_pad_shape(svg, board, pad, "#d4a017", vp);
         }
         let _ = writeln!(svg, "  </g>");
     }

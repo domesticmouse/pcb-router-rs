@@ -427,6 +427,15 @@ impl<'a> RawBoardCollector<'a> {
         }
     }
 
+    fn collect_copper_graphics(&mut self, f: impl FnOnce(&mut CopperGraphicCollector<'_>)) {
+        let mut cg_collector =
+            CopperGraphicCollector::new(&self.layer_map, &self.layers, self.arc_tol);
+        f(&mut cg_collector);
+        self.arc_cap_hits += cg_collector.arc_cap_hits;
+        self.copper_text_count += cg_collector.copper_text_count;
+        self.raw_copper_graphics.extend(cg_collector.out);
+    }
+
     fn collect_footprints(&mut self, root: &SExpr<'_>) {
         // Board-level Edge.Cuts graphics and *.Cu Copper Graphics.
         collect_graphic_edge_cuts(
@@ -438,14 +447,7 @@ impl<'a> RawBoardCollector<'a> {
             &mut self.edge_open_segs_mm,
             &mut self.arc_cap_hits,
         );
-        {
-            let mut cg_collector =
-                CopperGraphicCollector::new(&self.layer_map, &self.layers, self.arc_tol);
-            cg_collector.collect_root(root, "gr_");
-            self.arc_cap_hits += cg_collector.arc_cap_hits;
-            self.copper_text_count += cg_collector.copper_text_count;
-            self.raw_copper_graphics.extend(cg_collector.out);
-        }
+        self.collect_copper_graphics(|cg| cg.collect_root(root, "gr_"));
 
         // Footprints (KiCad 6-10 `footprint` and legacy KiCad 5 `module`).
         for fp in root
@@ -468,14 +470,7 @@ impl<'a> RawBoardCollector<'a> {
                 &mut self.edge_open_segs_mm,
                 &mut self.arc_cap_hits,
             );
-            {
-                let mut cg_collector =
-                    CopperGraphicCollector::new(&self.layer_map, &self.layers, self.arc_tol);
-                cg_collector.collect_slice(fp, "fp_", Some((fx, fy, frot)));
-                self.arc_cap_hits += cg_collector.arc_cap_hits;
-                self.copper_text_count += cg_collector.copper_text_count;
-                self.raw_copper_graphics.extend(cg_collector.out);
-            }
+            self.collect_copper_graphics(|cg| cg.collect_slice(fp, "fp_", Some((fx, fy, frot))));
 
             let fp_zone_connect = parse_zone_connect_override(
                 fp,
