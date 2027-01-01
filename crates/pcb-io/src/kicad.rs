@@ -1693,6 +1693,16 @@ mod tests {
           (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
         )"#;
         fs::write(&pcb_path, minimal_pcb).expect("write .kicad_pcb");
+
+        // Missing sibling .kicad_pro must not emit a read-error warning (kills NotFound guard mutant).
+        let loaded_no_pro = load_kicad_pcb_file(&pcb_path, &KicadLoadOptions::default())
+            .expect("board should load cleanly without sibling .kicad_pro");
+        assert!(
+            loaded_no_pro.warnings.is_empty(),
+            "expected zero warnings when sibling .kicad_pro is absent, got: {:?}",
+            loaded_no_pro.warnings
+        );
+
         fs::write(&pro_path, [0xFFu8, 0xFE, 0xFD]).expect("write invalid UTF-8 .kicad_pro");
 
         let loaded = load_kicad_pcb_file(&pcb_path, &KicadLoadOptions::default())
