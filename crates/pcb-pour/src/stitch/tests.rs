@@ -114,11 +114,13 @@ fn is_via_legal(board: &Board, net_id: NetId, pos: Point, tracks: &[Track], vias
 fn is_track_legal(board: &Board, candidate: &Track, tracks: &[Track], vias: &[Via]) -> bool {
     StaticLegalityIndex::new(board).is_track_legal(
         board,
-        candidate.net,
-        candidate.layer,
-        candidate.start,
-        candidate.end,
-        candidate.width,
+        crate::legality::TrackProbe {
+            net: candidate.net,
+            layer: candidate.layer,
+            start: candidate.start,
+            end: candidate.end,
+            width: candidate.width,
+        },
         tracks,
         vias,
     )

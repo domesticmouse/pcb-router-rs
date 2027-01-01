@@ -251,6 +251,24 @@ impl DynamicCopperIndex {
 ///
 /// Dynamic copper (`tracks` and `vias`) is passed directly as plain slices so callers require
 /// zero mutable rollback state across speculative recovery iterations.
+/// Candidate straight track segment for legality checking.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TrackProbe {
+    pub(crate) net: NetId,
+    pub(crate) layer: LayerId,
+    pub(crate) start: Point,
+    pub(crate) end: Point,
+    pub(crate) width: Nm,
+}
+
+/// Borrowed view of routed tracks/vias paired with their [`DynamicCopperIndex`].
+#[derive(Copy, Clone)]
+pub(crate) struct IndexedCopperView<'a> {
+    pub(crate) tracks: &'a [Track],
+    pub(crate) vias: &'a [Via],
+    pub(crate) dynamic: &'a DynamicCopperIndex,
+}
+
 pub(crate) struct StaticLegalityIndex {
     pad_tree: AabbTree,
     ko_tree: AabbTree,
@@ -567,17 +585,14 @@ impl StaticLegalityIndex {
             .any(|v| self.via_conflicts_with_via(board, &via, margin, v))
     }
 
-    /// Spatially indexed equivalent of [`Self::is_via_legal`] querying `dynamic` instead of
-    /// linearly scanning `tracks` and `vias`.
-    #[expect(clippy::too_many_arguments)]
+    /// Spatially indexed equivalent of [`Self::is_via_legal`] querying `copper.dynamic` instead of
+    /// linearly scanning `copper.tracks` and `copper.vias`.
     pub(crate) fn is_via_legal_indexed(
         &self,
         board: &Board,
         net_id: NetId,
         pos: Point,
-        tracks: &[Track],
-        vias: &[Via],
-        dynamic: &DynamicCopperIndex,
+        copper: IndexedCopperView<'_>,
         extra_clearance_nm: i64,
     ) -> bool {
         let via = self.candidate_through_via(board, net_id, pos);
@@ -595,9 +610,10 @@ impl StaticLegalityIndex {
             .saturating_add(eps_i64));
         let dyn_query = Rect::new(pos, pos).expand(dyn_margin);
 
-        if dynamic
+        if copper
+            .dynamic
             .query_all_tracks_while(dyn_query, |ti| {
-                if self.via_conflicts_with_track(board, &via, margin, &tracks[ti as usize]) {
+                if self.via_conflicts_with_track(board, &via, margin, &copper.tracks[ti as usize]) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -608,9 +624,10 @@ impl StaticLegalityIndex {
             return false;
         }
 
-        dynamic
+        copper
+            .dynamic
             .query_vias_while(dyn_query, |vi| {
-                if self.via_conflicts_with_via(board, &via, margin, &vias[vi as usize]) {
+                if self.via_conflicts_with_via(board, &via, margin, &copper.vias[vi as usize]) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -749,58 +766,46 @@ impl StaticLegalityIndex {
         .has_violation()
     }
 
-    /// Exact DRC-matching legality check for placing a straight track segment on `layer`.
+    /// Exact DRC-matching legality check for placing a straight track segment on `probe.layer`.
     #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn is_track_legal(
         &self,
         board: &Board,
-        net_id: NetId,
-        layer: LayerId,
-        start: Point,
-        end: Point,
-        width: Nm,
+        probe: TrackProbe,
         tracks: &[Track],
         vias: &[Via],
     ) -> bool {
-        let seg = Segment::new(start, end);
-        let seg_bbox = Rect::new(start, end);
-        let half_w = width.half_f64();
+        let seg = Segment::new(probe.start, probe.end);
+        let seg_bbox = Rect::new(probe.start, probe.end);
+        let half_w = probe.width.half_f64();
 
-        if !self.is_track_static_legal(board, net_id, layer, seg, seg_bbox, half_w) {
+        if !self.is_track_static_legal(board, probe.net, probe.layer, seg, seg_bbox, half_w) {
             return false;
         }
         if tracks
             .iter()
-            .any(|tr| self.track_conflicts_with_track(net_id, layer, seg, half_w, tr))
+            .any(|tr| self.track_conflicts_with_track(probe.net, probe.layer, seg, half_w, tr))
         {
             return false;
         }
         !vias
             .iter()
-            .any(|v| self.track_conflicts_with_via(board, net_id, layer, seg, half_w, v))
+            .any(|v| self.track_conflicts_with_via(board, probe.net, probe.layer, seg, half_w, v))
     }
 
-    /// Spatially indexed equivalent of [`Self::is_track_legal`] querying only `layer`'s track
-    /// BVH + tail and the via BVH + tail in `dynamic`.
-    #[expect(clippy::too_many_arguments)]
+    /// Spatially indexed equivalent of [`Self::is_track_legal`] querying only `probe.layer`'s track
+    /// BVH + tail and the via BVH + tail in `copper.dynamic`.
     pub(crate) fn is_track_legal_indexed(
         &self,
         board: &Board,
-        net_id: NetId,
-        layer: LayerId,
-        start: Point,
-        end: Point,
-        width: Nm,
-        tracks: &[Track],
-        vias: &[Via],
-        dynamic: &DynamicCopperIndex,
+        probe: TrackProbe,
+        copper: IndexedCopperView<'_>,
     ) -> bool {
-        let seg = Segment::new(start, end);
-        let seg_bbox = Rect::new(start, end);
-        let half_w = width.half_f64();
+        let seg = Segment::new(probe.start, probe.end);
+        let seg_bbox = Rect::new(probe.start, probe.end);
+        let half_w = probe.width.half_f64();
 
-        if !self.is_track_static_legal(board, net_id, layer, seg, seg_bbox, half_w) {
+        if !self.is_track_static_legal(board, probe.net, probe.layer, seg, seg_bbox, half_w) {
             return false;
         }
 
@@ -811,10 +816,16 @@ impl StaticLegalityIndex {
             .saturating_add(eps_i64));
         let dyn_query = seg_bbox.expand(dyn_margin);
 
-        if dynamic
-            .query_tracks_on_layer_while(layer, dyn_query, |ti| {
-                if self.track_conflicts_with_track(net_id, layer, seg, half_w, &tracks[ti as usize])
-                {
+        if copper
+            .dynamic
+            .query_tracks_on_layer_while(probe.layer, dyn_query, |ti| {
+                if self.track_conflicts_with_track(
+                    probe.net,
+                    probe.layer,
+                    seg,
+                    half_w,
+                    &copper.tracks[ti as usize],
+                ) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -825,15 +836,16 @@ impl StaticLegalityIndex {
             return false;
         }
 
-        dynamic
+        copper
+            .dynamic
             .query_vias_while(dyn_query, |vi| {
                 if self.track_conflicts_with_via(
                     board,
-                    net_id,
-                    layer,
+                    probe.net,
+                    probe.layer,
                     seg,
                     half_w,
-                    &vias[vi as usize],
+                    &copper.vias[vi as usize],
                 ) {
                     ControlFlow::Break(())
                 } else {
@@ -956,20 +968,17 @@ mod tests {
     }
 
     /// Legacy unindexed linear oracle for `is_track_legal` (exact pre-Milestone-1 logic).
-    #[expect(clippy::too_many_arguments)]
     fn linear_is_track_legal(
         board: &Board,
-        net_id: NetId,
-        layer: LayerId,
-        start: Point,
-        end: Point,
-        width: Nm,
+        probe: TrackProbe,
         tracks: &[Track],
         vias: &[Via],
     ) -> bool {
+        let net_id = probe.net;
+        let layer = probe.layer;
         let net_clr = NetClearanceIndex::new(board);
-        let seg = Segment::new(start, end);
-        let half_w = width.half_f64();
+        let seg = Segment::new(probe.start, probe.end);
+        let half_w = probe.width.half_f64();
         if segment_to_board_margin_nm(seg, board)
             < board.rules.edge_clearance.0 as f64 + half_w + LEGAL_SAFETY_EPS_NM
         {
@@ -1318,9 +1327,16 @@ mod tests {
         ];
         for layer in [LayerId(0), LayerId(1), LayerId(2)] {
             for (s, e) in segments {
+                let probe = TrackProbe {
+                    net: gnd,
+                    layer,
+                    start: s,
+                    end: e,
+                    width: Nm(200_000),
+                };
                 assert_eq!(
-                    index.is_track_legal(&board, gnd, layer, s, e, Nm(200_000), &tracks, &vias),
-                    linear_is_track_legal(&board, gnd, layer, s, e, Nm(200_000), &tracks, &vias),
+                    index.is_track_legal(&board, probe, &tracks, &vias),
+                    linear_is_track_legal(&board, probe, &tracks, &vias),
                     "track parity mismatch on {layer:?} {s:?}->{e:?}"
                 );
             }
@@ -1470,14 +1486,17 @@ mod tests {
             }
 
             // Dense via parity grid (including extra clearance = 0 and 350_000).
+            let copper = IndexedCopperView {
+                tracks: &tracks,
+                vias: &vias,
+                dynamic: &dynamic,
+            };
             for extra in [0i64, 350_000] {
                 for ix in 0..=20 {
                     for iy in 0..=20 {
                         let p = Point::nm(ix * 2_000_000, iy * 2_000_000);
                         assert_eq!(
-                            legality.is_via_legal_indexed(
-                                &board, gnd, p, &tracks, &vias, &dynamic, extra
-                            ),
+                            legality.is_via_legal_indexed(&board, gnd, p, copper, extra),
                             linear_is_via_legal(&board, gnd, p, &tracks, &vias, extra),
                             "indexed via parity mismatch at {p:?} extra={extra} phase={phase}"
                         );
@@ -1491,28 +1510,16 @@ mod tests {
                     for iy in 0..=15 {
                         let s = Point::nm(ix * 2_500_000, iy * 2_500_000);
                         let e = Point::nm(ix * 2_500_000 + 1_500_000, iy * 2_500_000 + 500_000);
+                        let probe = TrackProbe {
+                            net: gnd,
+                            layer,
+                            start: s,
+                            end: e,
+                            width: Nm(250_001),
+                        };
                         assert_eq!(
-                            legality.is_track_legal_indexed(
-                                &board,
-                                gnd,
-                                layer,
-                                s,
-                                e,
-                                Nm(250_001),
-                                &tracks,
-                                &vias,
-                                &dynamic
-                            ),
-                            linear_is_track_legal(
-                                &board,
-                                gnd,
-                                layer,
-                                s,
-                                e,
-                                Nm(250_001),
-                                &tracks,
-                                &vias
-                            ),
+                            legality.is_track_legal_indexed(&board, probe, copper),
+                            linear_is_track_legal(&board, probe, &tracks, &vias),
                             "indexed track parity mismatch on {layer:?} {s:?}->{e:?} phase={phase}"
                         );
                     }
@@ -1622,11 +1629,13 @@ mod tests {
         // Legal because TIGHT overrides HV (0.50) down to 0.12!
         assert!(idx.is_track_legal(
             &board,
-            n_hv,
-            LayerId::TOP,
-            Point::mm(6.75, 5.0),
-            Point::mm(6.75, 10.0),
-            Nm::from_mm(0.20),
+            TrackProbe {
+                net: n_hv,
+                layer: LayerId::TOP,
+                start: Point::mm(6.75, 5.0),
+                end: Point::mm(6.75, 10.0),
+                width: Nm::from_mm(0.20),
+            },
             &[],
             &[],
         ));
@@ -1634,11 +1643,13 @@ mod tests {
         // Illegal because BIG overrides HV (0.50) up to 0.65!
         assert!(!idx.is_track_legal(
             &board,
-            n_hv,
-            LayerId::TOP,
-            Point::mm(17.15, 5.0),
-            Point::mm(17.15, 10.0),
-            Nm::from_mm(0.20),
+            TrackProbe {
+                net: n_hv,
+                layer: LayerId::TOP,
+                start: Point::mm(17.15, 5.0),
+                end: Point::mm(17.15, 10.0),
+                width: Nm::from_mm(0.20),
+            },
             &[],
             &[],
         ));
@@ -1827,32 +1838,38 @@ mod tests {
         // Same layer (TOP): exact boundary.
         assert!(!idx.is_track_legal(
             &board,
-            net_a,
-            LayerId::TOP,
-            Point::nm(35_000_000 - 350_015, 7_000_000),
-            Point::nm(35_000_000 - 350_015, 13_000_000),
-            Nm::from_um(200),
+            TrackProbe {
+                net: net_a,
+                layer: LayerId::TOP,
+                start: Point::nm(35_000_000 - 350_015, 7_000_000),
+                end: Point::nm(35_000_000 - 350_015, 13_000_000),
+                width: Nm::from_um(200),
+            },
             &[],
             &[],
         ));
         assert!(idx.is_track_legal(
             &board,
-            net_a,
-            LayerId::TOP,
-            Point::nm(35_000_000 - 350_016, 7_000_000),
-            Point::nm(35_000_000 - 350_016, 13_000_000),
-            Nm::from_um(200),
+            TrackProbe {
+                net: net_a,
+                layer: LayerId::TOP,
+                start: Point::nm(35_000_000 - 350_016, 7_000_000),
+                end: Point::nm(35_000_000 - 350_016, 13_000_000),
+                width: Nm::from_um(200),
+            },
             &[],
             &[],
         ));
         // Different layer (BOTTOM): legal even right on top of TOP copper graphic!
         assert!(idx.is_track_legal(
             &board,
-            net_a,
-            LayerId::BOTTOM,
-            Point::nm(35_000_000, 7_000_000),
-            Point::nm(35_000_000, 13_000_000),
-            Nm::from_um(200),
+            TrackProbe {
+                net: net_a,
+                layer: LayerId::BOTTOM,
+                start: Point::nm(35_000_000, 7_000_000),
+                end: Point::nm(35_000_000, 13_000_000),
+                width: Nm::from_um(200),
+            },
             &[],
             &[],
         ));
@@ -1972,21 +1989,25 @@ mod tests {
         // hole_req = 100 + 250 + 600 + 16 = 950_016.
         assert!(!idx.is_track_legal(
             &board,
-            net_a,
-            LayerId::TOP,
-            Point::nm(30_000_000 + 950_015, 25_000_000),
-            Point::nm(30_000_000 + 950_015, 35_000_000),
-            Nm::from_um(200),
+            TrackProbe {
+                net: net_a,
+                layer: LayerId::TOP,
+                start: Point::nm(30_000_000 + 950_015, 25_000_000),
+                end: Point::nm(30_000_000 + 950_015, 35_000_000),
+                width: Nm::from_um(200),
+            },
             &[],
             std::slice::from_ref(&drill_dom_via),
         ));
         assert!(idx.is_track_legal(
             &board,
-            net_a,
-            LayerId::TOP,
-            Point::nm(30_000_000 + 950_016, 25_000_000),
-            Point::nm(30_000_000 + 950_016, 35_000_000),
-            Nm::from_um(200),
+            TrackProbe {
+                net: net_a,
+                layer: LayerId::TOP,
+                start: Point::nm(30_000_000 + 950_016, 25_000_000),
+                end: Point::nm(30_000_000 + 950_016, 35_000_000),
+                width: Nm::from_um(200),
+            },
             &[],
             std::slice::from_ref(&drill_dom_via),
         ));

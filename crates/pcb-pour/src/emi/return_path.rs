@@ -301,9 +301,11 @@ pub(super) fn run_return_path_pass(
                     board,
                     task.ref_net,
                     pt,
-                    tracks,
-                    &pass_state.vias,
-                    &pass_state.dynamic,
+                    crate::legality::IndexedCopperView {
+                        tracks,
+                        vias: &pass_state.vias,
+                        dynamic: &pass_state.dynamic,
+                    },
                     extra,
                 ) {
                     continue;

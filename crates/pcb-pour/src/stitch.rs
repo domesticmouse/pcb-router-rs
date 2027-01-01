@@ -388,9 +388,11 @@ impl StitchSession<'_> {
             self.board,
             self.net_id,
             pt,
-            self.tracks,
-            self.vias,
-            &self.dynamic,
+            crate::legality::IndexedCopperView {
+                tracks: self.tracks,
+                vias: self.vias,
+                dynamic: &self.dynamic,
+            },
             0,
         ) {
             return false;
@@ -616,9 +618,11 @@ fn run_phase_a_spanning_forest(session: &mut StitchSession<'_>) -> Result<(), Po
                         session.board,
                         session.net_id,
                         pt,
-                        session.tracks,
-                        session.vias,
-                        &session.dynamic,
+                        crate::legality::IndexedCopperView {
+                            tracks: session.tracks,
+                            vias: session.vias,
+                            dynamic: &session.dynamic,
+                        },
                         0,
                     )
                     && make_through_via(session.board, session.net_id, pt).is_some()
