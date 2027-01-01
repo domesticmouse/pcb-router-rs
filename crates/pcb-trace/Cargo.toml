@@ -9,5 +9,8 @@ description = "In-memory indexed routing timeline and event recorder for pcb-rou
 [dependencies]
 pcb-core = { path = "../pcb-core" }
 
+[dev-dependencies]
+proptest = { workspace = true }
+
 [lints]
 workspace = true
