@@ -144,8 +144,10 @@ pub fn export_kicad_pcb_file(
     options: &KicadExportOptions,
 ) -> Result<(), KicadError> {
     let patched = export_kicad_pcb_str(source_pcb, board, solution, metadata, options)?;
-    fs::write(path, patched)
-        .map_err(|e| KicadError::Io(format!("failed to write {}: {e}", path.display())))
+    fs::write(path, patched).map_err(|source| KicadError::Io {
+        context: format!("failed to write {}", path.display()),
+        source,
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

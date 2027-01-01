@@ -6,7 +6,7 @@ use pcb_core::{Board, NetId, Point, Rect};
 use super::index::has_same_net_contact_within;
 use super::{EmiContext, EmiPassKind, EmiPassState, budget_exhausted};
 use crate::PourError;
-use crate::config::{DEFAULT_VIA_FENCE_EXTRA_INSET_NM, EmiStitchingConfig, ViaFenceConfig};
+use crate::config::{DEFAULT_VIA_FENCE_EXTRA_INSET, EmiStitchingConfig, ViaFenceConfig};
 use crate::geom::{
     effective_via_copper_radius_nm, offset_shapes_inward_conservative,
     offset_shapes_outward_conservative, polygon_to_ccw_contour, rect_to_ccw_contour,
@@ -103,7 +103,7 @@ pub(super) fn build_fence_loops(
 ) -> Result<Vec<ClosedLoop>, PourError> {
     let via_copper_r = effective_via_copper_radius_nm(board, net_id);
     let min_edge = board.rules.edge_clearance.0.max(0);
-    let extra = emi_cfg.extra_clearance_nm.max(0);
+    let extra = emi_cfg.extra_clearance.0.max(0);
     // Clamped legal minimum includes safety epsilon so rectangular outlines at exact
     // `legal_min_inset` pass `is_emi_via_legal` without rounding loss.
     let legal_min_inset = min_edge
@@ -113,10 +113,10 @@ pub(super) fn build_fence_loops(
     let default_inset = min_edge
         .max(extra)
         .saturating_add(via_copper_r)
-        .saturating_add(DEFAULT_VIA_FENCE_EXTRA_INSET_NM);
+        .saturating_add(DEFAULT_VIA_FENCE_EXTRA_INSET.0);
     let inset = fence_cfg
-        .perimeter_offset_nm
-        .map_or(default_inset, |ov| ov.max(legal_min_inset));
+        .perimeter_offset
+        .map_or(default_inset, |ov| ov.0.max(legal_min_inset));
 
     let mut loops = Vec::new();
 
@@ -225,12 +225,12 @@ pub(super) fn run_via_fence_pass(
         legality,
         config: emi_cfg,
     } = *ctx;
-    if fence_cfg.spacing_nm <= 0 {
+    if fence_cfg.spacing.0 <= 0 {
         return Ok(());
     }
 
-    let spacing_f = fence_cfg.spacing_nm as f64;
-    let extra = emi_cfg.extra_clearance_nm.max(0);
+    let spacing_f = fence_cfg.spacing.0 as f64;
+    let extra = emi_cfg.extra_clearance.0.max(0);
     let mut placed = 0usize;
 
     'outer: for &net_id in target_nets {

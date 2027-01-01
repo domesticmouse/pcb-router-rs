@@ -672,7 +672,7 @@ fn run_phase_b_rescue_fixpoint(session: &mut StitchSession<'_>) -> Result<(), Po
         )
     });
 
-    let spacing = session.config.island_stitch_spacing_nm.max(drill_overlap_r);
+    let spacing = session.config.island_stitch_spacing.0.max(drill_overlap_r);
 
     for _ in 0..dead_indices.len() {
         let mut rescued_in_pass = 0usize;

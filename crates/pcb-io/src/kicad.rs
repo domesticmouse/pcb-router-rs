@@ -282,11 +282,17 @@ pub struct LoadedKicadBoard {
 }
 
 /// Error returned when reading or importing a KiCad board fails.
-#[derive(Clone, Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum KicadError {
-    /// Filesystem I/O error while reading a `.kicad_pcb` file.
-    #[error("I/O error: {0}")]
-    Io(String),
+    /// Filesystem I/O error while reading or writing a `.kicad_pcb` file.
+    #[error("I/O error: {context}: {source}")]
+    Io {
+        /// Contextual description of the failing I/O operation.
+        context: String,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     /// S-expression syntax error while parsing a `.kicad_pcb` file.
     #[error("{0}")]
     SExpr(#[from] SExprError),
@@ -307,8 +313,10 @@ pub fn load_kicad_pcb_file(
     path: &Path,
     options: &KicadLoadOptions,
 ) -> Result<LoadedKicadBoard, KicadError> {
-    let pcb_src = fs::read_to_string(path)
-        .map_err(|e| KicadError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let pcb_src = fs::read_to_string(path).map_err(|source| KicadError::Io {
+        context: format!("failed to read {}", path.display()),
+        source,
+    })?;
 
     let pro_path = path.with_extension("kicad_pro");
     let pro_src = if pro_path.exists() {
@@ -1221,12 +1229,33 @@ mod tests {
 
     #[test]
     fn kicad_error_display_and_source_chaining() {
-        let io_err = KicadError::Io("failed to read foo.kicad_pcb: not found".to_string());
+        let io_err = KicadError::Io {
+            context: "failed to read foo.kicad_pcb".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+        };
         assert_eq!(
             io_err.to_string(),
             "I/O error: failed to read foo.kicad_pcb: not found"
         );
-        assert!(io_err.source().is_none());
+        let io_source = io_err
+            .source()
+            .expect("KicadError::Io must expose Error::source()")
+            .downcast_ref::<std::io::Error>()
+            .expect("KicadError::Io source must downcast to std::io::Error");
+        assert_eq!(io_source.kind(), std::io::ErrorKind::NotFound);
+
+        let missing_err = load_kicad_pcb_file(
+            Path::new("/nonexistent-dir-for-kicad-io-test/missing.kicad_pcb"),
+            &KicadLoadOptions::default(),
+        )
+        .expect_err("missing .kicad_pcb file must return KicadError::Io");
+        assert!(matches!(missing_err, KicadError::Io { .. }));
+        let missing_io = missing_err
+            .source()
+            .expect("load_kicad_pcb_file I/O error must expose Error::source()")
+            .downcast_ref::<std::io::Error>()
+            .expect("load_kicad_pcb_file I/O error source must downcast to std::io::Error");
+        assert_eq!(missing_io.kind(), std::io::ErrorKind::NotFound);
 
         let sexpr_inner = SExprError {
             line: 7,

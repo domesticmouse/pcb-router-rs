@@ -291,7 +291,7 @@ pub(crate) fn recover_tier1_dogbone(
         .hypot(board.outline.height().0.max(0) as f64)
         .ceil() as i64;
     let max_radius =
-        resolve_escape_max_radius_nm(config.dogbone_max_radius_nm, eff_via_d, track_w, eff_clr)
+        resolve_escape_max_radius_nm(config.dogbone_max_radius, eff_via_d, track_w, eff_clr)
             .min(board_diag);
 
     const RING_STEP_NM: i64 = 125_000; // 0.125 mm

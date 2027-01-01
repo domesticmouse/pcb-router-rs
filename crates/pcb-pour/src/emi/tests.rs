@@ -354,8 +354,8 @@ fn via_fence_respects_inset_clamping_spacing_dedup_slide_and_cutouts() {
     let mut vias_outer_only = Vec::new();
     let cfg_outer = EmiStitchingConfig {
         edge_fence: Some(ViaFenceConfig {
-            spacing_nm: 3_000_000,
-            perimeter_offset_nm: Some(0), // must clamp to legal minimum!
+            spacing: Nm(3_000_000),
+            perimeter_offset: Some(Nm(0)), // must clamp to legal minimum!
             include_cutouts: false,
             max_vias: None,
         }),
@@ -393,8 +393,8 @@ fn via_fence_respects_inset_clamping_spacing_dedup_slide_and_cutouts() {
     let mut vias_with_cutouts = Vec::new();
     let cfg_cutouts = EmiStitchingConfig {
         edge_fence: Some(ViaFenceConfig {
-            spacing_nm: 3_000_000,
-            perimeter_offset_nm: None,
+            spacing: Nm(3_000_000),
+            perimeter_offset: None,
             include_cutouts: true,
             max_vias: None,
         }),
@@ -419,7 +419,7 @@ fn periodic_grid_staggered_vs_orthogonal_pitch_dedup_and_strict_skip() {
     let mut vias_ortho = Vec::new();
     let cfg_ortho = EmiStitchingConfig {
         grid: Some(StitchGridConfig {
-            pitch_nm: 5_000_000,
+            pitch: Nm(5_000_000),
             pattern: GridPattern::Orthogonal,
             max_vias: None,
         }),
@@ -446,7 +446,7 @@ fn periodic_grid_staggered_vs_orthogonal_pitch_dedup_and_strict_skip() {
     let mut vias_stag = Vec::new();
     let cfg_stag = EmiStitchingConfig {
         grid: Some(StitchGridConfig {
-            pitch_nm: 5_000_000,
+            pitch: Nm(5_000_000),
             pattern: GridPattern::Staggered,
             max_vias: None,
         }),
@@ -546,9 +546,9 @@ fn max_vias_and_extra_clearance_are_enforced() {
     // extra_clearance_nm = 5 mm, even (10, 15) is blocked!
     let mut vias_extra = Vec::new();
     let cfg_extra = EmiStitchingConfig {
-        extra_clearance_nm: 5_000_000,
+        extra_clearance: Nm(5_000_000),
         grid: Some(StitchGridConfig {
-            pitch_nm: 5_000_000,
+            pitch: Nm(5_000_000),
             pattern: GridPattern::Orthogonal,
             max_vias: None,
         }),
@@ -765,7 +765,7 @@ fn via_fence_local_slide_recovers_blocked_station_within_quarter_spacing() {
     let fence_cfg = emi_cfg.edge_fence.as_ref().unwrap();
     let loops = build_fence_loops(&board_probe, NetId(1), &emi_cfg, fence_cfg).expect("loops");
     let (_, effective_step, max_slide, _) =
-        fence_loop_subdivision(loops[0].total_len, fence_cfg.spacing_nm as f64).expect("subdiv");
+        fence_loop_subdivision(loops[0].total_len, fence_cfg.spacing.0 as f64).expect("subdiv");
     let blocked_nom = loops[0].sample(effective_step);
 
     // Place a small foreign SMD pad right on `blocked_nom` so delta=0 is illegal,
@@ -1696,7 +1696,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
         &mut v_zero,
         &EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig {
-                max_distance_nm: 0,
+                max_distance: Nm(0),
                 max_vias: None,
             }),
             ..EmiStitchingConfig::default()
@@ -1711,7 +1711,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
         &mut v_zero,
         &EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig {
-                max_distance_nm: 2_000_000,
+                max_distance: Nm(2_000_000),
                 max_vias: Some(0),
             }),
             ..EmiStitchingConfig::default()
@@ -1733,7 +1733,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
         &mut v_ring0,
         &EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig {
-                max_distance_nm: 1_500_000,
+                max_distance: Nm(1_500_000),
                 max_vias: None,
             }),
             ..EmiStitchingConfig::default()
@@ -1806,7 +1806,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
         &mut v_exact,
         &EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig {
-                max_distance_nm: r_min,
+                max_distance: Nm(r_min),
                 max_vias: None,
             }),
             ..EmiStitchingConfig::default()
@@ -1831,7 +1831,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
         &EmiStitchingConfig {
             max_vias: Some(1),
             return_path: Some(ReturnPathStitchConfig {
-                max_distance_nm: 2_000_000,
+                max_distance: Nm(2_000_000),
                 max_vias: None,
             }),
             ..EmiStitchingConfig::default()
@@ -1850,7 +1850,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
         &EmiStitchingConfig {
             max_vias: None,
             return_path: Some(ReturnPathStitchConfig {
-                max_distance_nm: 2_000_000,
+                max_distance: Nm(2_000_000),
                 max_vias: Some(1),
             }),
             ..EmiStitchingConfig::default()
@@ -1882,7 +1882,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
         &mut v_dedup,
         &EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig {
-                max_distance_nm: 1_414_213,
+                max_distance: Nm(1_414_213),
                 max_vias: None,
             }),
             ..EmiStitchingConfig::default()
@@ -1975,7 +1975,7 @@ fn closed_loop_and_build_fence_loops_exact_geometry() {
     board.rules.edge_clearance = Nm(250_000);
     let emi_cfg = EmiStitchingConfig::default();
     let fence_cfg = ViaFenceConfig {
-        perimeter_offset_nm: Some(0),
+        perimeter_offset: Some(Nm(0)),
         ..ViaFenceConfig::default()
     };
     let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("loops");
@@ -2007,11 +2007,11 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
             &mut v,
             &EmiStitchingConfig {
                 edge_fence: Some(ViaFenceConfig {
-                    spacing_nm: 0,
+                    spacing: Nm(0),
                     ..ViaFenceConfig::default()
                 }),
                 grid: Some(StitchGridConfig {
-                    pitch_nm: 0,
+                    pitch: Nm(0),
                     ..StitchGridConfig::default()
                 }),
                 ..EmiStitchingConfig::default()
@@ -2059,7 +2059,7 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
                 ..ViaFenceConfig::default()
             }),
             grid: Some(StitchGridConfig {
-                pitch_nm: 5_000_000,
+                pitch: Nm(5_000_000),
                 pattern: GridPattern::Orthogonal,
                 max_vias: None,
             }),
@@ -2074,8 +2074,8 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
     // Block nominal station k=1 AND all +delta up to +max_slide with a foreign track,
     // so fence MUST slide in the NEGATIVE (-delta) direction!
     let fence_cfg = ViaFenceConfig {
-        spacing_nm: 3_000_000,
-        perimeter_offset_nm: None,
+        spacing: Nm(3_000_000),
+        perimeter_offset: None,
         include_cutouts: false,
         max_vias: None,
     };
@@ -2085,7 +2085,7 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
     };
     let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("loops");
     let (_, effective_step, max_slide, dedup_r) =
-        fence_loop_subdivision(loops[0].total_len, fence_cfg.spacing_nm as f64).expect("subdiv");
+        fence_loop_subdivision(loops[0].total_len, fence_cfg.spacing.0 as f64).expect("subdiv");
     let nom_k1 = loops[0].sample(effective_step);
     let pos_k1 = loops[0].sample(effective_step + 400_000.0);
     // Foreign track covering [nom_k1, nom_k1 + 0.8mm] blocks delta=0 and all +delta!
@@ -2265,7 +2265,7 @@ fn build_fence_loops_handles_extreme_perimeter_offset_without_overflow() {
 
     let emi_cfg = EmiStitchingConfig::default();
     let fence_cfg = ViaFenceConfig {
-        perimeter_offset_nm: Some(i64::MAX),
+        perimeter_offset: Some(Nm(i64::MAX)),
         ..ViaFenceConfig::default()
     };
     let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("no overflow");
@@ -2589,7 +2589,7 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
         &mut vias_grid,
         &EmiStitchingConfig {
             grid: Some(StitchGridConfig {
-                pitch_nm: 5_000_000,
+                pitch: Nm(5_000_000),
                 pattern: GridPattern::Orthogonal,
                 max_vias: None,
             }),
@@ -2646,8 +2646,8 @@ fn via_fence_uniform_subdivision_closes_seam_gap_and_handles_single_station_loop
 
     let pour = fill_zones(&board, &[], &[]).expect("fill");
     let fence_cfg = ViaFenceConfig {
-        spacing_nm: 3_000_000,
-        perimeter_offset_nm: None,
+        spacing: Nm(3_000_000),
+        perimeter_offset: None,
         include_cutouts: false,
         max_vias: None,
     };
@@ -2944,7 +2944,7 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
     };
     let loops3 = build_fence_loops(&board3, NetId(1), &emi_cfg3, &fence_cfg3).expect("loops3");
     let (_, eff3, _, _) =
-        fence_loop_subdivision(loops3[0].total_len, fence_cfg3.spacing_nm as f64).expect("subdiv3");
+        fence_loop_subdivision(loops3[0].total_len, fence_cfg3.spacing.0 as f64).expect("subdiv3");
     let nom1 = loops3[0].sample(eff3);
     let nom3 = loops3[0].sample(3.0 * eff3);
 

@@ -683,7 +683,7 @@ fn pour_pipeline_and_post_pour_stitch_rescue_and_emi_repour() {
 
     let mut cfg = PourPipelineConfig::default();
     cfg.emi.grid = Some(crate::config::StitchGridConfig {
-        pitch_nm: 4_000_000,
+        pitch: Nm(4_000_000),
         ..Default::default()
     });
 
@@ -1683,7 +1683,7 @@ fn stage3b_emi_gate_bisects_offending_via_on_foreign_signal_pour_in_pipeline_and
 
     let emi_cfg = crate::config::EmiStitchingConfig {
         grid: Some(crate::config::StitchGridConfig {
-            pitch_nm: 5_000_000,
+            pitch: Nm(5_000_000),
             pattern: crate::config::GridPattern::Orthogonal,
             max_vias: None,
         }),

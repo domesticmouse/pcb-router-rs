@@ -332,7 +332,7 @@ fn place_smd_fanout_vias(
         let via_d = eff_via_d.0;
         let track_w = task.track_w;
         let max_radius =
-            resolve_escape_max_radius_nm(config.fanout_max_radius_nm, eff_via_d, track_w, eff_clr);
+            resolve_escape_max_radius_nm(config.fanout_max_radius, eff_via_d, track_w, eff_clr);
 
         let pad_layer_trackable =
             layer_allows_tracks(board, pad_layer, config.allow_power_layer_tracks);
