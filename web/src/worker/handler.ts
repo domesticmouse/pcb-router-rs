@@ -199,26 +199,32 @@ export function createWorkerMessageHandler(deps: WorkerHandlerDeps): (msg: Worke
             msg.runId,
             msg.mode,
             (progressMetaJson: string, frameHandle: EncodedFrameHandleLike) => {
-              let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
               try {
-                extracted = extractFrame(frameHandle);
-              } finally {
-                frameHandle.free();
+                let extracted: { frame: DynamicFrameScene; transfer: Transferable[] };
+                try {
+                  extracted = extractFrame(frameHandle);
+                } finally {
+                  frameHandle.free();
+                }
+                const meta = decodeProgressMeta(progressMetaJson);
+                deps.post(
+                  {
+                    type: 'progress',
+                    runId: msg.runId,
+                    totalEvents: meta.totalEvents,
+                    evictedCount: meta.evictedCount,
+                    activePhase: meta.activePhase,
+                    elapsedMs: meta.elapsedMs,
+                    eventMeta: meta.eventMeta,
+                    frame: extracted.frame,
+                  },
+                  extracted.transfer,
+                );
+              } catch (err) {
+                // `js_sys::Function::call2` in `pcb-wasm` catches JS exceptions from `on_progress`,
+                // so report progress decode/buffer errors explicitly rather than letting them drop.
+                postError(err, 'internal', { runId: msg.runId });
               }
-              const meta = decodeProgressMeta(progressMetaJson);
-              deps.post(
-                {
-                  type: 'progress',
-                  runId: msg.runId,
-                  totalEvents: meta.totalEvents,
-                  evictedCount: meta.evictedCount,
-                  activePhase: meta.activePhase,
-                  elapsedMs: meta.elapsedMs,
-                  eventMeta: meta.eventMeta,
-                  frame: extracted.frame,
-                },
-                extracted.transfer,
-              );
             },
           );
 
