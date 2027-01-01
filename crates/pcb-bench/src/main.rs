@@ -1,16 +1,12 @@
 use std::collections::HashSet;
 use std::fs;
-use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
-use clap::Parser;
+use anyhow::{Context as _, Result, bail, ensure};
+use clap::Parser as _;
 use pcb_core::Router;
-use pcb_drc::RouteMetrics;
 use pcb_harness::{
-    FixtureSuiteReport, HarnessConfig, KicadFixture, Scenario, SuiteReport, default_fixtures_dir,
+    FixtureSuiteReport, HarnessConfig, KicadFixture, Scenario, SuiteReport,
     load_kicad_fixtures_filtered, run_kicad_suite, run_suite, sanitize_path_segment, scenarios,
     try_write_reference_svg,
 };
@@ -18,192 +14,14 @@ use pcb_pour::{EmiStitchingConfig, PourPipeline, PourPipelineConfig};
 use pcb_router_grid::GridRouter;
 use pcb_router_shape::ShapeRouter;
 use pcb_svg::SvgOptions;
-use serde::Serialize;
 
+mod cli;
 mod dashboard;
+mod metrics;
 
+use cli::{CliArgs, current_unix_timestamp, format_unix_timestamp, resolve_build_timestamp};
 use dashboard::render_dashboard_html;
-
-const DEFAULT_REPO: &str = "domesticmouse/pcb-router-rs";
-
-fn parse_non_empty_string(s: &str) -> std::result::Result<String, String> {
-    if s.trim().is_empty() {
-        Err("value must be non-empty".to_string())
-    } else {
-        Ok(s.to_string())
-    }
-}
-
-fn parse_non_empty_path(s: &str) -> std::result::Result<PathBuf, String> {
-    if s.trim().is_empty() {
-        Err("path must be non-empty".to_string())
-    } else {
-        Ok(PathBuf::from(s))
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Parser)]
-#[command(
-    name = "pcb-bench",
-    about = "Generates the static HTML/SVG/JSON routing evidence dashboard for GitHub Pages."
-)]
-pub(crate) struct CliArgs {
-    /// Output directory for the generated dashboard site.
-    #[arg(
-        long = "out",
-        value_name = "DIR",
-        default_value = "target/pcb-pages",
-        value_parser = parse_non_empty_path,
-    )]
-    out_dir: PathBuf,
-
-    /// Directory containing KiCad `.kicad_pcb` benchmark fixtures.
-    #[arg(
-        long = "fixtures",
-        value_name = "DIR",
-        value_parser = parse_non_empty_path,
-        conflicts_with = "no_fixtures",
-    )]
-    fixtures: Option<PathBuf>,
-
-    /// Skip KiCad `.kicad_pcb` fixture benchmarks.
-    #[arg(long, conflicts_with_all = ["fixtures", "fixture_filters"])]
-    no_fixtures: bool,
-
-    /// Run only the specified KiCad fixture ID(s) (repeatable).
-    #[arg(
-        long = "fixture",
-        value_name = "ID",
-        value_parser = parse_non_empty_string,
-        conflicts_with = "no_fixtures",
-    )]
-    fixture_filters: Vec<String>,
-
-    /// Run only the specified routing engine(s) (repeatable; defaults to all registered engines).
-    #[arg(
-        long = "engine",
-        value_name = "NAME",
-        value_parser = parse_non_empty_string,
-    )]
-    engine_filters: Vec<String>,
-
-    /// Skip built-in synthetic routing scenarios.
-    #[arg(long)]
-    no_scenarios: bool,
-
-    /// Skip writing SVG board renders and omit SVG links from outputs.
-    #[arg(long)]
-    no_svg: bool,
-
-    /// Run registered routers without the copper pour pipeline.
-    #[arg(long, conflicts_with_all = ["emi_stitch", "pour_config"])]
-    no_pour: bool,
-
-    /// Enable recommended EMI stitching vias in the copper pour pipeline.
-    #[arg(long, conflicts_with = "no_pour")]
-    emi_stitch: bool,
-
-    /// Path to a JSON file overriding `PourPipelineConfig`.
-    #[arg(
-        long,
-        value_name = "PATH",
-        value_parser = parse_non_empty_path,
-        conflicts_with = "no_pour",
-    )]
-    pour_config: Option<PathBuf>,
-
-    /// Git commit SHA recorded in the dashboard metadata.
-    #[arg(long, env = "GITHUB_SHA", value_name = "SHA")]
-    commit: Option<String>,
-
-    /// Git branch or tag name recorded in the dashboard metadata.
-    #[arg(long = "ref", env = "GITHUB_REF_NAME", value_name = "REF")]
-    git_ref: Option<String>,
-
-    /// GitHub `owner/name` repository slug recorded in the dashboard metadata.
-    #[arg(long, env = "GITHUB_REPOSITORY", value_name = "OWNER/REPO")]
-    repo: Option<String>,
-
-    /// Explicit Unix timestamp in seconds (overrides `SOURCE_DATE_EPOCH` and wall-clock time).
-    #[arg(long, value_name = "UNIX_SECS")]
-    timestamp: Option<i64>,
-
-    /// Exit non-zero if any non-baseline engine fails DRC, pour-scenario warning checks, or fixture expectations.
-    #[arg(long)]
-    strict: bool,
-
-    /// Worker threads per suite: `0` = auto (all CPUs), `1` = strictly serial, `N > 1` = N-thread pool.
-    #[arg(
-        short = 'j',
-        long,
-        value_name = "N",
-        default_value_t = 1,
-        conflicts_with = "serial"
-    )]
-    jobs: usize,
-
-    /// Force strictly serial execution (equivalent to `--jobs 1`).
-    #[arg(long, conflicts_with = "jobs")]
-    serial: bool,
-}
-
-impl CliArgs {
-    fn resolve_git_metadata(&mut self) {
-        self.resolve_git_metadata_with(detect_git_sha, detect_git_branch);
-    }
-
-    fn resolve_git_metadata_with(
-        &mut self,
-        detect_sha: impl FnOnce() -> String,
-        detect_branch: impl FnOnce() -> String,
-    ) {
-        if self.commit.as_deref().is_none_or(str::is_empty) {
-            self.commit = Some(detect_sha());
-        }
-        if self.git_ref.as_deref().is_none_or(str::is_empty) {
-            self.git_ref = Some(detect_branch());
-        }
-        if self.repo.as_deref().is_none_or(str::is_empty) {
-            self.repo = Some(DEFAULT_REPO.to_string());
-        }
-    }
-
-    fn commit(&self) -> &str {
-        self.commit.as_deref().unwrap_or("")
-    }
-
-    fn git_ref(&self) -> &str {
-        self.git_ref.as_deref().unwrap_or("")
-    }
-
-    fn repo(&self) -> &str {
-        self.repo.as_deref().unwrap_or("")
-    }
-
-    fn run_scenarios(&self) -> bool {
-        !self.no_scenarios
-    }
-
-    fn write_svgs(&self) -> bool {
-        !self.no_svg
-    }
-
-    fn fixtures_dir(&self) -> Option<PathBuf> {
-        if self.no_fixtures {
-            None
-        } else {
-            Some(self.fixtures.clone().unwrap_or_else(default_fixtures_dir))
-        }
-    }
-
-    fn effective_jobs(&self) -> Option<NonZeroUsize> {
-        if self.serial {
-            NonZeroUsize::new(1)
-        } else {
-            NonZeroUsize::new(self.jobs)
-        }
-    }
-}
+use metrics::render_metrics_json;
 
 struct RegisteredEngine {
     router: Box<dyn Router>,
@@ -267,79 +85,61 @@ impl EngineRun {
     }
 }
 
-fn detect_git_sha() -> String {
-    Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "local".to_string())
-}
+/// Validate that every `EngineRun` aligns 1:1 with `scenarios_list` and `kicad_fixtures`
+/// in both length and identifier order before positional rendering.
+pub(crate) fn validate_run_alignment(
+    scenarios_list: &[Scenario],
+    kicad_fixtures: &[KicadFixture],
+    runs: &[EngineRun],
+) -> Result<()> {
+    for run in runs {
+        ensure!(
+            run.report.outcomes.len() == scenarios_list.len(),
+            "engine '{}' produced {} scenario outcomes, expected {}",
+            run.report.router_name,
+            run.report.outcomes.len(),
+            scenarios_list.len()
+        );
+        for (idx, (outcome, scenario)) in run
+            .report
+            .outcomes
+            .iter()
+            .zip(scenarios_list.iter())
+            .enumerate()
+        {
+            ensure!(
+                outcome.scenario_id == scenario.id,
+                "engine '{}' scenario outcome[{idx}] id '{}' does not match expected '{}'",
+                run.report.router_name,
+                outcome.scenario_id,
+                scenario.id
+            );
+        }
 
-fn detect_git_branch() -> String {
-    Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "local".to_string())
-}
-
-fn format_unix_timestamp(secs: i64) -> String {
-    // Format Unix epoch seconds as UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ) without external crates.
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    // Howard Hinnant's civil-from-days algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
-}
-
-fn current_unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// Resolve the build timestamp in Unix seconds with precedence:
-/// `--timestamp <unix_secs>` -> `SOURCE_DATE_EPOCH` -> `now()` (`SystemTime::now()`).
-fn resolve_build_timestamp(
-    cli_timestamp: Option<i64>,
-    source_date_epoch: Option<&str>,
-    now: impl FnOnce() -> i64,
-) -> Result<i64> {
-    if let Some(secs) = cli_timestamp {
-        return Ok(secs);
-    }
-    if let Some(raw) = source_date_epoch {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let secs = trimmed.parse::<i64>().with_context(|| {
-                format!("invalid SOURCE_DATE_EPOCH value {raw:?}: expected integer Unix seconds")
-            })?;
-            return Ok(secs);
+        ensure!(
+            run.fixture_report.outcomes.len() == kicad_fixtures.len(),
+            "engine '{}' produced {} KiCad fixture outcomes, expected {}",
+            run.report.router_name,
+            run.fixture_report.outcomes.len(),
+            kicad_fixtures.len()
+        );
+        for (idx, (outcome, fixture)) in run
+            .fixture_report
+            .outcomes
+            .iter()
+            .zip(kicad_fixtures.iter())
+            .enumerate()
+        {
+            ensure!(
+                outcome.fixture_id == fixture.id,
+                "engine '{}' KiCad fixture outcome[{idx}] id '{}' does not match expected '{}'",
+                run.report.router_name,
+                outcome.fixture_id,
+                fixture.id
+            );
         }
     }
-    Ok(now())
+    Ok(())
 }
 
 /// Load the effective [`PourPipelineConfig`] from CLI flags (`None` when `--no-pour` is set).
@@ -428,402 +228,6 @@ fn select_engines(
         .into_iter()
         .filter(|e| filters.iter().any(|f| f == e.router.name()))
         .collect())
-}
-
-fn round_decimals(value: f64, places: u32) -> f64 {
-    let scale = 10_f64.powi(places as i32);
-    (value * scale).round() / scale
-}
-
-#[derive(Serialize)]
-struct MetricsReport<'a> {
-    repository: &'a str,
-    commit: &'a str,
-    git_ref: &'a str,
-    generated_at: &'a str,
-    scenarios: Vec<MetricsScenario<'a>>,
-    engines: Vec<MetricsEngine<'a>>,
-    kicad_fixtures: Vec<MetricsKicadFixture<'a>>,
-}
-
-#[derive(Serialize)]
-struct MetricsScenario<'a> {
-    id: &'a str,
-    description: &'a str,
-    width_mm: f64,
-    height_mm: f64,
-    layers: usize,
-    nets: usize,
-    pads: usize,
-}
-
-#[derive(Serialize)]
-struct MetricsEngine<'a> {
-    name: &'a str,
-    slug: &'a str,
-    tagline: &'a str,
-    is_baseline: bool,
-    passed: usize,
-    total: usize,
-    total_wirelength_mm: f64,
-    total_vias: usize,
-    total_drc_violations: usize,
-    total_elapsed_ms: f64,
-    total_drc_elapsed_ms: f64,
-    scenario_peak_heap_bytes: Option<u64>,
-    peak_heap_bytes: Option<u64>,
-    outcomes: Vec<MetricsScenarioOutcome<'a>>,
-}
-
-#[derive(Serialize)]
-struct MetricsWidthFidelity {
-    under_target_wirelength_mm: f64,
-    under_target_track_count: usize,
-    wide_net_target_compliance_pct: Option<f64>,
-}
-
-impl From<&RouteMetrics> for MetricsWidthFidelity {
-    fn from(metrics: &RouteMetrics) -> Self {
-        Self {
-            under_target_wirelength_mm: round_decimals(metrics.under_target_wirelength_mm, 3),
-            under_target_track_count: metrics.under_target_track_count,
-            wide_net_target_compliance_pct: metrics
-                .wide_net_target_compliance_pct
-                .map(|pct| round_decimals(pct, 2)),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct MetricsPhaseTiming<'a> {
-    name: &'a str,
-    elapsed_ms: f64,
-}
-
-#[derive(Serialize)]
-struct MetricsScenarioOutcome<'a> {
-    scenario_id: &'a str,
-    passed: bool,
-    routed_nets: usize,
-    total_nets: usize,
-    wirelength_mm: f64,
-    signal_wirelength_mm: f64,
-    poured_net_wirelength_mm: f64,
-    #[serde(flatten)]
-    width_fidelity: MetricsWidthFidelity,
-    tracks: usize,
-    vias: usize,
-    signal_via_count: usize,
-    stitching_via_count: usize,
-    zone_count: usize,
-    dead_copper_islands: usize,
-    drc_violations: usize,
-    drc_warnings: usize,
-    iterations: u32,
-    elapsed_ms: f64,
-    drc_elapsed_ms: f64,
-    estimated_heap_bytes: Option<u64>,
-    notes: &'a [String],
-    phases: Vec<MetricsPhaseTiming<'a>>,
-    svg: Option<String>,
-    error: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct MetricsKicadFixture<'a> {
-    id: &'a str,
-    file: &'a str,
-    description: &'a str,
-    width_mm: f64,
-    height_mm: f64,
-    layers: usize,
-    nets: usize,
-    pads: usize,
-    expect_pass: bool,
-    rule_source: String,
-    reference: MetricsKicadReference,
-    results: Vec<MetricsKicadResult<'a>>,
-}
-
-#[derive(Serialize)]
-struct MetricsKicadReference {
-    passed: bool,
-    routed_nets: usize,
-    total_nets: usize,
-    wirelength_mm: f64,
-    signal_wirelength_mm: f64,
-    poured_net_wirelength_mm: f64,
-    #[serde(flatten)]
-    width_fidelity: MetricsWidthFidelity,
-    tracks: usize,
-    vias: usize,
-    signal_via_count: usize,
-    stitching_via_count: usize,
-    zones: usize,
-    zone_count: usize,
-    dead_copper_islands: usize,
-    drc_violations: usize,
-    drc_warnings: usize,
-    drc_elapsed_ms: f64,
-    svg: Option<String>,
-}
-
-#[derive(Serialize)]
-struct MetricsKicadResult<'a> {
-    engine: &'a str,
-    slug: &'a str,
-    is_baseline: bool,
-    expect_pass: bool,
-    passed: bool,
-    status: &'a str,
-    routed_nets: usize,
-    total_nets: usize,
-    wirelength_mm: f64,
-    signal_wirelength_mm: f64,
-    poured_net_wirelength_mm: f64,
-    #[serde(flatten)]
-    width_fidelity: MetricsWidthFidelity,
-    wirelength_delta_mm: f64,
-    wirelength_ratio: Option<f64>,
-    tracks: usize,
-    vias: usize,
-    signal_via_count: usize,
-    stitching_via_count: usize,
-    via_delta: isize,
-    zone_count: usize,
-    dead_copper_islands: usize,
-    drc_violations: usize,
-    drc_warnings: usize,
-    drc_delta: isize,
-    iterations: u32,
-    elapsed_ms: f64,
-    drc_elapsed_ms: f64,
-    estimated_heap_bytes: Option<u64>,
-    max_heap_mib: Option<f64>,
-    budget_violations: &'a [String],
-    notes: &'a [String],
-    phases: Vec<MetricsPhaseTiming<'a>>,
-    svg: Option<String>,
-    error: Option<&'a str>,
-}
-
-fn render_metrics_json(
-    args: &CliArgs,
-    generated_at: &str,
-    scenarios_list: &[Scenario],
-    kicad_fixtures: &[KicadFixture],
-    runs: &[EngineRun],
-) -> String {
-    let scenarios = scenarios_list
-        .iter()
-        .map(|sc| MetricsScenario {
-            id: sc.id,
-            description: sc.description,
-            width_mm: round_decimals(sc.board.outline.width().as_mm(), 2),
-            height_mm: round_decimals(sc.board.outline.height().as_mm(), 2),
-            layers: sc.board.layers.len(),
-            nets: sc.board.nets.len(),
-            pads: sc.board.pads.len(),
-        })
-        .collect();
-
-    let engines = runs
-        .iter()
-        .map(|run| {
-            let totals = run.totals();
-
-            let outcomes = run
-                .report
-                .outcomes
-                .iter()
-                .map(|o| MetricsScenarioOutcome {
-                    scenario_id: &o.scenario_id,
-                    passed: o.passed(),
-                    routed_nets: o.drc.metrics.routed_nets,
-                    total_nets: o.drc.metrics.total_nets,
-                    wirelength_mm: round_decimals(o.drc.metrics.total_wirelength_mm, 3),
-                    signal_wirelength_mm: round_decimals(o.drc.metrics.signal_wirelength_mm, 3),
-                    poured_net_wirelength_mm: round_decimals(
-                        o.drc.metrics.poured_net_wirelength_mm,
-                        3,
-                    ),
-                    width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
-                    tracks: o.drc.metrics.track_count,
-                    vias: o.drc.metrics.via_count,
-                    signal_via_count: o.drc.metrics.signal_via_count,
-                    stitching_via_count: o.drc.metrics.stitching_via_count,
-                    zone_count: o.drc.metrics.zone_count,
-                    dead_copper_islands: o.drc.metrics.dead_copper_islands,
-                    drc_violations: o.drc.error_count(),
-                    drc_warnings: o.drc.metrics.drc_warnings,
-                    iterations: o.stats.iterations,
-                    elapsed_ms: round_decimals(o.stats.elapsed_ms, 3),
-                    drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
-                    estimated_heap_bytes: o.stats.estimated_heap_bytes,
-                    notes: &o.stats.notes,
-                    phases: o
-                        .stats
-                        .phases
-                        .iter()
-                        .map(|p| MetricsPhaseTiming {
-                            name: &p.name,
-                            elapsed_ms: round_decimals(p.elapsed_ms, 3),
-                        })
-                        .collect(),
-                    svg: args
-                        .write_svgs()
-                        .then(|| format!("{}/{}.svg", run.slug, o.scenario_id)),
-                    error: o.error.as_deref(),
-                })
-                .collect();
-
-            MetricsEngine {
-                name: &run.report.router_name,
-                slug: &run.slug,
-                tagline: run.tagline,
-                is_baseline: run.is_baseline,
-                passed: totals.passed,
-                total: totals.total,
-                total_wirelength_mm: round_decimals(totals.total_wirelength_mm, 3),
-                total_vias: totals.total_vias,
-                total_drc_violations: totals.total_drc_violations,
-                total_elapsed_ms: round_decimals(totals.total_elapsed_ms, 3),
-                total_drc_elapsed_ms: round_decimals(totals.total_drc_elapsed_ms, 3),
-                scenario_peak_heap_bytes: run.scenario_peak_heap_bytes(),
-                peak_heap_bytes: run.peak_heap_bytes(),
-                outcomes,
-            }
-        })
-        .collect();
-
-    let kicad_fixtures = kicad_fixtures
-        .iter()
-        .enumerate()
-        .map(|(fi, fx)| {
-            let file_name = fx
-                .path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("board.kicad_pcb");
-            let results = runs
-                .iter()
-                .map(|run| {
-                    let o = &run.fixture_report.outcomes[fi];
-                    MetricsKicadResult {
-                        engine: &run.report.router_name,
-                        slug: &run.slug,
-                        is_baseline: run.is_baseline,
-                        expect_pass: o.expect_pass,
-                        passed: o.passed(),
-                        status: o.status(args.strict).label(),
-                        routed_nets: o.drc.metrics.routed_nets,
-                        total_nets: o.drc.metrics.total_nets,
-                        wirelength_mm: round_decimals(o.drc.metrics.total_wirelength_mm, 3),
-                        signal_wirelength_mm: round_decimals(o.drc.metrics.signal_wirelength_mm, 3),
-                        poured_net_wirelength_mm: round_decimals(
-                            o.drc.metrics.poured_net_wirelength_mm,
-                            3,
-                        ),
-                        width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
-                        wirelength_delta_mm: round_decimals(o.comparison.wirelength_delta_mm, 3),
-                        wirelength_ratio: o
-                            .comparison
-                            .wirelength_ratio
-                            .map(|r| round_decimals(r, 4)),
-                        tracks: o.drc.metrics.track_count,
-                        vias: o.drc.metrics.via_count,
-                        signal_via_count: o.drc.metrics.signal_via_count,
-                        stitching_via_count: o.drc.metrics.stitching_via_count,
-                        via_delta: o.comparison.via_delta,
-                        zone_count: o.drc.metrics.zone_count,
-                        dead_copper_islands: o.drc.metrics.dead_copper_islands,
-                        drc_violations: o.drc.error_count(),
-                        drc_warnings: o.drc.metrics.drc_warnings,
-                        drc_delta: o.comparison.drc_delta,
-                        iterations: o.stats.iterations,
-                        elapsed_ms: round_decimals(o.stats.elapsed_ms, 3),
-                        drc_elapsed_ms: round_decimals(o.drc_elapsed_ms, 3),
-                        estimated_heap_bytes: o.stats.estimated_heap_bytes,
-                        max_heap_mib: fx
-                            .expectation
-                            .for_engine(&run.report.router_name)
-                            .max_heap_mib,
-                        budget_violations: &o.budget_violations,
-                        notes: &o.stats.notes,
-                        phases: o
-                            .stats
-                            .phases
-                            .iter()
-                            .map(|p| MetricsPhaseTiming {
-                                name: &p.name,
-                                elapsed_ms: round_decimals(p.elapsed_ms, 3),
-                            })
-                            .collect(),
-                        svg: args
-                            .write_svgs()
-                            .then(|| format!("kicad/{}/{}.svg", run.slug, fx.id)),
-                        error: o.error.as_deref(),
-                    }
-                })
-                .collect();
-
-            MetricsKicadFixture {
-                id: &fx.id,
-                file: file_name,
-                description: &fx.description,
-                width_mm: round_decimals(fx.board.outline.width().as_mm(), 2),
-                height_mm: round_decimals(fx.board.outline.height().as_mm(), 2),
-                layers: fx.board.layers.len(),
-                nets: fx.board.nets.len(),
-                pads: fx.board.pads.len(),
-                expect_pass: fx.expectation.expect_pass,
-                rule_source: fx.metadata.rule_source.to_string(),
-                reference: MetricsKicadReference {
-                    passed: fx.reference_drc.is_clean(),
-                    routed_nets: fx.reference_drc.metrics.routed_nets,
-                    total_nets: fx.reference_drc.metrics.total_nets,
-                    wirelength_mm: round_decimals(fx.reference_drc.metrics.total_wirelength_mm, 3),
-                    signal_wirelength_mm: round_decimals(
-                        fx.reference_drc.metrics.signal_wirelength_mm,
-                        3,
-                    ),
-                    poured_net_wirelength_mm: round_decimals(
-                        fx.reference_drc.metrics.poured_net_wirelength_mm,
-                        3,
-                    ),
-                    width_fidelity: MetricsWidthFidelity::from(&fx.reference_drc.metrics),
-                    tracks: fx.reference_drc.metrics.track_count,
-                    vias: fx.reference_drc.metrics.via_count,
-                    signal_via_count: fx.reference_drc.metrics.signal_via_count,
-                    stitching_via_count: fx.reference_drc.metrics.stitching_via_count,
-                    zones: fx.reference.zones.len(),
-                    zone_count: fx.reference_drc.metrics.zone_count,
-                    dead_copper_islands: fx.reference_drc.metrics.dead_copper_islands,
-                    drc_violations: fx.reference_drc.error_count(),
-                    drc_warnings: fx.reference_drc.metrics.drc_warnings,
-                    drc_elapsed_ms: round_decimals(fx.reference_drc_elapsed_ms, 3),
-                    svg: args
-                        .write_svgs()
-                        .then(|| format!("kicad-reference/{}.svg", fx.id)),
-                },
-                results,
-            }
-        })
-        .collect();
-
-    let report = MetricsReport {
-        repository: args.repo(),
-        commit: args.commit(),
-        git_ref: args.git_ref(),
-        generated_at,
-        scenarios,
-        engines,
-        kicad_fixtures,
-    };
-
-    let mut out = serde_json::to_string_pretty(&report).expect("metrics JSON serialization");
-    out.push('\n');
-    out
 }
 
 fn write_file(path: &Path, content: &str) -> Result<()> {
@@ -999,14 +403,14 @@ fn main() -> Result<()> {
         &scenarios_list,
         &kicad_fixtures,
         &runs,
-    );
+    )?;
     let dashboard_html = render_dashboard_html(
         &args,
         &generated_at,
         &scenarios_list,
         &kicad_fixtures,
         &runs,
-    );
+    )?;
 
     write_file(&args.out_dir.join("metrics.json"), &metrics_json)?;
     write_file(&args.out_dir.join("index.html"), &dashboard_html)?;
@@ -1025,26 +429,15 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::ffi::{OsStr, OsString};
+    use std::num::NonZeroUsize;
+    use std::path::PathBuf;
+    use std::process::Command;
 
     use clap::error::ErrorKind;
-    use clap::{CommandFactory as _, FromArgMatches as _};
+
+    use crate::cli::parse_args_from;
 
     use super::*;
-
-    /// Parse CLI arguments in tests with all `Arg::env` bindings stripped so ambient CI
-    /// `GITHUB_*` environment variables cannot leak into unit tests.
-    pub(crate) fn parse_args_from<I, S>(iter: I) -> std::result::Result<CliArgs, clap::Error>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<OsString> + Clone,
-    {
-        let argv =
-            std::iter::once(OsString::from("pcb-bench")).chain(iter.into_iter().map(Into::into));
-        let cmd = CliArgs::command().mut_args(|arg| arg.env(None::<&str>));
-        let matches = cmd.try_get_matches_from(argv)?;
-        CliArgs::from_arg_matches(&matches)
-    }
 
     #[derive(Copy, Clone, Debug, Default)]
     pub(crate) struct StubRouter;
@@ -1090,228 +483,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn cli_command_debug_assert() {
-        CliArgs::command().debug_assert();
-    }
-
-    #[test]
-    fn format_unix_timestamp_handles_epoch_leaps_and_centuries() {
-        // Unix epoch and pre-epoch negative second
-        assert_eq!(format_unix_timestamp(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_unix_timestamp(-1), "1969-12-31T23:59:59Z");
-
-        // 400-year leap day (2000 is a leap year)
-        assert_eq!(format_unix_timestamp(951_782_400), "2000-02-29T00:00:00Z");
-
-        // Ordinary leap year (2024-02-29)
-        assert_eq!(format_unix_timestamp(1_709_210_096), "2024-02-29T12:34:56Z");
-
-        // Non-leap year boundary (2025-02-28 -> 2025-03-01)
-        assert_eq!(format_unix_timestamp(1_740_787_199), "2025-02-28T23:59:59Z");
-        assert_eq!(format_unix_timestamp(1_740_787_200), "2025-03-01T00:00:00Z");
-
-        // Century non-leap year boundary (2100 is not a leap year)
-        assert_eq!(format_unix_timestamp(4_107_542_399), "2100-02-28T23:59:59Z");
-        assert_eq!(format_unix_timestamp(4_107_542_400), "2100-03-01T00:00:00Z");
-
-        // Typical recent timestamp
-        assert_eq!(format_unix_timestamp(1_776_262_929), "2026-04-15T14:22:09Z");
-    }
-
-    #[test]
-    fn parse_args_from_defaults_preserve_ci_behavior() {
-        let args = parse_args_from::<[&str; 0], &str>([]).unwrap();
-        assert_eq!(args.out_dir, PathBuf::from("target/pcb-pages"));
-        assert_eq!(args.fixtures_dir(), Some(default_fixtures_dir()));
-        assert!(args.fixture_filters.is_empty());
-        assert!(args.engine_filters.is_empty());
-        assert!(args.run_scenarios());
-        assert!(args.write_svgs());
-        assert!(!args.strict);
-        assert_eq!(args.effective_jobs(), NonZeroUsize::new(1));
-        assert!(args.commit.is_none());
-        assert!(args.git_ref.is_none());
-        assert!(args.repo.is_none());
-
-        let ci_args = parse_args_from(["--out", "_site"]).unwrap();
-        assert_eq!(ci_args.out_dir, PathBuf::from("_site"));
-        assert_eq!(ci_args.fixtures_dir(), Some(default_fixtures_dir()));
-        assert!(ci_args.fixture_filters.is_empty());
-        assert!(ci_args.run_scenarios());
-        assert!(ci_args.write_svgs());
-        assert!(!ci_args.strict);
-        assert_eq!(ci_args.effective_jobs(), NonZeroUsize::new(1));
-    }
-
-    #[test]
-    fn parse_args_from_supports_single_and_repeatable_fixture_flags() {
-        let single = parse_args_from(["--fixture", "sample_breakout"]).unwrap();
-        assert_eq!(single.fixture_filters, vec!["sample_breakout"]);
-
-        let multi = parse_args_from([
-            "--no-scenarios",
-            "--no-svg",
-            "--fixture",
-            "combined_unit",
-            "--fixture",
-            "drum_sequencer",
-        ])
-        .unwrap();
-        assert!(!multi.run_scenarios());
-        assert!(!multi.write_svgs());
-        assert_eq!(
-            multi.fixture_filters,
-            vec!["combined_unit", "drum_sequencer"]
-        );
-
-        let custom_dir = parse_args_from(["--fixtures", "/tmp/custom-fixtures"]).unwrap();
-        assert_eq!(
-            custom_dir.fixtures_dir(),
-            Some(PathBuf::from("/tmp/custom-fixtures"))
-        );
-
-        let no_fixtures = parse_args_from(["--no-fixtures"]).unwrap();
-        assert_eq!(no_fixtures.fixtures_dir(), None);
-    }
-
-    #[test]
-    fn parse_args_from_supports_no_scenarios_no_svg_and_help() {
-        let args = parse_args_from(["--no-scenarios", "--no-svg", "--strict"]).unwrap();
-        assert!(!args.run_scenarios());
-        assert!(!args.write_svgs());
-        assert!(args.strict);
-
-        let help_long = parse_args_from(["--help"]).unwrap_err();
-        assert_eq!(help_long.kind(), ErrorKind::DisplayHelp);
-
-        let help_short = parse_args_from(["-h"]).unwrap_err();
-        assert_eq!(help_short.kind(), ErrorKind::DisplayHelp);
-    }
-
-    #[test]
-    fn parse_args_from_rejects_missing_or_conflicting_fixture_flags() {
-        let missing = parse_args_from(["--fixture"]).unwrap_err();
-        assert_eq!(missing.kind(), ErrorKind::InvalidValue);
-        assert!(
-            missing.to_string().contains("--fixture"),
-            "unexpected error: {missing}"
-        );
-
-        let empty = parse_args_from(["--fixture", ""]).unwrap_err();
-        assert_eq!(empty.kind(), ErrorKind::ValueValidation);
-        assert!(
-            empty.to_string().contains("non-empty"),
-            "unexpected error: {empty}"
-        );
-
-        let conflict =
-            parse_args_from(["--no-fixtures", "--fixture", "sample_breakout"]).unwrap_err();
-        assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
-        assert!(
-            conflict.to_string().contains("--no-fixtures"),
-            "unexpected error: {conflict}"
-        );
-
-        let dir_conflict =
-            parse_args_from(["--no-fixtures", "--fixtures", "/tmp/kicad"]).unwrap_err();
-        assert_eq!(dir_conflict.kind(), ErrorKind::ArgumentConflict);
-
-        let unknown = parse_args_from(["--bogus"]).unwrap_err();
-        assert_eq!(unknown.kind(), ErrorKind::UnknownArgument);
-        assert!(
-            unknown.to_string().contains("--bogus"),
-            "unexpected error: {unknown}"
-        );
-    }
-
-    #[test]
-    fn parse_args_from_supports_jobs_and_serial_flags_and_rejects_conflicts() {
-        let default_args = parse_args_from::<[&str; 0], &str>([]).unwrap();
-        assert_eq!(default_args.jobs, 1);
-        assert!(!default_args.serial);
-        assert_eq!(default_args.effective_jobs(), NonZeroUsize::new(1));
-
-        let auto_long = parse_args_from(["--jobs", "0"]).unwrap();
-        assert_eq!(auto_long.effective_jobs(), None);
-
-        let auto_short = parse_args_from(["-j", "0"]).unwrap();
-        assert_eq!(auto_short.effective_jobs(), None);
-
-        let one = parse_args_from(["--jobs", "1"]).unwrap();
-        assert_eq!(one.effective_jobs(), NonZeroUsize::new(1));
-
-        let four = parse_args_from(["-j", "4"]).unwrap();
-        assert_eq!(four.effective_jobs(), NonZeroUsize::new(4));
-
-        let serial = parse_args_from(["--serial"]).unwrap();
-        assert!(serial.serial);
-        assert_eq!(serial.effective_jobs(), NonZeroUsize::new(1));
-
-        for conflict_argv in [
-            ["--jobs", "4", "--serial"],
-            ["-j", "0", "--serial"],
-            ["--jobs", "1", "--serial"],
-        ] {
-            let err = parse_args_from(conflict_argv).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
-        }
-
-        let neg = parse_args_from(["--jobs=-1"]).unwrap_err();
-        assert_eq!(neg.kind(), ErrorKind::ValueValidation);
-
-        let non_num = parse_args_from(["--jobs", "many"]).unwrap_err();
-        assert_eq!(non_num.kind(), ErrorKind::ValueValidation);
-    }
-
-    #[test]
-    fn cli_wires_github_env_vars_and_resolves_empty_or_missing_fallbacks() {
-        let cmd = CliArgs::command();
-        let env_for = |id: &str| {
-            cmd.get_arguments()
-                .find(|a| a.get_id() == id)
-                .and_then(|a| a.get_env())
-        };
-        assert_eq!(env_for("commit"), Some(OsStr::new("GITHUB_SHA")));
-        assert_eq!(env_for("git_ref"), Some(OsStr::new("GITHUB_REF_NAME")));
-        assert_eq!(env_for("repo"), Some(OsStr::new("GITHUB_REPOSITORY")));
-
-        // None values fall back to git detection / default repo.
-        let mut none_args = parse_args_from::<[&str; 0], &str>([]).unwrap();
-        none_args.resolve_git_metadata_with(|| "detected_sha".into(), || "detected_branch".into());
-        assert_eq!(none_args.commit(), "detected_sha");
-        assert_eq!(none_args.git_ref(), "detected_branch");
-        assert_eq!(none_args.repo(), DEFAULT_REPO);
-
-        // Empty-string values (e.g. `GITHUB_SHA=""` or `--commit ""`) also fall back.
-        let mut empty_args = parse_args_from(["--commit", "", "--ref", "", "--repo", ""]).unwrap();
-        assert_eq!(empty_args.commit.as_deref(), Some(""));
-        assert_eq!(empty_args.git_ref.as_deref(), Some(""));
-        assert_eq!(empty_args.repo.as_deref(), Some(""));
-        empty_args.resolve_git_metadata_with(|| "fallback_sha".into(), || "fallback_branch".into());
-        assert_eq!(empty_args.commit(), "fallback_sha");
-        assert_eq!(empty_args.git_ref(), "fallback_branch");
-        assert_eq!(empty_args.repo(), DEFAULT_REPO);
-
-        // Non-empty explicit values are preserved without invoking fallbacks.
-        let mut explicit = parse_args_from([
-            "--commit",
-            "deadbeef",
-            "--ref",
-            "release/v1",
-            "--repo",
-            "acme/pcb",
-        ])
-        .unwrap();
-        explicit.resolve_git_metadata_with(
-            || panic!("detect_sha should not be called when commit is non-empty"),
-            || panic!("detect_branch should not be called when ref is non-empty"),
-        );
-        assert_eq!(explicit.commit(), "deadbeef");
-        assert_eq!(explicit.git_ref(), "release/v1");
-        assert_eq!(explicit.repo(), "acme/pcb");
-    }
-
-    #[test]
     fn write_file_and_load_pour_config_attach_path_context_on_error() {
         let err = write_file(Path::new("/nonexistent_dir_147/out.txt"), "hello").unwrap_err();
         let msg = format!("{err:#}");
@@ -1338,126 +509,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn render_metrics_and_html_surface_drc_timing_and_heap_bytes() {
-        let fixtures =
-            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
-                .unwrap();
-        let mut fixture = fixtures.into_iter().next().unwrap();
-        fixture.reference_drc_elapsed_ms = 3.21;
-
-        let cfg = HarnessConfig {
-            output_dir: None,
-            svg_options: SvgOptions::default(),
-            write_reference_svgs: false,
-            jobs: NonZeroUsize::new(1),
-        };
-        let sc = scenarios::all_scenarios()
-            .into_iter()
-            .take(1)
-            .collect::<Vec<_>>();
-        let mut report = run_suite(&StubRouter, &sc, &cfg);
-        report.outcomes[0].drc_elapsed_ms = 0.75;
-        report.outcomes[0].stats.estimated_heap_bytes = Some(4_194_304);
-
-        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
-        fx_report.outcomes[0].drc_elapsed_ms = 1.85;
-        fx_report.outcomes[0].reference_drc_elapsed_ms = 3.21;
-        fx_report.outcomes[0].stats.estimated_heap_bytes = None;
-
-        let mut runs = vec![EngineRun {
-            slug: "stub-router".into(),
-            tagline: "stub",
-            is_baseline: true,
-            report,
-            fixture_report: fx_report,
-        }];
-
-        let mut args = parse_args_from([
-            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
-        ])
-        .unwrap();
-        let fx_slice = std::slice::from_ref(&fixture);
-
-        let json_no_svg = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        let parsed_no_svg: serde_json::Value = serde_json::from_str(&json_no_svg).unwrap();
-        assert_eq!(parsed_no_svg["engines"][0]["total_drc_elapsed_ms"], 0.75);
-        assert_eq!(
-            parsed_no_svg["engines"][0]["outcomes"][0]["drc_elapsed_ms"],
-            0.75
-        );
-        assert_eq!(
-            parsed_no_svg["engines"][0]["outcomes"][0]["estimated_heap_bytes"],
-            4_194_304
-        );
-        assert!(parsed_no_svg["engines"][0]["outcomes"][0]["svg"].is_null());
-        assert_eq!(
-            parsed_no_svg["kicad_fixtures"][0]["reference"]["drc_elapsed_ms"],
-            3.21
-        );
-        assert!(parsed_no_svg["kicad_fixtures"][0]["reference"]["svg"].is_null());
-        assert_eq!(
-            parsed_no_svg["kicad_fixtures"][0]["results"][0]["drc_elapsed_ms"],
-            1.85
-        );
-        assert!(parsed_no_svg["kicad_fixtures"][0]["results"][0]["estimated_heap_bytes"].is_null());
-        assert!(parsed_no_svg["kicad_fixtures"][0]["results"][0]["svg"].is_null());
-
-        runs[0].fixture_report.outcomes[0]
-            .stats
-            .estimated_heap_bytes = Some(7_864_320);
-        let html_no_svg =
-            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        assert!(html_no_svg.contains("Scenario DRC Time"));
-        assert!(html_no_svg.contains("Scenario Peak Heap"));
-        assert!(html_no_svg.contains("All-Suite Peak Heap"));
-        assert!(html_no_svg.contains("4.0 MiB"));
-        assert!(html_no_svg.contains("7.5 MiB"));
-        assert!(html_no_svg.contains("drc 3.21ms"));
-        assert!(html_no_svg.contains("drc 1.85ms"));
-        assert!(!html_no_svg.contains(r#"class="svg-btn""#));
-
-        // --no-scenarios omits scenario tables while preserving KiCad section and filter bar.
-        let html_no_scenarios =
-            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &[], fx_slice, &runs);
-        assert!(!html_no_scenarios.contains(r#"id="engines-heading""#));
-        assert!(!html_no_scenarios.contains(r#"id="matrix-heading""#));
-        assert!(html_no_scenarios.contains(r#"id="kicad-heading""#));
-        assert!(html_no_scenarios.contains(r#"class="filter-bar""#));
-
-        // Default write_svgs() = true emits SVG paths in JSON and zoom buttons in HTML.
-        args.no_svg = false;
-        let json_with_svg =
-            render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        let parsed_with_svg: serde_json::Value = serde_json::from_str(&json_with_svg).unwrap();
-        assert_eq!(
-            parsed_with_svg["engines"][0]["outcomes"][0]["svg"],
-            "stub-router/direct_two_pad.svg"
-        );
-        assert_eq!(
-            parsed_with_svg["kicad_fixtures"][0]["reference"]["svg"],
-            "kicad-reference/sample_breakout.svg"
-        );
-        assert_eq!(
-            parsed_with_svg["kicad_fixtures"][0]["results"][0]["svg"],
-            "kicad/stub-router/sample_breakout.svg"
-        );
-        assert_eq!(
-            parsed_with_svg["kicad_fixtures"][0]["results"][0]["estimated_heap_bytes"],
-            7_864_320
-        );
-
-        let html_with_svg =
-            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        assert!(html_with_svg.contains(r#"class="svg-btn""#));
-    }
-
-    #[test]
     fn dashboard_legend_uses_role_based_labels_and_svg_palette() {
         let args = parse_args_from([
             "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
         ])
         .unwrap();
-        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &[], &[], &[]);
+        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &[], &[], &[]).unwrap();
 
         assert!(html.contains(r##"style="background:#ef4444"></span>F.Cu (Top)</span>"##));
         assert!(html.contains(r##"style="background:#3b82f6"></span>B.Cu (Bottom)</span>"##));
@@ -1467,44 +524,6 @@ pub(crate) mod tests {
         assert!(!html.contains("B.Cu (L1)"));
         assert!(!html.contains("In1.Cu (L2)"));
         assert!(!html.contains("In2.Cu (L3)"));
-    }
-
-    #[test]
-    fn parse_args_from_supports_pour_cli_switches_and_rejects_conflicts() {
-        let def = parse_args_from::<[&str; 0], &str>([]).unwrap();
-        assert!(!def.no_pour);
-        assert!(!def.emi_stitch);
-        assert!(def.pour_config.is_none());
-
-        let no_pour = parse_args_from(["--no-pour"]).unwrap();
-        assert!(no_pour.no_pour);
-
-        let emi = parse_args_from(["--emi-stitch"]).unwrap();
-        assert!(emi.emi_stitch);
-
-        let cfg = parse_args_from(["--pour-config", "pour.json"]).unwrap();
-        assert_eq!(cfg.pour_config, Some(PathBuf::from("pour.json")));
-
-        let both = parse_args_from(["--pour-config", "pour.json", "--emi-stitch"]).unwrap();
-        assert!(both.emi_stitch);
-        assert_eq!(both.pour_config, Some(PathBuf::from("pour.json")));
-
-        let missing = parse_args_from(["--pour-config"]).unwrap_err();
-        assert_eq!(missing.kind(), ErrorKind::InvalidValue);
-        assert!(missing.to_string().contains("--pour-config"));
-
-        let empty = parse_args_from(["--pour-config", ""]).unwrap_err();
-        assert_eq!(empty.kind(), ErrorKind::ValueValidation);
-        assert!(empty.to_string().contains("non-empty"));
-
-        let conflict_emi = parse_args_from(["--no-pour", "--emi-stitch"]).unwrap_err();
-        assert_eq!(conflict_emi.kind(), ErrorKind::ArgumentConflict);
-        assert!(conflict_emi.to_string().contains("--no-pour"));
-
-        let conflict_cfg =
-            parse_args_from(["--no-pour", "--pour-config", "pour.json"]).unwrap_err();
-        assert_eq!(conflict_cfg.kind(), ErrorKind::ArgumentConflict);
-        assert!(conflict_cfg.to_string().contains("--no-pour"));
     }
 
     #[test]
@@ -1625,289 +644,6 @@ pub(crate) mod tests {
         assert!(msg.contains("bogus-router"), "unexpected error: {msg}");
         assert!(msg.contains("grid-pathfinder"), "unexpected error: {msg}");
         assert!(msg.contains("shape-pathfinder"), "unexpected error: {msg}");
-    }
-
-    #[test]
-    fn render_metrics_and_html_surface_peak_heap_budgets_and_stats_notes() {
-        let fixtures =
-            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
-                .unwrap();
-        let mut fixture = fixtures.into_iter().next().unwrap();
-        fixture.expectation.max_heap_mib = Some(64.0);
-
-        let cfg = HarnessConfig {
-            output_dir: None,
-            svg_options: SvgOptions::default(),
-            write_reference_svgs: false,
-            jobs: NonZeroUsize::new(1),
-        };
-        let sc = scenarios::all_scenarios()
-            .into_iter()
-            .take(1)
-            .collect::<Vec<_>>();
-        let mut report = run_suite(&StubRouter, &sc, &cfg);
-        report.outcomes[0].stats.estimated_heap_bytes = Some(524_288); // 512.0 KiB
-        report.outcomes[0].stats.notes =
-            vec!["iters=2 conflicts=0 pops=140 ns/pop=420 peak_heap=524288B".to_string()];
-
-        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
-        fx_report.outcomes[0].stats.estimated_heap_bytes = Some(12 * 1024 * 1024); // 12.0 MiB
-        fx_report.outcomes[0].stats.notes = vec![
-            "iters=4 conflicts=0 unrouted=0 pops=900 ns/pop=510 peak_heap=12582912B".to_string(),
-            "pour: zones=1 stitch=2".to_string(),
-        ];
-
-        let runs = vec![EngineRun {
-            slug: "shape-pathfinder".into(),
-            tagline: "shape",
-            is_baseline: false,
-            report,
-            fixture_report: fx_report,
-        }];
-        let args = parse_args_from([
-            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
-        ])
-        .unwrap();
-        let fx_slice = std::slice::from_ref(&fixture);
-
-        let json_str = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(parsed["engines"][0]["scenario_peak_heap_bytes"], 524_288);
-        assert_eq!(parsed["engines"][0]["peak_heap_bytes"], 12 * 1024 * 1024);
-        assert_eq!(
-            parsed["engines"][0]["outcomes"][0]["notes"][0],
-            "iters=2 conflicts=0 pops=140 ns/pop=420 peak_heap=524288B"
-        );
-        assert_eq!(
-            parsed["kicad_fixtures"][0]["results"][0]["max_heap_mib"],
-            64.0
-        );
-        assert_eq!(
-            parsed["kicad_fixtures"][0]["results"][0]["notes"][0],
-            "iters=4 conflicts=0 unrouted=0 pops=900 ns/pop=510 peak_heap=12582912B"
-        );
-        assert_eq!(
-            parsed["kicad_fixtures"][0]["results"][0]["notes"][1],
-            "pour: zones=1 stitch=2"
-        );
-
-        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        assert!(html.contains("512.0 KiB"));
-        assert!(html.contains("12.0 MiB / 64 MiB"));
-        assert!(html.contains(r#"class="delta-good">12.0 MiB / 64 MiB</span>"#));
-        assert!(html.contains("iters=2 conflicts=0 pops=140 ns/pop=420 peak_heap=524288B"));
-        assert!(
-            html.contains("iters=4 conflicts=0 unrouted=0 pops=900 ns/pop=510 peak_heap=12582912B")
-        );
-        assert!(html.contains("pour: zones=1 stitch=2"));
-    }
-
-    #[test]
-    fn render_metrics_and_html_surface_poured_board_breakdowns() {
-        let sc = vec![scenarios::two_layer_gnd_stitching()];
-        let cfg = HarnessConfig {
-            output_dir: None,
-            svg_options: SvgOptions::default(),
-            write_reference_svgs: false,
-            jobs: NonZeroUsize::new(1),
-        };
-        let router = PourPipeline::new(GridRouter::default());
-        let report = run_suite(&router, &sc, &cfg);
-        assert!(report.all_passed());
-        assert!(report.outcomes[0].drc.metrics.zone_count >= 1);
-        assert!(report.outcomes[0].drc.metrics.stitching_via_count >= 1);
-
-        let console = report.summary_table();
-        assert!(console.contains("sig_vias="));
-        assert!(console.contains("stitch="));
-        assert!(console.contains("zones="));
-        assert!(console.contains("dead="));
-        assert!(console.contains("warn="));
-
-        let runs = vec![EngineRun {
-            slug: "grid-pathfinder".into(),
-            tagline: "poured",
-            is_baseline: false,
-            report,
-            fixture_report: FixtureSuiteReport {
-                router_name: "grid-pathfinder".into(),
-                outcomes: Vec::new(),
-            },
-        }];
-        let args = parse_args_from([
-            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
-        ])
-        .unwrap();
-
-        let json_str = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        let o = &parsed["engines"][0]["outcomes"][0];
-        assert!(o["signal_wirelength_mm"].is_number());
-        assert!(o["poured_net_wirelength_mm"].is_number());
-        assert!(o["signal_via_count"].is_number());
-        assert!(o["stitching_via_count"].as_u64().unwrap() >= 1);
-        assert!(o["zone_count"].as_u64().unwrap() >= 1);
-        assert_eq!(o["dead_copper_islands"], 0);
-        assert_eq!(o["drc_warnings"], 0);
-
-        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
-        assert!(html.contains("sig/pour "));
-        assert!(html.contains("sig_vias "));
-        assert!(html.contains("stitch "));
-        assert!(html.contains("zones "));
-        assert!(html.contains("dead 0"));
-        assert!(html.contains("warn 0"));
-    }
-
-    #[test]
-    fn render_metrics_and_html_surface_width_fidelity_metrics() {
-        let fixtures =
-            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
-                .unwrap();
-        let mut fixture = fixtures.into_iter().next().unwrap();
-        fixture.reference_drc.metrics.under_target_wirelength_mm = 1.25;
-        fixture.reference_drc.metrics.under_target_track_count = 2;
-        fixture.reference_drc.metrics.wide_net_target_compliance_pct = Some(87.5);
-
-        let cfg = HarnessConfig {
-            output_dir: None,
-            svg_options: SvgOptions::default(),
-            write_reference_svgs: false,
-            jobs: NonZeroUsize::new(1),
-        };
-        let sc = scenarios::all_scenarios()
-            .into_iter()
-            .take(1)
-            .collect::<Vec<_>>();
-        let mut report = run_suite(&StubRouter, &sc, &cfg);
-        report.outcomes[0].drc.metrics.under_target_wirelength_mm = 0.75;
-        report.outcomes[0].drc.metrics.under_target_track_count = 1;
-        report.outcomes[0]
-            .drc
-            .metrics
-            .wide_net_target_compliance_pct = Some(92.345);
-
-        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
-        fx_report.outcomes[0].drc.metrics.under_target_wirelength_mm = 2.5;
-        fx_report.outcomes[0].drc.metrics.under_target_track_count = 3;
-        fx_report.outcomes[0]
-            .drc
-            .metrics
-            .wide_net_target_compliance_pct = Some(75.0);
-
-        let runs = vec![EngineRun {
-            slug: "naive-straight".into(),
-            tagline: "baseline",
-            is_baseline: true,
-            report,
-            fixture_report: fx_report,
-        }];
-        let args = parse_args_from([
-            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
-        ])
-        .unwrap();
-        let fx_slice = std::slice::from_ref(&fixture);
-
-        let json_str = render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-
-        let sc_out = &parsed["engines"][0]["outcomes"][0];
-        assert_eq!(sc_out["under_target_wirelength_mm"], 0.75);
-        assert_eq!(sc_out["under_target_track_count"], 1);
-        assert_eq!(sc_out["wide_net_target_compliance_pct"], 92.35);
-
-        let ref_out = &parsed["kicad_fixtures"][0]["reference"];
-        assert_eq!(ref_out["under_target_wirelength_mm"], 1.25);
-        assert_eq!(ref_out["under_target_track_count"], 2);
-        assert_eq!(ref_out["wide_net_target_compliance_pct"], 87.5);
-
-        let fx_out = &parsed["kicad_fixtures"][0]["results"][0];
-        assert_eq!(fx_out["under_target_wirelength_mm"], 2.5);
-        assert_eq!(fx_out["under_target_track_count"], 3);
-        assert_eq!(fx_out["wide_net_target_compliance_pct"], 75.0);
-
-        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs);
-        assert!(html.contains("under_target 0.75mm (1) · wide_ok 92.3%"));
-        assert!(html.contains("under_target 1.25mm (2) · wide_ok 87.5%"));
-        assert!(html.contains("under_target 2.50mm (3) · wide_ok 75.0%"));
-    }
-
-    #[test]
-    fn render_metrics_serializes_phases_for_scenarios_and_kicad_fixtures() {
-        let fixtures =
-            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
-                .unwrap();
-        let fixture = fixtures.into_iter().next().unwrap();
-
-        let cfg = HarnessConfig {
-            output_dir: None,
-            svg_options: SvgOptions::default(),
-            write_reference_svgs: false,
-            jobs: NonZeroUsize::new(1),
-        };
-        let sc = vec![scenarios::direct_two_pad()];
-        let mut report = run_suite(&StubRouter, &sc, &cfg);
-        report.outcomes[0].stats.phases = vec![
-            pcb_core::PhaseTiming {
-                name: "shape.init".into(),
-                elapsed_ms: 1.23456,
-            },
-            pcb_core::PhaseTiming {
-                name: "shape.pathfinder".into(),
-                elapsed_ms: 9.8764,
-            },
-        ];
-
-        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
-        fx_report.outcomes[0].stats.phases = vec![
-            pcb_core::PhaseTiming {
-                name: "pour.stage0_fanout".into(),
-                elapsed_ms: 0.5,
-            },
-            pcb_core::PhaseTiming {
-                name: "pour.stage2_initial_fill".into(),
-                elapsed_ms: 12.3456,
-            },
-        ];
-
-        let runs = vec![EngineRun {
-            slug: "stub-router".into(),
-            tagline: "stub",
-            is_baseline: false,
-            report,
-            fixture_report: fx_report,
-        }];
-        let args = parse_args_from([
-            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
-        ])
-        .unwrap();
-
-        let json_str = render_metrics_json(
-            &args,
-            "2026-01-01T00:00:00Z",
-            &sc,
-            std::slice::from_ref(&fixture),
-            &runs,
-        );
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-
-        let sc_phases = parsed["engines"][0]["outcomes"][0]["phases"]
-            .as_array()
-            .expect("scenario phases array");
-        assert_eq!(sc_phases.len(), 2);
-        assert_eq!(sc_phases[0]["name"], "shape.init");
-        assert_eq!(sc_phases[0]["elapsed_ms"], 1.235);
-        assert_eq!(sc_phases[1]["name"], "shape.pathfinder");
-        assert_eq!(sc_phases[1]["elapsed_ms"], 9.876);
-
-        let fx_phases = parsed["kicad_fixtures"][0]["results"][0]["phases"]
-            .as_array()
-            .expect("kicad fixture phases array");
-        assert_eq!(fx_phases.len(), 2);
-        assert_eq!(fx_phases[0]["name"], "pour.stage0_fanout");
-        assert_eq!(fx_phases[0]["elapsed_ms"], 0.5);
-        assert_eq!(fx_phases[1]["name"], "pour.stage2_initial_fill");
-        assert_eq!(fx_phases[1]["elapsed_ms"], 12.346);
     }
 
     #[test]
@@ -2303,103 +1039,6 @@ pub(crate) mod tests {
         assert!(
             !out_override_true.status.success(),
             "per-engine expect_pass=true must override fixture expect_pass=false and gate DRC"
-        );
-    }
-
-    #[test]
-    fn resolve_build_timestamp_precedence_and_cli_parsing() {
-        // 1. --timestamp overrides SOURCE_DATE_EPOCH and wall-clock time.
-        assert_eq!(
-            resolve_build_timestamp(Some(1_700_000_000), Some("not-a-number"), || 999).unwrap(),
-            1_700_000_000
-        );
-        // 2. SOURCE_DATE_EPOCH overrides wall-clock time when --timestamp is absent.
-        assert_eq!(
-            resolve_build_timestamp(None, Some(" 1709210096 "), || 999).unwrap(),
-            1_709_210_096
-        );
-        // 3. Empty or missing SOURCE_DATE_EPOCH falls back to SystemTime::now().
-        assert_eq!(resolve_build_timestamp(None, None, || 42).unwrap(), 42);
-        assert_eq!(resolve_build_timestamp(None, Some(""), || 42).unwrap(), 42);
-        assert_eq!(
-            resolve_build_timestamp(None, Some("   "), || 42).unwrap(),
-            42
-        );
-        // 4. Malformed SOURCE_DATE_EPOCH fails closed.
-        let err = resolve_build_timestamp(None, Some("bogus"), || 42).unwrap_err();
-        assert!(
-            err.to_string().contains("SOURCE_DATE_EPOCH"),
-            "unexpected error: {err}"
-        );
-
-        // 5. CLI flag parsing for --timestamp and empty path rejection on --fixtures/--out.
-        let args = parse_args_from(["--timestamp", "1709210096"]).unwrap();
-        assert_eq!(args.timestamp, Some(1_709_210_096));
-        assert_eq!(
-            parse_args_from(["--fixtures", ""]).unwrap_err().kind(),
-            ErrorKind::ValueValidation
-        );
-        assert_eq!(
-            parse_args_from(["--out", "   "]).unwrap_err().kind(),
-            ErrorKind::ValueValidation
-        );
-    }
-
-    #[test]
-    fn render_metrics_emits_scenario_error_and_per_engine_expect_pass() {
-        let fixtures =
-            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
-                .unwrap();
-        let mut fixture = fixtures.into_iter().next().unwrap();
-        fixture.expectation.expect_pass = true;
-        fixture.expectation.engines.insert(
-            "stub-router".to_string(),
-            pcb_harness::EngineFixtureOverride {
-                expect_pass: Some(false),
-                ..Default::default()
-            },
-        );
-
-        let cfg = HarnessConfig {
-            output_dir: None,
-            svg_options: SvgOptions::default(),
-            write_reference_svgs: false,
-            jobs: NonZeroUsize::new(1),
-        };
-        let sc = vec![scenarios::direct_two_pad()];
-        let mut report = run_suite(&StubRouter, &sc, &cfg);
-        report.outcomes[0].error = Some("simulated synthetic failure".to_string());
-        let fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
-        assert!(!fx_report.outcomes[0].expect_pass);
-
-        let runs = vec![EngineRun {
-            slug: "stub-router".into(),
-            tagline: "stub",
-            is_baseline: false,
-            report,
-            fixture_report: fx_report,
-        }];
-        let args = parse_args_from([
-            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
-        ])
-        .unwrap();
-
-        let json_str = render_metrics_json(
-            &args,
-            "2026-01-01T00:00:00Z",
-            &sc,
-            std::slice::from_ref(&fixture),
-            &runs,
-        );
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(
-            parsed["engines"][0]["outcomes"][0]["error"],
-            "simulated synthetic failure"
-        );
-        assert_eq!(parsed["kicad_fixtures"][0]["expect_pass"], true);
-        assert_eq!(
-            parsed["kicad_fixtures"][0]["results"][0]["expect_pass"],
-            false
         );
     }
 

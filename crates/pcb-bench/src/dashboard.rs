@@ -1,9 +1,11 @@
+use anyhow::{Context as _, Result};
 use askama::Template;
 use pcb_drc::{DrcReport, RouteMetrics};
 use pcb_harness::{FixtureStatus, KicadFixture, Scenario, format_heap_bytes};
 use pcb_svg::{LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP};
 
-use crate::{CliArgs, EngineRun};
+use crate::cli::CliArgs;
+use crate::{EngineRun, validate_run_alignment};
 
 const MAX_DISPLAYED_DRC_VIOLATIONS: usize = 12;
 
@@ -360,7 +362,8 @@ pub(crate) fn render_dashboard_html(
     scenarios_list: &[Scenario],
     kicad_fixtures: &[KicadFixture],
     runs: &[EngineRun],
-) -> String {
+) -> Result<String> {
+    validate_run_alignment(scenarios_list, kicad_fixtures, runs)?;
     let short_sha: String = args.commit().chars().take(7).collect();
     let is_local_commit = args.commit() == "local";
 
@@ -586,7 +589,7 @@ pub(crate) fn render_dashboard_html(
         kicad_fixtures,
     }
     .render()
-    .expect("dashboard template rendering")
+    .context("failed to render dashboard HTML template")
 }
 
 #[cfg(test)]
@@ -610,7 +613,7 @@ mod tests {
         I: IntoIterator<Item = S>,
         S: Into<OsString> + Clone,
     {
-        crate::tests::parse_args_from(iter).unwrap()
+        crate::cli::parse_args_from(iter).unwrap()
     }
 
     fn serial_no_output_cfg() -> HarnessConfig {
@@ -667,7 +670,8 @@ mod tests {
             &sc,
             std::slice::from_ref(&fixture),
             &runs,
-        );
+        )
+        .unwrap();
 
         // No raw injected tags or unescaped attribute payloads may appear.
         assert!(!html.contains(r#"<script>alert("x")</script>"#));
@@ -720,7 +724,7 @@ mod tests {
             "acme/pcb",
         ]);
         let remote_html =
-            render_dashboard_html(&remote_args, "2026-01-01T00:00:00Z", &[], &[], &[]);
+            render_dashboard_html(&remote_args, "2026-01-01T00:00:00Z", &[], &[], &[]).unwrap();
         assert!(remote_html.contains(
             r#"<a href="https://github.com/acme/pcb/commit/0123456789abcdef"><code>0123456</code></a>"#
         ));
@@ -728,7 +732,8 @@ mod tests {
         let local_args = parse_args_from([
             "--no-svg", "--commit", "local", "--ref", "dev", "--repo", "acme/pcb",
         ]);
-        let local_html = render_dashboard_html(&local_args, "2026-01-01T00:00:00Z", &[], &[], &[]);
+        let local_html =
+            render_dashboard_html(&local_args, "2026-01-01T00:00:00Z", &[], &[], &[]).unwrap();
         assert!(local_html.contains("<span>commit: <code>local</code></span>"));
         assert!(!local_html.contains("/commit/local"));
     }
@@ -778,7 +783,8 @@ mod tests {
             &sc,
             std::slice::from_ref(&fixture),
             &runs,
-        );
+        )
+        .unwrap();
 
         // Filter bar appears exactly once when both scenarios and fixtures are present.
         assert_eq!(html.matches(r#"class="filter-bar""#).count(), 1);
@@ -871,7 +877,7 @@ mod tests {
             }
         };
 
-        let runs = vec![make_run("grid-pathfinder"), make_run("shape-pathfinder")];
+        let mut runs = vec![make_run("grid-pathfinder"), make_run("shape-pathfinder")];
         let args = parse_args_from(["--commit", "abc1234", "--ref", "main", "--repo", "o/r"]);
 
         let html = render_dashboard_html(
@@ -880,7 +886,8 @@ mod tests {
             &sc,
             std::slice::from_ref(&fixture),
             &runs,
-        );
+        )
+        .unwrap();
 
         // 1. Top header link to Interactive Viewer.
         assert!(
@@ -938,8 +945,11 @@ mod tests {
         );
 
         // When only synthetic scenarios are rendered, only the header link is present.
+        for run in &mut runs {
+            run.fixture_report.outcomes.clear();
+        }
         let synthetic_only_html =
-            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs).unwrap();
         assert_eq!(synthetic_only_html.matches("./viewer/").count(), 1);
     }
 
@@ -993,7 +1003,7 @@ mod tests {
         let args = parse_args_from([
             "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
         ]);
-        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs);
+        let html = render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, &[], &runs).unwrap();
 
         // Scenario router error renders open details block with escaped message.
         assert!(html.contains(r#"<details class="drc-list" open>"#));

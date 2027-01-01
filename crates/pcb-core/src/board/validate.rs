@@ -389,6 +389,18 @@ impl Board {
     /// NPTH mounting holes centered inside `Edge.Cuts` cutouts. Callers requiring
     /// strict substrate containment should check [`Board::contains_point`] directly.
     pub fn validate(&self) -> Result<(), BoardValidationError> {
+        let layer_ids = self.validate_layers()?;
+        self.validate_outline()?;
+        let floors = self.validate_design_rules()?;
+        let net_ids = self.validate_nets(floors)?;
+        self.validate_pads(&layer_ids, &net_ids)?;
+        self.validate_keepouts(&layer_ids)?;
+        self.validate_zones(&layer_ids, &net_ids)?;
+        self.validate_copper_graphics(&layer_ids)?;
+        Ok(())
+    }
+
+    fn validate_layers(&self) -> Result<HashSet<LayerId>, BoardValidationError> {
         // 1. Layers: non-empty, <= u8::MAX, unique, strictly increasing stackup order.
         if self.layers.is_empty() {
             return Err(BoardValidationError::EmptyLayers);
@@ -424,7 +436,10 @@ impl Board {
             layer_ids.insert(layer.id);
             prev_layer = Some(layer.id);
         }
+        Ok(layer_ids)
+    }
 
+    fn validate_outline(&self) -> Result<(), BoardValidationError> {
         // 2. Board outline, outline_polygon, and cutouts.
         let outline_w = self.outline.width();
         let outline_h = self.outline.height();
@@ -445,7 +460,10 @@ impl Board {
         for (i, cutout) in self.cutouts.iter().enumerate() {
             validate_polygon(cutout, || format!("cutout[{i}]"))?;
         }
+        Ok(())
+    }
 
+    fn validate_design_rules(&self) -> Result<ValidatedRuleFloors, BoardValidationError> {
         // 3. Global design rules (Routing Targets + DRC Floors).
         if self.rules.trace_width <= Nm::ZERO {
             return Err(BoardValidationError::InvalidDesignRule {
@@ -580,7 +598,17 @@ impl Board {
                 value: eff_min_ar,
             });
         }
+        Ok(ValidatedRuleFloors {
+            min_via_diameter: eff_min_vd,
+            min_via_drill: eff_min_vdr,
+            min_via_annular_ring: eff_min_ar,
+        })
+    }
 
+    fn validate_nets(
+        &self,
+        floors: ValidatedRuleFloors,
+    ) -> Result<HashSet<NetId>, BoardValidationError> {
         // 4. Nets: unique NetId and valid per-net rule overrides.
         let mut net_ids = HashSet::with_capacity(self.nets.len());
         for net in &self.nets {
@@ -629,7 +657,7 @@ impl Board {
                 });
             }
             if let Some(vd) = net.via_diameter
-                && (vd <= Nm::ZERO || vd < eff_min_vd)
+                && (vd <= Nm::ZERO || vd < floors.min_via_diameter)
             {
                 return Err(BoardValidationError::InvalidNetRule {
                     net: net.id,
@@ -639,7 +667,7 @@ impl Board {
                 });
             }
             if let Some(vdr) = net.via_drill
-                && (vdr <= Nm::ZERO || vdr < eff_min_vdr)
+                && (vdr <= Nm::ZERO || vdr < floors.min_via_drill)
             {
                 return Err(BoardValidationError::InvalidNetRule {
                     net: net.id,
@@ -668,7 +696,7 @@ impl Board {
                     });
                 }
                 let eff_ar = Nm((eff_vd.0 - eff_vdr.0) / 2);
-                if eff_ar < eff_min_ar {
+                if eff_ar < floors.min_via_annular_ring {
                     return Err(BoardValidationError::InvalidNetRule {
                         net: net.id,
                         net_name: net.name.clone(),
@@ -686,7 +714,14 @@ impl Board {
                 }
             }
         }
+        Ok(net_ids)
+    }
 
+    fn validate_pads(
+        &self,
+        layer_ids: &HashSet<LayerId>,
+        net_ids: &HashSet<NetId>,
+    ) -> Result<(), BoardValidationError> {
         // 5. Pads: unique PadId, referential integrity, outline containment, shape/drill/rotation.
         let mut pad_ids = HashSet::with_capacity(self.pads.len());
         for pad in &self.pads {
@@ -701,7 +736,7 @@ impl Board {
                     net: net_id,
                 });
             }
-            if let Err(err) = validate_layer_set(&pad.layers, &layer_ids) {
+            if let Err(err) = validate_layer_set(&pad.layers, layer_ids) {
                 return Err(match err {
                     LayerSetError::Empty => BoardValidationError::EmptyPadLayers {
                         pad: pad.name.clone(),
@@ -742,10 +777,13 @@ impl Board {
                 });
             }
         }
+        Ok(())
+    }
 
+    fn validate_keepouts(&self, layer_ids: &HashSet<LayerId>) -> Result<(), BoardValidationError> {
         // 6. Keepouts: layer references, active restrictions, positive rect, polygon validity & rect enclosure.
         for keepout in &self.keepouts {
-            if let Err(err) = validate_layer_set(&keepout.layers, &layer_ids) {
+            if let Err(err) = validate_layer_set(&keepout.layers, layer_ids) {
                 return Err(match err {
                     LayerSetError::Empty => BoardValidationError::EmptyKeepoutLayers {
                         keepout: keepout.name.clone(),
@@ -781,7 +819,14 @@ impl Board {
                 }
             }
         }
+        Ok(())
+    }
 
+    fn validate_zones(
+        &self,
+        layer_ids: &HashSet<LayerId>,
+        net_ids: &HashSet<NetId>,
+    ) -> Result<(), BoardValidationError> {
         // 7. Zone outlines: net & layer references, non-negative clearance, non-degenerate polygon.
         for (index, zone) in self.zones.iter().enumerate() {
             if !net_ids.contains(&zone.net) {
@@ -825,7 +870,13 @@ impl Board {
             }
             validate_polygon(&zone.outline, || format!("zone[{index}]"))?;
         }
+        Ok(())
+    }
 
+    fn validate_copper_graphics(
+        &self,
+        layer_ids: &HashSet<LayerId>,
+    ) -> Result<(), BoardValidationError> {
         // 8. Copper graphics: valid layer, non-negative segment width, non-degenerate polygon.
         for (index, cg) in self.copper_graphics.iter().enumerate() {
             if !layer_ids.contains(&cg.layer) {
@@ -848,9 +899,15 @@ impl Board {
                 }
             }
         }
-
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+struct ValidatedRuleFloors {
+    min_via_diameter: Nm,
+    min_via_drill: Nm,
+    min_via_annular_ring: Nm,
 }
 
 enum LayerSetError {

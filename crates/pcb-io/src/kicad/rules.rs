@@ -101,18 +101,30 @@ enum KicadProNetclassAssignment {
     Multiple(Vec<String>),
 }
 
-#[expect(clippy::too_many_arguments)]
+pub(super) struct RuleResolutionInput<'a> {
+    pub(super) root: &'a SExpr<'a>,
+    pub(super) kicad_pro_json: Option<&'a str>,
+    pub(super) overrides: &'a DesignRulesOverride,
+    pub(super) layers: &'a [Layer],
+    pub(super) tracks: &'a [Track],
+    pub(super) vias: &'a [Via],
+    pub(super) net_name_map: &'a HashMap<String, NetId>,
+}
+
 pub(super) fn resolve_design_rules(
-    root: &SExpr<'_>,
-    kicad_pro_json: Option<&str>,
-    overrides: &DesignRulesOverride,
-    layers: &[Layer],
-    tracks: &[Track],
-    vias: &[Via],
+    input: &RuleResolutionInput<'_>,
     nets: &mut [Net],
-    net_name_map: &HashMap<String, NetId>,
     warnings: &mut Vec<String>,
 ) -> (DesignRules, RuleSource) {
+    let RuleResolutionInput {
+        root,
+        kicad_pro_json,
+        overrides,
+        layers,
+        tracks,
+        vias,
+        net_name_map,
+    } = *input;
     let mut rules = DesignRules::default();
     let mut source = RuleSource::Default;
     let mut setup_set_blind_buried = false;
@@ -1023,17 +1035,21 @@ mod tests {
 
         let mut warnings = Vec::new();
 
+        let default_ov = DesignRulesOverride::default();
+
         // (setup (uvias_allowed yes)) alone (no vias) sets allow_microvias = true and KicadPcbSetup.
         let root_yes_only = parse_sexpr("(kicad_pcb (setup (uvias_allowed yes)))").unwrap();
         let (rules_yes_only, src_yes_only) = resolve_design_rules(
-            &root_yes_only,
-            None,
-            &DesignRulesOverride::default(),
-            &layers,
-            &[],
-            &[],
+            &RuleResolutionInput {
+                root: &root_yes_only,
+                kicad_pro_json: None,
+                overrides: &default_ov,
+                layers: &layers,
+                tracks: &[],
+                vias: &[],
+                net_name_map: &net_map,
+            },
             &mut nets,
-            &net_map,
             &mut warnings,
         );
         assert!(rules_yes_only.allow_microvias);
@@ -1045,14 +1061,16 @@ mod tests {
         )
         .unwrap();
         let (rules_yes, src_yes) = resolve_design_rules(
-            &root_yes,
-            None,
-            &DesignRulesOverride::default(),
-            &layers,
-            &[],
-            std::slice::from_ref(&micro_via),
+            &RuleResolutionInput {
+                root: &root_yes,
+                kicad_pro_json: None,
+                overrides: &default_ov,
+                layers: &layers,
+                tracks: &[],
+                vias: std::slice::from_ref(&micro_via),
+                net_name_map: &net_map,
+            },
             &mut nets,
-            &net_map,
             &mut warnings,
         );
         assert!(rules_yes.allow_microvias);
@@ -1067,14 +1085,16 @@ mod tests {
         )
         .unwrap();
         let (rules_no, _) = resolve_design_rules(
-            &root_no,
-            None,
-            &DesignRulesOverride::default(),
-            &layers,
-            &[],
-            &[],
+            &RuleResolutionInput {
+                root: &root_no,
+                kicad_pro_json: None,
+                overrides: &default_ov,
+                layers: &layers,
+                tracks: &[],
+                vias: &[],
+                net_name_map: &net_map,
+            },
             &mut nets,
-            &net_map,
             &mut warnings,
         );
         assert!(!rules_no.allow_microvias);
@@ -1087,14 +1107,16 @@ mod tests {
         )
         .unwrap();
         let (rules_neg, _) = resolve_design_rules(
-            &root_neg,
-            None,
-            &DesignRulesOverride::default(),
-            &layers,
-            &[],
-            std::slice::from_ref(&micro_via),
+            &RuleResolutionInput {
+                root: &root_neg,
+                kicad_pro_json: None,
+                overrides: &default_ov,
+                layers: &layers,
+                tracks: &[],
+                vias: std::slice::from_ref(&micro_via),
+                net_name_map: &net_map,
+            },
             &mut nets,
-            &net_map,
             &mut warnings,
         );
         assert!(!rules_neg.allow_microvias);
@@ -1107,14 +1129,16 @@ mod tests {
         };
         let empty_root = parse_sexpr("(kicad_pcb)").unwrap();
         let (rules_clamped, _) = resolve_design_rules(
-            &empty_root,
-            None,
-            &ov_clamp,
-            &layers,
-            &[],
-            &[],
+            &RuleResolutionInput {
+                root: &empty_root,
+                kicad_pro_json: None,
+                overrides: &ov_clamp,
+                layers: &layers,
+                tracks: &[],
+                vias: &[],
+                net_name_map: &net_map,
+            },
             &mut nets,
-            &net_map,
             &mut warnings,
         );
         assert_eq!(rules_clamped.min_microvia_drill, Some(Nm::from_mm(0.1)));
@@ -1167,15 +1191,19 @@ mod tests {
             ..micro_via.clone()
         };
 
+        let default_ov = DesignRulesOverride::default();
+        let vias_batch = [std_via, tiny_std_via, micro_via, tiny_micro_via];
         let (rules, src) = resolve_design_rules(
-            &empty_root,
-            None,
-            &DesignRulesOverride::default(),
-            &layers,
-            &[],
-            &[std_via, tiny_std_via, micro_via, tiny_micro_via],
+            &RuleResolutionInput {
+                root: &empty_root,
+                kicad_pro_json: None,
+                overrides: &default_ov,
+                layers: &layers,
+                tracks: &[],
+                vias: &vias_batch,
+                net_name_map: &net_map,
+            },
             &mut nets,
-            &net_map,
             &mut warnings,
         );
         assert_eq!(src, RuleSource::InferredFromCopper);
@@ -1207,15 +1235,18 @@ mod tests {
             kind: ViaKind::Micro,
             ..small_std.clone()
         };
+        let vias_batch2 = [small_std, big_micro];
         let (rules2, _) = resolve_design_rules(
-            &empty_root,
-            None,
-            &DesignRulesOverride::default(),
-            &layers,
-            &[],
-            &[small_std, big_micro],
+            &RuleResolutionInput {
+                root: &empty_root,
+                kicad_pro_json: None,
+                overrides: &default_ov,
+                layers: &layers,
+                tracks: &[],
+                vias: &vias_batch2,
+                net_name_map: &net_map,
+            },
             &mut nets,
-            &net_map,
             &mut warnings,
         );
         assert_eq!(rules2.min_microvia_diameter, None);
