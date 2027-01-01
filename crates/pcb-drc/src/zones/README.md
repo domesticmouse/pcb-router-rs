@@ -14,5 +14,8 @@ Sibling submodules backing [`zones.rs`](../zones.rs) for specialized filled-copp
 - [`starved_thermals.rs:check_starved_thermals`](./starved_thermals.rs): Resolves winning `ZoneOutline` precedence in `(Reverse(priority), zone_index)` order matching `pcb-pour`, exempts pads with a direct same-net track on the layer, and matches `kicad-cli 10.0.1` by flagging only partial connections (`0 < resolved < required`).
 - [`reference_planes.rs:check_reference_planes`](./reference_planes.rs): Considers only `FilledZoneKind::Pour` coverage (excluding **Teardrops**), maps each layer to its nearest other poured layer (`|idx_a - idx_b|`, breaking ties by `LayerRole::Power` then below-layer), and requires contiguous covered runs `>= 2.0 mm` on each side of a **Split Plane** boundary.
 
+## Side Effects
+- [`slivers.rs:check_copper_slivers`](./slivers.rs), [`starved_thermals.rs:check_starved_thermals`](./starved_thermals.rs), [`reference_planes.rs:check_reference_planes`](./reference_planes.rs): Append `DrcViolation` entries to caller-supplied `violations: &mut Vec<DrcViolation>`. No external I/O or global state.
+
 ## Verification
 - Run: `cargo test -p pcb-drc`

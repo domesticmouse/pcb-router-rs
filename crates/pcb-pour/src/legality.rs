@@ -247,10 +247,6 @@ impl DynamicCopperIndex {
     }
 }
 
-/// Immutable, `Sync` board-static spatial index for pad and keepout DRC legality queries.
-///
-/// Dynamic copper (`tracks` and `vias`) is passed directly as plain slices so callers require
-/// zero mutable rollback state across speculative recovery iterations.
 /// Candidate straight track segment for legality checking.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct TrackProbe {
@@ -269,6 +265,10 @@ pub(crate) struct IndexedCopperView<'a> {
     pub(crate) dynamic: &'a DynamicCopperIndex,
 }
 
+/// Immutable, `Sync` board-static spatial index for pad and keepout DRC legality queries.
+///
+/// Dynamic copper (`tracks` and `vias`) is passed directly as plain slices so callers require
+/// zero mutable rollback state across speculative recovery iterations.
 pub(crate) struct StaticLegalityIndex {
     pad_tree: AabbTree,
     ko_tree: AabbTree,

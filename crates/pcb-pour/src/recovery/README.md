@@ -11,5 +11,8 @@ Sibling submodules backing [`recovery.rs`](../recovery.rs) for starved **Thermal
 ## Invariants
 - [`thermal.rs:recover_starved_thermals`](./thermal.rs): Never rips up `higher_priority_nets`, `locked_fanout_tracks`, or `locked_immutable_vias`, caps corridor blocker sets to `1..=4` foreign nets and outer rounds to `cur_starved.clamp(1, 4)`, triggers Phase C isolated-island stitching when rerouting exposes a stitchable island, and commits only when `after_starved < cur_starved` with zero connectivity or higher-priority starved-thermal regressions.
 
+## Side Effects
+- [`thermal.rs:recover_starved_thermals`](./thermal.rs): Mutates caller-supplied `rstate` (`tracks`, `vias`, `state`, `stats`) and invokes `inner.route_seeded_observed`, `rcx.pour.refill_for_changes`, and `crate::stitch::stitch_isolated_thermal_islands`. No external I/O or global state.
+
 ## Verification
 - Run: `cargo test -p pcb-pour`
