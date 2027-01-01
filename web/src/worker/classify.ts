@@ -1,3 +1,4 @@
+import { ProtocolDecodeError } from '../renderer/decode.ts';
 import type { WorkerErrorKind } from './protocol.ts';
 
 export interface ClassifiedWorkerError {
@@ -43,6 +44,14 @@ export function classifyWorkerError(
       fatal: true,
       kind: 'oom',
       message: `Memory allocation failed: ${err.message}`,
+    };
+  }
+
+  if (err instanceof ProtocolDecodeError) {
+    return {
+      fatal: false,
+      kind: 'internal',
+      message: err.message,
     };
   }
 

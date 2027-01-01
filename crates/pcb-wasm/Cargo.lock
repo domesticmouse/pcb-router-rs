@@ -207,6 +207,8 @@ dependencies = [
  "pcb-io",
  "pcb-trace",
  "pcb-workbench",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
 ]
 
