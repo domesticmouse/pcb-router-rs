@@ -95,6 +95,12 @@ function createMockGlAndCanvas(options: MockGlOptions = {}) {
   const uniformNames = new Map<object, string>();
   const uniformPrograms = new Map<object, object>();
   const uniformCalls: Array<{ readonly program: object; readonly name: string }> = [];
+  const recordUniform = (loc: object): string | undefined => {
+    const name = uniformNames.get(loc);
+    const prog = uniformPrograms.get(loc);
+    if (name && prog) uniformCalls.push({ program: prog, name });
+    return name;
+  };
   const createdFbos: Array<{ kind: string; id: number }> = [];
   const fboAttachments = new Map<object, 'msaa' | 'resolve'>();
 
@@ -231,28 +237,18 @@ function createMockGlAndCanvas(options: MockGlOptions = {}) {
       currentProgram = prog;
     },
     uniform1i: (loc: object) => {
-      const name = uniformNames.get(loc);
-      const prog = uniformPrograms.get(loc);
-      if (name && prog) uniformCalls.push({ program: prog, name });
+      recordUniform(loc);
     },
     uniform1f: (loc: object, v: number) => {
-      const name = uniformNames.get(loc);
-      const prog = uniformPrograms.get(loc);
-      if (name && prog) uniformCalls.push({ program: prog, name });
-      if (name === 'u_min_width_px') {
+      if (recordUniform(loc) === 'u_min_width_px') {
         currentMinWidthPx = v;
       }
     },
     uniform2f: (loc: object) => {
-      const name = uniformNames.get(loc);
-      const prog = uniformPrograms.get(loc);
-      if (name && prog) uniformCalls.push({ program: prog, name });
+      recordUniform(loc);
     },
     uniform4f: (loc: object, r: number, g: number, b: number, a: number) => {
-      const name = uniformNames.get(loc);
-      const prog = uniformPrograms.get(loc);
-      if (name && prog) uniformCalls.push({ program: prog, name });
-      if (name === 'u_color') {
+      if (recordUniform(loc) === 'u_color') {
         currentColor = [r, g, b, a];
       }
     },

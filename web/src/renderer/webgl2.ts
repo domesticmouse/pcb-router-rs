@@ -36,6 +36,8 @@ const ALPHA_PAD = 0xeb / 255;
 
 const SDF_STRIDE_FLOATS = 8;
 const SDF_STRIDE_BYTES = SDF_STRIDE_FLOATS * 4;
+const SDF_TAG_CIRCLE = 1;
+const SDF_TAG_ROUNDRECT = 2;
 const MIN_VISIBLE_DRILL_RADIUS_PX = 0.5;
 const QUAD_VERTS = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
 
@@ -75,6 +77,10 @@ interface SdfBufferBinding {
   readonly vbo: WebGLBuffer;
 }
 
+interface DynamicSdfBufferBinding extends SdfBufferBinding {
+  capacityBytes: number;
+}
+
 interface DynamicBuffer {
   readonly buffer: WebGLBuffer;
   capacityBytes: number;
@@ -93,10 +99,8 @@ interface GlResources {
   pourPolyVao: WebGLVertexArrayObject;
   pourPolyVbo: DynamicBuffer;
   pourPolyIbo: DynamicBuffer;
-  tracksSdf: SdfBufferBinding;
-  tracksBuf: DynamicBuffer;
-  viasSdf: SdfBufferBinding;
-  viasBuf: DynamicBuffer;
+  tracksSdf: DynamicSdfBufferBinding;
+  viasSdf: DynamicSdfBufferBinding;
   msaaFbo: WebGLFramebuffer | null;
   msaaRb: WebGLRenderbuffer | null;
   resolveFbo: WebGLFramebuffer;
@@ -114,9 +118,9 @@ function maxDrillRadiusMm(buffer: Float32Array, range: InstanceRange): number {
   for (let i = start; i + SDF_STRIDE_FLOATS <= end; i += SDF_STRIDE_FLOATS) {
     const tag = Math.round(buffer[i + 6] ?? 0);
     let r = 0;
-    if (tag === 1) {
+    if (tag === SDF_TAG_CIRCLE) {
       r = buffer[i + 2] ?? 0;
-    } else if (tag === 2) {
+    } else if (tag === SDF_TAG_ROUNDRECT) {
       r = Math.min(buffer[i + 2] ?? 0, buffer[i + 3] ?? 0);
     }
     if (r > maxR) {
@@ -658,10 +662,8 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     const pourPolyIbo: DynamicBuffer = { buffer: createBuf(), capacityBytes: 0 };
     const pourPolyVao = createPolyVao(gl, pourPolyVbo.buffer, pourPolyIbo.buffer);
 
-    const tracksSdf = createSdfBinding();
-    const tracksBuf: DynamicBuffer = { buffer: tracksSdf.vbo, capacityBytes: 0 };
-    const viasSdf = createSdfBinding();
-    const viasBuf: DynamicBuffer = { buffer: viasSdf.vbo, capacityBytes: 0 };
+    const tracksSdf: DynamicSdfBufferBinding = { ...createSdfBinding(), capacityBytes: 0 };
+    const viasSdf: DynamicSdfBufferBinding = { ...createSdfBinding(), capacityBytes: 0 };
 
     const rawMaxSamples = Number(gl.getParameter(gl.MAX_SAMPLES));
     const maxSamples =
@@ -700,9 +702,7 @@ export class WebGL2BoardRenderer implements BoardRenderer {
       pourPolyVbo,
       pourPolyIbo,
       tracksSdf,
-      tracksBuf,
       viasSdf,
-      viasBuf,
       msaaFbo,
       msaaRb,
       resolveFbo,
@@ -796,24 +796,25 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
   private uploadDynamicBuffer(
     target: number,
-    buf: DynamicBuffer,
+    buffer: WebGLBuffer,
+    state: { capacityBytes: number },
     data: ArrayBufferView | null,
   ): void {
     const gl = this.gl;
-    gl.bindBuffer(target, buf.buffer);
+    gl.bindBuffer(target, buffer);
     if (data === null) {
       gl.bufferData(target, new Uint8Array(0), gl.DYNAMIC_DRAW);
-      buf.capacityBytes = 0;
+      state.capacityBytes = 0;
       return;
     }
     if (data.byteLength === 0) {
       return;
     }
-    if (data.byteLength <= buf.capacityBytes) {
+    if (data.byteLength <= state.capacityBytes) {
       gl.bufferSubData(target, 0, data);
     } else {
       gl.bufferData(target, data, gl.DYNAMIC_DRAW);
-      buf.capacityBytes = data.byteLength;
+      state.capacityBytes = data.byteLength;
     }
   }
 
@@ -824,10 +825,16 @@ export class WebGL2BoardRenderer implements BoardRenderer {
 
     this.uploadDynamicBuffer(
       gl.ARRAY_BUFFER,
-      this.res.tracksBuf,
+      this.res.tracksSdf.vbo,
+      this.res.tracksSdf,
       frame ? frame.tracksBuffer : null,
     );
-    this.uploadDynamicBuffer(gl.ARRAY_BUFFER, this.res.viasBuf, frame ? frame.viasBuffer : null);
+    this.uploadDynamicBuffer(
+      gl.ARRAY_BUFFER,
+      this.res.viasSdf.vbo,
+      this.res.viasSdf,
+      frame ? frame.viasBuffer : null,
+    );
   }
 
   private uploadPourBuffers(): void {
@@ -835,9 +842,15 @@ export class WebGL2BoardRenderer implements BoardRenderer {
     const gl = this.gl;
     const pours = this.activePours;
 
-    this.uploadDynamicBuffer(gl.ARRAY_BUFFER, this.res.pourPolyVbo, pours ? pours.vertices : null);
+    this.uploadDynamicBuffer(
+      gl.ARRAY_BUFFER,
+      this.res.pourPolyVbo.buffer,
+      this.res.pourPolyVbo,
+      pours ? pours.vertices : null,
+    );
     this.uploadDynamicBuffer(
       gl.ELEMENT_ARRAY_BUFFER,
+      this.res.pourPolyIbo.buffer,
       this.res.pourPolyIbo,
       pours ? pours.indices : null,
     );
