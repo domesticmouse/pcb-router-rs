@@ -8,6 +8,7 @@ Standalone SVG renderer for `pcb_core::Board` layouts, optional `pcb_core::Routi
 - [`lib.rs:SvgOptions`](./lib.rs): `pub struct` configuring `px_per_mm` (default `24.0`), `max_board_px` (default `Some(1200.0)`), `margin_mm` (default `2.0`), `show_grid` (default `true`), `pad_labels: PadLabelMode`, and `title: Option<String>`.
 - [`lib.rs:PadLabelMode`](./lib.rs): `pub enum` (`Auto { max_pads: usize }` default `64`, `Always`, `Never`) controlling pad label rendering.
 - [`lib.rs:pub use pcb_core::{...}`](./lib.rs): Re-exports `stackup_layer_color`, `layer_color`, `LAYER_COLOR_TOP` (`"#ef4444"`), `LAYER_COLOR_BOTTOM` (`"#3b82f6"`), `LAYER_COLOR_INNER` (`["#eab308", "#a855f7", "#14b8a6", "#ec4899"]`), and `LAYER_COLOR_UNKNOWN` (`"#94a3b8"`) whose canonical definitions live in [`../../pcb-core/src/color.rs`](../../pcb-core/src/color.rs).
+- [`tests.rs`](./tests.rs): `#[cfg(test)]` unit-test suite covering SVG rendering, layer z-order, header layout, filled polygons, neckdown tags, and XML escaping.
 
 ## Invariants
 - [`lib.rs:pub use pcb_core::{stackup_layer_color, layer_color}`](./lib.rs): Color lookup invariants are owned by [`../../pcb-core/src/color.rs`](../../pcb-core/src/color.rs) (`LAYER_COLOR_UNKNOWN` when `count == 0`, `index >= count`, or `layer` is absent from `board.layers`; `index == 0` -> `LAYER_COLOR_TOP`; `count >= 2 && index == count - 1` -> `LAYER_COLOR_BOTTOM`; inner layers cycle `LAYER_COLOR_INNER[(index - 1) % 4]`).

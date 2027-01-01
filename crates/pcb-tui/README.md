@@ -58,12 +58,14 @@ When running outside the repository without a positional `[BOARD]`, pass `--fixt
 
 ## Architecture
 
+- [`src/lib.rs`](src/lib.rs): Library root exporting `app`, `cli`, `diagnostics`, `renderer`, `session`, and `workbench` for integration tests.
 - [`src/cli.rs`](src/cli.rs): Flat `clap` v4 CLI parser (`[BOARD]` vs. `-f`/`--fixture` mutual exclusion, `--fixtures-dir`/`PCB_FIXTURES_DIR`, `-m`/`--mode` with `web/`/`pcb-bench` aliases, `--list-fixtures`, `--check-terminal`).
 - [`src/diagnostics.rs`](src/diagnostics.rs): Plain-text `--check-terminal` capability report, non-garbling remediation messages (`NotATerminal`, `NoPassthrough`, `NoGraphics`, `NoCellSize`, `NoRoom`), and exit codes (`0`/`1`/`2`/`3`).
 - [`src/renderer.rs`](src/renderer.rs): Concrete 5-method CPU `BoardRenderer` (`vello_cpu 0.5.0`, `u8_pipeline`, `multithreading`) with 6-stage `pcb-ui` / ADR-0017 parity, native `Fill::EvenOdd` Filled Copper Zones, `pour_revision` caching, `tgk::FramePool` leasing, and two-state `damage_mut()`.
 - [`src/workbench.rs`](src/workbench.rs): Headless `WorkbenchState`, responsive 4-region opaque-band `Layout` (`40×10` min-size guard), `HitMap`, `ActiveDrag`, `OSC 22` pointer shapes, Fixture Picker & Help modals, and conflict-free input handling.
-- [`src/session.rs`](src/session.rs): Pure clock-injected `RoutingSession` managing `(run_id, evicted_count, frame_index)` `Arc<FrameSnapshot>` memoization, rolling-window compaction eviction adjustments, `Pinned` repaint suppression, two-flag `board_dirty`/`chrome_dirty` pacing, and transport-aware polling (`None` idle, `16 ms` local `FollowLive`, `100 ms` `Inline`/SSH `FollowLive`, `250 ms` `Pinned`/`Stopping`).
-- [`src/app.rs`](src/app.rs) & [`src/main.rs`](src/main.rs): Thin `tgk` pull-loop adapter wiring `pcb_workbench::RunController`, `Event::Redraw` (`DEC 2026` sync frames), standalone `TextLayer` chrome flushes, and clean shutdown (`cancel_active()` → `app.close()` → `shutdown(200 ms)`).
+- [`src/session.rs`](src/session.rs): Thin TUI adapter over `pcb_workbench::session::RoutingSession` mapping `tgk::ImageMode` to transport-aware polling (`None` idle, `16 ms` local `FollowLive`, `100 ms` `Inline`/SSH `FollowLive`, `250 ms` `Pinned`/`Stopping`).
+- [`src/app.rs`](src/app.rs) & [`src/main.rs`](src/main.rs): Thin `tgk` pull-loop adapter wiring `pcb_workbench::platform::RunController`, `pcb_workbench::platform::BoardLoader`, `pcb_workbench::reference_snapshot`, `Event::Redraw` (`DEC 2026` sync frames), standalone `TextLayer` chrome flushes, and clean shutdown (`cancel_active()` → `app.close()` → `shutdown(200 ms)`).
+- `tests/` - End-to-end PTY integration tests ([`tests/pty_diagnostics.rs`](tests/pty_diagnostics.rs), [`tests/pty_static.rs`](tests/pty_static.rs), [`tests/pty_live_and_remote.rs`](tests/pty_live_and_remote.rs)).
 
 ## Verification
 

@@ -4,8 +4,9 @@
 `std`-only workspace crate providing an in-memory indexed routing timeline (`TimelineStore`), owned `'static` frame snapshots (`FrameSnapshot`), allocation-free event metadata with on-demand label formatting (`EventMeta`, `format_phase`), and a synchronous `RouteObserver` recorder (`RecordingObserver`) for `pcb-router-rs`.
 
 ## Subdirectories & Boundaries
-- [`Cargo.toml`](./Cargo.toml) - Workspace crate manifest (`pcb-trace`, depending solely on `pcb-core`, inheriting workspace lints including `unsafe_code = "forbid"`).
+- [`Cargo.toml`](./Cargo.toml) - Workspace crate manifest (`pcb-trace`, depending solely on `pcb-core` at runtime with `proptest` dev-only, inheriting workspace lints including `unsafe_code = "forbid"`).
 - [`src/lib.rs`](./src/lib.rs) - Complete crate implementation (`#![warn(missing_docs)]`) containing all timeline types, pour deduplication, label formatting, observer adapter, and unit tests.
+- `tests/` - Property-based timeline compaction and seeking tests: [`tests/proptest_timeline.rs`](./tests/proptest_timeline.rs).
 
 ## Interface
 - [`src/lib.rs:NetCopper`](./src/lib.rs): `pub struct NetCopper { pub tracks: Vec<Track>, pub vias: Vec<Via> }` — owned copper geometry for a single net or an immutable locked-copper chunk.

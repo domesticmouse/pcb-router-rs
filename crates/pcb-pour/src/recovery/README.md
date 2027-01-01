@@ -5,6 +5,7 @@ Sibling submodules backing [`recovery.rs`](../recovery.rs) for starved **Thermal
 
 ## Interface
 - [`thermal.rs:count_thermal_relief_issues`](./thermal.rs) (`pub(crate)`, re-exported via [`recovery.rs`](../recovery.rs)): Counts partial spoke-resolution pads (`0 < resolved_spokes < required_spokes`) plus unstitched single-pad isolated thermal islands for a net.
+- [`thermal.rs:thermal_spoke_corridors`](./thermal.rs) (`pub(super)`): Computes the 4 pad-aligned thermal-spoke corridor polygons for a pad and `ZoneOutline`.
 - [`thermal.rs:recover_starved_thermals`](./thermal.rs) (`pub(crate)`, re-exported via [`recovery.rs`](../recovery.rs)): Targeted rip-up-and-reroute recovery for starved thermal pads, decomposed into `collect_thermal_corridors`, `find_corridor_blockers`, and `try_reroute_thermal_corridor` with `ThermalBaselines` regression guards.
 - [`tests.rs`](./tests.rs) (`#[cfg(test)]`): Unit tests covering Tiers 1–3 connectivity recovery and starved thermal relief recovery.
 
