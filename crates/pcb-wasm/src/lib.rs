@@ -10,6 +10,8 @@ pub mod runtime;
 pub mod session;
 pub mod triangulate;
 
+use std::ops::ControlFlow;
+
 use js_sys::{Float32Array, Function, Uint32Array};
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
@@ -277,16 +279,23 @@ impl WasmSession {
         mode: &str,
         on_progress: &Function,
     ) -> Result<EncodedRunResult, JsValue> {
-        self.inner
-            .start_run(run_id, mode, |update| {
-                let meta_js = JsValue::from_str(&update.meta_json);
-                let frame_js = JsValue::from(EncodedFrame {
-                    inner: update.frame,
-                    event_meta_json: String::new(),
-                });
-                let _ = on_progress.call2(&JsValue::NULL, &meta_js, &frame_js);
-            })
-            .map(|inner| EncodedRunResult { inner })
+        let mut callback_error: Option<JsValue> = None;
+        let res = self.inner.start_run(run_id, mode, |update| {
+            let meta_js = JsValue::from_str(&update.meta_json);
+            let frame_js = JsValue::from(EncodedFrame {
+                inner: update.frame,
+                event_meta_json: String::new(),
+            });
+            if let Err(err) = on_progress.call2(&JsValue::NULL, &meta_js, &frame_js) {
+                callback_error = Some(err);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(err) = callback_error {
+            return Err(err);
+        }
+        res.map(|inner| EncodedRunResult { inner })
             .map_err(|e| JsValue::from_str(&e))
     }
 

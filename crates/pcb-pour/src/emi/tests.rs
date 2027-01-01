@@ -1687,23 +1687,27 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
     ];
     let pour = fill_zones(&board, &tracks, &base_vias).expect("fill");
 
-    // 1. max_distance_nm = 0 and max_vias = Some(0) both return 0
+    // 1. max_distance <= 0 (0 and negative) and max_vias = Some(0) all return 0
+    for max_distance_nm in [0, -1, -1_000_000] {
+        let mut v_nonpos = base_vias.clone();
+        let o_nonpos = run_emi_stitching(
+            &board,
+            &pour,
+            &tracks,
+            &mut v_nonpos,
+            &EmiStitchingConfig {
+                return_path: Some(ReturnPathStitchConfig {
+                    max_distance: Nm(max_distance_nm),
+                    max_vias: None,
+                }),
+                ..EmiStitchingConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(o_nonpos.return_path_vias, 0);
+        assert_eq!(v_nonpos.len(), base_vias.len());
+    }
     let mut v_zero = base_vias.clone();
-    let o_zero_d = run_emi_stitching(
-        &board,
-        &pour,
-        &tracks,
-        &mut v_zero,
-        &EmiStitchingConfig {
-            return_path: Some(ReturnPathStitchConfig {
-                max_distance: Nm(0),
-                max_vias: None,
-            }),
-            ..EmiStitchingConfig::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(o_zero_d.return_path_vias, 0);
     let o_zero_cap = run_emi_stitching(
         &board,
         &pour,

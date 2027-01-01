@@ -3974,4 +3974,97 @@ mod slice6_engine_tests {
             vec![2, 1, 3, 0]
         );
     }
+
+    #[test]
+    fn restore_best_snapshot_emits_events_only_for_changed_nets() {
+        let mut b = Board::builder("restore_best_events", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let net_same = b.add_net("SAME");
+        let net_changed = b.add_net("CHANGED");
+        let board = b.build();
+
+        let cfg = ShapeConfig::default();
+        let seed = RouteSeed::default();
+        let mut engine = ShapeEngine::new(&board, &cfg, &seed).expect("engine");
+
+        let tr_same = Track {
+            net: net_same,
+            layer: LayerId::TOP,
+            start: Point::mm(2.0, 4.0),
+            end: Point::mm(8.0, 4.0),
+            width: Nm::from_um(200),
+        };
+        let tr_old = Track {
+            net: net_changed,
+            layer: LayerId::TOP,
+            start: Point::mm(2.0, 12.0),
+            end: Point::mm(8.0, 12.0),
+            width: Nm::from_um(200),
+        };
+        let tr_best = Track {
+            net: net_changed,
+            layer: LayerId::TOP,
+            start: Point::mm(2.0, 12.0),
+            end: Point::mm(10.0, 12.0),
+            width: Nm::from_um(200),
+        };
+
+        let make_state = |net: NetId| NetRouteState {
+            net,
+            pad_indices: Vec::new(),
+            pad_escapes: Vec::new(),
+            components: Vec::new(),
+            component_order: Vec::new(),
+            seeded_geometry: None,
+            tracks: Vec::new(),
+            vias: Vec::new(),
+            track_ids: Vec::new(),
+            via_ids: Vec::new(),
+            unrouted_connections: 0,
+            had_route: false,
+        };
+        let mut ns_same = make_state(net_same);
+        engine.restore_net(&mut ns_same, vec![tr_same.clone()], Vec::new(), None, 0);
+        let mut ns_changed = make_state(net_changed);
+        engine.restore_net(&mut ns_changed, vec![tr_old], Vec::new(), None, 1);
+
+        let mut net_states = vec![ns_same, ns_changed];
+        let best_nets = vec![
+            NetSnapshot {
+                tracks: vec![tr_same.clone()],
+                vias: Vec::new(),
+                seeded_geometry: None,
+                unrouted_connections: 0,
+            },
+            NetSnapshot {
+                tracks: vec![tr_best.clone()],
+                vias: Vec::new(),
+                seeded_geometry: None,
+                unrouted_connections: 0,
+            },
+        ];
+
+        struct Recorder(Vec<NetId>);
+        impl RouteObserver for Recorder {
+            fn on_event(&mut self, event: RouteEvent) -> std::ops::ControlFlow<()> {
+                if let RouteEvent::NetRouted { net, .. } = event {
+                    self.0.push(net);
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        let mut rec = Recorder(Vec::new());
+        let mut obs: Option<&mut dyn RouteObserver> = Some(&mut rec);
+        engine
+            .restore_best_snapshot(&mut net_states, best_nets, &mut obs)
+            .expect("restore_best_snapshot");
+
+        assert_eq!(
+            rec.0,
+            vec![net_changed],
+            "must emit NetRouted only for nets whose tracks/vias changed"
+        );
+        assert_eq!(net_states[0].tracks, vec![tr_same]);
+        assert_eq!(net_states[1].tracks, vec![tr_best]);
+        assert_eq!(net_states[1].unrouted_connections, 0);
+    }
 }

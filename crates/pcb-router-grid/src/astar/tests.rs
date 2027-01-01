@@ -3743,3 +3743,67 @@ fn is_segment_blocked_by_copper_graphic_exact_boundary() {
     let seg_exact = Segment::new(Point::mm(3.0, 5.30), Point::mm(7.0, 5.30));
     assert!(!eng.is_segment_blocked_by_foreign_pad(seg_exact, 0, n1, active_w, active_clr));
 }
+
+#[test]
+fn heap_item_ord_consistent_with_eq() {
+    let items = [
+        HeapItem {
+            f: 10,
+            g: 5,
+            idx: 42,
+            dir: 0,
+        },
+        HeapItem {
+            f: 10,
+            g: 5,
+            idx: 42,
+            dir: 3,
+        },
+        HeapItem {
+            f: 10,
+            g: 5,
+            idx: 42,
+            dir: 8,
+        },
+        HeapItem {
+            f: 10,
+            g: 5,
+            idx: 43,
+            dir: 0,
+        },
+        HeapItem {
+            f: 10,
+            g: 6,
+            idx: 42,
+            dir: 0,
+        },
+        HeapItem {
+            f: 11,
+            g: 5,
+            idx: 42,
+            dir: 0,
+        },
+    ];
+
+    for a in &items {
+        for b in &items {
+            assert_eq!(
+                a.cmp(b) == Ordering::Equal,
+                a == b,
+                "Ord/Eq mismatch for ({}, {}, {}, {}) vs ({}, {}, {}, {})",
+                a.f,
+                a.g,
+                a.idx,
+                a.dir,
+                b.f,
+                b.g,
+                b.idx,
+                b.dir
+            );
+            assert_eq!(a.cmp(b), b.cmp(a).reverse());
+        }
+    }
+    // Lower `dir` pops first from BinaryHeap (max-heap reverses comparison).
+    assert_eq!(items[0].cmp(&items[1]), Ordering::Greater);
+    assert_eq!(items[1].cmp(&items[2]), Ordering::Greater);
+}

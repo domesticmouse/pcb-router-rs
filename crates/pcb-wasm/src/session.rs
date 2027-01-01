@@ -99,7 +99,7 @@ pub struct ProgressObserver<'a, C, F> {
 impl<'a, C, F> ProgressObserver<'a, C, F>
 where
     C: FnMut() -> f64,
-    F: FnMut(ProgressUpdate),
+    F: FnMut(ProgressUpdate) -> ControlFlow<()>,
 {
     /// Construct a new throttled progress observer backed by `store`.
     pub fn new(
@@ -129,7 +129,7 @@ where
 impl<C, F> RouteObserver for ProgressObserver<'_, C, F>
 where
     C: FnMut() -> f64,
-    F: FnMut(ProgressUpdate),
+    F: FnMut(ProgressUpdate) -> ControlFlow<()>,
 {
     fn on_event(&mut self, event: RouteEvent) -> ControlFlow<()> {
         let immediate = matches!(
@@ -172,7 +172,7 @@ where
                 Some(self.board),
                 evicted_count,
             );
-            (self.on_progress)(ProgressUpdate {
+            return (self.on_progress)(ProgressUpdate {
                 total_events: self.store.len(),
                 evicted_count,
                 active_phase,
@@ -292,7 +292,7 @@ impl Session {
         on_progress: F,
     ) -> Result<RunResultData, String>
     where
-        F: FnMut(ProgressUpdate),
+        F: FnMut(ProgressUpdate) -> ControlFlow<()>,
     {
         let timer = ElapsedTimer::start();
         self.start_run_with_clock(run_id, mode, move || timer.elapsed_ms(), on_progress)
@@ -312,7 +312,7 @@ impl Session {
     ) -> Result<RunResultData, String>
     where
         C: FnMut() -> f64,
-        F: FnMut(ProgressUpdate),
+        F: FnMut(ProgressUpdate) -> ControlFlow<()>,
     {
         let Some(board) = self.board.as_ref() else {
             return Err("no board loaded".to_string());
@@ -445,12 +445,16 @@ mod tests {
     #[test]
     fn start_run_before_load_board_or_with_invalid_mode_returns_error() {
         let mut session = Session::new();
-        let err = session.start_run(1, "grid", |_| {}).unwrap_err();
+        let err = session
+            .start_run(1, "grid", |_| ControlFlow::Continue(()))
+            .unwrap_err();
         assert!(err.contains("no board loaded"));
 
         let pcb_text = fs::read_to_string(fixture_path("sample_breakout.kicad_pcb")).unwrap();
         session.load_board(&pcb_text, None).unwrap();
-        let mode_err = session.start_run(1, "bogus", |_| {}).unwrap_err();
+        let mode_err = session
+            .start_run(1, "bogus", |_| ControlFlow::Continue(()))
+            .unwrap_err();
         assert!(mode_err.contains("unknown routing mode"));
     }
 
@@ -571,7 +575,10 @@ mod tests {
                 origin,
                 &mut store,
                 || now.get(),
-                |u| updates.borrow_mut().push(u),
+                |u| {
+                    updates.borrow_mut().push(u);
+                    ControlFlow::Continue(())
+                },
             );
 
             let dummy_track = || Track {
@@ -679,6 +686,7 @@ mod tests {
         let result = session
             .start_run(11, "shape", |_update| {
                 progress_count += 1;
+                ControlFlow::Continue(())
             })
             .unwrap();
 
@@ -811,7 +819,10 @@ mod tests {
                 origin,
                 &mut store,
                 || now.get(),
-                |u| updates.borrow_mut().push(u),
+                |u| {
+                    updates.borrow_mut().push(u);
+                    ControlFlow::Continue(())
+                },
             );
 
             // Seed early copper & pours that will be folded into the baseline upon compaction.
@@ -904,5 +915,31 @@ mod tests {
         assert_eq!(f0.frame.track_ranges.len(), 1);
         assert_eq!(f0.frame.track_ranges[0].count, 2);
         assert!(matches!(f0.frame.pours, PourPayload::Updated { .. }));
+    }
+
+    #[test]
+    fn start_run_aborts_immediately_when_progress_callback_breaks() {
+        let pcb_text = fs::read_to_string(fixture_path("sample_breakout.kicad_pcb")).unwrap();
+        let mut session = Session::new();
+        session.load_board(&pcb_text, None).unwrap();
+
+        let mut calls = 0usize;
+        let err = session
+            .start_run(7, "grid", |_update| {
+                calls += 1;
+                ControlFlow::Break(())
+            })
+            .unwrap_err();
+
+        assert_eq!(calls, 1, "run must abort after the first failing callback");
+        assert!(
+            err.to_lowercase().contains("cancel"),
+            "expected cancellation error when callback breaks, got: {err}"
+        );
+        assert_eq!(
+            session.active_run_id(),
+            0,
+            "aborted run must not update active_run_id"
+        );
     }
 }

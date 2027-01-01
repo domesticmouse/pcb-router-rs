@@ -96,6 +96,9 @@ pub(super) fn run_return_path_pass(
         legality,
         config: emi_cfg,
     } = *ctx;
+    if rp_cfg.max_distance.0 <= 0 {
+        return;
+    }
     let (Some(top_layer), Some(bottom_layer)) = (board.top_layer(), board.bottom_layer()) else {
         return;
     };

@@ -6,7 +6,6 @@
 //! inward-conservative board-edge/cutout insets, and morphological opening before
 //! **Thermal Relief** spoke union.
 
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod config;

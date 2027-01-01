@@ -47,6 +47,7 @@ impl Ord for HeapItem {
             .cmp(&self.f)
             .then_with(|| other.g.cmp(&self.g))
             .then_with(|| other.idx.cmp(&self.idx))
+            .then_with(|| other.dir.cmp(&self.dir))
     }
 }
 
@@ -478,9 +479,11 @@ impl<'a> GridEngine<'a> {
             self.congested_cells = congested_cells;
             self.congested_diag = congested_diag;
 
-            if (self.congested_cells.is_empty() && self.congested_diag.is_empty()) || !any_rerouted
-            {
+            if self.congested_cells.is_empty() && self.congested_diag.is_empty() {
                 converged = true;
+                break;
+            }
+            if !any_rerouted {
                 break;
             }
 

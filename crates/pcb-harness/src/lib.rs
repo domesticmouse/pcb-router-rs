@@ -1,5 +1,12 @@
+//! Routing evaluation harness, canonical test scenarios, KiCad fixture runner,
+//! and SVG gallery / optional `kicad-cli` DRC integration.
+
+#![warn(missing_docs)]
+
+/// KiCad `.kicad_pcb` fixture discovery, manifest budgets, and reference comparisons.
 pub mod fixtures;
 pub mod kicad_cli;
+/// Canonical synthetic routing and copper-pour test scenarios.
 pub mod scenarios;
 
 use std::cmp::Reverse;
@@ -33,6 +40,7 @@ pub struct HarnessConfig {
     /// Directory under which `<router_name>/<scenario_id>.svg` and `index.html` are written.
     /// Set to `None` to disable disk output.
     pub output_dir: Option<PathBuf>,
+    /// Rendering options forwarded to `pcb_svg::render_svg`.
     pub svg_options: SvgOptions,
     /// Whether `run_kicad_fixture` / `run_kicad_suite` should render and write reference
     /// KiCad routing SVGs (`<output_dir>/kicad-reference/<id>.svg`). Defaults to `true`;
@@ -233,6 +241,8 @@ fn default_svg_output_dir() -> PathBuf {
     workspace_root.join("target").join("pcb-svg")
 }
 
+/// Sanitize an arbitrary identifier into a filesystem-safe path segment by replacing
+/// characters outside `[A-Za-z0-9_-]` with `_`.
 pub fn sanitize_path_segment(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -264,18 +274,26 @@ pub fn format_heap_bytes(bytes: u64) -> String {
 /// Result of running a single `Scenario` against a `Router`.
 #[derive(Clone, Debug)]
 pub struct ScenarioOutcome {
+    /// Canonical scenario identifier.
     pub scenario_id: String,
+    /// Short human-readable scenario description.
     pub description: String,
+    /// Name of the router under test (`Router::name()`).
     pub router_name: String,
+    /// Independent `pcb-drc` report for the router's output.
     pub drc: DrcReport,
     /// Wall-clock duration of running `pcb_drc::check_drc` on the router's solution, in milliseconds.
     pub drc_elapsed_ms: f64,
+    /// Router execution telemetry (`elapsed_ms`, `iterations`, heap estimate, phases).
     pub stats: RouteStats,
+    /// Written SVG artifact path, if disk output was enabled and succeeded.
     pub svg_path: Option<PathBuf>,
+    /// Router error string if `Router::route` returned `Err`.
     pub error: Option<String>,
 }
 
 impl ScenarioOutcome {
+    /// Returns `true` when the router succeeded without error and produced a DRC-clean solution.
     pub fn passed(&self) -> bool {
         self.error.is_none() && self.drc.is_clean()
     }
@@ -284,16 +302,21 @@ impl ScenarioOutcome {
 /// Aggregated result of running a suite of scenarios against a `Router`.
 #[derive(Clone, Debug)]
 pub struct SuiteReport {
+    /// Name of the router under test (`Router::name()`).
     pub router_name: String,
+    /// Per-scenario outcomes in input scenario order.
     pub outcomes: Vec<ScenarioOutcome>,
+    /// Written HTML gallery (`index.html`) path, if disk output was enabled and succeeded.
     pub gallery_path: Option<PathBuf>,
 }
 
 impl SuiteReport {
+    /// Returns `true` when every scenario outcome in this suite passed.
     pub fn all_passed(&self) -> bool {
         self.outcomes.iter().all(ScenarioOutcome::passed)
     }
 
+    /// Format a human-readable tabular summary of all scenario outcomes.
     pub fn summary_table(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "=== Routing Suite Report: {} ===", self.router_name);
