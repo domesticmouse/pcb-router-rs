@@ -714,7 +714,7 @@ fn clean_ring(verts: &[Point]) -> Vec<Point> {
             out.push(p);
         }
     }
-    while out.len() > 1 && out.first() == out.last() {
+    if out.len() > 1 && out.first() == out.last() {
         out.pop();
     }
     out
