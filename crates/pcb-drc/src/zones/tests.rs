@@ -2973,3 +2973,62 @@ fn starved_thermal_and_split_plane_remaining_branches() {
         "S_BRIDGE_SAME must not fire crossing"
     );
 }
+
+#[test]
+fn split_plane_junction_snaps_across_negative_bucket_boundary() {
+    // Track 0 (lower `local_track`) ends at (10_000_000, 10_000_000) -> bucket (10_000, 10_000).
+    // Track 1 (higher `local_track`) starts at (9_999_500, 9_999_500) -> bucket (9_999, 9_999),
+    // within `REF_PLANE_ENDPOINT_SNAP_NM` (1_000 nm) in both X and Y. Because `ea.local_track < eb.local_track`,
+    // the junction is only discovered via `nx = cx - 1` and `ny = cy - 1` (kills `- -> /` mutants).
+    let mut b = Board::builder("split_neg_bucket", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+    let gnd = b.add_net("GND");
+    let vcc = b.add_net("VCC");
+    let sig = b.add_net("SIG");
+    let board = b.build();
+
+    let sol = RoutingSolution {
+        tracks: vec![
+            Track {
+                net: sig,
+                layer: LayerId(0),
+                start: Point::nm(10_000_000, 10_000_000),
+                end: Point::nm(16_000_000, 10_000_000),
+                width: Nm::from_mm(0.2),
+            },
+            Track {
+                net: sig,
+                layer: LayerId(0),
+                start: Point::nm(4_000_000, 9_999_500),
+                end: Point::nm(9_999_500, 9_999_500),
+                width: Nm::from_mm(0.2),
+            },
+        ],
+        vias: vec![],
+        zones: vec![
+            FilledZone {
+                net: gnd,
+                layer: LayerId(1),
+                clearance: Some(Nm::from_mm(0.2)),
+                kind: FilledZoneKind::Pour,
+                polygons: vec![FilledPolygon::solid(rect_poly(1.0, 1.0, 9.7, 19.0))],
+            },
+            FilledZone {
+                net: vcc,
+                layer: LayerId(1),
+                clearance: Some(Nm::from_mm(0.2)),
+                kind: FilledZoneKind::Pour,
+                polygons: vec![FilledPolygon::solid(rect_poly(10.3, 1.0, 19.0, 19.0))],
+            },
+        ],
+    };
+
+    let rep = check_drc(&board, &sol);
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            v.kind,
+            ViolationKind::ReferencePlaneSplitCrossing { net, .. } if net == sig
+        )),
+        "expected split crossing across (cx - 1, cy - 1) bucket boundary: {:?}",
+        rep.violations
+    );
+}

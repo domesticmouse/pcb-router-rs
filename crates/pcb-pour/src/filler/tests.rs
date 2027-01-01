@@ -2824,3 +2824,61 @@ fn collect_isolated_thermal_islands_filters_and_non_isolated_spoke_threshold() {
         "with required_spokes=3, non_isolated_spokes=2 must emit the isolated +X pocket"
     );
 }
+
+#[test]
+fn circle_pad_nw_spoke_resolves_when_ne_quadrant_blocked() {
+    // Circle pads place thermal spokes at 45° (NE), 135° (NW), 225° (SW), 315° (SE).
+    // Blocking only the NE quadrant with a copper-pour keepout leaves 3 valid spokes (NW/SW/SE).
+    // Deleting the `-` on `2 => (cos_p, -sin_p, ...)` would probe NE instead of NW for spoke 2,
+    // dropping `resolved_spokes` from 3 to 2.
+    let mut b = Board::builder("circle_nw_spoke", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+    let gnd = b.add_net("GND");
+    let p_circ = b.add_tht_pad(
+        "C1",
+        Point::mm(10.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    b.add_tht_pad(
+        "C2",
+        Point::mm(4.0, 10.0),
+        Nm::from_mm(1.6),
+        Nm::from_mm(0.8),
+        Some(gnd),
+    );
+    let mut board = b.build();
+    board.keepouts.push(pcb_core::Keepout {
+        name: "NE_BLOCK".into(),
+        rect: Rect::from_mm(10.1, 10.1, 14.0, 14.0),
+        polygon: None,
+        layers: LayerSet::Single(LayerId::TOP),
+        restrictions: pcb_core::KeepoutRestrictions {
+            tracks: false,
+            vias: false,
+            copper_pours: true,
+        },
+    });
+    let mut z = ZoneOutline::new(
+        gnd,
+        LayerId::TOP,
+        rect_poly(1.0, 1.0, 19.0, 19.0),
+        Nm::from_um(200),
+    );
+    z.min_thickness = Nm::from_um(200);
+    z.thermal_gap = Nm::from_um(250);
+    z.thermal_bridge_width = Nm::from_um(300);
+    z.min_resolved_spokes = Some(4);
+    board.zones.push(z);
+
+    let pour = fill_zones(&board, &[], &[]).expect("fill");
+    let starved = pour
+        .starved_thermals
+        .iter()
+        .find(|s| s.pad == p_circ && s.layer == LayerId::TOP)
+        .expect("C1 has 3 < 4 spokes");
+    assert_eq!(
+        starved.resolved_spokes, 3,
+        "NW/SW/SE spokes must all resolve when only NE is blocked"
+    );
+}
