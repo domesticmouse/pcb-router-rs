@@ -1,25 +1,20 @@
 //! Unified immutable static legality index and exact DRC-matching via/track checks shared by
 //! `fanout.rs`, `stitch.rs`, `recovery.rs`, and `emi.rs`.
 
-use std::mem::size_of;
 use std::ops::ControlFlow;
 
-use pcb_core::distance::{
-    point_to_board_margin_nm, point_to_copper_graphic_distance_nm, point_to_keepout_distance_nm,
-    point_to_pad_distance_nm, point_to_pad_drill_distance_nm, point_to_segment_distance_nm,
-    segment_to_board_margin_nm, segment_to_copper_graphic_distance_nm,
-    segment_to_keepout_distance_nm, segment_to_pad_distance_nm, segment_to_pad_drill_distance_nm,
-    segment_to_segment_distance_nm, via_drill_to_pad_drill_separation_nm,
+use pcb_core::distance::{point_to_board_margin_nm, segment_to_board_margin_nm};
+use pcb_core::legality::{
+    LegalityMargin, NetClearanceIndex, POUR_TOLERANCE_NM, check_board_edge_margin,
+    check_track_copper_graphic, check_track_keepout, check_track_pad, check_track_track,
+    check_track_via, check_via_copper_graphic, check_via_keepout, check_via_pad, check_via_via,
 };
 use pcb_core::spatial::{AabbEntry, AabbTree};
-use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, Segment, Track, Via};
-use rustc_hash::FxHashMap;
-
-use crate::geom::ceil_half_i64;
+use pcb_core::{Board, LayerId, NetId, Nm, Point, Rect, Segment, Track, Via, ceil_half_i64};
 
 /// Extra safety margin (in nm) added to exact DRC checks so floating-point rounding never
 /// produces a hairline violation.
-pub(crate) const LEGAL_SAFETY_EPS_NM: f64 = 16.0;
+pub(crate) const LEGAL_SAFETY_EPS_NM: f64 = POUR_TOLERANCE_NM;
 
 /// Minimum append-only tail length before [`DynamicCopperIndex`] considers rebuilding a BVH.
 const DYNAMIC_REBUILD_MIN_TAIL: usize = 64;
@@ -252,45 +247,6 @@ impl DynamicCopperIndex {
     }
 }
 
-/// Fast net-clearance resolver matching `pcb-drc::spatial::NetIndex`.
-pub(crate) struct NetClearanceLookup {
-    default_clearance: Nm,
-    per_net: FxHashMap<NetId, Nm>,
-}
-
-impl NetClearanceLookup {
-    pub(crate) fn new(board: &Board) -> Self {
-        let base = board.rules.effective_min_clearance();
-        let default_clearance = board.rules.clearance.max(base);
-        let mut per_net = FxHashMap::with_capacity_and_hasher(board.nets.len(), Default::default());
-        for net in &board.nets {
-            per_net
-                .entry(net.id)
-                .or_insert_with(|| net.clearance.unwrap_or(board.rules.clearance).max(base));
-        }
-        Self {
-            default_clearance,
-            per_net,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn clearance(&self, net: Option<NetId>) -> Nm {
-        net.and_then(|n| self.per_net.get(&n).copied())
-            .unwrap_or(self.default_clearance)
-    }
-
-    #[inline]
-    pub(crate) fn effective_clearance(&self, a: Option<NetId>, b: Option<NetId>) -> Nm {
-        self.clearance(a).max(self.clearance(b))
-    }
-
-    #[inline]
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.per_net.capacity() * (size_of::<NetId>() + size_of::<Nm>() + 1)
-    }
-}
-
 /// Immutable, `Sync` board-static spatial index for pad and keepout DRC legality queries.
 ///
 /// Dynamic copper (`tracks` and `vias`) is passed directly as plain slices so callers require
@@ -299,10 +255,12 @@ pub(crate) struct StaticLegalityIndex {
     pad_tree: AabbTree,
     ko_tree: AabbTree,
     cg_tree: AabbTree,
-    net_clearances: NetClearanceLookup,
+    net_clearances: NetClearanceIndex,
+    valid_layers: Vec<LayerId>,
+    top_layer: Option<LayerId>,
+    bottom_layer: Option<LayerId>,
+    via_end_layer: LayerId,
     exposed_thermal_pads: Vec<bool>,
-    min_hole_clr: i64,
-    min_hole_to_hole: i64,
     max_board_clr: i64,
     max_pad_extent: i64,
 }
@@ -349,7 +307,12 @@ impl StaticLegalityIndex {
             .collect();
         let cg_tree = AabbTree::build(cg_entries);
 
-        let net_clearances = NetClearanceLookup::new(board);
+        let net_clearances = NetClearanceIndex::new(board);
+        let valid_layers: Vec<LayerId> = board.layers.iter().map(|l| l.id).collect();
+        let top_layer = board.top_layer();
+        let raw_bottom = board.bottom_layer();
+        let bottom_layer = raw_bottom.filter(|&b| Some(b) != top_layer);
+        let via_end_layer = raw_bottom.or(top_layer).unwrap_or(LayerId::TOP);
         let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0);
         let min_hole_to_hole = board.rules.effective_min_hole_to_hole().0.max(0);
         let max_board_clr = board
@@ -381,9 +344,11 @@ impl StaticLegalityIndex {
             ko_tree,
             cg_tree,
             net_clearances,
+            valid_layers,
+            top_layer,
+            bottom_layer,
+            via_end_layer,
             exposed_thermal_pads,
-            min_hole_clr,
-            min_hole_to_hole,
             max_board_clr,
             max_pad_extent,
         }
@@ -413,7 +378,7 @@ impl StaticLegalityIndex {
     }
 
     #[inline]
-    pub(crate) fn net_clearances(&self) -> &NetClearanceLookup {
+    pub(crate) fn net_clearances(&self) -> &NetClearanceIndex {
         &self.net_clearances
     }
 
@@ -436,37 +401,40 @@ impl StaticLegalityIndex {
     }
 
     #[inline]
-    fn is_via_static_legal(
-        &self,
-        board: &Board,
-        net_id: NetId,
-        pos: Point,
-        copper_r: f64,
-        drill_r: f64,
-        extra_nm: i64,
-    ) -> bool {
-        let extra = extra_nm as f64;
+    fn candidate_through_via(&self, board: &Board, net_id: NetId, pos: Point) -> Via {
+        Via::standard(
+            net_id,
+            pos,
+            board.effective_via_diameter(net_id),
+            board.effective_via_drill(net_id),
+            self.top_layer.unwrap_or(LayerId::TOP),
+            self.via_end_layer,
+        )
+    }
+
+    #[inline]
+    fn is_via_static_legal(&self, board: &Board, via: &Via, margin: LegalityMargin) -> bool {
+        let copper_r = via.diameter.max(via.drill).half_f64();
+        let extra_nm = margin.extra_clearance_nm;
         let eps_i64 = LEGAL_SAFETY_EPS_NM.ceil() as i64;
         let copper_r_i64 = copper_r.ceil() as i64;
 
         // 1. Board edge & interior cutouts margin.
-        let edge_clr = board.rules.edge_clearance.0.max(0).max(extra_nm) as f64;
-        let edge_req = edge_clr + copper_r + LEGAL_SAFETY_EPS_NM;
-        if point_to_board_margin_nm(pos, board) < edge_req {
+        let copper_margin = point_to_board_margin_nm(via.position, board) - copper_r;
+        if check_board_edge_margin(copper_margin, board, margin) {
             return false;
         }
 
-        // 2. Via keepouts on any spanned layer (Through-Via spans all layers).
+        // 2. Via keepouts on any spanned layer (respecting `ko.layers` and via span).
         let ko_margin = Nm(copper_r_i64
             .saturating_add(extra_nm)
             .saturating_add(eps_i64));
-        let ko_query = Rect::new(pos, pos).expand(ko_margin);
-        let ko_req = copper_r + extra + LEGAL_SAFETY_EPS_NM;
+        let ko_query = Rect::new(via.position, via.position).expand(ko_margin);
         if self
             .ko_tree
             .query_while(ko_query, |ki| {
                 let ko = &board.keepouts[ki as usize];
-                if ko.restrictions.vias && point_to_keepout_distance_nm(pos, ko) < ko_req {
+                if check_via_keepout(via, &self.valid_layers, ko, margin).is_some() {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -482,86 +450,47 @@ impl StaticLegalityIndex {
             .saturating_add(self.max_board_clr)
             .saturating_add(extra_nm)
             .saturating_add(eps_i64));
-        let pad_query = Rect::new(pos, pos).expand(pad_margin);
-        let min_hole_clr = self.min_hole_clr as f64;
-        let min_hole_to_hole = self.min_hole_to_hole as f64;
+        let pad_query = Rect::new(via.position, via.position).expand(pad_margin);
         if self
             .pad_tree
             .query_while(pad_query, |pi| {
                 let pad = &board.pads[pi as usize];
-                if pad.net == Some(net_id) {
-                    if let Some((sep, _)) = via_drill_to_pad_drill_separation_nm(
-                        pos,
-                        board.effective_via_drill(net_id),
-                        pad,
-                    ) {
-                        if sep < min_hole_to_hole + LEGAL_SAFETY_EPS_NM {
-                            return ControlFlow::Break(());
-                        }
-                    } else if !board.allows_via_in_pad(
-                        pad,
-                        self.is_exposed_thermal_pad(pi as usize),
-                        None,
-                    ) && point_to_pad_distance_nm(pos, pad)
-                        < copper_r + LEGAL_SAFETY_EPS_NM
-                    {
-                        return ControlFlow::Break(());
-                    }
+                let outcome = check_via_pad(
+                    via,
+                    pad,
+                    self.is_exposed_thermal_pad(pi as usize),
+                    &self.valid_layers,
+                    board,
+                    self.top_layer,
+                    self.bottom_layer,
+                    margin,
+                );
+                if outcome.has_hard_violation() {
+                    ControlFlow::Break(())
                 } else {
-                    let clr = board.effective_pad_clearance(pad, Some(net_id)).0 as f64 + extra;
-                    let pad_dist = point_to_pad_distance_nm(pos, pad);
-                    let cu_req = copper_r + clr + LEGAL_SAFETY_EPS_NM;
-                    let hole_req = drill_r + min_hole_clr + extra + LEGAL_SAFETY_EPS_NM;
-                    if pad_dist < cu_req.max(hole_req) {
-                        return ControlFlow::Break(());
-                    }
-                    if let Some(drill_dist) = point_to_pad_drill_distance_nm(pos, pad) {
-                        if drill_dist
-                            < copper_r + clr.max(min_hole_clr + extra) + LEGAL_SAFETY_EPS_NM
-                        {
-                            return ControlFlow::Break(());
-                        }
-                        if let Some((sep, _)) = via_drill_to_pad_drill_separation_nm(
-                            pos,
-                            board.effective_via_drill(net_id),
-                            pad,
-                        ) && sep < min_hole_to_hole + LEGAL_SAFETY_EPS_NM
-                        {
-                            return ControlFlow::Break(());
-                        }
-                    }
+                    ControlFlow::Continue(())
                 }
-                ControlFlow::Continue(())
             })
             .is_break()
         {
             return false;
         }
 
-        // 4. Fixed netless Copper Graphics (all layers spanned by Through-Via).
-        if !self.cg_tree.is_empty() {
-            let clr = self
-                .net_clearances
-                .effective_clearance(Some(net_id), None)
-                .0 as f64
-                + extra;
-            let cu_req = copper_r + clr + LEGAL_SAFETY_EPS_NM;
-            let hole_req = drill_r + min_hole_clr + extra + LEGAL_SAFETY_EPS_NM;
-            let req = cu_req.max(hole_req);
-            if self
+        // 4. Fixed netless Copper Graphics on spanned layers.
+        if !self.cg_tree.is_empty()
+            && self
                 .cg_tree
                 .query_while(pad_query, |cgi| {
                     let cg = &board.copper_graphics[cgi as usize];
-                    if point_to_copper_graphic_distance_nm(pos, cg) < req {
+                    if check_via_copper_graphic(via, cg, board, &self.net_clearances, margin) {
                         ControlFlow::Break(())
                     } else {
                         ControlFlow::Continue(())
                     }
                 })
                 .is_break()
-            {
-                return false;
-            }
+        {
+            return false;
         }
 
         true
@@ -570,59 +499,41 @@ impl StaticLegalityIndex {
     #[inline]
     fn via_conflicts_with_track(
         &self,
-        net_id: NetId,
-        pos: Point,
-        copper_r: f64,
-        drill_r: f64,
-        extra: f64,
+        board: &Board,
+        via: &Via,
+        margin: LegalityMargin,
         track: &Track,
     ) -> bool {
-        if track.net == net_id {
-            return false;
-        }
-        let clr = self
-            .net_clearances
-            .effective_clearance(Some(net_id), Some(track.net))
-            .0 as f64
-            + extra;
-        let cu_req = copper_r + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        let hole_req = drill_r
-            + track.width.half_f64()
-            + self.min_hole_clr as f64
-            + extra
-            + LEGAL_SAFETY_EPS_NM;
-        point_to_segment_distance_nm(pos, track.segment()) < cu_req.max(hole_req)
+        check_track_via(
+            track.segment(),
+            track.layer,
+            track.net,
+            track.width.half_f64(),
+            via,
+            board,
+            &self.net_clearances,
+            margin,
+        )
+        .has_violation()
     }
 
     #[inline]
     fn via_conflicts_with_via(
         &self,
-        net_id: NetId,
-        pos: Point,
-        copper_r: f64,
-        drill_r: f64,
-        extra: f64,
+        board: &Board,
         via: &Via,
+        margin: LegalityMargin,
+        other: &Via,
     ) -> bool {
-        let dist = pos.distance_nm(via.position);
-        let min_h2h =
-            drill_r + via.drill.half_f64() + self.min_hole_to_hole as f64 + LEGAL_SAFETY_EPS_NM;
-        if via.net == net_id {
-            dist < min_h2h
-        } else {
-            let clr = self
-                .net_clearances
-                .effective_clearance(Some(net_id), Some(via.net))
-                .0 as f64
-                + extra;
-            let other_r = via.diameter.max(via.drill).half_f64();
-            let cu_req = copper_r + other_r + clr + LEGAL_SAFETY_EPS_NM;
-            let hole_req = (drill_r + other_r).max(copper_r + via.drill.half_f64())
-                + self.min_hole_clr as f64
-                + extra
-                + LEGAL_SAFETY_EPS_NM;
-            dist < cu_req.max(hole_req).max(min_h2h)
-        }
+        check_via_via(
+            via,
+            other,
+            &self.valid_layers,
+            board,
+            &self.net_clearances,
+            margin,
+        )
+        .has_violation()
     }
 
     /// Exact DRC-matching legality check for placing a full-stackup **Through-Via** of `net_id`
@@ -639,24 +550,21 @@ impl StaticLegalityIndex {
         vias: &[Via],
         extra_clearance_nm: i64,
     ) -> bool {
-        let via_r = board.effective_via_diameter(net_id).half_f64();
-        let drill_r = board.effective_via_drill(net_id).half_f64();
-        let copper_r = via_r.max(drill_r);
-        let extra_nm = extra_clearance_nm.max(0);
-        let extra = extra_nm as f64;
+        let via = self.candidate_through_via(board, net_id, pos);
+        let margin = LegalityMargin::pour(extra_clearance_nm);
 
-        if !self.is_via_static_legal(board, net_id, pos, copper_r, drill_r, extra_nm) {
+        if !self.is_via_static_legal(board, &via, margin) {
             return false;
         }
         if tracks
             .iter()
-            .any(|tr| self.via_conflicts_with_track(net_id, pos, copper_r, drill_r, extra, tr))
+            .any(|tr| self.via_conflicts_with_track(board, &via, margin, tr))
         {
             return false;
         }
         !vias
             .iter()
-            .any(|v| self.via_conflicts_with_via(net_id, pos, copper_r, drill_r, extra, v))
+            .any(|v| self.via_conflicts_with_via(board, &via, margin, v))
     }
 
     /// Spatially indexed equivalent of [`Self::is_via_legal`] querying `dynamic` instead of
@@ -672,34 +580,24 @@ impl StaticLegalityIndex {
         dynamic: &DynamicCopperIndex,
         extra_clearance_nm: i64,
     ) -> bool {
-        let via_r = board.effective_via_diameter(net_id).half_f64();
-        let drill_r = board.effective_via_drill(net_id).half_f64();
-        let copper_r = via_r.max(drill_r);
-        let extra_nm = extra_clearance_nm.max(0);
-        let extra = extra_nm as f64;
+        let via = self.candidate_through_via(board, net_id, pos);
+        let margin = LegalityMargin::pour(extra_clearance_nm);
 
-        if !self.is_via_static_legal(board, net_id, pos, copper_r, drill_r, extra_nm) {
+        if !self.is_via_static_legal(board, &via, margin) {
             return false;
         }
 
         let eps_i64 = LEGAL_SAFETY_EPS_NM.ceil() as i64;
-        let copper_r_i64 = copper_r.ceil() as i64;
+        let copper_r_i64 = via.diameter.max(via.drill).half_f64().ceil() as i64;
         let dyn_margin = Nm(copper_r_i64
             .saturating_add(self.max_board_clr)
-            .saturating_add(extra_nm)
+            .saturating_add(margin.extra_clearance_nm)
             .saturating_add(eps_i64));
         let dyn_query = Rect::new(pos, pos).expand(dyn_margin);
 
         if dynamic
             .query_all_tracks_while(dyn_query, |ti| {
-                if self.via_conflicts_with_track(
-                    net_id,
-                    pos,
-                    copper_r,
-                    drill_r,
-                    extra,
-                    &tracks[ti as usize],
-                ) {
+                if self.via_conflicts_with_track(board, &via, margin, &tracks[ti as usize]) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -712,14 +610,7 @@ impl StaticLegalityIndex {
 
         dynamic
             .query_vias_while(dyn_query, |vi| {
-                if self.via_conflicts_with_via(
-                    net_id,
-                    pos,
-                    copper_r,
-                    drill_r,
-                    extra,
-                    &vias[vi as usize],
-                ) {
+                if self.via_conflicts_with_via(board, &via, margin, &vias[vi as usize]) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -738,27 +629,24 @@ impl StaticLegalityIndex {
         seg_bbox: Rect,
         half_w: f64,
     ) -> bool {
+        let margin = LegalityMargin::pour(0);
         let half_w_i64 = half_w.ceil() as i64;
         let eps_i64 = LEGAL_SAFETY_EPS_NM.ceil() as i64;
 
         // 1. Board edge & interior cutouts margin.
-        let edge_req = board.rules.edge_clearance.0 as f64 + half_w + LEGAL_SAFETY_EPS_NM;
-        if segment_to_board_margin_nm(seg, board) < edge_req {
+        let copper_margin = segment_to_board_margin_nm(seg, board) - half_w;
+        if check_board_edge_margin(copper_margin, board, margin) {
             return false;
         }
 
         // 2. Track keepouts on `layer`.
         let ko_margin = Nm(half_w_i64.saturating_add(eps_i64));
         let ko_query = seg_bbox.expand(ko_margin);
-        let ko_req = half_w + LEGAL_SAFETY_EPS_NM;
         if self
             .ko_tree
             .query_while(ko_query, |ki| {
                 let ko = &board.keepouts[ki as usize];
-                if ko.restrictions.tracks
-                    && ko.layers.contains(layer)
-                    && segment_to_keepout_distance_nm(seg, ko) < ko_req
-                {
+                if check_track_keepout(seg, layer, half_w, ko, margin).is_some() {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -778,27 +666,11 @@ impl StaticLegalityIndex {
             .pad_tree
             .query_while(pad_query, |pi| {
                 let pad = &board.pads[pi as usize];
-                if pad.net == Some(net_id) {
-                    return ControlFlow::Continue(());
+                if check_track_pad(seg, layer, net_id, half_w, pad, board, margin).has_violation() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
-                let flashed = pad.layers.contains(layer);
-                if !flashed && pad.drill.is_none() {
-                    return ControlFlow::Continue(());
-                }
-                let clr = board.effective_pad_clearance(pad, Some(net_id)).0 as f64;
-                if flashed
-                    && segment_to_pad_distance_nm(seg, pad) < half_w + clr + LEGAL_SAFETY_EPS_NM
-                {
-                    return ControlFlow::Break(());
-                }
-                if let Some(drill_dist) = segment_to_pad_drill_distance_nm(seg, pad) {
-                    let drill_clr = clr.max(self.min_hole_clr as f64);
-                    let req = half_w + drill_clr + LEGAL_SAFETY_EPS_NM;
-                    if drill_dist < req {
-                        return ControlFlow::Break(());
-                    }
-                }
-                ControlFlow::Continue(())
             })
             .is_break()
         {
@@ -806,26 +678,28 @@ impl StaticLegalityIndex {
         }
 
         // 4. Fixed netless Copper Graphics on `layer`.
-        if !self.cg_tree.is_empty() {
-            let clr = self
-                .net_clearances
-                .effective_clearance(Some(net_id), None)
-                .0 as f64;
-            let req = half_w + clr + LEGAL_SAFETY_EPS_NM;
-            if self
+        if !self.cg_tree.is_empty()
+            && self
                 .cg_tree
                 .query_while(pad_query, |cgi| {
                     let cg = &board.copper_graphics[cgi as usize];
-                    if cg.layer == layer && segment_to_copper_graphic_distance_nm(seg, cg) < req {
+                    if check_track_copper_graphic(
+                        seg,
+                        layer,
+                        net_id,
+                        half_w,
+                        cg,
+                        &self.net_clearances,
+                        margin,
+                    ) {
                         ControlFlow::Break(())
                     } else {
                         ControlFlow::Continue(())
                     }
                 })
                 .is_break()
-            {
-                return false;
-            }
+        {
+            return false;
         }
 
         true
@@ -840,38 +714,39 @@ impl StaticLegalityIndex {
         half_w: f64,
         track: &Track,
     ) -> bool {
-        if track.layer != layer || track.net == net_id {
-            return false;
-        }
-        let clr = self
-            .net_clearances
-            .effective_clearance(Some(net_id), Some(track.net))
-            .0 as f64;
-        let req = half_w + track.width.half_f64() + clr + LEGAL_SAFETY_EPS_NM;
-        segment_to_segment_distance_nm(seg, track.segment()) < req
+        check_track_track(
+            seg,
+            layer,
+            net_id,
+            half_w,
+            track,
+            &self.net_clearances,
+            LegalityMargin::pour(0),
+        )
+        .is_some()
     }
 
     #[inline]
     fn track_conflicts_with_via(
         &self,
+        board: &Board,
         net_id: NetId,
         layer: LayerId,
         seg: Segment,
         half_w: f64,
         via: &Via,
     ) -> bool {
-        if !via.spans_layer(layer) || via.net == net_id {
-            return false;
-        }
-        let clr = self
-            .net_clearances
-            .effective_clearance(Some(net_id), Some(via.net))
-            .0 as f64;
-        let other_r = via.copper_diameter_on(layer).max(via.drill).half_f64();
-        let cu_req = half_w + other_r + clr + LEGAL_SAFETY_EPS_NM;
-        let hole_req =
-            half_w + via.drill.half_f64() + self.min_hole_clr as f64 + LEGAL_SAFETY_EPS_NM;
-        point_to_segment_distance_nm(via.position, seg) < cu_req.max(hole_req)
+        check_track_via(
+            seg,
+            layer,
+            net_id,
+            half_w,
+            via,
+            board,
+            &self.net_clearances,
+            LegalityMargin::pour(0),
+        )
+        .has_violation()
     }
 
     /// Exact DRC-matching legality check for placing a straight track segment on `layer`.
@@ -903,7 +778,7 @@ impl StaticLegalityIndex {
         }
         !vias
             .iter()
-            .any(|v| self.track_conflicts_with_via(net_id, layer, seg, half_w, v))
+            .any(|v| self.track_conflicts_with_via(board, net_id, layer, seg, half_w, v))
     }
 
     /// Spatially indexed equivalent of [`Self::is_track_legal`] querying only `layer`'s track
@@ -952,7 +827,14 @@ impl StaticLegalityIndex {
 
         dynamic
             .query_vias_while(dyn_query, |vi| {
-                if self.track_conflicts_with_via(net_id, layer, seg, half_w, &vias[vi as usize]) {
+                if self.track_conflicts_with_via(
+                    board,
+                    net_id,
+                    layer,
+                    seg,
+                    half_w,
+                    &vias[vi as usize],
+                ) {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -964,6 +846,12 @@ impl StaticLegalityIndex {
 
 #[cfg(test)]
 mod tests {
+    use pcb_core::distance::{
+        point_to_keepout_distance_nm, point_to_pad_distance_nm, point_to_pad_drill_distance_nm,
+        point_to_segment_distance_nm, segment_to_keepout_distance_nm, segment_to_pad_distance_nm,
+        segment_to_pad_drill_distance_nm, segment_to_segment_distance_nm,
+        via_drill_to_pad_drill_separation_nm,
+    };
     use pcb_core::{
         Keepout, KeepoutRestrictions, Layer, LayerRole, LayerSet, Pad, PadId, PadShape, Polygon,
     };
@@ -979,7 +867,17 @@ mod tests {
         vias: &[Via],
         extra_clearance_nm: i64,
     ) -> bool {
-        let net_clr = NetClearanceLookup::new(board);
+        let net_clr = NetClearanceIndex::new(board);
+        let top = board.top_layer().unwrap_or(LayerId::TOP);
+        let bot = board.bottom_layer().unwrap_or(top);
+        let cand_via = Via::standard(
+            net_id,
+            pos,
+            board.effective_via_diameter(net_id),
+            board.effective_via_drill(net_id),
+            top,
+            bot,
+        );
         let via_r = board.effective_via_diameter(net_id).half_f64();
         let drill_r = board.effective_via_drill(net_id).half_f64();
         let copper_r = via_r.max(drill_r);
@@ -1030,7 +928,7 @@ mod tests {
             }
         }
         for track in tracks {
-            if track.net == net_id {
+            if !cand_via.spans_layer(track.layer) || track.net == net_id {
                 continue;
             }
             let clr = net_clr.effective_clearance(Some(net_id), Some(track.net)).0 as f64 + extra;
@@ -1069,7 +967,7 @@ mod tests {
         tracks: &[Track],
         vias: &[Via],
     ) -> bool {
-        let net_clr = NetClearanceLookup::new(board);
+        let net_clr = NetClearanceIndex::new(board);
         let seg = Segment::new(start, end);
         let half_w = width.half_f64();
         if segment_to_board_margin_nm(seg, board)

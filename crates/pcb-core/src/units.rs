@@ -96,6 +96,25 @@ impl Nm {
     }
 }
 
+/// Safe `ceil(v / 2)` for non-negative nanometer dimensions (`0` for `v <= 0`), without
+/// overflowing `i64::MAX`.
+///
+/// # Examples
+///
+/// ```
+/// use pcb_core::ceil_half_i64;
+///
+/// assert_eq!(ceil_half_i64(-5), 0);
+/// assert_eq!(ceil_half_i64(0), 0);
+/// assert_eq!(ceil_half_i64(1), 1);
+/// assert_eq!(ceil_half_i64(100_001), 50_001);
+/// assert_eq!(ceil_half_i64(i64::MAX), 4_611_686_018_427_387_904);
+/// ```
+#[inline]
+pub const fn ceil_half_i64(v: i64) -> i64 {
+    if v <= 0 { 0 } else { v / 2 + (v % 2) }
+}
+
 impl fmt::Display for Nm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:.4}mm", self.as_mm())
@@ -212,5 +231,18 @@ mod tests {
         assert_eq!(Nm(i64::MIN).abs(), Nm(i64::MAX));
         assert_eq!(Nm(i64::MAX).abs(), Nm(i64::MAX));
         assert_eq!(Nm(-42).abs(), Nm(42));
+    }
+
+    #[test]
+    fn ceil_half_i64_handles_negative_zero_odd_even_and_max() {
+        assert_eq!(ceil_half_i64(i64::MIN), 0);
+        assert_eq!(ceil_half_i64(-1), 0);
+        assert_eq!(ceil_half_i64(0), 0);
+        assert_eq!(ceil_half_i64(1), 1);
+        assert_eq!(ceil_half_i64(2), 1);
+        assert_eq!(ceil_half_i64(3), 2);
+        assert_eq!(ceil_half_i64(100_000), 50_000);
+        assert_eq!(ceil_half_i64(100_001), 50_001);
+        assert_eq!(ceil_half_i64(i64::MAX), 4_611_686_018_427_387_904);
     }
 }

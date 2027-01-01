@@ -14,8 +14,12 @@ pub mod distance;
 pub mod geom;
 /// Strongly typed board identifiers (`LayerId`, `NetId`, `PadId`).
 pub mod ids;
+/// Shared pairwise geometric legality predicates and `O(1)` net-clearance index.
+pub mod legality;
 /// Opt-in routing observation events and cooperative cancellation traits.
 pub mod observe;
+/// Analytic shape polygonization and safe coordinate bounds for integer polygon engines.
+pub mod polygonize;
 /// Common [`Router`] trait and error type implemented by routing engines.
 pub mod router;
 /// Shared [`RouteSeed`], [`FilledPolygon`], and pour-aware routing helpers.
@@ -58,4 +62,4 @@ pub use solution::{
     DebugLayer, DebugOverlay, DebugPrimitive, FilledPolygon, FilledZone, FilledZoneKind,
     PhaseTiming, RouteOutput, RouteStats, RoutingSolution, Track, Via, ViaKind,
 };
-pub use units::Nm;
+pub use units::{Nm, ceil_half_i64};
