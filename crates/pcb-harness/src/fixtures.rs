@@ -2149,42 +2149,66 @@ mod tests {
             "expected all 6 EMC gates to fire: {:?}",
             outcome.budget_violations
         );
-        assert!(outcome
-            .budget_violations
-            .iter()
-            .any(|v| v.contains("reference plane voids")));
-        assert!(outcome
-            .budget_violations
-            .iter()
-            .any(|v| v.contains("min zone fill ratio")));
-        assert!(outcome
-            .budget_violations
-            .iter()
-            .any(|v| v.contains("close parallel run")));
-        assert!(outcome
-            .budget_violations
-            .iter()
-            .any(|v| v.contains("signal via delta")));
-        assert!(outcome
-            .budget_violations
-            .iter()
-            .any(|v| v.contains("return-path coverage")));
-        assert!(outcome
-            .budget_violations
-            .iter()
-            .any(|v| v.contains("min poured-net stitching vias")));
+        assert!(
+            outcome
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("reference plane voids"))
+        );
+        assert!(
+            outcome
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("min zone fill ratio"))
+        );
+        assert!(
+            outcome
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("close parallel run"))
+        );
+        assert!(
+            outcome
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("signal via delta"))
+        );
+        assert!(
+            outcome
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("return-path coverage"))
+        );
+        assert!(
+            outcome
+                .budget_violations
+                .iter()
+                .any(|v| v.contains("min poured-net stitching vias"))
+        );
 
         let summary = FixtureSuiteReport {
             router_name: "fixed-emc-router".into(),
             outcomes: vec![outcome],
         }
         .summary_table(false);
-        assert!(summary.contains("[emc "), "expected [emc ...] token in summary:\n{summary}");
-        assert!(summary.contains("voids="), "expected voids= token:\n{summary}");
-        assert!(summary.contains("fill="), "expected fill= token:\n{summary}");
+        assert!(
+            summary.contains("[emc "),
+            "expected [emc ...] token in summary:\n{summary}"
+        );
+        assert!(
+            summary.contains("voids="),
+            "expected voids= token:\n{summary}"
+        );
+        assert!(
+            summary.contains("fill="),
+            "expected fill= token:\n{summary}"
+        );
         assert!(summary.contains("par="), "expected par= token:\n{summary}");
         assert!(summary.contains("rp="), "expected rp= token:\n{summary}");
-        assert!(summary.contains("min_stitch="), "expected min_stitch= token:\n{summary}");
+        assert!(
+            summary.contains("min_stitch="),
+            "expected min_stitch= token:\n{summary}"
+        );
 
         // Relaxing all 6 thresholds to match actuals must clear all budget violations.
         fixture.expectation.max_reference_plane_voids = Some(10);

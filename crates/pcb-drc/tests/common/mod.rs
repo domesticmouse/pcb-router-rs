@@ -2143,19 +2143,18 @@ pub fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcRe
                 }
                 let t0 = (b.start.x.0 - a.start.x.0) as f64 * ux
                     + (b.start.y.0 - a.start.y.0) as f64 * uy;
-                let t1 = (b.end.x.0 - a.start.x.0) as f64 * ux
-                    + (b.end.y.0 - a.start.y.0) as f64 * uy;
+                let t1 =
+                    (b.end.x.0 - a.start.x.0) as f64 * ux + (b.end.y.0 - a.start.y.0) as f64 * uy;
                 let lo = t0.min(t1).max(0.0);
                 let hi = t0.max(t1).min(len_a);
                 if hi <= lo {
                     continue;
                 }
                 let pair_clr = board.effective_clearance(Some(a.net), Some(b.net)).0 as f64;
-                let edge_clr = pcb_core::distance::segment_to_segment_distance_nm(
-                    a.segment(),
-                    b.segment(),
-                ) - a.width.half_f64()
-                    - b.width.half_f64();
+                let edge_clr =
+                    pcb_core::distance::segment_to_segment_distance_nm(a.segment(), b.segment())
+                        - a.width.half_f64()
+                        - b.width.half_f64();
                 if edge_clr < 1.25 * pair_clr {
                     by_net_b.entry(b.net).or_default().push((lo, hi));
                 }

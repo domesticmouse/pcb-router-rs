@@ -83,9 +83,7 @@ impl From<&RouteMetrics> for MetricsEmcQuality {
     fn from(metrics: &RouteMetrics) -> Self {
         Self {
             reference_plane_voids: metrics.reference_plane_voids,
-            min_zone_fill_ratio: metrics
-                .min_zone_fill_ratio
-                .map(|r| round_decimals(r, 4)),
+            min_zone_fill_ratio: metrics.min_zone_fill_ratio.map(|r| round_decimals(r, 4)),
             close_parallel_run_mm: round_decimals(metrics.close_parallel_run_mm, 3),
             return_path_coverage_pct: metrics
                 .return_path_coverage_pct

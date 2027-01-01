@@ -25,52 +25,31 @@ const RETURN_PATH_MAX_DIST_NM: i64 = 2_000_000;
 /// Contact epsilon (in nm) matching `pcb-pour/src/emi/return_path.rs` for track-to-via contact.
 const TRACK_VIA_CONTACT_EPS_NM: f64 = 16.0;
 
-/// Compact copper-layer bitset indexed by board stackup slot (`0..board.layers.len()`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct LayerMask {
-    low: u64,
-    high: Vec<u64>,
-}
+/// Compact copper-layer bitset indexed by board stackup slot (`0..256`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct LayerMask([u64; 4]);
 
 impl LayerMask {
     #[inline]
     fn insert(&mut self, layer_slot: usize) {
-        if layer_slot < 64 {
-            self.low |= 1u64 << layer_slot;
-        } else {
-            let bit_idx = layer_slot - 64;
-            let word = bit_idx / 64;
-            let bit = bit_idx % 64;
-            if self.high.len() <= word {
-                self.high.resize(word + 1, 0);
-            }
-            self.high[word] |= 1u64 << bit;
-        }
+        self.0[layer_slot >> 6] |= 1u64 << (layer_slot & 63);
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.low == 0 && self.high.iter().all(|&w| w == 0)
+        self.0 == [0; 4]
     }
 
     #[inline]
     fn count(&self) -> usize {
-        self.low.count_ones() as usize
-            + self
-                .high
-                .iter()
-                .map(|w| w.count_ones() as usize)
-                .sum::<usize>()
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     #[inline]
     fn intersects(&self, other: &Self) -> bool {
-        if (self.low & other.low) != 0 {
-            return true;
-        }
-        self.high
+        self.0
             .iter()
-            .zip(other.high.iter())
+            .zip(other.0.iter())
             .any(|(&a, &b)| (a & b) != 0)
     }
 }
@@ -155,35 +134,29 @@ fn compute_min_zone_fill_ratio(ctx: &DrcContext<'_>) -> Option<f64> {
     Some(min_ratio)
 }
 
+#[inline]
+fn is_parallel_cos(u: (f64, f64), v: (f64, f64)) -> bool {
+    (u.0 * v.0 + u.1 * v.1).abs() >= PARALLEL_COS_THRESHOLD
+}
+
 /// `XT-001`: Cumulative same-layer parallel run length (in mm) across `Signal` and `Mixed` layers
 /// for distinct non-poured net pairs (`net_a < net_b`) with `|u · v| >= 0.999` and
 /// **Edge-to-Edge Clearance** `< 1.25 * pair_clearance`, coalescing 1D overlap intervals per
 /// `(seg_a, net_b)` and summing `(net_a, net_b, layer)` pairs whose total overlap is `>= 4.0 mm`.
-fn compute_close_parallel_run_mm(
-    ctx: &DrcContext<'_>,
-    feature_trees: &LayerFeatureTrees,
-) -> f64 {
+fn compute_close_parallel_run_mm(ctx: &DrcContext<'_>, feature_trees: &LayerFeatureTrees) -> f64 {
     let board = ctx.board;
     let solution = ctx.solution;
-    if solution.tracks.len() < 2 {
-        return 0.0;
-    }
 
     let mut outline_poured_nets: FxHashSet<NetId> = FxHashSet::default();
     for zo in &board.zones {
         outline_poured_nets.insert(zo.net);
     }
 
-    let base_clr_nm = board.rules.effective_min_clearance().0.max(0);
-    let mut max_net_clr_nm = base_clr_nm.max(ctx.net_index.clearance(None).0.max(0));
+    let mut max_net_clr_nm = ctx.net_index.clearance(None).0.max(0);
     for net in &board.nets {
-        if !outline_poured_nets.contains(&net.id) {
-            max_net_clr_nm = max_net_clr_nm.max(ctx.net_index.clearance(Some(net.id)).0.max(0));
-        }
+        max_net_clr_nm = max_net_clr_nm.max(ctx.net_index.clearance(Some(net.id)).0.max(0));
     }
-    // `track_trees` already expands each track_b bbox by `excess_b = (net_b_clr - base_clr).max(0)`.
-    // Adding `ceil(0.25 * max_excess)` guarantees `query_margin + excess_b >= 1.25 * max(clr_a, clr_b)`.
-    let max_excess_quarter = (max_net_clr_nm - base_clr_nm).max(0).saturating_add(3) / 4;
+    let query_margin = Nm((CLOSE_PARALLEL_CLEARANCE_FACTOR * max_net_clr_nm as f64).ceil() as i64);
 
     let mut pair_run_nm: FxHashMap<(NetId, NetId, usize), f64> = FxHashMap::default();
     let mut intervals_by_net_b: FxHashMap<NetId, Vec<(f64, f64)>> = FxHashMap::default();
@@ -210,11 +183,7 @@ fn compute_close_parallel_run_mm(
         let ux = (track_a.end.x.0 - track_a.start.x.0) as f64 / len_a;
         let uy = (track_a.end.y.0 - track_a.start.y.0) as f64 / len_a;
 
-        let net_a_clr = ctx.net_index.clearance(Some(track_a.net)).0.max(0);
-        let query_margin = (CLOSE_PARALLEL_CLEARANCE_FACTOR * net_a_clr as f64).ceil() as i64
-            + max_excess_quarter
-            + 2;
-        let query_bb = ctx.track_bboxes[ti].expand(Nm(query_margin));
+        let query_bb = ctx.track_bboxes[ti].expand(query_margin);
 
         intervals_by_net_b.clear();
         let seg_a = track_a.segment();
@@ -231,7 +200,7 @@ fn compute_close_parallel_run_mm(
             }
             let vx = (track_b.end.x.0 - track_b.start.x.0) as f64 / len_b;
             let vy = (track_b.end.y.0 - track_b.start.y.0) as f64 / len_b;
-            if (ux * vx + uy * vy).abs() < PARALLEL_COS_THRESHOLD {
+            if !is_parallel_cos((ux, uy), (vx, vy)) {
                 return ControlFlow::Continue(());
             }
 
@@ -270,9 +239,7 @@ fn compute_close_parallel_run_mm(
             let (mut cur_lo, mut cur_hi) = intervals[0];
             for &(lo, hi) in &intervals[1..] {
                 if lo <= cur_hi {
-                    if hi > cur_hi {
-                        cur_hi = hi;
-                    }
+                    cur_hi = cur_hi.max(hi);
                 } else {
                     merged_len_nm += cur_hi - cur_lo;
                     cur_lo = lo;
@@ -280,7 +247,9 @@ fn compute_close_parallel_run_mm(
                 }
             }
             merged_len_nm += cur_hi - cur_lo;
-            *pair_run_nm.entry((track_a.net, net_b, l_idx)).or_insert(0.0) += merged_len_nm;
+            *pair_run_nm
+                .entry((track_a.net, net_b, l_idx))
+                .or_insert(0.0) += merged_len_nm;
         }
     }
 
@@ -318,14 +287,11 @@ fn adjacent_reference_mask(
     margin: Nm,
 ) -> LayerMask {
     let mut immediate = LayerMask::default();
-    if sig_idx > 0
-        && has_pour_near_on_slot(pours_by_slot, indexed_zones, sig_idx - 1, pos, margin)
+    if sig_idx > 0 && has_pour_near_on_slot(pours_by_slot, indexed_zones, sig_idx - 1, pos, margin)
     {
         immediate.insert(sig_idx - 1);
     }
-    if sig_idx + 1 < layer_count
-        && has_pour_near_on_slot(pours_by_slot, indexed_zones, sig_idx + 1, pos, margin)
-    {
+    if has_pour_near_on_slot(pours_by_slot, indexed_zones, sig_idx + 1, pos, margin) {
         immediate.insert(sig_idx + 1);
     }
     if !immediate.is_empty() {
@@ -590,9 +556,6 @@ fn compute_return_path_and_stitching_metrics(
         }
         let need_stitch = stitch_counts.contains_key(&via.net);
         let need_ref = eligible_ref_set.contains(&via.net);
-        if !need_stitch && !need_ref {
-            continue;
-        }
         let Some(slots) = pours_by_net_slot.get(&via.net) else {
             continue;
         };
@@ -600,9 +563,6 @@ fn compute_return_path_and_stitching_metrics(
         let mut mask = LayerMask::default();
         for (&l_slot, zone_indices) in slots {
             let layer_id = ctx.valid_layers[l_slot];
-            if !via.spans_layer(layer_id) {
-                continue;
-            }
             if zone_indices.iter().any(|&zi| {
                 let za = &indexed_zones[zi];
                 za.bbox.expand(contact_eps).intersects(via_bb)
@@ -614,7 +574,7 @@ fn compute_return_path_and_stitching_metrics(
         if need_stitch && mask.count() >= 2 {
             *stitch_counts.entry(via.net).or_insert(0) += 1;
         }
-        if need_ref && !mask.is_empty() {
+        if need_ref {
             ref_contacts_by_net
                 .entry(via.net)
                 .or_default()
@@ -623,7 +583,7 @@ fn compute_return_path_and_stitching_metrics(
     }
 
     let min_poured_net_stitching_vias = stitch_counts.values().copied().min();
-    if eligible_ref_nets.is_empty() || solution.tracks.is_empty() || solution.vias.is_empty() {
+    if eligible_ref_nets.is_empty() {
         return (None, min_poured_net_stitching_vias);
     }
 
@@ -840,8 +800,13 @@ mod tests {
             vias: vec![],
             zones: vec![],
         };
-        let run_mm = check_drc(&board, &sol_coalesced).metrics.close_parallel_run_mm;
-        assert!((run_mm - 5.0).abs() < 1e-6, "expected coalesced 5.0 mm, got {run_mm}");
+        let run_mm = check_drc(&board, &sol_coalesced)
+            .metrics
+            .close_parallel_run_mm;
+        assert!(
+            (run_mm - 5.0).abs() < 1e-6,
+            "expected coalesced 5.0 mm, got {run_mm}"
+        );
 
         // 3. Same 5.0 mm run spaced at 0.30 mm edge-to-edge (>= 1.25 * 0.20 = 0.25 mm) -> 0.0 mm.
         let sol_wide_gap = RoutingSolution {
@@ -864,7 +829,12 @@ mod tests {
             vias: vec![],
             zones: vec![],
         };
-        assert_eq!(check_drc(&board, &sol_wide_gap).metrics.close_parallel_run_mm, 0.0);
+        assert_eq!(
+            check_drc(&board, &sol_wide_gap)
+                .metrics
+                .close_parallel_run_mm,
+            0.0
+        );
     }
 
     #[test]
@@ -1065,5 +1035,470 @@ mod tests {
             },
         );
         assert_eq!(rep_one_via.metrics.min_poured_net_stitching_vias, Some(1));
+    }
+
+    #[test]
+    fn layer_mask_operates_across_all_words() {
+        use super::LayerMask;
+
+        let mut a = LayerMask::default();
+        assert!(a.is_empty());
+        assert_eq!(a.count(), 0);
+
+        a.insert(0);
+        a.insert(63);
+        a.insert(64);
+        a.insert(129);
+        assert!(!a.is_empty());
+        assert_eq!(a.count(), 4);
+
+        let mut b = LayerMask::default();
+        b.insert(65);
+        assert!(!a.intersects(&b));
+        b.insert(129);
+        assert!(a.intersects(&b));
+    }
+
+    #[test]
+    fn close_parallel_run_mm_covers_diagonal_disjoint_boundary_and_asymmetric_clearance() {
+        // 1. Vertical + disjoint intervals + exact 1.25x clearance boundary + asymmetric netclass clearance.
+        let mut b = Board::builder("par_extra", Rect::from_mm(0.0, 0.0, 40.0, 30.0));
+        let n1 = b.add_net("SIG1");
+        let n2 = b.add_net("SIG2");
+        let n3 = b.add_net_with_rules("HV", None, Some(Nm::from_mm(0.80)));
+        let gnd = b.add_net_with_rules("GND", None, Some(Nm::from_mm(2.00)));
+        let mut board = b.build();
+        board.rules.clearance = Nm::from_mm(0.20);
+        board.rules.min_clearance = Some(Nm::from_mm(0.20));
+        board.zones.push(ZoneOutline::new(
+            gnd,
+            LayerId(1),
+            rect_poly(1.0, 1.0, 39.0, 29.0),
+            Nm::from_mm(0.20),
+        ));
+
+        // Vertical parallel tracks with two disjoint intervals [3..5.5] and [6.5..9.0] = 5.0 mm
+        // (first interval starts at cur_lo = 1.0 mm > 0 so cur_hi - cur_lo != cur_hi + cur_lo).
+        let sol_vert_disjoint = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.0, 2.0),
+                    end: Point::mm(10.0, 10.0),
+                    width: Nm::from_mm(0.20),
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.42, 3.0),
+                    end: Point::mm(10.42, 5.5),
+                    width: Nm::from_mm(0.20),
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.42, 6.5),
+                    end: Point::mm(10.42, 9.0),
+                    width: Nm::from_mm(0.20),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let vert_mm = check_drc(&board, &sol_vert_disjoint)
+            .metrics
+            .close_parallel_run_mm;
+        assert!(
+            (vert_mm - 5.0).abs() < 1e-6,
+            "expected 5.0 mm, got {vert_mm}"
+        );
+
+        // Exact boundary: edge_clr == 1.25 * 0.20 = 0.25 mm (centerline sep 0.45 mm) -> must NOT count!
+        let sol_exact_boundary = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.0, 10.0),
+                    end: Point::mm(10.0, 10.0),
+                    width: Nm::from_mm(0.20),
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.0, 10.45),
+                    end: Point::mm(10.0, 10.45),
+                    width: Nm::from_mm(0.20),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        assert_eq!(
+            check_drc(&board, &sol_exact_boundary)
+                .metrics
+                .close_parallel_run_mm,
+            0.0
+        );
+
+        // Asymmetric higher-clearance net n3 (0.80 mm -> 1.25x = 1.00 mm) paired with n1 (0.20 mm):
+        // centerline sep = 1.15 mm -> edge_clr = 0.95 mm < 1.00 mm over 6.0 mm -> must be found via BVH!
+        let sol_asym = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.0, 10.0),
+                    end: Point::mm(8.0, 10.0),
+                    width: Nm::from_mm(0.20),
+                },
+                Track {
+                    net: n3,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.0, 11.15),
+                    end: Point::mm(8.0, 11.15),
+                    width: Nm::from_mm(0.20),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let asym_mm = check_drc(&board, &sol_asym).metrics.close_parallel_run_mm;
+        assert!(
+            (asym_mm - 6.0).abs() < 1e-6,
+            "expected 6.0 mm, got {asym_mm}"
+        );
+
+        // 45-degree diagonal parallel tracks (both dx and dy non-zero) over ~5.657 mm.
+        let sol_diag = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 5.0),
+                    end: Point::mm(9.0, 9.0),
+                    width: Nm::from_mm(0.20),
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.30, 5.0),
+                    end: Point::mm(9.30, 9.0),
+                    width: Nm::from_mm(0.20),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let diag_mm = check_drc(&board, &sol_diag).metrics.close_parallel_run_mm;
+        assert!(
+            diag_mm > 5.0 && diag_mm < 6.0,
+            "expected ~5.44 mm, got {diag_mm}"
+        );
+
+        // Exact cosine boundary and non-parallel ~8-degree pair on `is_parallel_cos`.
+        assert!(super::is_parallel_cos((1.0, 0.0), (0.999, 0.0)));
+        assert!(!super::is_parallel_cos(
+            (
+                std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2
+            ),
+            (0.6, 0.8),
+        ));
+    }
+
+    #[test]
+    fn adjacent_reference_mask_covers_immediate_coplanar_nearest_and_distant_pours() {
+        use super::{LayerMask, adjacent_reference_mask, has_pour_near_on_slot};
+        use crate::spatial::IndexedZonePoly;
+        use pcb_core::spatial::IndexedFilledPolygon;
+        use rustc_hash::FxHashMap;
+
+        let p_near = FilledPolygon::solid(rect_poly(8.0, 8.0, 12.0, 12.0));
+        let p_far = FilledPolygon::solid(rect_poly(25.0, 25.0, 29.0, 29.0));
+        let indexed = vec![
+            IndexedZonePoly {
+                zone_idx: 0,
+                poly_idx: 0,
+                net: pcb_core::NetId(1),
+                layer: LayerId(0),
+                layer_slot: 0,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                indexed: IndexedFilledPolygon::new(&p_near),
+                bbox: Rect::from_mm(8.0, 8.0, 12.0, 12.0),
+            },
+            IndexedZonePoly {
+                zone_idx: 1,
+                poly_idx: 0,
+                net: pcb_core::NetId(1),
+                layer: LayerId(2),
+                layer_slot: 2,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                indexed: IndexedFilledPolygon::new(&p_near),
+                bbox: Rect::from_mm(8.0, 8.0, 12.0, 12.0),
+            },
+            IndexedZonePoly {
+                zone_idx: 2,
+                poly_idx: 0,
+                net: pcb_core::NetId(1),
+                layer: LayerId(4),
+                layer_slot: 4,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                indexed: IndexedFilledPolygon::new(&p_near),
+                bbox: Rect::from_mm(8.0, 8.0, 12.0, 12.0),
+            },
+            IndexedZonePoly {
+                zone_idx: 3,
+                poly_idx: 0,
+                net: pcb_core::NetId(1),
+                layer: LayerId(1),
+                layer_slot: 1,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                indexed: IndexedFilledPolygon::new(&p_far),
+                bbox: Rect::from_mm(25.0, 25.0, 29.0, 29.0),
+            },
+        ];
+
+        let pos = Point::mm(10.0, 10.0);
+        let margin = Nm::from_mm(2.0);
+
+        // 1. Distant pour on slot 1 must return false from has_pour_near_on_slot.
+        let mut pours: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        pours.insert(0, vec![0]);
+        pours.insert(1, vec![3]);
+        pours.insert(2, vec![1]);
+        pours.insert(4, vec![2]);
+        assert!(!has_pour_near_on_slot(&pours, &indexed, 1, pos, margin));
+        assert!(has_pour_near_on_slot(&pours, &indexed, 0, pos, margin));
+
+        // 2. Immediate neighbors for sig_idx=1 are slots 0 and 2 (both present),
+        //    and when slot 2 is absent, sig_idx=1 still resolves slot 0 via `sig_idx - 1`.
+        let mut exp_02 = LayerMask::default();
+        exp_02.insert(0);
+        exp_02.insert(2);
+        assert_eq!(
+            adjacent_reference_mask(5, &pours, &indexed, 1, pos, margin),
+            exp_02
+        );
+        // When slot 2 is absent AND slot 1 has a coplanar near pour, `sig_idx - 1` (slot 0)
+        // must still win over coplanar fallback (slot 1).
+        let mut pours_below_and_coplanar = pours.clone();
+        pours_below_and_coplanar.remove(&2);
+        pours_below_and_coplanar.insert(1, vec![0]);
+        let mut exp_0 = LayerMask::default();
+        exp_0.insert(0);
+        assert_eq!(
+            adjacent_reference_mask(5, &pours_below_and_coplanar, &indexed, 1, pos, margin),
+            exp_0
+        );
+
+        // 3. Coplanar fallback: for sig_idx=2, slots 1 (far) and 3 (absent) have no near pour -> slot 2 itself.
+        let mut exp_2 = LayerMask::default();
+        exp_2.insert(2);
+        assert_eq!(
+            adjacent_reference_mask(5, &pours, &indexed, 2, pos, margin),
+            exp_2
+        );
+
+        // 4. Nearest-stackup fallback with equidistant tie: remove slot 2 pour -> for sig_idx=2,
+        //    slots 0 and 4 are both distance 2 -> returns {0, 4}.
+        pours.remove(&2);
+        let mut exp_04 = LayerMask::default();
+        exp_04.insert(0);
+        exp_04.insert(4);
+        assert_eq!(
+            adjacent_reference_mask(5, &pours, &indexed, 2, pos, margin),
+            exp_04
+        );
+
+        // 5. Nearest-stackup fallback single winner: for sig_idx=1 with only slot 4 near -> returns {4}.
+        pours.remove(&0);
+        let mut exp_4 = LayerMask::default();
+        exp_4.insert(4);
+        assert_eq!(
+            adjacent_reference_mask(5, &pours, &indexed, 1, pos, margin),
+            exp_4
+        );
+    }
+
+    #[test]
+    fn return_path_and_stitching_cover_50pct_holes_contact_radius_and_degenerate_outline() {
+        // 4-layer stackup with 2 qualifying transitions: 1 covered, 1 uncovered -> 50.0%.
+        // Also place a GND THT pad and GND Through-Via inside a cutout hole of In1.Cu pour
+        // so bbox intersects while touches_zone_poly is false, plus a 3-layer signal via and
+        // a far disconnected track on the same net.
+        let mut b = Board::builder("rp_50pct", Rect::from_mm(0.0, 0.0, 40.0, 20.0)).layers(4);
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        // GND THT pad at (26.0, 10.0) inside a hole in In1.Cu pour -> must NOT cover transition at (25.0, 10.0)!
+        b.add_tht_pad(
+            "G_HOLE",
+            Point::mm(26.0, 10.0),
+            Nm::from_mm(1.0),
+            Nm::from_mm(0.5),
+            Some(gnd),
+        );
+        let mut board = b.build();
+        board.layers[1].role = LayerRole::Power;
+        board.layers[2].role = LayerRole::Power;
+        let in1 = board.layers[1].id;
+        let in2 = board.layers[2].id;
+        let bot = board.layers[3].id;
+
+        // Pour on In1.Cu has a hole around (25.5..27.5, 9.0..11.0) containing G_HOLE and a GND via at (26.5, 10.0).
+        let pours = vec![
+            FilledZone {
+                net: gnd,
+                layer: in1,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::new(
+                    rect_poly(1.0, 1.0, 39.0, 19.0),
+                    vec![rect_poly(25.3, 8.8, 27.7, 11.2)],
+                )],
+            },
+            FilledZone {
+                net: gnd,
+                layer: in2,
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(rect_poly(1.0, 1.0, 39.0, 19.0))],
+            },
+        ];
+
+        // Transition 1 at (10, 10): F.Cu + In1.Cu + B.Cu (3 layers) with track endpoint at edge distance
+        // via_r (0.30 mm) + track_w/2 (0.125 mm) = 0.425 mm -> connected! Covered by GND via at (11.5, 10.0).
+        // Transition 2 at (25, 10): F.Cu -> B.Cu; nearby G_HOLE (26.0, 10.0) and GND via (26.5, 10.0)
+        // are inside the In1.Cu hole so neither touches In1.Cu -> uncovered!
+        // Plus a disconnected signal via at (35, 10) with a far same-net track at (35, 15).
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: sig,
+                    layer: LayerId::TOP,
+                    start: Point::mm(4.0, 10.0),
+                    // Exact contact_r = via_r (300_000) + track_w/2 (125_000) + eps (16) = 425_016 nm.
+                    // Place endpoint at 425_010 nm from (10, 10) so +eps is required for contact.
+                    end: Point::nm(9_574_990, 10_000_000),
+                    width: Nm::from_mm(0.25),
+                },
+                Track {
+                    net: sig,
+                    layer: in1,
+                    start: Point::mm(10.0, 10.0),
+                    end: Point::mm(10.0, 14.0),
+                    width: Nm::from_mm(0.25),
+                },
+                Track {
+                    net: sig,
+                    layer: bot,
+                    start: Point::mm(10.0, 10.0),
+                    end: Point::mm(16.0, 10.0),
+                    width: Nm::from_mm(0.25),
+                },
+                Track {
+                    net: sig,
+                    layer: LayerId::TOP,
+                    start: Point::mm(20.0, 10.0),
+                    end: Point::mm(25.0, 10.0),
+                    width: Nm::from_mm(0.25),
+                },
+                Track {
+                    net: sig,
+                    layer: bot,
+                    start: Point::mm(25.0, 10.0),
+                    end: Point::mm(30.0, 10.0),
+                    width: Nm::from_mm(0.25),
+                },
+                Track {
+                    net: sig,
+                    layer: LayerId::TOP,
+                    start: Point::mm(35.0, 10.0),
+                    end: Point::mm(38.0, 10.0),
+                    width: Nm::from_mm(0.25),
+                },
+                Track {
+                    net: sig,
+                    layer: bot,
+                    // 425_100 nm (> 425_016 nm) from via at (35, 10): must NOT connect (kills `+ -> *` on eps).
+                    start: Point::nm(35_425_100, 10_000_000),
+                    end: Point::mm(38.0, 10.0),
+                    width: Nm::from_mm(0.25),
+                },
+            ],
+            vias: vec![
+                Via::standard(
+                    sig,
+                    Point::mm(10.0, 10.0),
+                    Nm::from_mm(0.6),
+                    Nm::from_mm(0.3),
+                    LayerId::TOP,
+                    bot,
+                ),
+                Via::standard(
+                    sig,
+                    Point::mm(25.0, 10.0),
+                    Nm::from_mm(0.6),
+                    Nm::from_mm(0.3),
+                    LayerId::TOP,
+                    bot,
+                ),
+                Via::standard(
+                    sig,
+                    Point::mm(35.0, 10.0),
+                    Nm::from_mm(0.6),
+                    Nm::from_mm(0.3),
+                    LayerId::TOP,
+                    bot,
+                ),
+                Via::standard(
+                    gnd,
+                    Point::mm(11.5, 10.0),
+                    Nm::from_mm(0.6),
+                    Nm::from_mm(0.3),
+                    LayerId::TOP,
+                    bot,
+                ),
+                Via::standard(
+                    gnd,
+                    Point::mm(26.5, 10.0),
+                    Nm::from_mm(0.6),
+                    Nm::from_mm(0.3),
+                    LayerId::TOP,
+                    bot,
+                ),
+            ],
+            zones: pours,
+        };
+
+        let rep = check_drc(&board, &sol);
+        assert_eq!(rep.metrics.return_path_coverage_pct, Some(50.0));
+        // No ZoneOutlines declared on `board.zones` -> min_poured_net_stitching_vias must stay None.
+        assert_eq!(rep.metrics.min_poured_net_stitching_vias, None);
+
+        // Degenerate zero-area ZoneOutline on second layer must NOT make a net multi-layer eligible.
+        board.zones.push(ZoneOutline::new(
+            gnd,
+            in1,
+            rect_poly(1.0, 1.0, 39.0, 19.0),
+            Nm::from_mm(0.2),
+        ));
+        board.zones.push(ZoneOutline::new(
+            gnd,
+            in2,
+            Polygon::new(vec![
+                Point::mm(1.0, 1.0),
+                Point::mm(5.0, 1.0),
+                Point::mm(1.0, 1.0),
+            ]),
+            Nm::from_mm(0.2),
+        ));
+        let rep_degen = check_drc(&board, &sol);
+        assert_eq!(rep_degen.metrics.min_poured_net_stitching_vias, None);
     }
 }

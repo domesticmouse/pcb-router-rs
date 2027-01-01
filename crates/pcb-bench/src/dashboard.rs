@@ -532,8 +532,7 @@ pub(crate) fn render_dashboard_html(
                 ),
                 width_note: WidthFidelitySummary::from(&fx.reference_drc.metrics)
                     .format_optional_note(),
-                emc_note: EmcQualitySummary::from(&fx.reference_drc.metrics)
-                    .format_optional_note(),
+                emc_note: EmcQualitySummary::from(&fx.reference_drc.metrics).format_optional_note(),
                 svg_rel: args
                     .write_svgs()
                     .then(|| format!("kicad-reference/{}.svg", fx.id)),
