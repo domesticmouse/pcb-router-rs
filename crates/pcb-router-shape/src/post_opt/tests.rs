@@ -3708,5 +3708,109 @@ fn crosstalk_relief_covers_vertical_jog_pinched_corridor_bus_centering_and_diago
             "acute triplet wirelength delta {} must stay <= 2*eff_cap (800um)",
             new_acute_len - old_acute_len
         );
+
+        // Exact equality boundary: clr=199_990nm -> eff_cap=399_980, max_delta=799_960;
+        // y_foreign=5_566_346nm -> needed=166_326 -> d_away=165_677 -> delta == 799_960 == max_delta (ACCEPTED).
+        let mut eq_rules = test_rules();
+        eq_rules.clearance = Nm(199_990);
+        let mut b_eq = Board::builder("acute_eq", Rect::from_mm(0.0, 0.0, 24.0, 14.0))
+            .layers(2)
+            .rules(eq_rules);
+        let en1 = b_eq.add_net("N1");
+        let en2 = b_eq.add_net("N2");
+        b_eq.add_smd_circle_pad(
+            "P1A",
+            Point::mm(6.0, 4.0),
+            Nm::from_um(200),
+            LayerId::TOP,
+            Some(en1),
+        );
+        b_eq.add_smd_circle_pad(
+            "P1B",
+            Point::mm(12.0, 4.0),
+            Nm::from_um(200),
+            LayerId::TOP,
+            Some(en1),
+        );
+        b_eq.add_smd_circle_pad(
+            "P2A",
+            Point::nm(6_000_000, 5_566_346),
+            Nm::from_um(200),
+            LayerId::TOP,
+            Some(en2),
+        );
+        b_eq.add_smd_circle_pad(
+            "P2B",
+            Point::nm(12_000_000, 5_566_346),
+            Nm::from_um(200),
+            LayerId::TOP,
+            Some(en2),
+        );
+        let bd_eq = b_eq.build();
+        let si_e = StaticIndex::build(&bd_eq, &RouteSeed::default()).unwrap();
+        let pp_e = PourPenalties::new(&bd_eq, &si_e, 0.0, Nm::ZERO);
+        let rails_e = EscapeRails::build(&bd_eq);
+        let mut gr_e = CoarseBinGrid::with_default_bin_size(bd_eq.outline, 2);
+        let mut e1_tracks = vec![
+            make_track(
+                en1,
+                LayerId::TOP,
+                Point::mm(6.0, 4.0),
+                Point::mm(4.0, 6.0),
+                w,
+            ),
+            make_track(
+                en1,
+                LayerId::TOP,
+                Point::mm(4.0, 6.0),
+                Point::mm(14.0, 6.0),
+                w,
+            ),
+            make_track(
+                en1,
+                LayerId::TOP,
+                Point::mm(14.0, 6.0),
+                Point::mm(12.0, 4.0),
+                w,
+            ),
+        ];
+        let e2_tracks = vec![make_track(
+            en2,
+            LayerId::TOP,
+            Point::nm(6_000_000, 5_566_346),
+            Point::nm(12_000_000, 5_566_346),
+            w,
+        )];
+        let mut e1_tids = insert_tracks_into_grid(&bd_eq, &mut gr_e, &e1_tracks);
+        let _e2_tids = insert_tracks_into_grid(&bd_eq, &mut gr_e, &e2_tracks);
+        let mut ve = Vec::new();
+        let mut ve_ids = Vec::new();
+        let mut ctx_e = PostOptContext {
+            static_idx: &si_e,
+            pour_penalties: &pp_e,
+            rails: &rails_e,
+            dyn_idx: &mut gr_e,
+            scratch: &mut scratch,
+            cfg: &cfg,
+            counters: &mut counters,
+            dyn_candidates: &mut dc,
+            dyn_dist_calls: &mut dd,
+            observer: None,
+        };
+        let mut bdl_e = NetRouteBundle {
+            net: en1,
+            tracks: &mut e1_tracks,
+            track_ids: &mut e1_tids,
+            vias: &mut ve,
+            via_ids: &mut ve_ids,
+            trunks: &[],
+        };
+        let st_e = optimize_net_spread_pass(&mut ctx_e, &mut bdl_e).unwrap();
+        assert_eq!(st_e.spread_moves, 1);
+        let horiz_e = e1_tracks.iter().find(|t| t.start.y == t.end.y).unwrap();
+        assert_eq!(
+            horiz_e.start.y.0, 6_165_677,
+            "exact new_len == max_len boundary must accept full d_away (not fall back to d_away/2)"
+        );
     }
 }
