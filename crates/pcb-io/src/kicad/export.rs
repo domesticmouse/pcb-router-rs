@@ -758,7 +758,7 @@ fn select_vertex_occurrence(ring: &[Point], target_pt: Point, m: Point, fallback
     let n = ring.len();
     for (i, &pt) in ring.iter().enumerate() {
         if pt == target_pt {
-            let prev = if i == 0 { ring[n - 1] } else { ring[i - 1] };
+            let prev = i.checked_sub(1).map_or(ring[n - 1], |j| ring[j]);
             let next = if i + 1 == n { ring[0] } else { ring[i + 1] };
             if in_interior_cone(prev, pt, next, m) {
                 return i;
@@ -2009,6 +2009,16 @@ mod tests {
             find_bridge_vertex(&slanted_reflex, Point::mm(5.0, 4.0)),
             Some(3)
         );
+        // Decoy vertex (6,5) outside true triangle (5,4)-(18,4)-(24,16) must NOT beat P=(24,16);
+        // kills `msx = mx * den` -> `mx + den` / `mx / den`.
+        let msx_guard = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(16.0, 0.0),
+            Point::mm(24.0, 16.0),
+            Point::mm(6.0, 5.0),
+            Point::mm(0.0, 16.0),
+        ];
+        assert_eq!(find_bridge_vertex(&msx_guard, Point::mm(5.0, 4.0)), Some(2));
 
         let slope_sub = vec![
             Point::mm(0.0, 0.0),
