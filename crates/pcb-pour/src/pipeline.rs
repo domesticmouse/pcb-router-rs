@@ -942,7 +942,19 @@ fn recover_starved_thermal_tie_stubs(
                 }
 
                 if !ctx.legality.is_track_legal_indexed(
-                    board, st.net, st.layer, pad_center, end, w, tracks, vias, &dynamic,
+                    board,
+                    crate::legality::TrackProbe {
+                        net: st.net,
+                        layer: st.layer,
+                        start: pad_center,
+                        end,
+                        width: w,
+                    },
+                    crate::legality::IndexedCopperView {
+                        tracks,
+                        vias,
+                        dynamic: &dynamic,
+                    },
                 ) {
                     continue;
                 }

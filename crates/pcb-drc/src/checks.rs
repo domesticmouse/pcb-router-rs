@@ -125,57 +125,59 @@ fn push_pair_clearance_outcome(
     }
 }
 
+/// Geometric and diagnostic metadata for a barrel-only clearance check
+/// (NPTH pad, unflashed THT pad layer, or unflashed via layer).
+pub(crate) struct BarrelClearanceReport {
+    pub(crate) key: u32,
+    pub(crate) actual: f64,
+    pub(crate) copper_req: f64,
+    pub(crate) min_hole_clr: f64,
+    pub(crate) layer: LayerId,
+    pub(crate) location: Point,
+}
+
 /// Evaluate a barrel-only feature (NPTH, unflashed THT pad, or unflashed via barrel) once
 /// against `copper_req.max(min_hole_clr)` to avoid double-reporting `Clearance` and `HoleClearance`.
 ///
 /// Labels are produced lazily so passing checks perform zero heap allocations.
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn push_barrel_only_item_clearance(
-    key: u32,
-    actual: f64,
-    copper_req: f64,
-    min_hole_clr: f64,
-    layer: LayerId,
+    report: BarrelClearanceReport,
     item_a: impl FnOnce() -> String,
     item_b: impl FnOnce() -> String,
     label_b: impl FnOnce() -> String,
-    location: Point,
     out: &mut Vec<(u32, DrcViolation)>,
 ) {
     let outcome = evaluate_barrel_only(
-        actual,
-        copper_req,
-        min_hole_clr,
-        location,
+        report.actual,
+        report.copper_req,
+        report.min_hole_clr,
+        report.location,
         LegalityMargin::DRC,
     );
-    push_pair_clearance_outcome(key, outcome, layer, item_a, item_b, label_b, out);
+    push_pair_clearance_outcome(
+        report.key,
+        outcome,
+        report.layer,
+        item_a,
+        item_b,
+        label_b,
+        out,
+    );
 }
 
 /// Evaluate a barrel-only pad (NPTH or unflashed THT) once against `copper_req.max(min_hole_clr)`
 /// to avoid double-reporting `Clearance` and `HoleClearance`.
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn push_barrel_only_clearance(
-    key: u32,
-    actual: f64,
-    copper_req: f64,
-    min_hole_clr: f64,
-    layer: LayerId,
+    report: BarrelClearanceReport,
     item_a: String,
     pad_name: &str,
-    location: Point,
     out: &mut Vec<(u32, DrcViolation)>,
 ) {
     push_barrel_only_item_clearance(
-        key,
-        actual,
-        copper_req,
-        min_hole_clr,
-        layer,
+        report,
         || item_a,
         || format!("pad({pad_name})"),
         || format!("pad {pad_name}"),
-        location,
         out,
     );
 }
@@ -241,30 +243,48 @@ fn push_drill_pair_violation(
     }
 }
 
+/// Reusable scratch buffers shared across DRC check phases to avoid extra heap allocations.
+#[derive(Default)]
+struct CheckScratch {
+    hit_indices: Vec<u32>,
+    item_violations: Vec<(u32, DrcViolation)>,
+}
+
+/// Per-layer and full-board spatial BVHs built once per DRC run.
+struct BuiltFeatureTrees {
+    layer_trees: LayerFeatureTrees,
+    pad_tree_all: AabbTree,
+    via_tree_all: AabbTree,
+}
+
 pub(crate) fn check_tracks_vias_and_pads(
     ctx: &DrcContext<'_>,
     violations: &mut Vec<DrcViolation>,
 ) -> LayerFeatureTrees {
-    let DrcContext {
-        board,
-        solution,
-        net_index,
-        valid_layers,
-        layer_slot_by_id,
-        pad_bboxes,
-        track_bboxes,
-        via_bboxes,
-        keepout_trees,
-        keepout_tree_all,
-        copper_graphic_trees,
-        copper_graphic_indexed,
-        outline_indexed,
-        cutout_indexed,
-    } = ctx;
-    let board = *board;
-    let solution = *solution;
-    let layer_count = valid_layers.len();
-    let mut hit_indices: Vec<u32> = Vec::new();
+    let mut scratch = CheckScratch::default();
+    let track_layer_slots = validate_tracks(ctx, &mut scratch, violations);
+    let via_valid = validate_vias(ctx, &mut scratch, violations);
+    let trees = build_feature_trees(ctx, &track_layer_slots, &via_valid);
+    check_track_clearances(
+        ctx,
+        &track_layer_slots,
+        &trees.layer_trees,
+        &mut scratch,
+        violations,
+    );
+    check_via_clearances(ctx, &via_valid, &trees, &mut scratch, violations);
+    trees.layer_trees
+}
+
+/// Phase 1: Validate tracks (layer existence, layer role, minimum width, board edge, keepouts).
+fn validate_tracks(
+    ctx: &DrcContext<'_>,
+    scratch: &mut CheckScratch,
+    violations: &mut Vec<DrcViolation>,
+) -> Vec<u16> {
+    let board = ctx.board;
+    let solution = ctx.solution;
+    let layer_count = ctx.valid_layers.len();
     let mut track_layer_slots: Vec<u16> = vec![INVALID_LAYER_SLOT; solution.tracks.len()];
 
     // Precompute poured nets per power layer for advisory LayerRoleViolation warnings.
@@ -276,7 +296,7 @@ pub(crate) fn check_tracks_vias_and_pads(
     };
     if has_power_layer {
         for zo in &board.zones {
-            let slot = layer_slot_by_id[zo.layer.0 as usize];
+            let slot = ctx.layer_slot_by_id[zo.layer.0 as usize];
             if slot != INVALID_LAYER_SLOT && board.layers[slot as usize].role == LayerRole::Power {
                 power_layer_poured_nets[slot as usize].insert(zo.net);
             }
@@ -285,17 +305,16 @@ pub(crate) fn check_tracks_vias_and_pads(
             if fz.kind != FilledZoneKind::Pour {
                 continue;
             }
-            let slot = layer_slot_by_id[fz.layer.0 as usize];
+            let slot = ctx.layer_slot_by_id[fz.layer.0 as usize];
             if slot != INVALID_LAYER_SLOT && board.layers[slot as usize].role == LayerRole::Power {
                 power_layer_poured_nets[slot as usize].insert(fz.net);
             }
         }
     }
 
-    // 1. Validate tracks: layer existence, layer role, minimum width, board edge, keepouts.
     for (ti, track) in solution.tracks.iter().enumerate() {
         let make_label = || format!("track#{ti}({})", track.net);
-        let l_slot = layer_slot_by_id[track.layer.0 as usize];
+        let l_slot = ctx.layer_slot_by_id[track.layer.0 as usize];
         if l_slot == INVALID_LAYER_SLOT {
             let label = make_label();
             violations.push(DrcViolation {
@@ -334,7 +353,7 @@ pub(crate) fn check_tracks_vias_and_pads(
             });
         }
 
-        let min_width = net_index.trace_width(track.net);
+        let min_width = ctx.net_index.trace_width(track.net);
         if track.width <= Nm::ZERO || track.width < min_width {
             let label = make_label();
             violations.push(DrcViolation {
@@ -354,8 +373,8 @@ pub(crate) fn check_tracks_vias_and_pads(
         let margin = segment_to_indexed_board_margin_closest_nm(
             track.segment(),
             board,
-            outline_indexed.as_ref(),
-            cutout_indexed,
+            ctx.outline_indexed.as_ref(),
+            &ctx.cutout_indexed,
         );
         let copper_margin = margin.margin_nm - track.width.half_f64();
         let req_edge = board.rules.edge_clearance.0;
@@ -380,12 +399,10 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
 
         // Keepout checks (copper must not enter keepout region)
-        let tbb = track_bboxes[ti];
-        keepout_trees[l_slot as usize].query(tbb, |ki| hit_indices.push(ki));
-        if hit_indices.len() > 1 {
-            hit_indices.sort_unstable();
-        }
-        for &ki in &hit_indices {
+        let tbb = ctx.track_bboxes[ti];
+        ctx.keepout_trees[l_slot as usize].query(tbb, |ki| scratch.hit_indices.push(ki));
+        scratch.hit_indices.sort_unstable();
+        for &ki in &scratch.hit_indices {
             let ko = &board.keepouts[ki as usize];
             if !tbb.intersects(ko.rect) {
                 continue;
@@ -410,19 +427,29 @@ pub(crate) fn check_tracks_vias_and_pads(
                 });
             }
         }
-        hit_indices.clear();
+        scratch.hit_indices.clear();
     }
 
+    track_layer_slots
+}
+
+/// Phase 2: Validate vias (layers, geometry, board edge, keepouts).
+fn validate_vias(
+    ctx: &DrcContext<'_>,
+    scratch: &mut CheckScratch,
+    violations: &mut Vec<DrcViolation>,
+) -> Vec<bool> {
+    let board = ctx.board;
+    let solution = ctx.solution;
     let mut via_valid: Vec<bool> = vec![false; solution.vias.len()];
 
-    // 2. Validate vias: layers, geometry, board edge, keepouts.
     let top_layer = board.top_layer();
     let bottom_layer = board.bottom_layer();
 
     for (vi, via) in solution.vias.iter().enumerate() {
         let make_label = || format!("via#{vi}({})", via.net);
-        let start_invalid = layer_slot_by_id[via.start_layer.0 as usize] == INVALID_LAYER_SLOT;
-        let end_invalid = layer_slot_by_id[via.end_layer.0 as usize] == INVALID_LAYER_SLOT;
+        let start_invalid = ctx.layer_slot_by_id[via.start_layer.0 as usize] == INVALID_LAYER_SLOT;
+        let end_invalid = ctx.layer_slot_by_id[via.end_layer.0 as usize] == INVALID_LAYER_SLOT;
         if start_invalid || end_invalid {
             let label = make_label();
             let invalid_layer = if start_invalid {
@@ -512,8 +539,8 @@ pub(crate) fn check_tracks_vias_and_pads(
                             "microvia span {lo}..={hi} is disallowed (allow_microvias=false)"
                         ));
                     }
-                    let start_slot = layer_slot_by_id[via.start_layer.0 as usize];
-                    let end_slot = layer_slot_by_id[via.end_layer.0 as usize];
+                    let start_slot = ctx.layer_slot_by_id[via.start_layer.0 as usize];
+                    let end_slot = ctx.layer_slot_by_id[via.end_layer.0 as usize];
                     if start_slot.abs_diff(end_slot) != 1 {
                         push_via_geom(format!(
                             "microvia span {lo}..={hi} must connect two adjacent copper layers"
@@ -523,12 +550,12 @@ pub(crate) fn check_tracks_vias_and_pads(
             }
         }
 
-        let via_max_copper_r = via_max_copper_radius_nm(via, valid_layers);
+        let via_max_copper_r = via_max_copper_radius_nm(via, &ctx.valid_layers);
         let margin = point_to_indexed_board_margin_closest_nm(
             via.position,
             board,
-            outline_indexed.as_ref(),
-            cutout_indexed,
+            ctx.outline_indexed.as_ref(),
+            &ctx.cutout_indexed,
         );
         let copper_margin = margin.margin_nm - via_max_copper_r;
         let req_edge = board.rules.edge_clearance.0;
@@ -552,15 +579,14 @@ pub(crate) fn check_tracks_vias_and_pads(
             });
         }
 
-        let vbb = via_bboxes[vi];
-        keepout_tree_all.query(vbb, |ki| hit_indices.push(ki));
-        if hit_indices.len() > 1 {
-            hit_indices.sort_unstable();
-        }
-        for &ki in &hit_indices {
+        let vbb = ctx.via_bboxes[vi];
+        ctx.keepout_tree_all
+            .query(vbb, |ki| scratch.hit_indices.push(ki));
+        scratch.hit_indices.sort_unstable();
+        for &ki in &scratch.hit_indices {
             let ko = &board.keepouts[ki as usize];
             if let Some((shared_layer, loc)) =
-                check_via_keepout(via, valid_layers, ko, LegalityMargin::DRC)
+                check_via_keepout(via, &ctx.valid_layers, ko, LegalityMargin::DRC)
             {
                 let label = make_label();
                 violations.push(DrcViolation {
@@ -575,20 +601,32 @@ pub(crate) fn check_tracks_vias_and_pads(
                 });
             }
         }
-        hit_indices.clear();
+        scratch.hit_indices.clear();
     }
 
-    // Build per-layer BVHs (for Track-bearing checks) and full-board BVHs (for Via-bearing checks)
-    // using asymmetric excess-clearance inflation and excluding invalid-layer tracks and vias.
+    via_valid
+}
+
+/// Phase 3: Build per-layer BVHs (for track-bearing checks) and full-board BVHs (for via-bearing
+/// checks) using asymmetric excess-clearance inflation and excluding invalid-layer tracks and vias.
+fn build_feature_trees(
+    ctx: &DrcContext<'_>,
+    track_layer_slots: &[u16],
+    via_valid: &[bool],
+) -> BuiltFeatureTrees {
+    let board = ctx.board;
+    let solution = ctx.solution;
+    let layer_count = ctx.valid_layers.len();
+
     let mut track_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); layer_count];
     for (ti, track) in solution.tracks.iter().enumerate() {
         let l_slot = track_layer_slots[ti];
         if l_slot == INVALID_LAYER_SLOT {
             continue;
         }
-        let excess = net_index.excess_clearance(Some(track.net));
+        let excess = ctx.net_index.excess_clearance(Some(track.net));
         track_entries_by_layer[l_slot as usize].push(AabbEntry {
-            bbox: track_bboxes[ti].expand(excess),
+            bbox: ctx.track_bboxes[ti].expand(excess),
             index: ti as u32,
         });
     }
@@ -597,10 +635,6 @@ pub(crate) fn check_tracks_vias_and_pads(
         .map(AabbTree::build)
         .collect();
 
-    let min_hole_clr = board.rules.effective_min_hole_clearance();
-    let min_hole_clr_f64 = min_hole_clr.0 as f64;
-    let min_hole_to_hole = board.rules.effective_min_hole_to_hole();
-
     let base_clr = board.rules.effective_min_clearance();
     let mut pad_entries_by_layer: Vec<Vec<AabbEntry>> = vec![Vec::new(); layer_count];
     let mut pad_entries_all: Vec<AabbEntry> = Vec::with_capacity(board.pads.len());
@@ -608,7 +642,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         let pad_clr = board.effective_pad_clearance(pad, pad.net);
         let excess = excess_clearance_above(pad_clr, base_clr);
         let entry = AabbEntry {
-            bbox: pad_bboxes[pi].expand(excess),
+            bbox: ctx.pad_bboxes[pi].expand(excess),
             index: pi as u32,
         };
         pad_entries_all.push(entry);
@@ -616,7 +650,7 @@ pub(crate) fn check_tracks_vias_and_pads(
             bbox: dbb.expand(excess),
             index: pi as u32,
         });
-        for (l_idx, &lid) in valid_layers.iter().enumerate() {
+        for (l_idx, &lid) in ctx.valid_layers.iter().enumerate() {
             if pad.layers.contains(lid) {
                 pad_entries_by_layer[l_idx].push(entry);
             } else if let Some(de) = drill_entry {
@@ -636,13 +670,13 @@ pub(crate) fn check_tracks_vias_and_pads(
         if !via_valid[vi] {
             continue;
         }
-        let excess = net_index.excess_clearance(Some(via.net));
+        let excess = ctx.net_index.excess_clearance(Some(via.net));
         let entry = AabbEntry {
-            bbox: via_bboxes[vi].expand(excess),
+            bbox: ctx.via_bboxes[vi].expand(excess),
             index: vi as u32,
         };
         via_entries_all.push(entry);
-        for (l_idx, &lid) in valid_layers.iter().enumerate() {
+        for (l_idx, &lid) in ctx.valid_layers.iter().enumerate() {
             if via.spans_layer(lid) {
                 via_entries_by_layer[l_idx].push(entry);
             }
@@ -654,7 +688,30 @@ pub(crate) fn check_tracks_vias_and_pads(
         .collect();
     let via_tree_all = AabbTree::build(via_entries_all);
 
-    let mut item_violations: Vec<(u32, DrcViolation)> = Vec::new();
+    BuiltFeatureTrees {
+        layer_trees: LayerFeatureTrees {
+            track_trees,
+            pad_trees,
+            via_trees,
+        },
+        pad_tree_all,
+        via_tree_all,
+    }
+}
+
+/// Phase 4: Track-to-Track, Track-to-Pad, Track-to-CopperGraphic, and Track-to-Via clearances.
+fn check_track_clearances(
+    ctx: &DrcContext<'_>,
+    track_layer_slots: &[u16],
+    trees: &LayerFeatureTrees,
+    scratch: &mut CheckScratch,
+    violations: &mut Vec<DrcViolation>,
+) {
+    let board = ctx.board;
+    let solution = ctx.solution;
+    let net_index = &ctx.net_index;
+    let min_hole_clr = board.rules.effective_min_hole_clearance();
+    let item_violations = &mut scratch.item_violations;
 
     // 3. Track-to-Track clearances (different nets, same layer).
     for (i, ta) in solution.tracks.iter().enumerate() {
@@ -662,8 +719,8 @@ pub(crate) fn check_tracks_vias_and_pads(
         if l_slot == INVALID_LAYER_SLOT {
             continue;
         }
-        let ta_bb = track_bboxes[i].expand(Nm(net_index.clearance(Some(ta.net)).0.max(0) + 2));
-        track_trees[l_slot as usize].query(ta_bb, |j_u32| {
+        let ta_bb = expand_clearance_bbox(ctx.track_bboxes[i], net_index.clearance(Some(ta.net)).0);
+        trees.track_trees[l_slot as usize].query(ta_bb, |j_u32| {
             let j = j_u32 as usize;
             if j <= i {
                 return;
@@ -702,7 +759,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                 ));
             }
         });
-        flush_sorted_violations(&mut item_violations, violations);
+        flush_sorted_violations(item_violations, violations);
     }
 
     // 4. Track-to-Pad clearances & Hole-to-Copper clearances (different nets or unconnected pads).
@@ -713,8 +770,8 @@ pub(crate) fn check_tracks_vias_and_pads(
         }
         let half_w = track.width.half_f64();
         let query_clr = net_index.clearance(Some(track.net)).max(min_hole_clr).0;
-        let t_bb = expand_clearance_bbox(track_bboxes[ti], query_clr);
-        pad_trees[l_slot as usize].query(t_bb, |pi_u32| {
+        let t_bb = expand_clearance_bbox(ctx.track_bboxes[ti], query_clr);
+        trees.pad_trees[l_slot as usize].query(t_bb, |pi_u32| {
             let pi = pi_u32 as usize;
             let pad = &board.pads[pi];
             let outcome = check_track_pad(
@@ -733,10 +790,10 @@ pub(crate) fn check_tracks_vias_and_pads(
                 || format!("track#{ti}({})", track.net),
                 || format!("pad({})", pad.name),
                 || format!("pad {}", pad.name),
-                &mut item_violations,
+                item_violations,
             );
         });
-        flush_sorted_violations(&mut item_violations, violations);
+        flush_sorted_violations(item_violations, violations);
     }
 
     // 4b. Track-to-CopperGraphic clearances (netless foreign copper, same layer).
@@ -749,8 +806,8 @@ pub(crate) fn check_tracks_vias_and_pads(
             let req_nm = net_index.effective_clearance(Some(track.net), None);
             let req = req_nm.0 as f64;
             let half_w = track.width.half_f64();
-            let t_bb = expand_clearance_bbox(track_bboxes[ti], req_nm.0);
-            copper_graphic_trees[l_slot as usize].query(t_bb, |cgi_u32| {
+            let t_bb = expand_clearance_bbox(ctx.track_bboxes[ti], req_nm.0);
+            ctx.copper_graphic_trees[l_slot as usize].query(t_bb, |cgi_u32| {
                 let cgi = cgi_u32 as usize;
                 let cg = &board.copper_graphics[cgi];
                 let (actual, loc) = match &cg.shape {
@@ -762,7 +819,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                         (cp.distance_nm - half_w - width.half_f64(), cp.midpoint())
                     }
                     CopperGraphicShape::Polygon(_) => {
-                        let Some(ipoly) = copper_graphic_indexed[cgi].as_ref() else {
+                        let Some(ipoly) = ctx.copper_graphic_indexed[cgi].as_ref() else {
                             return;
                         };
                         let Some(cp) = segment_to_indexed_polygon_closest_within_nm(
@@ -805,7 +862,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                     ));
                 }
             });
-            flush_sorted_violations(&mut item_violations, violations);
+            flush_sorted_violations(item_violations, violations);
         }
     }
 
@@ -816,8 +873,8 @@ pub(crate) fn check_tracks_vias_and_pads(
             continue;
         }
         let query_clr = net_index.clearance(Some(track.net)).max(min_hole_clr).0;
-        let t_bb = expand_clearance_bbox(track_bboxes[ti], query_clr);
-        via_trees[l_slot as usize].query(t_bb, |vi_u32| {
+        let t_bb = expand_clearance_bbox(ctx.track_bboxes[ti], query_clr);
+        trees.via_trees[l_slot as usize].query(t_bb, |vi_u32| {
             let vi = vi_u32 as usize;
             let via = &solution.vias[vi];
             let outcome = check_track_via(
@@ -837,22 +894,38 @@ pub(crate) fn check_tracks_vias_and_pads(
                 || format!("track#{ti}({})", track.net),
                 || format!("via#{vi}({})", via.net),
                 || format!("via#{vi}({})", via.net),
-                &mut item_violations,
+                item_violations,
             );
         });
-        flush_sorted_violations(&mut item_violations, violations);
+        flush_sorted_violations(item_violations, violations);
     }
+}
 
-    // 6. Via-to-Pad (drill overlap, hole-to-hole, foreign clearance, hole-to-copper, same-net SMD via-in-pad)
-    //    & Via-to-Via checks.
+/// Phase 5: Via-to-Pad, Via-to-Via, and Via-to-CopperGraphic clearances and drill checks.
+fn check_via_clearances(
+    ctx: &DrcContext<'_>,
+    via_valid: &[bool],
+    trees: &BuiltFeatureTrees,
+    scratch: &mut CheckScratch,
+    violations: &mut Vec<DrcViolation>,
+) {
+    let board = ctx.board;
+    let solution = ctx.solution;
+    let net_index = &ctx.net_index;
+    let min_hole_clr = board.rules.effective_min_hole_clearance();
+    let min_hole_clr_f64 = min_hole_clr.0 as f64;
+    let min_hole_to_hole = board.rules.effective_min_hole_to_hole();
+    let item_violations = &mut scratch.item_violations;
+
     let exposed_thermal_pads = board.exposed_thermal_pad_flags();
     let top_layer = board.top_layer();
     let bottom_layer = board.bottom_layer().filter(|&b| Some(b) != top_layer);
+
     for (vi, via) in solution.vias.iter().enumerate() {
         if !via_valid[vi] {
             continue;
         }
-        let v_bb = via_bboxes[vi];
+        let v_bb = ctx.via_bboxes[vi];
         let query_clr = net_index
             .clearance(Some(via.net))
             .max(min_hole_clr)
@@ -860,14 +933,14 @@ pub(crate) fn check_tracks_vias_and_pads(
             .0;
         let v_bb_clr = expand_clearance_bbox(v_bb, query_clr);
 
-        pad_tree_all.query(v_bb_clr, |pi_u32| {
+        trees.pad_tree_all.query(v_bb_clr, |pi_u32| {
             let pi = pi_u32 as usize;
             let pad = &board.pads[pi];
             let outcome = check_via_pad(
                 via,
                 pad,
                 exposed_thermal_pads[pi],
-                valid_layers,
+                &ctx.valid_layers,
                 board,
                 top_layer,
                 bottom_layer,
@@ -881,7 +954,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                     format!("via#{vi}({})", via.net),
                     format!("pad({})", pad.name),
                     &format!("pad {}", pad.name),
-                    &mut item_violations,
+                    item_violations,
                 );
             }
             if let Some(vip) = outcome.via_in_pad {
@@ -934,7 +1007,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                     || format!("via#{vi}({})", via.net),
                     || format!("pad({})", pad.name),
                     || format!("pad {}", pad.name),
-                    &mut item_violations,
+                    item_violations,
                 );
             }
             if let Some(layer) = outcome.secondary_layer {
@@ -945,13 +1018,13 @@ pub(crate) fn check_tracks_vias_and_pads(
                     || format!("via#{vi}({})", via.net),
                     || format!("pad({})", pad.name),
                     || format!("pad {}", pad.name),
-                    &mut item_violations,
+                    item_violations,
                 );
             }
         });
-        flush_sorted_violations(&mut item_violations, violations);
+        flush_sorted_violations(item_violations, violations);
 
-        via_tree_all.query(v_bb_clr, |vj_u32| {
+        trees.via_tree_all.query(v_bb_clr, |vj_u32| {
             let vj = vj_u32 as usize;
             if vj <= vi {
                 return;
@@ -960,7 +1033,7 @@ pub(crate) fn check_tracks_vias_and_pads(
             let outcome = check_via_via(
                 via,
                 other,
-                valid_layers,
+                &ctx.valid_layers,
                 board,
                 net_index,
                 LegalityMargin::DRC,
@@ -973,7 +1046,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                     format!("via#{vi}({})", via.net),
                     other_label.clone(),
                     &other_label,
-                    &mut item_violations,
+                    item_violations,
                 );
             }
             if let Some(layer) = outcome.layer {
@@ -984,11 +1057,11 @@ pub(crate) fn check_tracks_vias_and_pads(
                     || format!("via#{vi}({})", via.net),
                     || format!("via#{vj}({})", other.net),
                     || format!("via#{vj}({})", other.net),
-                    &mut item_violations,
+                    item_violations,
                 );
             }
         });
-        flush_sorted_violations(&mut item_violations, violations);
+        flush_sorted_violations(item_violations, violations);
 
         // 6c. Via-to-CopperGraphic clearances & Hole-to-Copper clearances (all spanned layers).
         if !board.copper_graphics.is_empty() {
@@ -997,14 +1070,14 @@ pub(crate) fn check_tracks_vias_and_pads(
             let via_r = via.diameter.half_f64();
             let via_drill_r = via.drill.half_f64();
             let max_q = copper_req_nm.max(min_hole_clr).0;
-            let v_bb_cg = expand_clearance_bbox(via_bboxes[vi], max_q);
+            let v_bb_cg = expand_clearance_bbox(ctx.via_bboxes[vi], max_q);
             let poly_thresh =
                 via_graphic_poly_threshold(via_r, copper_req, via_drill_r, min_hole_clr_f64);
-            for (l_idx, &lid) in valid_layers.iter().enumerate() {
+            for (l_idx, &lid) in ctx.valid_layers.iter().enumerate() {
                 if !via.spans_layer(lid) {
                     continue;
                 }
-                copper_graphic_trees[l_idx].query(v_bb_cg, |cgi_u32| {
+                ctx.copper_graphic_trees[l_idx].query(v_bb_cg, |cgi_u32| {
                     let cgi = cgi_u32 as usize;
                     let cg = &board.copper_graphics[cgi];
                     let (center_dist, loc) = match &cg.shape {
@@ -1016,7 +1089,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                             (cp.distance_nm - width.half_f64(), cp.midpoint())
                         }
                         CopperGraphicShape::Polygon(_) => {
-                            let Some(ipoly) = copper_graphic_indexed[cgi].as_ref() else {
+                            let Some(ipoly) = ctx.copper_graphic_indexed[cgi].as_ref() else {
                                 return;
                             };
                             let Some(cp) = point_to_indexed_polygon_closest_within_nm(
@@ -1044,18 +1117,12 @@ pub(crate) fn check_tracks_vias_and_pads(
                         || format!("via#{vi}({})", via.net),
                         || format!("copper_graphic#{cgi}"),
                         || format!("copper_graphic#{cgi}"),
-                        &mut item_violations,
+                        item_violations,
                     );
                 });
-                flush_sorted_violations(&mut item_violations, violations);
+                flush_sorted_violations(item_violations, violations);
             }
         }
-    }
-
-    LayerFeatureTrees {
-        track_trees,
-        pad_trees,
-        via_trees,
     }
 }
 

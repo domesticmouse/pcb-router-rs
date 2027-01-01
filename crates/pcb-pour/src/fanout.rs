@@ -387,9 +387,11 @@ fn place_smd_fanout_vias(
                 board,
                 net_id,
                 pad.position,
-                &out.tracks,
-                &out.vias,
-                &dynamic,
+                crate::legality::IndexedCopperView {
+                    tracks: &out.tracks,
+                    vias: &out.vias,
+                    dynamic: &dynamic,
+                },
                 0,
             )
             && let Some(via) = make_through_via(board, net_id, pad.position)
@@ -467,27 +469,24 @@ fn place_smd_fanout_vias(
                         if !hits_target(pt, &out.vias, &dynamic) {
                             continue;
                         }
-                        if !legality.is_via_legal_indexed(
-                            board,
-                            net_id,
-                            pt,
-                            &out.tracks,
-                            &out.vias,
-                            &dynamic,
-                            0,
-                        ) {
+                        let copper = crate::legality::IndexedCopperView {
+                            tracks: &out.tracks,
+                            vias: &out.vias,
+                            dynamic: &dynamic,
+                        };
+                        if !legality.is_via_legal_indexed(board, net_id, pt, copper, 0) {
                             continue;
                         }
                         if !legality.is_track_legal_indexed(
                             board,
-                            net_id,
-                            pad_layer,
-                            pad.position,
-                            pt,
-                            w,
-                            &out.tracks,
-                            &out.vias,
-                            &dynamic,
+                            crate::legality::TrackProbe {
+                                net: net_id,
+                                layer: pad_layer,
+                                start: pad.position,
+                                end: pt,
+                                width: w,
+                            },
+                            copper,
                         ) {
                             continue;
                         }
@@ -515,14 +514,18 @@ fn place_smd_fanout_vias(
                 for &(_, target_pt) in &share_targets {
                     if legality.is_track_legal_indexed(
                         board,
-                        net_id,
-                        pad_layer,
-                        pad.position,
-                        target_pt,
-                        w,
-                        &out.tracks,
-                        &out.vias,
-                        &dynamic,
+                        crate::legality::TrackProbe {
+                            net: net_id,
+                            layer: pad_layer,
+                            start: pad.position,
+                            end: target_pt,
+                            width: w,
+                        },
+                        crate::legality::IndexedCopperView {
+                            tracks: &out.tracks,
+                            vias: &out.vias,
+                            dynamic: &dynamic,
+                        },
                     ) {
                         let ti = out.tracks.len();
                         out.tracks.push(Track {

@@ -322,9 +322,11 @@ pub(super) fn run_via_fence_pass(
                         board,
                         net_id,
                         pt,
-                        tracks,
-                        &pass_state.vias,
-                        &pass_state.dynamic,
+                        crate::legality::IndexedCopperView {
+                            tracks,
+                            vias: &pass_state.vias,
+                            dynamic: &pass_state.dynamic,
+                        },
                         extra,
                     ) {
                         continue;

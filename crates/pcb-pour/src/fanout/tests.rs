@@ -33,11 +33,13 @@ fn is_track_legal_local(
     b.keepouts = nearby_keepouts.iter().map(|k| (*k).clone()).collect();
     StaticLegalityIndex::new(&b).is_track_legal(
         &b,
-        candidate.net,
-        candidate.layer,
-        candidate.start,
-        candidate.end,
-        candidate.width,
+        crate::legality::TrackProbe {
+            net: candidate.net,
+            layer: candidate.layer,
+            start: candidate.start,
+            end: candidate.end,
+            width: candidate.width,
+        },
         tracks,
         vias,
     )

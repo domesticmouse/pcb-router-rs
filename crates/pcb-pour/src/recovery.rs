@@ -8,6 +8,14 @@
 //!   that negotiates blocking foreign signal nets alongside the stranded poured net, returning
 //!   the best partial solution rather than aborting.
 
+#[cfg(test)]
+mod tests;
+mod thermal;
+
+#[cfg(test)]
+use thermal::thermal_spoke_corridors;
+pub(crate) use thermal::{count_thermal_relief_issues, recover_starved_thermals};
+
 use std::f64::consts::PI;
 use std::ops::ControlFlow;
 
@@ -31,7 +39,7 @@ use crate::stitch::{make_through_via, stitch_net_pours};
 ///
 /// Always reports `wants_events() == false` so the inner router skips event construction and
 /// geometry cloning while still polling [`RouteObserver::is_cancelled`] at net/iteration bounds.
-struct CancelOnlyObserver<'a>(&'a dyn RouteObserver);
+pub(super) struct CancelOnlyObserver<'a>(pub(super) &'a dyn RouteObserver);
 
 impl RouteObserver for CancelOnlyObserver<'_> {
     fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
@@ -52,7 +60,7 @@ impl RouteObserver for CancelOnlyObserver<'_> {
 }
 
 #[inline]
-fn check_cancelled(observer: Option<&dyn RouteObserver>) -> Result<(), RouteError> {
+pub(super) fn check_cancelled(observer: Option<&dyn RouteObserver>) -> Result<(), RouteError> {
     if observer.is_some_and(RouteObserver::is_cancelled) {
         return Err(RouteError::Cancelled);
     }
@@ -186,7 +194,7 @@ fn snapshot_missing_by_net(
 }
 
 /// Returns `true` if any net in `before` regressed (`after_missing > before_missing`).
-fn has_per_net_regression(
+pub(super) fn has_per_net_regression(
     board: &Board,
     before: &[(NetId, usize)],
     tracks: &[Track],
@@ -326,7 +334,17 @@ pub(crate) fn recover_tier1_dogbone(
         let pad_allows_vip =
             board.allows_via_in_pad(pad, legality.is_exposed_thermal_pad(pi), None);
         if pad_allows_vip
-            && legality.is_via_legal_indexed(board, net_id, pad.position, tracks, vias, &dynamic, 0)
+            && legality.is_via_legal_indexed(
+                board,
+                net_id,
+                pad.position,
+                crate::legality::IndexedCopperView {
+                    tracks,
+                    vias,
+                    dynamic: &dynamic,
+                },
+                0,
+            )
             && let Some(hit_comp) = via_hits_other_comp(pad.position, &mut comp_uf)
             && let Some(via) = make_through_via(board, net_id, pad.position)
         {
@@ -390,14 +408,18 @@ pub(crate) fn recover_tier1_dogbone(
                             if let Some(hit_comp) = same_layer_hit
                                 && legality.is_track_legal_indexed(
                                     board,
-                                    net_id,
-                                    pad_layer,
-                                    pad.position,
-                                    pt,
-                                    w,
-                                    tracks,
-                                    vias,
-                                    &dynamic,
+                                    crate::legality::TrackProbe {
+                                        net: net_id,
+                                        layer: pad_layer,
+                                        start: pad.position,
+                                        end: pt,
+                                        width: w,
+                                    },
+                                    crate::legality::IndexedCopperView {
+                                        tracks,
+                                        vias,
+                                        dynamic: &dynamic,
+                                    },
                                 )
                             {
                                 best_stub_only = Some((pad_layer, pt, hit_comp));
@@ -408,18 +430,31 @@ pub(crate) fn recover_tier1_dogbone(
                         if r >= min_via_r
                             && best_via_candidate.is_none()
                             && let Some(hit_comp) = via_hits_other_comp(pt, &mut comp_uf)
-                            && legality
-                                .is_via_legal_indexed(board, net_id, pt, tracks, vias, &dynamic, 0)
-                            && legality.is_track_legal_indexed(
+                            && legality.is_via_legal_indexed(
                                 board,
                                 net_id,
-                                pad_layer,
-                                pad.position,
                                 pt,
-                                w,
-                                tracks,
-                                vias,
-                                &dynamic,
+                                crate::legality::IndexedCopperView {
+                                    tracks,
+                                    vias,
+                                    dynamic: &dynamic,
+                                },
+                                0,
+                            )
+                            && legality.is_track_legal_indexed(
+                                board,
+                                crate::legality::TrackProbe {
+                                    net: net_id,
+                                    layer: pad_layer,
+                                    start: pad.position,
+                                    end: pt,
+                                    width: w,
+                                },
+                                crate::legality::IndexedCopperView {
+                                    tracks,
+                                    vias,
+                                    dynamic: &dynamic,
+                                },
                             )
                         {
                             best_via_candidate = Some((pad_layer, pt, hit_comp));
@@ -948,483 +983,3 @@ pub(crate) fn recover_tier3_bounded_ripup<R: SeededRouter>(
 
     Ok(())
 }
-
-/// Count starved **Thermal Relief** issues on `net_id`: partial spoke resolution
-/// (`0 < resolved_spokes < required_spokes`) plus unstitched single-pad isolated thermal islands.
-pub(crate) fn count_thermal_relief_issues(pour: &PourResult, net_id: NetId) -> usize {
-    let partial = pour
-        .starved_thermals
-        .iter()
-        .filter(|s| {
-            s.net == net_id && s.resolved_spokes > 0 && s.resolved_spokes < s.required_spokes
-        })
-        .count();
-    let isolated = pour
-        .isolated_thermal_islands
-        .iter()
-        .filter(|isl| isl.net == net_id)
-        .count();
-    partial + isolated
-}
-
-/// Candidate temporary track/via keepout corridor for unblocking a starved thermal relief pad.
-struct ThermalRecoveryCandidate {
-    corridor_index: usize,
-    polygon: pcb_core::Polygon,
-    layers: pcb_core::LayerSet,
-    blocking_nets: Vec<NetId>,
-}
-
-/// Build the 4 spoke-corridor polygons (`[+X, -X, +Y, -Y]` in pad-local thermal frame) around
-/// `pad` for zone `zo`, representing the copper-free keepout footprint needed to unblock a
-/// full-width thermal spoke and `min_thickness` pour connection outside `thermal_gap`.
-fn thermal_spoke_corridors(pad: &Pad, zo: &pcb_core::ZoneOutline) -> [pcb_core::Polygon; 4] {
-    let (neg_x, pos_x, neg_y, pos_y) = crate::geom::pad_local_half_extents(&pad.shape);
-    let spoke_w = zo.thermal_bridge_width.max(zo.min_thickness).0.max(2) as f64;
-    let half_w = spoke_w * 0.5 + (zo.clearance.0.max(0) as f64) + 25_000.0;
-    let radial_extra =
-        (zo.thermal_gap.0.max(0) + zo.min_thickness.0.max(0) + zo.clearance.0.max(0) + 50_000)
-            as f64;
-    let center = pad.copper_center();
-    let rad = pad.rotation_rad() + crate::geom::default_thermal_spoke_angle_rad(&pad.shape);
-    let (sin_r, cos_r) = rad.sin_cos();
-    let to_pt = |lx: f64, ly: f64| -> Point {
-        let wx = lx * cos_r - ly * sin_r;
-        let wy = lx * sin_r + ly * cos_r;
-        Point::nm(
-            center.x.0 + wx.round() as i64,
-            center.y.0 + wy.round() as i64,
-        )
-    };
-    let make_poly = |x0: f64, y0: f64, x1: f64, y1: f64| -> pcb_core::Polygon {
-        pcb_core::Polygon::new(vec![
-            to_pt(x0, y0),
-            to_pt(x1, y0),
-            to_pt(x1, y1),
-            to_pt(x0, y1),
-        ])
-    };
-    [
-        make_poly(pos_x, -half_w, pos_x + radial_extra, half_w),
-        make_poly(-(neg_x + radial_extra), -half_w, -neg_x, half_w),
-        make_poly(-half_w, pos_y, half_w, pos_y + radial_extra),
-        make_poly(-half_w, -(neg_y + radial_extra), half_w, -neg_y),
-    ]
-}
-
-/// Targeted rip-up-and-reroute recovery for partially starved **Thermal Relief** pads
-/// (`0 < resolved_spokes < required_spokes`).
-///
-/// For each starved pad of `net_id`, identifies candidate spoke corridors blocked solely by
-/// routed foreign tracks/vias (skipping fixed foreign pads and board edges), injects a temporary
-/// track/via-only **Keepout** over the best spoke corridor, and re-routes only the blocking
-/// foreign net(s) via `inner.route_seeded_observed`. Accepts a candidate iff it strictly reduces
-/// the partial starved-thermal count for `net_id` without regressing connectivity for `net_id`,
-/// `higher_priority_nets`, or the rerouted blockers.
-pub(crate) fn recover_starved_thermals<R: SeededRouter>(
-    inner: &R,
-    rcx: &RecoveryContext<'_>,
-    rstate: &mut RecoveryState<'_>,
-    net_id: NetId,
-    locked_fanout_tracks: &FxHashSet<TrackMultiKey>,
-    locked_immutable_vias: &FxHashSet<ViaMultiKey>,
-    higher_priority_nets: &FxHashSet<NetId>,
-) -> Result<(), RouteError> {
-    let board = rcx.board;
-    let state = &mut *rstate.state;
-    let tracks = &mut *rstate.tracks;
-    let vias = &mut *rstate.vias;
-    let stats = &mut *rstate.stats;
-
-    let mut cur_starved = count_thermal_relief_issues(&state.result, net_id);
-    if cur_starved == 0 {
-        return Ok(());
-    }
-
-    let before_higher_missing: Vec<(NetId, usize)> = higher_priority_nets
-        .iter()
-        .map(|&hn| {
-            (
-                hn,
-                missing_pad_connections(board, hn, tracks, vias, &state.result),
-            )
-        })
-        .collect();
-    let before_higher_starved: Vec<(NetId, usize)> = higher_priority_nets
-        .iter()
-        .map(|&hn| (hn, count_thermal_relief_issues(&state.result, hn)))
-        .collect();
-    let before_net_missing = missing_pad_connections(board, net_id, tracks, vias, &state.result);
-
-    // Bounded outer rounds (each round resolves at least one starved thermal or stops).
-    let max_rounds = cur_starved.clamp(1, 4);
-    for _round in 0..max_rounds {
-        check_cancelled(rcx.observer)?;
-        let mut targets: Vec<(pcb_core::PadId, LayerId, NetId)> = state
-            .result
-            .starved_thermals
-            .iter()
-            .filter(|s| {
-                s.net == net_id && s.resolved_spokes > 0 && s.resolved_spokes < s.required_spokes
-            })
-            .map(|s| (s.pad, s.layer, s.net))
-            .collect();
-        for isl in &state.result.isolated_thermal_islands {
-            if isl.net == net_id && !targets.contains(&(isl.pad, isl.layer, isl.net)) {
-                targets.push((isl.pad, isl.layer, isl.net));
-            }
-        }
-        if targets.is_empty() {
-            break;
-        }
-
-        let mut improved_in_round = false;
-        for (st_pad, st_layer, st_net) in targets {
-            let Some(pad) = board.pads.iter().find(|p| p.id == st_pad) else {
-                continue;
-            };
-            let Some(zo) = board
-                .zones
-                .iter()
-                .filter(|z| z.net == st_net && z.layer == st_layer)
-                .max_by_key(|z| z.priority)
-            else {
-                continue;
-            };
-
-            let mut corridor_polys: Vec<(pcb_core::Polygon, pcb_core::LayerSet)> =
-                thermal_spoke_corridors(pad, zo)
-                    .into_iter()
-                    .map(|p| (p, pcb_core::LayerSet::Single(st_layer)))
-                    .collect();
-            // For unstitched single-pad isolated islands, also consider:
-            // (1) the island's expanded bbox on `st_layer` (to clear tracks fencing it off), and
-            // (2) the island's own bbox on `LayerSet::All` (to clear opposite-layer tracks
-            //     blocking Phase C from placing a stitching via inside the island).
-            let isl_expand = zo.clearance + zo.min_thickness;
-            for isl in &state.result.isolated_thermal_islands {
-                if isl.net == st_net
-                    && isl.layer == st_layer
-                    && isl.pad == st_pad
-                    && let Some(ibb) = isl.polygon.bbox()
-                {
-                    let eb = ibb.expand(isl_expand);
-                    corridor_polys.push((
-                        pcb_core::Polygon::new(vec![
-                            eb.min,
-                            Point::new(eb.max.x, eb.min.y),
-                            eb.max,
-                            Point::new(eb.min.x, eb.max.y),
-                        ]),
-                        pcb_core::LayerSet::Single(st_layer),
-                    ));
-                    corridor_polys.push((
-                        pcb_core::Polygon::new(vec![
-                            ibb.min,
-                            Point::new(ibb.max.x, ibb.min.y),
-                            ibb.max,
-                            Point::new(ibb.min.x, ibb.max.y),
-                        ]),
-                        pcb_core::LayerSet::All,
-                    ));
-                }
-            }
-
-            let mut candidates: Vec<ThermalRecoveryCandidate> = Vec::new();
-            for (ci, (poly, ko_layers)) in corridor_polys.into_iter().enumerate() {
-                let Some(poly_bb) = poly.bbox() else {
-                    continue;
-                };
-                // Skip corridors whose midpoint falls outside the board substrate.
-                let mid = Point::nm(
-                    (poly_bb.min.x.0 + poly_bb.max.x.0) / 2,
-                    (poly_bb.min.y.0 + poly_bb.max.y.0) / 2,
-                );
-                if !board.contains_point(mid) {
-                    continue;
-                }
-                // Skip single-layer spoke corridors blocked by a fixed foreign pad on `st_layer`.
-                if matches!(ko_layers, pcb_core::LayerSet::Single(_)) {
-                    let hits_foreign_pad = board.pads.iter().any(|fp| {
-                        fp.net != Some(st_net)
-                            && (fp.layers.contains(st_layer) || fp.drill.is_some())
-                            && fp.bbox().intersects(poly_bb)
-                            && pcb_core::distance::point_to_polygon_distance_nm(
-                                fp.copper_center(),
-                                &poly,
-                            ) <= (fp.shape.max_extent().0 as f64) * 0.5
-                    });
-                    if hits_foreign_pad {
-                        continue;
-                    }
-                }
-
-                let mut blocking_set: FxHashSet<NetId> = FxHashSet::default();
-                let mut hits_locked_foreign = false;
-                for tr in tracks.iter() {
-                    if !ko_layers.contains(tr.layer) || tr.net == st_net {
-                        continue;
-                    }
-                    let hw = (tr.width.0 as f64) * 0.5;
-                    let tr_bb = pcb_core::Rect::new(
-                        Point::nm(tr.start.x.0.min(tr.end.x.0), tr.start.y.0.min(tr.end.y.0)),
-                        Point::nm(tr.start.x.0.max(tr.end.x.0), tr.start.y.0.max(tr.end.y.0)),
-                    )
-                    .expand(tr.width);
-                    if !tr_bb.intersects(poly_bb) {
-                        continue;
-                    }
-                    if pcb_core::distance::segment_to_polygon_distance_nm(
-                        pcb_core::Segment::new(tr.start, tr.end),
-                        &poly,
-                    ) <= hw + 1.0
-                    {
-                        if higher_priority_nets.contains(&tr.net)
-                            || locked_fanout_tracks.contains(&track_multi_key(tr))
-                        {
-                            hits_locked_foreign = true;
-                            break;
-                        }
-                        blocking_set.insert(tr.net);
-                    }
-                }
-                if hits_locked_foreign {
-                    continue;
-                }
-                for v in vias.iter() {
-                    if v.net == st_net
-                        || !board
-                            .layers
-                            .iter()
-                            .any(|l| ko_layers.contains(l.id) && v.spans_layer(l.id))
-                    {
-                        continue;
-                    }
-                    let vr = (v.diameter.max(v.drill).0 as f64) * 0.5;
-                    if pcb_core::distance::point_to_polygon_distance_nm(v.position, &poly)
-                        <= vr + 1.0
-                    {
-                        if higher_priority_nets.contains(&v.net)
-                            || locked_immutable_vias.contains(&via_multi_key(v))
-                        {
-                            hits_locked_foreign = true;
-                            break;
-                        }
-                        blocking_set.insert(v.net);
-                    }
-                }
-                if hits_locked_foreign || blocking_set.is_empty() || blocking_set.len() > 4 {
-                    continue;
-                }
-                let mut blocking_nets: Vec<NetId> = blocking_set.into_iter().collect();
-                blocking_nets.sort_unstable();
-                candidates.push(ThermalRecoveryCandidate {
-                    corridor_index: ci,
-                    polygon: poly,
-                    layers: ko_layers,
-                    blocking_nets,
-                });
-            }
-            candidates.sort_by_key(|c| (c.blocking_nets.len(), c.corridor_index));
-
-            for ThermalRecoveryCandidate {
-                polygon: corridor_poly,
-                layers: ko_layers,
-                blocking_nets,
-                ..
-            } in candidates.into_iter().take(4)
-            {
-                check_cancelled(rcx.observer)?;
-                let Some(corridor_bb) = corridor_poly.bbox() else {
-                    continue;
-                };
-                let mut temp_board = board.clone();
-                temp_board.keepouts.push(pcb_core::Keepout {
-                    name: format!("__thermal_spoke_{}", pad.name),
-                    rect: corridor_bb,
-                    polygon: Some(corridor_poly),
-                    layers: ko_layers,
-                    restrictions: pcb_core::KeepoutRestrictions {
-                        tracks: true,
-                        vias: true,
-                        copper_pours: false,
-                    },
-                });
-
-                let blocking_set: FxHashSet<NetId> = blocking_nets.iter().copied().collect();
-                let before_blocker_missing: Vec<(NetId, usize)> = blocking_nets
-                    .iter()
-                    .map(|&bn| {
-                        (
-                            bn,
-                            missing_pad_connections(board, bn, tracks, vias, &state.result),
-                        )
-                    })
-                    .collect();
-
-                let mut locked_tracks = Vec::new();
-                let mut locked_vias = Vec::new();
-                for tr in tracks.iter() {
-                    if !blocking_set.contains(&tr.net) {
-                        locked_tracks.push(tr.clone());
-                    }
-                }
-                for v in vias.iter() {
-                    if !blocking_set.contains(&v.net) {
-                        locked_vias.push(v.clone());
-                    }
-                }
-                let skip_nets: Vec<NetId> = board
-                    .nets
-                    .iter()
-                    .map(|n| n.id)
-                    .filter(|id| !blocking_set.contains(id))
-                    .collect();
-
-                let seed = RouteSeed {
-                    locked_tracks,
-                    locked_vias,
-                    skip_nets,
-                    allow_power_layer_tracks: rcx.config.allow_power_layer_tracks,
-                    ..RouteSeed::default()
-                };
-                let mut cancel_obs = rcx.observer.map(CancelOnlyObserver);
-                let obs_arg = cancel_obs.as_mut().map(|o| o as &mut dyn RouteObserver);
-                let routed = match inner.route_seeded_observed(&temp_board, &seed, obs_arg) {
-                    Ok(out) => out,
-                    Err(RouteError::Cancelled) => return Err(RouteError::Cancelled),
-                    Err(_) => continue,
-                };
-                stats.tier3_iters += 1;
-                stats.inner_iterations = stats
-                    .inner_iterations
-                    .saturating_add(routed.stats.iterations);
-                stats.record_heap(routed.stats.estimated_heap_bytes);
-
-                let cand_tracks = routed.solution.tracks;
-                let mut cand_vias = routed.solution.vias;
-
-                // Only mark layers touched by the rerouted blocking nets (plus `st_layer`) dirty
-                // rather than scanning every unchanged track/via on the board.
-                let changed_tracks: Vec<Track> = tracks
-                    .iter()
-                    .chain(cand_tracks.iter())
-                    .filter(|t| blocking_set.contains(&t.net))
-                    .cloned()
-                    .collect();
-                let changed_vias: Vec<Via> = vias
-                    .iter()
-                    .chain(cand_vias.iter())
-                    .filter(|v| blocking_set.contains(&v.net))
-                    .cloned()
-                    .collect();
-                let dirty = rcx
-                    .pour
-                    .dirty_layers_for_copper(board, &changed_tracks, &changed_vias);
-                let (mut cand_state, did_fill) = rcx
-                    .pour
-                    .refill_for_changes(board, state, &dirty, &cand_tracks, &cand_vias)
-                    .map_err(pour_err_to_route_err)?;
-                if did_fill {
-                    stats.fill_calls += 1;
-                }
-
-                // If rerouting exposed a new isolated thermal island on `net_id`, stitch only
-                // isolated thermal islands (Phase C) without re-running Phase B multi-stitching.
-                if cand_state
-                    .result
-                    .isolated_thermal_islands
-                    .iter()
-                    .any(|isl| isl.net == net_id)
-                {
-                    let vias_before = cand_vias.len();
-                    let placed = crate::stitch::stitch_isolated_thermal_islands(
-                        board,
-                        net_id,
-                        &cand_state.result,
-                        rcx.pour,
-                        &cand_tracks,
-                        &mut cand_vias,
-                        rcx.config,
-                    )
-                    .map_err(pour_err_to_route_err)?;
-                    if placed != 0 {
-                        let s_dirty =
-                            rcx.pour
-                                .dirty_layers_for_copper(board, &[], &cand_vias[vias_before..]);
-                        let (next_state, s_fill) = rcx
-                            .pour
-                            .refill_for_changes(
-                                board,
-                                &cand_state,
-                                &s_dirty,
-                                &cand_tracks,
-                                &cand_vias,
-                            )
-                            .map_err(pour_err_to_route_err)?;
-                        cand_state = next_state;
-                        if s_fill {
-                            stats.fill_calls += 1;
-                        }
-                    }
-                }
-
-                if has_per_net_regression(
-                    board,
-                    &before_higher_missing,
-                    &cand_tracks,
-                    &cand_vias,
-                    &cand_state.result,
-                ) {
-                    continue;
-                }
-                let higher_starved_regressed =
-                    before_higher_starved.iter().any(|&(hn, before_s)| {
-                        count_thermal_relief_issues(&cand_state.result, hn) > before_s
-                    });
-                if higher_starved_regressed {
-                    continue;
-                }
-                let blocker_regressed = before_blocker_missing.iter().any(|&(bn, before_m)| {
-                    missing_pad_connections(board, bn, &cand_tracks, &cand_vias, &cand_state.result)
-                        > before_m
-                });
-                if blocker_regressed {
-                    continue;
-                }
-                let after_net_missing = missing_pad_connections(
-                    board,
-                    net_id,
-                    &cand_tracks,
-                    &cand_vias,
-                    &cand_state.result,
-                );
-                if after_net_missing > before_net_missing {
-                    continue;
-                }
-
-                let after_starved = count_thermal_relief_issues(&cand_state.result, net_id);
-                if after_starved < cur_starved {
-                    cur_starved = after_starved;
-                    *tracks = cand_tracks;
-                    *vias = cand_vias;
-                    *state = cand_state;
-                    stats.modified = true;
-                    improved_in_round = true;
-                    break;
-                }
-            }
-            if improved_in_round {
-                break;
-            }
-        }
-        if !improved_in_round {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests;
