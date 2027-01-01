@@ -19,6 +19,14 @@ interface RecordedPolyDraw {
   readonly color: readonly [number, number, number, number];
 }
 
+interface RecordedBufferUpload {
+  readonly op: 'bufferData' | 'bufferSubData';
+  readonly target: number;
+  readonly buffer: object | null;
+  readonly byteLength: number;
+  readonly usage?: number;
+}
+
 interface MockGlOptions {
   readonly maxSamples?: number;
   readonly msaaFboStatus?: number;
@@ -78,17 +86,21 @@ function createMockGlAndCanvas(options: MockGlOptions = {}) {
   let currentProgram: object | null = null;
   let currentVao: object | null = null;
   let currentArrayBuffer: object | null = null;
+  let currentElementArrayBuffer: object | null = null;
   let currentFbo: object | null = null;
   let currentMinWidthPx = -1;
   let currentColor: readonly [number, number, number, number] = [0, 0, 0, 0];
   let inst1Offset = 0;
 
   const uniformNames = new Map<object, string>();
+  const uniformPrograms = new Map<object, object>();
+  const uniformCalls: Array<{ readonly program: object; readonly name: string }> = [];
   const createdFbos: Array<{ kind: string; id: number }> = [];
   const fboAttachments = new Map<object, 'msaa' | 'resolve'>();
 
   const sdfDraws: RecordedSdfDraw[] = [];
   const polyDraws: RecordedPolyDraw[] = [];
+  const bufferUploads: RecordedBufferUpload[] = [];
   const checkedFbos: Array<'msaa' | 'resolve' | 'unknown'> = [];
   const boundDrawFbos: Array<object | null> = [];
   let multisampleCalls = 0;
@@ -118,9 +130,10 @@ function createMockGlAndCanvas(options: MockGlOptions = {}) {
     deleteProgram: (p: object | null) => {
       if (p === null) deletedNullCount++;
     },
-    getUniformLocation: (_prog: object, name: string) => {
+    getUniformLocation: (prog: object, name: string) => {
       const loc = makeHandle(`uniform:${name}`);
       uniformNames.set(loc, name);
+      uniformPrograms.set(loc, prog);
       return loc;
     },
     createVertexArray: () => makeHandle('vao'),
@@ -134,9 +147,22 @@ function createMockGlAndCanvas(options: MockGlOptions = {}) {
     bindBuffer: (target: number, buf: object | null) => {
       if (target === GL_CONSTS.ARRAY_BUFFER) {
         currentArrayBuffer = buf;
+      } else if (target === GL_CONSTS.ELEMENT_ARRAY_BUFFER) {
+        currentElementArrayBuffer = buf;
       }
     },
-    bufferData: () => {},
+    bufferData: (target: number, data: ArrayBufferView | number | null, usage: number) => {
+      const buffer =
+        target === GL_CONSTS.ELEMENT_ARRAY_BUFFER ? currentElementArrayBuffer : currentArrayBuffer;
+      const byteLength =
+        typeof data === 'number' ? data : data && 'byteLength' in data ? data.byteLength : 0;
+      bufferUploads.push({ op: 'bufferData', target, buffer, byteLength, usage });
+    },
+    bufferSubData: (target: number, _offset: number, data: ArrayBufferView) => {
+      const buffer =
+        target === GL_CONSTS.ELEMENT_ARRAY_BUFFER ? currentElementArrayBuffer : currentArrayBuffer;
+      bufferUploads.push({ op: 'bufferSubData', target, buffer, byteLength: data.byteLength });
+    },
     deleteBuffer: (b: object | null) => {
       if (b === null) deletedNullCount++;
     },
@@ -204,15 +230,29 @@ function createMockGlAndCanvas(options: MockGlOptions = {}) {
     useProgram: (prog: object | null) => {
       currentProgram = prog;
     },
-    uniform1i: () => {},
+    uniform1i: (loc: object) => {
+      const name = uniformNames.get(loc);
+      const prog = uniformPrograms.get(loc);
+      if (name && prog) uniformCalls.push({ program: prog, name });
+    },
     uniform1f: (loc: object, v: number) => {
-      if (uniformNames.get(loc) === 'u_min_width_px') {
+      const name = uniformNames.get(loc);
+      const prog = uniformPrograms.get(loc);
+      if (name && prog) uniformCalls.push({ program: prog, name });
+      if (name === 'u_min_width_px') {
         currentMinWidthPx = v;
       }
     },
-    uniform2f: () => {},
+    uniform2f: (loc: object) => {
+      const name = uniformNames.get(loc);
+      const prog = uniformPrograms.get(loc);
+      if (name && prog) uniformCalls.push({ program: prog, name });
+    },
     uniform4f: (loc: object, r: number, g: number, b: number, a: number) => {
-      if (uniformNames.get(loc) === 'u_color') {
+      const name = uniformNames.get(loc);
+      const prog = uniformPrograms.get(loc);
+      if (name && prog) uniformCalls.push({ program: prog, name });
+      if (name === 'u_color') {
         currentColor = [r, g, b, a];
       }
     },
@@ -257,6 +297,8 @@ function createMockGlAndCanvas(options: MockGlOptions = {}) {
     listeners,
     sdfDraws,
     polyDraws,
+    bufferUploads,
+    uniformCalls,
     checkedFbos,
     boundDrawFbos,
     fboAttachments,
@@ -268,6 +310,18 @@ function createMockGlAndCanvas(options: MockGlOptions = {}) {
 
 function packCircle(cx: number, cy: number, radiusMm: number): number[] {
   return [cx, cy, radiusMm, 0, 0, 0, 1, 0];
+}
+
+function packRoundRect(
+  cx: number,
+  cy: number,
+  halfW: number,
+  halfH: number,
+  cornerR = Math.min(halfW, halfH),
+  cosT = 1,
+  sinT = 0,
+): number[] {
+  return [cx, cy, halfW, halfH, cornerR, cosT, 2, sinT];
 }
 
 function packCapsule(x0: number, y0: number, x1: number, y1: number, halfW: number): number[] {
@@ -421,6 +475,53 @@ describe('WebGL2BoardRenderer hardening', () => {
     renderer.dispose();
   });
 
+  it('culls oval ROUNDRECT drills by min(halfW, halfH) for both halfW > halfH and halfH > halfW', () => {
+    const env = createMockGlAndCanvas();
+    const renderer = new WebGL2BoardRenderer(env.canvas);
+
+    // Instance 0: horizontal oval drill (halfW = 1.0 mm > halfH = 0.2 mm) -> minor radius 0.2 mm
+    // Instance 1: vertical oval drill   (halfW = 0.2 mm < halfH = 1.0 mm) -> minor radius 0.2 mm
+    const sdfInstances = new Float32Array([
+      ...packRoundRect(0, 0, 1.0, 0.2),
+      ...packRoundRect(5, 0, 0.2, 1.0),
+    ]);
+    const scene: StaticBoardScene = {
+      ...makeSceneWithBucketedDrills(),
+      sdfInstances,
+      smdPadsByLayer: [],
+      thtPads: { offset: 0, count: 0 },
+      multiLayerPads: [],
+      padDrills: {
+        all: { offset: 0, count: 1 },
+        byLayer: [{ layerId: 0, offset: 1, count: 1 }],
+        multiLayer: [],
+      },
+    };
+
+    renderer.resize(800, 600, 1);
+    renderer.setStaticBoard(scene);
+    renderer.setVisibility(createVisibility(scene.layers));
+
+    // At 1.0 px/mm: minor radius 0.2 mm * 1.0 = 0.2 px < 0.5 px (even though major is 1.0 px >= 0.5 px)
+    renderer.setCamera({ panXNm: 0, panYNm: 0, zoomPxPerNm: 1.0e-6 });
+    env.sdfDraws.length = 0;
+    renderer.render();
+    expect(env.sdfDraws.filter((d) => d.minWidthPx === 0.0)).toHaveLength(0);
+
+    // At 3.0 px/mm: minor radius 0.2 mm * 3.0 = 0.6 px >= 0.5 px -> both oval drill buckets draw
+    renderer.setCamera({ panXNm: 0, panYNm: 0, zoomPxPerNm: 3.0e-6 });
+    env.sdfDraws.length = 0;
+    renderer.render();
+    expect(env.sdfDraws.filter((d) => d.minWidthPx === 0.0)).toHaveLength(2);
+
+    // Verify ROUNDRECT vertex branch also culls mixed-size sub-0.5px oval drills per instance
+    expect(SDF_VERTEX_SHADER).toContain(
+      'u_min_width_px <= 0.0 && min(a_inst0.z, a_inst0.w) * u_zoom_px_per_mm < 0.5',
+    );
+
+    renderer.dispose();
+  });
+
   it('renders extra LayerIds in dynamic trackRanges and pourRanges outside scene.layers', () => {
     const env = createMockGlAndCanvas();
     const renderer = new WebGL2BoardRenderer(env.canvas);
@@ -543,5 +644,199 @@ describe('WebGL2BoardRenderer hardening', () => {
     renderer.dispose();
     expect(okEnv.listeners.get('webglcontextlost')?.size).toBe(0);
     expect(okEnv.listeners.get('webglcontextrestored')?.size).toBe(0);
+  });
+
+  it('hoists frame-invariant uniforms once per program per render() across many draw ranges', () => {
+    const env = createMockGlAndCanvas();
+    const renderer = new WebGL2BoardRenderer(env.canvas);
+
+    const base = makeSceneWithBucketedDrills();
+    const scene: StaticBoardScene = {
+      ...base,
+      polyVertices: new Float32Array([0, 0, 1, 0, 0, 1]),
+      polyIndices: new Uint32Array([0, 1, 2]),
+      substrate: { indexOffset: 0, indexCount: 3 },
+      cutouts: { indexOffset: 0, indexCount: 3 },
+      keepoutFills: { indexOffset: 0, indexCount: 3 },
+      outlineStrokes: { offset: 0, count: 1 },
+      cutoutStrokes: { offset: 0, count: 1 },
+      keepoutStrokes: { offset: 0, count: 1 },
+    };
+
+    const frame: DynamicFrameScene = {
+      frameIndex: 0,
+      pourRevision: 1,
+      tracksBuffer: new Float32Array([
+        ...packCapsule(0, 0, 5, 0, 0.2),
+        ...packCapsule(0, 1, 5, 1, 0.2),
+      ]),
+      trackRanges: [
+        { layerId: 0, offset: 0, count: 1 },
+        { layerId: 2, offset: 1, count: 1 },
+      ],
+      viasBuffer: new Float32Array([...packCircle(0, 0, 0.3), ...packCircle(0, 0, 0.15)]),
+      outerRange: { offset: 0, count: 1 },
+      drillRange: { offset: 1, count: 1 },
+      pours: {
+        vertices: new Float32Array([0, 0, 1, 0, 0, 1]),
+        indices: new Uint32Array([0, 1, 2]),
+        ranges: [
+          { layerId: 0, indexOffset: 0, indexCount: 3 },
+          { layerId: 2, indexOffset: 0, indexCount: 3 },
+        ],
+      },
+    };
+
+    renderer.resize(800, 600, 1);
+    renderer.setStaticBoard(scene);
+    renderer.setFrame(frame);
+    renderer.setVisibility(createVisibility(scene.layers));
+    renderer.setCamera({ panXNm: 0, panYNm: 0, zoomPxPerNm: 10e-6 });
+
+    env.polyDraws.length = 0;
+    env.sdfDraws.length = 0;
+    env.uniformCalls.length = 0;
+    renderer.render();
+
+    // 5 POLY draws (substrate, cutouts, keepoutFills, 2 pour layers)
+    expect(env.polyDraws).toHaveLength(5);
+    // 13 SDF draws (outline, cutout, keepout, 2 track layers, 3 pad buckets, 3 pad drill buckets, via outer + drill)
+    expect(env.sdfDraws).toHaveLength(13);
+
+    const countByName = (name: string) => env.uniformCalls.filter((c) => c.name === name).length;
+    const programsForName = (name: string) =>
+      new Set(env.uniformCalls.filter((c) => c.name === name).map((c) => c.program)).size;
+
+    // Hoisted once per program (POLY + SDF = 2 total, 2 distinct programs)
+    expect(countByName('u_pan_mm')).toBe(2);
+    expect(programsForName('u_pan_mm')).toBe(2);
+    expect(countByName('u_zoom_px_per_mm')).toBe(2);
+    expect(programsForName('u_zoom_px_per_mm')).toBe(2);
+    expect(countByName('u_viewport_px')).toBe(2);
+    expect(programsForName('u_viewport_px')).toBe(2);
+
+    // SDF-only frame-invariant uniform uploaded once
+    expect(countByName('u_px_mm')).toBe(1);
+
+    // Per-draw uniforms still uploaded per draw call
+    expect(countByName('u_color')).toBe(env.polyDraws.length + env.sdfDraws.length);
+    expect(countByName('u_min_width_px')).toBe(env.sdfDraws.length);
+
+    renderer.dispose();
+  });
+
+  it('reuses dynamic VBO/IBO GPU capacity via bufferSubData and resets on clear, board change, and context loss', () => {
+    const env = createMockGlAndCanvas();
+    const renderer = new WebGL2BoardRenderer(env.canvas);
+    const scene = makeSceneWithBucketedDrills();
+
+    const makeFrame = (
+      trackCount: number,
+      viaCount: number,
+      pours: DynamicFrameScene['pours'],
+    ): DynamicFrameScene => ({
+      frameIndex: 0,
+      pourRevision: 1,
+      tracksBuffer: new Float32Array(trackCount * 8),
+      trackRanges: trackCount > 0 ? [{ layerId: 0, offset: 0, count: trackCount }] : [],
+      viasBuffer: new Float32Array(viaCount * 8),
+      outerRange: { offset: 0, count: viaCount },
+      drillRange: { offset: 0, count: 0 },
+      pours,
+    });
+
+    const makePours = (triCount: number) => ({
+      vertices: new Float32Array(triCount * 6),
+      indices: new Uint32Array(triCount * 3),
+      ranges: [{ layerId: 0, indexOffset: 0, indexCount: triCount * 3 }],
+    });
+
+    renderer.resize(800, 600, 1);
+    renderer.setStaticBoard(scene);
+
+    // 1. First non-empty frame allocates all 4 dynamic buffers via bufferData
+    env.bufferUploads.length = 0;
+    renderer.setFrame(makeFrame(2, 2, makePours(2)));
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferData')).toHaveLength(4);
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(0);
+
+    // 2. Smaller or equal frame reuses all 4 dynamic buffers via bufferSubData
+    env.bufferUploads.length = 0;
+    renderer.setFrame(makeFrame(1, 2, makePours(1)));
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferData')).toHaveLength(0);
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(4);
+
+    // 3. Larger frame grows all 4 dynamic buffers via bufferData
+    env.bufferUploads.length = 0;
+    renderer.setFrame(makeFrame(4, 3, makePours(4)));
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferData')).toHaveLength(4);
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(0);
+
+    // 4. pours === null releases pour VBO/IBO via empty bufferData, while tracks/vias reuse via bufferSubData
+    env.bufferUploads.length = 0;
+    renderer.setFrame(makeFrame(2, 2, null));
+    expect(
+      env.bufferUploads.filter((u) => u.op === 'bufferData' && u.byteLength === 0),
+    ).toHaveLength(2);
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(2);
+
+    // Next non-empty pour must reallocate via bufferData (capacity was reset to 0)
+    env.bufferUploads.length = 0;
+    renderer.setFrame(makeFrame(2, 2, makePours(1)));
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferData' && u.byteLength > 0)).toHaveLength(
+      2,
+    );
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(2);
+
+    // 5. setFrame(null) releases all 4 dynamic buffers via empty bufferData and resets capacities
+    env.bufferUploads.length = 0;
+    renderer.setFrame(null);
+    expect(
+      env.bufferUploads.filter((u) => u.op === 'bufferData' && u.byteLength === 0),
+    ).toHaveLength(4);
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(0);
+
+    env.bufferUploads.length = 0;
+    renderer.setFrame(makeFrame(2, 2, makePours(2)));
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferData' && u.byteLength > 0)).toHaveLength(
+      4,
+    );
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(0);
+
+    // 6. setStaticBoard resets and releases all 4 dynamic buffers via empty bufferData
+    env.bufferUploads.length = 0;
+    renderer.setStaticBoard(scene);
+    const dynamicReleases = env.bufferUploads.filter(
+      (u) => u.op === 'bufferData' && u.usage === GL_CONSTS.DYNAMIC_DRAW && u.byteLength === 0,
+    );
+    expect(dynamicReleases).toHaveLength(4);
+
+    env.bufferUploads.length = 0;
+    renderer.setFrame(makeFrame(2, 2, makePours(2)));
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferData' && u.byteLength > 0)).toHaveLength(
+      4,
+    );
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(0);
+
+    // 7. webglcontextlost + webglcontextrestored resets capacity so restored buffers allocate via bufferData
+    const lostFn = [...(env.listeners.get('webglcontextlost') ?? [])][0] as (e: Event) => void;
+    const restoredFn = [...(env.listeners.get('webglcontextrestored') ?? [])][0] as () => void;
+    lostFn({ preventDefault: () => {} } as Event);
+
+    env.bufferUploads.length = 0;
+    restoredFn();
+    const restoredDynamicAllocs = env.bufferUploads.filter(
+      (u) => u.op === 'bufferData' && u.usage === GL_CONSTS.DYNAMIC_DRAW && u.byteLength > 0,
+    );
+    expect(restoredDynamicAllocs).toHaveLength(4);
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(0);
+
+    // Subsequent fitting frame after restore reuses capacity via bufferSubData
+    env.bufferUploads.length = 0;
+    renderer.setFrame(makeFrame(1, 1, makePours(1)));
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferData')).toHaveLength(0);
+    expect(env.bufferUploads.filter((u) => u.op === 'bufferSubData')).toHaveLength(4);
+
+    renderer.dispose();
   });
 });

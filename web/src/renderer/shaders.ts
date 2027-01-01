@@ -89,6 +89,12 @@ void main() {
   } else {
     // ROUNDRECT: [cx, cy, halfW, halfH, cornerR, cosT, 2, sinT]
     vec2 center = a_inst0.xy;
+    if (u_min_width_px <= 0.0 && min(a_inst0.z, a_inst0.w) * u_zoom_px_per_mm < 0.5) {
+      v_local = vec2(0.0);
+      v_params = vec4(0.0);
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
     float half_w = max(a_inst0.z, min_half_mm);
     float half_h = max(a_inst0.w, min_half_mm);
     float corner_r = clamp(a_inst1.x, 0.0, min(half_w, half_h));
