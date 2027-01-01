@@ -1,24 +1,27 @@
 //! Post-PathFinder optimization and geometry cleanup pipeline for `pcb-router-shape`
-//! (ADR-0015 / #178, #187).
+//! (ADR-0015 / #178, #187, #418).
 //!
-//! Runs **once** after PathFinder terminates, iterating nets in deterministic ascending
-//! [`NetId`] order while skipping `RouteSeed::locked_*`, untouched verbatim
-//! `seeded_geometry`, **Neckdown** stubs (`track.width != target_width`), and nets with
-//! residual dynamic conflicts:
+//! Runs **once** after PathFinder terminates in a two-phase global pipeline over eligible nets
+//! in deterministic ascending [`NetId`] order while skipping `RouteSeed::locked_*`, untouched
+//! verbatim `seeded_geometry`, **Neckdown** stubs (`track.width != target_width`), and nets
+//! with residual dynamic conflicts:
 //!
-//! 1. **Local Geometry Cleanup (always-on):** zero-length & duplicate-edge removal, exact
-//!    integer collinear merge preserving anchors & width boundaries, iterative dangling-spur
-//!    pruning, farthest-first 1- and 2-segment exact octilinear shortcutting along unanchored
-//!    degree-2 chains (respecting ADR-0011 non-regression), and final collinear merge.
-//! 2. **Via Minimization (`enable_via_minimization`, default `true`):** duplicate coaxial and
-//!    dangling synthesized via removal, plus local via-pair promotion (direct 1-/2-segment
-//!    octilinear shortcut or `500`-pop single-layer A\* fallback) with re-cleanup on accepted
-//!    promotions.
-//! 3. **Trace Spreading (`enable_trace_spreading`, default `true`):** up to `2` passes of
-//!    exact integer octilinear slides via `8`-step 3-segment binary search capped at
-//!    `min(2 * clearance, 1.0 mm)`, accepting moves `>= 10 µm` (`10_000 nm`) that improve
-//!    corridor centering without regressing ADR-0011 pour-crossing penalty, followed by
-//!    zero-length removal and collinear merge only.
+//! - **Phase A (all eligible nets):**
+//!   1. **Local Geometry Cleanup (always-on):** zero-length & duplicate-edge removal, exact
+//!      integer collinear merge preserving anchors & width boundaries, iterative dangling-spur
+//!      pruning, farthest-first 1- and 2-segment exact octilinear shortcutting along unanchored
+//!      degree-2 chains (respecting ADR-0011 non-regression), and final collinear merge.
+//!   2. **Via Minimization (`enable_via_minimization`, default `true`):** duplicate coaxial and
+//!      dangling synthesized via removal, plus local via-pair promotion (direct 1-/2-segment
+//!      octilinear shortcut or `500`-pop single-layer A\* fallback) guarded by strict monotonic
+//!      ADR-0011 pour-penalty non-regression (`new_pour_pen <= old_pour_pen`), with re-cleanup
+//!      on accepted promotions.
+//! - **Phase B (`2` global passes across all eligible nets when `enable_trace_spreading`):**
+//!   - **Trace Spreading (`enable_trace_spreading`, default `true`):** exact integer octilinear
+//!     corridor centering (`new_len <= old_len`, `new_pour <= old_pour`) plus purely geometric
+//!     targeted crosstalk-relief spreading and octilinear local jog insertion for `target_width`
+//!     segments with close parallel non-poured foreign tracks, followed by zero-length removal
+//!     and collinear merge only.
 //!
 //! Every mutating edit is strictly gated by exact `actual >= required` `pcb_core::distance`
 //! narrowphase legality (static `AabbTree` + live [`CoarseBinGrid`]) and incrementally
@@ -44,7 +47,7 @@ use pcb_core::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::cleanup::run_local_cleanup;
-use self::spread::run_trace_spreading;
+use self::spread::{TRACE_SPREAD_MAX_PASSES, run_trace_spreading_pass};
 use self::via_min::run_via_minimization;
 use crate::astar::{
     AstarCounters, AstarScratch, DynamicCostHook, DynamicEval, StrictDynamicEvaluator,
@@ -62,6 +65,9 @@ pub const TRACE_SPREAD_MAX_CAP_NM: i64 = 1_000_000;
 
 /// Minimum trace-spreading shift magnitude required to accept a move (`10 µm` = `10_000 nm`).
 pub const TRACE_SPREAD_MIN_MOVE_NM: i64 = 10_000;
+
+/// Number of global Stage 3 trace-spreading passes run in Phase B of post-optimization.
+pub const TRACE_SPREAD_GLOBAL_PASSES: usize = TRACE_SPREAD_MAX_PASSES;
 
 /// Summary counters returned by the post-routing optimization pipeline.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -84,7 +90,8 @@ pub struct PostOptStats {
 pub struct PostOptConfig<'a> {
     /// Enable Pass 2 via minimization (dangling/duplicate removal + local via-pair promotion).
     pub enable_via_minimization: bool,
-    /// Enable Pass 3 trace spreading / corridor centering.
+    /// Enable Pass 3 trace spreading / corridor centering (used by single-net `optimize_net` in tests).
+    #[cfg(test)]
     pub enable_trace_spreading: bool,
     /// Exact nm-equivalent cost of a **Through-Via**.
     pub via_cost_nm: u64,
@@ -262,24 +269,10 @@ impl DynamicCostHook for StrictPourDynamicEvaluator<'_> {
     }
 }
 
-/// Run the full 3-stage post-routing optimization pipeline on a single eligible net.
-///
-/// Caller is responsible for iterating nets in ascending [`NetId`] order and skipping
-/// untouched `seeded_geometry` and residual-conflict nets.
-pub fn optimize_net(
-    ctx: &mut PostOptContext<'_, '_>,
-    bundle: &mut NetRouteBundle<'_>,
-) -> Result<PostOptStats, RouteError> {
-    ctx.check_cancelled()?;
-    let mut stats = PostOptStats::default();
-    if bundle.tracks.is_empty() && bundle.vias.is_empty() {
-        return Ok(stats);
-    }
-
-    let board = ctx.static_idx.board();
-    let net = bundle.net;
-    let target_width = board.effective_trace_width(net);
-
+fn load_bundle_edges_and_vias(
+    board: &pcb_core::Board,
+    bundle: &NetRouteBundle<'_>,
+) -> (Vec<OptEdge>, Vec<OptVia>) {
     let mut edges: Vec<OptEdge> = Vec::with_capacity(bundle.tracks.len());
     for (tr, &tid) in bundle.tracks.iter().zip(bundle.track_ids.iter()) {
         if let Ok(li) = resolve_layer_index(board, tr.layer) {
@@ -301,6 +294,48 @@ pub fn optimize_net(
             });
         }
     }
+    (edges, vias)
+}
+
+fn sync_bundle_edges_and_vias(
+    bundle: &mut NetRouteBundle<'_>,
+    edges: Vec<OptEdge>,
+    vias: Vec<OptVia>,
+) {
+    bundle.tracks.clear();
+    bundle.track_ids.clear();
+    for e in edges {
+        if let Some(tid) = e.tid {
+            bundle.tracks.push(e.track);
+            bundle.track_ids.push(tid);
+        }
+    }
+    bundle.vias.clear();
+    bundle.via_ids.clear();
+    for v in vias {
+        if let Some(vid) = v.vid {
+            bundle.vias.push(v.via);
+            bundle.via_ids.push(vid);
+        }
+    }
+}
+
+/// Phase A of global post-routing optimization: run Stage 1 (local cleanup) and toggleable
+/// Stage 2 (via minimization + re-cleanup) on a single eligible net.
+pub fn optimize_net_cleanup_and_vias(
+    ctx: &mut PostOptContext<'_, '_>,
+    bundle: &mut NetRouteBundle<'_>,
+) -> Result<PostOptStats, RouteError> {
+    ctx.check_cancelled()?;
+    let mut stats = PostOptStats::default();
+    if bundle.tracks.is_empty() && bundle.vias.is_empty() {
+        return Ok(stats);
+    }
+
+    let board = ctx.static_idx.board();
+    let net = bundle.net;
+    let target_width = board.effective_trace_width(net);
+    let (mut edges, mut vias) = load_bundle_edges_and_vias(board, bundle);
 
     // Stage 1: Always-on Local Geometry Cleanup.
     ctx.check_cancelled()?;
@@ -340,38 +375,62 @@ pub fn optimize_net(
         }
     }
 
-    // Stage 3: Toggleable Trace Spreading / Corridor Centering.
+    sync_bundle_edges_and_vias(bundle, edges, vias);
+    Ok(stats)
+}
+
+/// Phase B (single global pass) of post-routing optimization: run one pass of Stage 3
+/// (trace spreading / crosstalk-relief spreading & jogging) on a single eligible net.
+pub fn optimize_net_spread_pass(
+    ctx: &mut PostOptContext<'_, '_>,
+    bundle: &mut NetRouteBundle<'_>,
+) -> Result<PostOptStats, RouteError> {
+    ctx.check_cancelled()?;
+    let mut stats = PostOptStats::default();
+    if bundle.tracks.is_empty() {
+        return Ok(stats);
+    }
+
+    let board = ctx.static_idx.board();
+    let net = bundle.net;
+    let target_width = board.effective_trace_width(net);
+    let (mut edges, vias) = load_bundle_edges_and_vias(board, bundle);
+
+    run_trace_spreading_pass(
+        ctx,
+        net,
+        target_width,
+        bundle.trunks,
+        &mut edges,
+        &vias,
+        &mut stats,
+    );
+
+    sync_bundle_edges_and_vias(bundle, edges, vias);
+    Ok(stats)
+}
+
+/// Run the full 3-stage post-routing optimization pipeline on a single eligible net.
+///
+/// Preserved for single-net unit tests; full-board routing in `ShapeEngine::run_post_optimization`
+/// runs Phase A ([`optimize_net_cleanup_and_vias`]) across all nets before `2` global passes of
+/// Phase B ([`optimize_net_spread_pass`]).
+#[cfg(test)]
+pub fn optimize_net(
+    ctx: &mut PostOptContext<'_, '_>,
+    bundle: &mut NetRouteBundle<'_>,
+) -> Result<PostOptStats, RouteError> {
+    let mut stats = optimize_net_cleanup_and_vias(ctx, bundle)?;
     if ctx.cfg.enable_trace_spreading {
-        ctx.check_cancelled()?;
-        run_trace_spreading(
-            ctx,
-            net,
-            target_width,
-            bundle.trunks,
-            &mut edges,
-            &vias,
-            &mut stats,
-        );
-    }
-
-    // Sync compacted live edges and vias back into the bundle.
-    bundle.tracks.clear();
-    bundle.track_ids.clear();
-    for e in edges {
-        if let Some(tid) = e.tid {
-            bundle.tracks.push(e.track);
-            bundle.track_ids.push(tid);
+        for _pass in 0..TRACE_SPREAD_GLOBAL_PASSES {
+            let pass_stats = optimize_net_spread_pass(ctx, bundle)?;
+            stats.collinear_merges += pass_stats.collinear_merges;
+            stats.spread_moves += pass_stats.spread_moves;
+            if pass_stats.spread_moves == 0 {
+                break;
+            }
         }
     }
-    bundle.vias.clear();
-    bundle.via_ids.clear();
-    for v in vias {
-        if let Some(vid) = v.vid {
-            bundle.vias.push(v.via);
-            bundle.via_ids.push(vid);
-        }
-    }
-
     Ok(stats)
 }
 

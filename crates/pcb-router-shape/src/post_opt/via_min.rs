@@ -169,6 +169,7 @@ pub(super) fn evaluate_chain_cost_nm(
 /// Exact `u64` cost of a single-layer polyline `pts` on `layer_idx` matching Hybrid C2 A\*'s
 /// cost model (length, preferred-direction bias with optional ADR-0011 Case-3 axis override,
 /// `Power`-layer surcharge, bend cost, and ADR-0011 pour-crossing penalty).
+#[cfg(test)]
 pub(super) fn evaluate_chain_cost_nm_with_axis(
     cfg: &PostOptConfig<'_>,
     pour_penalties: &PourPenalties<'_>,
@@ -177,8 +178,31 @@ pub(super) fn evaluate_chain_cost_nm_with_axis(
     layer_idx: u8,
     net: NetId,
 ) -> u64 {
+    evaluate_chain_cost_and_pour_nm_with_axis(
+        cfg,
+        pour_penalties,
+        case3_layer_prefer_horiz,
+        pts,
+        layer_idx,
+        net,
+    )
+    .0
+}
+
+/// Exact `(total_cost_nm, pour_cross_penalty_nm)` of a single-layer polyline `pts` on
+/// `layer_idx` matching Hybrid C2 A\*'s cost model (length, preferred-direction bias with
+/// optional ADR-0011 Case-3 axis override, `Power`-layer surcharge, bend cost, and ADR-0011
+/// pour-crossing penalty).
+pub(super) fn evaluate_chain_cost_and_pour_nm_with_axis(
+    cfg: &PostOptConfig<'_>,
+    pour_penalties: &PourPenalties<'_>,
+    case3_layer_prefer_horiz: Option<&[bool]>,
+    pts: &[Point],
+    layer_idx: u8,
+    net: NetId,
+) -> (u64, u64) {
     if pts.len() < 2 {
-        return 0;
+        return (0, 0);
     }
     let multi_layer = cfg.routable_layers.len() > 1;
     let prefer_horiz = case3_layer_prefer_horiz
@@ -196,6 +220,7 @@ pub(super) fn evaluate_chain_cost_nm_with_axis(
         .unwrap_or(false);
 
     let mut total = 0u64;
+    let mut total_pour = 0u64;
     let mut prev_dir: Option<(i64, i64)> = None;
     let mut pour_scratch = PourCrossScratch::new();
     for w in pts.windows(2) {
@@ -222,16 +247,18 @@ pub(super) fn evaluate_chain_cost_nm_with_axis(
         {
             cost = cost.saturating_add(cfg.bend_cost_nm);
         }
-        cost = cost.saturating_add(pour_penalties.pour_cross_penalty_nm_with_scratch(
+        let pour_pen = pour_penalties.pour_cross_penalty_nm_with_scratch(
             seg,
             layer_idx,
             net,
             &mut pour_scratch,
-        ));
+        );
+        total_pour = total_pour.saturating_add(pour_pen);
+        cost = cost.saturating_add(pour_pen);
         total = total.saturating_add(cost);
         prev_dir = Some(dir);
     }
-    total
+    (total, total_pour)
 }
 
 /// Stage 2: Toggleable via minimization (dangling/duplicate removal + local via-pair promotion).
@@ -406,7 +433,7 @@ pub(super) fn try_promote_one_via_pair(
                         net,
                         exclude_vias,
                     );
-                    let old_bridge_cost = evaluate_chain_cost_nm_with_axis(
+                    let (old_bridge_cost, old_pour_pen) = evaluate_chain_cost_and_pour_nm_with_axis(
                         ctx.cfg,
                         ctx.pour_penalties,
                         ctx.static_idx.case3_layer_prefer_horiz(),
@@ -422,9 +449,10 @@ pub(super) fn try_promote_one_via_pair(
                         .saturating_add(antipad_b)
                         .saturating_add(old_bridge_cost);
 
-                    if let Some((new_pts, new_cost)) =
+                    if let Some((new_pts, new_cost, new_pour_pen)) =
                         find_promoted_bridge_on_layer(ctx, net, target_width, p_a, p_b, layer_a)?
                         && new_cost < old_cost
+                        && new_pour_pen <= old_pour_pen
                     {
                         // Accept promotion! Remove old `layer_b` bridge tracks and both vias.
                         for &ei in &bridge_edges {
@@ -506,12 +534,12 @@ pub(super) fn find_promoted_bridge_on_layer(
     p_a: Point,
     p_b: Point,
     layer_a: u8,
-) -> Result<Option<(Vec<Point>, u64)>, RouteError> {
+) -> Result<Option<(Vec<Point>, u64, u64)>, RouteError> {
     ctx.check_cancelled()?;
     // 1. Direct 1- or 2-segment octilinear shortcut.
     let mut direct_cands: Vec<Vec<Point>> = Vec::with_capacity(2);
     if p_a == p_b {
-        return Ok(Some((vec![p_a], 0)));
+        return Ok(Some((vec![p_a], 0, 0)));
     }
     if is_octilinear(p_a, p_b) {
         direct_cands.push(vec![p_a, p_b]);
@@ -521,13 +549,13 @@ pub(super) fn find_promoted_bridge_on_layer(
         }
     }
 
-    let mut best_direct: Option<(Vec<Point>, u64)> = None;
+    let mut best_direct: Option<(Vec<Point>, u64, u64)> = None;
     for cand in direct_cands {
         let legal = cand.windows(2).all(|w| {
             ctx.is_segment_fully_legal(Segment::new(w[0], w[1]), target_width, layer_a, net)
         });
         if legal {
-            let cost = evaluate_chain_cost_nm_with_axis(
+            let (cost, pour_pen) = evaluate_chain_cost_and_pour_nm_with_axis(
                 ctx.cfg,
                 ctx.pour_penalties,
                 ctx.static_idx.case3_layer_prefer_horiz(),
@@ -536,7 +564,7 @@ pub(super) fn find_promoted_bridge_on_layer(
                 net,
             );
             if best_direct.as_ref().is_none_or(|b| cost < b.1) {
-                best_direct = Some((cand, cost));
+                best_direct = Some((cand, cost, pour_pen));
             }
         }
     }
@@ -600,7 +628,7 @@ pub(super) fn find_promoted_bridge_on_layer(
             "single-layer A* query must stay on layer {layer_a} with zero vias"
         );
         let pts: Vec<Point> = path.chain.into_iter().map(|(p, _)| p).collect();
-        let cost = evaluate_chain_cost_nm_with_axis(
+        let (cost, pour_pen) = evaluate_chain_cost_and_pour_nm_with_axis(
             ctx.cfg,
             ctx.pour_penalties,
             ctx.static_idx.case3_layer_prefer_horiz(),
@@ -608,7 +636,7 @@ pub(super) fn find_promoted_bridge_on_layer(
             layer_a,
             net,
         );
-        return Ok(Some((pts, cost)));
+        return Ok(Some((pts, cost, pour_pen)));
     }
     Ok(None)
 }
