@@ -24,8 +24,9 @@ use pcb_core::{Board, FilledPolygon, FilledZone, LayerId, NetId, PadId, RoutingS
 pub use crate::config::{
     DEFAULT_ISLAND_STITCH_SPACING, DEFAULT_MAX_RECOVERY_ITERATIONS,
     DEFAULT_MIN_RESCUE_ISLAND_AREA_NM2, DEFAULT_RETURN_PATH_MAX_DISTANCE,
-    DEFAULT_STITCH_GRID_PITCH, DEFAULT_VIA_FENCE_EXTRA_INSET, DEFAULT_VIA_FENCE_SPACING,
-    EmiStitchingConfig, GridPattern, PourPipelineConfig, ReturnPathStitchConfig, StitchGridConfig,
+    DEFAULT_SPARSE_FLOOR_MIN_SPACING, DEFAULT_SPARSE_FLOOR_MIN_VIAS, DEFAULT_STITCH_GRID_PITCH,
+    DEFAULT_VIA_FENCE_EXTRA_INSET, DEFAULT_VIA_FENCE_SPACING, EmiStitchingConfig, GridPattern,
+    PourPipelineConfig, ReturnPathStitchConfig, SparseStitchFloorConfig, StitchGridConfig,
     ViaFenceConfig,
 };
 pub use crate::filler::fill_zones;

@@ -1,11 +1,12 @@
-//! Optional EMI and return-path **Stitching Via** policies (ADR-0010).
+//! EMI and return-path **Stitching Via** policies (ADR-0010).
 //!
 //! Executes strictly best-effort after baseline connectivity & large-island stitching
 //! (ADR-0008/ADR-0009) and before the final `pcb-pour` pass in fixed descending
 //! electrical-value order:
-//! 1. **Return-Path Vias** near layer-transitioning signal **Through-Vias**
-//! 2. Outer-perimeter **Via Fence** (optionally including interior cutouts)
-//! 3. Periodic stitching grid (`GridPattern::Staggered` default, `Orthogonal` optional)
+//! 1. **Return-Path Vias** near layer-transitioning signal **Through-Vias** (enabled by default)
+//! 2. Outer-perimeter **Via Fence** (optionally including interior cutouts; opt-in)
+//! 3. Periodic stitching grid (`GridPattern::Staggered` default, `Orthogonal` optional; opt-in)
+//! 4. Sparse-board **Stitching Via** floor (`min_vias = 4`, `min_spacing = 5.0 mm`; enabled by default)
 //!
 //! Every candidate enforces exact DRC legality (with optional `extra_clearance`),
 //! same-net via/THT deduplication, multi-layer same-net pour coverage, and a hard
@@ -15,12 +16,14 @@
 mod fence;
 mod index;
 mod return_path;
+mod sparse_floor;
 #[cfg(test)]
 mod tests;
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
+use i_overlay::i_shape::int::shape::IntShapes;
 use pcb_core::{Board, FilledZoneKind, LayerId, NetId, Point, Track, Via};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -34,6 +37,7 @@ use index::{
     ContactMaskTable, ForeignPowerZoneIndex, LayerMask, NetPourIndex, has_same_net_contact_within,
 };
 use return_path::run_return_path_pass;
+use sparse_floor::run_sparse_floor_pass;
 
 /// Originating EMI pass for a placed **Stitching Via** so post-pruning telemetry stays exact.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -41,6 +45,7 @@ pub(crate) enum EmiPassKind {
     ReturnPath,
     Fence,
     Grid,
+    SparseFloor,
 }
 
 /// Newly placed EMI **Stitching Via** tagged with its originating pass.
@@ -50,7 +55,7 @@ pub(crate) struct TaggedEmiVia {
     pub(crate) pass: EmiPassKind,
 }
 
-/// Outcome of running optional EMI and return-path stitching passes.
+/// Outcome of running EMI and return-path stitching passes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EmiStitchOutcome {
     /// **Return-Path Vias** placed in Pass 1.
@@ -59,13 +64,15 @@ pub(crate) struct EmiStitchOutcome {
     pub(crate) fence_vias: usize,
     /// Periodic stitching grid vias placed in Pass 3.
     pub(crate) grid_vias: usize,
+    /// Sparse-board stitching floor vias placed in Pass 4.
+    pub(crate) sparse_floor_vias: usize,
 }
 
 impl EmiStitchOutcome {
     /// Total EMI **Stitching Vias** placed across all enabled passes.
     #[cfg(test)]
     pub(crate) const fn total_placed(&self) -> usize {
-        self.return_path_vias + self.fence_vias + self.grid_vias
+        self.return_path_vias + self.fence_vias + self.grid_vias + self.sparse_floor_vias
     }
 
     /// Tally per-pass counts from a final committed slice of [`TaggedEmiVia`]s.
@@ -76,6 +83,7 @@ impl EmiStitchOutcome {
                 EmiPassKind::ReturnPath => out.return_path_vias += 1,
                 EmiPassKind::Fence => out.fence_vias += 1,
                 EmiPassKind::Grid => out.grid_vias += 1,
+                EmiPassKind::SparseFloor => out.sparse_floor_vias += 1,
             }
         }
         out
@@ -101,8 +109,9 @@ impl EmiPassState {
     }
 }
 
-/// Run all enabled optional EMI stitching passes in fixed ADR-0010 order:
-/// (1) **Return-Path Vias** → (2) **Via Fence** → (3) Periodic stitching grid.
+/// Run all enabled EMI stitching passes in fixed ADR-0010 order:
+/// (1) **Return-Path Vias** → (2) **Via Fence** → (3) Periodic stitching grid →
+/// (4) Sparse-board **Stitching Via** floor.
 ///
 /// Leaves `base_vias` unmodified and returns newly placed full-stackup **Through-Vias** tagged
 /// with their originating pass so callers can gate connectivity before committing.
@@ -113,6 +122,7 @@ pub(crate) fn run_emi_stitching_tagged(
     base_vias: &[Via],
     config: &EmiStitchingConfig,
     legality: &StaticLegalityIndex,
+    via_substrate: &IntShapes<i64>,
 ) -> Result<Vec<TaggedEmiVia>, PourError> {
     if !config.is_enabled() {
         return Ok(Vec::new());
@@ -130,11 +140,13 @@ pub(crate) fn run_emi_stitching_tagged(
     let power_web_index = ForeignPowerZoneIndex::build(board, pour);
     let ctx = EmiContext {
         board,
+        pour,
         tracks,
         target_nets: &target_nets,
         pour_index: &pour_index,
         power_web_index: &power_web_index,
         legality,
+        via_substrate,
         config,
     };
 
@@ -167,17 +179,26 @@ pub(crate) fn run_emi_stitching_tagged(
         run_stitch_grid_pass(&ctx, grid_cfg, &mut pass_state);
     }
 
+    // Pass 4: Sparse-board Stitching Via floor
+    if let Some(ref floor_cfg) = config.sparse_floor
+        && !budget_exhausted(pass_state.newly_placed.len(), config.max_vias)
+    {
+        run_sparse_floor_pass(&ctx, floor_cfg, &mut pass_state)?;
+    }
+
     Ok(pass_state.newly_placed)
 }
 
-/// Shared read-only context for the three sequential EMI stitching passes.
+/// Shared read-only context for the sequential EMI stitching passes.
 struct EmiContext<'a> {
     board: &'a Board,
+    pour: &'a PourResult,
     tracks: &'a [Track],
     target_nets: &'a [NetId],
     pour_index: &'a NetPourIndex<'a>,
     power_web_index: &'a ForeignPowerZoneIndex<'a>,
     legality: &'a StaticLegalityIndex,
+    via_substrate: &'a IntShapes<i64>,
     config: &'a EmiStitchingConfig,
 }
 
@@ -263,6 +284,7 @@ fn run_stitch_grid_pass(
         power_web_index,
         legality,
         config: emi_cfg,
+        ..
     } = *ctx;
     if grid_cfg.pitch.0 <= 0 || grid_cfg.max_vias == Some(0) {
         return;

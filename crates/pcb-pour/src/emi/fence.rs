@@ -224,6 +224,7 @@ pub(super) fn run_via_fence_pass(
         power_web_index,
         legality,
         config: emi_cfg,
+        ..
     } = *ctx;
     if fence_cfg.spacing.0 <= 0 {
         return Ok(());

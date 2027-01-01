@@ -7,8 +7,8 @@ use super::fence::{
 };
 use super::return_path::adjacent_reference_layers;
 use super::*;
-use crate::config::{ReturnPathStitchConfig, ViaFenceConfig};
-use crate::filler::fill_zones;
+use crate::config::{ReturnPathStitchConfig, SparseStitchFloorConfig, ViaFenceConfig};
+use crate::filler::{PourContext, fill_zones};
 use crate::geom::{CIRCLE_SIDES, circumscribed_radius};
 
 fn run_emi_stitching(
@@ -18,8 +18,16 @@ fn run_emi_stitching(
     vias: &mut Vec<Via>,
     config: &EmiStitchingConfig,
 ) -> Result<EmiStitchOutcome, PourError> {
-    let legality = StaticLegalityIndex::new(board);
-    let tagged = run_emi_stitching_tagged(board, pour, tracks, vias, config, &legality)?;
+    let ctx = PourContext::new(board)?;
+    let tagged = run_emi_stitching_tagged(
+        board,
+        pour,
+        tracks,
+        vias,
+        config,
+        &ctx.legality,
+        &ctx.via_substrate,
+    )?;
     let out = EmiStitchOutcome::from_tagged(&tagged);
     vias.extend(tagged.into_iter().map(|t| t.via));
     Ok(out)
@@ -110,7 +118,7 @@ fn make_dual_gnd_board(w_mm: f64, h_mm: f64) -> (Board, NetId) {
 }
 
 #[test]
-fn default_emi_config_is_noop() {
+fn disabled_emi_config_is_noop() {
     let (board, _) = make_dual_gnd_board(20.0, 20.0);
     let pour = fill_zones(&board, &[], &[]).expect("fill");
     let mut vias = Vec::new();
@@ -119,7 +127,7 @@ fn default_emi_config_is_noop() {
         &pour,
         &[],
         &mut vias,
-        &EmiStitchingConfig::default(),
+        &EmiStitchingConfig::disabled(),
     )
     .expect("emi");
     assert_eq!(out.total_placed(), 0);
@@ -201,7 +209,7 @@ fn target_nets_defaults_to_multi_layer_pours_and_respects_allowlist() {
         &pour,
         &EmiStitchingConfig {
             target_nets: Some(vec!["AUX".to_string(), "VCC".to_string()]),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     );
     assert_eq!(filtered, vec![aux]);
@@ -283,7 +291,7 @@ fn return_path_detects_reference_plane_jumps_clusters_and_skips_shared_plane() {
     let pour = fill_zones(&board, &tracks, &vias).expect("fill");
     let cfg = EmiStitchingConfig {
         return_path: Some(ReturnPathStitchConfig::default()),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out = run_emi_stitching(&board, &pour, &tracks, &mut vias, &cfg).expect("emi");
 
@@ -359,7 +367,7 @@ fn via_fence_respects_inset_clamping_spacing_dedup_slide_and_cutouts() {
             include_cutouts: false,
             max_vias: None,
         }),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out_outer =
         run_emi_stitching(&board, &pour, &[], &mut vias_outer_only, &cfg_outer).expect("emi");
@@ -398,7 +406,7 @@ fn via_fence_respects_inset_clamping_spacing_dedup_slide_and_cutouts() {
             include_cutouts: true,
             max_vias: None,
         }),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out_cutouts =
         run_emi_stitching(&board, &pour, &[], &mut vias_with_cutouts, &cfg_cutouts).expect("emi");
@@ -423,7 +431,7 @@ fn periodic_grid_staggered_vs_orthogonal_pitch_dedup_and_strict_skip() {
             pattern: GridPattern::Orthogonal,
             max_vias: None,
         }),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out_ortho =
         run_emi_stitching(&board, &pour, &[], &mut vias_ortho, &cfg_ortho).expect("ortho");
@@ -450,7 +458,7 @@ fn periodic_grid_staggered_vs_orthogonal_pitch_dedup_and_strict_skip() {
             pattern: GridPattern::Staggered,
             max_vias: None,
         }),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out_stag = run_emi_stitching(&board, &pour, &[], &mut vias_stag, &cfg_stag).expect("stag");
     assert!(out_stag.grid_vias >= 6);
@@ -513,7 +521,7 @@ fn max_vias_and_extra_clearance_are_enforced() {
             max_vias: Some(2),
             ..StitchGridConfig::default()
         }),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out_sub = run_emi_stitching(&board, &pour, &[], &mut vias_sub, &cfg_sub).expect("sub cap");
     assert_eq!(out_sub.fence_vias, 3);
@@ -526,7 +534,7 @@ fn max_vias_and_extra_clearance_are_enforced() {
         max_vias: Some(4),
         edge_fence: Some(ViaFenceConfig::default()),
         grid: Some(StitchGridConfig::default()),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out_global =
         run_emi_stitching(&board, &pour, &[], &mut vias_global, &cfg_global).expect("global cap");
@@ -552,7 +560,7 @@ fn max_vias_and_extra_clearance_are_enforced() {
             pattern: GridPattern::Orthogonal,
             max_vias: None,
         }),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let _ =
         run_emi_stitching(&board, &pour, &blocker, &mut vias_extra, &cfg_extra).expect("extra clr");
@@ -728,7 +736,7 @@ fn execution_order_is_return_path_then_fence_then_grid() {
         return_path: None,
         edge_fence: Some(ViaFenceConfig::default()),
         grid: Some(StitchGridConfig::default()),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out2 = run_emi_stitching(&board, &pour, &tracks, &mut vias2, &cfg2).expect("order 2");
     assert_eq!(out2.return_path_vias, 0);
@@ -760,7 +768,7 @@ fn via_fence_local_slide_recovers_blocked_station_within_quarter_spacing() {
 
     let emi_cfg = EmiStitchingConfig {
         edge_fence: Some(ViaFenceConfig::default()),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let fence_cfg = emi_cfg.edge_fence.as_ref().unwrap();
     let loops = build_fence_loops(&board_probe, NetId(1), &emi_cfg, fence_cfg).expect("loops");
@@ -817,8 +825,9 @@ fn outcome_total_placed_and_single_layer_and_pour_index_filtering() {
         return_path_vias: 2,
         fence_vias: 3,
         grid_vias: 5,
+        sparse_floor_vias: 7,
     };
-    assert_eq!(out.total_placed(), 10);
+    assert_eq!(out.total_placed(), 17);
 
     // Single-layer board with enabled config -> early return 0
     let mut b1 =
@@ -1700,7 +1709,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
                     max_distance: Nm(max_distance_nm),
                     max_vias: None,
                 }),
-                ..EmiStitchingConfig::default()
+                ..EmiStitchingConfig::disabled()
             },
         )
         .unwrap();
@@ -1718,7 +1727,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
                 max_distance: Nm(2_000_000),
                 max_vias: Some(0),
             }),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .unwrap();
@@ -1740,7 +1749,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
                 max_distance: Nm(1_500_000),
                 max_vias: None,
             }),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .unwrap();
@@ -1813,7 +1822,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
                 max_distance: Nm(r_min),
                 max_vias: None,
             }),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .unwrap();
@@ -1838,7 +1847,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
                 max_distance: Nm(2_000_000),
                 max_vias: None,
             }),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .unwrap();
@@ -1857,7 +1866,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
                 max_distance: Nm(2_000_000),
                 max_vias: Some(1),
             }),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .unwrap();
@@ -1889,7 +1898,7 @@ fn return_path_edge_cases_exact_r_min_angles_budgets_and_dedup() {
                 max_distance: Nm(1_414_213),
                 max_vias: None,
             }),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .unwrap();
@@ -1977,7 +1986,7 @@ fn closed_loop_and_build_fence_loops_exact_geometry() {
     board.rules.via_diameter = Nm(800_001);
     board.rules.via_drill = Nm(400_000);
     board.rules.edge_clearance = Nm(250_000);
-    let emi_cfg = EmiStitchingConfig::default();
+    let emi_cfg = EmiStitchingConfig::disabled();
     let fence_cfg = ViaFenceConfig {
         perimeter_offset: Some(Nm(0)),
         ..ViaFenceConfig::default()
@@ -2018,7 +2027,7 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
                     pitch: Nm(0),
                     ..StitchGridConfig::default()
                 }),
-                ..EmiStitchingConfig::default()
+                ..EmiStitchingConfig::disabled()
             }
         )
         .unwrap()
@@ -2040,7 +2049,7 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
                     max_vias: Some(0),
                     ..StitchGridConfig::default()
                 }),
-                ..EmiStitchingConfig::default()
+                ..EmiStitchingConfig::disabled()
             }
         )
         .unwrap()
@@ -2067,7 +2076,7 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
                 pattern: GridPattern::Orthogonal,
                 max_vias: None,
             }),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .unwrap();
@@ -2085,7 +2094,7 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
     };
     let emi_cfg = EmiStitchingConfig {
         edge_fence: Some(fence_cfg.clone()),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("loops");
     let (_, effective_step, max_slide, dedup_r) =
@@ -2267,7 +2276,7 @@ fn build_fence_loops_handles_extreme_perimeter_offset_without_overflow() {
     let _ = b.add_net("GND");
     let board = b.build();
 
-    let emi_cfg = EmiStitchingConfig::default();
+    let emi_cfg = EmiStitchingConfig::disabled();
     let fence_cfg = ViaFenceConfig {
         perimeter_offset: Some(Nm(i64::MAX)),
         ..ViaFenceConfig::default()
@@ -2322,7 +2331,7 @@ fn return_path_accepts_reversed_through_via_and_ignores_invalid_track_layers() {
     let pour = fill_zones(&board, &tracks, &vias).expect("fill");
     let cfg = EmiStitchingConfig {
         return_path: Some(ReturnPathStitchConfig::default()),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let out = run_emi_stitching(&board, &pour, &tracks, &mut vias, &cfg).expect("emi");
     assert_eq!(
@@ -2536,7 +2545,7 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
         &mut vias_rp,
         &EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig::default()),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .expect("rp");
@@ -2597,7 +2606,7 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
                 pattern: GridPattern::Orthogonal,
                 max_vias: None,
             }),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .expect("grid");
@@ -2657,7 +2666,7 @@ fn via_fence_uniform_subdivision_closes_seam_gap_and_handles_single_station_loop
     };
     let emi_cfg = EmiStitchingConfig {
         edge_fence: Some(fence_cfg.clone()),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let loops = build_fence_loops(&board, NetId(1), &emi_cfg, &fence_cfg).expect("loops");
     let (n, eff_step, _, _) =
@@ -2899,7 +2908,7 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
         &mut vias4,
         &EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig::default()),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
     )
     .expect("rp4");
@@ -2944,7 +2953,7 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
     let fence_cfg3 = ViaFenceConfig::default();
     let emi_cfg3 = EmiStitchingConfig {
         edge_fence: Some(fence_cfg3.clone()),
-        ..EmiStitchingConfig::default()
+        ..EmiStitchingConfig::disabled()
     };
     let loops3 = build_fence_loops(&board3, NetId(1), &emi_cfg3, &fence_cfg3).expect("loops3");
     let (_, eff3, _, _) =
@@ -2998,4 +3007,564 @@ fn contact_mask_and_pass1_pass2_edge_predicates_are_exact() {
             .all(|v| v.position.distance_nm(nom3) > 1_200_000.0),
         "full 3-layer via within dedup_r of local-gap nom3 MUST skip sliding at station k=3"
     );
+}
+
+// =============================================================================
+// Pass 4: Sparse-Board Stitching Via Floor Tests (ADR-0010 / #419)
+// =============================================================================
+
+#[test]
+fn default_emi_config_places_sparse_floor_vias_with_5mm_spacing() {
+    let (board, gnd) = make_dual_gnd_board(25.0, 25.0);
+    let pour = fill_zones(&board, &[], &[]).expect("fill");
+    let mut vias = Vec::new();
+    let out = run_emi_stitching(
+        &board,
+        &pour,
+        &[],
+        &mut vias,
+        &EmiStitchingConfig::default(),
+    )
+    .expect("default emi");
+
+    assert_eq!(out.return_path_vias, 0);
+    assert_eq!(out.fence_vias, 0);
+    assert_eq!(out.grid_vias, 0);
+    assert_eq!(out.sparse_floor_vias, 4);
+    assert_eq!(vias.len(), 4);
+
+    let top = board.top_layer().unwrap();
+    let bot = board.bottom_layer().unwrap();
+    for v in &vias {
+        assert_eq!(v.net, gnd);
+        assert!(v.is_through(top, bot));
+    }
+    // Pairwise separation must satisfy default 5.0 mm min_spacing on a spacious board.
+    for i in 0..vias.len() {
+        for j in (i + 1)..vias.len() {
+            let d = vias[i].position.distance_nm(vias[j].position);
+            assert!(
+                d >= 4_999_000.0,
+                "expected >= 5.0 mm spacing between floor vias {i} and {j}, got {:.3} mm",
+                d / 1_000_000.0
+            );
+        }
+    }
+
+    let final_pour = fill_zones(&board, &[], &vias).expect("final fill");
+    let sol = pcb_core::RoutingSolution {
+        tracks: Vec::new(),
+        vias,
+        zones: final_pour.zones,
+    };
+    let drc = pcb_drc::check_drc(&board, &sol);
+    assert_eq!(drc.error_count(), 0, "DRC errors: {:?}", drc.violations);
+}
+
+#[test]
+fn sparse_floor_skips_dense_board_and_tops_up_partial_deficit() {
+    let (board, gnd) = make_dual_gnd_board(25.0, 25.0);
+    let top = board.top_layer().unwrap();
+    let bot = board.bottom_layer().unwrap();
+
+    // 1. Already has 4 cross-layer GND Through-Vias -> sparse_floor adds 0.
+    let mut dense_vias: Vec<Via> = [
+        Point::mm(6.0, 6.0),
+        Point::mm(19.0, 6.0),
+        Point::mm(6.0, 19.0),
+        Point::mm(19.0, 19.0),
+    ]
+    .into_iter()
+    .map(|p| {
+        Via::standard(
+            gnd,
+            p,
+            board.rules.via_diameter,
+            board.rules.via_drill,
+            top,
+            bot,
+        )
+    })
+    .collect();
+    let pour_dense = fill_zones(&board, &[], &dense_vias).expect("fill dense");
+    let floor_only = EmiStitchingConfig {
+        sparse_floor: Some(SparseStitchFloorConfig::default()),
+        ..EmiStitchingConfig::disabled()
+    };
+    let out_dense =
+        run_emi_stitching(&board, &pour_dense, &[], &mut dense_vias, &floor_only).expect("dense");
+    assert_eq!(out_dense.sparse_floor_vias, 0);
+    assert_eq!(dense_vias.len(), 4);
+
+    // 2. Partial deficit: 2 existing cross-layer vias -> places exactly 2 more, spaced >= 5.0 mm
+    //    from the existing 2 vias.
+    let mut partial_vias = dense_vias[..2].to_vec();
+    let pour_partial = fill_zones(&board, &[], &partial_vias).expect("fill partial");
+    let out_partial = run_emi_stitching(&board, &pour_partial, &[], &mut partial_vias, &floor_only)
+        .expect("partial");
+    assert_eq!(out_partial.sparse_floor_vias, 2);
+    assert_eq!(partial_vias.len(), 4);
+    for new_v in &partial_vias[2..] {
+        for old_v in &partial_vias[..2] {
+            let d = new_v.position.distance_nm(old_v.position);
+            assert!(
+                d >= 4_999_000.0,
+                "new floor via must respect 5.0 mm min_spacing from existing via, got {:.3} mm",
+                d / 1_000_000.0
+            );
+        }
+    }
+
+    // 3. Earlier Stage 3b pass (recommended = return_path + fence + grid + sparse_floor)
+    //    already places >= 4 vias -> sparse_floor adds 0.
+    let mut rec_vias = Vec::new();
+    let pour_empty = fill_zones(&board, &[], &[]).expect("fill empty");
+    let out_rec = run_emi_stitching(
+        &board,
+        &pour_empty,
+        &[],
+        &mut rec_vias,
+        &EmiStitchingConfig::recommended(),
+    )
+    .expect("recommended");
+    assert!(out_rec.fence_vias >= 4);
+    assert_eq!(out_rec.sparse_floor_vias, 0);
+}
+
+#[test]
+fn sparse_floor_excludes_tht_pads_blind_vias_and_single_layer_vias() {
+    // 4-layer board with F.Cu + B.Cu GND pours and 6 GND THT pads (which must NOT count!).
+    let mut b = Board::builder("tht_excl", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(4);
+    let gnd = b.add_net("GND");
+    for i in 0..6 {
+        b.add_tht_pad(
+            format!("G{}", i + 1),
+            Point::mm(3.0 + (i as f64) * 4.5, 3.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(gnd),
+        );
+    }
+    let full = Polygon::new(vec![
+        Point::mm(1.0, 1.0),
+        Point::mm(29.0, 1.0),
+        Point::mm(29.0, 19.0),
+        Point::mm(1.0, 19.0),
+    ]);
+    // F.Cu covers x in [1, 29]; B.Cu covers x in [1, 22] so a via at x=26 only contacts 1 poured layer!
+    let partial_bot = Polygon::new(vec![
+        Point::mm(1.0, 1.0),
+        Point::mm(22.0, 1.0),
+        Point::mm(22.0, 19.0),
+        Point::mm(1.0, 19.0),
+    ]);
+    b.add_zone(gnd, LayerId(0), full, Nm::from_um(250));
+    b.add_zone(gnd, LayerId(3), partial_bot, Nm::from_um(250));
+    let board = b.build();
+
+    // Add 1 blind via (L0..L1, not Through-Via) and 1 Through-Via contacting only F.Cu (x=26).
+    let mut vias = vec![
+        Via::standard(
+            gnd,
+            Point::mm(10.0, 10.0),
+            board.rules.via_diameter,
+            board.rules.via_drill,
+            LayerId(0),
+            LayerId(1),
+        ),
+        Via::standard(
+            gnd,
+            Point::mm(26.0, 10.0),
+            board.rules.via_diameter,
+            board.rules.via_drill,
+            LayerId(0),
+            LayerId(3),
+        ),
+    ];
+    let pour = fill_zones(&board, &[], &vias).expect("fill");
+    let cfg = EmiStitchingConfig {
+        sparse_floor: Some(SparseStitchFloorConfig::default()),
+        ..EmiStitchingConfig::disabled()
+    };
+    let out = run_emi_stitching(&board, &pour, &[], &mut vias, &cfg).expect("sparse floor");
+    assert_eq!(
+        out.sparse_floor_vias, 4,
+        "THT pads, blind vias, and 1-layer vias must not count toward sparse_floor min_vias"
+    );
+}
+
+#[test]
+fn sparse_floor_relaxes_spacing_on_small_boards_and_handles_zero_spacing() {
+    // 1. Medium-small board (9.0 x 9.0 mm, pour [1..8] x [1..8], usable ~6.4 x 6.4 mm):
+    //    5.0 mm spacing fits < 4 vias, relaxing to 2.5 mm (min_spacing / 2) fits all 4.
+    let (board_med, _) = make_dual_gnd_board(9.0, 9.0);
+    let pour_med = fill_zones(&board_med, &[], &[]).expect("fill med");
+    let cfg_5mm = EmiStitchingConfig {
+        sparse_floor: Some(SparseStitchFloorConfig {
+            min_vias: 4,
+            min_spacing: Nm(5_000_000),
+        }),
+        ..EmiStitchingConfig::disabled()
+    };
+    let mut vias_med = Vec::new();
+    let out_med =
+        run_emi_stitching(&board_med, &pour_med, &[], &mut vias_med, &cfg_5mm).expect("med");
+    assert_eq!(out_med.sparse_floor_vias, 4);
+    let min_pair_med = (0..vias_med.len())
+        .flat_map(|i| ((i + 1)..vias_med.len()).map(move |j| (i, j)))
+        .map(|(i, j)| vias_med[i].position.distance_nm(vias_med[j].position))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        (2_499_000.0..5_000_000.0).contains(&min_pair_med),
+        "expected tier-1 half-spacing relaxation in [2.5mm, 5.0mm), got {:.3} mm",
+        min_pair_med / 1_000_000.0
+    );
+
+    // 2. Tiny board (4.8 x 4.8 mm, pour [0.5..4.3] x [0.5..4.3]):
+    //    even 2.5 mm spacing fits < 4 vias, so tier-2 unconstrained legal overlap finishes placing 4.
+    let mut b_tiny = Board::builder("tiny_floor", Rect::from_mm(0.0, 0.0, 4.8, 4.8));
+    let gnd_t = b_tiny.add_net("GND");
+    b_tiny.add_tht_pad(
+        "G1",
+        Point::mm(1.2, 1.2),
+        Nm::from_mm(1.0),
+        Nm::from_mm(0.5),
+        Some(gnd_t),
+    );
+    let poly_t = Polygon::new(vec![
+        Point::mm(0.5, 0.5),
+        Point::mm(4.3, 0.5),
+        Point::mm(4.3, 4.3),
+        Point::mm(0.5, 4.3),
+    ]);
+    b_tiny.add_zone(gnd_t, LayerId::TOP, poly_t.clone(), Nm::from_um(200));
+    b_tiny.add_zone(gnd_t, LayerId::BOTTOM, poly_t, Nm::from_um(200));
+    let board_tiny = b_tiny.build();
+    let pour_tiny = fill_zones(&board_tiny, &[], &[]).expect("fill tiny");
+    let mut vias_tiny = Vec::new();
+    let out_tiny =
+        run_emi_stitching(&board_tiny, &pour_tiny, &[], &mut vias_tiny, &cfg_5mm).expect("tiny");
+    assert_eq!(out_tiny.sparse_floor_vias, 4);
+    let min_pair_tiny = (0..vias_tiny.len())
+        .flat_map(|i| ((i + 1)..vias_tiny.len()).map(move |j| (i, j)))
+        .map(|(i, j)| vias_tiny[i].position.distance_nm(vias_tiny[j].position))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        min_pair_tiny < 2_500_000.0,
+        "expected tier-2 unconstrained relaxation (< 2.5 mm), got {:.3} mm",
+        min_pair_tiny / 1_000_000.0
+    );
+    let final_tiny = fill_zones(&board_tiny, &[], &vias_tiny).expect("final tiny");
+    let drc_tiny = pcb_drc::check_drc(
+        &board_tiny,
+        &pcb_core::RoutingSolution {
+            tracks: Vec::new(),
+            vias: vias_tiny,
+            zones: final_tiny.zones,
+        },
+    );
+    assert_eq!(
+        drc_tiny.error_count(),
+        0,
+        "tiny board DRC errors: {:?}",
+        drc_tiny.violations
+    );
+
+    // 3. Explicit min_spacing = 0 goes directly to unconstrained legal overlap.
+    let cfg_zero_sp = EmiStitchingConfig {
+        sparse_floor: Some(SparseStitchFloorConfig {
+            min_vias: 4,
+            min_spacing: Nm(0),
+        }),
+        ..EmiStitchingConfig::disabled()
+    };
+    let mut vias_zero_sp = Vec::new();
+    let out_zero_sp = run_emi_stitching(
+        &board_tiny,
+        &pour_tiny,
+        &[],
+        &mut vias_zero_sp,
+        &cfg_zero_sp,
+    )
+    .expect("zero spacing");
+    assert_eq!(out_zero_sp.sparse_floor_vias, 4);
+}
+
+#[test]
+fn sparse_floor_respects_min_vias_zero_max_vias_budget_and_non_overlapping_pours() {
+    let (board, _) = make_dual_gnd_board(25.0, 25.0);
+    let pour = fill_zones(&board, &[], &[]).expect("fill");
+
+    // 1. min_vias == 0 -> early return 0.
+    let mut v0 = Vec::new();
+    let o0 = run_emi_stitching(
+        &board,
+        &pour,
+        &[],
+        &mut v0,
+        &EmiStitchingConfig {
+            sparse_floor: Some(SparseStitchFloorConfig {
+                min_vias: 0,
+                min_spacing: Nm(5_000_000),
+            }),
+            ..EmiStitchingConfig::disabled()
+        },
+    )
+    .expect("min_vias 0");
+    assert_eq!(o0.sparse_floor_vias, 0);
+    assert!(v0.is_empty());
+
+    // 2. Global emi.max_vias = Some(2) caps placement at 2.
+    let mut v2 = Vec::new();
+    let o2 = run_emi_stitching(
+        &board,
+        &pour,
+        &[],
+        &mut v2,
+        &EmiStitchingConfig {
+            max_vias: Some(2),
+            sparse_floor: Some(SparseStitchFloorConfig::default()),
+            ..EmiStitchingConfig::disabled()
+        },
+    )
+    .expect("max_vias 2");
+    assert_eq!(o2.sparse_floor_vias, 2);
+    assert_eq!(v2.len(), 2);
+
+    // 3. Multi-net budget exhaustion: 2 eligible nets, max_vias = Some(4) -> total capped at 4.
+    let mut b2 = Board::builder("two_net_budget", Rect::from_mm(0.0, 0.0, 30.0, 16.0));
+    let gnd = b2.add_net("GND");
+    let vcc = b2.add_net("VCC");
+    b2.add_tht_pad(
+        "G1",
+        Point::mm(2.5, 2.5),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(gnd),
+    );
+    b2.add_tht_pad(
+        "V1",
+        Point::mm(17.5, 2.5),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(vcc),
+    );
+    let left = Polygon::new(vec![
+        Point::mm(1.0, 1.0),
+        Point::mm(14.0, 1.0),
+        Point::mm(14.0, 15.0),
+        Point::mm(1.0, 15.0),
+    ]);
+    let right = Polygon::new(vec![
+        Point::mm(16.0, 1.0),
+        Point::mm(29.0, 1.0),
+        Point::mm(29.0, 15.0),
+        Point::mm(16.0, 15.0),
+    ]);
+    b2.add_zone(gnd, LayerId::TOP, left.clone(), Nm::from_um(250));
+    b2.add_zone(gnd, LayerId::BOTTOM, left, Nm::from_um(250));
+    b2.add_zone(vcc, LayerId::TOP, right.clone(), Nm::from_um(250));
+    b2.add_zone(vcc, LayerId::BOTTOM, right, Nm::from_um(250));
+    let board2 = b2.build();
+    let pour2 = fill_zones(&board2, &[], &[]).expect("fill2");
+    let mut v4 = Vec::new();
+    let o4 = run_emi_stitching(
+        &board2,
+        &pour2,
+        &[],
+        &mut v4,
+        &EmiStitchingConfig {
+            max_vias: Some(4),
+            sparse_floor: Some(SparseStitchFloorConfig::default()),
+            ..EmiStitchingConfig::disabled()
+        },
+    )
+    .expect("two-net budget");
+    assert_eq!(o4.sparse_floor_vias, 4);
+    assert!(v4.iter().all(|v| v.net == gnd));
+
+    // 4. Non-overlapping multi-layer pours -> 0 vias placed.
+    let mut b_disj = Board::builder("disjoint_pours", Rect::from_mm(0.0, 0.0, 24.0, 12.0));
+    let gd = b_disj.add_net("GND");
+    b_disj.add_tht_pad(
+        "G1",
+        Point::mm(3.0, 6.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(gd),
+    );
+    b_disj.add_tht_pad(
+        "G2",
+        Point::mm(21.0, 6.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(gd),
+    );
+    b_disj.add_zone(
+        gd,
+        LayerId::TOP,
+        Polygon::new(vec![
+            Point::mm(1.0, 1.0),
+            Point::mm(9.0, 1.0),
+            Point::mm(9.0, 11.0),
+            Point::mm(1.0, 11.0),
+        ]),
+        Nm::from_um(250),
+    );
+    b_disj.add_zone(
+        gd,
+        LayerId::BOTTOM,
+        Polygon::new(vec![
+            Point::mm(15.0, 1.0),
+            Point::mm(23.0, 1.0),
+            Point::mm(23.0, 11.0),
+            Point::mm(15.0, 11.0),
+        ]),
+        Nm::from_um(250),
+    );
+    let board_disj = b_disj.build();
+    let pour_disj = fill_zones(&board_disj, &[], &[]).expect("fill disj");
+    let mut v_disj = Vec::new();
+    let o_disj = run_emi_stitching(
+        &board_disj,
+        &pour_disj,
+        &[],
+        &mut v_disj,
+        &EmiStitchingConfig {
+            sparse_floor: Some(SparseStitchFloorConfig::default()),
+            ..EmiStitchingConfig::disabled()
+        },
+    )
+    .expect("disjoint");
+    assert_eq!(o_disj.sparse_floor_vias, 0);
+}
+
+#[test]
+fn sparse_floor_respects_extra_clearance_and_foreign_power_web() {
+    // 1. Signal track across the center of the board + 1.5 mm extra_clearance:
+    //    every placed floor via must maintain >= copper_r + track_half_w + clearance + 1.5 mm.
+    let mut b = Board::builder("floor_extra_clr", Rect::from_mm(0.0, 0.0, 24.0, 24.0));
+    let gnd = b.add_net("GND");
+    let sig = b.add_net("SIG");
+    b.add_tht_pad(
+        "G1",
+        Point::mm(2.5, 2.5),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(gnd),
+    );
+    let full = Polygon::new(vec![
+        Point::mm(1.0, 1.0),
+        Point::mm(23.0, 1.0),
+        Point::mm(23.0, 23.0),
+        Point::mm(1.0, 23.0),
+    ]);
+    b.add_zone(gnd, LayerId::TOP, full.clone(), Nm::from_um(250));
+    b.add_zone(gnd, LayerId::BOTTOM, full, Nm::from_um(250));
+    let board = b.build();
+
+    let tracks = vec![Track {
+        net: sig,
+        layer: LayerId::TOP,
+        start: Point::mm(2.0, 12.0),
+        end: Point::mm(22.0, 12.0),
+        width: Nm::from_mm(0.4),
+    }];
+    let pour = fill_zones(&board, &tracks, &[]).expect("fill");
+    let extra = Nm(1_500_000);
+    let mut vias = Vec::new();
+    let out = run_emi_stitching(
+        &board,
+        &pour,
+        &tracks,
+        &mut vias,
+        &EmiStitchingConfig {
+            extra_clearance: extra,
+            sparse_floor: Some(SparseStitchFloorConfig::default()),
+            ..EmiStitchingConfig::disabled()
+        },
+    )
+    .expect("extra clr");
+    assert_eq!(out.sparse_floor_vias, 4);
+
+    let min_centerline = board.effective_via_diameter(gnd).half_f64()
+        + tracks[0].width.half_f64()
+        + board.rules.clearance.0 as f64
+        + extra.0 as f64;
+    for v in &vias {
+        let d = point_to_segment_distance_nm(v.position, tracks[0].segment());
+        assert!(
+            d >= min_centerline,
+            "floor via at {:?} violates extra_clearance from track: d={:.3}mm < {:.3}mm",
+            v.position,
+            d / 1_000_000.0,
+            min_centerline / 1_000_000.0
+        );
+    }
+
+    // 2. Foreign LayerRole::Power narrow strip on In1.Cu: floor vias must not pinch its web.
+    let mut b4 = Board::builder("floor_pwr_web", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
+        .custom_layers(vec![
+            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
+            Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Power),
+            Layer::with_role(LayerId(3), "B.Cu", LayerRole::Signal),
+        ]);
+    let g4 = b4.add_net("GND");
+    let v33 = b4.add_net("3V3");
+    b4.add_tht_pad(
+        "G1",
+        Point::mm(2.5, 2.5),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(g4),
+    );
+    b4.add_tht_pad(
+        "V1",
+        Point::mm(2.5, 8.0),
+        Nm::from_mm(1.2),
+        Nm::from_mm(0.6),
+        Some(v33),
+    );
+    let full4 = Polygon::new(vec![
+        Point::mm(1.0, 1.0),
+        Point::mm(23.0, 1.0),
+        Point::mm(23.0, 15.0),
+        Point::mm(1.0, 15.0),
+    ]);
+    // Narrow 1.4 mm horizontal 3V3 power strip across y in [7.3, 8.7]: any GND via near y=8
+    // would sever/pinch the power web below min_thickness.
+    let pwr_strip = Polygon::new(vec![
+        Point::mm(1.0, 7.3),
+        Point::mm(23.0, 7.3),
+        Point::mm(23.0, 8.7),
+        Point::mm(1.0, 8.7),
+    ]);
+    b4.add_zone(g4, LayerId(0), full4.clone(), Nm::from_um(250));
+    b4.add_zone(v33, LayerId(1), pwr_strip, Nm::from_um(250));
+    b4.add_zone(g4, LayerId(2), full4.clone(), Nm::from_um(250));
+    b4.add_zone(g4, LayerId(3), full4, Nm::from_um(250));
+    let board4 = b4.build();
+    let pour4 = fill_zones(&board4, &[], &[]).expect("fill4");
+    let web_idx = ForeignPowerZoneIndex::build(&board4, &pour4);
+    let mut vias4 = Vec::new();
+    let out4 = run_emi_stitching(
+        &board4,
+        &pour4,
+        &[],
+        &mut vias4,
+        &EmiStitchingConfig {
+            sparse_floor: Some(SparseStitchFloorConfig::default()),
+            ..EmiStitchingConfig::disabled()
+        },
+    )
+    .expect("pwr web");
+    assert_eq!(out4.sparse_floor_vias, 4);
+    for (i, v) in vias4.iter().enumerate() {
+        assert!(
+            web_idx_is_safe(&web_idx, &board4, g4, v.position, &vias4[..i]),
+            "floor via #{i} at {:?} violated ForeignPowerZoneIndex::is_safe",
+            v.position
+        );
+    }
 }

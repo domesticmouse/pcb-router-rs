@@ -937,8 +937,14 @@ fn emi_stitching_return_and_fence() {
 
     let board = b.build();
 
-    // Baseline run with EmiStitchingConfig::default() (all EMI policies disabled).
-    let baseline_router = PourPipeline::new(GridRouter::default());
+    // Baseline run with EmiStitchingConfig::disabled() (all EMI policies disabled).
+    let baseline_router = PourPipeline::with_config(
+        GridRouter::default(),
+        PourPipelineConfig {
+            emi: EmiStitchingConfig::disabled(),
+            ..PourPipelineConfig::default()
+        },
+    );
     let baseline_out = baseline_router
         .route(&board)
         .expect("baseline route should succeed");
@@ -955,7 +961,7 @@ fn emi_stitching_return_and_fence() {
         emi: EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig::default()),
             edge_fence: Some(ViaFenceConfig::default()),
-            ..EmiStitchingConfig::default()
+            ..EmiStitchingConfig::disabled()
         },
         ..PourPipelineConfig::default()
     };

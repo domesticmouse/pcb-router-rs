@@ -607,9 +607,9 @@ impl<R: SeededRouter> PourPipeline<R> {
         }
         let stage3_ms = stage3_start.elapsed_ms();
 
-        // Stage 3b: Optional EMI and return-path Stitching Via policies (ADR-0010), gated by
+        // Stage 3b: EMI and return-path Stitching Via policies (ADR-0010), gated by
         // per-net connectivity non-regression across all poured nets.
-        // Completely skipped when `config.emi` has all sub-policies disabled (default).
+        // Completely skipped when `config.emi` has all sub-policies disabled.
         let mut emi_out = EmiStitchOutcome::default();
         let stage3b_ms = if self.config.emi.is_enabled() {
             check_cancelled(&observer)?;
@@ -621,6 +621,7 @@ impl<R: SeededRouter> PourPipeline<R> {
                 &vias,
                 &self.config.emi,
                 &ctx.legality,
+                &ctx.via_substrate,
             )
             .map_err(pour_err_to_route_err)?;
             emi_out = gate_and_commit_emi_vias(
@@ -686,7 +687,7 @@ impl<R: SeededRouter> PourPipeline<R> {
         let zone_count = pour.zones.len();
 
         notes.push(format!(
-            "pour-pipeline: fanout_vias={} fanout_stubs={} fanout_shared={} fanout_unfanned={} deferred={} stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} tier1_tracks={} tier1_vias={} tier2_runs={} tier3_iters={} zones={} dead_copper={} fill_calls={} fanout_fill_calls={}",
+            "pour-pipeline: fanout_vias={} fanout_stubs={} fanout_shared={} fanout_unfanned={} deferred={} stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} emi_sparse={} tier1_tracks={} tier1_vias={} tier2_runs={} tier3_iters={} zones={} dead_copper={} fill_calls={} fanout_fill_calls={}",
             fanout.vias.len(),
             fanout.tracks.len(),
             fanout.shared_count,
@@ -697,6 +698,7 @@ impl<R: SeededRouter> PourPipeline<R> {
             emi_out.return_path_vias,
             emi_out.fence_vias,
             emi_out.grid_vias,
+            emi_out.sparse_floor_vias,
             total_recovery_tracks,
             total_recovery_vias,
             total_tier2_runs,

@@ -205,6 +205,7 @@ fn stats_aggregation_and_debug_overlay_gating() {
             "inner.mock.seeded",
             "pour.stage2_initial_fill",
             "pour.stage3_stitch_and_recovery",
+            "pour.stage3b_emi",
         ]
     );
     assert!(out_on.stats.phases.iter().all(|p| p.elapsed_ms >= 0.0));
@@ -856,6 +857,7 @@ fn pour_pipeline_and_post_pour_trigger_tier1_tier2_and_tier3_recovery() {
             "inner.mock.route",
             "pour.stage2_initial_fill",
             "pour.stage3_stitch_and_recovery",
+            "pour.stage3b_emi",
         ]
     );
 
@@ -1687,7 +1689,7 @@ fn stage3b_emi_gate_bisects_offending_via_on_foreign_signal_pour_in_pipeline_and
             pattern: crate::config::GridPattern::Orthogonal,
             max_vias: None,
         }),
-        ..crate::config::EmiStitchingConfig::default()
+        ..crate::config::EmiStitchingConfig::disabled()
     };
     let cfg = PourPipelineConfig {
         emi: emi_cfg,
