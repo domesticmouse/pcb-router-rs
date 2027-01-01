@@ -84,6 +84,7 @@ struct ScenarioOutcomeView<'a> {
     heap: Option<String>,
     pour_note: Option<String>,
     width_note: Option<String>,
+    emc_note: Option<String>,
     notes: Vec<&'a str>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
@@ -130,6 +131,7 @@ struct KicadReferenceView<'a> {
     drc_ms_2: String,
     pour_note: String,
     width_note: Option<String>,
+    emc_note: Option<String>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
 }
@@ -172,6 +174,7 @@ struct KicadOutcomeView<'a> {
     heap_class: &'static str,
     pour_note: Option<String>,
     width_note: Option<String>,
+    emc_note: Option<String>,
     notes: Vec<&'a str>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
@@ -304,6 +307,52 @@ impl WidthFidelitySummary {
     }
 }
 
+struct EmcQualitySummary {
+    reference_plane_voids: usize,
+    min_zone_fill_ratio: Option<f64>,
+    close_parallel_run_mm: f64,
+    return_path_coverage_pct: Option<f64>,
+    min_poured_net_stitching_vias: Option<usize>,
+}
+
+impl From<&RouteMetrics> for EmcQualitySummary {
+    fn from(metrics: &RouteMetrics) -> Self {
+        Self {
+            reference_plane_voids: metrics.reference_plane_voids,
+            min_zone_fill_ratio: metrics.min_zone_fill_ratio,
+            close_parallel_run_mm: metrics.close_parallel_run_mm,
+            return_path_coverage_pct: metrics.return_path_coverage_pct,
+            min_poured_net_stitching_vias: metrics.min_poured_net_stitching_vias,
+        }
+    }
+}
+
+impl EmcQualitySummary {
+    fn format_optional_note(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if self.reference_plane_voids > 0 {
+            parts.push(format!("voids {}", self.reference_plane_voids));
+        }
+        if let Some(fill) = self.min_zone_fill_ratio {
+            parts.push(format!("fill {:.1}%", fill * 100.0));
+        }
+        if self.close_parallel_run_mm > 0.0 {
+            parts.push(format!("par {:.2}mm", self.close_parallel_run_mm));
+        }
+        if let Some(rp) = self.return_path_coverage_pct {
+            parts.push(format!("rp {rp:.1}%"));
+        }
+        if let Some(st) = self.min_poured_net_stitching_vias {
+            parts.push(format!("min_stitch {st}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!(" · {}", parts.join(" · ")))
+        }
+    }
+}
+
 fn viewer_mode_for_engine(slug: &str) -> &str {
     match slug {
         "kicad-reference" => "reference",
@@ -430,6 +479,7 @@ pub(crate) fn render_dashboard_html(
                         .format_optional_note(),
                         width_note: WidthFidelitySummary::from(&o.drc.metrics)
                             .format_optional_note(),
+                        emc_note: EmcQualitySummary::from(&o.drc.metrics).format_optional_note(),
                         notes: collect_notes(&o.stats.notes),
                         svg_rel: args
                             .write_svgs()
@@ -481,6 +531,8 @@ pub(crate) fn render_dashboard_html(
                     fx.reference_drc.metrics.drc_warnings,
                 ),
                 width_note: WidthFidelitySummary::from(&fx.reference_drc.metrics)
+                    .format_optional_note(),
+                emc_note: EmcQualitySummary::from(&fx.reference_drc.metrics)
                     .format_optional_note(),
                 svg_rel: args
                     .write_svgs()
@@ -548,6 +600,7 @@ pub(crate) fn render_dashboard_html(
                         .format_optional_note(),
                         width_note: WidthFidelitySummary::from(&o.drc.metrics)
                             .format_optional_note(),
+                        emc_note: EmcQualitySummary::from(&o.drc.metrics).format_optional_note(),
                         notes: collect_notes(&o.stats.notes),
                         svg_rel: args
                             .write_svgs()

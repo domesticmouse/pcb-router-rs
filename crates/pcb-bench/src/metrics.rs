@@ -71,6 +71,31 @@ impl From<&RouteMetrics> for MetricsWidthFidelity {
 }
 
 #[derive(Serialize)]
+struct MetricsEmcQuality {
+    reference_plane_voids: usize,
+    min_zone_fill_ratio: Option<f64>,
+    close_parallel_run_mm: f64,
+    return_path_coverage_pct: Option<f64>,
+    min_poured_net_stitching_vias: Option<usize>,
+}
+
+impl From<&RouteMetrics> for MetricsEmcQuality {
+    fn from(metrics: &RouteMetrics) -> Self {
+        Self {
+            reference_plane_voids: metrics.reference_plane_voids,
+            min_zone_fill_ratio: metrics
+                .min_zone_fill_ratio
+                .map(|r| round_decimals(r, 4)),
+            close_parallel_run_mm: round_decimals(metrics.close_parallel_run_mm, 3),
+            return_path_coverage_pct: metrics
+                .return_path_coverage_pct
+                .map(|pct| round_decimals(pct, 2)),
+            min_poured_net_stitching_vias: metrics.min_poured_net_stitching_vias,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct MetricsPhaseTiming<'a> {
     name: &'a str,
     elapsed_ms: f64,
@@ -87,6 +112,8 @@ struct MetricsScenarioOutcome<'a> {
     poured_net_wirelength_mm: f64,
     #[serde(flatten)]
     width_fidelity: MetricsWidthFidelity,
+    #[serde(flatten)]
+    emc_quality: MetricsEmcQuality,
     tracks: usize,
     vias: usize,
     signal_via_count: usize,
@@ -131,6 +158,8 @@ struct MetricsKicadReference {
     poured_net_wirelength_mm: f64,
     #[serde(flatten)]
     width_fidelity: MetricsWidthFidelity,
+    #[serde(flatten)]
+    emc_quality: MetricsEmcQuality,
     tracks: usize,
     vias: usize,
     signal_via_count: usize,
@@ -159,6 +188,8 @@ struct MetricsKicadResult<'a> {
     poured_net_wirelength_mm: f64,
     #[serde(flatten)]
     width_fidelity: MetricsWidthFidelity,
+    #[serde(flatten)]
+    emc_quality: MetricsEmcQuality,
     wirelength_delta_mm: f64,
     wirelength_ratio: Option<f64>,
     tracks: usize,
@@ -225,6 +256,7 @@ pub(crate) fn render_metrics_json(
                         3,
                     ),
                     width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
+                    emc_quality: MetricsEmcQuality::from(&o.drc.metrics),
                     tracks: o.drc.metrics.track_count,
                     vias: o.drc.metrics.via_count,
                     signal_via_count: o.drc.metrics.signal_via_count,
@@ -302,6 +334,7 @@ pub(crate) fn render_metrics_json(
                             3,
                         ),
                         width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
+                        emc_quality: MetricsEmcQuality::from(&o.drc.metrics),
                         wirelength_delta_mm: round_decimals(o.comparison.wirelength_delta_mm, 3),
                         wirelength_ratio: o
                             .comparison
@@ -369,6 +402,7 @@ pub(crate) fn render_metrics_json(
                         3,
                     ),
                     width_fidelity: MetricsWidthFidelity::from(&fx.reference_drc.metrics),
+                    emc_quality: MetricsEmcQuality::from(&fx.reference_drc.metrics),
                     tracks: fx.reference_drc.metrics.track_count,
                     vias: fx.reference_drc.metrics.via_count,
                     signal_via_count: fx.reference_drc.metrics.signal_via_count,
@@ -993,5 +1027,90 @@ mod tests {
                 "unexpected error: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn render_metrics_and_html_surface_emc_quality_metrics() {
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let mut fixture = fixtures.into_iter().next().unwrap();
+        fixture.reference_drc.metrics.reference_plane_voids = 2;
+        fixture.reference_drc.metrics.min_zone_fill_ratio = Some(0.81234);
+        fixture.reference_drc.metrics.close_parallel_run_mm = 4.5678;
+        fixture.reference_drc.metrics.return_path_coverage_pct = Some(66.666);
+        fixture.reference_drc.metrics.min_poured_net_stitching_vias = Some(3);
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
+        };
+        let sc = scenarios::all_scenarios()
+            .into_iter()
+            .take(1)
+            .collect::<Vec<_>>();
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
+        report.outcomes[0].drc.metrics.reference_plane_voids = 1;
+        report.outcomes[0].drc.metrics.min_zone_fill_ratio = Some(0.5);
+        report.outcomes[0].drc.metrics.close_parallel_run_mm = 5.1256;
+        report.outcomes[0].drc.metrics.return_path_coverage_pct = Some(83.334);
+        report.outcomes[0].drc.metrics.min_poured_net_stitching_vias = Some(4);
+
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
+        fx_report.outcomes[0].drc.metrics.reference_plane_voids = 0;
+        fx_report.outcomes[0].drc.metrics.min_zone_fill_ratio = None;
+        fx_report.outcomes[0].drc.metrics.close_parallel_run_mm = 0.0;
+        fx_report.outcomes[0].drc.metrics.return_path_coverage_pct = None;
+        fx_report.outcomes[0]
+            .drc
+            .metrics
+            .min_poured_net_stitching_vias = None;
+
+        let runs = vec![EngineRun {
+            slug: "stub-router".into(),
+            tagline: "stub",
+            is_baseline: true,
+            report,
+            fixture_report: fx_report,
+        }];
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+        let fx_slice = std::slice::from_ref(&fixture);
+
+        let json_str =
+            render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        let sc_out = &parsed["engines"][0]["outcomes"][0];
+        assert_eq!(sc_out["reference_plane_voids"], 1);
+        assert_eq!(sc_out["min_zone_fill_ratio"], 0.5);
+        assert_eq!(sc_out["close_parallel_run_mm"], 5.126);
+        assert_eq!(sc_out["return_path_coverage_pct"], 83.33);
+        assert_eq!(sc_out["min_poured_net_stitching_vias"], 4);
+
+        let ref_out = &parsed["kicad_fixtures"][0]["reference"];
+        assert_eq!(ref_out["reference_plane_voids"], 2);
+        assert_eq!(ref_out["min_zone_fill_ratio"], 0.8123);
+        assert_eq!(ref_out["close_parallel_run_mm"], 4.568);
+        assert_eq!(ref_out["return_path_coverage_pct"], 66.67);
+        assert_eq!(ref_out["min_poured_net_stitching_vias"], 3);
+
+        let fx_out = &parsed["kicad_fixtures"][0]["results"][0];
+        assert_eq!(fx_out["reference_plane_voids"], 0);
+        assert!(fx_out["min_zone_fill_ratio"].is_null());
+        assert_eq!(fx_out["close_parallel_run_mm"], 0.0);
+        assert!(fx_out["return_path_coverage_pct"].is_null());
+        assert!(fx_out["min_poured_net_stitching_vias"].is_null());
+
+        let html =
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs).unwrap();
+        assert!(html.contains("voids 1 · fill 50.0% · par 5.13mm · rp 83.3% · min_stitch 4"));
+        assert!(html.contains("voids 2 · fill 81.2% · par 4.57mm · rp 66.7% · min_stitch 3"));
     }
 }
