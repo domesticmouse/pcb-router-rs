@@ -174,6 +174,16 @@ pub(super) fn run_sparse_floor_pass(
             .saturating_add(extra)
             .max(drill_overlap_r);
 
+        let net_target = match emi_cfg.max_vias {
+            Some(cap) => {
+                let remaining_global = cap.saturating_sub(pass_state.newly_placed.len());
+                floor_cfg
+                    .min_vias
+                    .min(occupied_cross_vias.len().saturating_add(remaining_global))
+            }
+            None => floor_cfg.min_vias,
+        };
+
         let tiers = spacing_tiers(floor_cfg.min_spacing.0, drill_overlap_r);
         let mut reject_budget = 0..MAX_SPARSE_FLOOR_REJECTS;
 
@@ -219,9 +229,7 @@ pub(super) fn run_sparse_floor_pass(
                 if legal && let Some(via) = make_through_via(board, net_id, pt) {
                     pass_state.record_via(via, pt_mask, EmiPassKind::SparseFloor);
                     occupied_cross_vias.push(pt);
-                    if occupied_cross_vias.len() >= floor_cfg.min_vias
-                        || budget_exhausted(pass_state.newly_placed.len(), emi_cfg.max_vias)
-                    {
+                    if occupied_cross_vias.len() >= net_target {
                         break 'tiers;
                     }
 
