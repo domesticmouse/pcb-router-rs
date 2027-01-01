@@ -21,8 +21,9 @@ use crate::geom::{
     offset_shapes_outward_conservative, polygon_to_ccw_contour, push_pad_halo, rect_to_ccw_contour,
     thermal_spokes_for_pad, union_contours, union_shapes, validate_board_coordinates,
 };
-use crate::legality::{LEGAL_SAFETY_EPS_NM, NetClearanceLookup, StaticLegalityIndex};
+use crate::legality::{LEGAL_SAFETY_EPS_NM, StaticLegalityIndex};
 use crate::{DeadCopperIsland, PourError, PourResult, StarvedThermalPad, par_try_map};
+use pcb_core::legality::NetClearanceIndex;
 
 /// Fill all declared **Zone Outlines** (`board.zones`) against the board's substrate,
 /// pads, **Keepouts**, and existing routed `tracks` and `vias`.
@@ -125,7 +126,7 @@ pub(crate) fn fill_candidate_zones_for_layers(
         return Ok(Vec::new());
     }
 
-    let net_clearances = NetClearanceLookup::new(board);
+    let net_clearances = NetClearanceIndex::new(board);
 
     let ctx = LayerFillContext {
         board,
@@ -559,7 +560,7 @@ struct FilledLayerRecord {
 struct LayerFillContext<'a> {
     board: &'a Board,
     legal_substrate: &'a IntShapes<i64>,
-    net_clearances: &'a NetClearanceLookup,
+    net_clearances: &'a NetClearanceIndex,
     tracks: &'a [Track],
     vias: &'a [Via],
 }
@@ -1447,7 +1448,7 @@ mod tests {
     #[test]
     fn net_clearance_lookup_uses_per_net_and_default_clearances() {
         let (board, gnd, sig) = base_board();
-        let lookup = NetClearanceLookup::new(&board);
+        let lookup = NetClearanceIndex::new(&board);
         assert_eq!(lookup.clearance(None), Nm(200_000));
         assert_eq!(lookup.clearance(Some(gnd)), Nm(300_000));
         assert_eq!(lookup.clearance(Some(sig)), Nm(500_000));

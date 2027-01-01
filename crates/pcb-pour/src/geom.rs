@@ -8,16 +8,21 @@ mod polylabel;
 #[cfg(test)]
 mod tests;
 
-use std::f64::consts::PI;
-
 use i_overlay::core::overlay::{ContourDirection, IntOverlayOptions};
 use i_overlay::i_float::int::angle::Angle;
 use i_overlay::i_float::int::point::IntPoint;
 use i_overlay::i_shape::int::shape::{IntContour, IntShape, IntShapes};
 use i_overlay::mesh::int::arc::ArcOptions;
+use pcb_core::polygonize::normalize_polygon_winding;
 use pcb_core::{Board, FilledPolygon, Point, Polygon, Rect, Track, Via};
 
 use crate::PourError;
+
+pub(crate) use pcb_core::ceil_half_i64;
+pub use pcb_core::polygonize::{
+    CIRCUMSCRIBED_CIRCLE_SIDES as CIRCLE_SIDES, MAX_SAFE_COORD_NM, MIN_SAFE_COORD_NM,
+    circumscribed_radius,
+};
 
 pub(crate) use boolean::{IntBbox, union_all_shapes};
 pub use boolean::{
@@ -36,23 +41,6 @@ pub use offset::{
     offset_shapes_inward_conservative, offset_shapes_outward_conservative, thermal_spokes_for_pad,
 };
 pub use polylabel::max_margin_interior_point;
-
-/// Inclusive minimum safe coordinate for `i_overlay`'s `i64` engine (`-2^62 nm`).
-pub const MIN_SAFE_COORD_NM: i64 = -(1_i64 << 62);
-
-/// Inclusive maximum safe coordinate for `i_overlay`'s `i64` engine (`2^62 - 1 nm`).
-pub const MAX_SAFE_COORD_NM: i64 = (1_i64 << 62) - 1;
-
-/// Number of polygon sides used for circumscribed circular halos and capsule end-caps.
-///
-/// With 32 sides (`1 / cos(π/32) ≈ 1.00484`), chord midpoints stay strictly outside
-/// the exact Euclidean clearance circle with `< 0.5%` radial over-approximation.
-pub const CIRCLE_SIDES: usize = 32;
-
-/// Extra integer rounding safety margin (in nanometers) added to circumscribed radii
-/// so rounding each vertex to `i64` (`<= sqrt(2)/2 ≈ 0.71 nm` radial shift) never
-/// undercuts exact Euclidean clearance.
-const ROUNDING_MARGIN_NM: i64 = 16;
 
 /// Canonical `i_overlay` extraction options per ADR-0006 (`ogc: true`, `min_output_area: 1`,
 /// CCW outer boundaries, CW interior holes).
@@ -75,27 +63,6 @@ fn arc_options() -> ArcOptions {
         max_step: Angle::from_bits(0x0800_0000),
         rotation_precision: 16,
     }
-}
-
-/// Outward-conservative circumscribed vertex radius for an exact Euclidean radius `radius_nm`
-/// approximated by a regular `sides`-gon (`sides >= 4`).
-///
-/// Guarantees that every point on every chord of the rounded integer polygon lies at
-/// Euclidean distance `>= radius_nm` from the center.
-pub fn circumscribed_radius(radius_nm: i64, sides: usize) -> i64 {
-    if radius_nm <= 0 {
-        return 0;
-    }
-    let half_step = PI / (sides.max(4) as f64);
-    let r_circ = (radius_nm as f64 / half_step.cos()).ceil() as i64;
-    r_circ.saturating_add(ROUNDING_MARGIN_NM)
-}
-
-/// Safe `ceil(v / 2)` for non-negative nanometer dimensions (`0` for `v <= 0`), without
-/// overflowing `i64::MAX`.
-#[inline]
-pub(crate) const fn ceil_half_i64(v: i64) -> i64 {
-    if v <= 0 { 0 } else { v / 2 + (v % 2) }
 }
 
 /// Conservative outer copper radius in nm for a via emitted on `net_id`.
@@ -135,22 +102,9 @@ pub fn rect_to_ccw_contour(r: Rect) -> Option<IntContour<i64>> {
 }
 
 /// Convert a [`Polygon`] to a CCW `IntContour<i64>`, normalizing winding and skipping
-/// degenerate (`< 3` vertices or zero area) polygons.
+/// degenerate (`< 3` vertices or zero area) or out-of-range polygons.
 pub fn polygon_to_ccw_contour(poly: &Polygon) -> Option<IntContour<i64>> {
-    match poly.twice_signed_area_i128().cmp(&0) {
-        std::cmp::Ordering::Equal => None,
-        std::cmp::Ordering::Greater => {
-            Some(poly.vertices.iter().copied().map(to_int_point).collect())
-        }
-        std::cmp::Ordering::Less => Some(
-            poly.vertices
-                .iter()
-                .rev()
-                .copied()
-                .map(to_int_point)
-                .collect(),
-        ),
-    }
+    normalize_polygon_winding(poly, true).map(|pts| pts.into_iter().map(to_int_point).collect())
 }
 
 /// Convert an `IntShape<i64>` (index 0 = CCW outer, indices `1..` = CW holes) to a

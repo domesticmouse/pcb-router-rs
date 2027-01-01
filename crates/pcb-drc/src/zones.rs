@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{ContourDirection, IntOverlayOptions, Overlay, ShapeType};
@@ -19,6 +19,10 @@ use pcb_core::distance::{
     pad_to_indexed_filled_polygon_closest_within_nm, pad_to_indexed_polygon_closest_within_nm,
     point_to_indexed_filled_polygon_closest_within_nm,
     segment_to_indexed_filled_polygon_closest_within_nm,
+};
+use pcb_core::polygonize::{
+    PolygonizeMode, normalize_polygon_winding, polygonize_analytic_pad, polygonize_capsule,
+    polygonize_circle,
 };
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
 use pcb_core::{
@@ -605,9 +609,6 @@ pub(crate) fn check_filled_zones(
     }
 }
 
-/// Fixed 16-segment curve approximation matching KiCad 10's `ARC_LOW_DEF` (`22.5°` per step).
-const SLIVER_ARC_SEGMENTS: usize = 16;
-
 /// KiCad 10 `kicad_advanced` default `DRCSliverAngleTolerance` (`20.0°`).
 const SLIVER_ANGLE_TOLERANCE_DEG: f64 = 20.0;
 
@@ -617,244 +618,37 @@ const SLIVER_WIDTH_TOLERANCE_NM: f64 = 80_000.0;
 /// KiCad 10 `kicad_advanced` default `DRCSliverMinimumLength` (`0.0008 mm` = `800 nm`).
 const SLIVER_MIN_LENGTH_NM: i64 = 800;
 
-/// Safe inclusive coordinate bounds for `i_overlay`'s `i64` engine (`±2^62 nm`).
-const SLIVER_MIN_SAFE_COORD_NM: i64 = -(1_i64 << 62);
-const SLIVER_MAX_SAFE_COORD_NM: i64 = (1_i64 << 62) - 1;
+#[inline]
+fn points_to_int_contour(pts: Vec<Point>) -> IntContour<i64> {
+    pts.into_iter()
+        .map(|p| IntPoint::new(p.x.0, p.y.0))
+        .collect()
+}
 
 #[inline]
-fn contour_in_safe_range(contour: &[IntPoint<i64>]) -> bool {
-    contour.iter().all(|p| {
-        (SLIVER_MIN_SAFE_COORD_NM..=SLIVER_MAX_SAFE_COORD_NM).contains(&p.x)
-            && (SLIVER_MIN_SAFE_COORD_NM..=SLIVER_MAX_SAFE_COORD_NM).contains(&p.y)
-    })
-}
-
-fn push_dedup_point(pts: &mut Vec<IntPoint<i64>>, pt: IntPoint<i64>) {
-    if pts.last().copied() != Some(pt) {
-        pts.push(pt);
-    }
-}
-
-fn finalize_contour(mut pts: Vec<IntPoint<i64>>) -> Option<IntContour<i64>> {
-    if let Some(&first) = pts.first() {
-        while pts.last() == Some(&first) {
-            pts.pop();
-        }
-    }
-    if pts.len() < 3 || !contour_in_safe_range(&pts) {
-        return None;
-    }
-    Some(pts)
-}
-
 fn sliver_circle(center: Point, radius_nm: f64) -> Option<IntContour<i64>> {
-    if !radius_nm.is_finite() || radius_nm <= 0.0 {
-        return None;
-    }
-    let step = TAU / (SLIVER_ARC_SEGMENTS as f64);
-    let mut pts = Vec::with_capacity(SLIVER_ARC_SEGMENTS);
-    for k in 0..SLIVER_ARC_SEGMENTS {
-        let angle = (k as f64) * step;
-        let x = center
-            .x
-            .0
-            .saturating_add((radius_nm * angle.cos()).round() as i64);
-        let y = center
-            .y
-            .0
-            .saturating_add((radius_nm * angle.sin()).round() as i64);
-        push_dedup_point(&mut pts, IntPoint::new(x, y));
-    }
-    finalize_contour(pts)
+    polygonize_circle(center, radius_nm, PolygonizeMode::DRC_SLIVER).map(points_to_int_contour)
 }
 
+#[inline]
 fn sliver_capsule(a: Point, b: Point, radius_nm: f64) -> Option<IntContour<i64>> {
-    if !radius_nm.is_finite() || radius_nm <= 0.0 {
-        return None;
-    }
-    let dx = (b.x.0 - a.x.0) as f64;
-    let dy = (b.y.0 - a.y.0) as f64;
-    let len = dx.hypot(dy);
-    if len == 0.0 {
-        return sliver_circle(a, radius_nm);
-    }
-    let ux = dx / len;
-    let uy = dy / len;
-    let nx = -uy;
-    let ny = ux;
-
-    let half_n = SLIVER_ARC_SEGMENTS / 2;
-    let step = PI / (half_n as f64);
-    let mut pts = Vec::with_capacity(SLIVER_ARC_SEGMENTS + 2);
-
-    // Semicircle caps around `b` (-pi/2..=+pi/2) and `a` (+pi/2..=+3*pi/2), inclusive of exact
-    // tangent points.
-    for (center, base_angle) in [(b, -FRAC_PI_2), (a, FRAC_PI_2)] {
-        for k in 0..=half_n {
-            let alpha = base_angle + (k as f64) * step;
-            let ca = alpha.cos();
-            let sa = alpha.sin();
-            let ox = radius_nm * (ca * ux + sa * nx);
-            let oy = radius_nm * (ca * uy + sa * ny);
-            push_dedup_point(
-                &mut pts,
-                IntPoint::new(
-                    center.x.0.saturating_add(ox.round() as i64),
-                    center.y.0.saturating_add(oy.round() as i64),
-                ),
-            );
-        }
-    }
-    finalize_contour(pts)
+    polygonize_capsule(a, b, radius_nm, PolygonizeMode::DRC_SLIVER).map(points_to_int_contour)
 }
 
-fn sliver_round_rect(
-    center: Point,
-    rotation_rad: f64,
-    width: i64,
-    height: i64,
-    corner_radius: i64,
-) -> Option<IntContour<i64>> {
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    let cos_r = rotation_rad.cos();
-    let sin_r = rotation_rad.sin();
-    let to_world = |lx: f64, ly: f64| -> IntPoint<i64> {
-        let wx = lx * cos_r - ly * sin_r;
-        let wy = lx * sin_r + ly * cos_r;
-        IntPoint::new(
-            center.x.0.saturating_add(wx.round() as i64),
-            center.y.0.saturating_add(wy.round() as i64),
-        )
-    };
-
-    let hw = (width as f64) * 0.5;
-    let hh = (height as f64) * 0.5;
-    let rc = (corner_radius as f64).clamp(0.0, hw.min(hh));
-
-    if rc <= 0.0 {
-        return finalize_contour(vec![
-            to_world(hw, -hh),
-            to_world(hw, hh),
-            to_world(-hw, hh),
-            to_world(-hw, -hh),
-        ]);
-    }
-
-    let core_hx = (hw - rc).max(0.0);
-    let core_hy = (hh - rc).max(0.0);
-    let quarter_n = SLIVER_ARC_SEGMENTS / 4;
-    let step = FRAC_PI_2 / (quarter_n as f64);
-    let corners = [
-        (core_hx, core_hy, 0.0),
-        (-core_hx, core_hy, FRAC_PI_2),
-        (-core_hx, -core_hy, PI),
-        (core_hx, -core_hy, 1.5 * PI),
-    ];
-
-    let mut pts = Vec::with_capacity(SLIVER_ARC_SEGMENTS + 4);
-    for (cx, cy, base_angle) in corners {
-        for k in 0..=quarter_n {
-            let alpha = base_angle + (k as f64) * step;
-            let lx = cx + rc * alpha.cos();
-            let ly = cy + rc * alpha.sin();
-            push_dedup_point(&mut pts, to_world(lx, ly));
-        }
-    }
-    finalize_contour(pts)
-}
-
-fn sliver_oval(
-    center: Point,
-    rotation_rad: f64,
-    width: i64,
-    height: i64,
-) -> Option<IntContour<i64>> {
-    let cos_r = rotation_rad.cos();
-    let sin_r = rotation_rad.sin();
-    let (half_span_x, half_span_y, minor) = match width.cmp(&height) {
-        std::cmp::Ordering::Equal => return sliver_circle(center, (width as f64) * 0.5),
-        std::cmp::Ordering::Greater => (((width - height) as f64) * 0.5, 0.0, height),
-        std::cmp::Ordering::Less => (0.0, ((height - width) as f64) * 0.5, width),
-    };
-    let rx = half_span_x * cos_r - half_span_y * sin_r;
-    let ry = half_span_x * sin_r + half_span_y * cos_r;
-    let a = Point::nm(
-        center.x.0.saturating_sub(rx.round() as i64),
-        center.y.0.saturating_sub(ry.round() as i64),
-    );
-    let b = Point::nm(
-        center.x.0.saturating_add(rx.round() as i64),
-        center.y.0.saturating_add(ry.round() as i64),
-    );
-    sliver_capsule(a, b, (minor as f64) * 0.5)
-}
-
+#[inline]
 fn polygon_to_sliver_contour(poly: &pcb_core::Polygon, want_ccw: bool) -> Option<IntContour<i64>> {
-    let is_ccw = match poly.twice_signed_area_i128().cmp(&0) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => return None,
-    };
-    let pts: IntContour<i64> = if is_ccw == want_ccw {
-        poly.vertices
-            .iter()
-            .map(|p| IntPoint::new(p.x.0, p.y.0))
-            .collect()
-    } else {
-        poly.vertices
-            .iter()
-            .rev()
-            .map(|p| IntPoint::new(p.x.0, p.y.0))
-            .collect()
-    };
-    if pts.len() < 3 || !contour_in_safe_range(&pts) {
-        return None;
-    }
-    Some(pts)
+    normalize_polygon_winding(poly, want_ccw).map(points_to_int_contour)
 }
 
 fn push_pad_sliver_contours(pad: &Pad, out: &mut Vec<IntContour<i64>>) {
-    let center = pad.copper_center();
-    match &pad.shape {
-        PadShape::Circle { diameter } => {
-            if let Some(c) = sliver_circle(center, diameter.half_f64()) {
+    if let Some(pts) = polygonize_analytic_pad(pad, 0, PolygonizeMode::DRC_SLIVER) {
+        out.push(points_to_int_contour(pts));
+    } else if matches!(pad.shape, PadShape::Polygons(_))
+        && let Some(world_polys) = pad.world_polygons()
+    {
+        for poly in &world_polys {
+            if let Some(c) = polygon_to_sliver_contour(poly, true) {
                 out.push(c);
-            }
-        }
-        PadShape::Rect { width, height } => {
-            if let Some(c) = sliver_round_rect(center, pad.rotation_rad(), width.0, height.0, 0) {
-                out.push(c);
-            }
-        }
-        PadShape::RoundRect {
-            width,
-            height,
-            corner_radius,
-        } => {
-            if let Some(c) = sliver_round_rect(
-                center,
-                pad.rotation_rad(),
-                width.0,
-                height.0,
-                corner_radius.0,
-            ) {
-                out.push(c);
-            }
-        }
-        PadShape::Oval { width, height } => {
-            if let Some(c) = sliver_oval(center, pad.rotation_rad(), width.0, height.0) {
-                out.push(c);
-            }
-        }
-        PadShape::Polygons(_) => {
-            if let Some(world_polys) = pad.world_polygons() {
-                for poly in &world_polys {
-                    if let Some(c) = polygon_to_sliver_contour(poly, true) {
-                        out.push(c);
-                    }
-                }
             }
         }
     }
@@ -3518,37 +3312,25 @@ mod tests {
             Point::nm(700, 1_600)
         );
 
-        // Safe coordinate bounds.
-        assert_eq!(SLIVER_MIN_SAFE_COORD_NM, -(1_i64 << 62));
-        assert_eq!(SLIVER_MAX_SAFE_COORD_NM, (1_i64 << 62) - 1);
+        // Safe coordinate bounds & sliver contour adapters.
+        use pcb_core::polygonize::{
+            MAX_SAFE_COORD_NM, MIN_SAFE_COORD_NM, SLIVER_ARC_SEGMENTS, contour_in_safe_range,
+            polygonize_oval, polygonize_round_rect,
+        };
+        assert_eq!(MIN_SAFE_COORD_NM, -(1_i64 << 62));
+        assert_eq!(MAX_SAFE_COORD_NM, (1_i64 << 62) - 1);
         assert!(contour_in_safe_range(&[
-            IntPoint::new(SLIVER_MIN_SAFE_COORD_NM, SLIVER_MAX_SAFE_COORD_NM),
-            IntPoint::new(SLIVER_MAX_SAFE_COORD_NM, SLIVER_MIN_SAFE_COORD_NM),
+            Point::nm(MIN_SAFE_COORD_NM, MAX_SAFE_COORD_NM),
+            Point::nm(MAX_SAFE_COORD_NM, MIN_SAFE_COORD_NM),
         ]));
-        assert!(!contour_in_safe_range(&[IntPoint::new(
-            SLIVER_MIN_SAFE_COORD_NM - 1,
+        assert!(!contour_in_safe_range(&[Point::nm(
+            MIN_SAFE_COORD_NM - 1,
             0
         )]));
-        assert!(!contour_in_safe_range(&[IntPoint::new(
+        assert!(!contour_in_safe_range(&[Point::nm(
             0,
-            SLIVER_MAX_SAFE_COORD_NM + 1
+            MAX_SAFE_COORD_NM + 1
         )]));
-
-        // finalize_contour: strips duplicate closing point, rejects <3 or out-of-range.
-        let p0 = IntPoint::new(0, 0);
-        let p1 = IntPoint::new(100, 0);
-        let p2 = IntPoint::new(0, 100);
-        assert_eq!(
-            finalize_contour(vec![p0, p1, p2, p0]),
-            Some(vec![p0, p1, p2])
-        );
-        assert_eq!(finalize_contour(vec![p0, p1, p0]), None);
-        assert_eq!(finalize_contour(vec![p0]), None);
-        assert_eq!(finalize_contour(vec![]), None);
-        assert_eq!(
-            finalize_contour(vec![p0, p1, IntPoint::new(SLIVER_MAX_SAFE_COORD_NM + 1, 0)]),
-            None
-        );
 
         // sliver_circle.
         assert_eq!(sliver_circle(Point::ORIGIN, f64::NAN), None);
@@ -3598,11 +3380,27 @@ mod tests {
         // k=4 at a (alpha=pi): offset = r * (-u) = (-600, -800) -> (-600, -800)
         assert_eq!(cap[13], IntPoint::new(-600, -800));
 
-        // sliver_round_rect: invalid dims, sharp rotated rect, rounded rotated rect.
-        assert_eq!(sliver_round_rect(Point::ORIGIN, 0.0, 0, 100, 0), None);
-        assert_eq!(sliver_round_rect(Point::ORIGIN, 0.0, 100, 0, 0), None);
-        let rect_rot = sliver_round_rect(Point::nm(1000, 2000), FRAC_PI_6, 2000, 1000, 0)
-            .expect("sharp rotated rect");
+        // polygonize_round_rect (DRC_SLIVER): invalid dims, sharp rotated rect, rounded rotated rect.
+        assert_eq!(
+            polygonize_round_rect(Point::ORIGIN, 0.0, 0, 100, 0, 0, PolygonizeMode::DRC_SLIVER),
+            None
+        );
+        assert_eq!(
+            polygonize_round_rect(Point::ORIGIN, 0.0, 100, 0, 0, 0, PolygonizeMode::DRC_SLIVER),
+            None
+        );
+        let rect_rot = points_to_int_contour(
+            polygonize_round_rect(
+                Point::nm(1000, 2000),
+                FRAC_PI_6,
+                2000,
+                1000,
+                0,
+                0,
+                PolygonizeMode::DRC_SLIVER,
+            )
+            .expect("sharp rotated rect"),
+        );
         assert_eq!(rect_rot.len(), 4);
         let (sin30, cos30) = FRAC_PI_6.sin_cos();
         let expect_pt = |lx: f64, ly: f64| {
@@ -3616,8 +3414,18 @@ mod tests {
         assert_eq!(rect_rot[2], expect_pt(-1000.0, 500.0));
         assert_eq!(rect_rot[3], expect_pt(-1000.0, -500.0));
 
-        let rr_rot = sliver_round_rect(Point::nm(1000, 2000), FRAC_PI_6, 2000, 1000, 200)
-            .expect("rounded rotated rect");
+        let rr_rot = points_to_int_contour(
+            polygonize_round_rect(
+                Point::nm(1000, 2000),
+                FRAC_PI_6,
+                2000,
+                1000,
+                200,
+                0,
+                PolygonizeMode::DRC_SLIVER,
+            )
+            .expect("rounded rotated rect"),
+        );
         assert_eq!(rr_rot.len(), SLIVER_ARC_SEGMENTS + 4);
         // First corner (core_hx=800, core_hy=300, base=0): k=0 -> (1000, 300), k=4 -> (800, 500)
         assert_eq!(rr_rot[0], expect_pt(1000.0, 300.0));
@@ -3632,22 +3440,54 @@ mod tests {
         assert_eq!(rr_rot[15], expect_pt(800.0, -500.0));
         assert_eq!(rr_rot[19], expect_pt(1000.0, -300.0));
 
-        // sliver_oval: invalid dims, circle equal case, wide rotated oval, tall rotated oval.
-        assert_eq!(sliver_oval(Point::ORIGIN, 0.0, 0, 100), None);
-        assert_eq!(sliver_oval(Point::ORIGIN, 0.0, 100, 0), None);
+        // polygonize_oval (DRC_SLIVER): invalid dims, circle equal case, wide rotated oval, tall rotated oval.
         assert_eq!(
-            sliver_oval(Point::nm(1000, 2000), FRAC_PI_6, 1000, 1000),
+            polygonize_oval(Point::ORIGIN, 0.0, 0, 100, 0, PolygonizeMode::DRC_SLIVER),
+            None
+        );
+        assert_eq!(
+            polygonize_oval(Point::ORIGIN, 0.0, 100, 0, 0, PolygonizeMode::DRC_SLIVER),
+            None
+        );
+        assert_eq!(
+            polygonize_oval(
+                Point::nm(1000, 2000),
+                FRAC_PI_6,
+                1000,
+                1000,
+                0,
+                PolygonizeMode::DRC_SLIVER
+            )
+            .map(points_to_int_contour),
             Some(circ)
         );
-        let wide_oval =
-            sliver_oval(Point::nm(1000, 2000), FRAC_PI_6, 3000, 1000).expect("wide oval");
+        let wide_oval = points_to_int_contour(
+            polygonize_oval(
+                Point::nm(1000, 2000),
+                FRAC_PI_6,
+                3000,
+                1000,
+                0,
+                PolygonizeMode::DRC_SLIVER,
+            )
+            .expect("wide oval"),
+        );
         assert_eq!(wide_oval.len(), SLIVER_ARC_SEGMENTS + 2);
         // Rightmost local tip is at (+1500, 0) rotated by 30 deg:
         assert_eq!(wide_oval[4], expect_pt(1500.0, 0.0));
         assert_eq!(wide_oval[13], expect_pt(-1500.0, 0.0));
 
-        let tall_oval =
-            sliver_oval(Point::nm(1000, 2000), FRAC_PI_6, 1000, 3000).expect("tall oval");
+        let tall_oval = points_to_int_contour(
+            polygonize_oval(
+                Point::nm(1000, 2000),
+                FRAC_PI_6,
+                1000,
+                3000,
+                0,
+                PolygonizeMode::DRC_SLIVER,
+            )
+            .expect("tall oval"),
+        );
         assert_eq!(tall_oval.len(), SLIVER_ARC_SEGMENTS + 2);
         // Topmost local tip is at (0, +1500) rotated by 30 deg:
         assert_eq!(tall_oval[4], expect_pt(0.0, 1500.0));
@@ -3690,7 +3530,7 @@ mod tests {
         );
         let oob_tri = pcb_core::Polygon::new(vec![
             Point::nm(0, 0),
-            Point::nm(SLIVER_MAX_SAFE_COORD_NM + 1, 0),
+            Point::nm(MAX_SAFE_COORD_NM + 1, 0),
             Point::nm(0, 1000),
         ]);
         assert_eq!(polygon_to_sliver_contour(&oob_tri, true), None);

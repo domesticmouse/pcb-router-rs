@@ -290,6 +290,83 @@ fn circumscribed_circle_and_halos_exact_geometry() {
 }
 
 #[test]
+fn halo_generators_harden_overflow_extreme_and_non_positive_inputs() {
+    use super::MAX_SAFE_COORD_NM;
+    use super::MIN_SAFE_COORD_NM;
+
+    // Non-positive radii return empty contours instead of degenerate collapsed rings.
+    assert!(circumscribed_circle(Point::ORIGIN, 0).is_empty());
+    assert!(circumscribed_circle(Point::ORIGIN, -100).is_empty());
+    assert!(circumscribed_capsule(Point::ORIGIN, Point::nm(1000, 0), 0).is_empty());
+    assert!(circumscribed_capsule(Point::ORIGIN, Point::nm(1000, 0), -50).is_empty());
+
+    // Extreme i64::MAX / ±2^62 boundary coordinates and clearances saturate cleanly without panic
+    // and return empty contours when vertices leave ±2^62 nm.
+    assert!(circumscribed_circle(Point::nm(MAX_SAFE_COORD_NM, 0), 1_000).is_empty());
+    assert!(circumscribed_circle(Point::nm(MIN_SAFE_COORD_NM, 0), 1_000).is_empty());
+    assert!(circumscribed_circle(Point::ORIGIN, i64::MAX).is_empty());
+    assert!(
+        circumscribed_capsule(
+            Point::nm(MIN_SAFE_COORD_NM, 0),
+            Point::nm(MAX_SAFE_COORD_NM, 0),
+            1_000
+        )
+        .is_empty()
+    );
+
+    let max_pad = make_pad(
+        Point::ORIGIN,
+        PadShape::Circle {
+            diameter: Nm(i64::MAX),
+        },
+        0,
+    );
+    assert!(circumscribed_pad_halo(&max_pad, i64::MAX).is_empty());
+
+    let max_oval_pad = make_pad(
+        Point::ORIGIN,
+        PadShape::Oval {
+            width: Nm(i64::MAX),
+            height: Nm(i64::MAX - 10),
+        },
+        45_000,
+    );
+    assert!(circumscribed_pad_halo(&max_oval_pad, i64::MAX).is_empty());
+    assert!(
+        circumscribed_pad_drill_halo(
+            &max_pad,
+            pcb_core::DrillShape::Circle(Nm(i64::MAX)),
+            i64::MAX
+        )
+        .is_empty()
+    );
+
+    let max_track = Track {
+        net: NetId(1),
+        layer: LayerId(0),
+        start: Point::nm(MAX_SAFE_COORD_NM, 0),
+        end: Point::nm(MAX_SAFE_COORD_NM, 10_000),
+        width: Nm(i64::MAX),
+    };
+    assert!(circumscribed_track_halo(&max_track, i64::MAX).is_empty());
+
+    let max_via = Via {
+        net: NetId(1),
+        position: Point::nm(MIN_SAFE_COORD_NM, 0),
+        diameter: Nm(i64::MAX),
+        drill: Nm(i64::MAX),
+        start_layer: LayerId(0),
+        end_layer: LayerId(1),
+        protection: None,
+        kind: pcb_core::ViaKind::Standard,
+        flashed_layers: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    };
+    assert!(circumscribed_via_halo(&max_via, i64::MAX).is_empty());
+}
+
+#[test]
 fn morphological_opening_preserves_wide_region() {
     let wide = vec![square_shape(0, 0, 1_000_000, 1_000_000)];
     let opened = morphological_opening(&wide, Nm(600_000)).unwrap();

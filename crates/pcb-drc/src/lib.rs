@@ -24,12 +24,16 @@ use crate::spatial::{IndexedZonePoly, NetIndex};
 
 /// Tolerance (in nanometers) below which a floating-point clearance shortfall is
 /// treated as exact touch / passing rather than a rounding artifact.
-pub(crate) const CLEARANCE_EPS_NM: f64 = 1.0;
+pub(crate) const CLEARANCE_EPS_NM: f64 = -pcb_core::legality::DRC_TOLERANCE_NM;
 
 /// Returns `true` when `actual_nm` falls below `required_nm` by more than [`CLEARANCE_EPS_NM`].
 #[inline]
 pub(crate) fn is_clearance_violation(actual_nm: f64, required_nm: f64) -> bool {
-    actual_nm + CLEARANCE_EPS_NM < required_nm
+    pcb_core::legality::violates_clearance(
+        actual_nm,
+        required_nm,
+        pcb_core::legality::DRC_TOLERANCE_NM,
+    )
 }
 
 /// 10 nm eroded-interior penetration threshold for filled copper zone keepout checks (ADR-0002).
