@@ -25,8 +25,8 @@ use crate::congestion::{
 };
 use crate::escape::{PadEscapeSet, compute_pad_escapes};
 use crate::post_opt::{
-    NetRouteBundle, PostOptConfig, PostOptContext, canonicalize_solution_with_verbatim,
-    optimize_net,
+    NetRouteBundle, PostOptConfig, PostOptContext, TRACE_SPREAD_GLOBAL_PASSES,
+    canonicalize_solution_with_verbatim, optimize_net_cleanup_and_vias, optimize_net_spread_pass,
 };
 use crate::spatial::{DynTrackId, DynViaId, DynamicSpatialIndex};
 
@@ -756,11 +756,46 @@ impl ShapeEngine<'_> {
             )?;
         }
 
-        let mut order: Vec<usize> = (0..net_states.len()).collect();
-        order.sort_unstable_by_key(|&ni| net_states[ni].net);
+        // Strictly skip untouched verbatim `seeded_geometry` and nets with residual conflicts.
+        let mut eligible_order: Vec<usize> = (0..net_states.len())
+            .filter(|&ni| {
+                net_states[ni].seeded_geometry.is_none()
+                    && !final_conflicts
+                        .conflicting_nets
+                        .contains(&net_states[ni].net)
+            })
+            .collect();
+        eligible_order.sort_unstable_by_key(|&ni| net_states[ni].net);
 
+        // Phase A: Stage 1 (local cleanup) + Stage 2 (via minimization + re-cleanup) across all
+        // eligible nets in ascending `NetId` order.
+        for &ni in &eligible_order {
+            check_cancelled(observer)?;
+            let _ = self.run_post_opt_net_step(&mut net_states[ni], observer, false)?;
+        }
+
+        // Phase B: `TRACE_SPREAD_GLOBAL_PASSES` (2) global passes of Stage 3 trace spreading
+        // across all eligible nets in ascending `NetId` order.
+        if self.config.enable_trace_spreading {
+            for _pass in 0..TRACE_SPREAD_GLOBAL_PASSES {
+                for &ni in &eligible_order {
+                    check_cancelled(observer)?;
+                    let _ = self.run_post_opt_net_step(&mut net_states[ni], observer, true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_post_opt_net_step(
+        &mut self,
+        ns: &mut NetRouteState,
+        observer: &mut Option<&mut (dyn RouteObserver + '_)>,
+        spread_only: bool,
+    ) -> Result<crate::post_opt::PostOptStats, RouteError> {
         let opt_cfg = PostOptConfig {
             enable_via_minimization: self.config.enable_via_minimization,
+            #[cfg(test)]
             enable_trace_spreading: self.config.enable_trace_spreading,
             via_cost_nm: self.config.via_cost.0.max(0) as u64,
             bend_cost_nm: self.config.bend_cost.0.max(0) as u64,
@@ -771,69 +806,63 @@ impl ShapeEngine<'_> {
             routable_layers: &self.routable_layers,
             power_layer_mask: &self.power_layer_mask,
         };
+        let net_trunks: Vec<(u8, &[IndexedFilledPolygon<'_>])> = self
+            .plane_trunks
+            .iter()
+            .zip(self.trunk_accels.iter())
+            .filter(|(pt, _)| pt.trunk.net == ns.net)
+            .map(|(_, accel)| (accel.layer_idx, accel.polys.as_slice()))
+            .collect();
 
-        for ni in order {
-            check_cancelled(observer)?;
-            let ns = &mut net_states[ni];
-            // Strictly skip untouched verbatim `seeded_geometry` and nets with residual conflicts.
-            if ns.seeded_geometry.is_some() || final_conflicts.conflicting_nets.contains(&ns.net) {
-                continue;
-            }
+        let before = if wants_events(observer) {
+            Some((ns.tracks.clone(), ns.vias.clone()))
+        } else {
+            None
+        };
 
-            let net_trunks: Vec<(u8, &[IndexedFilledPolygon<'_>])> = self
-                .plane_trunks
-                .iter()
-                .zip(self.trunk_accels.iter())
-                .filter(|(pt, _)| pt.trunk.net == ns.net)
-                .map(|(_, accel)| (accel.layer_idx, accel.polys.as_slice()))
-                .collect();
+        let mut ctx = PostOptContext {
+            static_idx: &self.static_idx,
+            pour_penalties: &self.pour_penalties,
+            rails: &self.rails,
+            dyn_idx: &mut self.dyn_idx,
+            scratch: &mut self.scratch,
+            cfg: &opt_cfg,
+            counters: &mut self.counters,
+            dyn_candidates: &mut self.dyn_candidates,
+            dyn_dist_calls: &mut self.dyn_dist_calls,
+            observer: observer.as_deref(),
+        };
+        let mut bundle = NetRouteBundle {
+            net: ns.net,
+            tracks: &mut ns.tracks,
+            track_ids: &mut ns.track_ids,
+            vias: &mut ns.vias,
+            via_ids: &mut ns.via_ids,
+            trunks: &net_trunks,
+        };
+        let stats = if spread_only {
+            optimize_net_spread_pass(&mut ctx, &mut bundle)?
+        } else {
+            optimize_net_cleanup_and_vias(&mut ctx, &mut bundle)?
+        };
 
-            let before = if wants_events(observer) {
-                Some((ns.tracks.clone(), ns.vias.clone()))
+        if let Some((before_tracks, before_vias)) = before
+            && (ns.tracks != before_tracks || ns.vias != before_vias)
+        {
+            if ns.tracks.is_empty() && ns.vias.is_empty() {
+                emit_event(observer, RouteEvent::NetRippedUp { net: ns.net })?;
             } else {
-                None
-            };
-
-            let mut ctx = PostOptContext {
-                static_idx: &self.static_idx,
-                pour_penalties: &self.pour_penalties,
-                rails: &self.rails,
-                dyn_idx: &mut self.dyn_idx,
-                scratch: &mut self.scratch,
-                cfg: &opt_cfg,
-                counters: &mut self.counters,
-                dyn_candidates: &mut self.dyn_candidates,
-                dyn_dist_calls: &mut self.dyn_dist_calls,
-                observer: observer.as_deref(),
-            };
-            let mut bundle = NetRouteBundle {
-                net: ns.net,
-                tracks: &mut ns.tracks,
-                track_ids: &mut ns.track_ids,
-                vias: &mut ns.vias,
-                via_ids: &mut ns.via_ids,
-                trunks: &net_trunks,
-            };
-            let _ = optimize_net(&mut ctx, &mut bundle)?;
-
-            if let Some((before_tracks, before_vias)) = before
-                && (ns.tracks != before_tracks || ns.vias != before_vias)
-            {
-                if ns.tracks.is_empty() && ns.vias.is_empty() {
-                    emit_event(observer, RouteEvent::NetRippedUp { net: ns.net })?;
-                } else {
-                    emit_event(
-                        observer,
-                        RouteEvent::NetRouted {
-                            net: ns.net,
-                            tracks: ns.tracks.clone(),
-                            vias: ns.vias.clone(),
-                        },
-                    )?;
-                }
+                emit_event(
+                    observer,
+                    RouteEvent::NetRouted {
+                        net: ns.net,
+                        tracks: ns.tracks.clone(),
+                        vias: ns.vias.clone(),
+                    },
+                )?;
             }
         }
-        Ok(())
+        Ok(stats)
     }
 
     pub(super) fn warm_start_net(

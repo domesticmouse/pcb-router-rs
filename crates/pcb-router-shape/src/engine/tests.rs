@@ -4249,4 +4249,237 @@ mod slice6_engine_tests {
         assert_eq!(net_states[1].tracks, vec![tr_best]);
         assert_eq!(net_states[1].unrouted_connections, 0);
     }
+
+    #[test]
+    fn two_phase_global_post_opt_cleans_all_nets_before_spreading_and_emits_events() {
+        // Two nets: N1 (lower NetId) has a Z-bend at y=5.0mm boxed below by OBS1 at y=4.1mm
+        // (min legal y=4.9mm) and initially blocked above by N2's redundant detour at y=5.4mm.
+        // N2 (higher NetId) has a redundant detour down to y=5.4mm that Phase A Stage 1
+        // shortcuts straight to y=9.0mm. In single-phase per-net post-opt, N1 would run Stage 3
+        // while N2 is still at y=5.4mm and fail to spread; in two-phase global post-opt, Phase A
+        // cleans up N2 first, freeing the corridor so Phase B spreads N1 upward > 5.1mm.
+        let mut b = Board::builder("two_phase_post_opt", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+            .rules(DesignRules {
+                trace_width: Nm::from_um(200),
+                clearance: Nm::from_um(200),
+                via_diameter: Nm::from_um(600),
+                via_drill: Nm::from_um(300),
+                edge_clearance: Nm::from_um(500),
+                ..Default::default()
+            });
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        b.add_smd_circle_pad(
+            "P1A",
+            Point::mm(4.0, 2.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P1B",
+            Point::mm(16.0, 10.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n1),
+        );
+        b.add_smd_circle_pad(
+            "P2A",
+            Point::mm(5.0, 9.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n2),
+        );
+        b.add_smd_circle_pad(
+            "P2B",
+            Point::mm(15.0, 9.0),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n2),
+        );
+        // Obstacles keeping N1's Z-bend from shortcutting in Stage 1 and bounding bottom at y=4.9mm.
+        b.add_smd_circle_pad(
+            "OBS1",
+            Point::mm(10.0, 4.1),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            None,
+        );
+        b.add_smd_circle_pad(
+            "OBS2",
+            Point::mm(6.0, 7.8),
+            Nm::from_mm(1.4),
+            LayerId::TOP,
+            None,
+        );
+        b.add_smd_circle_pad(
+            "OBS3",
+            Point::mm(14.0, 2.5),
+            Nm::from_mm(1.6),
+            LayerId::TOP,
+            None,
+        );
+        let board = b.build();
+
+        let cfg = ShapeConfig {
+            enable_via_minimization: false,
+            enable_trace_spreading: true,
+            ..Default::default()
+        };
+        let seed = RouteSeed::default();
+        let mut engine = ShapeEngine::new(&board, &cfg, &seed).unwrap();
+        let w = board.effective_trace_width(n1);
+
+        let n1_tracks = vec![
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(4.0, 2.0),
+                end: Point::mm(4.0, 5.0),
+                width: w,
+            },
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(4.0, 5.0),
+                end: Point::mm(16.0, 5.0),
+                width: w,
+            },
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(16.0, 5.0),
+                end: Point::mm(16.0, 10.0),
+                width: w,
+            },
+        ];
+        // N2 detours right above N1 at y = 5.4mm (exact 200um clearance to N1 at y=5.0mm).
+        let n2_tracks = vec![
+            Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(5.0, 9.0),
+                end: Point::mm(8.0, 5.4),
+                width: w,
+            },
+            Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(8.0, 5.4),
+                end: Point::mm(12.0, 5.4),
+                width: w,
+            },
+            Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(12.0, 5.4),
+                end: Point::mm(15.0, 9.0),
+                width: w,
+            },
+        ];
+        let n1_tids: Vec<_> = n1_tracks
+            .iter()
+            .map(|t| engine.dyn_idx.insert_track(t.segment(), t.width, 0, n1))
+            .collect();
+        let n2_tids: Vec<_> = n2_tracks
+            .iter()
+            .map(|t| engine.dyn_idx.insert_track(t.segment(), t.width, 0, n2))
+            .collect();
+
+        // Pass N2 before N1 in `net_states` to also verify ascending NetId sort order.
+        let mut net_states = vec![
+            NetRouteState {
+                net: n2,
+                pad_indices: Vec::new(),
+                pad_escapes: Vec::new(),
+                components: Vec::new(),
+                component_order: Vec::new(),
+                seeded_geometry: None,
+                tracks: n2_tracks,
+                vias: Vec::new(),
+                track_ids: n2_tids,
+                via_ids: Vec::new(),
+                unrouted_connections: 0,
+                had_route: true,
+            },
+            NetRouteState {
+                net: n1,
+                pad_indices: Vec::new(),
+                pad_escapes: Vec::new(),
+                components: Vec::new(),
+                component_order: Vec::new(),
+                seeded_geometry: None,
+                tracks: n1_tracks,
+                vias: Vec::new(),
+                track_ids: n1_tids,
+                via_ids: Vec::new(),
+                unrouted_connections: 0,
+                had_route: true,
+            },
+        ];
+
+        struct EventLog(Vec<NetId>);
+        impl RouteObserver for EventLog {
+            fn on_event(&mut self, event: RouteEvent) -> std::ops::ControlFlow<()> {
+                if let RouteEvent::NetRouted { net, .. } = event {
+                    self.0.push(net);
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        let mut log = EventLog(Vec::new());
+        let mut obs: Option<&mut dyn RouteObserver> = Some(&mut log);
+
+        engine
+            .run_post_optimization(&mut net_states, &ConflictReport::default(), &mut obs)
+            .unwrap();
+
+        // Phase A must have shortcut N2 to a single straight track at y = 9.0mm.
+        assert_eq!(net_states[0].tracks.len(), 1);
+        assert_eq!(net_states[0].tracks[0].start, Point::mm(5.0, 9.0));
+        assert_eq!(net_states[0].tracks[0].end, Point::mm(15.0, 9.0));
+
+        // Phase B must have spread N1's horizontal segment upward now that N2 is out of the way.
+        let horiz = net_states[1]
+            .tracks
+            .iter()
+            .find(|t| t.start.y == t.end.y)
+            .expect("N1 horizontal segment");
+        assert!(
+            horiz.start.y.0 > Nm::from_mm(5.1).0,
+            "expected N1 to spread upward in Phase B after N2 cleaned up in Phase A, got {}nm",
+            horiz.start.y.0
+        );
+
+        // Events: N2 cleaned up in Phase A strictly before N1 spread in Phase B.
+        let n2_pos = log
+            .0
+            .iter()
+            .position(|&id| id == n2)
+            .expect("N2 must emit NetRouted in Phase A");
+        let n1_last_pos = log
+            .0
+            .iter()
+            .rposition(|&id| id == n1)
+            .expect("N1 must emit NetRouted when spread in Phase B");
+        assert!(
+            n2_pos < n1_last_pos,
+            "N2 Phase A event must precede N1 Phase B spreading event: {:?}",
+            log.0
+        );
+        // N1 spreads across both global passes of Phase B (Phase A + Pass 1 + Pass 2 >= 3 events).
+        let n1_events = log.0.iter().filter(|&&id| id == n1).count();
+        assert!(
+            n1_events >= 3,
+            "expected N1 to emit across Phase A and both Phase B global passes, got {:?}",
+            log.0
+        );
+        // N2 only changed in Phase A (1 event); must NOT emit spurious NetRouted in Phase B.
+        let n2_events = log.0.iter().filter(|&&id| id == n2).count();
+        assert_eq!(
+            n2_events, 1,
+            "unchanged net N2 must emit exactly 1 event (Phase A only), got {:?}",
+            log.0
+        );
+    }
 }

@@ -1793,9 +1793,10 @@ fn mutation_kill_remaining_boundaries() {
                 enable_trace_spreading: false,
                 ..opt_cfg(&routable, &power_mask)
             };
+            let pp_zero = PourPenalties::new(&board, &si, 0.0, Nm::ZERO);
             let mut ctx = PostOptContext {
                 static_idx: &si,
-                pour_penalties: &pp,
+                pour_penalties: &pp_zero,
                 rails: &rails,
                 dyn_idx: &mut grid,
                 scratch: &mut scratch,
@@ -1933,7 +1934,7 @@ fn mutation_kill_remaining_boundaries() {
                 dyn_dist_calls: &mut dd,
                 observer: None,
             };
-            let (pts, _cost) = find_promoted_bridge_on_layer(
+            let (pts, _cost, _pour) = find_promoted_bridge_on_layer(
                 &mut ctx,
                 n1,
                 w,
@@ -1950,7 +1951,7 @@ fn mutation_kill_remaining_boundaries() {
             assert_eq!(pour, 0, "second dogleg with 0 pour must beat first dogleg");
 
             // Equal-cost direct 2-dogleg tiebreak (no pour at y=14..18) picks diag_first (22,18).
-            let (pts_eq, _) = find_promoted_bridge_on_layer(
+            let (pts_eq, _, _) = find_promoted_bridge_on_layer(
                 &mut ctx,
                 n1,
                 w,
@@ -3101,7 +3102,7 @@ fn try_promote_one_via_pair_excludes_live_candidate_vias_from_antipad_penalty() 
     };
 
     // First verify the promoted F.Cu detour exists and sits strictly in (8_600_000, 9_350_000).
-    let (detour_pts, detour_cost) = find_promoted_bridge_on_layer(
+    let (detour_pts, detour_cost, _detour_pour) = find_promoted_bridge_on_layer(
         &mut ctx,
         sig,
         w,
