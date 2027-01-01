@@ -7,7 +7,7 @@
 //! 2. Outer-perimeter **Via Fence** (optionally including interior cutouts)
 //! 3. Periodic stitching grid (`GridPattern::Staggered` default, `Orthogonal` optional)
 //!
-//! Every candidate enforces exact DRC legality (with optional `extra_clearance_nm`),
+//! Every candidate enforces exact DRC legality (with optional `extra_clearance`),
 //! same-net via/THT deduplication, multi-layer same-net pour coverage, and a hard
 //! `foreign_zone.min_thickness` **Anti-Pad** web check on foreign `LayerRole::Power`
 //! layers.

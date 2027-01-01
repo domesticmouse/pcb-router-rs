@@ -543,7 +543,7 @@ fn max_vias_and_extra_clearance_are_enforced() {
         width: Nm::from_um(250),
     }];
     // Lattice point (10, 10) is on the track, while (10, 15) is 4 mm away; with
-    // extra_clearance_nm = 5 mm, even (10, 15) is blocked!
+    // extra_clearance = 5 mm, even (10, 15) is blocked!
     let mut vias_extra = Vec::new();
     let cfg_extra = EmiStitchingConfig {
         extra_clearance: Nm(5_000_000),

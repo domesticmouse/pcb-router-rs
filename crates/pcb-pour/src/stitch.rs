@@ -5,7 +5,7 @@
 //!   to serve as stepping-stone bridges).
 //! - **Phase B**: Rescues and multi-stitches padless **Dead Copper** islands
 //!   `>= config.min_rescue_island_area_nm2` (`10 mm²` default) at
-//!   `config.island_stitch_spacing_nm` (`5.0 mm` default) minimum spacing, with a 1-via
+//!   `config.island_stitch_spacing` (`5.0 mm` default) minimum spacing, with a 1-via
 //!   fallback when only a single legal site fits.
 
 use std::cmp::Reverse;
@@ -738,7 +738,7 @@ fn run_phase_b_rescue_fixpoint(session: &mut StitchSession<'_>) -> Result<(), Po
                     break;
                 }
                 vias_for_island += 1;
-                // Enforce `island_stitch_spacing_nm` minimum spacing between multi-stitch vias
+                // Enforce `island_stitch_spacing` minimum spacing between multi-stitch vias
                 // inside this rescued island (if only 1 legal site fits, loop ends with 1 via).
                 let spacing_disk = circumscribed_circle(pt, spacing);
                 candidate_region = difference_with_contours(&candidate_region, &[spacing_disk]);
@@ -976,7 +976,7 @@ pub(crate) fn stitch_isolated_thermal_islands(
 
 /// Run Phase A (minimum-via spanning forest unifying pad-bearing components), Phase B
 /// (rescue and multi-stitch padless **Dead Copper** islands `>= min_rescue_island_area_nm2`
-/// at `island_stitch_spacing_nm` min spacing with 1-via fallback), and Phase C (stitch
+/// at `island_stitch_spacing` min spacing with 1-via fallback), and Phase C (stitch
 /// single-pad isolated thermal islands when `min_resolved_spokes > 0`) for `net_id`.
 pub(crate) fn stitch_net_pours(
     board: &Board,

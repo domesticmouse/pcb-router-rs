@@ -1181,7 +1181,7 @@ fn fanout_layer_counts_outer_power_and_radius_edge_cases() {
     assert_eq!(res_outer.plane_trunks.len(), 1);
     assert!(res_outer.plane_trunks.iter().all(|t| t.layer == LayerId(1)));
 
-    // fanout_max_radius_nm = Some(0) disables dedicated & shared fanout (becomes unfanned)
+    // fanout_max_radius = Some(Nm(0)) disables dedicated & shared fanout (becomes unfanned)
     let cfg_zero = PourPipelineConfig {
         fanout_max_radius: Some(Nm(0)),
         ..Default::default()

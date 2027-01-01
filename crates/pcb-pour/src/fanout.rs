@@ -11,7 +11,7 @@
 //!      same-layer pour.
 //!
 //!    Skips **Through-Hole Pads (THT)** and `PadConnection::None` pads.
-//! 3. Prefers 1 dedicated **Through-Via** per SMD pad within `fanout_max_radius_nm` (default
+//! 3. Prefers 1 dedicated **Through-Via** per SMD pad within `fanout_max_radius` (default
 //!    `2 * (via_diameter + effective_clearance)`), uses via-in-pad when `allow_via_in_pad == true`,
 //!    falls back to sharing a nearby same-net fanout via or THT pad when constrained, and leaves
 //!    un-fannable pads un-fanned without failing.
