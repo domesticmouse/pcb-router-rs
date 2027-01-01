@@ -108,6 +108,7 @@ pub(super) fn resolve_thermal_spokes(
             let mut this_pad_spokes: Vec<IntShapes<i64>> = Vec::new();
             let pad_rad =
                 pad.rotation_rad() + crate::geom::default_thermal_spoke_angle_rad(&pad.shape);
+            let (sin_p, cos_p) = pad_rad.sin_cos();
             let pad_center = pad.copper_center();
             let spoke_tip_r = pad_spoke_tip_radii(pad, group.thermal_gap, group.min_thickness);
             for (spoke_idx, spoke) in raw_spokes.into_iter().enumerate() {
@@ -130,13 +131,12 @@ pub(super) fn resolve_thermal_spokes(
                 }
                 let opened = morphological_opening(&clipped, spoke_opening_thickness)?;
                 // `thermal_spokes_for_pad` emits spokes in `[+X, -X, +Y, -Y]` order.
-                let (dir_angle, tip_r) = match spoke_idx {
-                    0 => (pad_rad, spoke_tip_r[0]),
-                    1 => (pad_rad + std::f64::consts::PI, spoke_tip_r[1]),
-                    2 => (pad_rad + std::f64::consts::FRAC_PI_2, spoke_tip_r[2]),
-                    _ => (pad_rad - std::f64::consts::FRAC_PI_2, spoke_tip_r[3]),
+                let (sin_d, cos_d, tip_r) = match spoke_idx {
+                    0 => (sin_p, cos_p, spoke_tip_r[0]),
+                    1 => (-sin_p, -cos_p, spoke_tip_r[1]),
+                    2 => (cos_p, -sin_p, spoke_tip_r[2]),
+                    _ => (-cos_p, sin_p, spoke_tip_r[3]),
                 };
-                let (sin_d, cos_d) = dir_angle.sin_cos();
                 let perp_x = -sin_d;
                 let perp_y = cos_d;
                 let spoke_w = group.thermal_bridge_width.max(group.min_thickness).0 as f64;
@@ -261,7 +261,7 @@ pub(super) fn resolve_thermal_spokes(
 /// Must run *before* `union_shapes(&main_pour, &valid_spoke_shapes)` fuses separate islands
 /// together through the pad's spoke cross; mirrors KiCad 10's `starved_thermal`
 /// (`N spokes connected to isolated island`) check.
-fn collect_isolated_thermal_islands(
+pub(super) fn collect_isolated_thermal_islands(
     ctx: &LayerFillContext<'_>,
     group: &FillGroup<'_>,
     layer: LayerId,

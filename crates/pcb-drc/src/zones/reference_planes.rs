@@ -366,9 +366,9 @@ fn detect_split_plane_crossings(
     let mut junctions: Vec<(SplitEndpointRef, SplitEndpointRef)> = Vec::new();
     for (&(cx, cy), bucket) in &endpoint_buckets {
         for &ea in bucket {
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    let Some(other_bucket) = endpoint_buckets.get(&(cx + dx, cy + dy)) else {
+            for nx in (cx - 1)..=(cx + 1) {
+                for ny in (cy - 1)..=(cy + 1) {
+                    let Some(other_bucket) = endpoint_buckets.get(&(nx, ny)) else {
                         continue;
                     };
                     for &eb in other_bucket {

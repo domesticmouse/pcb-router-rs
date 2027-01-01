@@ -401,9 +401,7 @@ fn validate_tracks(
         // Keepout checks (copper must not enter keepout region)
         let tbb = ctx.track_bboxes[ti];
         ctx.keepout_trees[l_slot as usize].query(tbb, |ki| scratch.hit_indices.push(ki));
-        if scratch.hit_indices.len() > 1 {
-            scratch.hit_indices.sort_unstable();
-        }
+        scratch.hit_indices.sort_unstable();
         for &ki in &scratch.hit_indices {
             let ko = &board.keepouts[ki as usize];
             if !tbb.intersects(ko.rect) {
@@ -584,9 +582,7 @@ fn validate_vias(
         let vbb = ctx.via_bboxes[vi];
         ctx.keepout_tree_all
             .query(vbb, |ki| scratch.hit_indices.push(ki));
-        if scratch.hit_indices.len() > 1 {
-            scratch.hit_indices.sort_unstable();
-        }
+        scratch.hit_indices.sort_unstable();
         for &ki in &scratch.hit_indices {
             let ko = &board.keepouts[ki as usize];
             if let Some((shared_layer, loc)) =
@@ -723,7 +719,7 @@ fn check_track_clearances(
         if l_slot == INVALID_LAYER_SLOT {
             continue;
         }
-        let ta_bb = ctx.track_bboxes[i].expand(Nm(net_index.clearance(Some(ta.net)).0.max(0) + 2));
+        let ta_bb = expand_clearance_bbox(ctx.track_bboxes[i], net_index.clearance(Some(ta.net)).0);
         trees.track_trees[l_slot as usize].query(ta_bb, |j_u32| {
             let j = j_u32 as usize;
             if j <= i {

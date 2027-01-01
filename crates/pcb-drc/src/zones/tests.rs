@@ -1921,6 +1921,21 @@ fn pad_offset_ring_from_pad_perimeter_and_point_and_normal_exact() {
         -c45,
         -c45,
     );
+
+    // Exact boundary at r == 0.0 (degenerate zero-length corner arcs) kills `b <= s` -> `b < s`:
+    // for an unrotated 1.0 x 1.0 mm Rect pad with offset_nm = 0.0, b1 == b2 == total * 0.25,
+    // so u = 0.25 must land on the Right straight edge (normal (1, 0)), not Bottom (0, -1).
+    let rect_ring = PadOffsetRing::from_pad(&make_pad(
+        PadShape::Rect {
+            width: Nm::from_mm(1.0),
+            height: Nm::from_mm(1.0),
+        },
+        None,
+        0,
+    ));
+    let (pt_q, norm_q) = rect_ring.point_and_normal(0.25, 0.0);
+    assert_eq!(pt_q, Point::nm(1_500_000, 1_500_000));
+    assert!((norm_q.0 - 1.0).abs() < 1e-9 && norm_q.1.abs() < 1e-9);
 }
 
 #[test]

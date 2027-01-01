@@ -207,9 +207,7 @@ fn check_zone_substrate_and_keepouts(
 
             // Keepout checks via 10 nm eroded-interior overlap (ADR-0002, hole-aware).
             ctx.keepout_trees[za.layer_slot as usize].query(za.bbox, |ki| hit_indices.push(ki));
-            if hit_indices.len() > 1 {
-                hit_indices.sort_unstable();
-            }
+            hit_indices.sort_unstable();
             for &ki in hit_indices.iter() {
                 let ko = &board.keepouts[ki as usize];
                 let restricted = match za.kind {

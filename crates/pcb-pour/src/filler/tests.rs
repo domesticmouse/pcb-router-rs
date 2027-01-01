@@ -2599,6 +2599,46 @@ fn collect_isolated_thermal_islands_filters_and_non_isolated_spoke_threshold() {
             .any(|i| i.pad == p_iso && i.layer == LayerId::TOP),
         "sole_pad (thermal_gap=0) and unflashed BOTTOM-only THT pad must not trigger has_other_pad"
     );
+
+    // Direct call where `main_pour` physically overlaps `sole_pad` (p_iso) proves
+    // `p.id == sole_pad_id || p.net != Some(net_id)` skips `sole_pad` itself (killing `|| -> &&`).
+    let net_clearances = NetClearanceIndex::new(&board);
+    let empty_sub = Vec::new();
+    let direct_ctx = LayerFillContext {
+        board: &board,
+        legal_substrate: &empty_sub,
+        net_clearances: &net_clearances,
+        tracks: &[],
+        vias: &[],
+    };
+    let direct_group = FillGroup {
+        priority: 0,
+        first_zone_index: 0,
+        net: gnd,
+        clearance: board.zones[0].clearance,
+        min_thickness: board.zones[0].min_thickness,
+        thermal_gap: board.zones[0].thermal_gap,
+        thermal_bridge_width: board.zones[0].thermal_bridge_width,
+        island_removal: board.zones[0].island_removal,
+        outlines: vec![&board.zones[0]],
+    };
+    let overlap_contour =
+        rect_to_ccw_contour(Rect::from_mm(12.0, 9.0, 14.0, 11.0)).expect("overlap contour");
+    let overlap_shapes = vec![vec![overlap_contour]];
+    let overlap_bb = IntBbox::from_shapes(&overlap_shapes).expect("overlap bb");
+    let sole_pad = &board.pads[1];
+    let direct_islands = thermals::collect_isolated_thermal_islands(
+        &direct_ctx,
+        &direct_group,
+        LayerId::TOP,
+        &overlap_shapes,
+        &[(sole_pad, overlap_bb, vec![overlap_shapes.clone()])],
+    );
+    assert_eq!(
+        direct_islands.len(),
+        1,
+        "sole_pad overlapping main_pour must be skipped by `p.id == sole_pad_id`"
+    );
     let mut board_with_pad = board.clone();
     board_with_pad.pads.push(Pad {
         id: pcb_core::PadId(99),

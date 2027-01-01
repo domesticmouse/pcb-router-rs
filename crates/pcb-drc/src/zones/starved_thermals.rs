@@ -354,38 +354,47 @@ impl PadOffsetRing {
         let b6 = b5 + arc_len;
         let b7 = b6 + side_len;
 
-        let (lx, ly, lnx, lny) = if s < b1 {
-            // Bottom straight edge: (-inner_hx -> +inner_hx, -(inner_hy + r)), normal (0, -1)
-            (-self.inner_hx + s, -(self.inner_hy + r), 0.0, -1.0)
-        } else if s < b2 {
-            // Bottom-right corner arc: angle -pi/2 -> 0
-            let ang = -FRAC_PI_2 + (s - b1) / r;
-            let (sa, ca) = ang.sin_cos();
-            (self.inner_hx + r * ca, -self.inner_hy + r * sa, ca, sa)
-        } else if s < b3 {
-            // Right straight edge: (+(inner_hx + r), -inner_hy -> +inner_hy), normal (1, 0)
-            (self.inner_hx + r, -self.inner_hy + (s - b2), 1.0, 0.0)
-        } else if s < b4 {
-            // Top-right corner arc: angle 0 -> pi/2
-            let ang = (s - b3) / r;
-            let (sa, ca) = ang.sin_cos();
-            (self.inner_hx + r * ca, self.inner_hy + r * sa, ca, sa)
-        } else if s < b5 {
-            // Top straight edge: (+inner_hx -> -inner_hx, +(inner_hy + r)), normal (0, 1)
-            (self.inner_hx - (s - b4), self.inner_hy + r, 0.0, 1.0)
-        } else if s < b6 {
-            // Top-left corner arc: angle pi/2 -> pi
-            let ang = FRAC_PI_2 + (s - b5) / r;
-            let (sa, ca) = ang.sin_cos();
-            (-self.inner_hx + r * ca, self.inner_hy + r * sa, ca, sa)
-        } else if s < b7 {
-            // Left straight edge: (-(inner_hx + r), +inner_hy -> -inner_hy), normal (-1, 0)
-            (-(self.inner_hx + r), self.inner_hy - (s - b6), -1.0, 0.0)
-        } else {
-            // Bottom-left corner arc: angle pi -> 3*pi/2
-            let ang = std::f64::consts::PI + ((s - b7) / r).min(FRAC_PI_2);
-            let (sa, ca) = ang.sin_cos();
-            (-self.inner_hx + r * ca, -self.inner_hy + r * sa, ca, sa)
+        let (lx, ly, lnx, lny) = match [b1, b2, b3, b4, b5, b6, b7].partition_point(|&b| b <= s) {
+            0 => {
+                // Bottom straight edge: (-inner_hx -> +inner_hx, -(inner_hy + r)), normal (0, -1)
+                (-self.inner_hx + s, -(self.inner_hy + r), 0.0, -1.0)
+            }
+            1 => {
+                // Bottom-right corner arc: angle -pi/2 -> 0
+                let ang = -FRAC_PI_2 + (s - b1) / r;
+                let (sa, ca) = ang.sin_cos();
+                (self.inner_hx + r * ca, -self.inner_hy + r * sa, ca, sa)
+            }
+            2 => {
+                // Right straight edge: (+(inner_hx + r), -inner_hy -> +inner_hy), normal (1, 0)
+                (self.inner_hx + r, -self.inner_hy + (s - b2), 1.0, 0.0)
+            }
+            3 => {
+                // Top-right corner arc: angle 0 -> pi/2
+                let ang = (s - b3) / r;
+                let (sa, ca) = ang.sin_cos();
+                (self.inner_hx + r * ca, self.inner_hy + r * sa, ca, sa)
+            }
+            4 => {
+                // Top straight edge: (+inner_hx -> -inner_hx, +(inner_hy + r)), normal (0, 1)
+                (self.inner_hx - (s - b4), self.inner_hy + r, 0.0, 1.0)
+            }
+            5 => {
+                // Top-left corner arc: angle pi/2 -> pi
+                let ang = FRAC_PI_2 + (s - b5) / r;
+                let (sa, ca) = ang.sin_cos();
+                (-self.inner_hx + r * ca, self.inner_hy + r * sa, ca, sa)
+            }
+            6 => {
+                // Left straight edge: (-(inner_hx + r), +inner_hy -> -inner_hy), normal (-1, 0)
+                (-(self.inner_hx + r), self.inner_hy - (s - b6), -1.0, 0.0)
+            }
+            _ => {
+                // Bottom-left corner arc: angle pi -> 3*pi/2
+                let ang = std::f64::consts::PI + ((s - b7) / r).min(FRAC_PI_2);
+                let (sa, ca) = ang.sin_cos();
+                (-self.inner_hx + r * ca, -self.inner_hy + r * sa, ca, sa)
+            }
         };
 
         let wx = self.cx + lx * self.cos_r - ly * self.sin_r;
