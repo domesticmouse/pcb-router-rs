@@ -1862,4 +1862,869 @@ mod tests {
             .is_none()
         );
     }
+
+    #[test]
+    fn outcome_flags_layer_selection_and_solder_wicking_truth_table() {
+        let hit = ClearanceHit {
+            actual_nm: 10.0,
+            required_nm: 200.0,
+            location: Point::ORIGIN,
+        };
+        let drill_v = DrillPairViolation::HoleToHole {
+            actual_sep_nm: 10.0,
+            required_sep_nm: 200.0,
+            location: Point::ORIGIN,
+        };
+
+        // PairClearanceOutcome::has_violation (kills || -> &&).
+        assert!(!PairClearanceOutcome::default().has_violation());
+        assert!(
+            PairClearanceOutcome {
+                copper: Some(hit),
+                hole: None
+            }
+            .has_violation()
+        );
+        assert!(
+            PairClearanceOutcome {
+                copper: None,
+                hole: Some(hit)
+            }
+            .has_violation()
+        );
+
+        // ViaViaOutcome::has_violation (kills -> false and || -> &&).
+        assert!(!ViaViaOutcome::default().has_violation());
+        assert!(
+            ViaViaOutcome {
+                drill: Some(drill_v),
+                ..Default::default()
+            }
+            .has_violation()
+        );
+        assert!(
+            ViaViaOutcome {
+                clearance: PairClearanceOutcome {
+                    copper: Some(hit),
+                    hole: None
+                },
+                ..Default::default()
+            }
+            .has_violation()
+        );
+
+        // ViaPadOutcome::has_hard_violation (kills all || -> &&).
+        assert!(!ViaPadOutcome::default().has_hard_violation());
+        assert!(
+            ViaPadOutcome {
+                drill: Some(drill_v),
+                ..Default::default()
+            }
+            .has_hard_violation()
+        );
+        assert!(
+            ViaPadOutcome {
+                via_in_pad: Some(ViaInPadViolation::PolicyDisallowed {
+                    layer: LayerId(0),
+                    location: Point::ORIGIN,
+                }),
+                ..Default::default()
+            }
+            .has_hard_violation()
+        );
+        assert!(
+            ViaPadOutcome {
+                primary: PairClearanceOutcome {
+                    copper: Some(hit),
+                    hole: None
+                },
+                ..Default::default()
+            }
+            .has_hard_violation()
+        );
+        assert!(
+            ViaPadOutcome {
+                secondary: PairClearanceOutcome {
+                    copper: None,
+                    hole: Some(hit)
+                },
+                ..Default::default()
+            }
+            .has_hard_violation()
+        );
+
+        // via_has_flashed_ring: diameter == drill is false (> not >=).
+        let via_eq = make_via(
+            NetId(1),
+            Point::ORIGIN,
+            Nm(300_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(2),
+        );
+        assert!(!via_has_flashed_ring(&via_eq, LayerId(0)));
+
+        // widest_via_layer: picks widest layer (kills > -> <, ==) and breaks ties to first (kills > -> >=).
+        let mut via_mid = make_via(
+            NetId(1),
+            Point::ORIGIN,
+            Nm(600_000),
+            Nm(200_000),
+            LayerId(0),
+            LayerId(2),
+        );
+        assert_eq!(
+            widest_via_layer(&via_mid, &[LayerId(0), LayerId(1), LayerId(2)], |_| true),
+            Some(LayerId(0))
+        );
+        via_mid.flashed_layers = Some(LayerSet::Single(LayerId(1)));
+        assert_eq!(
+            widest_via_layer(&via_mid, &[LayerId(0), LayerId(1), LayerId(2)], |_| true),
+            Some(LayerId(1))
+        );
+
+        // is_via_in_pad_solder_wicking_risk full truth table (kills all &&/||/! mutants).
+        let mut board = Board::builder("vp001", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+        board.layers = vec![
+            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(2), "B.Cu", LayerRole::Signal),
+        ];
+        let tented_both = ViaProtection {
+            tented_front: true,
+            tented_back: true,
+            filled: false,
+            capped: false,
+        };
+        let mut top_pad = make_pad(
+            Point::mm(5.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            None,
+            LayerSet::Single(LayerId(0)),
+            Some(NetId(1)),
+        );
+        let mut bot_pad = make_pad(
+            Point::mm(5.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            None,
+            LayerSet::Single(LayerId(2)),
+            Some(NetId(1)),
+        );
+        let inner_pad = make_pad(
+            Point::mm(5.0, 5.0),
+            PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            None,
+            LayerSet::Single(LayerId(1)),
+            Some(NetId(1)),
+        );
+
+        let mut blind_top = make_via(
+            NetId(1),
+            Point::mm(5.0, 5.0),
+            Nm(500_000),
+            Nm(200_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        blind_top.protection = Some(tented_both);
+        let mut blind_bot = make_via(
+            NetId(1),
+            Point::mm(5.0, 5.0),
+            Nm(500_000),
+            Nm(200_000),
+            LayerId(1),
+            LayerId(2),
+        );
+        blind_bot.protection = Some(tented_both);
+        let mut buried = make_via(
+            NetId(1),
+            Point::mm(5.0, 5.0),
+            Nm(500_000),
+            Nm(200_000),
+            LayerId(1),
+            LayerId(1),
+        );
+        buried.protection = Some(ViaProtection {
+            tented_front: false,
+            tented_back: false,
+            filled: false,
+            capped: false,
+        });
+
+        let top = Some(LayerId(0));
+        let bot = Some(LayerId(2));
+
+        // Top blind via, tented: front mask open -> true; front mask closed & back open -> false; inner pad -> false.
+        top_pad.mask_layers = PadMaskSides {
+            front: true,
+            back: false,
+        };
+        assert!(is_via_in_pad_solder_wicking_risk(
+            &board, &top_pad, &blind_top, top, bot
+        ));
+        top_pad.mask_layers = PadMaskSides {
+            front: false,
+            back: true,
+        };
+        assert!(!is_via_in_pad_solder_wicking_risk(
+            &board, &top_pad, &blind_top, top, bot
+        ));
+        assert!(!is_via_in_pad_solder_wicking_risk(
+            &board, &inner_pad, &blind_top, top, bot
+        ));
+
+        // Bottom blind via, tented: back mask open -> true; back mask closed & front open -> false; inner pad -> false.
+        bot_pad.mask_layers = PadMaskSides {
+            front: false,
+            back: true,
+        };
+        assert!(is_via_in_pad_solder_wicking_risk(
+            &board, &bot_pad, &blind_bot, top, bot
+        ));
+        bot_pad.mask_layers = PadMaskSides {
+            front: true,
+            back: false,
+        };
+        assert!(!is_via_in_pad_solder_wicking_risk(
+            &board, &bot_pad, &blind_bot, top, bot
+        ));
+        assert!(!is_via_in_pad_solder_wicking_risk(
+            &board, &inner_pad, &blind_bot, top, bot
+        ));
+
+        // Closed mask, untented outer side checks (top vs bottom independence).
+        top_pad.mask_layers = PadMaskSides {
+            front: false,
+            back: false,
+        };
+        bot_pad.mask_layers = PadMaskSides {
+            front: false,
+            back: false,
+        };
+        blind_top.protection = Some(ViaProtection {
+            tented_front: false,
+            tented_back: true,
+            filled: false,
+            capped: false,
+        });
+        assert!(is_via_in_pad_solder_wicking_risk(
+            &board, &top_pad, &blind_top, top, bot
+        ));
+        blind_top.protection = Some(ViaProtection {
+            tented_front: true,
+            tented_back: false,
+            filled: false,
+            capped: false,
+        });
+        assert!(!is_via_in_pad_solder_wicking_risk(
+            &board, &top_pad, &blind_top, top, bot
+        ));
+
+        blind_bot.protection = Some(ViaProtection {
+            tented_front: true,
+            tented_back: false,
+            filled: false,
+            capped: false,
+        });
+        assert!(is_via_in_pad_solder_wicking_risk(
+            &board, &bot_pad, &blind_bot, top, bot
+        ));
+        blind_bot.protection = Some(ViaProtection {
+            tented_front: false,
+            tented_back: true,
+            filled: false,
+            capped: false,
+        });
+        assert!(!is_via_in_pad_solder_wicking_risk(
+            &board, &bot_pad, &blind_bot, top, bot
+        ));
+
+        // Inner buried via is exempt even when untented and mask open.
+        assert!(!is_via_in_pad_solder_wicking_risk(
+            &board, &inner_pad, &buried, top, bot
+        ));
+    }
+
+    #[test]
+    fn drill_clearances_oval_pairs_and_exact_arithmetic_boundaries() {
+        // segment_to_pad_drill_clearance & point_to_pad_drill_clearance (None, Circle, Oval).
+        let smd = make_pad(
+            Point::mm(10.0, 10.0),
+            PadShape::Circle {
+                diameter: Nm(1_000_000),
+            },
+            None,
+            LayerSet::Single(LayerId(0)),
+            None,
+        );
+        let seg_h = Segment::new(Point::mm(8.0, 11.0), Point::mm(12.0, 11.0));
+        assert_eq!(segment_to_pad_drill_clearance(seg_h, 200_000.0, &smd), None);
+        assert_eq!(
+            point_to_pad_drill_clearance(Point::mm(12.0, 10.0), 200_000.0, &smd),
+            None
+        );
+
+        let circ_drill_pad = make_pad(
+            Point::mm(10.0, 10.0),
+            PadShape::Circle {
+                diameter: Nm(1_600_000),
+            },
+            Some(DrillShape::Circle(Nm(1_000_000))),
+            LayerSet::All,
+            None,
+        );
+        let (sc, _) = segment_to_pad_drill_clearance(seg_h, 200_000.0, &circ_drill_pad).unwrap();
+        assert!((sc - 300_000.0).abs() < 1e-6);
+        let (pc, pm) =
+            point_to_pad_drill_clearance(Point::mm(12.0, 10.0), 200_000.0, &circ_drill_pad)
+                .unwrap();
+        assert!((pc - 1_300_000.0).abs() < 1e-6);
+        assert_eq!(pm, Point::mm(11.0, 10.0));
+
+        let oval_drill_pad = make_pad(
+            Point::mm(10.0, 10.0),
+            PadShape::Oval {
+                width: Nm(2_000_000),
+                height: Nm(1_000_000),
+            },
+            Some(DrillShape::Oval {
+                width: Nm(1_000_000),
+                height: Nm(400_000),
+            }),
+            LayerSet::All,
+            None,
+        );
+        let seg_v = Segment::new(Point::mm(12.0, 8.0), Point::mm(12.0, 12.0));
+        let (so, _) = segment_to_pad_drill_clearance(seg_v, 200_000.0, &oval_drill_pad).unwrap();
+        assert!((so - 1_300_000.0).abs() < 1e-6);
+        let (po, _) =
+            point_to_pad_drill_clearance(Point::mm(12.0, 10.0), 200_000.0, &oval_drill_pad)
+                .unwrap();
+        assert!((po - 1_300_000.0).abs() < 1e-6);
+
+        // check_via_pad_drill_pair with Oval drill: DrillOverlap & HoleToHole exact numbers.
+        // Oval right tip is at x = 10.5mm, minor_r = 0.2mm, via_drill = 0.4mm (r = 0.2mm) -> min_drill_sep = 0.4mm.
+        // Via at x = 10.6mm: sep = 10.6 - 10.5 - 0.2 = -0.1mm -> DrillOverlap (actual_center_dist = 0.3mm, req = 0.4mm).
+        let ov_hit = check_via_pad_drill_pair(
+            Point::mm(10.6, 10.0),
+            Nm(400_000),
+            &oval_drill_pad,
+            Nm(250_000),
+            LegalityMargin::DRC,
+        )
+        .unwrap();
+        match ov_hit {
+            DrillPairViolation::DrillOverlap {
+                actual_center_dist_nm,
+                required_center_dist_nm,
+                ..
+            } => {
+                assert!((actual_center_dist_nm - 300_000.0).abs() < 1.0);
+                assert!((required_center_dist_nm - 400_000.0).abs() < 1.0);
+            }
+            other => panic!("expected DrillOverlap, got {other:?}"),
+        }
+        // Via at x = 10.8mm: sep = 10.8 - 10.5 - 0.2 = 0.1mm < 0.25mm -> HoleToHole.
+        let h2h_hit = check_via_pad_drill_pair(
+            Point::mm(10.8, 10.0),
+            Nm(400_000),
+            &oval_drill_pad,
+            Nm(250_000),
+            LegalityMargin::DRC,
+        )
+        .unwrap();
+        assert!(matches!(h2h_hit, DrillPairViolation::HoleToHole { .. }));
+
+        // evaluate_barrel_only with both requirements == 0.0 routes to copper (kills > -> >=).
+        let zero_both = evaluate_barrel_only(-10.0, 0.0, 0.0, Point::ORIGIN, LegalityMargin::DRC);
+        assert!(zero_both.copper.is_some() && zero_both.hole.is_none());
+
+        // hole_clearance_required_nm: 0 stays 0 even with extra; positive adds extra.
+        let mut board = Board::builder("hc", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+        board.rules.min_hole_clearance = Some(Nm::ZERO);
+        assert_eq!(
+            hole_clearance_required_nm(&board, LegalityMargin::pour(100_000)),
+            0.0
+        );
+        board.rules.min_hole_clearance = Some(Nm(300_000));
+        assert_eq!(
+            hole_clearance_required_nm(&board, LegalityMargin::pour(100_000)),
+            400_000.0
+        );
+    }
+
+    #[test]
+    fn pairwise_checks_extra_clearance_asymmetry_and_zero_hole_floor() {
+        let mut b = Board::builder("pw", Rect::from_mm(0.0, 0.0, 30.0, 30.0));
+        let n1 = b.add_net("N1");
+        let n2 = b.add_net("N2");
+        let mut board = b.build();
+        board.layers = vec![
+            Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
+            Layer::with_role(LayerId(1), "B.Cu", LayerRole::Signal),
+        ];
+        board.rules.clearance = Nm(200_000);
+        board.rules.min_hole_clearance = Some(Nm(300_000));
+        let net_index = NetClearanceIndex::new(&board);
+        let valid_layers = [LayerId(0), LayerId(1)];
+        let extra_margin = LegalityMargin::pour(100_000);
+
+        // Keepout + extra_clearance_nm (kills + -> - in check_track_keepout and check_via_keepout).
+        let ko = Keepout {
+            name: "ko".to_string(),
+            rect: Rect::from_mm(5.0, 5.0, 7.0, 7.0),
+            polygon: None,
+            layers: LayerSet::All,
+            restrictions: KeepoutRestrictions {
+                tracks: true,
+                vias: true,
+                copper_pours: false,
+            },
+        };
+        // Track at y = 7.15mm (dist=150k, half_w=100k): legal with extra=0, violates with extra=100k.
+        let ko_seg = Segment::new(Point::mm(5.0, 7.15), Point::mm(7.0, 7.15));
+        assert!(
+            check_track_keepout(ko_seg, LayerId(0), 100_000.0, &ko, LegalityMargin::DRC).is_none()
+        );
+        assert!(check_track_keepout(ko_seg, LayerId(0), 100_000.0, &ko, extra_margin).is_some());
+        // Via at y = 7.35mm (dist=350k, r=300k): legal with extra=0, violates with extra=100k.
+        let ko_via = make_via(
+            n1,
+            Point::mm(6.0, 7.35),
+            Nm(600_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        assert!(check_via_keepout(&ko_via, &valid_layers, &ko, LegalityMargin::DRC).is_none());
+        assert!(check_via_keepout(&ko_via, &valid_layers, &ko, extra_margin).is_some());
+
+        // check_track_track exact actual/required with extra_clearance_nm.
+        let seg_a = Segment::new(Point::mm(2.0, 10.0), Point::mm(8.0, 10.0));
+        let tr_b = Track {
+            net: n2,
+            layer: LayerId(0),
+            start: Point::mm(2.0, 10.45),
+            end: Point::mm(8.0, 10.45),
+            width: Nm(200_000),
+        };
+        let tt = check_track_track(
+            seg_a,
+            LayerId(0),
+            n1,
+            100_000.0,
+            &tr_b,
+            &net_index,
+            extra_margin,
+        )
+        .unwrap();
+        assert!((tt.actual_nm - 250_000.0).abs() < 1e-6);
+        assert!((tt.required_nm - 300_000.0).abs() < 1e-6);
+
+        // check_track_pad exact values + extra_clearance_nm.
+        let pad_f = make_pad(
+            Point::mm(5.0, 10.75),
+            PadShape::Circle {
+                diameter: Nm(800_000),
+            },
+            Some(DrillShape::Circle(Nm(500_000))),
+            LayerSet::Single(LayerId(0)),
+            Some(n2),
+        );
+        // dist to pad edge = 750k - 400k = 350k; actual_cu = 350k - 100k = 250k < 300k (200k+100k).
+        let tp = check_track_pad(
+            seg_a,
+            LayerId(0),
+            n1,
+            100_000.0,
+            &pad_f,
+            &board,
+            extra_margin,
+        );
+        assert!((tp.copper.unwrap().actual_nm - 250_000.0).abs() < 1e-6);
+        assert!((tp.copper.unwrap().required_nm - 300_000.0).abs() < 1e-6);
+
+        // check_track_via: same-net spanning via returns no violation; flashed & unflashed exact values.
+        let via_same = make_via(
+            n1,
+            Point::mm(5.0, 10.0),
+            Nm(600_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        assert!(
+            !check_track_via(
+                seg_a,
+                LayerId(0),
+                n1,
+                100_000.0,
+                &via_same,
+                &board,
+                &net_index,
+                extra_margin
+            )
+            .has_violation()
+        );
+        let via_for = make_via(
+            n2,
+            Point::mm(5.0, 10.65),
+            Nm(600_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        // dist = 650k, half_w = 100k, via_r = 300k, drill_r = 150k -> cu = 250k < 300k, hole = 400k < 416k.
+        let tv = check_track_via(
+            seg_a,
+            LayerId(0),
+            n1,
+            100_000.0,
+            &via_for,
+            &board,
+            &net_index,
+            extra_margin,
+        );
+        assert!((tv.copper.unwrap().actual_nm - 250_000.0).abs() < 1e-6);
+        assert!((tv.copper.unwrap().required_nm - 300_000.0).abs() < 1e-6);
+        assert!((tv.hole.unwrap().actual_nm - 400_000.0).abs() < 1e-6);
+        let mut via_unflashed = via_for.clone();
+        via_unflashed.flashed_layers = Some(LayerSet::Single(LayerId(1)));
+        let tv_u = check_track_via(
+            seg_a,
+            LayerId(0),
+            n1,
+            100_000.0,
+            &via_unflashed,
+            &board,
+            &net_index,
+            extra_margin,
+        );
+        assert!(tv_u.copper.is_none());
+        assert!((tv_u.hole.unwrap().actual_nm - 400_000.0).abs() < 1e-6);
+
+        // check_via_via: layer selection (L1 wider than L0, and tie -> L0), barrel-only (one flashed, one unflashed),
+        // and asymmetric hole clearance in both directions.
+        let mut va_l1 = make_via(
+            n1,
+            Point::mm(10.0, 10.0),
+            Nm(800_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        va_l1.flashed_layers = Some(LayerSet::Single(LayerId(1)));
+        let mut vb_l1 = make_via(
+            n2,
+            Point::mm(10.8, 10.0),
+            Nm(600_000),
+            Nm(200_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        vb_l1.flashed_layers = Some(LayerSet::Single(LayerId(1)));
+        let vv_l1 = check_via_via(
+            &va_l1,
+            &vb_l1,
+            &valid_layers,
+            &board,
+            &net_index,
+            LegalityMargin::DRC,
+        );
+        assert_eq!(vv_l1.layer, Some(LayerId(1)));
+
+        // Both flashed on L0 & L1 -> tie breaks to L0; asymmetric diameters/drills test sep_ab vs sep_ba.
+        let va_asym = make_via(
+            n1,
+            Point::mm(10.0, 10.0),
+            Nm(800_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        let vb_asym = make_via(
+            n2,
+            Point::mm(10.75, 10.0),
+            Nm(500_000),
+            Nm(200_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        // sep_ab = 750 - 150 - 250 = 350k; sep_ba = 750 - 100 - 400 = 250k -> min is 250k!
+        let vv_ab = check_via_via(
+            &va_asym,
+            &vb_asym,
+            &valid_layers,
+            &board,
+            &net_index,
+            extra_margin,
+        );
+        assert_eq!(vv_ab.layer, Some(LayerId(0)));
+        assert!((vv_ab.clearance.copper.unwrap().required_nm - 300_000.0).abs() < 1e-6);
+        assert!((vv_ab.clearance.hole.unwrap().actual_nm - 250_000.0).abs() < 1e-6);
+        // Swapped order exercises sep_ab as the minimum (250k).
+        let vv_ba = check_via_via(
+            &vb_asym,
+            &va_asym,
+            &valid_layers,
+            &board,
+            &net_index,
+            extra_margin,
+        );
+        assert!((vv_ba.clearance.hole.unwrap().actual_nm - 250_000.0).abs() < 1e-6);
+
+        // One flashed + one completely unflashed -> barrel-only path (kills || -> && on 888, - -> + / on 889).
+        let mut vb_barrel = vb_asym.clone();
+        vb_barrel.flashed_layers = Some(LayerSet::Single(LayerId(99)));
+        let vv_bar = check_via_via(
+            &va_asym,
+            &vb_barrel,
+            &valid_layers,
+            &board,
+            &net_index,
+            extra_margin,
+        );
+        // center_dist = 750k, best_ra = 400k, best_rb = 100k -> actual = 250k -> single HoleClearance.
+        assert!(vv_bar.clearance.copper.is_none());
+        assert!((vv_bar.clearance.hole.unwrap().actual_nm - 250_000.0).abs() < 1e-6);
+
+        // check_via_pad:
+        // (a) Flashed foreign THT pad + flashed via with extra_clearance_nm + offset pad for sep_pad_drill == best_hole.
+        let mut off_tht = make_pad(
+            Point::mm(20.0, 20.0),
+            PadShape::Circle {
+                diameter: Nm(800_000),
+            },
+            Some(DrillShape::Circle(Nm(500_000))),
+            LayerSet::All,
+            Some(n2),
+        );
+        // With copper_offset = (0, 0), pad_r = 400k, drill_r = 250k; via at (20.95, 20.0) has via_r = 300k, drill_r = 150k:
+        // cp.dist = 550k -> actual_cu = 250k < 300k; via_drill sep = 550 - 150 = 400k; pad_drill sep = 950 - 300 - 250 = 400k (EQUAL!).
+        // Adding tiny y copper_offset makes cp.midpoint() != drill_loc while keeping sep_pad_drill == best_hole? Even simpler:
+        // First test sep_pad_drill < best_hole (drill_r = 550k > via_r + pad_r - drill_r):
+        let big_drill_pad = make_pad(
+            Point::mm(20.0, 20.0),
+            PadShape::Circle {
+                diameter: Nm(800_000),
+            },
+            Some(DrillShape::Circle(Nm(700_000))),
+            LayerSet::All,
+            Some(n2),
+        );
+        let vp_via = make_via(
+            n1,
+            Point::mm(20.9, 20.0),
+            Nm(600_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        // cp.dist = 500k -> actual_cu = 200k; via_drill sep = 500 - 150 = 350k; pad_drill sep = 900 - 300 - 350 = 250k (< 350k!).
+        let vp_big = check_via_pad(
+            &vp_via,
+            &big_drill_pad,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId(0)),
+            Some(LayerId(1)),
+            extra_margin,
+        );
+        assert!((vp_big.primary.copper.unwrap().actual_nm - 200_000.0).abs() < 1e-6);
+        assert!((vp_big.primary.copper.unwrap().required_nm - 300_000.0).abs() < 1e-6);
+        assert!((vp_big.primary.hole.unwrap().actual_nm - 250_000.0).abs() < 1e-6);
+
+        // Now test sep_pad_drill > best_hole (small pad drill 200k -> pad_drill sep = 500k > via_drill sep = 350k).
+        off_tht.drill = Some(DrillShape::Circle(Nm(200_000)));
+        let vp_small = check_via_pad(
+            &vp_via,
+            &off_tht,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId(0)),
+            Some(LayerId(1)),
+            extra_margin,
+        );
+        assert!((vp_small.primary.hole.unwrap().actual_nm - 350_000.0).abs() < 1e-6);
+
+        // Now test sep_pad_drill == best_hole with distinct copper_offset so cp.midpoint() != drill_loc (kills < -> <=!).
+        // Pad center at (20.0, 20.0), copper_offset = (0, 0) -> wait: shift copper_offset to (-100k, 0) so copper center is (19.9, 20.0),
+        // pad_r = 400k -> right copper edge at 20.3, via at (20.9, 20.0): cp.dist = 600k, cp.midpoint = (20.6, 20.0).
+        // via_drill = 300k (r=150k) -> best_hole = 600 - 150 = 450k.
+        // Choose pad drill so sep_pad_drill = 900 - 300 - drill_r = 450k -> drill_r = 150k (drill = 300k), drill_loc = (20.45, 20.0) != (20.6, 20.0)!
+        off_tht.copper_offset = Point::nm(-100_000, 0);
+        off_tht.drill = Some(DrillShape::Circle(Nm(300_000)));
+        board.rules.min_hole_clearance = Some(Nm(500_000));
+        let vp_eq = check_via_pad(
+            &vp_via,
+            &off_tht,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId(0)),
+            Some(LayerId(1)),
+            LegalityMargin::DRC,
+        );
+        assert_eq!(
+            vp_eq.primary.hole.unwrap().location,
+            Point::nm(20_600_000, 20_000_000)
+        );
+        board.rules.min_hole_clearance = Some(Nm(300_000));
+
+        // (b) Disjoint flashed layers: THT pad flashed ONLY on L0, via flashed ONLY on L1 -> BOTH primary and secondary!
+        let tht_l0_only = make_pad(
+            Point::mm(20.0, 20.0),
+            PadShape::Circle {
+                diameter: Nm(800_000),
+            },
+            Some(DrillShape::Circle(Nm(500_000))),
+            LayerSet::Single(LayerId(0)),
+            Some(n2),
+        );
+        let mut via_l1_only = make_via(
+            n1,
+            Point::mm(20.7, 20.0),
+            Nm(600_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        via_l1_only.flashed_layers = Some(LayerSet::Single(LayerId(1)));
+        let vp_disjoint = check_via_pad(
+            &via_l1_only,
+            &tht_l0_only,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId(0)),
+            Some(LayerId(1)),
+            LegalityMargin::DRC,
+        );
+        // Primary (L0): unflashed via barrel (r=150k) vs pad copper (cp.dist = 300k) -> actual = 150k < 300k.
+        assert_eq!(vp_disjoint.primary_layer, Some(LayerId(0)));
+        assert!((vp_disjoint.primary.hole.unwrap().actual_nm - 150_000.0).abs() < 1e-6);
+        // Secondary (L1): flashed via (r=300k) vs pad drill (r=250k) -> actual = 700 - 300 - 250 = 150k < 300k.
+        assert_eq!(vp_disjoint.secondary_layer, Some(LayerId(1)));
+        assert!((vp_disjoint.secondary.hole.unwrap().actual_nm - 150_000.0).abs() < 1e-6);
+
+        // check_track_copper_graphic with extra_clearance_nm & exact boundary (kills + -> -, - -> /).
+        let cg = CopperGraphic {
+            layer: LayerId(0),
+            shape: CopperGraphicShape::Segment {
+                start: Point::mm(2.0, 10.4),
+                end: Point::mm(8.0, 10.4),
+                width: Nm(100_000),
+            },
+        };
+        // dist = 400k - 50k = 350k; actual = 350k - 100k = 250k: passes with extra=0 (req 200k), fails with extra=100k (req 300k).
+        assert!(!check_track_copper_graphic(
+            seg_a,
+            LayerId(0),
+            n1,
+            100_000.0,
+            &cg,
+            &net_index,
+            LegalityMargin::DRC
+        ));
+        assert!(check_track_copper_graphic(
+            seg_a,
+            LayerId(0),
+            n1,
+            100_000.0,
+            &cg,
+            &net_index,
+            extra_margin
+        ));
+
+        // check_via_copper_graphic_distance exact values with extra_clearance_nm.
+        let vcg = check_via_copper_graphic_distance(
+            &vp_via,
+            500_000.0,
+            Point::ORIGIN,
+            &board,
+            &net_index,
+            extra_margin,
+        );
+        assert!((vcg.copper.unwrap().actual_nm - 200_000.0).abs() < 1e-6);
+        assert!((vcg.copper.unwrap().required_nm - 300_000.0).abs() < 1e-6);
+        assert!((vcg.hole.unwrap().actual_nm - 350_000.0).abs() < 1e-6);
+
+        // Zero min_hole_clearance suppresses HoleClearance even on overlapping copper across ALL 5 checks!
+        board.rules.min_hole_clearance = Some(Nm::ZERO);
+        let overlap_seg = Segment::new(Point::mm(20.0, 20.0), Point::mm(21.0, 20.0));
+        let tp_z = check_track_pad(
+            overlap_seg,
+            LayerId(0),
+            n1,
+            100_000.0,
+            &big_drill_pad,
+            &board,
+            LegalityMargin::DRC,
+        );
+        assert!(tp_z.copper.is_some() && tp_z.hole.is_none());
+        let tv_z = check_track_via(
+            overlap_seg,
+            LayerId(0),
+            n2,
+            100_000.0,
+            &vp_via,
+            &board,
+            &net_index,
+            LegalityMargin::DRC,
+        );
+        assert!(tv_z.copper.is_some() && tv_z.hole.is_none());
+        let vb_overlap = make_via(
+            n2,
+            Point::mm(10.1, 10.0),
+            Nm(500_000),
+            Nm(200_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        let vv_z = check_via_via(
+            &va_asym,
+            &vb_overlap,
+            &valid_layers,
+            &board,
+            &net_index,
+            LegalityMargin::DRC,
+        );
+        assert!(vv_z.clearance.copper.is_some() && vv_z.clearance.hole.is_none());
+        let vp_overlap = make_via(
+            n1,
+            Point::mm(20.1, 20.0),
+            Nm(600_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        let vp_z = check_via_pad(
+            &vp_overlap,
+            &big_drill_pad,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId(0)),
+            Some(LayerId(1)),
+            LegalityMargin::DRC,
+        );
+        assert!(vp_z.primary.copper.is_some() && vp_z.primary.hole.is_none());
+        let vcg_z = check_via_copper_graphic_distance(
+            &vp_via,
+            100_000.0,
+            Point::ORIGIN,
+            &board,
+            &net_index,
+            LegalityMargin::DRC,
+        );
+        assert!(vcg_z.copper.is_some() && vcg_z.hole.is_none());
+    }
 }

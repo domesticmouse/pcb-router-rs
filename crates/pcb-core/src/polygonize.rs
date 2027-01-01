@@ -440,7 +440,7 @@ pub fn normalize_polygon_winding(poly: &Polygon, want_ccw: bool) -> Option<Vec<P
     } else {
         poly.vertices.iter().rev().copied().collect()
     };
-    if pts.len() < 3 || !contour_in_safe_range(&pts) {
+    if !contour_in_safe_range(&pts) {
         return None;
     }
     Some(pts)
@@ -898,5 +898,213 @@ mod tests {
             Point::nm(0, 100),
         ]);
         assert_eq!(normalize_polygon_winding(&oob, true), None);
+    }
+
+    #[test]
+    fn exact_vertex_coordinates_for_capsule_round_rect_and_oval_kill_trig_mutants() {
+        // 1. half_dim_plus_clearance ExactTangent with positive clearance.
+        let circ_clr = polygonize_oval(
+            Point::ORIGIN,
+            0.0,
+            1000,
+            1000,
+            200,
+            PolygonizeMode::DRC_SLIVER,
+        )
+        .unwrap();
+        assert_eq!(circ_clr[0], Point::nm(700, 0));
+
+        // 2. Non-origin diagonal capsule (len=5000, u=(0.6,0.8), n=(-0.8,0.6), r=1000) in both modes.
+        let a = Point::nm(1000, 2000);
+        let b = Point::nm(4000, 6000);
+        let cap_drc = polygonize_capsule(a, b, 1000.0, PolygonizeMode::DRC_SLIVER).unwrap();
+        assert_eq!(cap_drc.len(), SLIVER_ARC_SEGMENTS + 2);
+        // b cap: k=0 (alpha=-pi/2), k=2 (-pi/4), k=4 (0), k=8 (+pi/2)
+        assert_eq!(cap_drc[0], Point::nm(4800, 5400));
+        let frac = std::f64::consts::FRAC_1_SQRT_2;
+        assert_eq!(
+            cap_drc[2],
+            Point::nm(
+                4000 + (1000.0 * (frac * 0.6 - frac * (-0.8))).round() as i64,
+                6000 + (1000.0 * (frac * 0.8 - frac * 0.6)).round() as i64,
+            )
+        );
+        assert_eq!(cap_drc[4], Point::nm(4600, 6800));
+        assert_eq!(cap_drc[8], Point::nm(3200, 6600));
+        // a cap: k=0 (+pi/2), k=2 (+3pi/4), k=4 (pi), k=8 (3pi/2)
+        assert_eq!(cap_drc[9], Point::nm(200, 2600));
+        assert_eq!(
+            cap_drc[11],
+            Point::nm(
+                1000 + (1000.0 * (-frac * 0.6 + frac * (-0.8))).round() as i64,
+                2000 + (1000.0 * (-frac * 0.8 + frac * 0.6)).round() as i64,
+            )
+        );
+        assert_eq!(cap_drc[13], Point::nm(400, 1200));
+        assert_eq!(cap_drc[17], Point::nm(1800, 1400));
+
+        // Circumscribed capsule exact vertex check + sides=8 (kills half_n * 2 -> half_n + 2).
+        let cap_pour = polygonize_capsule(a, b, 1000.0, PolygonizeMode::POUR_HALO).unwrap();
+        assert_eq!(cap_pour.len(), CIRCUMSCRIBED_CIRCLE_SIDES);
+        let r_v = circumscribed_radius(1000, CIRCUMSCRIBED_CIRCLE_SIDES) as f64;
+        let step = TAU / (CIRCUMSCRIBED_CIRCLE_SIDES as f64);
+        for (idx, center, base, k) in [
+            (0usize, b, -FRAC_PI_2, 0usize),
+            (3, b, -FRAC_PI_2, 3),
+            (15, b, -FRAC_PI_2, 15),
+            (16, a, FRAC_PI_2, 0),
+            (20, a, FRAC_PI_2, 4),
+        ] {
+            let alpha = base + (k as f64 + 0.5) * step;
+            let (sa, ca) = alpha.sin_cos();
+            let ox = r_v * (ca * 0.6 + sa * (-0.8));
+            let oy = r_v * (ca * 0.8 + sa * 0.6);
+            assert_eq!(
+                cap_pour[idx],
+                Point::nm(
+                    center.x.0 + ox.round() as i64,
+                    center.y.0 + oy.round() as i64
+                )
+            );
+        }
+        let cap_8 =
+            polygonize_capsule(a, b, 1000.0, PolygonizeMode::Circumscribed { sides: 8 }).unwrap();
+        assert_eq!(cap_8.len(), 8);
+
+        // 3. Round-rect: ExactTangent rejects zero dim even with positive clearance (line 266).
+        assert_eq!(
+            polygonize_round_rect(
+                Point::ORIGIN,
+                0.0,
+                0,
+                100,
+                0,
+                50,
+                PolygonizeMode::DRC_SLIVER
+            ),
+            None
+        );
+        assert_eq!(
+            polygonize_round_rect(
+                Point::ORIGIN,
+                0.0,
+                100,
+                0,
+                0,
+                50,
+                PolygonizeMode::DRC_SLIVER
+            ),
+            None
+        );
+
+        // All 4 corners of unrotated POUR_HALO sharp rect (kills +m/-m sign/op mutants).
+        let sharp_pour = polygonize_round_rect(
+            Point::nm(1000, 2000),
+            0.0,
+            2000,
+            1000,
+            0,
+            0,
+            PolygonizeMode::POUR_HALO,
+        )
+        .unwrap();
+        assert_eq!(
+            sharp_pour,
+            vec![
+                Point::nm(2016, 1484),
+                Point::nm(2016, 2516),
+                Point::nm(-16, 2516),
+                Point::nm(-16, 1484),
+            ]
+        );
+
+        // All 4 corners of rotated DRC_SLIVER sharp rect and rounded rect.
+        let (sin30, cos30) = FRAC_PI_6.sin_cos();
+        let expect_pt = |lx: f64, ly: f64| {
+            Point::nm(
+                1000 + (lx * cos30 - ly * sin30).round() as i64,
+                2000 + (lx * sin30 + ly * cos30).round() as i64,
+            )
+        };
+        let sharp_rot = polygonize_round_rect(
+            Point::nm(1000, 2000),
+            FRAC_PI_6,
+            2000,
+            1000,
+            0,
+            0,
+            PolygonizeMode::DRC_SLIVER,
+        )
+        .unwrap();
+        assert_eq!(
+            sharp_rot,
+            vec![
+                expect_pt(1000.0, -500.0),
+                expect_pt(1000.0, 500.0),
+                expect_pt(-1000.0, 500.0),
+                expect_pt(-1000.0, -500.0),
+            ]
+        );
+
+        let rr_rot = polygonize_round_rect(
+            Point::nm(1000, 2000),
+            FRAC_PI_6,
+            2000,
+            1000,
+            200,
+            0,
+            PolygonizeMode::DRC_SLIVER,
+        )
+        .unwrap();
+        assert_eq!(rr_rot.len(), SLIVER_ARC_SEGMENTS + 4);
+        let q_step = FRAC_PI_2 / 4.0;
+        let corner_specs = [
+            (0usize, 800.0, 300.0, 0.0),
+            (5, -800.0, 300.0, FRAC_PI_2),
+            (10, -800.0, -300.0, PI),
+            (15, 800.0, -300.0, 1.5 * PI),
+        ];
+        for (base_idx, cx, cy, base_ang) in corner_specs {
+            for k in [0usize, 1, 2, 4] {
+                let ang = base_ang + (k as f64) * q_step;
+                assert_eq!(
+                    rr_rot[base_idx + k],
+                    expect_pt(cx + 200.0 * ang.cos(), cy + 200.0 * ang.sin())
+                );
+            }
+        }
+
+        // 4. Oval: ExactTangent zero-dim with positive clearance + rotated wide/tall exact tips.
+        assert_eq!(
+            polygonize_oval(Point::ORIGIN, 0.0, 0, 100, 50, PolygonizeMode::DRC_SLIVER),
+            None
+        );
+        assert_eq!(
+            polygonize_oval(Point::ORIGIN, 0.0, 100, 0, 50, PolygonizeMode::DRC_SLIVER),
+            None
+        );
+        let wide_rot = polygonize_oval(
+            Point::nm(1000, 2000),
+            FRAC_PI_6,
+            3000,
+            1000,
+            0,
+            PolygonizeMode::DRC_SLIVER,
+        )
+        .unwrap();
+        assert_eq!(wide_rot[4], expect_pt(1500.0, 0.0));
+        assert_eq!(wide_rot[13], expect_pt(-1500.0, 0.0));
+
+        let tall_rot = polygonize_oval(
+            Point::nm(1000, 2000),
+            FRAC_PI_6,
+            1000,
+            3000,
+            0,
+            PolygonizeMode::DRC_SLIVER,
+        )
+        .unwrap();
+        assert_eq!(tall_rot[4], expect_pt(0.0, 1500.0));
+        assert_eq!(tall_rot[13], expect_pt(0.0, -1500.0));
     }
 }
