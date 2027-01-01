@@ -10,7 +10,7 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
   - `crates/pcb-core`: [./crates/pcb-core/README.md](./crates/pcb-core/README.md) - Canonical `i64` nanometer (`Nm`) geometry (`Point`, `Rect`, `Polygon`), BVH spatial indices, distance/margin kernels, `Board`/`BoardBuilder`, `RoutingSolution` (tracks, vias, filled zones), engine-agnostic `DebugOverlay`, opt-in `RouteObserver`/`RouteEvent`/`RoutePhase` observation seam, seeding helpers, and pluggable `Router` / `SeededRouter` traits (`Send + Sync`).
   - `crates/pcb-trace`: [./crates/pcb-trace/README.md](./crates/pcb-trace/README.md) - `std`-only in-memory indexed routing timeline (`TimelineStore`), owned `FrameSnapshot` random-access seeking, per-zone pour deduplication, and `RecordingObserver`.
   - `crates/pcb-drc`: [./crates/pcb-drc/README.md](./crates/pcb-drc/README.md) - Independent continuous-geometry DRC checker (clearances, rectangular/polygonal keepouts, non-rectangular board edges & cutouts, rotated/oval/roundrect pads, trace widths, via geometry & annular rings, no-via-in-pad, same-net drill overlap), union-find electrical connectivity verifier (including filled copper zones), dead-copper & stitching-via classification, ratsnest generation, and routing metrics.
-  - `crates/pcb-io`: [./crates/pcb-io/README.md](./crates/pcb-io/README.md) - KiCad 6–10 `.kicad_pcb` and `.kicad_pro` importer with a zero-copy iterative S-expression parser (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours) plus surgical `.kicad_pcb` round-trip export (`export_kicad_pcb_file`, `export_kicad_pcb_str`, `KicadExportOptions`).
+  - `crates/pcb-io`: [./crates/pcb-io/README.md](./crates/pcb-io/README.md) - KiCad 6–10 `.kicad_pcb` and `.kicad_pro` importer with a zero-copy iterative S-expression parser (extracts unrouted `Board` + existing reference `RoutingSolution` with arcs, cutouts, rotated/oval/roundrect pads, keepouts, and copper pours) plus surgical `.kicad_pcb` round-trip export (`export_kicad_pcb_file`, `export_kicad_pcb_str`, `KicadExportOptions`, including opt-in `emit_zone_fills` keyhole-seam pour serialization).
   - `crates/pcb-svg`: [./crates/pcb-svg/README.md](./crates/pcb-svg/README.md) - Standalone dark-theme SVG renderer for boards, non-rectangular outlines/cutouts, filled copper pours, per-layer copper, pads, vias, ratsnest, engine debug overlays, and interactive DRC violation callouts.
   - `crates/pcb-pour`: [./crates/pcb-pour/README.md](./crates/pcb-pour/README.md) - Exact-integer copper pour filler (`i_overlay`), dead-copper pruner, inner-plane SMD fanout, cross-layer pour stitching, 3-tier stranded-pad recovery, optional EMI stitching, and `PourPipeline` / `PostPourRouter` wrappers.
   - `crates/pcb-router-grid`: [./crates/pcb-router-grid/README.md](./crates/pcb-router-grid/README.md) - Multi-layer octilinear (0°/45°/90°) grid A* routing engine (`GridRouter`) with PathFinder negotiated congestion, Euclidean clearance halos, neckdown, pour-aware penalties, MST multi-pin routing, and collinear track merging.
@@ -57,12 +57,13 @@ A multi-crate Rust PCB routing workbench designed to explore and compare routing
 ```bash
 cargo test --workspace -- --nocapture
 cargo run --release -p pcb-bench -- --out target/pcb-pages
+cargo run --release -p pcb-bench -- --no-scenarios --no-svg --export-kicad target/kicad-export --export-kicad-fills -j 0
 cargo run --release --manifest-path crates/pcb-ui/Cargo.toml
 cargo run --release --manifest-path crates/pcb-tui/Cargo.toml
 pnpm --dir web install --frozen-lockfile && pnpm --dir web run dev
 ```
 
-Every harness test run emits standalone SVGs under `target/pcb-svg/<router-name>/index.html` (override with `PCB_SVG_DIR`). Running `pcb-bench` builds the full comparison dashboard at `target/pcb-pages/index.html` along with `metrics.json`.
+Every harness test run emits standalone SVGs under `target/pcb-svg/<router-name>/index.html` (override with `PCB_SVG_DIR`). Running `pcb-bench` builds the full comparison dashboard at `target/pcb-pages/index.html` along with `metrics.json`. Pass `--export-kicad <DIR>` to write routed KiCad fixture solutions to `<DIR>/<engine>/<fixture>.kicad_pcb` (with sibling `.kicad_pro` files copied alongside); add `--export-kicad-fills` to serialize `PourPipeline`'s filled copper zone polygons directly into the exported `.kicad_pcb` files instead of stripping fills for KiCad refill.
 
 ### Interactive Desktop Viewer (`pcb-ui`)
 

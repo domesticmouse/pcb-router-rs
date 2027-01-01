@@ -622,6 +622,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
         }
     }
 

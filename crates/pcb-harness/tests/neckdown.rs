@@ -3,6 +3,7 @@ use pcb_core::{
 };
 use pcb_drc::check_drc;
 use pcb_harness::{HarnessConfig, Scenario, run_scenario};
+use pcb_io::KicadExportOptions;
 use pcb_pour::PourPipeline;
 use pcb_router_grid::GridRouter;
 use pcb_svg::SvgOptions;
@@ -13,6 +14,8 @@ fn no_output_cfg() -> HarnessConfig {
         svg_options: SvgOptions::default(),
         write_reference_svgs: false,
         jobs: None,
+        kicad_export_dir: None,
+        kicad_export_options: KicadExportOptions::default(),
     }
 }
 

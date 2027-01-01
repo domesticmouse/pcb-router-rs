@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use pcb_core::{Board, LayerId, NetId, Nm, Point, RoutingSolution, ViaKind};
+use pcb_core::{
+    Board, FilledPolygon, FilledZoneKind, LayerId, NetId, Nm, Point, Rect, RoutingSolution, ViaKind,
+};
 
 use crate::sexpr::{SExprError, line_number, skip_sexpr, skip_ws_and_comments};
 
@@ -19,6 +21,13 @@ pub struct KicadExportOptions {
     pub strip_zone_fills: bool,
     /// Strip stale top-level **Teardrop** `(zone ... (attr (teardrop ...)))` blocks.
     pub strip_teardrops: bool,
+    /// Opt-in: serialize `solution.zones` (`FilledZoneKind::Pour`) directly into matching
+    /// copper `(zone ...)` blocks as KiCad `(filled_polygon ...)` S-expressions (bridging
+    /// interior holes with exact integer **Keyhole Seams** and setting `(fill yes ...)`).
+    ///
+    /// When `false` (default), `strip_zone_fills` governs whether existing zone fills are
+    /// stripped for KiCad refill or preserved verbatim.
+    pub emit_zone_fills: bool,
 }
 
 impl Default for KicadExportOptions {
@@ -26,6 +35,7 @@ impl Default for KicadExportOptions {
         Self {
             strip_zone_fills: true,
             strip_teardrops: true,
+            emit_zone_fills: false,
         }
     }
 }
@@ -42,6 +52,11 @@ pub fn export_kicad_pcb_str(
     let emitted = serialize_routing_primitives(board, solution, metadata)?;
     let copper_layer_names: HashSet<&str> =
         metadata.layer_names.values().map(String::as_str).collect();
+    let mut zone_fill_pool = if options.emit_zone_fills {
+        Some(ZoneFillPool::build(board, solution, metadata)?)
+    } else {
+        None
+    };
 
     let trimmed = skip_ws_and_comments(source_pcb);
     if !trimmed.starts_with('(') {
@@ -107,7 +122,9 @@ pub fn export_kicad_pcb_str(
                 }
                 ZoneClass::CopperZone => {
                     out.push_str(gap);
-                    if options.strip_zone_fills {
+                    if let Some(pool) = zone_fill_pool.as_mut() {
+                        patch_zone_with_fills(source_pcb, child_slice, pool, metadata, &mut out)?;
+                    } else if options.strip_zone_fills {
                         strip_zone_for_refill(source_pcb, child_slice, &mut out)?;
                     } else {
                         out.push_str(child_slice);
@@ -288,6 +305,631 @@ fn strip_fill_yes(source_pcb: &str, fill_slice: &str, out: &mut String) -> Resul
     }
     out.push_str(fill_slice);
     Ok(())
+}
+
+fn ensure_fill_yes(source_pcb: &str, fill_slice: &str, out: &mut String) -> Result<(), KicadError> {
+    let after_tag = list_body(source_pcb, fill_slice)?;
+    let mut peek = after_tag;
+    let trimmed = skip_ws_and_comments(peek);
+    if !trimmed.is_empty()
+        && !trimmed.starts_with(')')
+        && let Ok(first_tok) = skip_sexpr(&mut peek)
+        && first_tok == "yes"
+    {
+        out.push_str(fill_slice);
+        return Ok(());
+    }
+    let tag_end = offset_in(fill_slice, after_tag);
+    out.push_str(&fill_slice[..tag_end]);
+    out.push_str(" yes");
+    out.push_str(&fill_slice[tag_end..]);
+    Ok(())
+}
+
+struct PooledPolygon<'a> {
+    poly: &'a FilledPolygon,
+    bbox: Option<Rect>,
+    consumed: bool,
+}
+
+struct ZoneFillPool<'a> {
+    /// Indexed by `(net_name, layer_name)` -> pour polygons from `solution.zones`.
+    by_net_layer: HashMap<(String, String), Vec<PooledPolygon<'a>>>,
+    /// Reverse map from KiCad integer net ID -> net name (for KiCad 6–9 `(net <id>)`).
+    net_id_to_name: HashMap<u32, &'a str>,
+    /// All copper layer names present on this board.
+    all_copper_layers: Vec<&'a str>,
+}
+
+impl<'a> ZoneFillPool<'a> {
+    fn build(
+        board: &'a Board,
+        solution: &'a RoutingSolution,
+        metadata: &'a KicadMetadata,
+    ) -> Result<Self, KicadError> {
+        let net_name_by_id: HashMap<NetId, &'a str> =
+            board.nets.iter().map(|n| (n.id, n.name.as_str())).collect();
+
+        let mut by_net_layer: HashMap<(String, String), Vec<PooledPolygon<'a>>> = HashMap::new();
+        for zone in &solution.zones {
+            if zone.kind != FilledZoneKind::Pour {
+                continue;
+            }
+            let &net_name = net_name_by_id.get(&zone.net).ok_or_else(|| {
+                KicadError::Export(format!("zone net {} not found in board.nets", zone.net))
+            })?;
+            let layer_name = resolve_layer(zone.layer, metadata)?;
+            let bucket = by_net_layer
+                .entry((net_name.to_string(), layer_name.to_string()))
+                .or_default();
+            for poly in &zone.polygons {
+                if poly.is_valid() {
+                    bucket.push(PooledPolygon {
+                        poly,
+                        bbox: poly.bbox(),
+                        consumed: false,
+                    });
+                }
+            }
+        }
+
+        let mut net_id_to_name = HashMap::new();
+        if let KicadNetEncoding::IntegerIds(map) = &metadata.net_encoding {
+            for (name, &id) in map {
+                net_id_to_name.insert(id, name.as_str());
+            }
+        }
+
+        let all_copper_layers: Vec<&'a str> =
+            metadata.layer_names.values().map(String::as_str).collect();
+
+        Ok(Self {
+            by_net_layer,
+            net_id_to_name,
+            all_copper_layers,
+        })
+    }
+
+    fn take_matching(
+        &mut self,
+        net_name: &str,
+        target_layers: &[String],
+        outline_bbox: Option<Rect>,
+    ) -> Vec<(String, &'a FilledPolygon)> {
+        let mut matched = Vec::new();
+        for layer_name in target_layers {
+            let Some(bucket) = self
+                .by_net_layer
+                .get_mut(&(net_name.to_string(), layer_name.clone()))
+            else {
+                continue;
+            };
+            for item in bucket.iter_mut() {
+                if item.consumed {
+                    continue;
+                }
+                let overlaps = match (outline_bbox, item.bbox) {
+                    (Some(zb), Some(pb)) => zb.intersects(pb),
+                    _ => true,
+                };
+                if overlaps {
+                    item.consumed = true;
+                    matched.push((layer_name.clone(), item.poly));
+                }
+            }
+        }
+        matched
+    }
+}
+
+struct ZoneHeader {
+    net_name: Option<String>,
+    target_layers: Vec<String>,
+    outline_bbox: Option<Rect>,
+}
+
+fn parse_zone_header(
+    source_pcb: &str,
+    zone_slice: &str,
+    pool: &ZoneFillPool<'_>,
+    metadata: &KicadMetadata,
+) -> Result<ZoneHeader, KicadError> {
+    let mut rest = list_body(source_pcb, zone_slice)?;
+    let mut explicit_net_name: Option<String> = None;
+    let mut net_token_name: Option<String> = None;
+    let mut target_layers: Vec<String> = Vec::new();
+    let mut outline_bbox: Option<Rect> = None;
+
+    loop {
+        let next = skip_ws_and_comments(rest);
+        if next.is_empty() || next.starts_with(')') {
+            break;
+        }
+        let child = skip_sexpr_in(source_pcb, &mut rest)?;
+        match list_tag(child) {
+            Some("net_name") => {
+                let mut inner = list_body(source_pcb, child)?;
+                if let Ok(tok) = skip_sexpr_in(source_pcb, &mut inner) {
+                    explicit_net_name = Some(unquote_simple_atom(tok).to_string());
+                }
+            }
+            Some("net") => {
+                let mut inner = list_body(source_pcb, child)?;
+                if let Ok(tok) = skip_sexpr_in(source_pcb, &mut inner) {
+                    if tok.starts_with('"') {
+                        net_token_name = Some(unquote_simple_atom(tok).to_string());
+                    } else if let Ok(id) = tok.parse::<u32>()
+                        && let Some(&name) = pool.net_id_to_name.get(&id)
+                    {
+                        net_token_name = Some(name.to_string());
+                    }
+                }
+            }
+            Some("layer" | "layers") => {
+                let mut inner = list_body(source_pcb, child)?;
+                loop {
+                    let t_next = skip_ws_and_comments(inner);
+                    if t_next.is_empty() || t_next.starts_with(')') {
+                        break;
+                    }
+                    let tok = skip_sexpr_in(source_pcb, &mut inner)?;
+                    let name = unquote_simple_atom(tok);
+                    if name == "*.Cu" {
+                        for &l in &pool.all_copper_layers {
+                            if !target_layers.iter().any(|x| x == l) {
+                                target_layers.push(l.to_string());
+                            }
+                        }
+                    } else if name == "F&B.Cu" {
+                        for &l in &["F.Cu", "B.Cu"] {
+                            if pool.all_copper_layers.contains(&l)
+                                && !target_layers.iter().any(|x| x == l)
+                            {
+                                target_layers.push(l.to_string());
+                            }
+                        }
+                    } else if pool.all_copper_layers.contains(&name)
+                        && !target_layers.iter().any(|x| x == name)
+                    {
+                        target_layers.push(name.to_string());
+                    }
+                }
+            }
+            Some("polygon") => {
+                outline_bbox = parse_polygon_bbox(source_pcb, child, metadata)?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ZoneHeader {
+        net_name: explicit_net_name.or(net_token_name),
+        target_layers,
+        outline_bbox,
+    })
+}
+
+fn parse_polygon_bbox(
+    source_pcb: &str,
+    polygon_slice: &str,
+    metadata: &KicadMetadata,
+) -> Result<Option<Rect>, KicadError> {
+    let mut rest = list_body(source_pcb, polygon_slice)?;
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    let mut count = 0usize;
+
+    loop {
+        let next = skip_ws_and_comments(rest);
+        if next.is_empty() || next.starts_with(')') {
+            break;
+        }
+        let child = skip_sexpr_in(source_pcb, &mut rest)?;
+        if list_tag(child) == Some("pts") {
+            let mut pts_rest = list_body(source_pcb, child)?;
+            loop {
+                let p_next = skip_ws_and_comments(pts_rest);
+                if p_next.is_empty() || p_next.starts_with(')') {
+                    break;
+                }
+                let pt_expr = skip_sexpr_in(source_pcb, &mut pts_rest)?;
+                if list_tag(pt_expr) == Some("xy") {
+                    let mut xy_rest = list_body(source_pcb, pt_expr)?;
+                    if let (Ok(xs), Ok(ys)) = (
+                        skip_sexpr_in(source_pcb, &mut xy_rest),
+                        skip_sexpr_in(source_pcb, &mut xy_rest),
+                    ) && let (Ok(xmm), Ok(ymm)) = (xs.parse::<f64>(), ys.parse::<f64>())
+                    {
+                        let p = metadata.coord_transform.from_kicad_mm((xmm, ymm));
+                        min_x = min_x.min(p.x.0);
+                        min_y = min_y.min(p.y.0);
+                        max_x = max_x.max(p.x.0);
+                        max_y = max_y.max(p.y.0);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if count == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(Rect::new(
+            Point::new(Nm(min_x), Nm(min_y)),
+            Point::new(Nm(max_x), Nm(max_y)),
+        )))
+    }
+}
+
+fn patch_zone_with_fills(
+    source_pcb: &str,
+    zone_slice: &str,
+    pool: &mut ZoneFillPool<'_>,
+    metadata: &KicadMetadata,
+    out: &mut String,
+) -> Result<(), KicadError> {
+    let header = parse_zone_header(source_pcb, zone_slice, pool, metadata)?;
+    let matched = match header.net_name.as_deref() {
+        Some(net_name) => pool.take_matching(net_name, &header.target_layers, header.outline_bbox),
+        None => Vec::new(),
+    };
+    let has_fills = !matched.is_empty();
+
+    let mut rest = list_body(source_pcb, zone_slice)?;
+    let header_end = offset_in(zone_slice, rest);
+    out.push_str(&zone_slice[..header_end]);
+
+    loop {
+        let gap_start = offset_in(zone_slice, rest);
+        let next = skip_ws_and_comments(rest);
+        if next.is_empty() || next.starts_with(')') {
+            let tail = &zone_slice[gap_start..];
+            if has_fills {
+                for (layer_name, poly) in &matched {
+                    let ring = flatten_filled_polygon_keyhole(poly);
+                    if ring.len() < 3 {
+                        continue;
+                    }
+                    out.push_str("\n\t\t(filled_polygon\n\t\t\t(layer ");
+                    write_quoted_sexpr(out, layer_name);
+                    out.push_str(")\n\t\t\t(pts");
+                    for (idx, &pt) in ring.iter().enumerate() {
+                        if idx % 4 == 0 {
+                            out.push_str("\n\t\t\t\t");
+                        } else {
+                            out.push(' ');
+                        }
+                        let (xmm, ymm) = metadata.coord_transform.to_kicad_mm(pt);
+                        out.push_str("(xy ");
+                        write_mm(out, xmm);
+                        out.push(' ');
+                        write_mm(out, ymm);
+                        out.push(')');
+                    }
+                    out.push_str("\n\t\t\t)\n\t\t)");
+                }
+            }
+            out.push_str(tail);
+            return Ok(());
+        }
+        let expr_start = offset_in(zone_slice, next);
+        let child = skip_sexpr_in(source_pcb, &mut rest)?;
+        let gap = &zone_slice[gap_start..expr_start];
+
+        match list_tag(child) {
+            Some("filled_polygon") => {
+                push_gap_comments(out, gap);
+            }
+            Some("fill") => {
+                out.push_str(gap);
+                if has_fills {
+                    ensure_fill_yes(source_pcb, child, out)?;
+                } else {
+                    strip_fill_yes(source_pcb, child, out)?;
+                }
+            }
+            _ => {
+                out.push_str(gap);
+                out.push_str(child);
+            }
+        }
+    }
+}
+
+/// Flatten a hole-aware [`FilledPolygon`] (`outer \ union(holes)`) into a single closed
+/// vertex ring compatible with KiCad's `(filled_polygon (pts ...))` format by bridging each
+/// interior hole to the outer ring with a non-crossing zero-width **Keyhole Seam** using
+/// exact `i128` arithmetic (Eberly's ear-clipping hole-bridging algorithm).
+pub(crate) fn flatten_filled_polygon_keyhole(fp: &FilledPolygon) -> Vec<Point> {
+    let mut ring = clean_ring(&fp.outer.vertices);
+    if ring.len() < 3 {
+        return Vec::new();
+    }
+    // Ensure outer ring is CCW (positive signed area in mathematical +Y up).
+    if twice_signed_area(&ring) < 0 {
+        ring.reverse();
+    }
+    if fp.holes.is_empty() {
+        return ring;
+    }
+
+    // Collect valid holes oriented CW (negative signed area) and sort by rightmost vertex descending.
+    let mut holes: Vec<(Vec<Point>, usize)> = fp
+        .holes
+        .iter()
+        .filter_map(|h| {
+            let mut verts = clean_ring(&h.vertices);
+            if verts.len() < 3 {
+                return None;
+            }
+            if twice_signed_area(&verts) > 0 {
+                verts.reverse();
+            }
+            let m_idx = rightmost_vertex_index(&verts);
+            Some((verts, m_idx))
+        })
+        .collect();
+
+    holes.sort_by(|(ha, ma), (hb, mb)| {
+        let pa = ha[*ma];
+        let pb = hb[*mb];
+        pb.x.cmp(&pa.x).then_with(|| pb.y.cmp(&pa.y))
+    });
+
+    for (hole, m_idx) in holes {
+        let m = hole[m_idx];
+        let Some(p_idx) = find_bridge_vertex(&ring, m) else {
+            continue;
+        };
+        let mut merged = Vec::with_capacity(ring.len() + hole.len() + 2);
+        merged.extend_from_slice(&ring[..=p_idx]);
+        merged.extend_from_slice(&hole[m_idx..]);
+        merged.extend_from_slice(&hole[..=m_idx]);
+        merged.extend_from_slice(&ring[p_idx..]);
+        ring = merged;
+    }
+
+    ring
+}
+
+fn clean_ring(verts: &[Point]) -> Vec<Point> {
+    let mut out = Vec::with_capacity(verts.len());
+    for &p in verts {
+        if out.last().copied() != Some(p) {
+            out.push(p);
+        }
+    }
+    while out.len() > 1 && out.first() == out.last() {
+        out.pop();
+    }
+    out
+}
+
+fn twice_signed_area(ring: &[Point]) -> i128 {
+    let n = ring.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut sum = 0i128;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        sum += i128::from(a.x.0) * i128::from(b.y.0) - i128::from(b.x.0) * i128::from(a.y.0);
+    }
+    sum
+}
+
+fn rightmost_vertex_index(ring: &[Point]) -> usize {
+    ring.iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.x.cmp(&b.x).then_with(|| a.y.cmp(&b.y)))
+        .map_or(0, |(idx, _)| idx)
+}
+
+#[derive(Copy, Clone)]
+struct RationalX {
+    num: i128,
+    den: i128, // strictly > 0
+}
+
+impl RationalX {
+    fn cmp_val(self, other: Self) -> std::cmp::Ordering {
+        (self.num * other.den).cmp(&(other.num * self.den))
+    }
+}
+
+fn cross_i128(o: Point, a: Point, b: Point) -> i128 {
+    (i128::from(a.x.0) - i128::from(o.x.0)) * (i128::from(b.y.0) - i128::from(o.y.0))
+        - (i128::from(a.y.0) - i128::from(o.y.0)) * (i128::from(b.x.0) - i128::from(o.x.0))
+}
+
+fn in_interior_cone(prev: Point, curr: Point, next: Point, target: Point) -> bool {
+    let turn = cross_i128(prev, curr, next);
+    let c1 = cross_i128(prev, curr, target);
+    let c2 = cross_i128(curr, next, target);
+    if turn >= 0 {
+        // Convex or straight vertex in CCW ring: target must be left-of-or-on both edges.
+        c1 >= 0 && c2 >= 0
+    } else {
+        // Reflex vertex in CCW ring: target must be left-of-or-on at least one edge.
+        c1 >= 0 || c2 >= 0
+    }
+}
+
+fn select_vertex_occurrence(ring: &[Point], target_pt: Point, m: Point, fallback: usize) -> usize {
+    let n = ring.len();
+    for (i, &pt) in ring.iter().enumerate() {
+        if pt == target_pt {
+            let prev = ring[(i + n - 1) % n];
+            let next = ring[(i + 1) % n];
+            if in_interior_cone(prev, pt, next, m) {
+                return i;
+            }
+        }
+    }
+    fallback
+}
+
+fn find_bridge_vertex(ring: &[Point], m: Point) -> Option<usize> {
+    let n = ring.len();
+    if n < 3 {
+        return None;
+    }
+
+    let mx = i128::from(m.x.0);
+    let my = i128::from(m.y.0);
+
+    // 1. Cast +X ray from M to find closest intersection with any edge of `ring`.
+    let mut best_hit: Option<(RationalX, usize, usize, bool)> = None; // (x, a_idx, b_idx, exact_vertex)
+
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let a = ring[i];
+        let b = ring[j];
+        let ay = i128::from(a.y.0);
+        let by = i128::from(b.y.0);
+        let ax = i128::from(a.x.0);
+        let bx = i128::from(b.x.0);
+
+        if ay == my && by == my {
+            if ax.max(bx) >= mx {
+                let (v_idx, vx) = if ax >= mx && bx >= mx {
+                    if ax <= bx { (i, ax) } else { (j, bx) }
+                } else {
+                    (if ax >= mx { i } else { j }, mx)
+                };
+                let cand = RationalX { num: vx, den: 1 };
+                let better = best_hit
+                    .is_none_or(|(bx_r, _, _, _)| cand.cmp_val(bx_r) == std::cmp::Ordering::Less);
+                if better {
+                    best_hit = Some((cand, v_idx, v_idx, true));
+                }
+            }
+            continue;
+        }
+
+        if (ay <= my && by >= my) || (by <= my && ay >= my) {
+            let (dy, num) = if by > ay {
+                (by - ay, ax * (by - ay) + (my - ay) * (bx - ax))
+            } else {
+                (ay - by, bx * (ay - by) + (my - by) * (ax - bx))
+            };
+            // Check intersection x >= mx
+            if num < mx * dy {
+                continue;
+            }
+            let cand = RationalX { num, den: dy };
+            let exact_v = (ay == my && ax * dy == num) || (by == my && bx * dy == num);
+            let better = match best_hit {
+                None => true,
+                Some((bx_r, _, _, prev_exact)) => match cand.cmp_val(bx_r) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => exact_v && !prev_exact,
+                    std::cmp::Ordering::Greater => false,
+                },
+            };
+            if better {
+                if ay == my && ax * dy == num {
+                    best_hit = Some((cand, i, i, true));
+                } else if by == my && bx * dy == num {
+                    best_hit = Some((cand, j, j, true));
+                } else {
+                    best_hit = Some((cand, i, j, false));
+                }
+            }
+        }
+    }
+
+    let (ix, a_idx, b_idx, exact_vertex) = best_hit?;
+    if exact_vertex {
+        let p = ring[a_idx];
+        return Some(select_vertex_occurrence(ring, p, m, a_idx));
+    }
+
+    // 2. Choose endpoint P of the intersected edge with larger X (tie-break: closer Y to M.y).
+    let a = ring[a_idx];
+    let b = ring[b_idx];
+    let p_idx = if a.x > b.x {
+        a_idx
+    } else if b.x > a.x {
+        b_idx
+    } else if (i128::from(a.y.0) - my).abs() <= (i128::from(b.y.0) - my).abs() {
+        a_idx
+    } else {
+        b_idx
+    };
+    let p = ring[p_idx];
+
+    // 3. Check if any vertex R of `ring` lies inside/on triangle (M, I, P).
+    // Scale coordinates by ix.den > 0 so I = (ix.num, my * ix.den) is exact integer.
+    let den = ix.den;
+    let m_sx = mx * den;
+    let m_sy = my * den;
+    let i_sx = ix.num;
+    let i_sy = my * den;
+    let p_sx = i128::from(p.x.0) * den;
+    let p_sy = i128::from(p.y.0) * den;
+
+    let tri_sign = (i_sx - m_sx) * (p_sy - m_sy) - (i_sy - m_sy) * (p_sx - m_sx);
+
+    let mut chosen_idx = p_idx;
+    let mut best_slope: Option<(i128, i128, i128)> = None; // (abs_dy, dx, dist2)
+
+    if tri_sign != 0 {
+        for (r_idx, &r) in ring.iter().enumerate() {
+            if r == p || r == m {
+                continue;
+            }
+            let rx = i128::from(r.x.0);
+            let ry = i128::from(r.y.0);
+            if rx < mx {
+                continue;
+            }
+            let r_sx = rx * den;
+            let r_sy = ry * den;
+
+            let c_mi = (i_sx - m_sx) * (r_sy - m_sy) - (i_sy - m_sy) * (r_sx - m_sx);
+            let c_ip = (p_sx - i_sx) * (r_sy - i_sy) - (p_sy - i_sy) * (r_sx - i_sx);
+            let c_pm = (m_sx - p_sx) * (r_sy - p_sy) - (m_sy - p_sy) * (r_sx - p_sx);
+
+            let inside = if tri_sign > 0 {
+                c_mi >= 0 && c_ip >= 0 && c_pm >= 0
+            } else {
+                c_mi <= 0 && c_ip <= 0 && c_pm <= 0
+            };
+            if !inside {
+                continue;
+            }
+
+            let dx = rx - mx;
+            let abs_dy = (ry - my).abs();
+            let dist2 = dx * dx + abs_dy * abs_dy;
+
+            let is_better = match best_slope {
+                None => true,
+                Some((b_dy, b_dx, b_d2)) => {
+                    // Minimize angle = abs_dy / dx (handle dx == 0 gracefully).
+                    let lhs = abs_dy * b_dx;
+                    let rhs = b_dy * dx;
+                    match lhs.cmp(&rhs) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Equal => dist2 < b_d2,
+                        std::cmp::Ordering::Greater => false,
+                    }
+                }
+            };
+            if is_better {
+                best_slope = Some((abs_dy, dx, dist2));
+                chosen_idx = r_idx;
+            }
+        }
+    }
+
+    let chosen_pt = ring[chosen_idx];
+    Some(select_vertex_occurrence(ring, chosen_pt, m, chosen_idx))
 }
 
 fn skip_sexpr_in<'a>(source_pcb: &str, rest: &mut &'a str) -> Result<&'a str, KicadError> {

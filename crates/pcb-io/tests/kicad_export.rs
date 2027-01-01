@@ -281,6 +281,7 @@ fn surgical_export_preserves_non_routing_blocks_and_strips_fills_and_teardrops()
         &KicadExportOptions {
             strip_zone_fills: false,
             strip_teardrops: false,
+            emit_zone_fills: false,
         },
     )
     .expect("export without stripping should succeed");
@@ -1049,4 +1050,79 @@ fn unused_layers_and_microvia_import_and_surgical_roundtrip() {
     )
     .expect("board without microvias should import");
     assert!(!loaded_no_micro.board.rules.allow_microvias);
+}
+
+#[test]
+fn emit_zone_fills_serializes_hole_aware_pours_and_reloads_cleanly() {
+    use pcb_core::{FilledPolygon, FilledZone, FilledZoneKind, Polygon};
+
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/kicad/sample_breakout.kicad_pcb");
+    let source_pcb = fs::read_to_string(&fixture_path).expect("read sample_breakout");
+    let loaded = load_kicad_pcb_file(&fixture_path, &KicadLoadOptions::default())
+        .expect("load sample_breakout");
+
+    let gnd = loaded
+        .board
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("sample_breakout has GND")
+        .id;
+    let bottom = loaded.board.bottom_layer().expect("bottom layer");
+
+    // Outer 20x5mm rectangle with two disjoint interior 2x2mm holes.
+    let outer = Polygon::new(vec![
+        Point::mm(1.0, 0.5),
+        Point::mm(21.0, 0.5),
+        Point::mm(21.0, 5.5),
+        Point::mm(1.0, 5.5),
+    ]);
+    let hole1 = Polygon::new(vec![
+        Point::mm(4.0, 2.0),
+        Point::mm(4.0, 4.0),
+        Point::mm(6.0, 4.0),
+        Point::mm(6.0, 2.0),
+    ]);
+    let hole2 = Polygon::new(vec![
+        Point::mm(14.0, 2.0),
+        Point::mm(14.0, 4.0),
+        Point::mm(16.0, 4.0),
+        Point::mm(16.0, 2.0),
+    ]);
+    let fp = FilledPolygon::new(outer, vec![hole1, hole2]);
+    let expected_area = fp.area_nm2();
+
+    let mut sol = loaded.reference.clone();
+    sol.zones = vec![FilledZone {
+        net: gnd,
+        layer: bottom,
+        kind: FilledZoneKind::Pour,
+        clearance: None,
+        polygons: vec![fp.clone()],
+    }];
+
+    let opts = KicadExportOptions {
+        emit_zone_fills: true,
+        ..KicadExportOptions::default()
+    };
+    let exported = export_kicad_pcb_str(&source_pcb, &loaded.board, &sol, &loaded.metadata, &opts)
+        .expect("export with emit_zone_fills should succeed");
+
+    assert!(exported.contains("(filled_polygon"));
+    let reimported = parse_kicad_pcb_str(&exported, None, &KicadLoadOptions::default())
+        .expect("re-import exported board with filled polygons");
+    assert_eq!(reimported.metadata.filled_polygons_count, 1);
+    assert_eq!(reimported.reference.zones.len(), 1);
+    let re_poly = &reimported.reference.zones[0].polygons[0];
+    assert_eq!(
+        re_poly.area_nm2(),
+        expected_area,
+        "keyhole-bridged polygon must preserve exact net area"
+    );
+    // Copper point inside outer and outside holes -> true
+    assert!(re_poly.contains_point(Point::mm(10.0, 3.0)));
+    // Centers of both holes -> false
+    assert!(!re_poly.contains_point(Point::mm(5.0, 3.0)));
+    assert!(!re_poly.contains_point(Point::mm(15.0, 3.0)));
 }
