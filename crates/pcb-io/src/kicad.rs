@@ -1886,8 +1886,9 @@ mod tests {
         )"#;
         let tiny =
             parse_kicad_pcb_str(tiny_pcb, None, &KicadLoadOptions::default()).expect("tiny board");
-        assert_eq!(tiny.board.outline.width(), Nm::from_mm(10.0));
-        assert_eq!(tiny.board.outline.height(), Nm::from_mm(10.0));
+        assert_eq!(tiny.board.outline.min, Point::ORIGIN);
+        assert_eq!(tiny.board.outline.max, Point::mm(10.0, 10.0));
+        assert_eq!(tiny.metadata.coord_transform.max_y_mm, 17.0);
 
         // 4. Rectangular Edge.Cuts with overhanging pad expands outline_rect beyond the Edge.Cuts
         //    loop, so outline_polygon must be preserved (kills max_y difference/division mutants).
