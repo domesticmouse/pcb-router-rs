@@ -205,11 +205,20 @@ dependencies = [
  "js-sys",
  "pcb-core",
  "pcb-io",
+ "pcb-trace",
+ "pcb-workbench",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "pcb-workbench"
+version = "0.1.0"
+dependencies = [
+ "pcb-core",
  "pcb-pour",
  "pcb-router-grid",
  "pcb-router-shape",
  "pcb-trace",
- "wasm-bindgen",
 ]
 
 [[package]]

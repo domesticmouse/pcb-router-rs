@@ -3,25 +3,7 @@
 #![forbid(unsafe_code)]
 
 use pcb_core::{FilledPolygon, Point, Rect};
-
-/// Convert a single nanometer coordinate to board-center-relative `f32` millimeters.
-#[inline]
-pub fn nm_to_rel_mm(coord_nm: i64, origin_nm: i64) -> f32 {
-    ((coord_nm - origin_nm) as f64 * 1e-6) as f32
-}
-
-/// Convert a nanometer length/radius/dimension to `f32` millimeters.
-#[inline]
-pub fn nm_len_to_mm(len_nm: i64) -> f32 {
-    (len_nm as f64 * 1e-6) as f32
-}
-
-/// Convert a nanometer diameter or full extent to its half-length (radius / half-extent)
-/// in `f32` millimeters.
-#[inline]
-pub fn nm_half_to_mm(len_nm: i64) -> f32 {
-    (len_nm as f64 * 0.5e-6) as f32
-}
+pub use pcb_workbench::camera::{nm_half_to_mm, nm_len_to_mm, nm_to_rel_mm};
 
 /// Validate that `base_vertex` and all local indices `0..added_vertices` fit in `u32`
 /// without overflow, returning `Some(base_u32)` when safe.

@@ -17,6 +17,7 @@ on:
       - "fixtures/kicad/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "scripts/check_manifest_drift.py"
       - ".github/workflows/tui.yml"
   pull_request:
     branches: ["main"]
@@ -56,7 +57,7 @@ jobs:
           run=false
           while IFS= read -r -d '' f; do
             case "$f" in
-              crates/pcb-tui/*|crates/pcb-workbench/*|crates/pcb-core/*|crates/pcb-trace/*|crates/pcb-pour/*|crates/pcb-router-*/*|crates/pcb-io/*|crates/pcb-svg/*|crates/pcb-drc/*|crates/pcb-harness/*|fixtures/kicad/*|Cargo.toml|Cargo.lock|.github/workflows/tui.yml)
+              crates/pcb-tui/*|crates/pcb-workbench/*|crates/pcb-core/*|crates/pcb-trace/*|crates/pcb-pour/*|crates/pcb-router-*/*|crates/pcb-io/*|crates/pcb-svg/*|crates/pcb-drc/*|crates/pcb-harness/*|fixtures/kicad/*|Cargo.toml|Cargo.lock|scripts/check_manifest_drift.py|.github/workflows/tui.yml)
                 run=true
                 break
                 ;;
@@ -103,6 +104,9 @@ jobs:
 
       - name: Check pcb-tui licenses with cargo-deny
         run: cargo deny --locked --manifest-path crates/pcb-tui/Cargo.toml check licenses
+
+      - name: Check manifest and deny.toml parity
+        run: python3 scripts/check_manifest_drift.py
 
   pcb-tui:
     needs: [changes, pcb-tui-ci]

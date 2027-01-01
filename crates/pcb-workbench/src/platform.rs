@@ -4,6 +4,7 @@
 //! Isolating filesystem I/O and background thread execution here keeps `state.rs`, `camera.rs`,
 //! `palette.rs`, and `pcb-trace` free of OS-specific calls.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,9 +20,6 @@ use pcb_core::{
 pub use pcb_harness::FixtureSummary;
 use pcb_harness::{default_fixtures_dir, list_manifest_fixtures, load_fixture_board};
 use pcb_io::{KicadLoadOptions, load_kicad_pcb_file};
-use pcb_pour::PourPipeline;
-use pcb_router_grid::GridRouter;
-use pcb_router_shape::ShapeRouter;
 use pcb_trace::{TimelineLimits, TimelineStore};
 
 use crate::state::{EngineMode, RunStatus};
@@ -86,6 +84,186 @@ pub fn load_fixture_in(dir: &Path, id: &str) -> Result<(Board, RoutingSolution),
 /// Load a KiCad fixture board and its reference routing solution from the configured fixtures dir.
 pub fn load_fixture(id: &str) -> Result<(Board, RoutingSolution), String> {
     load_fixture_in(&fixtures_dir(), id)
+}
+
+/// Request specifying which board source to parse off the main UI/TUI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoardLoadRequest {
+    /// Load a named fixture from `fixtures_dir`.
+    Fixture {
+        /// Directory containing `manifest.json` and fixture `.kicad_pcb` files.
+        fixtures_dir: PathBuf,
+        /// Fixture identifier from `manifest.json`.
+        id: String,
+    },
+    /// Load a standalone local `.kicad_pcb` file (automatically picking up sibling `.kicad_pro`).
+    LocalFile(PathBuf),
+}
+
+impl BoardLoadRequest {
+    /// Human-readable display label for loading indicators and error messages.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Fixture { id, .. } => id.clone(),
+            Self::LocalFile(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+        }
+    }
+}
+
+/// Result produced by [`BoardLoader`] once background parsing finishes.
+#[derive(Clone, Debug)]
+pub struct BoardLoadCompletion {
+    /// Monotonic generation assigned when this load was initiated.
+    pub generation: u64,
+    /// Original request that produced this completion.
+    pub request: BoardLoadRequest,
+    /// Parsed board, reference solution, and warnings — or a human-readable error message.
+    pub result: Result<LoadedBoard, String>,
+}
+
+/// Execute a [`BoardLoadRequest`] synchronously.
+pub fn load_board_request(request: &BoardLoadRequest) -> Result<LoadedBoard, String> {
+    match request {
+        BoardLoadRequest::Fixture { fixtures_dir, id } => {
+            let (board, reference) = load_fixture_in(fixtures_dir, id)?;
+            Ok(LoadedBoard {
+                board,
+                reference,
+                warnings: Vec::new(),
+            })
+        }
+        BoardLoadRequest::LocalFile(path) => load_kicad_file(path),
+    }
+}
+
+/// Generation-tracked background board loader for non-blocking in-app board and fixture switches.
+///
+/// Each [`BoardLoader::start_load`] call increments a monotonic generation counter and parses
+/// `.kicad_pcb` / `.kicad_pro` off the UI thread. Stale completions from superseded requests are
+/// discarded automatically.
+pub struct BoardLoader {
+    current_generation: Arc<AtomicU64>,
+    completed: Arc<Mutex<Option<BoardLoadCompletion>>>,
+    in_flight: Option<(u64, BoardLoadRequest)>,
+}
+
+impl Default for BoardLoader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoardLoader {
+    /// Create an idle [`BoardLoader`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            current_generation: Arc::new(AtomicU64::new(0)),
+            completed: Arc::new(Mutex::new(None)),
+            in_flight: None,
+        }
+    }
+
+    /// Returns `true` while a board load request is currently executing in the background.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Return the currently in-flight [`BoardLoadRequest`], if any.
+    #[must_use]
+    pub fn pending_request(&self) -> Option<&BoardLoadRequest> {
+        self.in_flight.as_ref().map(|(_, req)| req)
+    }
+
+    /// Return the latest generation counter.
+    #[must_use]
+    pub fn current_generation(&self) -> u64 {
+        self.current_generation.load(Ordering::Acquire)
+    }
+
+    /// Cancel any in-flight load by advancing the generation counter so its completion is discarded.
+    pub fn cancel(&mut self) {
+        self.current_generation.fetch_add(1, Ordering::AcqRel);
+        self.in_flight = None;
+        *self.completed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Start loading `request` on a background thread, superseding any earlier in-flight load.
+    ///
+    /// Returns the monotonic generation assigned to this request.
+    pub fn start_load(&mut self, request: BoardLoadRequest) -> u64 {
+        self.start_load_with(request, load_board_request)
+    }
+
+    fn start_load_with<F>(&mut self, request: BoardLoadRequest, loader: F) -> u64
+    where
+        F: FnOnce(&BoardLoadRequest) -> Result<LoadedBoard, String> + Send + 'static,
+    {
+        let generation = self.current_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.in_flight = Some((generation, request.clone()));
+        *self.completed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let current_gen = Arc::clone(&self.current_generation);
+        let completed = Arc::clone(&self.completed);
+
+        let spawn_res = thread::Builder::new()
+            .name("pcb-board-loader".into())
+            .spawn(move || {
+                let result = match catch_unwind(AssertUnwindSafe(|| loader(&request))) {
+                    Ok(res) => res,
+                    Err(payload) => Err(format!(
+                        "board loader panicked: {}",
+                        panic_payload_message(payload)
+                    )),
+                };
+                if current_gen.load(Ordering::Acquire) == generation {
+                    let mut slot = completed.lock().unwrap_or_else(|e| e.into_inner());
+                    if current_gen.load(Ordering::Acquire) == generation {
+                        *slot = Some(BoardLoadCompletion {
+                            generation,
+                            request,
+                            result,
+                        });
+                    }
+                }
+            });
+
+        if let Err(err) = spawn_res {
+            let mut slot = self.completed.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(BoardLoadCompletion {
+                generation,
+                request: self
+                    .in_flight
+                    .as_ref()
+                    .map(|(_, r)| r.clone())
+                    .expect("in_flight just set"),
+                result: Err(format!("failed to spawn board loader thread: {err}")),
+            });
+        }
+
+        generation
+    }
+
+    /// Poll for a completed load matching the current generation, discarding stale completions.
+    pub fn poll(&mut self) -> Option<BoardLoadCompletion> {
+        let comp = self
+            .completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        let expected = self.current_generation.load(Ordering::Acquire);
+        if comp.generation == expected {
+            self.in_flight = None;
+            Some(comp)
+        } else {
+            None
+        }
+    }
 }
 
 /// Shared handle returned to the UI thread for observing an active or completed background run.
@@ -459,22 +637,25 @@ struct WorkerObserver {
     current_phase: Arc<Mutex<Option<RoutePhase>>>,
     cancel_flag: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
-    last_pours: Vec<Arc<FilledZone>>,
+    last_pours: HashSet<Arc<FilledZone>>,
 }
 
 impl WorkerObserver {
     fn dedup_pours(&mut self, zones: Vec<FilledZone>) -> Vec<Arc<FilledZone>> {
+        let mut next_pours = HashSet::with_capacity(zones.len());
         let deduped: Vec<Arc<FilledZone>> = zones
             .into_iter()
             .map(|zone| {
-                if let Some(existing) = self.last_pours.iter().find(|p| p.as_ref() == &zone) {
+                let arc = if let Some(existing) = self.last_pours.get(&zone) {
                     Arc::clone(existing)
                 } else {
                     Arc::new(zone)
-                }
+                };
+                next_pours.insert(Arc::clone(&arc));
+                arc
             })
             .collect();
-        self.last_pours = deduped.clone();
+        self.last_pours = next_pours;
         deduped
     }
 }
@@ -570,19 +751,11 @@ fn worker_loop(mailbox: Arc<(Mutex<MailboxState>, Condvar)>, shutdown_flag: Arc<
             current_phase: Arc::clone(&req.current_phase),
             cancel_flag: Arc::clone(&req.cancel_flag),
             shutdown_flag: Arc::clone(&shutdown_flag),
-            last_pours: Vec::new(),
+            last_pours: HashSet::new(),
         };
 
-        let outcome = catch_unwind(AssertUnwindSafe(|| match req.mode {
-            EngineMode::GridRouter => {
-                let pipeline = PourPipeline::new(GridRouter::default());
-                pipeline.route_observed(&req.board, Some(&mut observer))
-            }
-            EngineMode::ShapeRouter => {
-                let pipeline = PourPipeline::new(ShapeRouter::default());
-                pipeline.route_observed(&req.board, Some(&mut observer))
-            }
-            EngineMode::KiCadReference => Err(RouteError::Cancelled),
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            crate::route_observed(req.mode, &req.board, Some(&mut observer))
         }));
 
         let final_status = match outcome {
@@ -606,6 +779,7 @@ fn worker_loop(mailbox: Arc<(Mutex<MailboxState>, Condvar)>, shutdown_flag: Arc<
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::ffi::OsStr;
     use std::fs;
 
@@ -996,7 +1170,7 @@ mod tests {
             current_phase: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
-            last_pours: Vec::new(),
+            last_pours: HashSet::new(),
         };
 
         for _ in 0..6 {
@@ -1046,7 +1220,7 @@ mod tests {
             current_phase: Arc::clone(&current_phase),
             cancel_flag: Arc::clone(&cancel_flag),
             shutdown_flag: Arc::clone(&shutdown_flag),
-            last_pours: Vec::new(),
+            last_pours: HashSet::new(),
         };
 
         let make_zone = |x_max: f64| FilledZone {
@@ -1147,5 +1321,114 @@ mod tests {
         let controller = RunController::new();
         controller.cancel_active();
         assert!(controller.shutdown(SHUTDOWN_WAIT_LIMIT));
+    }
+
+    #[test]
+    fn board_loader_loads_fixture_and_local_file_off_main_thread() {
+        let mut loader = BoardLoader::new();
+        assert!(!loader.is_loading());
+
+        let gen1 = loader.start_load(BoardLoadRequest::Fixture {
+            fixtures_dir: default_fixtures_dir(),
+            id: crate::state::DEFAULT_FIXTURE_ID.to_string(),
+        });
+        assert!(loader.is_loading());
+        assert_eq!(loader.current_generation(), gen1);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let comp = loop {
+            if let Some(c) = loader.poll() {
+                break c;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for board load"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!loader.is_loading());
+        assert_eq!(comp.generation, gen1);
+        let loaded = comp.result.expect("fixture should load");
+        assert!(!loaded.board.pads.is_empty());
+
+        // Missing local file returns Err without panicking.
+        let missing = tempfile::TempDir::new()
+            .expect("tempdir")
+            .path()
+            .join("missing.kicad_pcb");
+        let gen2 = loader.start_load(BoardLoadRequest::LocalFile(missing));
+        assert!(gen2 > gen1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let comp2 = loop {
+            if let Some(c) = loader.poll() {
+                break c;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for error load"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!loader.is_loading());
+        assert_eq!(comp2.generation, gen2);
+        assert!(comp2.result.is_err());
+    }
+
+    #[test]
+    fn board_loader_discards_stale_completion_when_superseded() {
+        use std::sync::Barrier;
+
+        let mut loader = BoardLoader::new();
+        let release_old = Arc::new(Barrier::new(2));
+        let release_old_worker = Arc::clone(&release_old);
+
+        let gen1 = loader.start_load_with(
+            BoardLoadRequest::Fixture {
+                fixtures_dir: default_fixtures_dir(),
+                id: "stale_one".to_string(),
+            },
+            move |_| {
+                release_old_worker.wait();
+                Ok(LoadedBoard {
+                    board: Board::builder("stale", Rect::from_mm(0.0, 0.0, 5.0, 5.0)).build(),
+                    reference: RoutingSolution::default(),
+                    warnings: Vec::new(),
+                })
+            },
+        );
+
+        // Supersede immediately with a fast load.
+        let gen2 = loader.start_load_with(
+            BoardLoadRequest::Fixture {
+                fixtures_dir: default_fixtures_dir(),
+                id: "fresh_two".to_string(),
+            },
+            |_| {
+                Ok(LoadedBoard {
+                    board: Board::builder("fresh", Rect::from_mm(0.0, 0.0, 10.0, 10.0)).build(),
+                    reference: RoutingSolution::default(),
+                    warnings: Vec::new(),
+                })
+            },
+        );
+        assert!(gen2 > gen1);
+
+        // Wait for gen2 to complete.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let comp = loop {
+            if let Some(c) = loader.poll() {
+                break c;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for gen2");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(comp.generation, gen2);
+        assert_eq!(comp.result.unwrap().board.name, "fresh");
+        assert!(!loader.is_loading());
+
+        // Now release the stale gen1 worker; it must never surface via poll().
+        release_old.wait();
+        thread::sleep(Duration::from_millis(20));
+        assert!(loader.poll().is_none());
     }
 }

@@ -43,7 +43,7 @@ jobs:
             case "$f" in
               crates/README.md|crates/pcb-ui/*|crates/pcb-wasm/*|crates/pcb-tui/*)
                 ;;
-              crates/*|fixtures/*|Cargo.toml|Cargo.lock|.cargo/config.toml|rust-toolchain.toml|.github/workflows/pages.yml)
+              crates/*|fixtures/*|Cargo.toml|Cargo.lock|scripts/check_manifest_drift.py|.cargo/config.toml|rust-toolchain.toml|.github/workflows/pages.yml)
                 run=true
                 break
                 ;;
@@ -79,6 +79,9 @@ jobs:
 
       - name: Check microbenchmarks compile
         run: cargo check --benches -p pcb-microbench
+
+      - name: Check manifest and deny.toml parity
+        run: python3 scripts/check_manifest_drift.py
 
   evidence:
     needs: changes

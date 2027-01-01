@@ -16,6 +16,7 @@ on:
       - "crates/pcb-harness/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "scripts/check_manifest_drift.py"
       - ".github/workflows/ui.yml"
   pull_request:
     branches: ["main"]
@@ -55,7 +56,7 @@ jobs:
           run=false
           while IFS= read -r -d '' f; do
             case "$f" in
-              crates/pcb-ui/*|crates/pcb-workbench/*|crates/pcb-core/*|crates/pcb-trace/*|crates/pcb-pour/*|crates/pcb-router-*/*|crates/pcb-io/*|crates/pcb-svg/*|crates/pcb-drc/*|crates/pcb-harness/*|Cargo.toml|Cargo.lock|.github/workflows/ui.yml)
+              crates/pcb-ui/*|crates/pcb-workbench/*|crates/pcb-core/*|crates/pcb-trace/*|crates/pcb-pour/*|crates/pcb-router-*/*|crates/pcb-io/*|crates/pcb-svg/*|crates/pcb-drc/*|crates/pcb-harness/*|Cargo.toml|Cargo.lock|scripts/check_manifest_drift.py|.github/workflows/ui.yml)
                 run=true
                 break
                 ;;
@@ -97,7 +98,10 @@ jobs:
         run: cargo test --manifest-path crates/pcb-ui/Cargo.toml -- --nocapture
 
       - name: Check pcb-ui licenses with cargo-deny
-        run: cargo deny --manifest-path crates/pcb-ui/Cargo.toml check licenses
+        run: cargo deny --locked --manifest-path crates/pcb-ui/Cargo.toml check licenses
+
+      - name: Check manifest and deny.toml parity
+        run: python3 scripts/check_manifest_drift.py
 
   pcb-ui:
     needs: [changes, pcb-ui-ci]

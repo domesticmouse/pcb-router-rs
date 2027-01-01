@@ -7,10 +7,9 @@ use std::ops::ControlFlow;
 use pcb_core::time::ElapsedTimer;
 use pcb_core::{Board, RouteEvent, RouteObserver, RoutePhase, RoutingSolution};
 use pcb_io::{KicadLoadOptions, parse_kicad_pcb_str};
-use pcb_pour::PourPipeline;
-use pcb_router_grid::GridRouter;
-use pcb_router_shape::ShapeRouter;
 use pcb_trace::{EventKind, EventMeta, TimelineLimits, TimelineStore, format_phase};
+use pcb_workbench::route_observed;
+use pcb_workbench::state::EngineMode;
 
 use crate::encode::{
     DynamicFrameData, StaticBoardData, encode_dynamic_frame, encode_event_meta_json,
@@ -20,19 +19,11 @@ use crate::encode::{
 /// Minimum wall-clock interval (in milliseconds) between throttled `on_progress` pushes (~30 Hz).
 pub const PROGRESS_THROTTLE_MS: f64 = 33.0;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum RouteMode {
-    Grid,
-    Shape,
-}
-
-impl RouteMode {
-    fn parse(mode: &str) -> Result<Self, String> {
-        match mode {
-            "grid" => Ok(Self::Grid),
-            "shape" => Ok(Self::Shape),
-            _ => Err(format!("unknown routing mode: {mode}")),
-        }
+fn parse_route_mode(mode: &str) -> Result<EngineMode, String> {
+    match mode {
+        "grid" => Ok(EngineMode::GridRouter),
+        "shape" => Ok(EngineMode::ShapeRouter),
+        _ => Err(format!("unknown routing mode: {mode}")),
     }
 }
 
@@ -326,7 +317,7 @@ impl Session {
         let Some(board) = self.board.as_ref() else {
             return Err("no board loaded".to_string());
         };
-        let route_mode = RouteMode::parse(mode)?;
+        let route_mode = parse_route_mode(mode)?;
 
         let mut store = TimelineStore::with_limits(board, TimelineLimits::WASM);
         let last_sent_pour_revision = {
@@ -338,18 +329,7 @@ impl Session {
                 on_progress,
             );
 
-            let outcome = match route_mode {
-                RouteMode::Grid => {
-                    let pipeline = PourPipeline::new(GridRouter::default());
-                    pipeline.route_observed(board, Some(&mut observer))
-                }
-                RouteMode::Shape => {
-                    let pipeline = PourPipeline::new(ShapeRouter::default());
-                    pipeline.route_observed(board, Some(&mut observer))
-                }
-            };
-
-            outcome.map_err(|e| e.to_string())?;
+            route_observed(route_mode, board, Some(&mut observer)).map_err(|e| e.to_string())?;
             observer.last_sent_pour_revision()
         };
 

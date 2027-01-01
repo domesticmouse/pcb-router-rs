@@ -7,11 +7,15 @@ repository.workspace = true
 description = "Shared frontend-agnostic PCB workbench state, camera math, palette, fixture/file loaders, and background routing controller."
 publish = false
 
+[features]
+default = ["native"]
+native = ["dep:pcb-harness", "dep:pcb-io", "pcb-pour/parallel"]
+
 [dependencies]
 pcb-core = { path = "../pcb-core" }
-pcb-harness = { path = "../pcb-harness" }
-pcb-io = { path = "../pcb-io" }
-pcb-pour = { path = "../pcb-pour" }
+pcb-harness = { path = "../pcb-harness", optional = true }
+pcb-io = { path = "../pcb-io", optional = true }
+pcb-pour = { path = "../pcb-pour", default-features = false }
 pcb-router-grid = { path = "../pcb-router-grid" }
 pcb-router-shape = { path = "../pcb-router-shape" }
 pcb-trace = { path = "../pcb-trace" }

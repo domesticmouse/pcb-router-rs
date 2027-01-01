@@ -255,7 +255,7 @@ impl Segment {
 /// assert!(poly.contains_point(Point::mm(2.0, 8.0)));
 /// assert!(!poly.contains_point(Point::mm(8.0, 8.0)));
 /// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Polygon {
     /// Ordered ring of polygon vertices (implicitly closed from last to first).
     pub vertices: Vec<Point>,
