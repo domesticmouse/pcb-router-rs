@@ -169,7 +169,7 @@ impl Via {
 }
 
 /// Classification of a [`FilledZone`] governing which **Keepout** restrictions apply.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FilledZoneKind {
     /// Poured copper plane/island governed by `KeepoutRestrictions::copper_pours`.
     #[default]
@@ -185,7 +185,7 @@ pub enum FilledZoneKind {
 /// **Keyhole Seams**, while KiCad-imported reference polygons load into `outer`
 /// with empty `holes` (preserving **Keyhole Seam** compatibility). Winding is a
 /// pourer convention rather than an enforced validation invariant.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FilledPolygon {
     /// Outer boundary ring of the copper island.
     pub outer: Polygon,
@@ -250,7 +250,7 @@ impl FilledPolygon {
 }
 
 /// A filled copper pour / plane island belonging to a net on a copper layer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FilledZone {
     /// Electrical net this **Filled Copper Zone** belongs to.
     pub net: NetId,

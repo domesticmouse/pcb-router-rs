@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Weak};
 
 use gpui_kit::{
     App, Bounds, ContentMask, Context, Corners, Hsla, InteractiveElement, IntoElement, LineCap,
@@ -16,7 +16,7 @@ use pcb_core::{
     Board, FilledPolygon, FilledZone, LayerId, LayerSet, PadShape, Point as WorldPoint, Rect,
     Track, Via,
 };
-use pcb_trace::{FrameSnapshot, TimelineStore};
+use pcb_trace::FrameSnapshot;
 use pcb_workbench::camera::{Camera, WorldAabb};
 use pcb_workbench::palette::{
     BOARD_OUTLINE_RGB, BOARD_SUBSTRATE_RGB, CANVAS_BACKDROP_RGB, CUTOUT_FILL_RGB, DRILL_HOLE_RGB,
@@ -239,8 +239,8 @@ fn triangulate_filled_polygon(poly: &FilledPolygon) -> Option<CachedPourPoly> {
 
         for &p in &poly.outer.vertices {
             vertices.push(p);
-            flat_coords.push((p.x.0 - origin.x.0) as f64);
-            flat_coords.push((p.y.0 - origin.y.0) as f64);
+            flat_coords.push((i128::from(p.x.0) - i128::from(origin.x.0)) as f64);
+            flat_coords.push((i128::from(p.y.0) - i128::from(origin.y.0)) as f64);
         }
         for hole in &poly.holes {
             if hole.vertices.len() < 3 {
@@ -249,8 +249,8 @@ fn triangulate_filled_polygon(poly: &FilledPolygon) -> Option<CachedPourPoly> {
             hole_indices.push(vertices.len());
             for &p in &hole.vertices {
                 vertices.push(p);
-                flat_coords.push((p.x.0 - origin.x.0) as f64);
-                flat_coords.push((p.y.0 - origin.y.0) as f64);
+                flat_coords.push((i128::from(p.x.0) - i128::from(origin.x.0)) as f64);
+                flat_coords.push((i128::from(p.y.0) - i128::from(origin.y.0)) as f64);
             }
         }
 
@@ -378,25 +378,14 @@ impl PourMeshCache {
     }
 }
 
-struct MemoizedFrame {
-    run_id: u64,
-    evicted_count: usize,
-    frame_index: usize,
-    snapshot: Rc<FrameSnapshot>,
-}
-
 /// Isolated GPUI `Entity` rendering the interactive 2D PCB viewport.
 ///
-/// Memoizes `(run_id, evicted_count, frame_index)` -> `Rc<FrameSnapshot>` so pan, zoom, and
-/// layer-visibility repaints never acquire [`TimelineStore`]'s `RwLock`, while compaction and
-/// empty Frame 0 startups never serve stale snapshots.
+/// Receives pre-resolved `Arc<FrameSnapshot>` values from [`pcb_workbench::session::RoutingSession`]
+/// so pan, zoom, and layer-visibility repaints never acquire `TimelineStore`'s `RwLock`.
 pub struct BoardCanvas {
     static_cache: Option<Rc<StaticBoardCache>>,
     run_id: u64,
-    store: Option<Arc<RwLock<TimelineStore>>>,
-    frame_index: Option<usize>,
-    evicted_count: usize,
-    memoized_frame: Option<MemoizedFrame>,
+    snapshot: Arc<FrameSnapshot>,
     pour_cache: Rc<RefCell<PourMeshCache>>,
     visibility: LayerVisibility,
     camera: Rc<RefCell<Camera>>,
@@ -418,10 +407,7 @@ impl BoardCanvas {
         Self {
             static_cache: None,
             run_id: 0,
-            store: None,
-            frame_index: None,
-            evicted_count: 0,
-            memoized_frame: None,
+            snapshot: Arc::new(FrameSnapshot::default()),
             pour_cache: Rc::new(RefCell::new(PourMeshCache::default())),
             visibility: LayerVisibility::default(),
             camera: Rc::new(RefCell::new(Camera::default())),
@@ -432,77 +418,47 @@ impl BoardCanvas {
         }
     }
 
-    /// Replace the loaded board and active timeline (clears pour cache and triggers fit-to-board).
+    /// Replace the loaded board and initial frame snapshot (clears pour cache and triggers
+    /// fit-to-board).
     pub fn set_board(
         &mut self,
         board: &Board,
         run_id: u64,
-        store: Arc<RwLock<TimelineStore>>,
-        frame_index: Option<usize>,
+        snapshot: Option<Arc<FrameSnapshot>>,
         visibility: LayerVisibility,
         cx: &mut Context<Self>,
     ) {
-        let evicted_count = store
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .evicted_count();
         self.static_cache = Some(Rc::new(StaticBoardCache::from_board(board)));
         self.run_id = run_id;
-        self.store = Some(store);
-        self.frame_index = frame_index;
-        self.evicted_count = evicted_count;
-        self.memoized_frame = None;
+        self.snapshot = snapshot.unwrap_or_else(|| Arc::new(FrameSnapshot::default()));
         self.pour_cache.borrow_mut().reset_for_run(run_id);
         self.visibility = visibility;
         self.pending_fit.set(true);
         cx.notify();
     }
 
-    /// Switch the timeline for the currently loaded board (e.g. changing engine mode).
-    pub fn set_timeline(
+    /// Update the active run ID and resolved frame snapshot without changing the board or camera.
+    pub fn set_frame(
         &mut self,
         run_id: u64,
-        store: Arc<RwLock<TimelineStore>>,
-        frame_index: Option<usize>,
-        evicted_count: usize,
+        snapshot: Option<Arc<FrameSnapshot>>,
         cx: &mut Context<Self>,
     ) {
         let run_changed = self.run_id != run_id;
+        let next_snapshot = snapshot.unwrap_or_else(|| Arc::new(FrameSnapshot::default()));
+        let snap_changed = !Arc::ptr_eq(&self.snapshot, &next_snapshot);
+        if !run_changed && !snap_changed {
+            return;
+        }
         self.run_id = run_id;
-        self.store = Some(store);
-        self.frame_index = frame_index;
-        self.evicted_count = evicted_count;
+        self.snapshot = next_snapshot;
         if run_changed {
-            self.memoized_frame = None;
             self.pour_cache.borrow_mut().reset_for_run(run_id);
         }
         cx.notify();
     }
 
-    fn set_frame_state(&mut self, frame_index: Option<usize>, evicted_count: usize) -> bool {
-        if self.frame_index != frame_index || self.evicted_count != evicted_count {
-            self.frame_index = frame_index;
-            self.evicted_count = evicted_count;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Update the active timeline frame index and eviction watermark without changing the board
-    /// or camera.
-    pub fn set_frame(
-        &mut self,
-        frame_index: Option<usize>,
-        evicted_count: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if self.set_frame_state(frame_index, evicted_count) {
-            cx.notify();
-        }
-    }
-
-    /// Update layer/overlay visibility without re-reading [`TimelineStore`].
+    /// Update layer/overlay visibility without re-reading `TimelineStore`.
     pub fn set_visibility(&mut self, visibility: LayerVisibility, cx: &mut Context<Self>) {
         if self.visibility != visibility {
             self.visibility = visibility;
@@ -514,39 +470,6 @@ impl BoardCanvas {
     pub fn request_fit(&mut self, cx: &mut Context<Self>) {
         self.pending_fit.set(true);
         cx.notify();
-    }
-
-    fn resolve_snapshot(&mut self) -> Rc<FrameSnapshot> {
-        let Some(frame_index) = self.frame_index else {
-            return Rc::new(FrameSnapshot::default());
-        };
-        if let Some(cached) = &self.memoized_frame
-            && cached.run_id == self.run_id
-            && cached.evicted_count == self.evicted_count
-            && cached.frame_index == frame_index
-        {
-            return Rc::clone(&cached.snapshot);
-        }
-
-        let Some(store) = &self.store else {
-            return Rc::new(FrameSnapshot::default());
-        };
-        let guard = store.read().unwrap_or_else(|e| e.into_inner());
-        if guard.is_empty() {
-            return Rc::new(FrameSnapshot::default());
-        }
-        let actual_evicted = guard.evicted_count();
-        let snap = Rc::new(guard.frame_at(frame_index));
-        drop(guard);
-
-        self.evicted_count = actual_evicted;
-        self.memoized_frame = Some(MemoizedFrame {
-            run_id: self.run_id,
-            evicted_count: actual_evicted,
-            frame_index,
-            snapshot: Rc::clone(&snap),
-        });
-        snap
     }
 }
 
@@ -1075,7 +998,7 @@ fn paint_board_scene(
 
 impl Render for BoardCanvas {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self.resolve_snapshot();
+        let snapshot = Arc::clone(&self.snapshot);
         let static_cache = self.static_cache.as_ref().map(Rc::clone);
         let pour_cache = Rc::clone(&self.pour_cache);
         let camera = Rc::clone(&self.camera);
@@ -1210,8 +1133,7 @@ impl Render for BoardCanvas {
 
 #[cfg(test)]
 mod tests {
-    use pcb_core::{FilledZoneKind, NetId, Nm, Polygon, RouteEvent, RoutePhase};
-    use pcb_trace::TimelineLimits;
+    use pcb_core::{FilledZoneKind, NetId, Nm, Polygon};
 
     use super::*;
 
@@ -1315,85 +1237,23 @@ mod tests {
     }
 
     #[test]
-    fn board_canvas_never_memoizes_empty_frame_zero_and_invalidates_on_compaction() {
-        let mut builder = Board::builder("canvas_memo", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
-        let net1 = builder.add_net("SIG1");
-        let board = builder.build();
-
-        let store = Arc::new(RwLock::new(TimelineStore::with_limits(
-            &board,
-            TimelineLimits { max_events: 4 },
-        )));
-        let mut canvas = BoardCanvas::new();
-        canvas.run_id = 1;
-        canvas.store = Some(Arc::clone(&store));
-
-        // Before Event 0 arrives: neither None nor Some(0) may memoize an empty snapshot.
-        let empty_none = canvas.resolve_snapshot();
-        assert!(empty_none.nets.is_empty());
-        assert!(canvas.memoized_frame.is_none());
-
-        canvas.frame_index = Some(0);
-        let empty_zero = canvas.resolve_snapshot();
-        assert!(empty_zero.nets.is_empty());
-        assert!(canvas.memoized_frame.is_none());
-
-        // Reset back to None (the startup state) and push Event 0 with a track.
-        canvas.frame_index = None;
-        let t0 = Track {
-            net: net1,
-            layer: LayerId::TOP,
-            start: WorldPoint::mm(1.0, 1.0),
-            end: WorldPoint::mm(5.0, 1.0),
-            width: Nm::from_um(200),
-        };
-        store.write().unwrap().push(RouteEvent::NetRouted {
-            net: net1,
-            tracks: vec![t0.clone()],
-            vias: Vec::new(),
-        });
-
-        // Transitioning None -> Some(0) must register as a change and resolve Event 0's track.
-        assert!(canvas.set_frame_state(Some(0), 0));
-        let f0 = canvas.resolve_snapshot();
-        assert_eq!(f0.nets.len(), 1);
-        assert_eq!(f0.nets[0].tracks, vec![t0]);
-        assert!(canvas.memoized_frame.is_some());
-
-        // Repeated resolve on identical (run_id, evicted_count, frame_index) returns cached Rc.
-        let f0_again = canvas.resolve_snapshot();
-        assert!(Rc::ptr_eq(&f0, &f0_again));
-
-        // Push more events to trigger compaction (max_events = 4) and update net1 to a new track.
-        let t_new = Track {
-            net: net1,
-            layer: LayerId::TOP,
-            start: WorldPoint::mm(2.0, 3.0),
-            end: WorldPoint::mm(9.0, 3.0),
-            width: Nm::from_um(250),
-        };
-        {
-            let mut guard = store.write().unwrap();
-            guard.push(RouteEvent::NetRouted {
-                net: net1,
-                tracks: vec![t_new.clone()],
-                vias: Vec::new(),
-            });
-            for _ in 0..4 {
-                guard.push(RouteEvent::PhaseStarted {
-                    phase: RoutePhase::SignalRouting,
-                });
+    fn triangulate_filled_polygon_handles_extreme_i64_coordinates_without_overflow() {
+        let base = i64::MIN / 2;
+        let far = i64::MAX / 2;
+        let poly = FilledPolygon::solid(Polygon::new(vec![
+            WorldPoint::new(Nm(base), Nm(base)),
+            WorldPoint::new(Nm(far), Nm(base)),
+            WorldPoint::new(Nm(far), Nm(far)),
+            WorldPoint::new(Nm(base + 1_000), Nm(far)),
+            WorldPoint::new(Nm(base), Nm(far - 1_000)),
+        ]));
+        let mesh = triangulate_filled_polygon(&poly).expect("extreme polygon should triangulate");
+        match mesh {
+            CachedPourPoly::Triangles { indices, .. } => {
+                assert!(indices.len() >= 9);
             }
+            CachedPourPoly::DirectRing { .. } => panic!("expected Triangles for 5-vertex polygon"),
         }
-
-        let evicted = store.read().unwrap().evicted_count();
-        assert!(evicted > 0);
-        // Even though frame_index stays Some(0), a new evicted_count must invalidate memoization.
-        assert!(canvas.set_frame_state(Some(0), evicted));
-        let f0_post_compact = canvas.resolve_snapshot();
-        assert!(!Rc::ptr_eq(&f0, &f0_post_compact));
-        assert_eq!(f0_post_compact.nets.len(), 1);
-        assert_eq!(f0_post_compact.nets[0].tracks, vec![t_new]);
     }
 
     #[test]

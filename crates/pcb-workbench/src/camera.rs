@@ -9,6 +9,29 @@ pub const MAX_ZOOM_PX_PER_NM: f64 = 1e-2;
 /// Fit-to-board padding factor on each side (`5%` per side -> `1.10` total span).
 const FIT_PADDING_FACTOR: f64 = 1.10;
 
+/// Convert a single nanometer coordinate to origin-relative `f32` millimeters using `i128`
+/// subtraction to avoid `i64` overflow on extreme coordinates.
+#[inline]
+#[must_use]
+pub fn nm_to_rel_mm(coord_nm: i64, origin_nm: i64) -> f32 {
+    ((i128::from(coord_nm) - i128::from(origin_nm)) as f64 * 1e-6) as f32
+}
+
+/// Convert a nanometer length, radius, or dimension to `f32` millimeters.
+#[inline]
+#[must_use]
+pub fn nm_len_to_mm(len_nm: i64) -> f32 {
+    (len_nm as f64 * 1e-6) as f32
+}
+
+/// Convert a nanometer diameter or full extent to its half-length (radius / half-extent)
+/// in `f32` millimeters.
+#[inline]
+#[must_use]
+pub fn nm_half_to_mm(len_nm: i64) -> f32 {
+    (len_nm as f64 * 0.5e-6) as f32
+}
+
 /// Axis-aligned bounding box in world nanometers (`f64`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct WorldAabb {
@@ -272,5 +295,19 @@ mod tests {
         assert!(edge_touching.intersects(&vis));
         assert!(!far_right.intersects(&vis));
         assert!(!far_below.intersects(&vis));
+    }
+
+    #[test]
+    fn nm_conversion_helpers_handle_standard_and_extreme_i64_coordinates() {
+        assert_eq!(nm_to_rel_mm(15_000_000, 5_000_000), 10.0);
+        assert_eq!(nm_to_rel_mm(-5_000_000, 5_000_000), -10.0);
+        assert_eq!(nm_len_to_mm(2_500_000), 2.5);
+        assert_eq!(nm_half_to_mm(2_500_000), 1.25);
+
+        // Extreme coordinates whose i64 difference would overflow must not panic.
+        let extreme = nm_to_rel_mm(i64::MAX, i64::MIN);
+        assert!(extreme.is_finite() && extreme > 0.0);
+        let extreme_neg = nm_to_rel_mm(i64::MIN, i64::MAX);
+        assert!(extreme_neg.is_finite() && extreme_neg < 0.0);
     }
 }

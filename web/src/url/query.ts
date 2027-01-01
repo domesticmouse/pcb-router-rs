@@ -1,5 +1,10 @@
 import type { EngineMode, FixtureIndexEntry } from '../worker/protocol.ts';
 
+/**
+ * Intentional web showcase default fixture (multi-layer board with copper pours).
+ * Native frontends (`pcb-ui`, `pcb-tui`) use `pcb_workbench::state::DEFAULT_FIXTURE_ID`
+ * (`"sample_breakout"`) for fast local startup.
+ */
 export const DEFAULT_FIXTURE_ID = 'kick_drum';
 
 export interface ResolvedInitialQuery {

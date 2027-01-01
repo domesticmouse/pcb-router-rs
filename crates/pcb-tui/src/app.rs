@@ -7,10 +7,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pcb_core::{Board, RoutePhase, RoutingSolution};
-use pcb_trace::{FrameSnapshot, TimelineStore};
+use pcb_core::Board;
+use pcb_trace::FrameSnapshot;
 use pcb_workbench::platform::{
-    RunController, SHUTDOWN_WAIT_LIMIT, list_fixtures_in, load_fixture_in, load_kicad_file,
+    BoardLoadRequest, BoardLoader, LoadedBoard, RunController, SHUTDOWN_WAIT_LIMIT,
+    list_fixtures_in, load_board_request,
 };
 use pcb_workbench::state::EngineMode;
 use tgk::{
@@ -111,34 +112,40 @@ struct LoadedPayload {
     warnings: Vec<String>,
 }
 
-fn load_board_source(source: &BoardSource, fixtures_dir: &Path) -> Result<LoadedPayload, String> {
+fn board_source_to_request(source: &BoardSource, fixtures_dir: &Path) -> BoardLoadRequest {
     match source {
-        BoardSource::LocalFile(path) => {
-            let loaded = load_kicad_file(path)?;
-            let frame = snapshot_from_solution(&loaded.board, &loaded.reference);
-            Ok(LoadedPayload {
-                source: source.clone(),
-                board: Arc::new(loaded.board),
-                reference_frame: frame,
-                warnings: loaded.warnings,
-            })
-        }
-        BoardSource::Fixture(id) => {
-            let (board, reference) = load_fixture_in(fixtures_dir, id)?;
-            let frame = snapshot_from_solution(&board, &reference);
-            Ok(LoadedPayload {
-                source: source.clone(),
-                board: Arc::new(board),
-                reference_frame: frame,
-                warnings: Vec::new(),
-            })
-        }
+        BoardSource::LocalFile(path) => BoardLoadRequest::LocalFile(path.clone()),
+        BoardSource::Fixture(id) => BoardLoadRequest::Fixture {
+            fixtures_dir: fixtures_dir.to_path_buf(),
+            id: id.clone(),
+        },
     }
 }
 
-fn snapshot_from_solution(board: &Board, sol: &RoutingSolution) -> Arc<FrameSnapshot> {
-    let store = TimelineStore::from_static_solution(board, sol, RoutePhase::SignalRouting);
-    Arc::new(store.frame_at(0))
+fn board_request_to_source(request: &BoardLoadRequest) -> BoardSource {
+    match request {
+        BoardLoadRequest::LocalFile(path) => BoardSource::LocalFile(path.clone()),
+        BoardLoadRequest::Fixture { id, .. } => BoardSource::Fixture(id.clone()),
+    }
+}
+
+fn payload_from_loaded(source: BoardSource, loaded: LoadedBoard) -> LoadedPayload {
+    let frame = Arc::new(pcb_workbench::reference_snapshot(
+        &loaded.board,
+        &loaded.reference,
+    ));
+    LoadedPayload {
+        source,
+        board: Arc::new(loaded.board),
+        reference_frame: frame,
+        warnings: loaded.warnings,
+    }
+}
+
+fn load_board_source(source: &BoardSource, fixtures_dir: &Path) -> Result<LoadedPayload, String> {
+    let req = board_source_to_request(source, fixtures_dir);
+    let loaded = load_board_request(&req)?;
+    Ok(payload_from_loaded(source.clone(), loaded))
 }
 
 fn run_interactive(cli: &Cli, options: Options) -> ExitCode {
@@ -258,6 +265,7 @@ fn run_interactive(cli: &Cli, options: Options) -> ExitCode {
         renderer,
         controller: &controller,
         session: routing_session,
+        board_loader: BoardLoader::new(),
         fixtures_dir,
         pushed_frame: None,
     };
@@ -301,6 +309,7 @@ struct SessionLoop<'a> {
     renderer: BoardRenderer,
     controller: &'a RunController,
     session: RoutingSession,
+    board_loader: BoardLoader,
     fixtures_dir: PathBuf,
     pushed_frame: Option<PushedFrame>,
 }
@@ -311,12 +320,23 @@ impl SessionLoop<'_> {
         self.flush_dirty(app)?;
 
         loop {
-            let deadline = self.session.next_deadline(
-                Instant::now(),
+            if self.drain_board_loader(app) {
+                self.flush_dirty(app)?;
+            }
+            let now = Instant::now();
+            let mut deadline = self.session.next_deadline(
+                now,
                 &self.workbench.status,
                 self.workbench.scrub_mode,
                 is_inline,
             );
+            if self.board_loader.is_loading() {
+                let load_dl = now + Duration::from_millis(16);
+                deadline = Some(match deadline {
+                    Some(d) => d.min(load_dl),
+                    None => load_dl,
+                });
+            }
             match app.next(deadline)? {
                 Step::Exit(_) => break,
                 Step::Timeout => {
@@ -356,7 +376,50 @@ impl SessionLoop<'_> {
         Ok(())
     }
 
+    fn drain_board_loader(&mut self, app: &mut App) -> bool {
+        let Some(comp) = self.board_loader.poll() else {
+            return false;
+        };
+        let candidate = board_request_to_source(&comp.request);
+        let mut effects = WorkbenchEffects::default();
+        match comp.result {
+            Ok(loaded) => {
+                let payload = payload_from_loaded(candidate, loaded);
+                self.detach_active_run();
+                self.session
+                    .set_reference_frame(Some(Arc::clone(&payload.reference_frame)));
+
+                let load_eff = self
+                    .workbench
+                    .apply_board_load(payload.source, Ok(Arc::clone(&payload.board)));
+                self.renderer.set_static_board(Some(payload.board));
+                emit_load_warnings(app, &payload.warnings);
+
+                effects.board_dirty |= load_eff.board_dirty;
+                effects.chrome_dirty |= load_eff.chrome_dirty;
+                effects.start_run |= load_eff.start_run;
+            }
+            Err(err) => {
+                let load_eff = self.workbench.apply_board_load(candidate, Err(err));
+                effects.board_dirty |= load_eff.board_dirty;
+                effects.chrome_dirty |= load_eff.chrome_dirty;
+            }
+        }
+        if effects.start_run {
+            self.start_routed_run();
+        }
+        if effects.board_dirty {
+            self.session.mark_board_dirty();
+        }
+        if effects.chrome_dirty {
+            self.session.mark_chrome_dirty();
+        }
+        true
+    }
+
     fn poll_and_flush(&mut self, app: &mut App) -> Result<(), tgk::AppError> {
+        let _ = self.drain_board_loader(app);
+
         let outcome = self.session.poll(&mut self.workbench, Instant::now());
         if outcome.board_dirty {
             let _ = self.resolve_and_sync_meta();
@@ -473,28 +536,10 @@ impl SessionLoop<'_> {
         }
 
         if let Some(candidate) = effects.load_board.take() {
-            match load_board_source(&candidate, &self.fixtures_dir) {
-                Ok(loaded) => {
-                    self.detach_active_run();
-                    self.session
-                        .set_reference_frame(Some(Arc::clone(&loaded.reference_frame)));
-
-                    let load_eff = self
-                        .workbench
-                        .apply_board_load(loaded.source, Ok(Arc::clone(&loaded.board)));
-                    self.renderer.set_static_board(Some(loaded.board));
-                    emit_load_warnings(app, &loaded.warnings);
-
-                    effects.board_dirty |= load_eff.board_dirty;
-                    effects.chrome_dirty |= load_eff.chrome_dirty;
-                    effects.start_run |= load_eff.start_run;
-                }
-                Err(err) => {
-                    let load_eff = self.workbench.apply_board_load(candidate, Err(err));
-                    effects.board_dirty |= load_eff.board_dirty;
-                    effects.chrome_dirty |= load_eff.chrome_dirty;
-                }
-            }
+            let req = board_source_to_request(&candidate, &self.fixtures_dir);
+            self.workbench.loading_board = Some(req.display_label());
+            self.board_loader.start_load(req);
+            effects.chrome_dirty = true;
         } else if effects.stop_run {
             self.stop_active_run();
         }

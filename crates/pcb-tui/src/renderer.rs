@@ -12,7 +12,7 @@ use pcb_core::{
     Board, DrillShape, FilledPolygon, LayerId, LayerSet, PadShape, Point as WorldPoint,
 };
 use pcb_trace::FrameSnapshot;
-use pcb_workbench::camera::Camera;
+use pcb_workbench::camera::{Camera, nm_half_to_mm, nm_len_to_mm, nm_to_rel_mm};
 use pcb_workbench::palette::{
     BOARD_OUTLINE_RGB, BOARD_SUBSTRATE_RGB, CANVAS_BACKDROP_RGB, DRILL_HOLE_RGB,
     FALLBACK_LAYER_RGB, KEEPOUT_FILL_ALPHA, KEEPOUT_FILL_RGB, KEEPOUT_STROKE_RGB,
@@ -173,21 +173,6 @@ fn srgb_rgba(rgb: [u8; 3], alpha: u8) -> AlphaColor<Srgb> {
 #[inline]
 fn srgb_rgb(rgb: [u8; 3]) -> AlphaColor<Srgb> {
     AlphaColor::<Srgb>::from_rgb8(rgb[0], rgb[1], rgb[2])
-}
-
-#[inline]
-fn nm_to_rel_mm(coord_nm: i64, origin_nm: i64) -> f32 {
-    ((coord_nm - origin_nm) as f64 * 1e-6) as f32
-}
-
-#[inline]
-fn nm_len_to_mm(len_nm: i64) -> f32 {
-    (len_nm as f64 * 1e-6) as f32
-}
-
-#[inline]
-fn nm_half_to_mm(len_nm: i64) -> f32 {
-    (len_nm as f64 * 0.5e-6) as f32
 }
 
 fn validate_viewport(surface_size: PixelSize, board_rect: PixelRect) -> Result<(), RenderError> {

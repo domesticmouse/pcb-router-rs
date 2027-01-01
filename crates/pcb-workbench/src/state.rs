@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 
 use pcb_core::{Board, LayerId};
 
+/// Default repository fixture loaded by native frontends (`pcb-ui` and `pcb-tui`) when no
+/// explicit board or fixture is specified.
+pub const DEFAULT_FIXTURE_ID: &str = "sample_breakout";
+
 /// Active board inspection / routing engine mode.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EngineMode {

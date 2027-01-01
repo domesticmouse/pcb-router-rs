@@ -534,6 +534,8 @@ pub struct WorkbenchState {
     pub current_event_label: Option<String>,
     /// Active error banner message, if any.
     pub error_banner: Option<String>,
+    /// Display label of a board currently being parsed off the main thread, if any.
+    pub loading_board: Option<String>,
     /// User sidebar visibility preference (`Auto`, `Open`, `Hidden`).
     pub sidebar_pref: SidebarPref,
     /// Vertical scroll offset for the copper layers list in the sidebar.
@@ -590,6 +592,7 @@ impl WorkbenchState {
             total_events: 0,
             current_event_label: None,
             error_banner: None,
+            loading_board: None,
             sidebar_pref: SidebarPref::Auto,
             sidebar_scroll: 0,
             zen_mode: false,
@@ -609,6 +612,7 @@ impl WorkbenchState {
         candidate: BoardSource,
         result: Result<Arc<Board>, String>,
     ) -> WorkbenchEffects {
+        self.loading_board = None;
         let mut effects = WorkbenchEffects::default();
         let candidate_id = candidate.selection_id();
         match self.selection.apply_load_result(&candidate_id, result) {
@@ -1248,6 +1252,9 @@ impl WorkbenchState {
 
         let min_title_w: u16 = 6;
         let build_right_text = |s_phase: bool, s_elapsed: bool, s_events: bool| -> String {
+            if let Some(loading) = &self.loading_board {
+                return format!("Loading {loading}...");
+            }
             let mut parts: Vec<String> = vec![self.status.label().to_string()];
             if s_phase && let Some(phase) = self.current_phase {
                 parts.push(format_phase(phase).to_string());

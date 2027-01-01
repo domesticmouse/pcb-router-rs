@@ -5,10 +5,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 use pcb_workbench::platform::{FixtureSummary, list_fixtures_in, resolve_fixtures_dir};
+pub use pcb_workbench::state::DEFAULT_FIXTURE_ID;
 use pcb_workbench::state::EngineMode;
-
-/// Default repository fixture loaded when neither `[BOARD]` nor `--fixture` is supplied.
-pub const DEFAULT_FIXTURE_ID: &str = "sample_breakout";
 
 /// Command-line interface for `pcb-tui`.
 #[derive(Parser, Debug, Clone, PartialEq, Eq)]

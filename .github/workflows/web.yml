@@ -6,6 +6,7 @@ on:
     paths:
       - "web/**"
       - "crates/pcb-wasm/**"
+      - "crates/pcb-workbench/**"
       - "fixtures/kicad/**"
       - "crates/pcb-core/**"
       - "crates/pcb-io/**"
@@ -15,6 +16,7 @@ on:
       - "crates/pcb-trace/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "scripts/check_manifest_drift.py"
       - ".github/actions/build-web/**"
       - ".github/workflows/web.yml"
   pull_request:
@@ -55,7 +57,7 @@ jobs:
           run=false
           while IFS= read -r -d '' f; do
             case "$f" in
-              web/*|crates/pcb-wasm/*|fixtures/kicad/*|crates/pcb-core/*|crates/pcb-io/*|crates/pcb-pour/*|crates/pcb-router-grid/*|crates/pcb-router-shape/*|crates/pcb-trace/*|Cargo.toml|Cargo.lock|.github/actions/build-web/*|.github/workflows/web.yml)
+              web/*|crates/pcb-wasm/*|crates/pcb-workbench/*|fixtures/kicad/*|crates/pcb-core/*|crates/pcb-io/*|crates/pcb-pour/*|crates/pcb-router-grid/*|crates/pcb-router-shape/*|crates/pcb-trace/*|Cargo.toml|Cargo.lock|scripts/check_manifest_drift.py|.github/actions/build-web/*|.github/workflows/web.yml)
                 run=true
                 break
                 ;;
@@ -96,6 +98,7 @@ jobs:
         run: |
           cargo check --target wasm32-unknown-unknown -p pcb-core -p pcb-io -p pcb-router-grid -p pcb-router-shape -p pcb-trace
           cargo check --target wasm32-unknown-unknown -p pcb-pour --no-default-features
+          cargo check --target wasm32-unknown-unknown -p pcb-workbench --no-default-features
 
       - name: Check pcb-wasm formatting
         run: cargo fmt --manifest-path crates/pcb-wasm/Cargo.toml -- --check
@@ -110,7 +113,10 @@ jobs:
         run: cargo test --manifest-path crates/pcb-wasm/Cargo.toml -- --nocapture
 
       - name: Check pcb-wasm licenses with cargo-deny
-        run: cargo deny --manifest-path crates/pcb-wasm/Cargo.toml check licenses
+        run: cargo deny --locked --manifest-path crates/pcb-wasm/Cargo.toml check licenses
+
+      - name: Check manifest and deny.toml parity
+        run: python3 scripts/check_manifest_drift.py
 
       - name: Build WASM and web bundle
         uses: ./.github/actions/build-web
