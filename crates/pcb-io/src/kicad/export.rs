@@ -757,8 +757,12 @@ fn in_interior_cone(prev: Point, curr: Point, next: Point, target: Point) -> boo
 fn select_vertex_occurrence(ring: &[Point], target_pt: Point, m: Point, fallback: usize) -> usize {
     let n = ring.len();
     for (i, &pt) in ring.iter().enumerate() {
-        if pt == target_pt && in_interior_cone(ring[(i + n - 1) % n], pt, ring[(i + 1) % n], m) {
-            return i;
+        if pt == target_pt {
+            let prev = if i == 0 { ring[n - 1] } else { ring[i - 1] };
+            let next = if i + 1 == n { ring[0] } else { ring[i + 1] };
+            if in_interior_cone(prev, pt, next, m) {
+                return i;
+            }
         }
     }
     fallback
@@ -801,7 +805,9 @@ fn find_bridge_vertex(ring: &[Point], m: Point) -> Option<usize> {
             (lo_i, hi_i, false)
         };
 
-        let better = best_hit.is_none_or(|(bn, bd, _, _, _)| num * bd < bn * dy);
+        let better = best_hit.is_none_or(|(bn, bd, _, _, _)| {
+            matches!((num * bd).cmp(&(bn * dy)), std::cmp::Ordering::Less)
+        });
         if better {
             best_hit = Some((num, dy, hit_a, hit_b, exact_v));
         }
@@ -843,7 +849,7 @@ fn find_bridge_vertex(ring: &[Point], m: Point) -> Option<usize> {
         let mut best: Option<(i128, i128)> = None; // (abs_dy, dx)
 
         for (r_idx, &r) in ring.iter().enumerate() {
-            if r == p || r.x < m.x {
+            if r == p {
                 continue;
             }
             let (rx, ry) = (i128::from(r.x.0), i128::from(r.y.0));
@@ -861,7 +867,9 @@ fn find_bridge_vertex(ring: &[Point], m: Point) -> Option<usize> {
                 None => true,
                 Some((b_dy, b_dx)) => match (abs_dy * b_dx).cmp(&(b_dy * dx)) {
                     std::cmp::Ordering::Less => true,
-                    std::cmp::Ordering::Equal => (dx, abs_dy) < (b_dx, b_dy),
+                    std::cmp::Ordering::Equal => {
+                        matches!((dx, abs_dy).cmp(&(b_dx, b_dy)), std::cmp::Ordering::Less)
+                    }
                     std::cmp::Ordering::Greater => false,
                 },
             };
@@ -1950,34 +1958,69 @@ mod tests {
         assert_eq!(find_bridge_vertex(&box_ring, Point::mm(5.0, 18.0)), Some(2));
         // Exact vertex hit when loy == my (kills `loy > my` -> `loy >= my`).
         assert_eq!(find_bridge_vertex(&box_ring, Point::mm(5.0, 10.0)), Some(1));
+        // Point directly ON the right vertical edge (num == mx * dy) still hits it (kills `<` -> `<=`).
+        assert_eq!(
+            find_bridge_vertex(&box_ring, Point::mm(20.0, 12.0)),
+            Some(1)
+        );
         // Point outside to the right hits nothing -> None.
         assert_eq!(find_bridge_vertex(&box_ring, Point::mm(30.0, 15.0)), None);
 
-        // Competing slanted edges on +X ray with non-zero loy.
-        let competing = vec![
+        // Two competing edges with DIFFERENT dy and non-zero loy:
+        // 1) (16,2)->(22,8) has dy=6, at y=6 x=20 vs vertical (19,0)->(19,10) at x=19 (kills hiy-loy -> +).
+        let diff_dy = vec![
             Point::mm(0.0, 0.0),
-            Point::mm(24.0, 0.0),
-            Point::mm(28.0, 12.0),
-            Point::mm(18.0, 12.0),
-            Point::mm(18.0, 10.0),
-            Point::mm(14.0, 2.0),
-            Point::mm(12.0, 10.0),
+            Point::mm(19.0, 0.0),
+            Point::mm(19.0, 10.0),
+            Point::mm(24.0, 10.0),
+            Point::mm(22.0, 8.0),
+            Point::mm(16.0, 2.0),
+            Point::mm(24.0, 2.0),
+            Point::mm(24.0, 12.0),
             Point::mm(0.0, 12.0),
         ];
-        assert_eq!(find_bridge_vertex(&competing, Point::mm(5.0, 4.0)), Some(5));
+        assert_eq!(find_bridge_vertex(&diff_dy, Point::mm(5.0, 6.0)), Some(2));
+        // 2) (26,2)->(20,8) has at y=6 x=22 vs vertical (19,0)->(19,10) at x=19 (kills my-loy -> +).
+        let diff_loy = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(19.0, 0.0),
+            Point::mm(19.0, 10.0),
+            Point::mm(28.0, 10.0),
+            Point::mm(20.0, 8.0),
+            Point::mm(26.0, 2.0),
+            Point::mm(28.0, 2.0),
+            Point::mm(28.0, 12.0),
+            Point::mm(0.0, 12.0),
+        ];
+        assert_eq!(find_bridge_vertex(&diff_loy, Point::mm(5.0, 6.0)), Some(2));
 
-        // Slanted edge with reflex vertex strictly inside triangle (M, I, P) and one at r.x == m.x.
+        // Slanted edge with reflex vertex strictly inside triangle (M, I, P) plus an outside vertex
+        // (6, 6) just left of M->P (kills `mx * den` -> `+` / `/`), and two reflex vertices where
+        // true slope (rx - mx) disagrees with (rx + mx) and (rx / mx).
         let slanted_reflex = vec![
             Point::mm(0.0, 0.0),
             Point::mm(16.0, 0.0),
-            Point::mm(24.0, 16.0),
-            Point::mm(14.0, 7.0),
-            Point::mm(5.0, 12.0),
+            Point::mm(24.0, 16.0), // at y=4, x=18; P = (24,16)
+            Point::mm(14.0, 7.0), // strictly inside triangle (5,4)-(18,4)-(24,16), slope 3/9 = 0.33
+            Point::mm(6.0, 6.0), // strictly outside M->P (slope 2/1 = 2.0 > 12/19), would flip if msx shifted left
             Point::mm(0.0, 16.0),
         ];
         assert_eq!(
             find_bridge_vertex(&slanted_reflex, Point::mm(5.0, 4.0)),
             Some(3)
+        );
+
+        let slope_sub = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 11.0),
+            Point::mm(12.0, 6.8), // M=(10,6): dx=2, dy=0.8 (slope 0.4 < 0.5)
+            Point::mm(15.0, 7.5), // M=(10,6): dx=5, dy=1.5 (slope 0.3 < 0.4 -> wins!)
+            Point::mm(0.0, 11.0),
+        ];
+        assert_eq!(
+            find_bridge_vertex(&slope_sub, Point::mm(10.0, 6.0)),
+            Some(4)
         );
 
         // Slanted edge larger-X endpoint selection (both rising and falling edges).
@@ -2067,6 +2110,12 @@ mod tests {
             Point::mm(10.0, 0.0),
             Point::mm(0.0, 0.0),
             Point::mm(15.0, 5.0)
+        ));
+        assert!(!in_interior_cone(
+            Point::mm(10.0, 10.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(0.0, 0.0),
+            Point::mm(5.0, 5.0)
         ));
     }
 }
