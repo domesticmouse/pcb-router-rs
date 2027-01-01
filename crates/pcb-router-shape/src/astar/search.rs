@@ -1,6 +1,8 @@
 //! Private Hybrid C2 A\* search driver: main pop loop, cooperative cancellation polling,
 //! goal detection, heuristic/cost evaluation, and path reconstruction.
 
+use std::borrow::Cow;
+
 use pcb_core::{Board, LayerSet, Nm, Point, RouteObserver};
 use rustc_hash::FxHashMap;
 
@@ -59,7 +61,7 @@ pub(super) struct AstarSearch<'a, H> {
     pub(super) via_drill: Nm,
     pub(super) multi_layer: bool,
     pub(super) tht_layers: FxHashMap<(i64, i64), LayerSet>,
-    pub(super) layer_prefer_horiz: Vec<bool>,
+    pub(super) layer_prefer_horiz: Cow<'a, [bool]>,
     pub(super) has_explicit_targets: bool,
     pub(super) source_tags: FxHashMap<StateKey, usize>,
 }
@@ -126,11 +128,18 @@ impl<'a, H: DynamicCostHook> AstarSearch<'a, H> {
         }
 
         // Precompute per-layer preferred direction on multi-layer boards:
-        // even index in routable_layers -> prefer horizontal; odd -> prefer vertical.
-        let mut layer_prefer_horiz = vec![true; num_layers];
-        for (rank, &li) in query.routable_layers.iter().enumerate() {
-            layer_prefer_horiz[li as usize] = rank % 2 == 0;
-        }
+        // ADR-0011 Case-3 dual-pour boards align the penalized Reference Plane layer with the
+        // Board Outline's long axis; all other boards alternate H/V over `routable_layers`.
+        let layer_prefer_horiz =
+            if let Some(case3_horiz) = query.static_idx.case3_layer_prefer_horiz() {
+                Cow::Borrowed(case3_horiz)
+            } else {
+                let mut flags = vec![true; num_layers];
+                for (rank, &li) in query.routable_layers.iter().enumerate() {
+                    flags[li as usize] = rank % 2 == 0;
+                }
+                Cow::Owned(flags)
+            };
 
         let has_explicit_targets = !query.targets.is_empty();
 

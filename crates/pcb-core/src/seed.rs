@@ -346,21 +346,34 @@ pub fn build_net_components(
     root_to_comp.into_iter().map(|(_, comp)| comp).collect()
 }
 
-/// Three-case asymmetric reference-layer selection (ADR-0011) for pour-aware routing penalties.
+/// Classification of a **Zone Outline** under ADR-0011's three-case reference-layer policy.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PourZonePenaltyKind {
+    /// Unpenalized zone (Case 1 net with a `LayerRole::Power` **Zone Outline**, non-routable
+    /// layer, or the unpenalized component side of a Case-3 all-layer pour).
+    None,
+    /// Case-2 partial-layer pour on a `Signal`/`Mixed` layer (full pour-crossing penalty).
+    PartialLayer,
+    /// Case-3 all-layer pour on the single fewest-SMD **Reference Plane** layer
+    /// (rebalanced dual-pour crossing penalty).
+    AllLayerReference,
+}
+
+/// Three-case asymmetric reference-layer classification (ADR-0011) for pour-aware routing
+/// penalties.
 ///
-/// Returns a `Vec<bool>` aligned with `board.zones` where `true` marks a **Zone Outline** whose
-/// interior penalizes foreign-net tracks:
-/// 1. If a net has any **Zone Outline** on a `LayerRole::Power` layer -> no zone of that net is
-///    penalized.
+/// Returns a `Vec<PourZonePenaltyKind>` aligned with `board.zones`:
+/// 1. If a net has any **Zone Outline** on a `LayerRole::Power` layer -> [`PourZonePenaltyKind::None`]
+///    for all zones of that net.
 /// 2. Else if its `Signal`/`Mixed` **Zone Outlines** do not cover every `Signal`/`Mixed` layer ->
-///    all of its `Signal`/`Mixed` **Zone Outlines** are penalized.
-/// 3. Else (covers all `Signal`/`Mixed` layers) -> only its **Zone Outlines** on the single
-///    `Signal`/`Mixed` layer with the fewest **Surface-Mount Pads (SMD)** (tie-breaking toward
-///    `B.Cu`, then bottom-most stackup index) are penalized.
-pub fn penalized_pour_zone_flags(board: &Board) -> Vec<bool> {
-    let mut flags = vec![false; board.zones.len()];
+///    [`PourZonePenaltyKind::PartialLayer`] for all of its `Signal`/`Mixed` **Zone Outlines**.
+/// 3. Else (covers all `Signal`/`Mixed` layers) -> [`PourZonePenaltyKind::AllLayerReference`]
+///    solely for its **Zone Outlines** on the single `Signal`/`Mixed` layer with the fewest
+///    **Surface-Mount Pads (SMD)** (tie-breaking toward `B.Cu`, then bottom-most stackup index).
+pub fn pour_zone_penalty_kinds(board: &Board) -> Vec<PourZonePenaltyKind> {
+    let mut kinds = vec![PourZonePenaltyKind::None; board.zones.len()];
     if board.zones.is_empty() {
-        return flags;
+        return kinds;
     }
 
     // Identify all routable (`Signal` / `Mixed`) stackup layers and count SMD pads per layer.
@@ -377,7 +390,7 @@ pub fn penalized_pour_zone_flags(board: &Board) -> Vec<bool> {
         }
     }
     if routable_layers.is_empty() {
-        return flags;
+        return kinds;
     }
 
     // Best single reference layer for Case 3 (fewest SMDs, tie-break `B.Cu`, then bottom-most).
@@ -417,7 +430,7 @@ pub fn penalized_pour_zone_flags(board: &Board) -> Vec<bool> {
             if let Some(ref_lid) = best_ref_layer_id {
                 for (zi, z) in board.zones.iter().enumerate() {
                     if z.net == net_id && z.layer == ref_lid {
-                        flags[zi] = true;
+                        kinds[zi] = PourZonePenaltyKind::AllLayerReference;
                     }
                 }
             }
@@ -425,13 +438,57 @@ pub fn penalized_pour_zone_flags(board: &Board) -> Vec<bool> {
             // Case 2: partial-layer pour -> penalize all Signal/Mixed layers carrying this net's zones.
             for (zi, z) in board.zones.iter().enumerate() {
                 if z.net == net_id && routable_layers.iter().any(|&(_, lid, _, _)| lid == z.layer) {
-                    flags[zi] = true;
+                    kinds[zi] = PourZonePenaltyKind::PartialLayer;
                 }
             }
         }
     }
 
-    flags
+    kinds
+}
+
+/// Three-case asymmetric reference-layer selection (ADR-0011) for pour-aware routing penalties.
+///
+/// Returns a `Vec<bool>` aligned with `board.zones` where `true` marks any **Zone Outline**
+/// classified as [`PourZonePenaltyKind::PartialLayer`] or
+/// [`PourZonePenaltyKind::AllLayerReference`] by [`pour_zone_penalty_kinds`].
+pub fn penalized_pour_zone_flags(board: &Board) -> Vec<bool> {
+    pour_zone_penalty_kinds(board)
+        .into_iter()
+        .map(|k| k != PourZonePenaltyKind::None)
+        .collect()
+}
+
+/// Compute per-layer preferred horizontal-routing flags for ADR-0011 Case-3 all-layer dual-pour
+/// boards.
+///
+/// When `board` contains at least one [`PourZonePenaltyKind::AllLayerReference`] **Zone Outline**,
+/// aligns that single penalized **Reference Plane** layer with the **Board Outline**'s long axis
+/// (`outline.width() >= outline.height()` -> horizontal `true`; `outline.height() > outline.width()`
+/// -> vertical `false`) and aligns all other layers with the short axis (`!long_axis_is_horiz`).
+///
+/// Returns `None` for non-Case-3 boards (unpoured, Case-2 partial pours, or Case-1 boards with a
+/// `LayerRole::Power` **Copper Plane**), leaving the router's default alternating H/V convention
+/// unchanged.
+pub fn case3_layer_prefer_horiz(board: &Board) -> Option<Vec<bool>> {
+    let kinds = pour_zone_penalty_kinds(board);
+    let ref_layer_id = kinds.iter().enumerate().find_map(|(zi, &k)| {
+        (k == PourZonePenaltyKind::AllLayerReference).then(|| board.zones[zi].layer)
+    })?;
+    let long_axis_is_horiz = board.outline.width() >= board.outline.height();
+    Some(
+        board
+            .layers
+            .iter()
+            .map(|l| {
+                if l.id == ref_layer_id {
+                    long_axis_is_horiz
+                } else {
+                    !long_axis_is_horiz
+                }
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1314,6 +1371,169 @@ mod tests {
             Nm::from_um(500),
         ));
         assert_eq!(penalized_pour_zone_flags(&b3c.build()), vec![true, false]);
+    }
+
+    #[test]
+    fn pour_zone_penalty_kinds_distinguishes_case1_case2_and_case3() {
+        let rect =
+            |x0: f64, y0: f64, x1: f64, y1: f64| Polygon::from_rect(Rect::from_mm(x0, y0, x1, y1));
+
+        // 2-layer board with both a Case-3 net (GND on F.Cu + B.Cu) and a Case-2 net (VCC on B.Cu only),
+        // with an SMD pad on B.Cu so F.Cu is the Case-3 Reference Plane.
+        let mut b = Board::builder("mixed_c2_c3", Rect::from_mm(0.0, 0.0, 20.0, 40.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        b.add_smd_circle_pad(
+            "S1",
+            Point::mm(5.0, 5.0),
+            Nm::from_mm(1.0),
+            LayerId(1),
+            Some(vcc),
+        );
+        b.add_zone_outline(ZoneOutline::new(
+            gnd,
+            LayerId(0),
+            rect(0.0, 0.0, 20.0, 40.0),
+            Nm::from_um(400),
+        ));
+        b.add_zone_outline(ZoneOutline::new(
+            gnd,
+            LayerId(1),
+            rect(0.0, 0.0, 20.0, 40.0),
+            Nm::from_um(400),
+        ));
+        b.add_zone_outline(ZoneOutline::new(
+            vcc,
+            LayerId(1),
+            rect(0.0, 0.0, 10.0, 10.0),
+            Nm::from_um(400),
+        ));
+        let board = b.build();
+        assert_eq!(
+            pour_zone_penalty_kinds(&board),
+            vec![
+                PourZonePenaltyKind::AllLayerReference,
+                PourZonePenaltyKind::None,
+                PourZonePenaltyKind::PartialLayer,
+            ]
+        );
+
+        // Case-1 4-layer board -> all None.
+        let mut b4 = make_4layer_board();
+        b4.zones.push(ZoneOutline::new(
+            NetId(1),
+            F_CU,
+            rect(0.0, 0.0, 20.0, 20.0),
+            Nm::from_um(400),
+        ));
+        b4.zones.push(ZoneOutline::new(
+            NetId(1),
+            IN1_CU,
+            rect(0.0, 0.0, 20.0, 20.0),
+            Nm::from_um(400),
+        ));
+        b4.zones.push(ZoneOutline::new(
+            NetId(1),
+            B_CU,
+            rect(0.0, 0.0, 20.0, 20.0),
+            Nm::from_um(400),
+        ));
+        assert_eq!(
+            pour_zone_penalty_kinds(&b4),
+            vec![
+                PourZonePenaltyKind::None,
+                PourZonePenaltyKind::None,
+                PourZonePenaltyKind::None,
+            ]
+        );
+    }
+
+    #[test]
+    fn case3_layer_prefer_horiz_handles_tall_wide_square_and_smd_symmetry() {
+        let make_2l_dual = |w: f64, h: f64, smd_layer: LayerId| -> Board {
+            let mut b = Board::builder("c3_axis", Rect::from_mm(0.0, 0.0, w, h)).layers(2);
+            let gnd = b.add_net("GND");
+            b.add_smd_circle_pad(
+                "S1",
+                Point::mm(2.0, 2.0),
+                Nm::from_mm(1.0),
+                smd_layer,
+                Some(gnd),
+            );
+            let poly = Polygon::from_rect(Rect::from_mm(0.0, 0.0, w, h));
+            b.add_zone_outline(ZoneOutline::new(
+                gnd,
+                LayerId(0),
+                poly.clone(),
+                Nm::from_um(400),
+            ));
+            b.add_zone_outline(ZoneOutline::new(gnd, LayerId(1), poly, Nm::from_um(400)));
+            b.build()
+        };
+
+        // Tall bottom-SMD (e.g., envelope_follower): F.Cu is penalized -> F.Cu = V (false), B.Cu = H (true).
+        assert_eq!(
+            case3_layer_prefer_horiz(&make_2l_dual(30.0, 108.0, LayerId(1))),
+            Some(vec![false, true])
+        );
+        // Tall top-SMD: B.Cu is penalized -> B.Cu = V (false), F.Cu = H (true).
+        assert_eq!(
+            case3_layer_prefer_horiz(&make_2l_dual(30.0, 108.0, LayerId(0))),
+            Some(vec![true, false])
+        );
+        // Wide bottom-SMD (e.g., drum_sequencer): F.Cu is penalized -> F.Cu = H (true), B.Cu = V (false).
+        assert_eq!(
+            case3_layer_prefer_horiz(&make_2l_dual(170.0, 108.0, LayerId(1))),
+            Some(vec![true, false])
+        );
+        // Wide top-SMD: B.Cu is penalized -> B.Cu = H (true), F.Cu = V (false).
+        assert_eq!(
+            case3_layer_prefer_horiz(&make_2l_dual(170.0, 108.0, LayerId(0))),
+            Some(vec![false, true])
+        );
+        // Square boundary (width == height -> horizontal on penalized layer).
+        assert_eq!(
+            case3_layer_prefer_horiz(&make_2l_dual(50.0, 50.0, LayerId(1))),
+            Some(vec![true, false])
+        );
+
+        // Non-Case-3 boards return None:
+        // 1. Unpoured board.
+        let b_unpoured = Board::builder("unpoured", Rect::from_mm(0.0, 0.0, 30.0, 108.0))
+            .layers(2)
+            .build();
+        assert_eq!(case3_layer_prefer_horiz(&b_unpoured), None);
+
+        // 2. Case-2 partial single-layer pour (e.g., sample_breakout).
+        let mut b_case2 = Board::builder("case2", Rect::from_mm(0.0, 0.0, 30.0, 108.0)).layers(2);
+        let gnd2 = b_case2.add_net("GND");
+        b_case2.add_zone_outline(ZoneOutline::new(
+            gnd2,
+            LayerId(1),
+            Polygon::from_rect(Rect::from_mm(0.0, 0.0, 30.0, 108.0)),
+            Nm::from_um(400),
+        ));
+        assert_eq!(case3_layer_prefer_horiz(&b_case2.build()), None);
+
+        // 3. Case-1 4-layer board with dedicated Power plane (e.g., combined_unit).
+        let mut b_case1 = make_4layer_board();
+        let poly20 = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        b_case1.zones.push(ZoneOutline::new(
+            NetId(1),
+            F_CU,
+            poly20.clone(),
+            Nm::from_um(400),
+        ));
+        b_case1.zones.push(ZoneOutline::new(
+            NetId(1),
+            IN1_CU,
+            poly20.clone(),
+            Nm::from_um(400),
+        ));
+        b_case1
+            .zones
+            .push(ZoneOutline::new(NetId(1), B_CU, poly20, Nm::from_um(400)));
+        assert_eq!(case3_layer_prefer_horiz(&b_case1), None);
     }
 
     #[test]

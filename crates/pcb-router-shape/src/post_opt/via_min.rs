@@ -154,10 +154,25 @@ pub(super) fn via_has_fixed_contact(
 
 /// Exact `u64` cost of a single-layer polyline `pts` on `layer_idx` matching Hybrid C2 A\*'s
 /// cost model (length, preferred-direction bias, `Power`-layer surcharge, bend cost, and
-/// ADR-0011 pour-crossing penalty).
+/// ADR-0011 pour-crossing penalty), using default alternating H/V preferred directions.
+#[cfg(test)]
 pub(super) fn evaluate_chain_cost_nm(
     cfg: &PostOptConfig<'_>,
     pour_penalties: &PourPenalties<'_>,
+    pts: &[Point],
+    layer_idx: u8,
+    net: NetId,
+) -> u64 {
+    evaluate_chain_cost_nm_with_axis(cfg, pour_penalties, None, pts, layer_idx, net)
+}
+
+/// Exact `u64` cost of a single-layer polyline `pts` on `layer_idx` matching Hybrid C2 A\*'s
+/// cost model (length, preferred-direction bias with optional ADR-0011 Case-3 axis override,
+/// `Power`-layer surcharge, bend cost, and ADR-0011 pour-crossing penalty).
+pub(super) fn evaluate_chain_cost_nm_with_axis(
+    cfg: &PostOptConfig<'_>,
+    pour_penalties: &PourPenalties<'_>,
+    case3_layer_prefer_horiz: Option<&[bool]>,
     pts: &[Point],
     layer_idx: u8,
     net: NetId,
@@ -166,11 +181,14 @@ pub(super) fn evaluate_chain_cost_nm(
         return 0;
     }
     let multi_layer = cfg.routable_layers.len() > 1;
-    let prefer_horiz = cfg
-        .routable_layers
-        .iter()
-        .position(|&l| l == layer_idx)
-        .is_none_or(|rank| rank % 2 == 0);
+    let prefer_horiz = case3_layer_prefer_horiz
+        .and_then(|flags| flags.get(layer_idx as usize).copied())
+        .unwrap_or_else(|| {
+            cfg.routable_layers
+                .iter()
+                .position(|&l| l == layer_idx)
+                .is_none_or(|rank| rank % 2 == 0)
+        });
     let on_power = cfg
         .power_layer_mask
         .get(layer_idx as usize)
@@ -388,9 +406,10 @@ pub(super) fn try_promote_one_via_pair(
                         net,
                         exclude_vias,
                     );
-                    let old_bridge_cost = evaluate_chain_cost_nm(
+                    let old_bridge_cost = evaluate_chain_cost_nm_with_axis(
                         ctx.cfg,
                         ctx.pour_penalties,
+                        ctx.static_idx.case3_layer_prefer_horiz(),
                         &bridge_pts,
                         layer_b,
                         net,
@@ -508,7 +527,14 @@ pub(super) fn find_promoted_bridge_on_layer(
             ctx.is_segment_fully_legal(Segment::new(w[0], w[1]), target_width, layer_a, net)
         });
         if legal {
-            let cost = evaluate_chain_cost_nm(ctx.cfg, ctx.pour_penalties, &cand, layer_a, net);
+            let cost = evaluate_chain_cost_nm_with_axis(
+                ctx.cfg,
+                ctx.pour_penalties,
+                ctx.static_idx.case3_layer_prefer_horiz(),
+                &cand,
+                layer_a,
+                net,
+            );
             if best_direct.as_ref().is_none_or(|b| cost < b.1) {
                 best_direct = Some((cand, cost));
             }
@@ -574,7 +600,14 @@ pub(super) fn find_promoted_bridge_on_layer(
             "single-layer A* query must stay on layer {layer_a} with zero vias"
         );
         let pts: Vec<Point> = path.chain.into_iter().map(|(p, _)| p).collect();
-        let cost = evaluate_chain_cost_nm(ctx.cfg, ctx.pour_penalties, &pts, layer_a, net);
+        let cost = evaluate_chain_cost_nm_with_axis(
+            ctx.cfg,
+            ctx.pour_penalties,
+            ctx.static_idx.case3_layer_prefer_horiz(),
+            &pts,
+            layer_a,
+            net,
+        );
         return Ok(Some((pts, cost)));
     }
     Ok(None)

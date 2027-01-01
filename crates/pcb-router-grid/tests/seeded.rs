@@ -511,71 +511,121 @@ fn plane_trunk_routes_only_out_of_zone_pad_via_legal_drop_via_avoiding_holes() {
 
 #[test]
 fn pour_cross_cost_steers_long_foreign_signal_away_from_penalized_pour_layer() {
-    // 2-layer board with dual-sided GND pour (F.Cu and B.Cu) and equal SMDs -> B.Cu is penalized.
-    // Two THT pads on SIG at (10.0, 2.0) and (10.0, 18.0) (vertical run!).
-    // Without pour_cross_cost: layer_bias_cost (15) prefers odd layer B.Cu for vertical runs!
-    // With default pour_cross_cost (40 > 15): foreign net SIG stays on F.Cu to preserve B.Cu GND pour!
-    let mut b = Board::builder("pour_steer", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
-    let gnd = b.add_net("GND");
-    let sig = b.add_net("SIG");
-    b.add_pad(
-        "S1",
-        Point::mm(10.0, 2.0),
-        PadShape::Circle {
-            diameter: Nm::from_mm(1.2),
-        },
-        0,
-        LayerSet::All,
-        Some(sig),
-        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
-    );
-    b.add_pad(
-        "S2",
-        Point::mm(10.0, 18.0),
-        PadShape::Circle {
-            diameter: Nm::from_mm(1.2),
-        },
-        0,
-        LayerSet::All,
-        Some(sig),
-        Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
-    );
-    b.add_zone_outline(ZoneOutline::new(
-        gnd,
-        LayerId(0),
-        rect_poly(0.0, 0.0, 20.0, 20.0),
-        Nm::from_um(500),
-    ));
-    b.add_zone_outline(ZoneOutline::new(
-        gnd,
+    // Part A (Case 2 partial-layer pour on B.Cu only):
+    // Vertical THT run on SIG at (10.0, 2.0) -> (10.0, 18.0).
+    // Without pour_cross_cost: default alternating layer_bias_cost (15) prefers B.Cu (odd/vertical).
+    // With default pour_cross_cost (40 > 15): foreign net SIG stays on F.Cu to preserve B.Cu GND pour.
+    let mut b_c2 = Board::builder("pour_steer_c2", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+    let gnd2 = b_c2.add_net("GND");
+    let sig2 = b_c2.add_net("SIG");
+    for (name, pt) in [("S1", Point::mm(10.0, 2.0)), ("S2", Point::mm(10.0, 18.0))] {
+        b_c2.add_pad(
+            name,
+            pt,
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            0,
+            LayerSet::All,
+            Some(sig2),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
+        );
+    }
+    b_c2.add_zone_outline(ZoneOutline::new(
+        gnd2,
         LayerId(1),
         rect_poly(0.0, 0.0, 20.0, 20.0),
         Nm::from_um(500),
     ));
-    let board = b.build();
+    let board_c2 = b_c2.build();
 
-    // Disabled (pour_cross_cost = 0): vertical run chooses B.Cu due to layer_bias_cost.
-    let router_off = GridRouter::new(GridConfig {
+    let out_c2_off = GridRouter::new(GridConfig {
         pour_cross_cost: 0,
         ..Default::default()
-    });
-    let out_off = router_off.route(&board).expect("route with pour_cross=0");
+    })
+    .route(&board_c2)
+    .expect("route Case-2 with pour_cross=0");
     assert!(
-        out_off
+        out_c2_off
             .solution
             .tracks
             .iter()
             .all(|t| t.layer == LayerId(1)),
-        "with pour_cross_cost=0, vertical THT run should prefer B.Cu (odd layer)"
+        "Case-2 with pour_cross_cost=0: vertical THT run should prefer B.Cu (odd layer)"
+    );
+    let out_c2_on = GridRouter::default()
+        .route(&board_c2)
+        .expect("route Case-2 with default pour_cross=40");
+    assert!(
+        out_c2_on
+            .solution
+            .tracks
+            .iter()
+            .all(|t| t.layer == LayerId(0)),
+        "Case-2 with pour_cross_cost=40: vertical foreign run must prefer unpenalized F.Cu: {:?}",
+        out_c2_on.solution.tracks
     );
 
-    // Default (pour_cross_cost = 40): vertical run stays on F.Cu to avoid splitting B.Cu GND pour!
-    let router_on = GridRouter::default();
-    let out_on = router_on.route(&board).expect("route with pour_cross=40");
+    // Part B (Case 3 dual-sided pour on square 20x20 board, equal SMDs -> B.Cu penalized &
+    // aligned horizontally by ADR-0011 Case-3 long-axis rule):
+    // Horizontal THT run on SIG at (2.0, 10.0) -> (18.0, 10.0).
+    // With case3_pour_cross_cost=0: horizontal run prefers B.Cu (0% bias vs F.Cu +15%).
+    // With default case3_pour_cross_cost (19 > 15): foreign net SIG stays on F.Cu (15% < 19%).
+    let mut b_c3 = Board::builder("pour_steer_c3", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(2);
+    let gnd3 = b_c3.add_net("GND");
+    let sig3 = b_c3.add_net("SIG");
+    for (name, pt) in [("S1", Point::mm(2.0, 10.0)), ("S2", Point::mm(18.0, 10.0))] {
+        b_c3.add_pad(
+            name,
+            pt,
+            PadShape::Circle {
+                diameter: Nm::from_mm(1.2),
+            },
+            0,
+            LayerSet::All,
+            Some(sig3),
+            Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
+        );
+    }
+    b_c3.add_zone_outline(ZoneOutline::new(
+        gnd3,
+        LayerId(0),
+        rect_poly(0.0, 0.0, 20.0, 20.0),
+        Nm::from_um(500),
+    ));
+    b_c3.add_zone_outline(ZoneOutline::new(
+        gnd3,
+        LayerId(1),
+        rect_poly(0.0, 0.0, 20.0, 20.0),
+        Nm::from_um(500),
+    ));
+    let board_c3 = b_c3.build();
+
+    let out_c3_off = GridRouter::new(GridConfig {
+        case3_pour_cross_cost: 0,
+        ..Default::default()
+    })
+    .route(&board_c3)
+    .expect("route Case-3 with case3_pour_cross=0");
     assert!(
-        out_on.solution.tracks.iter().all(|t| t.layer == LayerId(0)),
-        "with pour_cross_cost=40, vertical foreign run must prefer unpenalized F.Cu: {:?}",
-        out_on.solution.tracks
+        out_c3_off
+            .solution
+            .tracks
+            .iter()
+            .all(|t| t.layer == LayerId(1)),
+        "Case-3 with case3_pour_cross_cost=0: horizontal THT run should prefer B.Cu"
+    );
+    let out_c3_on = GridRouter::default()
+        .route(&board_c3)
+        .expect("route Case-3 with default case3_pour_cross=19");
+    assert!(
+        out_c3_on
+            .solution
+            .tracks
+            .iter()
+            .all(|t| t.layer == LayerId(0)),
+        "Case-3 with default case3_pour_cross_cost=19: horizontal foreign run must prefer unpenalized F.Cu: {:?}",
+        out_c3_on.solution.tracks
     );
 }
 

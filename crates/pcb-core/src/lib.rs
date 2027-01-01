@@ -54,8 +54,9 @@ pub use ids::{LayerId, NetId, PadId};
 pub use observe::{RouteEvent, RouteObserver, RoutePhase};
 pub use router::{PlaneTrunk, RouteError, RouteSeed, Router, SeededRouter};
 pub use seed::{
-    IndexedPlaneTrunk, IndexedTrack, IndexedVia, SeededComponent, build_net_components,
-    pad_contacts_filled_polygon, penalized_pour_zone_flags, resolve_layer_index,
+    IndexedPlaneTrunk, IndexedTrack, IndexedVia, PourZonePenaltyKind, SeededComponent,
+    build_net_components, case3_layer_prefer_horiz, pad_contacts_filled_polygon,
+    penalized_pour_zone_flags, pour_zone_penalty_kinds, resolve_layer_index,
     resolve_via_span_indices, track_contacts_filled_polygon, via_contacts_filled_polygon,
 };
 pub use solution::{

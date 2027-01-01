@@ -220,11 +220,11 @@ fn segment_base_cost_bias_power_and_bend_boundaries() {
         let mut search =
             AstarSearch::new(&query, &[], &mut scratch, &mut hook, &mut counters, None);
         assert_eq!(search.segment_base_cost(a, v_dst, 0, 8, 2), 1_000_000);
-        search.layer_prefer_horiz[0] = false;
+        search.layer_prefer_horiz.to_mut()[0] = false;
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 8, 0), 1_000_000);
 
         // Bend cost: prev_dir == 8 (root/via) -> no bend; same dir -> no bend; diff dir -> +bend.
-        search.layer_prefer_horiz[0] = true;
+        search.layer_prefer_horiz.to_mut()[0] = true;
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 8, 0), 1_000_000);
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 0, 0), 1_000_000);
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 2, 0), 1_075_000);
@@ -273,6 +273,57 @@ fn segment_base_cost_bias_power_and_bend_boundaries() {
         };
         let search = AstarSearch::new(&query, &[], &mut scratch, &mut hook, &mut counters, None);
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 8, 0), 3_000_000);
+    }
+
+    // Tall Case-3 dual-pour board with bottom SMD aligns F.Cu (layer 0) vertically and B.Cu (layer 1)
+    // horizontally — flipping the default H/V layer bias costs.
+    {
+        use pcb_core::{Polygon, ZoneOutline};
+        let mut b3 = Board::builder("tall_c3_astar", Rect::from_mm(0.0, 0.0, 10.0, 30.0)).layers(2);
+        let gnd = b3.add_net("GND");
+        let sig = b3.add_net("SIG");
+        b3.add_smd_circle_pad(
+            "S1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(1.0),
+            LayerId::BOTTOM,
+            Some(gnd),
+        );
+        let poly = Polygon::from_rect(Rect::from_mm(0.0, 0.0, 10.0, 30.0));
+        b3.add_zone_outline(ZoneOutline::new(
+            gnd,
+            LayerId::TOP,
+            poly.clone(),
+            Nm::from_um(400),
+        ));
+        b3.add_zone_outline(ZoneOutline::new(
+            gnd,
+            LayerId::BOTTOM,
+            poly,
+            Nm::from_um(400),
+        ));
+        let board3 = b3.build();
+        let sidx3 = StaticIndex::build(&board3, &RouteSeed::default()).unwrap();
+        let rails3 = EscapeRails::build(&board3);
+        let mut dyn3 = CoarseBinGrid::with_default_bin_size(board3.outline, 2);
+        let mut hook = StrictDynamicEvaluator::new(&sidx3, &mut dyn3);
+        let query = AstarQuery {
+            static_idx: &sidx3,
+            rails: &rails3,
+            net: sig,
+            active_w: Nm(200_000),
+            routable_layers: &[0, 1],
+            power_layer_mask: &[false, false],
+            sources: &[],
+            targets: &[],
+            params: &params,
+        };
+        let search = AstarSearch::new(&query, &[], &mut scratch, &mut hook, &mut counters, None);
+        assert_eq!(search.layer_prefer_horiz.as_ref(), &[false, true]);
+        assert_eq!(search.segment_base_cost(a, v_dst, 0, 8, 2), 1_000_000);
+        assert_eq!(search.segment_base_cost(a, h_dst, 0, 8, 0), 1_250_000);
+        assert_eq!(search.segment_base_cost(a, h_dst, 1, 8, 0), 1_000_000);
+        assert_eq!(search.segment_base_cost(a, v_dst, 1, 8, 2), 1_250_000);
     }
 }
 
