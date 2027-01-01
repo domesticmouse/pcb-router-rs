@@ -25,7 +25,7 @@ use pcb_workbench::palette::{
     ERROR_BANNER_BG_RGB, ERROR_BANNER_BORDER_RGB, ERROR_BANNER_TEXT_RGB, parse_hex_rgb,
     status_color_rgb,
 };
-use pcb_workbench::session::{RoutingSession, poll_interval};
+use pcb_workbench::session::{PollOutcome, RoutingSession, poll_interval};
 use pcb_workbench::state::{
     DEFAULT_FIXTURE_ID, EngineMode, FixtureSelection, LayerVisibility, RunStatus, ScrubMode,
 };
@@ -161,10 +161,10 @@ impl PcbViewerApp {
             }
         };
 
-        let pinned_local = initial_board_path.clone();
+        let pinned_local: Option<PathBuf> = None;
         let (selection_ids, select_labels) = selector_entries(pinned_local.as_deref(), &fixtures);
-        let initial_idx = if pinned_local.is_some() {
-            Some(0)
+        let initial_idx = if initial_board_path.is_some() {
+            None
         } else {
             fixtures
                 .iter()
@@ -321,8 +321,9 @@ impl PcbViewerApp {
     }
 
     fn open_local_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.pinned_local = Some(path.clone());
-        self.rebuild_selector(Some(0), window, cx);
+        // Defer pinning `pinned_local` and rebuilding the selector until the background load
+        // succeeds so failed loads never evict a previously pinned local board or leave a broken
+        // entry in the dropdown.
         self.start_board_load(BoardLoadRequest::LocalFile(path), window, cx);
     }
 
@@ -371,8 +372,15 @@ impl PcbViewerApp {
         let sel_id = request_selection_id(&request);
         let label = request.display_label();
 
-        match self.fixture_selection.apply_load_result(&sel_id, result) {
+        match result {
             Ok(loaded) => {
+                if let BoardLoadRequest::LocalFile(path) = &request {
+                    self.pinned_local = Some(path.clone());
+                    self.rebuild_selector(Some(0), window, cx);
+                }
+                let _ = self
+                    .fixture_selection
+                    .apply_load_result::<(), ()>(&sel_id, Ok(()));
                 self.controller.cancel_active();
                 self.poll_task = None;
                 self.session.clear_run();
@@ -407,7 +415,8 @@ impl PcbViewerApp {
                     cx.notify();
                 }
             }
-            Err((rollback_idx, err)) => {
+            Err(err) => {
+                let rollback_idx = self.fixture_selection.committed_index();
                 let rollback_path = rollback_idx.map(|row| IndexPath::default().row(row));
                 self.fixture_select.update(cx, |select, cx| {
                     select.set_selected_index(rollback_path, window, cx);
@@ -468,12 +477,22 @@ impl PcbViewerApp {
         cx.notify();
     }
 
+    fn poll_session(&mut self) -> PollOutcome {
+        let outcome = self.session.poll(&mut self.scrub_mode, Instant::now());
+        if outcome.status_changed
+            && let RunStatus::Error(msg) = &outcome.status
+        {
+            self.error_banner = Some(msg.clone());
+        }
+        outcome
+    }
+
     fn stop_run(&mut self, cx: &mut Context<Self>) {
         self.controller.cancel_active();
         if let Some(handle) = self.session.active_run() {
             handle.cancel();
         }
-        let _ = self.session.poll(&mut self.scrub_mode, Instant::now());
+        let _ = self.poll_session();
         cx.notify();
     }
 
@@ -529,13 +548,7 @@ impl PcbViewerApp {
                             return None;
                         }
 
-                        let outcome = this.session.poll(&mut this.scrub_mode, Instant::now());
-
-                        if outcome.status_changed
-                            && let RunStatus::Error(msg) = &outcome.status
-                        {
-                            this.error_banner = Some(msg.clone());
-                        }
+                        let outcome = this.poll_session();
 
                         if outcome.board_dirty {
                             this.sync_canvas_frame(cx);
@@ -562,43 +575,41 @@ impl PcbViewerApp {
     }
 
     fn scrub_to_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let _ = self.session.poll(&mut self.scrub_mode, Instant::now());
+        let _ = self.poll_session();
         let total = self.current_event_count();
         self.scrub_mode.scrub_to(index, total);
         self.sync_canvas_frame(cx);
         cx.notify();
     }
 
-    fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn step_scrub(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mode.is_routed() {
             return;
         }
-        let _ = self.session.poll(&mut self.scrub_mode, Instant::now());
+        let _ = self.poll_session();
         let total = self.current_event_count();
-        self.scrub_mode.step_back(total);
+        if forward {
+            self.scrub_mode.step_forward(total);
+        } else {
+            self.scrub_mode.step_back(total);
+        }
         let frame = self.scrub_mode.effective_frame(total);
         let max_idx = total.saturating_sub(1);
         self.sync_slider_range(max_idx, frame, window, cx);
         self.sync_canvas_frame(cx);
         cx.notify();
+    }
+
+    fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_scrub(false, window, cx);
     }
 
     fn step_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.mode.is_routed() {
-            return;
-        }
-        let _ = self.session.poll(&mut self.scrub_mode, Instant::now());
-        let total = self.current_event_count();
-        self.scrub_mode.step_forward(total);
-        let frame = self.scrub_mode.effective_frame(total);
-        let max_idx = total.saturating_sub(1);
-        self.sync_slider_range(max_idx, frame, window, cx);
-        self.sync_canvas_frame(cx);
-        cx.notify();
+        self.step_scrub(true, window, cx);
     }
 
     fn toggle_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.session.poll(&mut self.scrub_mode, Instant::now());
+        let _ = self.poll_session();
         let total = self.current_event_count();
         if self.scrub_mode.is_live() {
             let cur = self.scrub_mode.effective_frame(total);

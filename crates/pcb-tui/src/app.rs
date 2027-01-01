@@ -320,6 +320,9 @@ impl SessionLoop<'_> {
         self.flush_dirty(app)?;
 
         loop {
+            if self.drain_board_loader(app) {
+                self.flush_dirty(app)?;
+            }
             let now = Instant::now();
             let mut deadline = self.session.next_deadline(
                 now,
@@ -373,43 +376,49 @@ impl SessionLoop<'_> {
         Ok(())
     }
 
-    fn poll_and_flush(&mut self, app: &mut App) -> Result<(), tgk::AppError> {
-        if let Some(comp) = self.board_loader.poll() {
-            let candidate = board_request_to_source(&comp.request);
-            let mut effects = WorkbenchEffects::default();
-            match comp.result {
-                Ok(loaded) => {
-                    let payload = payload_from_loaded(candidate, loaded);
-                    self.detach_active_run();
-                    self.session
-                        .set_reference_frame(Some(Arc::clone(&payload.reference_frame)));
+    fn drain_board_loader(&mut self, app: &mut App) -> bool {
+        let Some(comp) = self.board_loader.poll() else {
+            return false;
+        };
+        let candidate = board_request_to_source(&comp.request);
+        let mut effects = WorkbenchEffects::default();
+        match comp.result {
+            Ok(loaded) => {
+                let payload = payload_from_loaded(candidate, loaded);
+                self.detach_active_run();
+                self.session
+                    .set_reference_frame(Some(Arc::clone(&payload.reference_frame)));
 
-                    let load_eff = self
-                        .workbench
-                        .apply_board_load(payload.source, Ok(Arc::clone(&payload.board)));
-                    self.renderer.set_static_board(Some(payload.board));
-                    emit_load_warnings(app, &payload.warnings);
+                let load_eff = self
+                    .workbench
+                    .apply_board_load(payload.source, Ok(Arc::clone(&payload.board)));
+                self.renderer.set_static_board(Some(payload.board));
+                emit_load_warnings(app, &payload.warnings);
 
-                    effects.board_dirty |= load_eff.board_dirty;
-                    effects.chrome_dirty |= load_eff.chrome_dirty;
-                    effects.start_run |= load_eff.start_run;
-                }
-                Err(err) => {
-                    let load_eff = self.workbench.apply_board_load(candidate, Err(err));
-                    effects.board_dirty |= load_eff.board_dirty;
-                    effects.chrome_dirty |= load_eff.chrome_dirty;
-                }
+                effects.board_dirty |= load_eff.board_dirty;
+                effects.chrome_dirty |= load_eff.chrome_dirty;
+                effects.start_run |= load_eff.start_run;
             }
-            if effects.start_run {
-                self.start_routed_run();
-            }
-            if effects.board_dirty {
-                self.session.mark_board_dirty();
-            }
-            if effects.chrome_dirty {
-                self.session.mark_chrome_dirty();
+            Err(err) => {
+                let load_eff = self.workbench.apply_board_load(candidate, Err(err));
+                effects.board_dirty |= load_eff.board_dirty;
+                effects.chrome_dirty |= load_eff.chrome_dirty;
             }
         }
+        if effects.start_run {
+            self.start_routed_run();
+        }
+        if effects.board_dirty {
+            self.session.mark_board_dirty();
+        }
+        if effects.chrome_dirty {
+            self.session.mark_chrome_dirty();
+        }
+        true
+    }
+
+    fn poll_and_flush(&mut self, app: &mut App) -> Result<(), tgk::AppError> {
+        let _ = self.drain_board_loader(app);
 
         let outcome = self.session.poll(&mut self.workbench, Instant::now());
         if outcome.board_dirty {
