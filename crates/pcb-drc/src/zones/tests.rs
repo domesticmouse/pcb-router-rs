@@ -3032,3 +3032,191 @@ fn split_plane_junction_snaps_across_negative_bucket_boundary() {
         rep.violations
     );
 }
+
+#[test]
+fn reference_plane_same_net_tht_antipad_exemption_and_non_exemptions() {
+    use pcb_core::{DrillShape, LayerSet, Pad, PadId, PadShape};
+
+    let make_board = |extra_pad: Option<Pad>| {
+        let mut b = Board::builder("tht_antipad", Rect::from_mm(0.0, 0.0, 30.0, 20.0));
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        let other = b.add_net("OTHER");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(28.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(sig),
+        );
+        let mut board = b.build();
+        if let Some(mut pad) = extra_pad {
+            pad.id = PadId(board.pads.len() as u32);
+            board.pads.push(pad);
+        }
+        (board, gnd, sig, other)
+    };
+
+    // Void on B.Cu from x=13.2..14.8, y=9.2..10.8 (1.6 mm square void centered at (14, 10)).
+    // Signal track on F.Cu from x=10..18 at y=10 samples at 10, 12, 14, 16, 18.
+    // Sample at (14, 10) is 0.8 mm from pour (> 0.5 mm search radius).
+    let make_sol = |gnd: NetId, sig: NetId| RoutingSolution {
+        tracks: vec![Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(10.0, 10.0),
+            end: Point::mm(18.0, 10.0),
+            width: Nm::from_mm(0.25),
+        }],
+        vias: vec![],
+        zones: vec![FilledZone {
+            net: gnd,
+            layer: LayerId(1),
+            kind: FilledZoneKind::Pour,
+            clearance: Some(Nm::from_mm(0.3)),
+            polygons: vec![FilledPolygon::new(
+                rect_poly(1.0, 1.0, 29.0, 19.0),
+                vec![rect_poly(13.2, 9.2, 14.8, 10.8)],
+            )],
+        }],
+    };
+
+    // 1. Same-net flashed THT pad at (14, 10) (copper d=1.2mm -> r=0.6mm, drill d=0.6mm):
+    //    Sample at (14, 10) has distance 0 <= 0.3mm -> exempt!
+    let (board_same_flashed, gnd, sig, _) = {
+        let mut b = Board::builder("tht_flashed", Rect::from_mm(0.0, 0.0, 30.0, 20.0));
+        let gnd = b.add_net("GND");
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "P1",
+            Point::mm(2.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(sig),
+        );
+        b.add_smd_circle_pad(
+            "P2",
+            Point::mm(28.0, 10.0),
+            Nm::from_mm(0.8),
+            LayerId::TOP,
+            Some(sig),
+        );
+        b.add_tht_pad(
+            "T1",
+            Point::mm(14.0, 10.0),
+            Nm::from_mm(1.2),
+            Nm::from_mm(0.6),
+            Some(sig),
+        );
+        (b.build(), gnd, sig, NetId(99))
+    };
+    let rep_same_flashed = check_drc(&board_same_flashed, &make_sol(gnd, sig));
+    assert!(
+        !rep_same_flashed
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. })),
+        "same-net flashed THT pad inside void must exempt ReferencePlaneVoid: {:?}",
+        rep_same_flashed.violations
+    );
+
+    // 2. Same-net unflashed THT pad on ref_slot (flashed on F.Cu only, drill d=0.6mm -> r=0.3mm):
+    //    Sample at (14, 10) is inside drill barrel (dist 0 <= 0.3mm) -> exempt.
+    let mut unflashed_tht = Pad {
+        id: PadId(0),
+        name: "T_UNFLASHED".into(),
+        identity: None,
+        property: Default::default(),
+        mask_layers: Default::default(),
+        position: Point::mm(14.0, 10.0),
+        copper_offset: Point::ORIGIN,
+        shape: PadShape::Circle {
+            diameter: Nm::from_mm(1.2),
+        },
+        rotation_mdeg: 0,
+        layers: LayerSet::Single(LayerId::TOP),
+        net: Some(sig),
+        drill: Some(DrillShape::Circle(Nm::from_mm(0.6))),
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    };
+    let (board_unflashed_hit, gnd, sig, other) = make_board(Some(unflashed_tht.clone()));
+    let rep_unflashed_hit = check_drc(&board_unflashed_hit, &make_sol(gnd, sig));
+    assert!(
+        !rep_unflashed_hit
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. })),
+        "same-net unflashed THT pad must exempt sample within drill distance <= antipad margin: {:?}",
+        rep_unflashed_hit.violations
+    );
+
+    // 3. Same-net unflashed THT pad shifted to y=10.75 (dist from (14,10) to drill edge =
+    //    0.75 - 0.30 = 0.45mm > 0.30mm margin, even though dist to F.Cu copper edge =
+    //    0.75 - 0.60 = 0.15mm <= 0.30mm): must NOT exempt because ref_slot is unflashed!
+    unflashed_tht.position = Point::mm(14.0, 10.75);
+    let (board_unflashed_miss, gnd, sig, _) = make_board(Some(unflashed_tht.clone()));
+    let rep_unflashed_miss = check_drc(&board_unflashed_miss, &make_sol(gnd, sig));
+    assert!(
+        rep_unflashed_miss
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. })),
+        "unflashed THT pad must use drill distance (not outer-layer copper shape) on ref_slot"
+    );
+
+    // 4. Foreign-net THT pad at (14, 10) -> must NOT exempt!
+    let mut foreign_tht = unflashed_tht.clone();
+    foreign_tht.position = Point::mm(14.0, 10.0);
+    foreign_tht.layers = LayerSet::All;
+    foreign_tht.net = Some(other);
+    let (board_foreign, gnd, sig, _) = make_board(Some(foreign_tht));
+    let rep_foreign = check_drc(&board_foreign, &make_sol(gnd, sig));
+    assert!(
+        rep_foreign
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. })),
+        "foreign-net THT pad must NOT exempt ReferencePlaneVoid"
+    );
+
+    // 5. NPTH pad at (14, 10) -> must NOT exempt!
+    let npth = Pad {
+        id: PadId(0),
+        name: "NPTH1".into(),
+        identity: None,
+        property: Default::default(),
+        mask_layers: Default::default(),
+        position: Point::mm(14.0, 10.0),
+        copper_offset: Point::ORIGIN,
+        shape: PadShape::Circle {
+            diameter: Nm::from_mm(0.8),
+        },
+        rotation_mdeg: 0,
+        layers: LayerSet::All,
+        net: None,
+        drill: Some(DrillShape::Circle(Nm::from_mm(0.8))),
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    };
+    let (board_npth, gnd, sig, _) = make_board(Some(npth));
+    let rep_npth = check_drc(&board_npth, &make_sol(gnd, sig));
+    assert!(
+        rep_npth
+            .violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. })),
+        "NPTH pad must NOT exempt ReferencePlaneVoid"
+    );
+}

@@ -2053,6 +2053,137 @@ pub fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcRe
         .iter()
         .filter(|v| v.severity == Severity::Warning)
         .count();
+    let reference_plane_voids = violations
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::ReferencePlaneVoid { .. }))
+        .count();
+
+    // Brute-force `min_zone_fill_ratio`
+    let min_zone_fill_ratio = {
+        let mut outline_twice: std::collections::HashMap<(NetId, LayerId), u128> =
+            std::collections::HashMap::new();
+        for zo in &board.zones {
+            if !valid_layers.contains(&zo.layer) {
+                continue;
+            }
+            let twice = zo.outline.twice_signed_area_i128().unsigned_abs();
+            if twice > 0 {
+                *outline_twice.entry((zo.net, zo.layer)).or_insert(0) += twice;
+            }
+        }
+        if outline_twice.is_empty() {
+            None
+        } else {
+            let mut filled: std::collections::HashMap<(NetId, LayerId), u128> =
+                std::collections::HashMap::new();
+            for fz in &solution.zones {
+                if fz.kind != pcb_core::FilledZoneKind::Pour {
+                    continue;
+                }
+                let key = (fz.net, fz.layer);
+                if outline_twice.contains_key(&key) {
+                    let s: u128 = fz
+                        .polygons
+                        .iter()
+                        .filter(|p| p.is_valid())
+                        .map(pcb_core::FilledPolygon::area_nm2)
+                        .sum();
+                    *filled.entry(key).or_insert(0) += s;
+                }
+            }
+            outline_twice
+                .into_iter()
+                .map(|(k, twice)| {
+                    let f = filled.get(&k).copied().unwrap_or(0);
+                    ((f as f64) / (twice as f64 * 0.5)).clamp(0.0, 1.0)
+                })
+                .reduce(f64::min)
+        }
+    };
+
+    // Brute-force `close_parallel_run_mm`
+    let close_parallel_run_mm = {
+        let outline_nets: std::collections::HashSet<NetId> =
+            board.zones.iter().map(|z| z.net).collect();
+        let mut pair_run_nm: std::collections::HashMap<(NetId, NetId, LayerId), f64> =
+            std::collections::HashMap::new();
+        for a in &solution.tracks {
+            if outline_nets.contains(&a.net) {
+                continue;
+            }
+            let Some(layer_obj) = board.layers.iter().find(|l| l.id == a.layer) else {
+                continue;
+            };
+            if !matches!(
+                layer_obj.role,
+                pcb_core::LayerRole::Signal | pcb_core::LayerRole::Mixed
+            ) {
+                continue;
+            }
+            let len_a = a.length_nm();
+            if len_a <= 0.0 {
+                continue;
+            }
+            let ux = (a.end.x.0 - a.start.x.0) as f64 / len_a;
+            let uy = (a.end.y.0 - a.start.y.0) as f64 / len_a;
+            let mut by_net_b: std::collections::HashMap<NetId, Vec<(f64, f64)>> =
+                std::collections::HashMap::new();
+            for b in &solution.tracks {
+                if b.layer != a.layer || b.net <= a.net || outline_nets.contains(&b.net) {
+                    continue;
+                }
+                let len_b = b.length_nm();
+                if len_b <= 0.0 {
+                    continue;
+                }
+                let vx = (b.end.x.0 - b.start.x.0) as f64 / len_b;
+                let vy = (b.end.y.0 - b.start.y.0) as f64 / len_b;
+                if (ux * vx + uy * vy).abs() < 0.999 {
+                    continue;
+                }
+                let t0 = (b.start.x.0 - a.start.x.0) as f64 * ux
+                    + (b.start.y.0 - a.start.y.0) as f64 * uy;
+                let t1 =
+                    (b.end.x.0 - a.start.x.0) as f64 * ux + (b.end.y.0 - a.start.y.0) as f64 * uy;
+                let lo = t0.min(t1).max(0.0);
+                let hi = t0.max(t1).min(len_a);
+                if hi <= lo {
+                    continue;
+                }
+                let pair_clr = board.effective_clearance(Some(a.net), Some(b.net)).0 as f64;
+                let edge_clr =
+                    pcb_core::distance::segment_to_segment_distance_nm(a.segment(), b.segment())
+                        - a.width.half_f64()
+                        - b.width.half_f64();
+                if edge_clr < 1.25 * pair_clr {
+                    by_net_b.entry(b.net).or_default().push((lo, hi));
+                }
+            }
+            for (net_b, mut intervals) in by_net_b {
+                intervals.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let (mut cur_lo, mut cur_hi) = intervals[0];
+                let mut merged = 0.0;
+                for &(lo, hi) in &intervals[1..] {
+                    if lo <= cur_hi {
+                        cur_hi = cur_hi.max(hi);
+                    } else {
+                        merged += cur_hi - cur_lo;
+                        cur_lo = lo;
+                        cur_hi = hi;
+                    }
+                }
+                merged += cur_hi - cur_lo;
+                *pair_run_nm.entry((a.net, net_b, a.layer)).or_insert(0.0) += merged;
+            }
+        }
+        // Use `.fold(0.0, ...)` rather than `.sum::<f64>()`, which returns `-0.0` on an empty iterator.
+        pair_run_nm
+            .values()
+            .copied()
+            .filter(|&r| r >= 4_000_000.0)
+            .fold(0.0_f64, |acc, r| acc + r)
+            / 1_000_000.0
+    };
 
     DrcReport {
         violations,
@@ -2071,6 +2202,11 @@ pub fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcRe
             zone_count: solution.zones.len(),
             dead_copper_islands,
             drc_warnings,
+            reference_plane_voids,
+            min_zone_fill_ratio,
+            close_parallel_run_mm,
+            return_path_coverage_pct: None,
+            min_poured_net_stitching_vias: None,
             routed_nets,
             total_nets,
         },

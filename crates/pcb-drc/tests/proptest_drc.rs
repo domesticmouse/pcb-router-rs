@@ -1160,6 +1160,9 @@ proptest! {
         });
         let removed = before - actual.violations.len();
         actual.metrics.drc_warnings = actual.metrics.drc_warnings.saturating_sub(removed);
+        actual.metrics.reference_plane_voids = 0;
+        actual.metrics.return_path_coverage_pct = None;
+        actual.metrics.min_poured_net_stitching_vias = None;
 
         let expected = brute_force_check_drc(&board, &sol);
         prop_assert_eq!(actual, expected);
