@@ -476,6 +476,7 @@ version = "0.1.0"
 dependencies = [
  "i_overlay",
  "pcb-core",
+ "proptest",
  "rustc-hash",
 ]
 
@@ -577,6 +578,7 @@ name = "pcb-trace"
 version = "0.1.0"
 dependencies = [
  "pcb-core",
+ "proptest",
 ]
 
 [[package]]
