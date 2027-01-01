@@ -28,6 +28,18 @@ pub struct EngineFixtureOverride {
     pub max_elapsed_ms: Option<f64>,
     /// Optional per-engine upper bound on peak estimated heap memory in MiB.
     pub max_heap_mib: Option<f64>,
+    /// Optional per-engine upper bound on `metrics.reference_plane_voids`.
+    pub max_reference_plane_voids: Option<usize>,
+    /// Optional per-engine lower bound on `metrics.min_zone_fill_ratio`.
+    pub min_zone_fill_ratio: Option<f64>,
+    /// Optional per-engine upper bound on `metrics.close_parallel_run_mm`.
+    pub max_close_parallel_run_mm: Option<f64>,
+    /// Optional per-engine upper bound on `comparison.signal_via_delta`.
+    pub max_signal_via_delta: Option<isize>,
+    /// Optional per-engine lower bound on `metrics.return_path_coverage_pct`.
+    pub min_return_path_coverage_pct: Option<f64>,
+    /// Optional per-engine lower bound on `metrics.min_poured_net_stitching_vias`.
+    pub min_poured_net_stitching_vias: Option<usize>,
 }
 
 /// Per-fixture expectations and load configuration (optionally read from `manifest.json`).
@@ -55,6 +67,18 @@ pub struct FixtureExpectation {
     /// length routed at or above its **Routing Target** (evaluated when
     /// `metrics.wide_net_target_compliance_pct` is `Some(pct)`).
     pub min_wide_net_compliance_pct: Option<f64>,
+    /// Optional upper bound on `metrics.reference_plane_voids`.
+    pub max_reference_plane_voids: Option<usize>,
+    /// Optional lower bound on `metrics.min_zone_fill_ratio` (evaluated when `Some(ratio)`).
+    pub min_zone_fill_ratio: Option<f64>,
+    /// Optional upper bound on `metrics.close_parallel_run_mm`.
+    pub max_close_parallel_run_mm: Option<f64>,
+    /// Optional upper bound on `router_signal_vias - ref_signal_vias`.
+    pub max_signal_via_delta: Option<isize>,
+    /// Optional lower bound on `metrics.return_path_coverage_pct` (evaluated when `Some(pct)`).
+    pub min_return_path_coverage_pct: Option<f64>,
+    /// Optional lower bound on `metrics.min_poured_net_stitching_vias` (evaluated when `Some(n)`).
+    pub min_poured_net_stitching_vias: Option<usize>,
     /// Optional per-engine budget overrides keyed by `Router::name()`.
     pub engines: BTreeMap<String, EngineFixtureOverride>,
     /// Options passed to `pcb_io::load_kicad_pcb_file`.
@@ -81,6 +105,24 @@ impl FixtureExpectation {
             }
             if ov.max_heap_mib.is_some() {
                 resolved.max_heap_mib = ov.max_heap_mib;
+            }
+            if ov.max_reference_plane_voids.is_some() {
+                resolved.max_reference_plane_voids = ov.max_reference_plane_voids;
+            }
+            if ov.min_zone_fill_ratio.is_some() {
+                resolved.min_zone_fill_ratio = ov.min_zone_fill_ratio;
+            }
+            if ov.max_close_parallel_run_mm.is_some() {
+                resolved.max_close_parallel_run_mm = ov.max_close_parallel_run_mm;
+            }
+            if ov.max_signal_via_delta.is_some() {
+                resolved.max_signal_via_delta = ov.max_signal_via_delta;
+            }
+            if ov.min_return_path_coverage_pct.is_some() {
+                resolved.min_return_path_coverage_pct = ov.min_return_path_coverage_pct;
+            }
+            if ov.min_poured_net_stitching_vias.is_some() {
+                resolved.min_poured_net_stitching_vias = ov.min_poured_net_stitching_vias;
             }
         }
         resolved
@@ -125,6 +167,8 @@ pub struct ReferenceComparison {
     pub ref_tracks: usize,
     /// Via count of the fixture's reference routing.
     pub ref_vias: usize,
+    /// Signal via count (non-stitching) of the fixture's reference routing.
+    pub ref_signal_vias: usize,
     /// Filled copper zone count of the fixture's reference routing.
     pub ref_zones: usize,
     /// DRC error count of the fixture's reference routing.
@@ -141,6 +185,8 @@ pub struct ReferenceComparison {
     pub wirelength_ratio: Option<f64>,
     /// `router_vias - ref_vias` (negative means fewer vias than reference).
     pub via_delta: isize,
+    /// `router_signal_vias - ref_signal_vias` (negative means fewer signal vias than reference).
+    pub signal_via_delta: isize,
     /// `router_tracks - ref_tracks`.
     pub track_delta: isize,
     /// `router_drc - ref_drc`.
@@ -162,6 +208,7 @@ impl ReferenceComparison {
             ref_wirelength_mm: ref_len,
             ref_tracks: reference_drc.metrics.track_count,
             ref_vias: reference_drc.metrics.via_count,
+            ref_signal_vias: reference_drc.metrics.signal_via_count,
             ref_zones,
             ref_drc_violations: reference_drc.error_count(),
             ref_drc_warnings: reference_drc.warning_count(),
@@ -171,6 +218,8 @@ impl ReferenceComparison {
             wirelength_ratio,
             via_delta: router_drc.metrics.via_count as isize
                 - reference_drc.metrics.via_count as isize,
+            signal_via_delta: router_drc.metrics.signal_via_count as isize
+                - reference_drc.metrics.signal_via_count as isize,
             track_delta: router_drc.metrics.track_count as isize
                 - reference_drc.metrics.track_count as isize,
             drc_delta: router_drc.error_count() as isize - reference_drc.error_count() as isize,
@@ -360,9 +409,10 @@ impl FixtureSuiteReport {
                 );
             }
             let width_str = format_width_fidelity_summary(&o.drc.metrics);
+            let emc_str = format_emc_quality_summary(&o.drc.metrics);
             let _ = writeln!(
                 out,
-                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}{pour_str}{width_str}",
+                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}{pour_str}{width_str}{emc_str}",
                 o.fixture_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
@@ -816,6 +866,12 @@ pub fn load_kicad_fixtures_filtered(
                 max_drc_warnings: manifest.default_max_drc_warnings,
                 max_under_target_wirelength_mm: manifest.default_max_under_target_wirelength_mm,
                 min_wide_net_compliance_pct: manifest.default_min_wide_net_compliance_pct,
+                max_reference_plane_voids: manifest.default_max_reference_plane_voids,
+                min_zone_fill_ratio: manifest.default_min_zone_fill_ratio,
+                max_close_parallel_run_mm: manifest.default_max_close_parallel_run_mm,
+                max_signal_via_delta: manifest.default_max_signal_via_delta,
+                min_return_path_coverage_pct: manifest.default_min_return_path_coverage_pct,
+                min_poured_net_stitching_vias: manifest.default_min_poured_net_stitching_vias,
                 ..Default::default()
             });
 
@@ -1018,6 +1074,54 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             "wide-net target compliance {actual_pct:.1}% < min {min_pct:.1}%"
         ));
     }
+    if let Some(max_voids) = exp.max_reference_plane_voids
+        && drc.metrics.reference_plane_voids > max_voids
+    {
+        budget_violations.push(format!(
+            "reference plane voids {} > max {max_voids}",
+            drc.metrics.reference_plane_voids
+        ));
+    }
+    if let Some(min_fill) = exp.min_zone_fill_ratio
+        && let Some(actual_fill) = drc.metrics.min_zone_fill_ratio
+        && actual_fill < min_fill
+    {
+        budget_violations.push(format!(
+            "min zone fill ratio {actual_fill:.3} < min {min_fill:.3}"
+        ));
+    }
+    if let Some(max_par) = exp.max_close_parallel_run_mm
+        && drc.metrics.close_parallel_run_mm > max_par
+    {
+        budget_violations.push(format!(
+            "close parallel run {:.3}mm > max {:.3}mm",
+            drc.metrics.close_parallel_run_mm, max_par
+        ));
+    }
+    if let Some(max_sig_vdelta) = exp.max_signal_via_delta
+        && comparison.signal_via_delta > max_sig_vdelta
+    {
+        budget_violations.push(format!(
+            "signal via delta {:+} > max {:+}",
+            comparison.signal_via_delta, max_sig_vdelta
+        ));
+    }
+    if let Some(min_rp_pct) = exp.min_return_path_coverage_pct
+        && let Some(actual_rp_pct) = drc.metrics.return_path_coverage_pct
+        && actual_rp_pct < min_rp_pct
+    {
+        budget_violations.push(format!(
+            "return-path coverage {actual_rp_pct:.1}% < min {min_rp_pct:.1}%"
+        ));
+    }
+    if let Some(min_stitch) = exp.min_poured_net_stitching_vias
+        && let Some(actual_stitch) = drc.metrics.min_poured_net_stitching_vias
+        && actual_stitch < min_stitch
+    {
+        budget_violations.push(format!(
+            "min poured-net stitching vias {actual_stitch} < min {min_stitch}"
+        ));
+    }
 
     let svg_path = if let Some(base_dir) = &cfg.output_dir {
         let mut svg_opts = cfg.svg_options.clone();
@@ -1148,6 +1252,12 @@ struct FixtureManifest {
     default_max_drc_warnings: Option<usize>,
     default_max_under_target_wirelength_mm: Option<f64>,
     default_min_wide_net_compliance_pct: Option<f64>,
+    default_max_reference_plane_voids: Option<usize>,
+    default_min_zone_fill_ratio: Option<f64>,
+    default_max_close_parallel_run_mm: Option<f64>,
+    default_max_signal_via_delta: Option<isize>,
+    default_min_return_path_coverage_pct: Option<f64>,
+    default_min_poured_net_stitching_vias: Option<usize>,
     entries: BTreeMap<String, FixtureExpectation>,
 }
 
@@ -1173,6 +1283,18 @@ struct RawManifestDefaults {
     max_under_target_wirelength_mm: Option<f64>,
     #[serde(default)]
     min_wide_net_compliance_pct: Option<f64>,
+    #[serde(default)]
+    max_reference_plane_voids: Option<usize>,
+    #[serde(default)]
+    min_zone_fill_ratio: Option<f64>,
+    #[serde(default)]
+    max_close_parallel_run_mm: Option<f64>,
+    #[serde(default)]
+    max_signal_via_delta: Option<isize>,
+    #[serde(default)]
+    min_return_path_coverage_pct: Option<f64>,
+    #[serde(default)]
+    min_poured_net_stitching_vias: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1188,6 +1310,18 @@ struct RawEngineFixtureOverride {
     max_elapsed_ms: Option<f64>,
     #[serde(default)]
     max_heap_mib: Option<f64>,
+    #[serde(default)]
+    max_reference_plane_voids: Option<usize>,
+    #[serde(default)]
+    min_zone_fill_ratio: Option<f64>,
+    #[serde(default)]
+    max_close_parallel_run_mm: Option<f64>,
+    #[serde(default)]
+    max_signal_via_delta: Option<isize>,
+    #[serde(default)]
+    min_return_path_coverage_pct: Option<f64>,
+    #[serde(default)]
+    min_poured_net_stitching_vias: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1211,6 +1345,18 @@ struct RawFixtureEntry {
     max_under_target_wirelength_mm: Option<f64>,
     #[serde(default)]
     min_wide_net_compliance_pct: Option<f64>,
+    #[serde(default)]
+    max_reference_plane_voids: Option<usize>,
+    #[serde(default)]
+    min_zone_fill_ratio: Option<f64>,
+    #[serde(default)]
+    max_close_parallel_run_mm: Option<f64>,
+    #[serde(default)]
+    max_signal_via_delta: Option<isize>,
+    #[serde(default)]
+    min_return_path_coverage_pct: Option<f64>,
+    #[serde(default)]
+    min_poured_net_stitching_vias: Option<usize>,
     #[serde(default)]
     engines: BTreeMap<String, RawEngineFixtureOverride>,
     #[serde(default)]
@@ -1325,6 +1471,30 @@ pub(crate) fn format_width_fidelity_summary(m: &RouteMetrics) -> String {
     }
 }
 
+pub(crate) fn format_emc_quality_summary(m: &RouteMetrics) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if m.reference_plane_voids > 0 {
+        parts.push(format!("voids={}", m.reference_plane_voids));
+    }
+    if let Some(fill) = m.min_zone_fill_ratio {
+        parts.push(format!("fill={:.1}%", fill * 100.0));
+    }
+    if m.close_parallel_run_mm > 0.0 {
+        parts.push(format!("par={:.2}mm", m.close_parallel_run_mm));
+    }
+    if let Some(rp) = m.return_path_coverage_pct {
+        parts.push(format!("rp={rp:.1}%"));
+    }
+    if let Some(st) = m.min_poured_net_stitching_vias {
+        parts.push(format!("min_stitch={st}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("  [emc {}]", parts.join(" "))
+    }
+}
+
 fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
     let manifest_path = dir.join("manifest.json");
     if !manifest_path.exists() {
@@ -1340,6 +1510,12 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
     let default_max_drc_warnings = raw.defaults.max_drc_warnings;
     let default_max_under_target_wirelength_mm = raw.defaults.max_under_target_wirelength_mm;
     let default_min_wide_net_compliance_pct = raw.defaults.min_wide_net_compliance_pct;
+    let default_max_reference_plane_voids = raw.defaults.max_reference_plane_voids;
+    let default_min_zone_fill_ratio = raw.defaults.min_zone_fill_ratio;
+    let default_max_close_parallel_run_mm = raw.defaults.max_close_parallel_run_mm;
+    let default_max_signal_via_delta = raw.defaults.max_signal_via_delta;
+    let default_min_return_path_coverage_pct = raw.defaults.min_return_path_coverage_pct;
+    let default_min_poured_net_stitching_vias = raw.defaults.min_poured_net_stitching_vias;
     let mut entries = BTreeMap::new();
     for (key, val) in raw.fixtures {
         let engines = val
@@ -1354,6 +1530,12 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                         max_via_delta: ov.max_via_delta,
                         max_elapsed_ms: ov.max_elapsed_ms,
                         max_heap_mib: ov.max_heap_mib,
+                        max_reference_plane_voids: ov.max_reference_plane_voids,
+                        min_zone_fill_ratio: ov.min_zone_fill_ratio,
+                        max_close_parallel_run_mm: ov.max_close_parallel_run_mm,
+                        max_signal_via_delta: ov.max_signal_via_delta,
+                        min_return_path_coverage_pct: ov.min_return_path_coverage_pct,
+                        min_poured_net_stitching_vias: ov.min_poured_net_stitching_vias,
                     },
                 )
             })
@@ -1372,6 +1554,20 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
             min_wide_net_compliance_pct: val
                 .min_wide_net_compliance_pct
                 .or(default_min_wide_net_compliance_pct),
+            max_reference_plane_voids: val
+                .max_reference_plane_voids
+                .or(default_max_reference_plane_voids),
+            min_zone_fill_ratio: val.min_zone_fill_ratio.or(default_min_zone_fill_ratio),
+            max_close_parallel_run_mm: val
+                .max_close_parallel_run_mm
+                .or(default_max_close_parallel_run_mm),
+            max_signal_via_delta: val.max_signal_via_delta.or(default_max_signal_via_delta),
+            min_return_path_coverage_pct: val
+                .min_return_path_coverage_pct
+                .or(default_min_return_path_coverage_pct),
+            min_poured_net_stitching_vias: val
+                .min_poured_net_stitching_vias
+                .or(default_min_poured_net_stitching_vias),
             engines,
             load_options: KicadLoadOptions {
                 ignore_nets: val.ignore_nets,
@@ -1435,6 +1631,12 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
         default_max_drc_warnings,
         default_max_under_target_wirelength_mm,
         default_min_wide_net_compliance_pct,
+        default_max_reference_plane_voids,
+        default_min_zone_fill_ratio,
+        default_max_close_parallel_run_mm,
+        default_max_signal_via_delta,
+        default_min_return_path_coverage_pct,
+        default_min_poured_net_stitching_vias,
         entries,
     })
 }
@@ -1683,5 +1885,319 @@ mod tests {
         )
         .unwrap();
         assert!(load_manifest(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn manifest_emc_gates_inherit_override_and_parse_strictly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest_path = tmp.path().join("manifest.json");
+
+        // Floating-point max_signal_via_delta must be rejected in defaults, fixture, and engine override.
+        for json in [
+            r#"{ "defaults": { "max_signal_via_delta": 1.5 } }"#,
+            r#"{ "fixtures": { "fx": { "max_signal_via_delta": -2.5 } } }"#,
+            r#"{ "fixtures": { "fx": { "engines": { "grid": { "max_signal_via_delta": 0.25 } } } } }"#,
+        ] {
+            fs::write(&manifest_path, json).unwrap();
+            assert!(
+                load_manifest(tmp.path()).is_err(),
+                "non-integer max_signal_via_delta must be rejected: {json}"
+            );
+        }
+
+        // Defaults -> fixture -> engine override layering for all 6 new optional gate fields.
+        fs::write(
+            &manifest_path,
+            r#"{
+              "defaults": {
+                "max_reference_plane_voids": 5,
+                "min_zone_fill_ratio": 0.50,
+                "max_close_parallel_run_mm": 12.0,
+                "max_signal_via_delta": 4,
+                "min_return_path_coverage_pct": 80.0,
+                "min_poured_net_stitching_vias": 2
+              },
+              "fixtures": {
+                "inh": {},
+                "ovr": {
+                  "max_reference_plane_voids": 2,
+                  "min_zone_fill_ratio": 0.70,
+                  "max_close_parallel_run_mm": 6.5,
+                  "max_signal_via_delta": -1,
+                  "min_return_path_coverage_pct": 95.0,
+                  "min_poured_net_stitching_vias": 6,
+                  "engines": {
+                    "shape-pathfinder": {
+                      "max_reference_plane_voids": 0,
+                      "min_zone_fill_ratio": 0.85,
+                      "max_close_parallel_run_mm": 2.0,
+                      "max_signal_via_delta": -3,
+                      "min_return_path_coverage_pct": 100.0,
+                      "min_poured_net_stitching_vias": 10
+                    }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let manifest = load_manifest(tmp.path()).expect("manifest parses");
+        let inh = &manifest.entries["inh"];
+        assert_eq!(inh.max_reference_plane_voids, Some(5));
+        assert_eq!(inh.min_zone_fill_ratio, Some(0.50));
+        assert_eq!(inh.max_close_parallel_run_mm, Some(12.0));
+        assert_eq!(inh.max_signal_via_delta, Some(4));
+        assert_eq!(inh.min_return_path_coverage_pct, Some(80.0));
+        assert_eq!(inh.min_poured_net_stitching_vias, Some(2));
+
+        let ovr = &manifest.entries["ovr"];
+        assert_eq!(ovr.max_reference_plane_voids, Some(2));
+        assert_eq!(ovr.min_zone_fill_ratio, Some(0.70));
+        assert_eq!(ovr.max_close_parallel_run_mm, Some(6.5));
+        assert_eq!(ovr.max_signal_via_delta, Some(-1));
+        assert_eq!(ovr.min_return_path_coverage_pct, Some(95.0));
+        assert_eq!(ovr.min_poured_net_stitching_vias, Some(6));
+
+        let shape = ovr.for_engine("shape-pathfinder");
+        assert_eq!(shape.max_reference_plane_voids, Some(0));
+        assert_eq!(shape.min_zone_fill_ratio, Some(0.85));
+        assert_eq!(shape.max_close_parallel_run_mm, Some(2.0));
+        assert_eq!(shape.max_signal_via_delta, Some(-3));
+        assert_eq!(shape.min_return_path_coverage_pct, Some(100.0));
+        assert_eq!(shape.min_poured_net_stitching_vias, Some(10));
+    }
+
+    #[test]
+    fn run_kicad_fixture_enforces_emc_gates_and_formats_summary_tokens() {
+        use pcb_core::{
+            FilledPolygon, FilledZone, FilledZoneKind, LayerId, LayerRole, Point, Polygon, Rect,
+            RouteError, Track, Via, ZoneOutline,
+        };
+
+        struct FixedRouter {
+            sol: RoutingSolution,
+        }
+        impl Router for FixedRouter {
+            fn name(&self) -> &str {
+                "fixed-emc-router"
+            }
+            fn route(&self, _board: &Board) -> Result<RouteOutput, RouteError> {
+                Ok(RouteOutput {
+                    solution: self.sol.clone(),
+                    stats: RouteStats::default(),
+                    debug: Default::default(),
+                })
+            }
+        }
+
+        let rect_poly = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            Polygon::new(vec![
+                Point::mm(x0, y0),
+                Point::mm(x1, y0),
+                Point::mm(x1, y1),
+                Point::mm(x0, y1),
+            ])
+        };
+
+        let mut b = Board::builder("emc_gate_fx", Rect::from_mm(0.0, 0.0, 30.0, 20.0)).layers(4);
+        let gnd = b.add_net("GND");
+        let n1 = b.add_net("SIG1");
+        let n2 = b.add_net("SIG2");
+        let mut board = b.build();
+        board.layers[1].role = LayerRole::Power;
+        board.layers[2].role = LayerRole::Power;
+        board.rules.clearance = Nm::from_mm(0.20);
+        board.rules.min_clearance = Some(Nm::from_mm(0.20));
+        let in1 = board.layers[1].id;
+        let in2 = board.layers[2].id;
+        let bot = board.layers[3].id;
+        board.zones.push(ZoneOutline::new(
+            gnd,
+            in1,
+            rect_poly(1.0, 1.0, 29.0, 19.0),
+            Nm::from_mm(0.2),
+        ));
+        board.zones.push(ZoneOutline::new(
+            gnd,
+            in2,
+            rect_poly(1.0, 1.0, 29.0, 19.0),
+            Nm::from_mm(0.2),
+        ));
+
+        // Solution:
+        // - In1.Cu pour covers left half (1..15) with a 2mm void under (4..12) on F.Cu? Even simpler:
+        //   In1.Cu pour covers (1..29, 1..9) (fill ratio < 0.50), so tracks at y=15 have ReferencePlaneVoid > 0.
+        // - In2.Cu pour covers (1..29, 1..19) (100% fill).
+        // - Close parallel tracks n1 & n2 on F.Cu for 6.0 mm (close_parallel_run_mm == 6.0).
+        // - Signal Through-Via for n1 transitioning F.Cu -> B.Cu at (10, 5) over In1/In2 pours with
+        //   zero GND stitching vias -> return_path_coverage_pct == Some(0.0), min_poured_net_stitching_vias == Some(0),
+        //   signal_via_count == 1 (ref has 0 -> signal_via_delta == +1).
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    start: Point::mm(4.0, 15.0),
+                    end: Point::mm(10.0, 15.0),
+                    width: Nm::from_mm(0.20),
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(4.0, 15.42),
+                    end: Point::mm(10.0, 15.42),
+                    width: Nm::from_mm(0.20),
+                },
+                Track {
+                    net: n1,
+                    layer: LayerId::TOP,
+                    start: Point::mm(6.0, 5.0),
+                    end: Point::mm(10.0, 5.0),
+                    width: Nm::from_mm(0.20),
+                },
+                Track {
+                    net: n1,
+                    layer: bot,
+                    start: Point::mm(10.0, 5.0),
+                    end: Point::mm(14.0, 5.0),
+                    width: Nm::from_mm(0.20),
+                },
+            ],
+            vias: vec![Via::standard(
+                n1,
+                Point::mm(10.0, 5.0),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.3),
+                LayerId::TOP,
+                bot,
+            )],
+            zones: vec![
+                FilledZone {
+                    net: gnd,
+                    layer: in1,
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![FilledPolygon::solid(rect_poly(1.0, 1.0, 29.0, 9.0))],
+                },
+                FilledZone {
+                    net: gnd,
+                    layer: in2,
+                    kind: FilledZoneKind::Pour,
+                    clearance: None,
+                    polygons: vec![FilledPolygon::solid(rect_poly(1.0, 1.0, 29.0, 19.0))],
+                },
+            ],
+        };
+
+        let reference = RoutingSolution::default();
+        let reference_drc = check_drc(&board, &reference);
+        let mut fixture = KicadFixture {
+            id: "emc_gate_fx".into(),
+            path: PathBuf::from("emc_gate_fx.kicad_pcb"),
+            description: "synthetic emc gate test".into(),
+            board,
+            reference,
+            reference_drc,
+            reference_drc_elapsed_ms: 0.1,
+            metadata: KicadMetadata {
+                format_version: None,
+                generator: None,
+                rule_source: pcb_io::RuleSource::Default,
+                footprints_count: 0,
+                segments_count: 0,
+                arcs_count: 0,
+                vias_count: 0,
+                copper_zones_count: 0,
+                filled_polygons_count: 0,
+                keepouts_count: 0,
+                edge_cuts_loops: 0,
+                original_origin_mm: (0.0, 0.0),
+                coord_transform: pcb_io::KicadCoordTransform::default(),
+                layer_names: BTreeMap::new(),
+                net_encoding: pcb_io::KicadNetEncoding::ByName,
+                uuid_style: pcb_io::KicadUuidStyle::Uuid,
+            },
+            expectation: FixtureExpectation {
+                expect_pass: true,
+                max_reference_plane_voids: Some(0),
+                min_zone_fill_ratio: Some(0.80),
+                max_close_parallel_run_mm: Some(2.0),
+                max_signal_via_delta: Some(0),
+                min_return_path_coverage_pct: Some(50.0),
+                min_poured_net_stitching_vias: Some(1),
+                ..Default::default()
+            },
+            warnings: vec![],
+        };
+
+        let router = FixedRouter { sol };
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: Default::default(),
+            write_reference_svgs: false,
+            jobs: std::num::NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
+        };
+        let outcome = run_kicad_fixture(&router, &fixture, &cfg);
+        assert_eq!(outcome.comparison.ref_signal_vias, 0);
+        assert_eq!(outcome.comparison.signal_via_delta, 1);
+        assert_eq!(
+            outcome.budget_violations.len(),
+            6,
+            "expected all 6 EMC gates to fire: {:?}",
+            outcome.budget_violations
+        );
+        assert!(outcome
+            .budget_violations
+            .iter()
+            .any(|v| v.contains("reference plane voids")));
+        assert!(outcome
+            .budget_violations
+            .iter()
+            .any(|v| v.contains("min zone fill ratio")));
+        assert!(outcome
+            .budget_violations
+            .iter()
+            .any(|v| v.contains("close parallel run")));
+        assert!(outcome
+            .budget_violations
+            .iter()
+            .any(|v| v.contains("signal via delta")));
+        assert!(outcome
+            .budget_violations
+            .iter()
+            .any(|v| v.contains("return-path coverage")));
+        assert!(outcome
+            .budget_violations
+            .iter()
+            .any(|v| v.contains("min poured-net stitching vias")));
+
+        let summary = FixtureSuiteReport {
+            router_name: "fixed-emc-router".into(),
+            outcomes: vec![outcome],
+        }
+        .summary_table(false);
+        assert!(summary.contains("[emc "), "expected [emc ...] token in summary:\n{summary}");
+        assert!(summary.contains("voids="), "expected voids= token:\n{summary}");
+        assert!(summary.contains("fill="), "expected fill= token:\n{summary}");
+        assert!(summary.contains("par="), "expected par= token:\n{summary}");
+        assert!(summary.contains("rp="), "expected rp= token:\n{summary}");
+        assert!(summary.contains("min_stitch="), "expected min_stitch= token:\n{summary}");
+
+        // Relaxing all 6 thresholds to match actuals must clear all budget violations.
+        fixture.expectation.max_reference_plane_voids = Some(10);
+        fixture.expectation.min_zone_fill_ratio = Some(0.10);
+        fixture.expectation.max_close_parallel_run_mm = Some(10.0);
+        fixture.expectation.max_signal_via_delta = Some(1);
+        fixture.expectation.min_return_path_coverage_pct = Some(0.0);
+        fixture.expectation.min_poured_net_stitching_vias = Some(0);
+        let outcome_ok = run_kicad_fixture(&router, &fixture, &cfg);
+        assert!(
+            outcome_ok.budget_violations.is_empty(),
+            "expected zero budget violations when thresholds are met: {:?}",
+            outcome_ok.budget_violations
+        );
     }
 }
