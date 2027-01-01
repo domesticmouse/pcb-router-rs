@@ -8,9 +8,7 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 
-use crate::board::{
-    Board, CopperGraphic, CopperGraphicShape, DrillShape, Keepout, Pad, ViaInPadPolicy,
-};
+use crate::board::{Board, CopperGraphic, DrillShape, Keepout, Pad, ViaInPadPolicy};
 use crate::distance::{
     point_to_copper_graphic_distance_nm, point_to_keepout_closest_nm, point_to_pad_closest_nm,
     point_to_pad_drill_closest_nm, point_to_segment_closest_nm,
@@ -55,14 +53,7 @@ impl LegalityMargin {
     /// Conservative `pcb-pour` tolerance (`+16.0 nm`) with optional extra clearance (clamped `>= 0`).
     #[inline]
     pub const fn pour(extra_clearance_nm: i64) -> Self {
-        Self {
-            tolerance_nm: POUR_TOLERANCE_NM,
-            extra_clearance_nm: if extra_clearance_nm > 0 {
-                extra_clearance_nm
-            } else {
-                0
-            },
-        }
+        Self::new(POUR_TOLERANCE_NM, extra_clearance_nm)
     }
 
     /// Construct a custom legality margin with `extra_clearance_nm` clamped to `>= 0`.
@@ -147,7 +138,12 @@ impl NetClearanceIndex {
         let mut target_trace_widths = Vec::with_capacity(n);
         let mut clearances = Vec::with_capacity(n);
         for net in &board.nets {
-            trace_widths.push(board.effective_min_trace_width(net.id));
+            trace_widths.push(
+                net.min_trace_width
+                    .or(board.rules.min_trace_width)
+                    .or(net.trace_width)
+                    .unwrap_or(base_target_trace_width),
+            );
             target_trace_widths.push(net.trace_width.unwrap_or(base_target_trace_width));
             clearances.push(
                 net.clearance
@@ -621,6 +617,16 @@ pub fn check_track_track(
     }
 }
 
+#[inline]
+fn hole_clearance_required_nm(board: &Board, margin: LegalityMargin) -> f64 {
+    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
+    if min_hole_clr > 0.0 {
+        min_hole_clr + margin.extra_f64()
+    } else {
+        0.0
+    }
+}
+
 /// Check copper-to-copper and hole-to-copper clearances between a track segment and a pad.
 pub fn check_track_pad(
     seg: Segment,
@@ -634,14 +640,8 @@ pub fn check_track_pad(
     if pad.net == Some(net) {
         return PairClearanceOutcome::default();
     }
-    let extra = margin.extra_f64();
-    let copper_req = board.effective_pad_clearance(pad, Some(net)).0 as f64 + extra;
-    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
-    let hole_req = if min_hole_clr > 0.0 {
-        min_hole_clr + extra
-    } else {
-        0.0
-    };
+    let copper_req = board.effective_pad_clearance(pad, Some(net)).0 as f64 + margin.extra_f64();
+    let hole_req = hole_clearance_required_nm(board, margin);
 
     if is_barrel_only_on_layer(pad, layer) {
         return match segment_to_pad_drill_clearance(seg, half_w, pad) {
@@ -691,14 +691,9 @@ pub fn check_track_via(
     if !via.spans_layer(layer) || via.net == net {
         return PairClearanceOutcome::default();
     }
-    let extra = margin.extra_f64();
-    let copper_req = net_index.effective_clearance(Some(net), Some(via.net)).0 as f64 + extra;
-    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
-    let hole_req = if min_hole_clr > 0.0 {
-        min_hole_clr + extra
-    } else {
-        0.0
-    };
+    let copper_req =
+        net_index.effective_clearance(Some(net), Some(via.net)).0 as f64 + margin.extra_f64();
+    let hole_req = hole_clearance_required_nm(board, margin);
 
     let cp = point_to_segment_closest_nm(via.position, seg);
     if !via_has_flashed_ring(via, layer) {
@@ -878,17 +873,11 @@ pub fn check_via_via(
         return outcome;
     };
 
-    let extra = margin.extra_f64();
     let copper_req = net_index
         .effective_clearance(Some(via_a.net), Some(via_b.net))
         .0 as f64
-        + extra;
-    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
-    let hole_req = if min_hole_clr > 0.0 {
-        min_hole_clr + extra
-    } else {
-        0.0
-    };
+        + margin.extra_f64();
+    let hole_req = hole_clearance_required_nm(board, margin);
     let center_dist = via_a.position.distance_nm(via_b.position);
     let loc = Point::nm(
         via_a.position.x.0.midpoint(via_b.position.x.0),
@@ -980,14 +969,9 @@ pub fn check_via_pad(
     }
 
     // 3. Foreign / unconnected / NPTH pad clearances.
-    let extra = margin.extra_f64();
-    let copper_req = board.effective_pad_clearance(pad, Some(via.net)).0 as f64 + extra;
-    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
-    let hole_req = if min_hole_clr > 0.0 {
-        min_hole_clr + extra
-    } else {
-        0.0
-    };
+    let copper_req =
+        board.effective_pad_clearance(pad, Some(via.net)).0 as f64 + margin.extra_f64();
+    let hole_req = hole_clearance_required_nm(board, margin);
     let via_r = via.diameter.half_f64();
 
     let both_flashed_layer = valid_layers.iter().copied().find(|&l| {
@@ -1108,14 +1092,9 @@ pub fn check_via_copper_graphic_distance(
     net_index: &NetClearanceIndex,
     margin: LegalityMargin,
 ) -> PairClearanceOutcome {
-    let extra = margin.extra_f64();
-    let copper_req = net_index.effective_clearance(Some(via.net), None).0 as f64 + extra;
-    let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
-    let hole_req = if min_hole_clr > 0.0 {
-        min_hole_clr + extra
-    } else {
-        0.0
-    };
+    let copper_req =
+        net_index.effective_clearance(Some(via.net), None).0 as f64 + margin.extra_f64();
+    let hole_req = hole_clearance_required_nm(board, margin);
     let actual_cu = center_to_graphic_edge_nm - via.diameter.half_f64();
     let mut outcome = PairClearanceOutcome::default();
     if violates_clearance(actual_cu, copper_req, margin.tolerance_nm) {
@@ -1150,11 +1129,7 @@ pub fn check_via_copper_graphic(
     if !via.spans_layer(cg.layer) {
         return false;
     }
-    let dist = match &cg.shape {
-        CopperGraphicShape::Segment { .. } | CopperGraphicShape::Polygon(_) => {
-            point_to_copper_graphic_distance_nm(via.position, cg)
-        }
-    };
+    let dist = point_to_copper_graphic_distance_nm(via.position, cg);
     check_via_copper_graphic_distance(via, dist, via.position, board, net_index, margin)
         .has_violation()
 }
@@ -1162,8 +1137,8 @@ pub fn check_via_copper_graphic(
 #[cfg(test)]
 mod tests {
     use crate::board::{
-        KeepoutRestrictions, Layer, LayerRole, LayerSet, Net, PadMaskSides, PadProperty, PadShape,
-        ViaProtection,
+        CopperGraphicShape, KeepoutRestrictions, Layer, LayerRole, LayerSet, Net, PadMaskSides,
+        PadProperty, PadShape, ViaProtection,
     };
     use crate::geom::Rect;
     use crate::ids::PadId;
@@ -1749,9 +1724,18 @@ mod tests {
             LegalityMargin::DRC
         ));
 
-        // LegalityMargin::new clamps negative extra clearance to 0.
+        // LegalityMargin::new clamps negative extra clearance to 0, and direct struct literals clamp defensively.
         assert_eq!(LegalityMargin::new(5.0, -100).extra_clearance_nm, 0);
         assert_eq!(LegalityMargin::new(5.0, 250).extra_f64(), 250.0);
+        let raw_neg = LegalityMargin {
+            tolerance_nm: 0.0,
+            extra_clearance_nm: -50,
+        };
+        assert_eq!(raw_neg.extra_f64(), 0.0);
+        assert_eq!(
+            board_edge_required_nm(&board, raw_neg),
+            board.rules.edge_clearance.0.max(0) as f64
+        );
 
         // via_max_copper_radius_nm: flashed vs completely unflashed via.
         assert_eq!(

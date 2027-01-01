@@ -198,11 +198,11 @@ pub fn polygonize_capsule(
 
     match mode {
         PolygonizeMode::Circumscribed { sides } => {
-            let n = sides.max(4);
-            let half_n = n / 2;
-            let step = TAU / (n as f64);
-            let r_v = circumscribed_radius(radius_nm.ceil() as i64, n) as f64;
-            let mut pts = Vec::with_capacity(n);
+            let half_n = sides.max(4) / 2;
+            let eff_n = half_n * 2;
+            let step = TAU / (eff_n as f64);
+            let r_v = circumscribed_radius(radius_nm.ceil() as i64, eff_n) as f64;
+            let mut pts = Vec::with_capacity(eff_n);
             for (center, base_angle) in [(b, -FRAC_PI_2), (a, FRAC_PI_2)] {
                 for k in 0..half_n {
                     let alpha = base_angle + (k as f64 + 0.5) * step;
@@ -314,11 +314,11 @@ pub fn polygonize_round_rect(
 
     match mode {
         PolygonizeMode::Circumscribed { sides } => {
-            let n = sides.max(4);
-            let quarter_n = (n / 4).max(1);
-            let step = TAU / (n as f64);
-            let r_v = circumscribed_radius(total_r.ceil() as i64, n) as f64;
-            let mut pts = Vec::with_capacity(n);
+            let quarter_n = (sides.max(4) / 4).max(1);
+            let eff_n = quarter_n * 4;
+            let step = TAU / (eff_n as f64);
+            let r_v = circumscribed_radius(total_r.ceil() as i64, eff_n) as f64;
+            let mut pts = Vec::with_capacity(eff_n);
             for (cx, cy, base_angle) in corners {
                 for k in 0..quarter_n {
                     let alpha = base_angle + (k as f64 + 0.5) * step;
@@ -357,15 +357,20 @@ pub fn polygonize_oval(
     clearance_nm: i64,
     mode: PolygonizeMode,
 ) -> Option<Vec<Point>> {
+    if matches!(mode, PolygonizeMode::ExactTangent { .. }) && (width <= 0 || height <= 0) {
+        return None;
+    }
+    let w = width.max(0);
+    let h = height.max(0);
     let cos_r = rotation_rad.cos();
     let sin_r = rotation_rad.sin();
-    let (half_span_x, half_span_y, minor) = match width.cmp(&height) {
+    let (half_span_x, half_span_y, minor) = match w.cmp(&h) {
         Ordering::Equal => {
-            let r = half_dim_plus_clearance(width, clearance_nm, mode);
+            let r = half_dim_plus_clearance(w, clearance_nm, mode);
             return polygonize_circle(center, r, mode);
         }
-        Ordering::Greater => (((width as f64) - (height as f64)) * 0.5, 0.0, height),
-        Ordering::Less => (0.0, ((height as f64) - (width as f64)) * 0.5, width),
+        Ordering::Greater => (((w as f64) - (h as f64)) * 0.5, 0.0, h),
+        Ordering::Less => (0.0, ((h as f64) - (w as f64)) * 0.5, w),
     };
     let rx = half_span_x * cos_r - half_span_y * sin_r;
     let ry = half_span_x * sin_r + half_span_y * cos_r;
@@ -793,6 +798,62 @@ mod tests {
             polygonize_analytic_pad(&poly_pad, 0, PolygonizeMode::POUR_HALO),
             None
         );
+        // Non-divisible `sides` in Circumscribed mode still circumscribe cleanly (effective 2*half_n / 4*quarter_n).
+        let cap_odd = polygonize_capsule(
+            Point::nm(0, 0),
+            Point::nm(2000, 0),
+            500.0,
+            PolygonizeMode::Circumscribed { sides: 5 },
+        )
+        .unwrap();
+        assert_eq!(cap_odd.len(), 4);
+        assert!(Polygon::new(cap_odd).twice_signed_area_i128() > 0);
+
+        let rr_non4 = polygonize_round_rect(
+            Point::ORIGIN,
+            0.0,
+            2000,
+            1000,
+            200,
+            100,
+            PolygonizeMode::Circumscribed { sides: 6 },
+        )
+        .unwrap();
+        assert_eq!(rr_non4.len(), 4);
+        // With quarter_n = 1 (eff_n = 4), every corner vertex lies at 45° and distance >= total_r from core corner.
+        let expected_r = circumscribed_radius(300, 4);
+        assert_eq!(
+            rr_non4[0],
+            Point::nm(
+                800 + (expected_r as f64 * std::f64::consts::FRAC_1_SQRT_2).round() as i64,
+                300 + (expected_r as f64 * std::f64::consts::FRAC_1_SQRT_2).round() as i64,
+            )
+        );
+
+        // Negative oval dimensions clamp cleanly to 0 rather than inflating the spine.
+        assert_eq!(
+            polygonize_oval(
+                Point::ORIGIN,
+                0.0,
+                -100,
+                -200,
+                50,
+                PolygonizeMode::POUR_HALO
+            ),
+            polygonize_circle(Point::ORIGIN, 50.0, PolygonizeMode::POUR_HALO)
+        );
+        assert_eq!(
+            polygonize_oval(
+                Point::ORIGIN,
+                0.0,
+                -100,
+                200,
+                50,
+                PolygonizeMode::DRC_SLIVER
+            ),
+            None
+        );
+
         // Out-of-range round rect returns None without panicking.
         assert_eq!(
             polygonize_round_rect(
