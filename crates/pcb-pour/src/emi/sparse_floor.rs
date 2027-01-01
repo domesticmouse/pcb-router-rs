@@ -24,16 +24,18 @@ use crate::{PourError, PourResult};
 /// anti-pad web checks) to guarantee bounded execution.
 const MAX_SPARSE_FLOOR_REJECTS: usize = 32;
 
+type LayerShapeList = Vec<(IntShapes<i64>, Rect)>;
+
 /// Compute the ordered list of spacing tiers to try for a net:
 /// 1. `Some(min_spacing)` (when `min_spacing > drill_overlap_r`)
-/// 2. `Some(min_spacing / 2)` (when `min_spacing / 2 > drill_overlap_r` and `< min_spacing`)
+/// 2. `Some(min_spacing / 2)` (when `min_spacing / 2 > drill_overlap_r`)
 /// 3. `None` (unconstrained legal overlap, bounded only by `drill_overlap_r`)
-fn spacing_tiers(min_spacing_nm: i64, drill_overlap_r: i64) -> Vec<Option<i64>> {
+pub(super) fn spacing_tiers(min_spacing_nm: i64, drill_overlap_r: i64) -> Vec<Option<i64>> {
     let mut tiers = Vec::with_capacity(3);
     if min_spacing_nm > drill_overlap_r {
         tiers.push(Some(min_spacing_nm));
         let half = min_spacing_nm / 2;
-        if half > drill_overlap_r && half < min_spacing_nm {
+        if half > drill_overlap_r {
             tiers.push(Some(half));
         }
     }
@@ -41,10 +43,8 @@ fn spacing_tiers(min_spacing_nm: i64, drill_overlap_r: i64) -> Vec<Option<i64>> 
     tiers
 }
 
-type LayerShapeList = Vec<(IntShapes<i64>, Rect)>;
-
 /// Compute the union of pairwise overlapping poured regions across distinct layers of `net_id`.
-fn net_pairwise_overlap_area(
+pub(super) fn net_pairwise_overlap_area(
     pour: &PourResult,
     pour_index: &NetPourIndex<'_>,
     net_id: NetId,
@@ -68,10 +68,12 @@ fn net_pairwise_overlap_area(
     by_layer.sort_by_key(|(idx, _)| *idx);
 
     let mut raw_overlaps: Vec<IntShapes<i64>> = Vec::new();
-    for i in 0..by_layer.len() {
-        for j in (i + 1)..by_layer.len() {
-            for (sh_a, bb_a) in &by_layer[i].1 {
-                for (sh_b, bb_b) in &by_layer[j].1 {
+    let mut remaining = by_layer.as_slice();
+    while let Some(((_, shapes_a), rest)) = remaining.split_first() {
+        remaining = rest;
+        for (_, shapes_b) in rest {
+            for (sh_a, bb_a) in shapes_a {
+                for (sh_b, bb_b) in shapes_b {
                     if !bb_a.intersects(*bb_b) {
                         continue;
                     }
@@ -141,7 +143,6 @@ pub(super) fn run_sparse_floor_pass(
         if occupied_cross_vias.len() >= floor_cfg.min_vias {
             continue;
         }
-        let needed = floor_cfg.min_vias - occupied_cross_vias.len();
 
         let overlap_area = net_pairwise_overlap_area(pour, pour_index, net_id);
         if overlap_area.is_empty() {
@@ -174,17 +175,9 @@ pub(super) fn run_sparse_floor_pass(
             .max(drill_overlap_r);
 
         let tiers = spacing_tiers(floor_cfg.min_spacing.0, drill_overlap_r);
-        let mut placed_for_net = 0usize;
-        let mut rejects = 0usize;
+        let mut reject_budget = 0..MAX_SPARSE_FLOOR_REJECTS;
 
-        for tier_spacing in tiers {
-            if placed_for_net >= needed
-                || budget_exhausted(pass_state.newly_placed.len(), emi_cfg.max_vias)
-                || base_legal.is_empty()
-            {
-                break;
-            }
-
+        'tiers: for tier_spacing in tiers {
             let mut tier_region = if let Some(sp) = tier_spacing {
                 if occupied_cross_vias.is_empty() {
                     base_legal.clone()
@@ -199,14 +192,7 @@ pub(super) fn run_sparse_floor_pass(
                 base_legal.clone()
             };
 
-            while placed_for_net < needed
-                && !budget_exhausted(pass_state.newly_placed.len(), emi_cfg.max_vias)
-                && !tier_region.is_empty()
-            {
-                let Some((pt, _margin)) = max_margin_interior_point(&tier_region) else {
-                    break;
-                };
-
+            while let Some((pt, _margin)) = max_margin_interior_point(&tier_region) {
                 let pt_mask = pour_index.covered_layer_mask(net_id, pt);
                 let legal = pt_mask.count() >= 2
                     && legality.is_via_legal_indexed(
@@ -233,7 +219,11 @@ pub(super) fn run_sparse_floor_pass(
                 if legal && let Some(via) = make_through_via(board, net_id, pt) {
                     pass_state.record_via(via, pt_mask, EmiPassKind::SparseFloor);
                     occupied_cross_vias.push(pt);
-                    placed_for_net += 1;
+                    if occupied_cross_vias.len() >= floor_cfg.min_vias
+                        || budget_exhausted(pass_state.newly_placed.len(), emi_cfg.max_vias)
+                    {
+                        break 'tiers;
+                    }
 
                     let drill_disc = circumscribed_circle(pt, drill_overlap_r);
                     base_legal = difference_with_contours(&base_legal, &[drill_disc]);
@@ -241,9 +231,8 @@ pub(super) fn run_sparse_floor_pass(
                     let tier_disc = circumscribed_circle(pt, step_r);
                     tier_region = difference_with_contours(&tier_region, &[tier_disc]);
                 } else {
-                    rejects += 1;
-                    if rejects >= MAX_SPARSE_FLOOR_REJECTS {
-                        break;
+                    if reject_budget.next().is_none() {
+                        break 'tiers;
                     }
                     let excl = circumscribed_circle(pt, reject_r);
                     base_legal = difference_with_contours(&base_legal, std::slice::from_ref(&excl));

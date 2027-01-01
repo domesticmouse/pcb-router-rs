@@ -3440,34 +3440,127 @@ fn sparse_floor_respects_min_vias_zero_max_vias_budget_and_non_overlapping_pours
 }
 
 #[test]
+fn sparse_floor_spacing_tiers_boundaries() {
+    use super::sparse_floor::spacing_tiers;
+
+    // Normal 5.0 mm spacing with 0.5 mm drill overlap -> full, half, unconstrained.
+    assert_eq!(
+        spacing_tiers(5_000_000, 500_000),
+        vec![Some(5_000_000), Some(2_500_000), None]
+    );
+    // Exact boundary: min_spacing == drill_overlap_r -> only unconstrained tier.
+    assert_eq!(spacing_tiers(500_000, 500_000), vec![None]);
+    // Exact half boundary: min_spacing / 2 == drill_overlap_r -> full + unconstrained (no redundant half).
+    assert_eq!(
+        spacing_tiers(1_000_000, 500_000),
+        vec![Some(1_000_000), None]
+    );
+    // Zero / negative spacing -> only unconstrained tier.
+    assert_eq!(spacing_tiers(0, 500_000), vec![None]);
+}
+
+#[test]
+fn sparse_floor_ignores_teardrop_zones_when_computing_overlap() {
+    use super::sparse_floor::net_pairwise_overlap_area;
+
+    // F.Cu has a real Pour on GND in x in [10, 19]; B.Cu has a real Pour on GND only in
+    // x in [1, 4] (disjoint from F.Cu) plus a Teardrop FilledZone on GND covering [10, 19]
+    // and a real Pour on VCC covering [10, 19]. Neither the same-net Teardrop nor the
+    // foreign-net Pour may contribute to GND's pairwise overlap area.
+    let mut b = Board::builder("teardrop_excl", Rect::from_mm(0.0, 0.0, 20.0, 12.0));
+    let gnd = b.add_net("GND");
+    let vcc = b.add_net("VCC");
+    let board = b.build();
+    let right_poly = pcb_core::FilledPolygon::new(
+        Polygon::new(vec![
+            Point::mm(10.0, 1.0),
+            Point::mm(19.0, 1.0),
+            Point::mm(19.0, 11.0),
+            Point::mm(10.0, 11.0),
+        ]),
+        Vec::new(),
+    );
+    let left_poly = pcb_core::FilledPolygon::new(
+        Polygon::new(vec![
+            Point::mm(1.0, 1.0),
+            Point::mm(4.0, 1.0),
+            Point::mm(4.0, 11.0),
+            Point::mm(1.0, 11.0),
+        ]),
+        Vec::new(),
+    );
+    let synth_pour = PourResult {
+        zones: vec![
+            pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId::TOP,
+                polygons: vec![right_poly.clone()],
+                clearance: Some(Nm::from_um(250)),
+                kind: FilledZoneKind::Pour,
+            },
+            pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId::BOTTOM,
+                polygons: vec![left_poly],
+                clearance: Some(Nm::from_um(250)),
+                kind: FilledZoneKind::Pour,
+            },
+            pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId::BOTTOM,
+                polygons: vec![right_poly.clone()],
+                clearance: Some(Nm::from_um(250)),
+                kind: FilledZoneKind::Teardrop,
+            },
+            pcb_core::FilledZone {
+                net: vcc,
+                layer: LayerId::BOTTOM,
+                polygons: vec![right_poly],
+                clearance: Some(Nm::from_um(250)),
+                kind: FilledZoneKind::Pour,
+            },
+        ],
+        ..PourResult::default()
+    };
+    let pour_index = NetPourIndex::build(&board, &synth_pour, &[gnd, vcc]);
+    assert!(
+        net_pairwise_overlap_area(&synth_pour, &pour_index, gnd).is_empty(),
+        "Teardrop zones and foreign-net pours must not contribute to pairwise overlap"
+    );
+}
+
+#[test]
 fn sparse_floor_respects_extra_clearance_and_foreign_power_web() {
-    // 1. Signal track across the center of the board + 1.5 mm extra_clearance:
-    //    every placed floor via must maintain >= copper_r + track_half_w + clearance + 1.5 mm.
-    let mut b = Board::builder("floor_extra_clr", Rect::from_mm(0.0, 0.0, 24.0, 24.0));
+    // 1. Tight corridor where the initial max-margin interior point at (12, 3.5) is legal at
+    //    extra=0 but ILLEGAL at extra=1.5 mm (track at y=4.7 is only 1.2 mm away): forces
+    //    is_via_legal_indexed(..., extra) to reject and retry elsewhere!
+    let mut b = Board::builder("floor_extra_clr", Rect::from_mm(0.0, 0.0, 24.0, 7.0));
     let gnd = b.add_net("GND");
     let sig = b.add_net("SIG");
     b.add_tht_pad(
         "G1",
-        Point::mm(2.5, 2.5),
-        Nm::from_mm(1.2),
-        Nm::from_mm(0.6),
+        Point::mm(2.0, 2.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(0.5),
         Some(gnd),
     );
     let full = Polygon::new(vec![
         Point::mm(1.0, 1.0),
         Point::mm(23.0, 1.0),
-        Point::mm(23.0, 23.0),
-        Point::mm(1.0, 23.0),
+        Point::mm(23.0, 6.0),
+        Point::mm(1.0, 6.0),
     ]);
     b.add_zone(gnd, LayerId::TOP, full.clone(), Nm::from_um(250));
     b.add_zone(gnd, LayerId::BOTTOM, full, Nm::from_um(250));
     let board = b.build();
 
+    // Short track segment near x=12, y=4.7: legal at extra=0, rejected at extra=1.5 mm at (12, 3.5),
+    // while left/right wings remain legal!
     let tracks = vec![Track {
         net: sig,
         layer: LayerId::TOP,
-        start: Point::mm(2.0, 12.0),
-        end: Point::mm(22.0, 12.0),
+        start: Point::mm(10.0, 4.7),
+        end: Point::mm(14.0, 4.7),
         width: Nm::from_mm(0.4),
     }];
     let pour = fill_zones(&board, &tracks, &[]).expect("fill");
@@ -3502,9 +3595,11 @@ fn sparse_floor_respects_extra_clearance_and_foreign_power_web() {
         );
     }
 
-    // 2. Foreign LayerRole::Power narrow strip on In1.Cu: floor vias must not pinch its web.
-    let mut b4 = Board::builder("floor_pwr_web", Rect::from_mm(0.0, 0.0, 24.0, 16.0))
-        .custom_layers(vec![
+    // 2. Foreign LayerRole::Power narrow strip right across the center y in [3.3, 4.7] of a
+    //    24 x 8 mm board: the first max-margin interior point lands at y=4.0 (right inside the
+    //    power strip), so ForeignPowerZoneIndex::is_safe MUST reject it and relocate!
+    let mut b4 =
+        Board::builder("floor_pwr_web", Rect::from_mm(0.0, 0.0, 24.0, 8.0)).custom_layers(vec![
             Layer::with_role(LayerId(0), "F.Cu", LayerRole::Signal),
             Layer::with_role(LayerId(1), "In1.Cu", LayerRole::Power),
             Layer::with_role(LayerId(2), "In2.Cu", LayerRole::Power),
@@ -3514,31 +3609,29 @@ fn sparse_floor_respects_extra_clearance_and_foreign_power_web() {
     let v33 = b4.add_net("3V3");
     b4.add_tht_pad(
         "G1",
-        Point::mm(2.5, 2.5),
-        Nm::from_mm(1.2),
-        Nm::from_mm(0.6),
+        Point::mm(2.0, 2.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(0.5),
         Some(g4),
     );
     b4.add_tht_pad(
         "V1",
-        Point::mm(2.5, 8.0),
-        Nm::from_mm(1.2),
-        Nm::from_mm(0.6),
+        Point::mm(2.0, 4.0),
+        Nm::from_mm(1.0),
+        Nm::from_mm(0.5),
         Some(v33),
     );
     let full4 = Polygon::new(vec![
         Point::mm(1.0, 1.0),
         Point::mm(23.0, 1.0),
-        Point::mm(23.0, 15.0),
-        Point::mm(1.0, 15.0),
+        Point::mm(23.0, 7.0),
+        Point::mm(1.0, 7.0),
     ]);
-    // Narrow 1.4 mm horizontal 3V3 power strip across y in [7.3, 8.7]: any GND via near y=8
-    // would sever/pinch the power web below min_thickness.
     let pwr_strip = Polygon::new(vec![
-        Point::mm(1.0, 7.3),
-        Point::mm(23.0, 7.3),
-        Point::mm(23.0, 8.7),
-        Point::mm(1.0, 8.7),
+        Point::mm(1.0, 3.3),
+        Point::mm(23.0, 3.3),
+        Point::mm(23.0, 4.7),
+        Point::mm(1.0, 4.7),
     ]);
     b4.add_zone(g4, LayerId(0), full4.clone(), Nm::from_um(250));
     b4.add_zone(v33, LayerId(1), pwr_strip, Nm::from_um(250));
