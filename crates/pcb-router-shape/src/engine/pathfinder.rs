@@ -534,20 +534,21 @@ impl ShapeEngine<'_> {
             let will_break_converged = conflict_count == 0 && (total_unrouted == 0 || iter >= 2);
             let will_break = will_break_converged || iter == max_iters;
             if is_better_snapshot(cand_key, best.as_ref().map(BestSnapshot::key)) {
-                best_is_current = true;
-                current_unrouted = total_unrouted;
                 if will_break {
                     // Converging or finishing on the live state: no need to clone all nets
                     // into `BestSnapshot` or rip-up/restore them after the loop.
                     best = None;
-                    let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
-                    self.sample_heap(route_bytes);
+                    best_is_current = true;
+                    current_unrouted = total_unrouted;
                     if will_break_converged {
+                        let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
+                        self.sample_heap(route_bytes);
                         current_conflicts = conflicts;
                         break;
                     }
                     current_conflicts = conflicts.clone();
                 } else {
+                    best_is_current = false;
                     let nets: Vec<NetSnapshot> = net_states
                         .iter()
                         .map(|ns| NetSnapshot {
@@ -564,16 +565,15 @@ impl ShapeEngine<'_> {
                         nets,
                         conflicts: conflicts.clone(),
                     });
-                    let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
-                    self.sample_heap(route_bytes);
                 }
             } else {
                 best_is_current = false;
-                let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
-                self.sample_heap(route_bytes);
-                if will_break_converged {
-                    break;
-                }
+            }
+
+            let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
+            self.sample_heap(route_bytes);
+            if will_break_converged {
+                break;
             }
 
             let progress_key = (conflict_count, total_unrouted);

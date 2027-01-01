@@ -320,19 +320,16 @@ pub fn load_kicad_pcb_file(
 
     let pro_path = path.with_extension("kicad_pro");
     let mut pro_read_warning: Option<ParseWarning> = None;
-    let pro_src = if pro_path.exists() {
-        match fs::read_to_string(&pro_path) {
-            Ok(src) => Some(src),
-            Err(e) => {
-                pro_read_warning = Some(format!(
-                    "failed to read sibling {}: {e}; .kicad_pro rules were not applied",
-                    pro_path.display()
-                ));
-                None
-            }
+    let pro_src = match fs::read_to_string(&pro_path) {
+        Ok(src) => Some(src),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            pro_read_warning = Some(format!(
+                "failed to read sibling {}: {e}; .kicad_pro rules were not applied",
+                pro_path.display()
+            ));
+            None
         }
-    } else {
-        None
     };
 
     let mut opts = options.clone();
