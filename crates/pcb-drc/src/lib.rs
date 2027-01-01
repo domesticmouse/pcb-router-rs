@@ -5,6 +5,7 @@
 mod checks;
 /// Electrical connectivity verification across pads, tracks, vias, and **Filled Copper Zones**.
 pub mod connectivity;
+mod emc_metrics;
 mod spatial;
 mod zones;
 
@@ -347,6 +348,27 @@ pub struct RouteMetrics {
     pub dead_copper_islands: usize,
     /// Number of advisory `Severity::Warning` diagnostics in the DRC report.
     pub drc_warnings: usize,
+    /// Number of `ViolationKind::ReferencePlaneVoid` warnings after the same-net THT **Anti-Pad**
+    /// exemption (`GP-001`).
+    pub reference_plane_voids: usize,
+    /// Minimum `(filled_area / outline_area).clamp(0.0, 1.0)` across all `(net, layer)` pairs
+    /// declaring a positive-area **Zone Outline** in `board.zones`, excluding **Teardrops**
+    /// (`GP-004`; `None` when no positive-area outlines are declared).
+    pub min_zone_fill_ratio: Option<f64>,
+    /// Cumulative same-layer parallel run length (in mm) across `Signal` and `Mixed` layers for
+    /// distinct non-poured net pairs with `|u · v| >= 0.999` and **Edge-to-Edge Clearance**
+    /// `< 1.25 * pair_clearance`, counting `(net_a, net_b, layer)` pairs with `>= 4.0 mm` overlap
+    /// (`XT-001`).
+    pub close_parallel_run_mm: f64,
+    /// Percentage (`0.0..=100.0`) of qualifying signal **Through-Via** reference-plane transitions
+    /// covered within `2.0 mm` **Centerline Distance** by a same-net **Through-Via** or
+    /// **Through-Hole Pad (THT)** with live-pour **Electrical Contact** on both sides (`RP-001`;
+    /// `None` when there are zero qualifying transitions).
+    pub return_path_coverage_pct: Option<f64>,
+    /// Minimum count of live-pour multi-layer **Through-Vias** (excluding **Through-Hole Pads
+    /// (THT)**) across all nets declaring positive-area **Zone Outlines** on `>= 2` valid layers
+    /// (`VS-001`; `None` when no net declares multi-layer **Zone Outlines**).
+    pub min_poured_net_stitching_vias: Option<usize>,
     /// Number of multi-pad nets that are fully electrically connected.
     pub routed_nets: usize,
     /// Total number of multi-pad nets requiring routing.
@@ -709,6 +731,8 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
         .iter()
         .filter(|v| v.severity == Severity::Warning)
         .count();
+    let emc =
+        emc_metrics::compute_emc_quality_metrics(&ctx, &feature_trees, &indexed_zones, &violations);
 
     DrcReport {
         violations,
@@ -727,6 +751,11 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             zone_count: solution.zones.len(),
             dead_copper_islands,
             drc_warnings,
+            reference_plane_voids: emc.reference_plane_voids,
+            min_zone_fill_ratio: emc.min_zone_fill_ratio,
+            close_parallel_run_mm: emc.close_parallel_run_mm,
+            return_path_coverage_pct: emc.return_path_coverage_pct,
+            min_poured_net_stitching_vias: emc.min_poured_net_stitching_vias,
             routed_nets,
             total_nets,
         },

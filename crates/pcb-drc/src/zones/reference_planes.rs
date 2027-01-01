@@ -1,6 +1,9 @@
 use std::cmp::Reverse;
 
-use pcb_core::distance::point_to_indexed_filled_polygon_closest_within_nm;
+use pcb_core::distance::{
+    point_to_indexed_filled_polygon_closest_within_nm, point_to_pad_distance_nm,
+    point_to_pad_drill_distance_nm,
+};
 use pcb_core::spatial::{AabbEntry, AabbTree};
 use pcb_core::{FilledZoneKind, LayerRole, NetId, Nm, Point, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -269,11 +272,11 @@ pub(super) fn check_reference_planes(
                 group.samples.push(SplitSample { pt, plane_net });
             }
 
-            // Via Anti-Pad exemption if no poured copper was found within 0.5 mm.
+            // Via and same-net THT Anti-Pad exemption if no poured copper was found within 0.5 mm.
             let mut antipad_exempt = false;
             if !has_pour {
-                let via_query_bb = Rect::new(pt, pt).expand(antipad_expand);
-                let _ = feature_trees.via_trees[ref_slot].query_while(via_query_bb, |vi_u32| {
+                let antipad_query_bb = Rect::new(pt, pt).expand(antipad_expand);
+                let _ = feature_trees.via_trees[ref_slot].query_while(antipad_query_bb, |vi_u32| {
                     let via = &solution.vias[vi_u32 as usize];
                     let via_radius = via.diameter.max(via.drill).half_f64();
                     let thresh = via_radius + antipad_margin_f64;
@@ -285,6 +288,26 @@ pub(super) fn check_reference_planes(
                     }
                     std::ops::ControlFlow::Continue(())
                 });
+                if !antipad_exempt {
+                    let ref_layer_id = board.layers[ref_slot].id;
+                    let _ =
+                        feature_trees.pad_trees[ref_slot].query_while(antipad_query_bb, |pi_u32| {
+                            let pad = &board.pads[pi_u32 as usize];
+                            if pad.drill.is_none() || pad.net != Some(track.net) {
+                                return std::ops::ControlFlow::Continue(());
+                            }
+                            let dist_nm = if pad.layers.contains(ref_layer_id) {
+                                Some(point_to_pad_distance_nm(pt, pad))
+                            } else {
+                                point_to_pad_drill_distance_nm(pt, pad)
+                            };
+                            if dist_nm.is_some_and(|d| d <= antipad_margin_f64) {
+                                antipad_exempt = true;
+                                return std::ops::ControlFlow::Break(());
+                            }
+                            std::ops::ControlFlow::Continue(())
+                        });
+                }
             }
 
             let is_void = !has_pour && !antipad_exempt;
