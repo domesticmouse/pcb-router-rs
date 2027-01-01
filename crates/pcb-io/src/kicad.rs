@@ -319,8 +319,18 @@ pub fn load_kicad_pcb_file(
     })?;
 
     let pro_path = path.with_extension("kicad_pro");
+    let mut pro_read_warning: Option<ParseWarning> = None;
     let pro_src = if pro_path.exists() {
-        fs::read_to_string(&pro_path).ok()
+        match fs::read_to_string(&pro_path) {
+            Ok(src) => Some(src),
+            Err(e) => {
+                pro_read_warning = Some(format!(
+                    "failed to read sibling {}: {e}; .kicad_pro rules were not applied",
+                    pro_path.display()
+                ));
+                None
+            }
+        }
     } else {
         None
     };
@@ -334,6 +344,10 @@ pub fn load_kicad_pcb_file(
     }
 
     let mut loaded = parse_kicad_pcb_str(&pcb_src, pro_src.as_deref(), &opts)?;
+
+    if let Some(warning) = pro_read_warning {
+        loaded.warnings.push(warning);
+    }
 
     let dru_path = path.with_extension("kicad_dru");
     if dru_path.exists() {
@@ -1654,6 +1668,47 @@ mod tests {
         assert_eq!(
             vias[0].flashed_layers,
             Some(LayerSet::Some(vec![LayerId(1), LayerId(2)]))
+        );
+    }
+
+    #[test]
+    fn load_kicad_pcb_file_warns_on_unreadable_invalid_utf8_sibling_pro() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcb_io_invalid_utf8_pro_{}_{}",
+            std::process::id(),
+            "test"
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let pcb_path = dir.join("board.kicad_pcb");
+        let pro_path = dir.join("board.kicad_pro");
+        let minimal_pcb = r#"(kicad_pcb
+          (version 20240108)
+          (generator "pcbnew")
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+            (44 "Edge.Cuts" user)
+          )
+          (net 0 "")
+          (net 1 "SIG")
+          (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+        )"#;
+        fs::write(&pcb_path, minimal_pcb).expect("write .kicad_pcb");
+        fs::write(&pro_path, [0xFFu8, 0xFE, 0xFD]).expect("write invalid UTF-8 .kicad_pro");
+
+        let loaded = load_kicad_pcb_file(&pcb_path, &KicadLoadOptions::default())
+            .expect("board should still load with warning");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("board.kicad_pro") && w.contains("failed to read")),
+            "expected warning for unreadable sibling .kicad_pro, got: {:?}",
+            loaded.warnings
         );
     }
 }

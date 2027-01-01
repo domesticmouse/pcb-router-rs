@@ -6,8 +6,11 @@ use pcb_core::{
 /// A named canonical routing test scenario.
 #[derive(Clone, Debug)]
 pub struct Scenario {
+    /// Unique stable scenario identifier used in reports and SVG filenames.
     pub id: &'static str,
+    /// Short human-readable description of what the scenario exercises.
     pub description: &'static str,
+    /// Constructed `pcb-core` board ready to pass to a `Router`.
     pub board: Board,
 }
 

@@ -361,6 +361,9 @@ impl ShapeEngine<'_> {
 
         let max_iters = self.config.max_iterations.max(1);
         let mut best: Option<BestSnapshot> = None;
+        let mut best_is_current = false;
+        let mut current_conflicts = ConflictReport::default();
+        let mut current_unrouted = 0usize;
         let mut best_progress_key = (usize::MAX, usize::MAX);
         let mut stagnation_count: u32 = 0;
         let mut rotation_step: usize = 0;
@@ -528,27 +531,50 @@ impl ShapeEngine<'_> {
 
             let conflict_count = conflicts.count();
             let cand_key = (conflict_count, total_unrouted, total_wirelength_nm);
+            let will_break_converged = conflict_count == 0 && (total_unrouted == 0 || iter >= 2);
+            let will_break = will_break_converged || iter == max_iters;
             if is_better_snapshot(cand_key, best.as_ref().map(BestSnapshot::key)) {
-                let nets: Vec<NetSnapshot> = net_states
-                    .iter()
-                    .map(|ns| NetSnapshot {
-                        tracks: ns.tracks.clone(),
-                        vias: ns.vias.clone(),
-                        seeded_geometry: ns.seeded_geometry.clone(),
-                        unrouted_connections: ns.unrouted_connections,
-                    })
-                    .collect();
-                best = Some(BestSnapshot {
-                    conflict_count,
-                    unrouted_connections: total_unrouted,
-                    total_wirelength_nm,
-                    nets,
-                    conflicts: conflicts.clone(),
-                });
+                best_is_current = true;
+                current_unrouted = total_unrouted;
+                if will_break {
+                    // Converging or finishing on the live state: no need to clone all nets
+                    // into `BestSnapshot` or rip-up/restore them after the loop.
+                    best = None;
+                    let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
+                    self.sample_heap(route_bytes);
+                    if will_break_converged {
+                        current_conflicts = conflicts;
+                        break;
+                    }
+                    current_conflicts = conflicts.clone();
+                } else {
+                    let nets: Vec<NetSnapshot> = net_states
+                        .iter()
+                        .map(|ns| NetSnapshot {
+                            tracks: ns.tracks.clone(),
+                            vias: ns.vias.clone(),
+                            seeded_geometry: ns.seeded_geometry.clone(),
+                            unrouted_connections: ns.unrouted_connections,
+                        })
+                        .collect();
+                    best = Some(BestSnapshot {
+                        conflict_count,
+                        unrouted_connections: total_unrouted,
+                        total_wirelength_nm,
+                        nets,
+                        conflicts: conflicts.clone(),
+                    });
+                    let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
+                    self.sample_heap(route_bytes);
+                }
+            } else {
+                best_is_current = false;
+                let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
+                self.sample_heap(route_bytes);
+                if will_break_converged {
+                    break;
+                }
             }
-
-            let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
-            self.sample_heap(route_bytes);
 
             let progress_key = (conflict_count, total_unrouted);
             if progress_key < best_progress_key {
@@ -559,9 +585,6 @@ impl ShapeEngine<'_> {
             }
 
             if conflict_count == 0 {
-                if total_unrouted == 0 || iter >= 2 {
-                    break;
-                }
                 stagnation_count = STAGNATION_THRESHOLD;
             }
 
@@ -579,52 +602,58 @@ impl ShapeEngine<'_> {
                     );
                 }
             }
+            let route_bytes = total_route_heap_bytes(&net_states, best.as_ref());
             self.sample_heap(route_bytes);
 
             last_conflicts = conflicts;
         }
 
-        let Some(best_snap) = best else {
-            return Ok(PathFinderOutcome {
-                solution: self.locked_solution(),
-                iterations: iterations_run,
-                final_conflicts: ConflictReport::default(),
-                final_unrouted: 0,
-                pathfinder_ms: pf_start.elapsed_ms(),
-                post_opt_ms: 0.0,
-            });
-        };
-
-        // Synchronize live `net_states` and `dyn_idx` with `best_snap` before post-opt.
-        for (ns, snap) in net_states.iter_mut().zip(best_snap.nets) {
-            check_cancelled(&observer)?;
-            let changed =
-                wants_events(&observer) && (&ns.tracks, &ns.vias) != (&snap.tracks, &snap.vias);
-            self.rip_up_net(ns);
-            self.restore_net(
-                ns,
-                snap.tracks,
-                snap.vias,
-                snap.seeded_geometry,
-                snap.unrouted_connections,
-            );
-            if changed {
-                emit_event(
-                    &mut observer,
-                    RouteEvent::NetRouted {
-                        net: ns.net,
-                        tracks: ns.tracks.clone(),
-                        vias: ns.vias.clone(),
-                    },
-                )?;
+        // Synchronize live `net_states` and `dyn_idx` with `best` before post-opt when
+        // the live state is not already the best observed snapshot.
+        let (final_conflicts, final_unrouted) = if best_is_current {
+            (current_conflicts, current_unrouted)
+        } else {
+            let Some(best_snap) = best else {
+                return Ok(PathFinderOutcome {
+                    solution: self.locked_solution(),
+                    iterations: iterations_run,
+                    final_conflicts: ConflictReport::default(),
+                    final_unrouted: 0,
+                    pathfinder_ms: pf_start.elapsed_ms(),
+                    post_opt_ms: 0.0,
+                });
+            };
+            for (ns, snap) in net_states.iter_mut().zip(best_snap.nets) {
+                check_cancelled(&observer)?;
+                let changed =
+                    wants_events(&observer) && (&ns.tracks, &ns.vias) != (&snap.tracks, &snap.vias);
+                self.rip_up_net(ns);
+                self.restore_net(
+                    ns,
+                    snap.tracks,
+                    snap.vias,
+                    snap.seeded_geometry,
+                    snap.unrouted_connections,
+                );
+                if changed {
+                    emit_event(
+                        &mut observer,
+                        RouteEvent::NetRouted {
+                            net: ns.net,
+                            tracks: ns.tracks.clone(),
+                            vias: ns.vias.clone(),
+                        },
+                    )?;
+                }
             }
-        }
+            (best_snap.conflicts, best_snap.unrouted_connections)
+        };
         let pathfinder_ms = pf_start.elapsed_ms();
 
         // Run single-pass post-routing optimization once after PathFinder finishes, in
         // deterministic ascending `NetId` order (ADR-0015 / #178, #187).
         let post_opt_start = ElapsedTimer::start();
-        self.run_post_optimization(&mut net_states, &best_snap.conflicts, &mut observer)?;
+        self.run_post_optimization(&mut net_states, &final_conflicts, &mut observer)?;
         let post_route_bytes = total_route_heap_bytes(&net_states, None);
         self.sample_heap(post_route_bytes);
 
@@ -688,8 +717,8 @@ impl ShapeEngine<'_> {
                 zones: Vec::new(),
             },
             iterations: iterations_run,
-            final_conflicts: best_snap.conflicts,
-            final_unrouted: best_snap.unrouted_connections,
+            final_conflicts,
+            final_unrouted,
             pathfinder_ms,
             post_opt_ms,
         })

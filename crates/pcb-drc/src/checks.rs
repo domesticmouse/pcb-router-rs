@@ -439,9 +439,10 @@ pub(crate) fn check_tracks_vias_and_pads(
 
     // 1. Validate tracks: layer existence, layer role, minimum width, board edge, keepouts.
     for (ti, track) in solution.tracks.iter().enumerate() {
-        let label = format!("track#{ti}({})", track.net);
+        let make_label = || format!("track#{ti}({})", track.net);
         let l_slot = layer_slot_by_id[track.layer.0 as usize];
         if l_slot == INVALID_LAYER_SLOT {
+            let label = make_label();
             violations.push(DrcViolation {
                 severity: Severity::Error,
                 kind: ViolationKind::InvalidLayer {
@@ -459,6 +460,7 @@ pub(crate) fn check_tracks_vias_and_pads(
             && board.layers[l_slot as usize].role == LayerRole::Power
             && !power_layer_poured_nets[l_slot as usize].contains(&track.net)
         {
+            let label = make_label();
             violations.push(DrcViolation {
                 severity: Severity::Warning,
                 kind: ViolationKind::LayerRoleViolation {
@@ -479,6 +481,7 @@ pub(crate) fn check_tracks_vias_and_pads(
 
         let min_width = net_index.trace_width(track.net);
         if track.width <= Nm::ZERO || track.width < min_width {
+            let label = make_label();
             violations.push(DrcViolation {
                 severity: Severity::Error,
                 kind: ViolationKind::TrackWidthTooSmall {
@@ -502,6 +505,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         let copper_margin = margin.margin_nm - track.width.half_f64();
         let req_edge = board.rules.edge_clearance.0;
         if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
+            let label = make_label();
             let actual_nm = copper_margin.round() as i64;
             violations.push(DrcViolation {
                 severity: Severity::Error,
@@ -533,6 +537,7 @@ pub(crate) fn check_tracks_vias_and_pads(
             }
             let cp = segment_to_keepout_closest_nm(track.segment(), ko);
             if cp.distance_nm + CLEARANCE_EPS_NM < track.width.half_f64() {
+                let label = make_label();
                 violations.push(DrcViolation {
                     severity: Severity::Error,
                     kind: ViolationKind::Keepout {
@@ -555,10 +560,11 @@ pub(crate) fn check_tracks_vias_and_pads(
     let bottom_layer = board.bottom_layer();
 
     for (vi, via) in solution.vias.iter().enumerate() {
-        let label = format!("via#{vi}({})", via.net);
+        let make_label = || format!("via#{vi}({})", via.net);
         let start_invalid = layer_slot_by_id[via.start_layer.0 as usize] == INVALID_LAYER_SLOT;
         let end_invalid = layer_slot_by_id[via.end_layer.0 as usize] == INVALID_LAYER_SLOT;
         if start_invalid || end_invalid {
+            let label = make_label();
             let invalid_layer = if start_invalid {
                 via.start_layer
             } else {
@@ -581,6 +587,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         via_valid[vi] = true;
 
         let mut push_via_geom = |reason: String| {
+            let label = make_label();
             violations.push(DrcViolation {
                 severity: Severity::Error,
                 kind: ViolationKind::ViaGeometry {
@@ -670,6 +677,7 @@ pub(crate) fn check_tracks_vias_and_pads(
         let copper_margin = margin.margin_nm - via_max_copper_r;
         let req_edge = board.rules.edge_clearance.0;
         if copper_margin + CLEARANCE_EPS_NM < req_edge as f64 {
+            let label = make_label();
             let actual_nm = copper_margin.round() as i64;
             violations.push(DrcViolation {
                 severity: Severity::Error,
@@ -706,6 +714,7 @@ pub(crate) fn check_tracks_vias_and_pads(
                     cp.distance_nm,
                     via.copper_diameter_on(shared_layer).half_f64(),
                 ) {
+                    let label = make_label();
                     violations.push(DrcViolation {
                         severity: Severity::Error,
                         kind: ViolationKind::Keepout {

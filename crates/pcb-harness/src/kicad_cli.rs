@@ -72,23 +72,42 @@ pub enum KicadCliError {
     /// `PCB_KICAD_VERIFY` was set to an unrecognized value.
     InvalidVerifyMode(String),
     /// `PCB_KICAD_VERIFY=required` (or explicit override) could not locate `kicad-cli`.
-    NotFound { message: String },
+    NotFound {
+        /// Diagnostic detail describing where `kicad-cli` was searched.
+        message: String,
+    },
     /// Filesystem or process-spawn I/O failure.
     Io {
+        /// Operation or file context where I/O failed.
         context: String,
+        /// Underlying OS I/O error.
         source: std::io::Error,
     },
     /// `kicad-cli` exited with an unexpected non-zero status.
     CommandFailed {
+        /// Formatted command line that failed.
         command: String,
+        /// Process exit code, or `None` if terminated by signal.
         exit_code: Option<i32>,
+        /// Captured standard output.
         stdout: String,
+        /// Captured standard error.
         stderr: String,
     },
     /// `kicad-cli` DRC JSON output was missing or failed to deserialize.
-    InvalidReport { path: PathBuf, message: String },
+    InvalidReport {
+        /// Path to the malformed or missing JSON report.
+        path: PathBuf,
+        /// Deserialization or validation error message.
+        message: String,
+    },
     /// Gerber or drill export succeeded with exit 0 but produced no non-empty output files.
-    EmptyExport { kind: &'static str, dir: PathBuf },
+    EmptyExport {
+        /// Export kind (`"gerber"` or `"drill"`).
+        kind: &'static str,
+        /// Output directory inspected for exported files.
+        dir: PathBuf,
+    },
 }
 
 impl fmt::Display for KicadCliError {
@@ -145,17 +164,22 @@ impl std::error::Error for KicadCliError {
 /// Single DRC item position reported by `kicad-cli pcb drc --format json`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct KicadDrcPos {
+    /// X coordinate in `KicadDrcReport::coordinate_units` (typically millimeters).
     pub x: f64,
+    /// Y coordinate in `KicadDrcReport::coordinate_units` (typically millimeters).
     pub y: f64,
 }
 
 /// Single involved board item in a `kicad-cli` DRC violation.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct KicadDrcItem {
+    /// Human-readable item description reported by KiCad.
     #[serde(default)]
     pub description: String,
+    /// Optional board position of the involved item.
     #[serde(default)]
     pub pos: Option<KicadDrcPos>,
+    /// Optional KiCad item UUID.
     #[serde(default)]
     pub uuid: Option<String>,
 }
@@ -163,12 +187,16 @@ pub struct KicadDrcItem {
 /// Single entry in `violations`, `unconnected_items`, or `schematic_parity`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct KicadDrcViolation {
+    /// KiCad DRC rule type identifier (JSON `"type"`).
     #[serde(rename = "type", default)]
     pub kind: String,
+    /// Reported severity (e.g. `"error"`, `"warning"`, `"exclusion"`).
     #[serde(default)]
     pub severity: String,
+    /// Human-readable violation description.
     #[serde(default)]
     pub description: String,
+    /// Board items involved in this violation.
     #[serde(default)]
     pub items: Vec<KicadDrcItem>,
 }
@@ -199,11 +227,17 @@ struct RawKicadDrcReport {
 /// Parsed `kicad-cli pcb drc --format json` report with explicit schematic-parity tracking.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KicadDrcReport {
+    /// KiCad version string reported in the JSON header.
     pub kicad_version: String,
+    /// Source `.kicad_pcb` path reported in the JSON header.
     pub source: String,
+    /// Coordinate unit string (typically `"mm"`).
     pub coordinate_units: String,
+    /// Geometric and rule DRC violations reported by KiCad.
     pub violations: Vec<KicadDrcViolation>,
+    /// Unconnected net/pad items reported by KiCad.
     pub unconnected_items: Vec<KicadDrcViolation>,
+    /// Schematic-to-PCB parity mismatches (populated when `--schematic-parity` is enabled).
     pub schematic_parity: Vec<KicadDrcViolation>,
     /// `true` iff a sibling `.kicad_sch` existed and `--schematic-parity` was passed.
     pub schematic_parity_checked: bool,
@@ -311,8 +345,11 @@ pub fn parse_drc_report_json(
 /// Combined DRC + Gerber + drill smoke verification result for a `.kicad_pcb` board.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KicadBoardVerification {
+    /// Parsed `kicad-cli pcb drc` report.
     pub drc: KicadDrcReport,
+    /// Number of non-empty Gerber files produced during export smoke check.
     pub gerber_file_count: usize,
+    /// Number of non-empty drill files produced during export smoke check.
     pub drill_file_count: usize,
 }
 

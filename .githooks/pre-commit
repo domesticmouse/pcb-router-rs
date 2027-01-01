@@ -17,7 +17,7 @@ if ! cargo fmt --all -- --check; then
     failed=1
 fi
 
-for manifest in crates/pcb-ui/Cargo.toml crates/pcb-wasm/Cargo.toml; do
+for manifest in crates/pcb-ui/Cargo.toml crates/pcb-tui/Cargo.toml crates/pcb-wasm/Cargo.toml; do
     if [ -f "$manifest" ]; then
         if ! cargo fmt --manifest-path "$manifest" -- --check; then
             failed=1
@@ -28,6 +28,6 @@ done
 if [ "$failed" -ne 0 ]; then
     echo "" >&2
     echo "pre-commit: formatting check failed." >&2
-    echo "Run 'cargo fmt --all', 'cargo fmt --manifest-path crates/pcb-ui/Cargo.toml', and 'cargo fmt --manifest-path crates/pcb-wasm/Cargo.toml', then re-stage your changes." >&2
+    echo "Run 'cargo fmt --all', 'cargo fmt --manifest-path crates/pcb-ui/Cargo.toml', 'cargo fmt --manifest-path crates/pcb-tui/Cargo.toml', and 'cargo fmt --manifest-path crates/pcb-wasm/Cargo.toml', then re-stage your changes." >&2
     exit 1
 fi

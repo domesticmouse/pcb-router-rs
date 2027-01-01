@@ -1,8 +1,8 @@
 import type { CameraState, RectNm } from './types.ts';
 
-/** Minimum allowed camera zoom (`px / nm`), matching `crates/pcb-ui/src/canvas.rs`. */
+/** Minimum allowed camera zoom (`px / nm`), matching `crates/pcb-workbench/src/camera.rs`. */
 export const MIN_ZOOM_PX_PER_NM = 1e-8;
-/** Maximum allowed camera zoom (`px / nm`), matching `crates/pcb-ui/src/canvas.rs`. */
+/** Maximum allowed camera zoom (`px / nm`), matching `crates/pcb-workbench/src/camera.rs`. */
 export const MAX_ZOOM_PX_PER_NM = 1e-2;
 /** Fit-to-board padding factor on each side (`5%` per side -> `1.10` total span). */
 export const FIT_PADDING_FACTOR = 1.1;

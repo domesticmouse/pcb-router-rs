@@ -160,7 +160,7 @@ cargo mutants --package pcb-core
 
 ### Git Pre-Commit Hook
 
-Enable the repository's pre-commit formatting hook (`cargo fmt --all -- --check` plus excluded crates `crates/pcb-ui` and `crates/pcb-wasm`) once per clone:
+Enable the repository's pre-commit formatting hook (`cargo fmt --all -- --check` plus excluded crates `crates/pcb-ui`, `crates/pcb-tui`, and `crates/pcb-wasm`) once per clone:
 
 ```bash
 git config core.hooksPath .githooks

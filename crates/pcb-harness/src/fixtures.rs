@@ -32,6 +32,7 @@ pub struct EngineFixtureOverride {
 /// Per-fixture expectations and load configuration (optionally read from `manifest.json`).
 #[derive(Clone, Debug, Default)]
 pub struct FixtureExpectation {
+    /// Optional human-readable description from `manifest.json`.
     pub description: Option<String>,
     /// When `true`, `assert_kicad_fixtures` fails `cargo test` if this fixture does not pass DRC.
     /// Defaults to `false` so real-world boards can be added and tracked without breaking CI.
@@ -89,16 +90,25 @@ impl FixtureExpectation {
 /// evaluated through `pcb-drc` as a reference baseline.
 #[derive(Clone, Debug)]
 pub struct KicadFixture {
+    /// Sanitized fixture identifier derived from the `.kicad_pcb` filename stem.
     pub id: String,
+    /// Filesystem path to the source `.kicad_pcb` file.
     pub path: PathBuf,
+    /// Human-readable fixture description from `manifest.json` (or filename fallback).
     pub description: String,
+    /// Parsed `pcb-core` board model.
     pub board: Board,
+    /// Existing routed copper imported from the `.kicad_pcb` as a reference baseline.
     pub reference: RoutingSolution,
+    /// Independent `pcb-drc` report evaluated on `reference`.
     pub reference_drc: DrcReport,
     /// Wall-clock duration of running `pcb_drc::check_drc` on `reference`, in milliseconds.
     pub reference_drc_elapsed_ms: f64,
+    /// Import metadata captured from the `.kicad_pcb` / `.kicad_pro` pair.
     pub metadata: KicadMetadata,
+    /// Pass/fail expectations and quality/timing budgets for this fixture.
     pub expectation: FixtureExpectation,
+    /// Non-fatal parse warnings emitted while importing the fixture.
     pub warnings: Vec<String>,
 }
 
@@ -106,14 +116,23 @@ pub struct KicadFixture {
 /// existing KiCad routing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReferenceComparison {
+    /// Whether the fixture's existing reference routing passed `pcb-drc` cleanly.
     pub ref_passed: bool,
+    /// Total wirelength (in mm) of the fixture's reference routing.
     pub ref_wirelength_mm: f64,
+    /// Track segment count of the fixture's reference routing.
     pub ref_tracks: usize,
+    /// Via count of the fixture's reference routing.
     pub ref_vias: usize,
+    /// Filled copper zone count of the fixture's reference routing.
     pub ref_zones: usize,
+    /// DRC error count of the fixture's reference routing.
     pub ref_drc_violations: usize,
+    /// DRC warning count of the fixture's reference routing.
     pub ref_drc_warnings: usize,
+    /// Number of completely routed nets in the fixture's reference routing.
     pub ref_routed_nets: usize,
+    /// Total number of routable nets in the fixture's reference routing.
     pub ref_total_nets: usize,
     /// `router_wirelength_mm - ref_wirelength_mm` (negative means shorter than reference).
     pub wirelength_delta_mm: f64,
@@ -128,6 +147,7 @@ pub struct ReferenceComparison {
 }
 
 impl ReferenceComparison {
+    /// Compute deltas and ratios comparing `router_drc` against `reference_drc`.
     pub fn compute(reference_drc: &DrcReport, router_drc: &DrcReport, ref_zones: usize) -> Self {
         let ref_len = reference_drc.metrics.total_wirelength_mm;
         let cur_len = router_drc.metrics.total_wirelength_mm;
@@ -188,6 +208,7 @@ pub enum FixtureStatus {
 }
 
 impl FixtureStatus {
+    /// Short uppercase status badge (`PASS`, `UPASS`, `XFAIL`, or `FAIL`).
     pub fn label(self) -> &'static str {
         match self {
             Self::Pass => "PASS",
@@ -201,22 +222,32 @@ impl FixtureStatus {
 /// Result of running a `Router` on a single `KicadFixture` and comparing against its reference.
 #[derive(Clone, Debug)]
 pub struct FixtureOutcome {
+    /// Sanitized fixture identifier.
     pub fixture_id: String,
+    /// Human-readable fixture description.
     pub description: String,
+    /// Name of the router under test (`Router::name()`).
     pub router_name: String,
+    /// Independent `pcb-drc` report for the router's output.
     pub drc: DrcReport,
     /// Wall-clock duration of running `pcb_drc::check_drc` on the router's solution, in milliseconds.
     pub drc_elapsed_ms: f64,
     /// Wall-clock duration of running `pcb_drc::check_drc` on the fixture's reference routing, in milliseconds.
     pub reference_drc_elapsed_ms: f64,
+    /// Router execution telemetry (`elapsed_ms`, `iterations`, heap estimate, phases).
     pub stats: RouteStats,
+    /// Quantitative comparison against the fixture's reference KiCad routing.
     pub comparison: ReferenceComparison,
+    /// Effective `expect_pass` gate resolved for this router and fixture.
     pub expect_pass: bool,
+    /// Human-readable descriptions of any configured quality/timing budget violations.
     pub budget_violations: Vec<String>,
+    /// Written router SVG artifact path, if disk output was enabled and succeeded.
     pub svg_path: Option<PathBuf>,
     /// Path to the reference KiCad routing SVG written during this run, or `None` when
     /// `cfg.output_dir` is `None` or `cfg.write_reference_svgs` is `false`.
     pub reference_svg_path: Option<PathBuf>,
+    /// Router error string if `Router::route` returned `Err`.
     pub error: Option<String>,
 }
 
@@ -246,7 +277,9 @@ impl FixtureOutcome {
 /// Aggregated report for running a `Router` across all discovered `.kicad_pcb` fixtures.
 #[derive(Clone, Debug)]
 pub struct FixtureSuiteReport {
+    /// Name of the router under test (`Router::name()`).
     pub router_name: String,
+    /// Per-fixture outcomes in canonical discovery order.
     pub outcomes: Vec<FixtureOutcome>,
 }
 
@@ -413,25 +446,40 @@ pub fn default_synthetic_fixtures_dir() -> PathBuf {
 /// Discovered file paths for a synthetic KiCad fixture directory `<synthetic_dir>/<name>/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyntheticFixturePaths {
+    /// Synthetic fixture directory name.
     pub name: String,
+    /// Path to the fixture subdirectory.
     pub dir: PathBuf,
+    /// Path to the fixture's `.kicad_pcb` file.
     pub pcb_path: PathBuf,
+    /// Optional path to a sibling `.kicad_pro` file.
     pub pro_path: Option<PathBuf>,
+    /// Optional path to a sibling `.kicad_sch` file.
     pub sch_path: Option<PathBuf>,
 }
 
 /// A synthetic KiCad fixture loaded from `fixtures/kicad/synthetic/<name>/`.
 #[derive(Clone, Debug)]
 pub struct SyntheticKicadFixture {
+    /// Synthetic fixture directory name.
     pub name: String,
+    /// Path to the fixture subdirectory.
     pub dir: PathBuf,
+    /// Path to the fixture's `.kicad_pcb` file.
     pub pcb_path: PathBuf,
+    /// Optional path to a sibling `.kicad_pro` file.
     pub pro_path: Option<PathBuf>,
+    /// Optional path to a sibling `.kicad_sch` file.
     pub sch_path: Option<PathBuf>,
+    /// Parsed `pcb-core` board model.
     pub board: Board,
+    /// Existing routed copper imported from the `.kicad_pcb`.
     pub reference: RoutingSolution,
+    /// Independent `pcb-drc` report evaluated on `reference`.
     pub reference_drc: DrcReport,
+    /// Import metadata captured from the `.kicad_pcb` / `.kicad_pro` pair.
     pub metadata: KicadMetadata,
+    /// Non-fatal parse warnings emitted while importing the fixture.
     pub warnings: Vec<String>,
 }
 
