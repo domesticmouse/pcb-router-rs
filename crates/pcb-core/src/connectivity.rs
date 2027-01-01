@@ -3,14 +3,14 @@
 
 use std::ops::ControlFlow;
 
-use crate::board::Pad;
+use crate::board::{Board, Pad};
 use crate::distance::{
     indexed_filled_polygons_within_distance_nm, pad_to_pad_distance_nm, point_to_pad_distance_nm,
     point_to_segment_distance_nm, segment_to_pad_distance_nm, segment_to_pad_drill_distance_nm,
     segment_to_segment_distance_nm,
 };
 use crate::geom::Rect;
-use crate::ids::LayerId;
+use crate::ids::{LayerId, NetId};
 use crate::solution::{Track, Via};
 use crate::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon};
 use crate::units::Nm;
@@ -182,6 +182,32 @@ where
     order.push(start);
     order.extend(edges.into_iter().map(|(_, v)| v));
     order
+}
+
+/// Return routable nets (`>= 2` pads) ordered deterministically by ascending pad
+/// bounding-box half-perimeter (exact `i128`), tie-breaking by ascending [`NetId`].
+pub fn ordered_routable_nets(board: &Board) -> Vec<NetId> {
+    let mut ranked: Vec<(i128, NetId)> = Vec::new();
+    for net in &board.nets {
+        let mut min_x = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut min_y = i64::MAX;
+        let mut max_y = i64::MIN;
+        let mut count = 0usize;
+        for pad in board.pads_on_net(net.id) {
+            min_x = min_x.min(pad.position.x.0);
+            max_x = max_x.max(pad.position.x.0);
+            min_y = min_y.min(pad.position.y.0);
+            max_y = max_y.max(pad.position.y.0);
+            count += 1;
+        }
+        if count >= 2 {
+            let half_perim = (max_x as i128 - min_x as i128) + (max_y as i128 - min_y as i128);
+            ranked.push((half_perim, net.id));
+        }
+    }
+    ranked.sort_unstable_by_key(|&(half_perim, id)| (half_perim, id));
+    ranked.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Conservative contact-query bounding box for a [`Pad`] expanded by `eps`,
@@ -1273,6 +1299,105 @@ mod tests {
         assert!(
             !g.uf.connected(g.zone_offset + 2, g.zone_offset + 3),
             "invalid-layer via must not bridge valid zones"
+        );
+    }
+
+    #[test]
+    fn ordered_routable_nets_sorts_by_i128_half_perimeter_then_net_id() {
+        use crate::board::Board;
+
+        let mut b = Board::builder("net_order", Rect::from_mm(0.0, 0.0, 100.0, 100.0)).layers(2);
+        let n_single = b.add_net("SINGLE");
+        let n_long = b.add_net("LONG");
+        let n_tie_b = b.add_net("TIE_B");
+        let n_tie_a = b.add_net("TIE_A");
+        let n_short = b.add_net("SHORT");
+
+        // SINGLE has only 1 pad -> excluded.
+        b.add_smd_rect_pad(
+            "S1",
+            Point::mm(1.0, 1.0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_single),
+        );
+
+        // LONG spans extreme i64 coordinates so i64 half-perimeter would overflow.
+        let half = i64::MAX / 2 + 1000;
+        b.add_smd_rect_pad(
+            "L1",
+            Point::nm(-half, 0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_long),
+        );
+        b.add_smd_rect_pad(
+            "L2",
+            Point::nm(half, 0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_long),
+        );
+
+        // TIE_B (lower NetId than TIE_A) and TIE_A both have half-perimeter = 10mm.
+        b.add_smd_rect_pad(
+            "TB1",
+            Point::mm(0.0, 0.0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_tie_b),
+        );
+        b.add_smd_rect_pad(
+            "TB2",
+            Point::mm(10.0, 0.0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_tie_b),
+        );
+        b.add_smd_rect_pad(
+            "TA1",
+            Point::mm(0.0, 0.0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_tie_a),
+        );
+        b.add_smd_rect_pad(
+            "TA2",
+            Point::mm(6.0, 4.0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_tie_a),
+        );
+
+        // SHORT has half-perimeter = 3mm.
+        b.add_smd_rect_pad(
+            "SH1",
+            Point::mm(1.0, 1.0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_short),
+        );
+        b.add_smd_rect_pad(
+            "SH2",
+            Point::mm(3.0, 2.0),
+            Nm(100),
+            Nm(100),
+            LayerId::TOP,
+            Some(n_short),
+        );
+
+        let board = b.build();
+        assert_eq!(
+            ordered_routable_nets(&board),
+            vec![n_short, n_tie_b, n_tie_a, n_long]
         );
     }
 }

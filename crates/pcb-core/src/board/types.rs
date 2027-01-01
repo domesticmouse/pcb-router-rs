@@ -848,7 +848,7 @@ impl CopperGraphic {
         match &self.shape {
             CopperGraphicShape::Segment { start, end, width } => {
                 let half_w = Nm(width.0.max(0)).half_ceil();
-                Some(Rect::new(*start, *end).expand_saturating(half_w))
+                Some(Rect::new(*start, *end).expand(half_w))
             }
             CopperGraphicShape::Polygon(poly) => poly.bbox(),
         }

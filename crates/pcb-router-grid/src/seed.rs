@@ -67,11 +67,7 @@ impl FixedCopperObstacles {
         let mut max_fixed_clr = board.rules.clearance;
         for (i, it) in tracks.iter().enumerate() {
             max_fixed_clr = max_fixed_clr.max(board.effective_clearance(Some(it.track.net), None));
-            let bbox = it
-                .track
-                .segment()
-                .bbox()
-                .expand_saturating(it.track.width.half_ceil());
+            let bbox = it.track.segment().bbox().expand(it.track.width.half_ceil());
             track_entries_by_layer[it.layer_idx as usize].push(AabbEntry {
                 bbox,
                 index: i as u32,
@@ -79,8 +75,8 @@ impl FixedCopperObstacles {
         }
         for (i, iv) in vias.iter().enumerate() {
             max_fixed_clr = max_fixed_clr.max(board.effective_clearance(Some(iv.via.net), None));
-            let bbox = Rect::new(iv.via.position, iv.via.position)
-                .expand_saturating(iv.via.diameter.half_ceil());
+            let bbox =
+                Rect::new(iv.via.position, iv.via.position).expand(iv.via.diameter.half_ceil());
             let entry = AabbEntry {
                 bbox,
                 index: i as u32,
@@ -270,8 +266,7 @@ impl FixedCopperObstacles {
             return false;
         }
         let half_via_drill = active_via_drill.half_f64();
-        let q = Rect::new(pt, pt)
-            .expand_saturating(Nm(active_via_drill.half_ceil().0.saturating_add(4)));
+        let q = Rect::new(pt, pt).expand(Nm(active_via_drill.half_ceil().0.saturating_add(4)));
         self.via_trees[l as usize]
             .query_while(q, |vi| {
                 let iv = &self.vias[vi as usize];
@@ -333,7 +328,7 @@ impl FixedCopperObstacles {
         let half_p = probe_w.half_f64();
         let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
         let query_clr = active_clr.max(self.max_fixed_clr);
-        let q = Rect::new(pt, pt).expand_saturating(Nm(probe_w
+        let q = Rect::new(pt, pt).expand(Nm(probe_w
             .half_ceil()
             .0
             .saturating_add(query_clr.0)
@@ -405,7 +400,7 @@ impl FixedCopperObstacles {
         let query_clr = board
             .effective_clearance(Some(net_id), None)
             .max(self.max_fixed_clr);
-        let q = seg.bbox().expand_saturating(Nm(active_w
+        let q = seg.bbox().expand(Nm(active_w
             .half_ceil()
             .0
             .saturating_add(query_clr.0)

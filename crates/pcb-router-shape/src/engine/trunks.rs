@@ -38,32 +38,6 @@ pub(super) struct TrunkEntryConfig {
     pub(super) allow_same_layer_entry: bool,
 }
 
-/// Return routable nets (`>= 2` pads) ordered deterministically by ascending pad bounding-box
-/// perimeter, tie-breaking by ascending [`NetId`] (ADR-0015).
-pub(super) fn ordered_routable_nets(board: &Board) -> Vec<NetId> {
-    let mut ranked: Vec<(i128, NetId)> = Vec::new();
-    for net in &board.nets {
-        let mut min_x = i64::MAX;
-        let mut max_x = i64::MIN;
-        let mut min_y = i64::MAX;
-        let mut max_y = i64::MIN;
-        let mut count = 0usize;
-        for pad in board.pads_on_net(net.id) {
-            min_x = min_x.min(pad.position.x.0);
-            max_x = max_x.max(pad.position.x.0);
-            min_y = min_y.min(pad.position.y.0);
-            max_y = max_y.max(pad.position.y.0);
-            count += 1;
-        }
-        if count >= 2 {
-            let half_perim = (max_x as i128 - min_x as i128) + (max_y as i128 - min_y as i128);
-            ranked.push((half_perim, net.id));
-        }
-    }
-    ranked.sort_unstable_by_key(|&(half_perim, id)| (half_perim, id));
-    ranked.into_iter().map(|(_, id)| id).collect()
-}
-
 /// Order the pads of `net` in deterministic `O(n²)` Prim MST visitation order (starting from
 /// the first pad index on `net`, tie-breaking by ascending pad index).
 pub(super) fn build_net_prim_order(board: &Board, net: NetId) -> Vec<usize> {

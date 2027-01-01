@@ -50,6 +50,10 @@ pub struct GridConfig {
     /// when a foreign **Through-Via** leaves less than `zone.min_thickness` of copper web
     /// (capped at `2 * antipad_web_cost`; `0` disables).
     pub antipad_web_cost: u32,
+    /// Soft orthogonal step surcharge applied on `LayerRole::Power` layers when
+    /// `RouteSeed::allow_power_layer_tracks` is `true` (scaled proportionally to
+    /// `diag_cost / ortho_cost` for diagonal steps; `0` disables).
+    pub power_layer_track_cost: u32,
     /// Maximum continuous Euclidean length of a pad-entry **Neckdown** or Tier-2 off-grid stub.
     pub max_neckdown_length: Nm,
     /// Emit PathFinder congestion history heatmap in `RouteOutput::debug`.
@@ -68,6 +72,7 @@ impl Default for GridConfig {
             layer_bias_cost: 15,
             pour_cross_cost: 40,
             antipad_web_cost: 150,
+            power_layer_track_cost: 250,
             max_neckdown_length: Nm::from_mm(2.0),
             emit_debug_overlay: true,
         }
@@ -405,6 +410,112 @@ mod tests {
         assert!(
             v_note.starts_with("pops=2 pushes=10 ripups=0 "),
             "unexpected exact via counter note: {v_note}"
+        );
+    }
+
+    #[test]
+    fn max_iterations_zero_runs_zero_iterations_and_preserves_locked_and_seeded_copper() {
+        use pcb_core::{LayerId, Point, Rect, Track, Via};
+
+        let mut b =
+            Board::builder("grid_zero_iters", Rect::from_mm(0.0, 0.0, 20.0, 10.0)).layers(2);
+        let n_locked = b.add_net("LOCKED");
+        let n_warm = b.add_net("WARM");
+        let n_unrouted = b.add_net("UNROUTED");
+        b.add_smd_rect_pad(
+            "L1",
+            Point::mm(2.0, 2.0),
+            Nm::from_um(500),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_locked),
+        );
+        b.add_smd_rect_pad(
+            "L2",
+            Point::mm(6.0, 2.0),
+            Nm::from_um(500),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_locked),
+        );
+        b.add_smd_rect_pad(
+            "W1",
+            Point::mm(2.0, 5.0),
+            Nm::from_um(500),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_warm),
+        );
+        b.add_smd_rect_pad(
+            "W2",
+            Point::mm(6.0, 5.0),
+            Nm::from_um(500),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_warm),
+        );
+        b.add_smd_rect_pad(
+            "U1",
+            Point::mm(2.0, 8.0),
+            Nm::from_um(500),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_unrouted),
+        );
+        b.add_smd_rect_pad(
+            "U2",
+            Point::mm(6.0, 8.0),
+            Nm::from_um(500),
+            Nm::from_um(500),
+            LayerId::TOP,
+            Some(n_unrouted),
+        );
+        let board = b.build();
+
+        let locked_track = Track {
+            net: n_locked,
+            layer: LayerId::TOP,
+            start: Point::mm(2.0, 2.0),
+            end: Point::mm(6.0, 2.0),
+            width: Nm::from_um(250),
+        };
+        let locked_via = Via::standard(
+            n_locked,
+            Point::mm(4.0, 2.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let warm_track = Track {
+            net: n_warm,
+            layer: LayerId::TOP,
+            start: Point::mm(2.0, 5.0),
+            end: Point::mm(6.0, 5.0),
+            width: Nm::from_um(250),
+        };
+
+        let seed = RouteSeed {
+            locked_tracks: vec![locked_track.clone()],
+            locked_vias: vec![locked_via.clone()],
+            existing_tracks: vec![warm_track.clone()],
+            skip_nets: vec![n_locked],
+            ..Default::default()
+        };
+
+        let router = GridRouter::new(GridConfig {
+            max_iterations: 0,
+            emit_debug_overlay: false,
+            ..Default::default()
+        });
+        let out = router.route_seeded(&board, &seed).unwrap();
+        assert_eq!(out.stats.iterations, 0);
+        assert!(out.solution.tracks.contains(&locked_track));
+        assert!(out.solution.vias.contains(&locked_via));
+        assert!(out.solution.tracks.contains(&warm_track));
+        assert!(
+            out.solution.tracks.iter().all(|t| t.net != n_unrouted),
+            "max_iterations == 0 must not route unseeded nets"
         );
     }
 }

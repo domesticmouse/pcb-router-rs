@@ -107,7 +107,7 @@ fn check_segment_board_margin(
     // 2. Interior cutouts (pruned by cutout_tree BVH).
     if !static_idx.cutout_tree().is_empty() {
         counters.aabb_queries += 1;
-        let q = sbb.expand_saturating(Nm(edge_req_ceil));
+        let q = sbb.expand(Nm(edge_req_ceil));
         let mut blocked = None;
         let _ = static_idx.cutout_tree().query_while(q, |ci_u32| {
             let ci = ci_u32 as usize;
@@ -128,7 +128,7 @@ fn check_segment_board_margin(
 
     let drill_tree = static_idx.drill_tree();
     if !drill_tree.is_empty() {
-        let q_slot = sbb.expand_saturating(Nm(edge_req_ceil));
+        let q_slot = sbb.expand(Nm(edge_req_ceil));
         let mut slot_hit = Ok(());
         let _ = drill_tree.query_while(q_slot, |pi_u32| {
             let pad = &board.pads[pi_u32 as usize];
@@ -206,7 +206,7 @@ fn check_via_board_margin(
 
     if !static_idx.cutout_tree().is_empty() {
         counters.aabb_queries += 1;
-        let q = Rect::new(pos, pos).expand_saturating(Nm(edge_req_ceil));
+        let q = Rect::new(pos, pos).expand(Nm(edge_req_ceil));
         let mut blocked = None;
         let _ = static_idx.cutout_tree().query_while(q, |ci_u32| {
             let ci = ci_u32 as usize;
@@ -227,7 +227,7 @@ fn check_via_board_margin(
 
     let drill_tree = static_idx.drill_tree();
     if !drill_tree.is_empty() {
-        let q_slot = Rect::new(pos, pos).expand_saturating(Nm(edge_req_ceil));
+        let q_slot = Rect::new(pos, pos).expand(Nm(edge_req_ceil));
         let mut slot_hit = Ok(());
         let _ = drill_tree.query_while(q_slot, |pi_u32| {
             let pad = &board.pads[pi_u32 as usize];
@@ -274,7 +274,7 @@ pub fn check_segment_static_counted(
     let ko_tree = &static_idx.keepout_trees()[li];
     if !ko_tree.is_empty() {
         counters.aabb_queries += 1;
-        let q = sbb.expand_saturating(Nm(half_w_ceil + 1));
+        let q = sbb.expand(Nm(half_w_ceil + 1));
         let mut blocked = None;
         let _ = ko_tree.query_while(q, |ki_u32| {
             let ki = ki_u32 as usize;
@@ -305,7 +305,7 @@ pub fn check_segment_static_counted(
     let clr_expand = half_w_ceil
         .saturating_add(static_idx.max_board_clearance_nm())
         .saturating_add(1);
-    let q_clr = sbb.expand_saturating(Nm(clr_expand));
+    let q_clr = sbb.expand(Nm(clr_expand));
     let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
 
     // 3. Foreign & unconnected pads (SMD, THT, NPTH) and unflashed drill barrels on layer_idx.
@@ -471,6 +471,7 @@ pub fn check_segment_static_counted(
 
 /// Evaluate all static hard-block legality rules for a candidate track segment on `layer_idx`.
 #[inline]
+#[cfg(test)]
 pub fn check_segment_static(
     static_idx: &StaticIndex<'_>,
     seg: Segment,
@@ -484,6 +485,7 @@ pub fn check_segment_static(
 
 /// Returns `true` if the candidate track segment passes all static hard-block rules.
 #[inline]
+#[cfg(test)]
 pub fn is_segment_statically_legal(
     static_idx: &StaticIndex<'_>,
     seg: Segment,
@@ -524,7 +526,7 @@ pub fn check_via_static_counted(
     check_via_board_margin(static_idx, pos, via_radius, via_radius_ceil, counters)?;
 
     // 2. Via Keepouts on any layer in lo..=hi.
-    let q_via = pos_rect.expand_saturating(Nm(via_radius_ceil + 1));
+    let q_via = pos_rect.expand(Nm(via_radius_ceil + 1));
     for li in (lo as usize)..=(hi as usize) {
         let ko_tree = &static_idx.keepout_trees()[li];
         if ko_tree.is_empty() {
@@ -565,7 +567,7 @@ pub fn check_via_static_counted(
     let drill_tree = static_idx.drill_tree();
     if !drill_tree.is_empty() {
         counters.aabb_queries += 1;
-        let q_drill = pos_rect.expand_saturating(Nm(via_drill_radius_ceil
+        let q_drill = pos_rect.expand(Nm(via_drill_radius_ceil
             .saturating_add(min_hole_to_hole_nm)
             .saturating_add(1)));
         let mut blocked = None;
@@ -589,7 +591,7 @@ pub fn check_via_static_counted(
     let clr_expand = via_radius_ceil
         .saturating_add(static_idx.max_board_clearance_nm())
         .saturating_add(1);
-    let q_clr = pos_rect.expand_saturating(Nm(clr_expand));
+    let q_clr = pos_rect.expand(Nm(clr_expand));
 
     // 4. Pads on each spanned layer: foreign/unconnected clearance (flashed shape ∪ drill
     //    and unflashed drilled barrels), Hole-to-Copper Clearance, + same-net SMD via-in-pad.
@@ -794,6 +796,7 @@ pub fn check_via_static_counted(
 /// Evaluate all static hard-block legality rules for a candidate via at `pos` with inclusive
 /// **Via Span** `lo_layer..=hi_layer`.
 #[inline]
+#[cfg(test)]
 pub fn check_via_static(
     static_idx: &StaticIndex<'_>,
     pos: Point,
@@ -818,6 +821,7 @@ pub fn check_via_static(
 
 /// Returns `true` if the candidate via passes all static hard-block rules.
 #[inline]
+#[cfg(test)]
 pub fn is_via_statically_legal(
     static_idx: &StaticIndex<'_>,
     pos: Point,
@@ -832,6 +836,7 @@ pub fn is_via_statically_legal(
 
 /// Returns `true` if `pos` is the exact center of a same-net **Through-Hole Pad (THT)**,
 /// which provides a free inter-layer transition without synthesizing a via (ADR-0015 / #170).
+#[cfg(test)]
 pub fn has_same_net_tht_pad(static_idx: &StaticIndex<'_>, pos: Point, net: NetId) -> bool {
     has_same_net_tht_pad_covering_layers(static_idx, pos, net, &[])
 }

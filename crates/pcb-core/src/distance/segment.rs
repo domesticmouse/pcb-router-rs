@@ -87,14 +87,14 @@ pub fn segments_intersect(a: Segment, b: Segment) -> Option<Point> {
     let o4 = orient2d(b.start, b.end, a.end);
 
     if ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)) {
-        let ax = (a.end.x.0 - a.start.x.0) as f64;
-        let ay = (a.end.y.0 - a.start.y.0) as f64;
-        let bx = (b.end.x.0 - b.start.x.0) as f64;
-        let by = (b.end.y.0 - b.start.y.0) as f64;
+        let ax = (a.end.x.0 as i128 - a.start.x.0 as i128) as f64;
+        let ay = (a.end.y.0 as i128 - a.start.y.0 as i128) as f64;
+        let bx = (b.end.x.0 as i128 - b.start.x.0 as i128) as f64;
+        let by = (b.end.y.0 as i128 - b.start.y.0 as i128) as f64;
         let denom = ax * by - ay * bx;
         if denom.abs() > 0.0 {
-            let t = (((b.start.x.0 - a.start.x.0) as f64) * by
-                - ((b.start.y.0 - a.start.y.0) as f64) * bx)
+            let t = (((b.start.x.0 as i128 - a.start.x.0 as i128) as f64) * by
+                - ((b.start.y.0 as i128 - a.start.y.0 as i128) as f64) * bx)
                 / denom;
             let ix = (a.start.x.0 as f64 + t * ax).round() as i64;
             let iy = (a.start.y.0 as f64 + t * ay).round() as i64;
@@ -290,4 +290,18 @@ pub fn segment_to_rect_closest_nm(seg: Segment, r: Rect) -> ClosestPoints {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_intersect_handles_extreme_i64_coordinates_without_overflow() {
+        let span = i64::MAX / 2 + 1000;
+        let a = Segment::new(Point::nm(-span, -span), Point::nm(span, span));
+        let b = Segment::new(Point::nm(-span, span), Point::nm(span, -span));
+        let hit = segments_intersect(a, b).expect("diagonals cross at origin");
+        assert_eq!(hit, Point::nm(0, 0));
+    }
 }

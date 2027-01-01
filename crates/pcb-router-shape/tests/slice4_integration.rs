@@ -7,13 +7,10 @@
 
 use std::path::PathBuf;
 
-use pcb_core::{Board, DesignRules, LayerId, Nm, Point, Rect, Router, Segment};
+use pcb_core::{Board, DesignRules, LayerId, Nm, Point, Rect, Router, is_octilinear};
 use pcb_drc::check_drc;
 use pcb_io::{KicadLoadOptions, load_kicad_pcb_file};
-use pcb_router_shape::{
-    ASTAR_SCRATCH_SOFT_SHRINK_CAP, AstarScratch, CoarseBinGrid, DynamicSpatialIndex, ShapeConfig,
-    ShapeRouter, is_octilinear,
-};
+use pcb_router_shape::{ShapeConfig, ShapeRouter};
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -168,39 +165,8 @@ fn pathfinder_resolves_single_layer_congested_channel_with_ripup_and_history_ove
 }
 
 #[test]
-fn deterministic_memory_recycling_and_reproducible_kicad_output() {
-    // 1. CoarseBinGrid LIFO slot reuse invariant across 40 simulated rip-up cycles.
-    let mut grid = CoarseBinGrid::with_default_bin_size(Rect::from_mm(0.0, 0.0, 40.0, 40.0), 2);
-    let mut ids = Vec::new();
-    for cycle in 0..40 {
-        for i in 0..16 {
-            let y = 2.0 + (i as f64) * 1.5;
-            ids.push(grid.insert_track(
-                Segment::new(Point::mm(2.0, y), Point::mm(30.0, y)),
-                Nm::from_um(200),
-                (cycle % 2) as u8,
-                pcb_core::NetId((i + 1) as u32),
-            ));
-        }
-        for id in ids.drain(..) {
-            assert!(grid.remove_track(id));
-        }
-    }
-    assert_eq!(grid.live_track_count(), 0);
-    assert_eq!(
-        grid.track_slot_len(),
-        16,
-        "CoarseBinGrid must recycle slots with zero growth across 40 PathFinder cycles"
-    );
-
-    // 2. AstarScratch 64k soft shrink cap invariant.
-    let mut scratch = AstarScratch::new();
-    scratch.clear_for_next_search();
-    assert!(scratch.nodes_capacity() <= ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-    assert!(scratch.open_capacity() <= ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-    assert!(scratch.best_g_capacity() <= ASTAR_SCRATCH_SOFT_SHRINK_CAP);
-
-    // 3. Reproducible output across repeated runs on sample_breakout.
+fn reproducible_kicad_output() {
+    // Reproducible output across repeated runs on sample_breakout.
     let loaded = load_kicad_pcb_file(
         &fixture_path("sample_breakout"),
         &KicadLoadOptions::default(),

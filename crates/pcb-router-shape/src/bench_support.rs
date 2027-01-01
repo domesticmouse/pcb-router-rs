@@ -41,6 +41,39 @@ struct SingleConnectionCase {
     params: AstarParams,
 }
 
+/// Setup timing and heap-footprint breakdown for profiling harnesses (`shape_profile`).
+#[derive(Copy, Clone, Debug)]
+pub struct ShapeSetupProbe {
+    /// Wall-clock milliseconds to build `StaticIndex`.
+    pub static_ms: f64,
+    /// Estimated heap bytes of `StaticIndex`.
+    pub static_bytes: usize,
+    /// Wall-clock milliseconds to build `EscapeRails`.
+    pub rails_ms: f64,
+    /// Estimated heap bytes of `EscapeRails`.
+    pub rails_bytes: usize,
+}
+
+/// Build `StaticIndex` and `EscapeRails` independently and report their timings and heap footprints.
+pub fn probe_setup(board: &Board) -> Result<ShapeSetupProbe, RouteError> {
+    let t_static = pcb_core::time::ElapsedTimer::start();
+    let static_idx = StaticIndex::build(board, &RouteSeed::default())?;
+    let static_ms = t_static.elapsed_ms();
+    let static_bytes = static_idx.heap_bytes();
+
+    let t_rails = pcb_core::time::ElapsedTimer::start();
+    let rails = EscapeRails::build(board);
+    let rails_ms = t_rails.elapsed_ms();
+    let rails_bytes = rails.heap_bytes();
+
+    Ok(ShapeSetupProbe {
+        static_ms,
+        static_bytes,
+        rails_ms,
+        rails_bytes,
+    })
+}
+
 /// Pre-built hot-path kernel benchmark harness for a [`Board`] and reference [`RoutingSolution`].
 ///
 /// Populates [`StaticIndex`], [`EscapeRails`], [`CoarseBinGrid`], and [`SparseHistoryMap`] once

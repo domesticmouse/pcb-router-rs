@@ -28,7 +28,7 @@ const CLAMP_MAX_NM: i64 = 4_000_000_000_000_000_000;
 pub(super) fn expand_rect_by_nm(rect: Rect, max_dist_nm: f64) -> Rect {
     if max_dist_nm <= MAX_SAFE_EXPAND_NM {
         let pad = Nm((max_dist_nm.ceil() as i64).max(0).saturating_add(2));
-        rect.expand_saturating(pad)
+        rect.expand(pad)
     } else {
         Rect {
             min: Point::nm(CLAMP_MIN_NM, CLAMP_MIN_NM),

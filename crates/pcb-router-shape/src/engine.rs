@@ -112,9 +112,6 @@ impl Default for ShapeConfig {
     }
 }
 
-/// Alias for [`ShapeConfig`] matching [`ShapeRouter`] naming.
-pub type ShapeRouterConfig = ShapeConfig;
-
 /// Stateless, deterministic, `Send + Sync` Hybrid C2 shape-based PCB router
 /// (registered as `"shape-pathfinder"`, ADR-0015).
 #[derive(Clone, Debug, Default)]

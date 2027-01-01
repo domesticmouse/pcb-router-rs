@@ -2,13 +2,13 @@
 
 ## Overview
 
-Core implementation of `pcb-router-shape`, a gridless shape-based continuous strictly-octilinear PCB router with PathFinder negotiated congestion, pour-aware cost penalties, and deterministic post-routing optimization. All 11 modules are `pub`; primary symbols are re-exported at the crate root ([`lib.rs`](./lib.rs)), while `#[doc(hidden)] pub mod bench_support` and helper items (`engine::DEFAULT_MAX_ITERATIONS`, `post_opt::{make_track, make_through_via}`, and `rails::{emit_corridor_rail_hops, emit_pad_rail_hops}`) are accessed via their submodules.
+Core implementation of `pcb-router-shape`, a gridless shape-based continuous strictly-octilinear PCB router with PathFinder negotiated congestion, pour-aware cost penalties, and deterministic post-routing optimization. All 10 internal modules are private; only [`ShapeConfig`](./engine.rs) and [`ShapeRouter`](./engine.rs) are re-exported at the crate root ([`lib.rs`](./lib.rs)), alongside `#[doc(hidden)] pub mod bench_support` for `pcb-microbench` and profiling examples.
 
 ## Interface
 
 - **Router Entry Point & Config ([`lib.rs:engine`](./lib.rs), [`engine/README.md`](./engine/README.md))**:
   - [`engine.rs:ShapeRouter`](./engine.rs): Implements `pcb_core::Router` (`name() -> "shape-pathfinder"`) and `pcb_core::SeededRouter` (`route_seeded`, delegating to [`engine.rs:ShapeRouter::route_seeded_observed`](./engine.rs)); constructors `new`, `with_config`; public `config: ShapeConfig` (PathFinder loop and post-opt dispatch in [`engine/pathfinder.rs`](./engine/pathfinder.rs), per-net connection routing in [`engine/net_route.rs`](./engine/net_route.rs), **Plane Trunk** ordering/entry synthesis in [`engine/trunks.rs`](./engine/trunks.rs), unit tests in [`engine/tests.rs`](./engine/tests.rs)).
-  - [`engine.rs:ShapeConfig`](./engine.rs) (aliased as [`engine.rs:ShapeRouterConfig`](./engine.rs)): Full router configuration (`bin_size_nm`, `steiner_pitch`, `local_steiner_pitch`, `via_cost`, `bend_cost`, `layer_bias_factor`, `heuristic_weight`, `max_pops_per_connection`, `max_iterations`, `max_neckdown_length`, `allow_power_layer_tracks`, `power_layer_track_surcharge`, `pour_cross_cost_factor`, `antipad_web_cost`, `enable_via_minimization`, `enable_trace_spreading`, `emit_debug_overlay`, `emit_routing_graph_overlay`).
+  - [`engine.rs:ShapeConfig`](./engine.rs): Full router configuration (`bin_size_nm`, `steiner_pitch`, `local_steiner_pitch`, `via_cost`, `bend_cost`, `layer_bias_factor`, `heuristic_weight`, `max_pops_per_connection`, `max_iterations`, `max_neckdown_length`, `allow_power_layer_tracks`, `power_layer_track_surcharge`, `pour_cross_cost_factor`, `antipad_web_cost`, `enable_via_minimization`, `enable_trace_spreading`, `emit_debug_overlay`, `emit_routing_graph_overlay`).
   - [`engine.rs:DEFAULT_MAX_ITERATIONS`](./engine.rs): `pub const DEFAULT_MAX_ITERATIONS: u32 = 40` (`pub` under `engine::`, not re-exported at crate root).
 - **Hybrid C2 Continuous A* ([`lib.rs:astar`](./lib.rs), [`astar/README.md`](./astar/README.md))**:
   - [`astar.rs:run_hybrid_c2_astar`](./astar.rs), [`astar.rs:run_hybrid_c2_astar_with_trunks`](./astar.rs), [`astar.rs:run_hybrid_c2_astar_with_trunks_observed`](./astar.rs): Multi-source/multi-target strictly-octilinear A* search taking [`astar.rs:AstarQuery`](./astar.rs), optional polygon `TrunkTarget` goals, and cooperative `RouteObserver` cancellation polling every `1,024` pops (search driver in [`astar/search.rs`](./astar/search.rs), neighbor-expansion phases in [`astar/expand.rs`](./astar/expand.rs), unit tests in [`astar/tests.rs`](./astar/tests.rs)).
@@ -40,6 +40,7 @@ Core implementation of `pcb-router-shape`, a gridless shape-based continuous str
   - Constants: [`post_opt.rs:VIA_PROMOTION_ASTAR_MAX_POPS`](./post_opt.rs) (`500`), [`post_opt.rs:TRACE_SPREAD_MAX_CAP_NM`](./post_opt.rs) (`1_000_000`), [`post_opt.rs:TRACE_SPREAD_MIN_MOVE_NM`](./post_opt.rs) (`10_000`).
 - **Benchmark Harness ([`lib.rs:bench_support`](./lib.rs), `#[doc(hidden)]`)**:
   - [`bench_support.rs:ShapeKernelBench`](./bench_support.rs): Microbenchmark driver exposing `new`, `run_coarse_bin_grid_churn_and_query`, `run_narrowphase_segment_eval`, `run_astar_single_connection`, and `heap_bytes`.
+  - [`bench_support.rs:ShapeSetupProbe`](./bench_support.rs) / [`bench_support.rs:probe_setup`](./bench_support.rs): Minimal setup-timing and heap-footprint probe used by `examples/shape_profile.rs`.
 
 ## Invariants
 

@@ -37,10 +37,17 @@ impl Point {
         }
     }
 
-    /// Manhattan distance in nanometers.
+    /// Manhattan distance in nanometers (computed in `i128` and clamped to `i64::MAX`).
     #[inline]
     pub const fn manhattan_distance(self, other: Self) -> Nm {
-        Nm((self.x.0 - other.x.0).abs() + (self.y.0 - other.y.0).abs())
+        let dx = (self.x.0 as i128 - other.x.0 as i128).abs();
+        let dy = (self.y.0 as i128 - other.y.0 as i128).abs();
+        let sum = dx + dy;
+        if sum > i64::MAX as i128 {
+            Nm(i64::MAX)
+        } else {
+            Nm(sum as i64)
+        }
     }
 
     /// Exact squared Euclidean distance in `nm²` using `i128` to prevent overflow.
@@ -69,6 +76,27 @@ pub const fn orient2d(a: Point, b: Point, c: Point) -> i128 {
     let acx = c.x.0 as i128 - a.x.0 as i128;
     let acy = c.y.0 as i128 - a.y.0 as i128;
     abx * acy - aby * acx
+}
+
+/// Returns `true` if segment `a -> b` is strictly octilinear (`0°`, `45°`, or `90°`),
+/// enforcing the exact overflow-free integer invariant `dx == 0 || dy == 0 || dx == dy`
+/// on `u64` absolute coordinate differences.
+#[inline]
+pub const fn is_octilinear(a: Point, b: Point) -> bool {
+    let dx = b.x.0.abs_diff(a.x.0);
+    let dy = b.y.0.abs_diff(a.y.0);
+    dx == 0 || dy == 0 || dx == dy
+}
+
+#[inline]
+const fn clamp_i128_to_i64(v: i128) -> i64 {
+    if v < i64::MIN as i128 {
+        i64::MIN
+    } else if v > i64::MAX as i128 {
+        i64::MAX
+    } else {
+        v as i64
+    }
 }
 
 /// An axis-aligned rectangle normalized so `min.x <= max.x` and `min.y <= max.y`.
@@ -114,16 +142,16 @@ impl Rect {
         }
     }
 
-    /// Horizontal extent (`max.x - min.x`).
+    /// Horizontal extent (`max.x - min.x`, saturating on `i64` overflow).
     #[inline]
     pub const fn width(&self) -> Nm {
-        Nm(self.max.x.0 - self.min.x.0)
+        Nm(self.max.x.0.saturating_sub(self.min.x.0))
     }
 
-    /// Vertical extent (`max.y - min.y`).
+    /// Vertical extent (`max.y - min.y`, saturating on `i64` overflow).
     #[inline]
     pub const fn height(&self) -> Nm {
-        Nm(self.max.y.0 - self.min.y.0)
+        Nm(self.max.y.0.saturating_sub(self.min.y.0))
     }
 
     /// Geometric midpoint of the rectangle.
@@ -153,44 +181,38 @@ impl Rect {
             && other.max.y.0 <= self.max.y.0
     }
 
-    /// Expand rectangle outward by `margin` on all four sides.
+    /// Expand rectangle outward by `margin` on all four sides using saturating `i64`
+    /// arithmetic. Negative margins are clamped to `0` to preserve `min <= max`.
     #[inline]
     pub const fn expand(&self, margin: Nm) -> Self {
-        Self {
-            min: Point::new(Nm(self.min.x.0 - margin.0), Nm(self.min.y.0 - margin.0)),
-            max: Point::new(Nm(self.max.x.0 + margin.0), Nm(self.max.y.0 + margin.0)),
-        }
-    }
-
-    /// Expand rectangle outward by `margin` on all four sides using saturating `i64` arithmetic.
-    #[inline]
-    pub const fn expand_saturating(self, margin: Nm) -> Self {
+        let m = if margin.0 > 0 { margin.0 } else { 0 };
         Self {
             min: Point::new(
-                Nm(self.min.x.0.saturating_sub(margin.0)),
-                Nm(self.min.y.0.saturating_sub(margin.0)),
+                Nm(self.min.x.0.saturating_sub(m)),
+                Nm(self.min.y.0.saturating_sub(m)),
             ),
             max: Point::new(
-                Nm(self.max.x.0.saturating_add(margin.0)),
-                Nm(self.max.y.0.saturating_add(margin.0)),
+                Nm(self.max.x.0.saturating_add(m)),
+                Nm(self.max.y.0.saturating_add(m)),
             ),
         }
     }
 
-    /// Shrink rectangle inward by `margin` on all four sides.
+    /// Shrink rectangle inward by `margin` on all four sides using widened `i128` intermediates.
     /// Returns `None` if the resulting rectangle would be inverted.
     #[inline]
     pub const fn inset(&self, margin: Nm) -> Option<Self> {
-        let min_x = self.min.x.0 + margin.0;
-        let min_y = self.min.y.0 + margin.0;
-        let max_x = self.max.x.0 - margin.0;
-        let max_y = self.max.y.0 - margin.0;
+        let m = margin.0 as i128;
+        let min_x = self.min.x.0 as i128 + m;
+        let min_y = self.min.y.0 as i128 + m;
+        let max_x = self.max.x.0 as i128 - m;
+        let max_y = self.max.y.0 as i128 - m;
         if min_x > max_x || min_y > max_y {
             None
         } else {
             Some(Self {
-                min: Point::new(Nm(min_x), Nm(min_y)),
-                max: Point::new(Nm(max_x), Nm(max_y)),
+                min: Point::new(Nm(clamp_i128_to_i64(min_x)), Nm(clamp_i128_to_i64(min_y))),
+                max: Point::new(Nm(clamp_i128_to_i64(max_x)), Nm(clamp_i128_to_i64(max_y))),
             })
         }
     }
@@ -231,6 +253,12 @@ impl Segment {
     #[inline]
     pub fn bbox(&self) -> Rect {
         Rect::new(self.start, self.end)
+    }
+
+    /// Returns `true` if this segment is strictly octilinear (`0°`, `45°`, or `90°`).
+    #[inline]
+    pub const fn is_octilinear(&self) -> bool {
+        is_octilinear(self.start, self.end)
     }
 }
 
@@ -403,26 +431,40 @@ impl Polygon {
     }
 
     /// If this polygon is an axis-aligned rectangle within `tol_nm`, return that `Rect`.
+    /// Returns `None` when `tol_nm < 0`.
     pub fn is_axis_aligned_rect(&self, tol_nm: i64) -> Option<Rect> {
-        if self.vertices.len() != 4 {
+        if tol_nm < 0 || self.vertices.len() != 4 {
             return None;
         }
         let bbox = self.bbox()?;
-        if bbox.width() <= Nm::ZERO || bbox.height() <= Nm::ZERO {
+        let width = bbox.max.x.0 as i128 - bbox.min.x.0 as i128;
+        let height = bbox.max.y.0 as i128 - bbox.min.y.0 as i128;
+        if width <= 0 || height <= 0 {
             return None;
         }
+        let tol = tol_nm as i128;
         // Every vertex must lie within `tol_nm` of one of the 4 corners, and all edges axis-aligned.
         for edge in self.edges() {
-            let dx = (edge.start.x.0 - edge.end.x.0).abs();
-            let dy = (edge.start.y.0 - edge.end.y.0).abs();
-            if dx > tol_nm && dy > tol_nm {
+            let dx = (edge.start.x.0 as i128 - edge.end.x.0 as i128).abs();
+            let dy = (edge.start.y.0 as i128 - edge.end.y.0 as i128).abs();
+            if dx > tol && dy > tol {
                 return None;
             }
         }
-        let expected_area = (bbox.width().0 as f64) * (bbox.height().0 as f64);
-        let actual_area = self.area_sq_nm();
-        if (actual_area - expected_area).abs()
-            <= (tol_nm as f64) * ((bbox.width().0 + bbox.height().0) as f64 + 1.0)
+        let expected_area = (width as f64) * (height as f64);
+        let p0 = self.vertices[0];
+        let cross_f64 = |a: Point, b: Point| -> f64 {
+            let ax = (a.x.0 as i128 - p0.x.0 as i128) as f64;
+            let ay = (a.y.0 as i128 - p0.y.0 as i128) as f64;
+            let bx = (b.x.0 as i128 - p0.x.0 as i128) as f64;
+            let by = (b.y.0 as i128 - p0.y.0 as i128) as f64;
+            ax * by - ay * bx
+        };
+        let actual_area = (0.5
+            * (cross_f64(self.vertices[1], self.vertices[2])
+                + cross_f64(self.vertices[2], self.vertices[3])))
+        .abs();
+        if (actual_area - expected_area).abs() <= (tol_nm as f64) * ((width + height) as f64 + 1.0)
         {
             Some(bbox)
         } else {
@@ -726,20 +768,104 @@ mod tests {
     }
 
     #[test]
-    fn rect_expand_saturating_clamps_without_overflow() {
+    fn rect_expand_clamps_without_overflow_and_preserves_invariant() {
         let r = Rect::new(Point::nm(10, 20), Point::nm(30, 40));
         assert_eq!(
-            r.expand_saturating(Nm(5)),
+            r.expand(Nm(5)),
             Rect::new(Point::nm(5, 15), Point::nm(35, 45))
         );
+        // Negative margin clamps to 0 so min <= max is always preserved.
+        assert_eq!(r.expand(Nm(-50)), r);
+        assert_eq!(r.expand(Nm(i64::MIN)), r);
 
         let edge = Rect::new(
             Point::nm(i64::MIN + 10, i64::MIN + 5),
             Point::nm(i64::MAX - 10, i64::MAX - 5),
         );
         assert_eq!(
-            edge.expand_saturating(Nm(100)),
+            edge.expand(Nm(100)),
             Rect::new(Point::nm(i64::MIN, i64::MIN), Point::nm(i64::MAX, i64::MAX))
         );
+    }
+
+    #[test]
+    fn point_and_rect_extreme_i64_boundaries_do_not_overflow() {
+        let p_min = Point::nm(i64::MIN, i64::MIN);
+        let p_max = Point::nm(i64::MAX, i64::MAX);
+        assert_eq!(p_min.manhattan_distance(p_max), Nm(i64::MAX));
+        assert_eq!(p_max.manhattan_distance(p_min), Nm(i64::MAX));
+        assert_eq!(
+            Point::nm(i64::MIN, 0).manhattan_distance(Point::nm(0, 0)),
+            Nm(i64::MAX)
+        );
+
+        let full = Rect::new(p_min, p_max);
+        assert_eq!(full.width(), Nm(i64::MAX));
+        assert_eq!(full.height(), Nm(i64::MAX));
+
+        // Rect::inset widens intermediates to i128 so large margins never overflow.
+        assert_eq!(
+            full.inset(Nm(i64::MAX)),
+            Some(Rect::new(Point::nm(-1, -1), Point::nm(0, 0)))
+        );
+        assert!(
+            Rect::new(Point::nm(0, 0), Point::nm(10, 10))
+                .inset(Nm(i64::MAX))
+                .is_none()
+        );
+        assert_eq!(
+            Rect::new(
+                Point::nm(i64::MIN + 10, i64::MIN + 10),
+                Point::nm(i64::MAX - 10, i64::MAX - 10)
+            )
+            .inset(Nm(5)),
+            Some(Rect::new(
+                Point::nm(i64::MIN + 15, i64::MIN + 15),
+                Point::nm(i64::MAX - 15, i64::MAX - 15)
+            ))
+        );
+    }
+
+    #[test]
+    fn polygon_is_axis_aligned_rect_guards_negative_tol_and_large_coords() {
+        let rect = Rect::from_mm(0.0, 0.0, 10.0, 6.0);
+        let poly = Polygon::from_rect(rect);
+        assert!(poly.is_axis_aligned_rect(-1).is_none());
+        assert!(poly.is_axis_aligned_rect(i64::MIN).is_none());
+        assert_eq!(poly.is_axis_aligned_rect(0), Some(rect));
+
+        // Large coordinates whose coordinate differences exceed i64::MAX / 2
+        // (would overflow i64 subtraction without i128 widening).
+        let half = i64::MAX / 2;
+        let big = Rect::new(
+            Point::nm(-half - 100, -half - 100),
+            Point::nm(half + 100, half + 100),
+        );
+        let big_poly = Polygon::from_rect(big);
+        assert_eq!(big_poly.is_axis_aligned_rect(0), Some(big));
+
+        let full = Rect::new(Point::nm(i64::MIN, i64::MIN), Point::nm(i64::MAX, i64::MAX));
+        let full_poly = Polygon::from_rect(full);
+        assert_eq!(full_poly.is_axis_aligned_rect(0), Some(full));
+    }
+
+    #[test]
+    fn is_octilinear_and_segment_method_handle_extremes() {
+        assert!(is_octilinear(Point::nm(0, 0), Point::nm(0, 0)));
+        assert!(is_octilinear(Point::nm(0, 0), Point::nm(100, 0)));
+        assert!(is_octilinear(Point::nm(0, 0), Point::nm(0, -100)));
+        assert!(is_octilinear(Point::nm(0, 0), Point::nm(100, -100)));
+        assert!(!is_octilinear(Point::nm(0, 0), Point::nm(100, 50)));
+
+        // Extreme i64::MIN to i64::MAX diagonal must not overflow.
+        let diag = Segment::new(Point::nm(i64::MIN, i64::MIN), Point::nm(i64::MAX, i64::MAX));
+        assert!(is_octilinear(diag.start, diag.end));
+        assert!(diag.is_octilinear());
+
+        let horiz = Segment::new(Point::nm(i64::MIN, 0), Point::nm(i64::MAX, 0));
+        assert!(horiz.is_octilinear());
+
+        let skewed = Segment::new(Point::nm(i64::MIN, 0), Point::nm(i64::MAX, 1));
+        assert!(!skewed.is_octilinear());
     }
 }

@@ -1,10 +1,12 @@
 //! Slice 3 (#184) integration tests for `ShapeRouter` (Hybrid C2 continuous octilinear A\*,
 //! Through-Via synthesis, static-triggered **Neckdown**, and determinism).
 
-use pcb_core::{Board, DesignRules, LayerId, LayerSet, Nm, Point, Polygon, Rect, Router};
+use pcb_core::{
+    Board, DesignRules, LayerId, LayerSet, Nm, Point, Polygon, Rect, Router, is_octilinear,
+};
 use pcb_drc::check_drc;
 use pcb_harness::scenarios;
-use pcb_router_shape::{ShapeRouter, is_octilinear};
+use pcb_router_shape::ShapeRouter;
 
 fn assert_clean_octilinear_route(board: &Board, label: &str) -> pcb_core::RouteOutput {
     let router = ShapeRouter::new();

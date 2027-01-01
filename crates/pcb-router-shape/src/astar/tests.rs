@@ -2524,7 +2524,7 @@ fn partial_layer_tht_walkaround_via_suppression_and_plane_trunk_retention() {
     for w in p_walk.chain.windows(2) {
         if w[0].1 == w[1].1 {
             assert!(
-                crate::check_segment_static(
+                crate::narrowphase::check_segment_static(
                     &si,
                     Segment::new(w[0].0, w[1].0),
                     Nm::from_um(200),

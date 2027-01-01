@@ -143,12 +143,14 @@ impl SparseHistoryMap {
     }
 
     /// Number of populated `0.5 mm` history cells.
+    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> usize {
         self.cells.len()
     }
 
     /// Returns `true` if no historical congestion has been recorded yet.
+    #[cfg(test)]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
@@ -413,7 +415,7 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
         let iter = self.iteration;
         // `DynTrack.bbox` and `DynVia.bbox` are already copper-inflated, so expanding `sbb`
         // by `half_w_ceil + max_clr + 2` is sound without double-counting dynamic radii.
-        let q = sbb.expand_saturating(Nm(half_w_ceil.saturating_add(max_clr).saturating_add(2)));
+        let q = sbb.expand(Nm(half_w_ceil.saturating_add(max_clr).saturating_add(2)));
 
         // 1. Live present congestion against foreign dynamic tracks on `layer_idx`.
         if self.dyn_idx.live_track_count() != 0 {
@@ -515,7 +517,7 @@ impl DynamicCostHook for PathFinderDynamicEvaluator<'_> {
         let max_clr = self.static_idx.max_board_clearance_nm();
         let pbb = Rect::new(pos, pos);
         let via_pen = scale_present_cost(VIA_CONFLICT_BASE_NM, self.iteration);
-        let q = pbb.expand_saturating(Nm(via_r_ceil.saturating_add(max_clr).saturating_add(2)));
+        let q = pbb.expand(Nm(via_r_ceil.saturating_add(max_clr).saturating_add(2)));
 
         // 1. Dynamic vias with overlapping spans: hard-block Drill Overlap & Hole-to-Hole; negotiate clearance.
         let min_hole_clr = self.static_idx.min_hole_clearance_nm() as f64;
@@ -676,7 +678,7 @@ pub fn detect_dynamic_conflicts(
         // 1a. Foreign tracks on the same layer (dedup via `tid.0 < other_id.0`).
         let q_tr = t1
             .bbox
-            .expand_saturating(Nm(max_track_hw.saturating_add(max_clr).saturating_add(1)));
+            .expand(Nm(max_track_hw.saturating_add(max_clr).saturating_add(1)));
         let mut cands = 0u64;
         let mut dcalls = 0u64;
         dyn_idx.query_tracks(t1.layer_idx, q_tr, |other_id, t2| {
@@ -689,11 +691,9 @@ pub fn detect_dynamic_conflicts(
             let actual =
                 segment_to_segment_distance_nm(t1.seg, t2.seg) - t1_hw_f - t2.width.half_f64();
             if actual < clr as f64 {
-                let overlap_bbox = rect_intersection(
-                    t1.bbox.expand_saturating(Nm(clr)),
-                    t2.bbox.expand_saturating(Nm(clr)),
-                )
-                .unwrap_or(t1.bbox);
+                let overlap_bbox =
+                    rect_intersection(t1.bbox.expand(Nm(clr)), t2.bbox.expand(Nm(clr)))
+                        .unwrap_or(t1.bbox);
                 report.conflicting_nets.insert(t1.net);
                 report.conflicting_nets.insert(t2.net);
                 report.conflicts.push(DynamicConflict {
@@ -713,7 +713,7 @@ pub fn detect_dynamic_conflicts(
         if dyn_idx.live_via_count() != 0 {
             let q_via = t1
                 .bbox
-                .expand_saturating(Nm(max_via_r.saturating_add(max_clr).saturating_add(1)));
+                .expand(Nm(max_via_r.saturating_add(max_clr).saturating_add(1)));
             let mut vcands = 0u64;
             let mut vdcalls = 0u64;
             dyn_idx.query_vias(q_via, |_, v| {
@@ -731,8 +731,8 @@ pub fn detect_dynamic_conflicts(
                     let annular = (v.diameter.0 - v.drill.0).max(0) / 2;
                     let expand_clr = clr.max(min_hole_clr_nm.saturating_sub(annular));
                     let overlap_bbox = rect_intersection(
-                        t1.bbox.expand_saturating(Nm(expand_clr)),
-                        v.bbox.expand_saturating(Nm(expand_clr)),
+                        t1.bbox.expand(Nm(expand_clr)),
+                        v.bbox.expand(Nm(expand_clr)),
                     )
                     .unwrap_or(v.bbox);
                     report.conflicting_nets.insert(t1.net);
@@ -761,7 +761,7 @@ pub fn detect_dynamic_conflicts(
         let v1_drill_r = v1.drill.half_f64();
         let q = v1
             .bbox
-            .expand_saturating(Nm(max_via_r.saturating_add(max_clr).saturating_add(1)));
+            .expand(Nm(max_via_r.saturating_add(max_clr).saturating_add(1)));
         let mut cands = 0u64;
         let mut dcalls = 0u64;
         dyn_idx.query_vias(q, |other_id, v2| {
@@ -795,8 +795,8 @@ pub fn detect_dynamic_conflicts(
                     .max(min_hole_to_hole_nm.saturating_sub(annular1 + annular2))
                     .max(1);
                 let overlap_bbox = rect_intersection(
-                    v1.bbox.expand_saturating(Nm(expand_clr)),
-                    v2.bbox.expand_saturating(Nm(expand_clr)),
+                    v1.bbox.expand(Nm(expand_clr)),
+                    v2.bbox.expand(Nm(expand_clr)),
                 )
                 .unwrap_or(v1.bbox);
                 report.conflicting_nets.insert(v1.net);
@@ -828,7 +828,7 @@ pub fn find_stagnation_neighbor_nets(
     let mut neighbors = FxHashSet::default();
     let num_layers = dyn_idx.layer_count();
     for c in conflicts {
-        let q = Rect::new(c.center, c.center).expand_saturating(Nm(radius_nm));
+        let q = Rect::new(c.center, c.center).expand(Nm(radius_nm));
         for li in 0..num_layers {
             dyn_idx.query_tracks(li as u8, q, |_, dt| {
                 if point_to_segment_distance_nm(c.center, dt.seg) - dt.width.half_f64()
@@ -2052,11 +2052,8 @@ mod tests {
             let (rep, _, _) = detect_dynamic_conflicts(&static_idx, &mut g_hit, &[t_id], &[v_id]);
             assert_eq!(rep.count(), 1);
             // annular = (600k - 400k)/2 = 100k; expand_clr = max(150k, 500k - 100k) = 400k.
-            let expected_bb = rect_intersection(
-                t_bb.expand_saturating(Nm(400_000)),
-                v_bb.expand_saturating(Nm(400_000)),
-            )
-            .unwrap();
+            let expected_bb =
+                rect_intersection(t_bb.expand(Nm(400_000)), v_bb.expand(Nm(400_000))).unwrap();
             assert_eq!(rep.conflicts[0].overlap_bbox, expected_bb);
 
             for dist in [800_000_i64, 850_000_i64] {
@@ -2128,11 +2125,8 @@ mod tests {
             let bb2 = g.via(v2).unwrap().bbox;
             let (rep, _, _) = detect_dynamic_conflicts(&static_idx, &mut g, &[], &[v1, v2]);
             assert_eq!(rep.count(), 1);
-            let expected_bb = rect_intersection(
-                bb1.expand_saturating(Nm(450_000)),
-                bb2.expand_saturating(Nm(450_000)),
-            )
-            .unwrap();
+            let expected_bb =
+                rect_intersection(bb1.expand(Nm(450_000)), bb2.expand(Nm(450_000))).unwrap();
             assert_eq!(rep.conflicts[0].overlap_bbox, expected_bb);
         }
 
@@ -2163,11 +2157,8 @@ mod tests {
             let bb2 = ga.via(v2).unwrap().bbox;
             let (rep, _, _) = detect_dynamic_conflicts(&static_idx, &mut ga, &[], &[v1, v2]);
             assert_eq!(rep.count(), 1);
-            let expected_bb = rect_intersection(
-                bb1.expand_saturating(Nm(450_000)),
-                bb2.expand_saturating(Nm(450_000)),
-            )
-            .unwrap();
+            let expected_bb =
+                rect_intersection(bb1.expand(Nm(450_000)), bb2.expand(Nm(450_000))).unwrap();
             assert_eq!(rep.conflicts[0].overlap_bbox, expected_bb);
 
             for dist in [1_150_000_i64, 1_200_000_i64] {
@@ -2214,11 +2205,8 @@ mod tests {
             let bb2b = gb.via(v2b).unwrap().bbox;
             let (rep_b, _, _) = detect_dynamic_conflicts(&static_idx, &mut gb, &[], &[v1b, v2b]);
             assert_eq!(rep_b.count(), 1);
-            let expected_bbb = rect_intersection(
-                bb1b.expand_saturating(Nm(450_000)),
-                bb2b.expand_saturating(Nm(450_000)),
-            )
-            .unwrap();
+            let expected_bbb =
+                rect_intersection(bb1b.expand(Nm(450_000)), bb2b.expand(Nm(450_000))).unwrap();
             assert_eq!(rep_b.conflicts[0].overlap_bbox, expected_bbb);
 
             // Same-net vias within hole_clr must NOT report hole_conflict (kills line 784 != -> ==).
