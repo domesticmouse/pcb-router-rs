@@ -28,6 +28,7 @@ export default ts.config(
       'vite.config.ts',
       'eslint.config.js',
       'svelte.config.js',
+      'src/**/*.test.ts',
     ],
     languageOptions: {
       globals: {

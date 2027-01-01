@@ -1,15 +1,15 @@
-//! `serde`-free binary geometry encoding and JSON metadata serialization for WebGL2.
+//! Binary geometry encoding and `serde_json` wire metadata serialization for WebGL2.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use pcb_core::{
     Board, FilledZone, LayerId, LayerRole, LayerSet, Pad, PadShape, Point, Polygon, Rect, Track,
     Via,
 };
 use pcb_trace::{EventKind, EventMeta, FrameSnapshot, format_phase};
+use serde::Serialize;
 
 use crate::triangulate::{
     nm_half_to_mm, nm_len_to_mm, nm_to_rel_mm, triangulate_filled_polygon, triangulate_polygon,
@@ -27,7 +27,8 @@ pub const SDF_TAG_CIRCLE: f32 = 1.0;
 pub const SDF_TAG_ROUNDRECT: f32 = 2.0;
 
 /// Contiguous slice of triangle indices within a shared indexed `POLY` buffer.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IndexRange {
     /// Start offset in `u32` index elements.
     pub index_offset: u32,
@@ -36,7 +37,8 @@ pub struct IndexRange {
 }
 
 /// Contiguous slice of triangle indices associated with a single copper layer.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LayerIndexRange {
     /// Copper layer identifier.
     pub layer_id: u8,
@@ -47,7 +49,8 @@ pub struct LayerIndexRange {
 }
 
 /// Contiguous slice of `32 B` (`8 × f32`) SDF instances within a shared instanced buffer.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InstanceRange {
     /// Start offset in SDF instances (multiply by [`SDF_INSTANCE_STRIDE`] for `f32` offset).
     pub offset: u32,
@@ -56,7 +59,8 @@ pub struct InstanceRange {
 }
 
 /// Contiguous slice of SDF instances belonging to a single copper layer.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LayerInstanceRange {
     /// Copper layer identifier.
     pub layer_id: u8,
@@ -67,7 +71,8 @@ pub struct LayerInstanceRange {
 }
 
 /// Contiguous slice of SDF instances belonging to a `LayerSet::Some` multi-layer pad bucket.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MultiLayerInstanceRange {
     /// Sorted, deduplicated copper layer identifiers.
     pub layer_ids: Vec<u8>,
@@ -79,7 +84,8 @@ pub struct MultiLayerInstanceRange {
 
 /// Per-[`LayerSet`] instance ranges for pad drill holes (`Pad::drill.is_some()` and `drill > 0`),
 /// mirroring copper pad buckets so `webgl2.ts` gates drill visibility identically to `pcb-ui`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PadDrillRanges {
     /// Drill holes for `LayerSet::All` (**Through-Hole Pads (THT)** / **NPTH**).
     pub all: InstanceRange,
@@ -90,7 +96,8 @@ pub struct PadDrillRanges {
 }
 
 /// Copper stackup layer metadata for the frontend sidebar and renderer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LayerMeta {
     /// Stackup layer identifier (`LayerId.0`).
     pub id: u8,
@@ -800,27 +807,6 @@ pub fn encode_dynamic_frame(
     }
 }
 
-/// Append a JSON-escaped double-quoted string literal to `out`.
-pub fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 /// Return the JSON discriminant string for an [`EventKind`].
 pub const fn event_kind_str(kind: EventKind) -> &'static str {
     match kind {
@@ -833,33 +819,95 @@ pub const fn event_kind_str(kind: EventKind) -> &'static str {
     }
 }
 
-/// Append a JSON object for [`EventMeta`] (`{ index, phase, iteration, kind, label }`) to `out`.
-pub fn push_event_meta_json(out: &mut String, meta: EventMeta, board: Option<&Board>) {
-    let phase = format_phase(meta.phase);
-    let label = meta.format_label(board);
-
-    let _ = write!(out, "{{\"index\":{},\"phase\":", meta.index);
-    push_json_str(out, phase);
-    match meta.iteration {
-        Some(it) => {
-            let _ = write!(out, ",\"iteration\":{it}");
-        }
-        None => {
-            out.push_str(",\"iteration\":null");
-        }
-    }
-    out.push_str(",\"kind\":");
-    push_json_str(out, event_kind_str(meta.kind));
-    out.push_str(",\"label\":");
-    push_json_str(out, &label);
-    out.push('}');
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EventMetaDto<'a> {
+    index: usize,
+    phase: &'static str,
+    iteration: Option<u32>,
+    kind: &'static str,
+    label: &'a str,
 }
 
-/// Serialize [`EventMeta`] as a JSON object without `serde`.
+impl<'a> EventMetaDto<'a> {
+    fn new(meta: EventMeta, label: &'a str) -> Self {
+        Self {
+            index: meta.index,
+            phase: format_phase(meta.phase),
+            iteration: meta.iteration,
+            kind: event_kind_str(meta.kind),
+            label,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressMetaDto<'a> {
+    total_events: usize,
+    active_phase: &'a str,
+    elapsed_ms: f64,
+    event_meta: EventMetaDto<'a>,
+    evicted_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunCompleteMetaDto<'a> {
+    total_events: usize,
+    elapsed_ms: f64,
+    event_meta: EventMetaDto<'a>,
+    evicted_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RectNmDto {
+    min_x: i64,
+    min_y: i64,
+    max_x: i64,
+    max_y: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StaticBoardMetaDto<'a> {
+    board_name: &'a str,
+    origin_nm: [i64; 2],
+    outline_nm: RectNmDto,
+    layers: &'a [LayerMeta],
+    substrate: IndexRange,
+    cutouts: IndexRange,
+    keepout_fills: IndexRange,
+    outline_strokes: InstanceRange,
+    cutout_strokes: InstanceRange,
+    keepout_strokes: InstanceRange,
+    smd_pads_by_layer: &'a [LayerInstanceRange],
+    tht_pads: InstanceRange,
+    multi_layer_pads: &'a [MultiLayerInstanceRange],
+    pad_drills: &'a PadDrillRanges,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DynamicFrameMetaDto<'a> {
+    frame_index: u32,
+    pour_revision: u32,
+    track_ranges: &'a [LayerInstanceRange],
+    outer_range: InstanceRange,
+    drill_range: InstanceRange,
+    pours_changed: bool,
+    pour_ranges: Option<&'a [LayerIndexRange]>,
+}
+
+fn to_wire_json<T: Serialize>(dto: &T) -> String {
+    serde_json::to_string(dto).expect("wire DTO serialization is infallible")
+}
+
+/// Serialize [`EventMeta`] as a JSON object (`{ index, phase, iteration, kind, label }`).
 pub fn encode_event_meta_json(meta: EventMeta, board: Option<&Board>) -> String {
-    let mut out = String::with_capacity(128);
-    push_event_meta_json(&mut out, meta, board);
-    out
+    let label = meta.format_label(board);
+    to_wire_json(&EventMetaDto::new(meta, &label))
 }
 
 fn sanitize_elapsed_ms(elapsed_ms: f64) -> f64 {
@@ -880,14 +928,14 @@ pub fn encode_progress_meta_json(
     board: Option<&Board>,
     evicted_count: usize,
 ) -> String {
-    let elapsed = sanitize_elapsed_ms(elapsed_ms);
-    let mut out = String::with_capacity(224);
-    let _ = write!(out, "{{\"totalEvents\":{total_events},\"activePhase\":");
-    push_json_str(&mut out, active_phase);
-    let _ = write!(out, ",\"elapsedMs\":{elapsed:.3},\"eventMeta\":");
-    push_event_meta_json(&mut out, meta, board);
-    let _ = write!(out, ",\"evictedCount\":{evicted_count}}}");
-    out
+    let label = meta.format_label(board);
+    to_wire_json(&ProgressMetaDto {
+        total_events,
+        active_phase,
+        elapsed_ms: sanitize_elapsed_ms(elapsed_ms),
+        event_meta: EventMetaDto::new(meta, &label),
+        evicted_count,
+    })
 }
 
 /// Serialize `runComplete` metadata (`{ totalEvents, elapsedMs, eventMeta, evictedCount }`).
@@ -898,172 +946,59 @@ pub fn encode_run_complete_meta_json(
     board: Option<&Board>,
     evicted_count: usize,
 ) -> String {
-    let elapsed = sanitize_elapsed_ms(elapsed_ms);
-    let mut out = String::with_capacity(224);
-    let _ = write!(
-        out,
-        "{{\"totalEvents\":{total_events},\"elapsedMs\":{elapsed:.3},\"eventMeta\":"
-    );
-    push_event_meta_json(&mut out, meta, board);
-    let _ = write!(out, ",\"evictedCount\":{evicted_count}}}");
-    out
-}
-
-fn push_index_range_json(out: &mut String, r: IndexRange) {
-    let _ = write!(
-        out,
-        "{{\"indexOffset\":{},\"indexCount\":{}}}",
-        r.index_offset, r.index_count
-    );
-}
-
-fn push_instance_range_json(out: &mut String, r: InstanceRange) {
-    let _ = write!(out, "{{\"offset\":{},\"count\":{}}}", r.offset, r.count);
-}
-
-fn push_layer_instance_ranges_json(out: &mut String, ranges: &[LayerInstanceRange]) {
-    out.push('[');
-    for (i, r) in ranges.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(
-            out,
-            "{{\"layerId\":{},\"offset\":{},\"count\":{}}}",
-            r.layer_id, r.offset, r.count
-        );
-    }
-    out.push(']');
-}
-
-fn push_multi_layer_instance_ranges_json(out: &mut String, ranges: &[MultiLayerInstanceRange]) {
-    out.push('[');
-    for (i, bucket) in ranges.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"layerIds\":[");
-        for (j, &id) in bucket.layer_ids.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{id}");
-        }
-        let _ = write!(
-            out,
-            "],\"offset\":{},\"count\":{}}}",
-            bucket.offset, bucket.count
-        );
-    }
-    out.push(']');
+    let label = meta.format_label(board);
+    to_wire_json(&RunCompleteMetaDto {
+        total_events,
+        elapsed_ms: sanitize_elapsed_ms(elapsed_ms),
+        event_meta: EventMetaDto::new(meta, &label),
+        evicted_count,
+    })
 }
 
 impl StaticBoardData {
-    /// Serialize static board metadata and buffer range descriptors as JSON without `serde`.
+    /// Serialize static board metadata and buffer range descriptors as JSON.
     pub fn meta_json(&self) -> String {
-        let mut out = String::with_capacity(512);
-        out.push_str("{\"boardName\":");
-        push_json_str(&mut out, &self.board_name);
-
-        let _ = write!(
-            out,
-            ",\"originNm\":[{},{}],\"outlineNm\":{{\"minX\":{},\"minY\":{},\"maxX\":{},\"maxY\":{}}},\"layers\":[",
-            self.origin_nm.0,
-            self.origin_nm.1,
-            self.outline_nm.min.x.0,
-            self.outline_nm.min.y.0,
-            self.outline_nm.max.x.0,
-            self.outline_nm.max.y.0,
-        );
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{{\"id\":{},\"name\":", layer.id);
-            push_json_str(&mut out, &layer.name);
-            out.push_str(",\"role\":");
-            push_json_str(&mut out, layer.role);
-            out.push_str(",\"color\":");
-            push_json_str(&mut out, layer.color);
-            out.push('}');
-        }
-
-        out.push_str("],\"substrate\":");
-        push_index_range_json(&mut out, self.substrate);
-        out.push_str(",\"cutouts\":");
-        push_index_range_json(&mut out, self.cutouts);
-        out.push_str(",\"keepoutFills\":");
-        push_index_range_json(&mut out, self.keepout_fills);
-
-        out.push_str(",\"outlineStrokes\":");
-        push_instance_range_json(&mut out, self.outline_strokes);
-        out.push_str(",\"cutoutStrokes\":");
-        push_instance_range_json(&mut out, self.cutout_strokes);
-        out.push_str(",\"keepoutStrokes\":");
-        push_instance_range_json(&mut out, self.keepout_strokes);
-
-        out.push_str(",\"smdPadsByLayer\":");
-        push_layer_instance_ranges_json(&mut out, &self.smd_pads_by_layer);
-
-        out.push_str(",\"thtPads\":");
-        push_instance_range_json(&mut out, self.tht_pads);
-
-        out.push_str(",\"multiLayerPads\":");
-        push_multi_layer_instance_ranges_json(&mut out, &self.multi_layer_pads);
-
-        out.push_str(",\"padDrills\":{\"all\":");
-        push_instance_range_json(&mut out, self.pad_drills.all);
-        out.push_str(",\"byLayer\":");
-        push_layer_instance_ranges_json(&mut out, &self.pad_drills.by_layer);
-        out.push_str(",\"multiLayer\":");
-        push_multi_layer_instance_ranges_json(&mut out, &self.pad_drills.multi_layer);
-        out.push_str("}}");
-        out
+        to_wire_json(&StaticBoardMetaDto {
+            board_name: &self.board_name,
+            origin_nm: [self.origin_nm.0, self.origin_nm.1],
+            outline_nm: RectNmDto {
+                min_x: self.outline_nm.min.x.0,
+                min_y: self.outline_nm.min.y.0,
+                max_x: self.outline_nm.max.x.0,
+                max_y: self.outline_nm.max.y.0,
+            },
+            layers: &self.layers,
+            substrate: self.substrate,
+            cutouts: self.cutouts,
+            keepout_fills: self.keepout_fills,
+            outline_strokes: self.outline_strokes,
+            cutout_strokes: self.cutout_strokes,
+            keepout_strokes: self.keepout_strokes,
+            smd_pads_by_layer: &self.smd_pads_by_layer,
+            tht_pads: self.tht_pads,
+            multi_layer_pads: &self.multi_layer_pads,
+            pad_drills: &self.pad_drills,
+        })
     }
 }
 
 impl DynamicFrameData {
-    /// Serialize dynamic frame metadata and buffer range descriptors as JSON without `serde`.
+    /// Serialize dynamic frame metadata and buffer range descriptors as JSON.
     pub fn meta_json(&self) -> String {
-        let mut out = String::with_capacity(256);
-        let _ = write!(
-            out,
-            "{{\"frameIndex\":{},\"pourRevision\":{},\"trackRanges\":",
-            self.frame_index, self.pour_revision
-        );
-        push_layer_instance_ranges_json(&mut out, &self.track_ranges);
-
-        out.push_str(",\"outerRange\":");
-        push_instance_range_json(&mut out, self.via_outer_range);
-        out.push_str(",\"drillRange\":");
-        push_instance_range_json(&mut out, self.via_drill_range);
-
-        match &self.pours {
-            PourPayload::Unchanged => {
-                out.push_str(",\"poursChanged\":false,\"pourRanges\":null");
-            }
-            PourPayload::Cleared => {
-                out.push_str(",\"poursChanged\":true,\"pourRanges\":null");
-            }
-            PourPayload::Updated { ranges, .. } => {
-                out.push_str(",\"poursChanged\":true,\"pourRanges\":[");
-                for (i, r) in ranges.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    let _ = write!(
-                        out,
-                        "{{\"layerId\":{},\"indexOffset\":{},\"indexCount\":{}}}",
-                        r.layer_id, r.index_offset, r.index_count
-                    );
-                }
-                out.push(']');
-            }
-        }
-
-        out.push('}');
-        out
+        let (pours_changed, pour_ranges) = match &self.pours {
+            PourPayload::Unchanged => (false, None),
+            PourPayload::Cleared => (true, None),
+            PourPayload::Updated { ranges, .. } => (true, Some(ranges.as_slice())),
+        };
+        to_wire_json(&DynamicFrameMetaDto {
+            frame_index: self.frame_index,
+            pour_revision: self.pour_revision,
+            track_ranges: &self.track_ranges,
+            outer_range: self.via_outer_range,
+            drill_range: self.via_drill_range,
+            pours_changed,
+            pour_ranges,
+        })
     }
 }
 
@@ -1085,15 +1020,13 @@ mod tests {
 
     #[test]
     fn json_string_escaping_handles_quotes_backslashes_and_control_chars() {
-        let mut out = String::new();
-        push_json_str(
-            &mut out,
-            "quote\"slash\\bs\u{08}ff\u{0C}nl\ncr\rtab\tnul\u{00}us\u{1F}ok",
-        );
-        assert_eq!(
-            out,
-            "\"quote\\\"slash\\\\bs\\bff\\fnl\\ncr\\rtab\\tnul\\u0000us\\u001fok\""
-        );
+        let special_name = "quote\"slash\\bs\u{08}ff\u{0C}nl\ncr\rtab\tnul\u{00}us\u{1F}ok";
+        let board = Board::builder(special_name, Rect::from_mm(0.0, 0.0, 10.0, 10.0))
+            .layers(2)
+            .build();
+        let encoded = encode_static_board(&board, (5_000_000, 5_000_000));
+        let parsed: serde_json::Value = serde_json::from_str(&encoded.meta_json()).unwrap();
+        assert_eq!(parsed["boardName"], serde_json::json!(special_name));
     }
 
     #[test]
@@ -1134,11 +1067,38 @@ mod tests {
         assert!(encoded.pad_drills.by_layer.is_empty());
         assert!(encoded.pad_drills.multi_layer.is_empty());
 
-        let json = encoded.meta_json();
-        assert!(json.contains("\"boardName\":\"empty\\\"board\\\\1\""));
-        assert!(json.contains("\"originNm\":[10000000,5000000]"));
-        assert!(json.contains("\"color\":\"#ef4444\""));
-        assert!(json.contains("\"color\":\"#3b82f6\""));
+        let parsed: serde_json::Value = serde_json::from_str(&encoded.meta_json()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "boardName": "empty\"board\\1",
+                "originNm": [10_000_000, 5_000_000],
+                "outlineNm": {
+                    "minX": 0,
+                    "minY": 0,
+                    "maxX": 20_000_000,
+                    "maxY": 10_000_000
+                },
+                "layers": [
+                    { "id": 0, "name": "F.Cu", "role": "signal", "color": "#ef4444" },
+                    { "id": 1, "name": "B.Cu", "role": "signal", "color": "#3b82f6" }
+                ],
+                "substrate": { "indexOffset": 0, "indexCount": 6 },
+                "cutouts": { "indexOffset": 6, "indexCount": 0 },
+                "keepoutFills": { "indexOffset": 6, "indexCount": 0 },
+                "outlineStrokes": { "offset": 0, "count": 4 },
+                "cutoutStrokes": { "offset": 4, "count": 0 },
+                "keepoutStrokes": { "offset": 4, "count": 0 },
+                "smdPadsByLayer": [],
+                "thtPads": { "offset": 4, "count": 0 },
+                "multiLayerPads": [],
+                "padDrills": {
+                    "all": { "offset": 4, "count": 0 },
+                    "byLayer": [],
+                    "multiLayer": []
+                }
+            })
+        );
     }
 
     #[test]
@@ -1435,10 +1395,15 @@ mod tests {
         let multi_base = encoded.pad_drills.multi_layer[0].offset as usize * SDF_INSTANCE_STRIDE;
         assert_f32_near(encoded.sdf_instances[multi_base + 2], 0.5);
 
-        let json = encoded.meta_json();
-        assert!(json.contains("\"padDrills\":{\"all\":{"));
-        assert!(json.contains("\"byLayer\":[{\"layerId\":1,"));
-        assert!(json.contains("\"multiLayer\":[{\"layerIds\":[0,3],"));
+        let parsed: serde_json::Value = serde_json::from_str(&encoded.meta_json()).unwrap();
+        assert_eq!(
+            parsed["padDrills"],
+            serde_json::json!({
+                "all": { "offset": encoded.pad_drills.all.offset, "count": 1 },
+                "byLayer": [{ "layerId": 1, "offset": encoded.pad_drills.by_layer[0].offset, "count": 1 }],
+                "multiLayer": [{ "layerIds": [0, 3], "offset": encoded.pad_drills.multi_layer[0].offset, "count": 1 }]
+            })
+        );
     }
 
     #[test]
@@ -1623,30 +1588,38 @@ mod tests {
         assert_f32_near(frame.vias_buffer[8 + 2], 0.15);
         assert_f32_near(frame.vias_buffer[8 + 6], SDF_TAG_CIRCLE);
         assert!(matches!(frame.pours, PourPayload::Updated { .. }));
-        assert!(
-            frame
-                .meta_json()
-                .contains("\"poursChanged\":true,\"pourRanges\":[{\"layerId\":1")
+        let updated_json: serde_json::Value = serde_json::from_str(&frame.meta_json()).unwrap();
+        assert_eq!(
+            updated_json,
+            serde_json::json!({
+                "frameIndex": 0,
+                "pourRevision": 1,
+                "trackRanges": [
+                    { "layerId": 0, "offset": 0, "count": 1 },
+                    { "layerId": 1, "offset": 1, "count": 1 }
+                ],
+                "outerRange": { "offset": 0, "count": 1 },
+                "drillRange": { "offset": 1, "count": 1 },
+                "poursChanged": true,
+                "pourRanges": [{ "layerId": 1, "indexOffset": 0, "indexCount": 6 }]
+            })
         );
 
         // Unchanged pours (known_pour_revision = Some(1))
         let unchanged = encode_dynamic_frame(&board, &snap, 1, origin, Some(1));
         assert_eq!(unchanged.pours, PourPayload::Unchanged);
-        assert!(
-            unchanged
-                .meta_json()
-                .contains("\"poursChanged\":false,\"pourRanges\":null")
-        );
+        let unchanged_json: serde_json::Value =
+            serde_json::from_str(&unchanged.meta_json()).unwrap();
+        assert_eq!(unchanged_json["poursChanged"], serde_json::json!(false));
+        assert_eq!(unchanged_json["pourRanges"], serde_json::Value::Null);
 
         // Cleared pours (empty pours with known_pour_revision = Some(1))
         let empty_snap = FrameSnapshot::default();
         let cleared = encode_dynamic_frame(&board, &empty_snap, 2, origin, Some(1));
         assert_eq!(cleared.pours, PourPayload::Cleared);
-        assert!(
-            cleared
-                .meta_json()
-                .contains("\"poursChanged\":true,\"pourRanges\":null")
-        );
+        let cleared_json: serde_json::Value = serde_json::from_str(&cleared.meta_json()).unwrap();
+        assert_eq!(cleared_json["poursChanged"], serde_json::json!(true));
+        assert_eq!(cleared_json["pourRanges"], serde_json::Value::Null);
     }
 
     #[test]
@@ -1665,21 +1638,50 @@ mod tests {
             unrouted_nets: None,
             kind: EventKind::NetRouted,
         };
-        let event_json = encode_event_meta_json(meta, Some(&board));
+        let expected_event = serde_json::json!({
+            "index": 4,
+            "phase": "Signal Routing",
+            "iteration": 2,
+            "kind": "NetRouted",
+            "label": "Signal Routing · Iter 2 · Routed SIG\"1\\A"
+        });
+
+        let event_json: serde_json::Value =
+            serde_json::from_str(&encode_event_meta_json(meta, Some(&board))).unwrap();
+        assert_eq!(event_json, expected_event);
+
+        let progress_json: serde_json::Value = serde_json::from_str(&encode_progress_meta_json(
+            5,
+            "Signal Routing",
+            42.5,
+            meta,
+            Some(&board),
+            1024,
+        ))
+        .unwrap();
         assert_eq!(
-            event_json,
-            "{\"index\":4,\"phase\":\"Signal Routing\",\"iteration\":2,\"kind\":\"NetRouted\",\"label\":\"Signal Routing · Iter 2 · Routed SIG\\\"1\\\\A\"}"
+            progress_json,
+            serde_json::json!({
+                "totalEvents": 5,
+                "activePhase": "Signal Routing",
+                "elapsedMs": 42.5,
+                "eventMeta": expected_event,
+                "evictedCount": 1024
+            })
         );
 
-        let progress_json =
-            encode_progress_meta_json(5, "Signal Routing", 42.5, meta, Some(&board), 1024);
-        assert!(progress_json.starts_with(
-            "{\"totalEvents\":5,\"activePhase\":\"Signal Routing\",\"elapsedMs\":42.500,\"eventMeta\":"
-        ));
-        assert!(progress_json.ends_with(",\"evictedCount\":1024}"));
-
-        let complete_json = encode_run_complete_meta_json(5, f64::NAN, meta, Some(&board), 2048);
-        assert!(complete_json.starts_with("{\"totalEvents\":5,\"elapsedMs\":0.000,\"eventMeta\":"));
-        assert!(complete_json.ends_with(",\"evictedCount\":2048}"));
+        let complete_json: serde_json::Value = serde_json::from_str(
+            &encode_run_complete_meta_json(5, f64::NAN, meta, Some(&board), 2048),
+        )
+        .unwrap();
+        assert_eq!(
+            complete_json,
+            serde_json::json!({
+                "totalEvents": 5,
+                "elapsedMs": 0.0,
+                "eventMeta": expected_event,
+                "evictedCount": 2048
+            })
+        );
     }
 }

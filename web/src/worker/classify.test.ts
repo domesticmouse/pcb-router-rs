@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ProtocolDecodeError } from '../renderer/decode.ts';
 import { classifyWorkerError } from './classify.ts';
 
 describe('classifyWorkerError', () => {
@@ -56,6 +57,20 @@ describe('classifyWorkerError', () => {
       fatal: true,
       kind: 'init',
       message: 'HTTP 404',
+    });
+  });
+
+  it('classifies ProtocolDecodeError as non-fatal internal regardless of defaultKind', () => {
+    const decodeErr = new ProtocolDecodeError('Expected string at "StaticBoardMeta.boardName"');
+    expect(classifyWorkerError(decodeErr, '', 'parse')).toEqual({
+      fatal: false,
+      kind: 'internal',
+      message: 'Expected string at "StaticBoardMeta.boardName"',
+    });
+    expect(classifyWorkerError(decodeErr, '', 'route')).toEqual({
+      fatal: false,
+      kind: 'internal',
+      message: 'Expected string at "StaticBoardMeta.boardName"',
     });
   });
 });

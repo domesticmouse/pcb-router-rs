@@ -27,9 +27,9 @@ function loadFixtureEntries(fixturesDir: string): FixtureIndexEntry[] {
   }));
 }
 
-function fixturesPlugin(): Plugin {
+export function fixturesPlugin(customFixturesDir?: string): Plugin {
   const webDir = path.dirname(fileURLToPath(import.meta.url));
-  const fixturesDir = path.resolve(webDir, '../fixtures/kicad');
+  const fixturesDir = customFixturesDir ?? path.resolve(webDir, '../fixtures/kicad');
 
   return {
     name: 'pcb-router-kicad-fixtures',
@@ -134,6 +134,8 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
-    include: ['src/**/*.test.ts'],
+    include:
+      process.env.VITEST_CONTRACT === '1' ? ['src/**/*.contract.test.ts'] : ['src/**/*.test.ts'],
+    exclude: process.env.VITEST_CONTRACT === '1' ? [] : ['src/**/*.contract.test.ts'],
   },
 });

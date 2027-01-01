@@ -1,8 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { SDF_INSTANCE_STRIDE, decodeDynamicFrameScene, decodeStaticBoardScene } from './decode.ts';
+import {
+  ProtocolDecodeError,
+  SDF_INSTANCE_STRIDE,
+  decodeDynamicFrameMeta,
+  decodeDynamicFrameScene,
+  decodeEventMeta,
+  decodeProgressMeta,
+  decodeRunCompleteMeta,
+  decodeStaticBoardMeta,
+  decodeStaticBoardScene,
+} from './decode.ts';
 
-function validStaticMetaJson(): string {
-  return JSON.stringify({
+function validStaticMetaObject(): Record<string, unknown> {
+  return {
     boardName: 'kick_drum',
     originNm: [10_000_000, 20_000_000],
     outlineNm: { minX: 0, minY: 0, maxX: 20_000_000, maxY: 40_000_000 },
@@ -24,8 +34,112 @@ function validStaticMetaJson(): string {
       byLayer: [{ layerId: 0, offset: 10, count: 1 }],
       multiLayer: [{ layerIds: [0, 1], offset: 11, count: 1 }],
     },
-  });
+  };
 }
+
+function validStaticMetaJson(): string {
+  return JSON.stringify(validStaticMetaObject());
+}
+
+function validEventMetaObject(): Record<string, unknown> {
+  return {
+    index: 4,
+    phase: 'Signal Routing',
+    iteration: 2,
+    kind: 'NetRouted',
+    label: 'Signal Routing · Iter 2 · Routed GND',
+  };
+}
+
+describe('decodeEventMeta', () => {
+  it('decodes valid EventMeta with numeric and null iteration', () => {
+    expect(decodeEventMeta(JSON.stringify(validEventMetaObject()))).toEqual(validEventMetaObject());
+
+    const nullIter = { ...validEventMetaObject(), iteration: null };
+    expect(decodeEventMeta(JSON.stringify(nullIter))).toEqual(nullIter);
+  });
+
+  it('rejects malformed JSON and invalid field types with ProtocolDecodeError', () => {
+    expect(() => decodeEventMeta('{bad json')).toThrow(ProtocolDecodeError);
+    expect(() => decodeEventMeta('[]')).toThrow(ProtocolDecodeError);
+    expect(() => decodeEventMeta(JSON.stringify({ ...validEventMetaObject(), index: -1 }))).toThrow(
+      ProtocolDecodeError,
+    );
+    expect(() =>
+      decodeEventMeta(JSON.stringify({ ...validEventMetaObject(), iteration: '2' })),
+    ).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeEventMeta(JSON.stringify({ ...validEventMetaObject(), label: 123 })),
+    ).toThrow(ProtocolDecodeError);
+  });
+});
+
+describe('decodeProgressMeta', () => {
+  it('decodes valid ProgressMeta', () => {
+    const raw = {
+      totalEvents: 10,
+      activePhase: 'Signal Routing',
+      elapsedMs: 42.5,
+      eventMeta: validEventMetaObject(),
+      evictedCount: 0,
+    };
+    expect(decodeProgressMeta(JSON.stringify(raw))).toEqual(raw);
+  });
+
+  it('rejects missing or invalid fields with ProtocolDecodeError', () => {
+    const base = {
+      totalEvents: 10,
+      activePhase: 'Signal Routing',
+      elapsedMs: 42.5,
+      eventMeta: validEventMetaObject(),
+      evictedCount: 0,
+    };
+    expect(() => decodeProgressMeta('null')).toThrow(ProtocolDecodeError);
+    expect(() => decodeProgressMeta(JSON.stringify({ ...base, elapsedMs: -1 }))).toThrow(
+      ProtocolDecodeError,
+    );
+    expect(() => decodeProgressMeta(JSON.stringify({ ...base, activePhase: 5 }))).toThrow(
+      ProtocolDecodeError,
+    );
+    expect(() => decodeProgressMeta(JSON.stringify({ ...base, evictedCount: '0' }))).toThrow(
+      ProtocolDecodeError,
+    );
+    expect(() => decodeProgressMeta(JSON.stringify({ ...base, eventMeta: {} }))).toThrow(
+      ProtocolDecodeError,
+    );
+  });
+});
+
+describe('decodeRunCompleteMeta', () => {
+  it('decodes valid RunCompleteMeta', () => {
+    const raw = {
+      totalEvents: 25,
+      elapsedMs: 123.45,
+      eventMeta: validEventMetaObject(),
+      evictedCount: 3,
+    };
+    expect(decodeRunCompleteMeta(JSON.stringify(raw))).toEqual(raw);
+  });
+
+  it('rejects missing or invalid fields with ProtocolDecodeError', () => {
+    const base = {
+      totalEvents: 25,
+      elapsedMs: 123.45,
+      eventMeta: validEventMetaObject(),
+      evictedCount: 3,
+    };
+    expect(() => decodeRunCompleteMeta('"string"')).toThrow(ProtocolDecodeError);
+    expect(() => decodeRunCompleteMeta(JSON.stringify({ ...base, totalEvents: 1.5 }))).toThrow(
+      ProtocolDecodeError,
+    );
+    expect(() => decodeRunCompleteMeta(JSON.stringify({ ...base, elapsedMs: null }))).toThrow(
+      ProtocolDecodeError,
+    );
+    expect(() =>
+      decodeRunCompleteMeta(JSON.stringify({ ...base, eventMeta: { index: 'bad' } })),
+    ).toThrow(ProtocolDecodeError);
+  });
+});
 
 describe('decodeStaticBoardScene', () => {
   it('decodes valid static board metadata and typed-array buffers', () => {
@@ -56,14 +170,61 @@ describe('decodeStaticBoardScene', () => {
     expect(scene.sdfInstances).toBe(sdfInstances);
   });
 
-  it('rejects out-of-bounds POLY index ranges', () => {
+  it('rejects malformed StaticBoardMeta JSON fields with ProtocolDecodeError', () => {
+    expect(() => decodeStaticBoardMeta('not-json')).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeStaticBoardMeta(JSON.stringify({ ...validStaticMetaObject(), boardName: 42 })),
+    ).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeStaticBoardMeta(JSON.stringify({ ...validStaticMetaObject(), originNm: [1] })),
+    ).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeStaticBoardMeta(
+        JSON.stringify({ ...validStaticMetaObject(), outlineNm: { minX: '0' } }),
+      ),
+    ).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeStaticBoardMeta(
+        JSON.stringify({ ...validStaticMetaObject(), layers: [{ id: 0, name: 'F.Cu' }] }),
+      ),
+    ).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeStaticBoardMeta(
+        JSON.stringify({
+          ...validStaticMetaObject(),
+          multiLayerPads: [{ layerIds: ['0'], offset: 0, count: 0 }],
+        }),
+      ),
+    ).toThrow(ProtocolDecodeError);
+  });
+
+  it('rejects out-of-bounds POLY index ranges with ProtocolDecodeError', () => {
     const polyVertices = new Float32Array(8);
     const polyIndices = new Uint32Array(5); // shorter than substrate.indexCount (6)
     const sdfInstances = new Float32Array(12 * SDF_INSTANCE_STRIDE);
 
     expect(() =>
       decodeStaticBoardScene(validStaticMetaJson(), polyVertices, polyIndices, sdfInstances),
+    ).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeStaticBoardScene(validStaticMetaJson(), polyVertices, polyIndices, sdfInstances),
     ).toThrow(/substrate/i);
+  });
+
+  it('rejects misaligned buffers with ProtocolDecodeError', () => {
+    const polyIndices = new Uint32Array(9);
+    const sdfInstances = new Float32Array(12 * SDF_INSTANCE_STRIDE);
+    expect(() =>
+      decodeStaticBoardScene(validStaticMetaJson(), new Float32Array(3), polyIndices, sdfInstances),
+    ).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeStaticBoardScene(
+        validStaticMetaJson(),
+        new Float32Array(12),
+        polyIndices,
+        new Float32Array(7),
+      ),
+    ).toThrow(ProtocolDecodeError);
   });
 
   it('rejects out-of-bounds SDF instance ranges across padDrills buckets', () => {
@@ -150,7 +311,37 @@ describe('decodeDynamicFrameScene', () => {
     expect(cleared.pours).toBeNull();
   });
 
-  it('rejects out-of-bounds track or pour ranges', () => {
+  it('rejects malformed DynamicFrameMeta payloads with ProtocolDecodeError', () => {
+    expect(() => decodeDynamicFrameMeta('{')).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeDynamicFrameMeta(
+        JSON.stringify({
+          frameIndex: 0,
+          pourRevision: 0,
+          trackRanges: [],
+          outerRange: { offset: 0, count: 0 },
+          drillRange: { offset: 0, count: 0 },
+          poursChanged: false,
+          pourRanges: [],
+        }),
+      ),
+    ).toThrow(ProtocolDecodeError);
+    expect(() =>
+      decodeDynamicFrameMeta(
+        JSON.stringify({
+          frameIndex: '0',
+          pourRevision: 0,
+          trackRanges: [],
+          outerRange: { offset: 0, count: 0 },
+          drillRange: { offset: 0, count: 0 },
+          poursChanged: false,
+          pourRanges: null,
+        }),
+      ),
+    ).toThrow(ProtocolDecodeError);
+  });
+
+  it('rejects out-of-bounds track or pour ranges with ProtocolDecodeError', () => {
     const tracks = new Float32Array(1 * SDF_INSTANCE_STRIDE);
     const vias = new Float32Array(0);
     const badTrackMeta = JSON.stringify({
@@ -162,6 +353,9 @@ describe('decodeDynamicFrameScene', () => {
       poursChanged: false,
       pourRanges: null,
     });
+    expect(() => decodeDynamicFrameScene(badTrackMeta, tracks, vias, undefined, undefined)).toThrow(
+      ProtocolDecodeError,
+    );
     expect(() => decodeDynamicFrameScene(badTrackMeta, tracks, vias, undefined, undefined)).toThrow(
       /trackRanges/i,
     );

@@ -5,8 +5,9 @@ Checks:
 1. `[lints.clippy]` in excluded crates matches `[workspace.lints.clippy]` in root `Cargo.toml`.
 2. `[profile.test]` matches across root `Cargo.toml` and all excluded crates (`opt-level = 2`).
 3. `[profile.release]` matches across all excluded crates (`opt-level = 3`, `lto = "thin"`).
-4. Shared dependency version requirements (`earcutr`, `clap`, `thiserror`, `tempfile`) match
-   wherever they appear across root `[workspace.dependencies]` and excluded crates.
+4. Shared dependency version requirements (`earcutr`, `clap`, `thiserror`, `tempfile`, `serde`,
+   `serde_json`) match wherever they appear across root `[workspace.dependencies]` and excluded
+   crates.
 5. Base `[licenses].allow` SPDX allowlist matches across all excluded crates' `deny.toml`.
 """
 
@@ -18,7 +19,7 @@ import tomllib
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXCLUDED_CRATES = ("crates/pcb-ui", "crates/pcb-tui", "crates/pcb-wasm")
-SHARED_DEPS = ("earcutr", "clap", "thiserror", "tempfile")
+SHARED_DEPS = ("earcutr", "clap", "thiserror", "tempfile", "serde", "serde_json")
 
 
 def load_toml(rel_path: str) -> dict:

@@ -121,6 +121,9 @@ jobs:
       - name: Build WASM and web bundle
         uses: ./.github/actions/build-web
 
+      - name: Run live-WASM protocol contract tests
+        run: pnpm --dir web run test:contract
+
       - name: Run svelte-check and TypeScript typecheck
         run: pnpm --dir web run check
 
