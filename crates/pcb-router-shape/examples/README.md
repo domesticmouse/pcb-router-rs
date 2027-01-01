@@ -17,8 +17,8 @@ Runnable example binaries for profiling `pcb-router-shape` against KiCad PCB fix
 - [`shape_profile.rs:main`](./shape_profile.rs) accepts at most one positional `fixture_name` argument; any additional unexpected argument, missing `--threads` value, or non-`usize` `--threads` value (via [`shape_profile.rs:parse_threads_arg`](./shape_profile.rs)) exits with code `2`.
 - [`shape_profile.rs:main`](./shape_profile.rs) resolves fixtures strictly at `env!("CARGO_MANIFEST_DIR")/../../fixtures/kicad/<fixture>.kicad_pcb` and requires `path.is_file()`, exiting with code `1` otherwise.
 - [`shape_profile.rs:main`](./shape_profile.rs) always configures `ShapeRouter` with `ShapeConfig { emit_debug_overlay: false, ..ShapeConfig::default() }` and runs routing inside `pcb_harness::with_thread_pool`.
-- [`shape_profile.rs:main`](./shape_profile.rs) constructs `StaticIndex::build` and `EscapeRails::build` for isolated timing and `heap_bytes()` measurement and explicitly drops both before routing begins.
-- [`shape_profile.rs:main`](./shape_profile.rs) treats failures in `load_kicad_pcb_file`, `StaticIndex::build`, `PourPipeline::route`, and `ShapeRouter::route` as fatal and exits with code `1`.
+- [`shape_profile.rs:main`](./shape_profile.rs) delegates isolated `StaticIndex` and `EscapeRails` timing and `heap_bytes()` measurement to `pcb_router_shape::bench_support::probe_setup` (which drops both before returning).
+- [`shape_profile.rs:main`](./shape_profile.rs) treats failures in `load_kicad_pcb_file`, `probe_setup`, `PourPipeline::route`, and `ShapeRouter::route` as fatal and exits with code `1`.
 
 ## Side Effects
 

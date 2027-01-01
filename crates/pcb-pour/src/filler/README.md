@@ -4,7 +4,7 @@
 Sibling submodules backing [`filler.rs`](../filler.rs) for **Thermal Relief** spoke resolution, pre-union isolated thermal island detection, and the zone-filler unit test suite.
 
 ## Interface
-- [`thermals.rs:resolve_thermal_spokes`](./thermals.rs) (`pub(super)`): Pre-clips `legal_region` and `main_pour` against the union of thermal spoke windows, opens clipped spokes for `min_thickness - 4 nm`, validates pad-core and outer-pour tip bridging, detects `StarvedThermalPad` and `IsolatedThermalIsland` diagnostics, and unions surviving spokes into `main_pour`.
+- [`thermals.rs:resolve_thermal_spokes`](./thermals.rs), [`thermals.rs:collect_isolated_thermal_islands`](./thermals.rs), [`thermals.rs:pad_spoke_tip_radii`](./thermals.rs) (`pub(super)`): Pre-clips `legal_region` and `main_pour` against the union of thermal spoke windows, opens clipped spokes for `min_thickness - 4 nm`, validates pad-core and outer-pour tip bridging (using `pad_spoke_tip_radii`), detects `StarvedThermalPad` and `IsolatedThermalIsland` diagnostics (`collect_isolated_thermal_islands`), and unions surviving spokes into `main_pour`.
 - [`thermals.rs:ThermalGroupGeometry`](./thermals.rs), [`thermals.rs:ThermalSpokeOutcome`](./thermals.rs) (`pub(super)`): Parameter and return structs for thermal spoke resolution.
 - [`tests.rs`](./tests.rs) (`#[cfg(test)]`): Comprehensive unit tests covering zone validation, priority merging, obstacle clearance subtraction, thermal reliefs, isolated thermal islands, and `PourContext`/`PourState` incremental refilling.
 
