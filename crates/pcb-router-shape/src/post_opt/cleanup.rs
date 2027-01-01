@@ -14,9 +14,10 @@ use super::{
     OptEdge, OptVia, PostOptContext, PostOptStats, are_collinear_same_direction, build_adjacency,
     compute_net_anchors, other_endpoint, remove_zero_and_duplicate_edges,
 };
-use crate::inflation::{is_octilinear, octilinear_doglegs};
+use crate::inflation::octilinear_doglegs;
 use crate::pour_penalties::PourCrossScratch;
 use crate::spatial::{CoarseBinGrid, DynamicSpatialIndex};
+use pcb_core::is_octilinear;
 
 /// Stage 1: Always-on local geometry cleanup.
 pub(super) fn run_local_cleanup(

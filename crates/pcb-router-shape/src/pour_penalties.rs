@@ -259,6 +259,7 @@ impl<'a> PourPenalties<'a> {
     }
 
     /// Returns `true` if pour-crossing penalties are active for at least one layer.
+    #[cfg(test)]
     #[inline]
     pub fn is_pour_cross_active(&self) -> bool {
         !self.cross_layers.is_empty()
@@ -266,6 +267,7 @@ impl<'a> PourPenalties<'a> {
 
     /// Returns `true` if **Anti-Pad** web-preservation penalties are active for at least one
     /// `LayerRole::Power` layer.
+    #[cfg(test)]
     #[inline]
     pub fn is_antipad_active(&self) -> bool {
         !self.power_planes.is_empty()
@@ -275,6 +277,7 @@ impl<'a> PourPenalties<'a> {
     /// on `layer_idx` belonging to `active_net`.
     ///
     /// For allocation-free hot loops, prefer [`Self::pour_cross_penalty_nm_with_scratch`].
+    #[cfg(test)]
     pub fn pour_cross_penalty_nm(&self, seg: Segment, layer_idx: u8, active_net: NetId) -> u64 {
         let mut scratch = PourCrossScratch::new();
         self.pour_cross_penalty_nm_with_scratch(seg, layer_idx, active_net, &mut scratch)
@@ -391,7 +394,7 @@ impl<'a> PourPenalties<'a> {
 
             // 1. Static drilled pads (THT / NPTH) punching an Anti-Pad in `zone`.
             if !static_idx.drill_tree().is_empty() {
-                let q = pbb.expand_saturating(Nm(
+                let q = pbb.expand(Nm(
                     base_expand.saturating_add(self.max_drilled_pad_radius_nm)
                 ));
                 let _ = static_idx.drill_tree().query_while(q, |pi_u32| {
@@ -445,9 +448,7 @@ impl<'a> PourPenalties<'a> {
 
             // 2. Static locked / fixed vias spanning `plane.layer_idx`.
             if !static_idx.locked_via_tree().is_empty() {
-                let q = pbb.expand_saturating(Nm(
-                    base_expand.saturating_add(self.max_locked_via_radius_nm)
-                ));
+                let q = pbb.expand(Nm(base_expand.saturating_add(self.max_locked_via_radius_nm)));
                 let _ = static_idx.locked_via_tree().query_while(q, |vi_u32| {
                     let lv = &static_idx.locked_vias()[vi_u32 as usize];
                     if lv.via.net == zone.net || plane.layer_idx < lv.lo || plane.layer_idx > lv.hi
@@ -477,8 +478,7 @@ impl<'a> PourPenalties<'a> {
 
             // 3. Dynamic vias spanning `plane.layer_idx`.
             if dyn_idx.live_via_count() != 0 {
-                let q = pbb
-                    .expand_saturating(Nm(base_expand.saturating_add(dyn_idx.max_via_radius_nm())));
+                let q = pbb.expand(Nm(base_expand.saturating_add(dyn_idx.max_via_radius_nm())));
                 dyn_idx.query_vias(q, |vid, dv| {
                     if total_neighbors >= 2
                         || exclude_vias.contains(&vid)
@@ -591,6 +591,7 @@ fn union_interval(intervals: &mut Vec<(f64, f64)>, mut a: f64, mut b: f64) {
 ///
 /// Returns sorted, merged `[t0, t1]` intervals where `seg` lies inside or on the boundary of `poly`.
 /// For allocation-free hot loops, prefer [`clip_segment_to_polygon_into`].
+#[cfg(test)]
 pub fn clip_segment_to_polygon(seg: Segment, poly: &IndexedPolygon<'_>) -> Vec<(f64, f64)> {
     let mut ts = Vec::new();
     let mut out = Vec::new();

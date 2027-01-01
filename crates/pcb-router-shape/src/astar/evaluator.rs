@@ -77,7 +77,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         let half_w_ceil = width.half_ceil().0.max(0);
         let max_clr = self.static_idx.max_board_clearance_nm();
         let sbb = seg.bbox();
-        let q = sbb.expand_saturating(Nm(half_w_ceil.saturating_add(max_clr).saturating_add(2)));
+        let q = sbb.expand(Nm(half_w_ceil.saturating_add(max_clr).saturating_add(2)));
 
         // 1. Dynamic tracks on layer_idx.
         if self.dyn_idx.live_track_count() != 0 {
@@ -176,7 +176,7 @@ impl<D: DynamicSpatialIndex> DynamicCostHook for StrictDynamicEvaluator<'_, D> {
         let via_drill_r = drill.half_f64();
         let max_clr = self.static_idx.max_board_clearance_nm();
         let pbb = Rect::new(pos, pos);
-        let q = pbb.expand_saturating(Nm(via_r_ceil.saturating_add(max_clr).saturating_add(2)));
+        let q = pbb.expand(Nm(via_r_ceil.saturating_add(max_clr).saturating_add(2)));
 
         // 1. Dynamic vias with overlapping Via Spans (drill overlap / hole-to-hole for ANY net + foreign clearance / hole clearance).
         let min_hole_clr = self.static_idx.min_hole_clearance_nm() as f64;

@@ -17,9 +17,9 @@ use super::{
     TRACE_SPREAD_MIN_MOVE_NM, build_adjacency, compute_net_anchors, other_endpoint,
     remove_zero_and_duplicate_edges,
 };
-use crate::inflation::is_octilinear;
 use crate::pour_penalties::{PourCrossScratch, PourPenalties};
 use crate::spatial::{CoarseBinGrid, DynamicSpatialIndex};
+use pcb_core::is_octilinear;
 
 /// Number of binary search steps per side during trace spreading (`7–8` steps per #178).
 const TRACE_SPREAD_BSEARCH_STEPS: usize = 8;

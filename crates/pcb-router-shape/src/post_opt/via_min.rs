@@ -9,15 +9,17 @@ use std::ops::ControlFlow;
 
 use pcb_core::distance::{point_to_pad_distance_nm, point_to_segment_distance_nm};
 use pcb_core::spatial::IndexedFilledPolygon;
-use pcb_core::{CONTACT_EPS_NM, NetId, Nm, Point, Rect, Segment, Track};
+use pcb_core::{CONTACT_EPS_NM, NetId, Nm, Point, Rect, RouteError, Segment, Track, is_octilinear};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     OptEdge, OptVia, PostOptConfig, PostOptContext, PostOptStats, StrictPourDynamicEvaluator,
     VIA_PROMOTION_ASTAR_MAX_POPS, build_adjacency, compute_net_anchors, other_endpoint,
 };
-use crate::astar::{AstarEndpoint, AstarParams, AstarQuery, run_hybrid_c2_astar};
-use crate::inflation::{is_octilinear, octilinear_doglegs};
+use crate::astar::{
+    AstarEndpoint, AstarParams, AstarQuery, run_hybrid_c2_astar_with_trunks_observed,
+};
+use crate::inflation::octilinear_doglegs;
 use crate::narrowphase::has_same_net_tht_pad_covering_layers;
 use crate::pour_penalties::{PourCrossScratch, PourPenalties};
 use crate::spatial::{CoarseBinGrid, DynViaId, DynamicSpatialIndex, StaticIndex};
@@ -49,8 +51,7 @@ pub(super) fn via_touched_layers(
     let via_r = v.via.diameter.half_f64();
     let via_r_ceil = v.via.diameter.half_ceil().0.max(0);
     let eps_ceil = CONTACT_EPS_NM.ceil() as i64;
-    let q = Rect::new(pos, pos)
-        .expand_saturating(Nm(via_r_ceil.saturating_add(eps_ceil).saturating_add(1)));
+    let q = Rect::new(pos, pos).expand(Nm(via_r_ceil.saturating_add(eps_ceil).saturating_add(1)));
     let mut layers: Vec<u8> = Vec::new();
 
     for li in v.lo_layer..=v.hi_layer {
@@ -225,7 +226,8 @@ pub(super) fn run_via_minimization(
     edges: &mut Vec<OptEdge>,
     vias: &mut Vec<OptVia>,
     stats: &mut PostOptStats,
-) -> bool {
+) -> Result<bool, RouteError> {
+    ctx.check_cancelled()?;
     let mut any_changed = false;
 
     // 2a. Remove duplicate coaxial vias.
@@ -273,14 +275,16 @@ pub(super) fn run_via_minimization(
     // 2c. Local via-pair promotion.
     let max_promotions = vias.len();
     for _ in 0..max_promotions {
-        let promoted = try_promote_one_via_pair(ctx, net, target_width, trunks, edges, vias, stats);
+        ctx.check_cancelled()?;
+        let promoted =
+            try_promote_one_via_pair(ctx, net, target_width, trunks, edges, vias, stats)?;
         if !promoted {
             break;
         }
         any_changed = true;
     }
 
-    any_changed
+    Ok(any_changed)
 }
 
 /// Attempt to promote a single via-pair bridge `(v_a, v_b)` on `L_b` onto shared outer layer
@@ -293,7 +297,7 @@ pub(super) fn try_promote_one_via_pair(
     edges: &mut Vec<OptEdge>,
     vias: &mut Vec<OptVia>,
     stats: &mut PostOptStats,
-) -> bool {
+) -> Result<bool, RouteError> {
     let adj = build_adjacency(edges);
     let anchors = compute_net_anchors(ctx.static_idx, net, target_width, trunks, edges, vias);
 
@@ -315,6 +319,7 @@ pub(super) fn try_promote_one_via_pair(
     let board = ctx.static_idx.board();
 
     for &(vi_a, p_a, l0, l1) in &via_meta {
+        ctx.check_cancelled()?;
         for (layer_b, layer_a) in [(l0, l1), (l1, l0)] {
             if !ctx.cfg.routable_layers.contains(&layer_a) {
                 continue;
@@ -399,7 +404,7 @@ pub(super) fn try_promote_one_via_pair(
                         .saturating_add(old_bridge_cost);
 
                     if let Some((new_pts, new_cost)) =
-                        find_promoted_bridge_on_layer(ctx, net, target_width, p_a, p_b, layer_a)
+                        find_promoted_bridge_on_layer(ctx, net, target_width, p_a, p_b, layer_a)?
                         && new_cost < old_cost
                     {
                         // Accept promotion! Remove old `layer_b` bridge tracks and both vias.
@@ -438,7 +443,7 @@ pub(super) fn try_promote_one_via_pair(
                         edges.retain(|e| e.tid.is_some());
                         vias.retain(|v| v.vid.is_some());
                         stats.via_pairs_promoted += 1;
-                        return true;
+                        return Ok(true);
                     }
                     break;
                 }
@@ -469,7 +474,7 @@ pub(super) fn try_promote_one_via_pair(
         }
     }
 
-    false
+    Ok(false)
 }
 
 /// Try to route a 0-via bridge from `p_a` to `p_b` strictly on `layer_a`:
@@ -482,11 +487,12 @@ pub(super) fn find_promoted_bridge_on_layer(
     p_a: Point,
     p_b: Point,
     layer_a: u8,
-) -> Option<(Vec<Point>, u64)> {
+) -> Result<Option<(Vec<Point>, u64)>, RouteError> {
+    ctx.check_cancelled()?;
     // 1. Direct 1- or 2-segment octilinear shortcut.
     let mut direct_cands: Vec<Vec<Point>> = Vec::with_capacity(2);
     if p_a == p_b {
-        return Some((vec![p_a], 0));
+        return Ok(Some((vec![p_a], 0)));
     }
     if is_octilinear(p_a, p_b) {
         direct_cands.push(vec![p_a, p_b]);
@@ -509,8 +515,10 @@ pub(super) fn find_promoted_bridge_on_layer(
         }
     }
     if best_direct.is_some() {
-        return best_direct;
+        return Ok(best_direct);
     }
+
+    ctx.check_cancelled()?;
 
     // 2. Bounded 500-pop single-layer A* fallback.
     let params = AstarParams {
@@ -548,17 +556,26 @@ pub(super) fn find_promoted_bridge_on_layer(
         targets: &targets,
         params: &params,
     };
-    let res = run_hybrid_c2_astar(&query, ctx.scratch, &mut evaluator, ctx.counters);
+    let res = run_hybrid_c2_astar_with_trunks_observed(
+        &query,
+        &[],
+        ctx.scratch,
+        &mut evaluator,
+        ctx.counters,
+        ctx.observer,
+    );
     *ctx.dyn_candidates += evaluator.strict.dyn_candidates;
     *ctx.dyn_dist_calls += evaluator.strict.dist_calls;
+    ctx.check_cancelled()?;
 
-    if let Ok(path) = res
-        && path.vias.is_empty()
-        && path.chain.iter().all(|&(_, l)| l == layer_a)
-    {
+    if let Ok(path) = res {
+        debug_assert!(
+            path.vias.is_empty() && path.chain.iter().all(|&(_, l)| l == layer_a),
+            "single-layer A* query must stay on layer {layer_a} with zero vias"
+        );
         let pts: Vec<Point> = path.chain.into_iter().map(|(p, _)| p).collect();
         let cost = evaluate_chain_cost_nm(ctx.cfg, ctx.pour_penalties, &pts, layer_a, net);
-        return Some((pts, cost));
+        return Ok(Some((pts, cost)));
     }
-    None
+    Ok(None)
 }

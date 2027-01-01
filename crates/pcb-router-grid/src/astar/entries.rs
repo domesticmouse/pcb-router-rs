@@ -498,7 +498,7 @@ impl<'a> GridEngine<'a> {
         let active_half_t = active_w.half_f64();
         let min_hole_clr = self.board.rules.effective_min_hole_clearance().0.max(0) as f64;
         let lid = self.board.layers[l as usize].id;
-        let pad_q = seg.bbox().expand_saturating(Nm(active_w
+        let pad_q = seg.bbox().expand(Nm(active_w
             .half_ceil()
             .0
             .saturating_add(active_clr.max(self.max_clr).0)
@@ -567,7 +567,7 @@ impl<'a> GridEngine<'a> {
         let active_half_t = active_w.half_f64();
         let ko_q = seg
             .bbox()
-            .expand_saturating(Nm(active_w.half_ceil().0.saturating_add(4)));
+            .expand(Nm(active_w.half_ceil().0.saturating_add(4)));
         if self.track_keepout_trees[l as usize]
             .query_while(ko_q, |ki| {
                 let ko = &self.board.keepouts[ki as usize];

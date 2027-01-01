@@ -8,12 +8,12 @@
 
 use std::path::PathBuf;
 
-use pcb_core::{Board, Router, RoutingSolution};
+use pcb_core::{Board, Router, RoutingSolution, is_octilinear};
 use pcb_drc::check_drc;
 use pcb_harness::{default_fixtures_dir, load_kicad_fixtures_filtered, scenarios};
 use pcb_io::{KicadLoadOptions, load_kicad_pcb_file};
 use pcb_pour::PourPipeline;
-use pcb_router_shape::{ShapeConfig, ShapeRouter, is_octilinear};
+use pcb_router_shape::{ShapeConfig, ShapeRouter};
 
 fn total_wirelength_mm(sol: &RoutingSolution) -> f64 {
     sol.tracks.iter().map(|t| t.length_nm() / 1_000_000.0).sum()

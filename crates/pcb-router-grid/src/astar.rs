@@ -10,13 +10,20 @@ use pcb_core::observe::{check_cancelled, emit_event, wants_events};
 use pcb_core::time::ElapsedTimer;
 use pcb_core::{
     DebugOverlay, NetId, Nm, Pad, Point, RouteError, RouteEvent, RouteObserver, RoutePhase,
-    RoutingSolution, Track, Via, build_net_components, resolve_layer_index,
+    RoutingSolution, Track, Via, build_net_components, ordered_routable_nets, resolve_layer_index,
     resolve_via_span_indices,
 };
 
-use crate::grid::{
-    GridEngine, GridGeom, NeckedStubCheck, NetRoute, StubSegment, net_bbox_perimeter,
-};
+use crate::grid::{GridEngine, GridGeom, NeckedStubCheck, NetRoute, StubSegment};
+
+/// Base present-congestion penalty on PathFinder iteration 1.
+const PRESENT_PENALTY_BASE: u32 = 400;
+/// Linear present-congestion penalty step added per PathFinder iteration after iteration 1.
+const PRESENT_PENALTY_STEP: u32 = 350;
+/// Base history-congestion increment added per PathFinder iteration.
+const HISTORY_INC_BASE: u32 = 250;
+/// Linear history-congestion increment step multiplied by the 1-based iteration number.
+const HISTORY_INC_STEP: u32 = 100;
 
 // 8 planar octilinear directions: E, NE, N, NW, W, SW, S, SE
 const DIRS: [(i32, i32); 8] = [
@@ -96,7 +103,7 @@ impl LayerBbox {
 
 #[inline]
 fn history_increment(iter: u32) -> u32 {
-    250u32.saturating_add(iter.saturating_mul(100))
+    HISTORY_INC_BASE.saturating_add(iter.saturating_mul(HISTORY_INC_STEP))
 }
 
 pub(crate) struct GridRunOutcome {
@@ -313,20 +320,12 @@ impl<'a> GridEngine<'a> {
             )?;
         }
 
-        // Order nets by ascending bounding-box span (shorter nets first, longer nets adapt),
-        // skipping any net listed in `RouteSeed::skip_nets`.
-        let mut net_order: Vec<NetId> = self
-            .board
-            .nets
-            .iter()
-            .filter(|n| {
-                self.skip_nets.binary_search(&n.id).is_err()
-                    && self.pad_obstacles.pad_indices(n.id).len() >= 2
-            })
-            .map(|n| n.id)
+        // Order nets by ascending bounding-box half-perimeter (shorter nets first, longer nets
+        // adapt), skipping any net listed in `RouteSeed::skip_nets`.
+        let net_order: Vec<NetId> = ordered_routable_nets(self.board)
+            .into_iter()
+            .filter(|id| self.skip_nets.binary_search(id).is_err())
             .collect();
-        net_order
-            .sort_by_key(|&id| net_bbox_perimeter(self.board, self.pad_obstacles.pad_indices(id)));
 
         let mut routes: Vec<Option<NetRoute>> = vec![None; net_order.len()];
         if !self.ripup_tracks.is_empty() || !self.ripup_vias.is_empty() {
@@ -390,7 +389,8 @@ impl<'a> GridEngine<'a> {
             }
 
             // Escalate present-congestion penalty each PathFinder iteration.
-            let present_penalty: u32 = 400u32.saturating_add((iter - 1).saturating_mul(350));
+            let present_penalty: u32 = PRESENT_PENALTY_BASE
+                .saturating_add((iter - 1).saturating_mul(PRESENT_PENALTY_STEP));
             let mut any_rerouted = false;
 
             for (ni, &net_id) in net_order.iter().enumerate() {

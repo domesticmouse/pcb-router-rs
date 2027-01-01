@@ -399,6 +399,7 @@ fn shortcutting_dogleg_length_tiebreak_and_multi_segment_via_promotion() {
         counters: &mut counters,
         dyn_candidates: &mut dc,
         dyn_dist_calls: &mut dd,
+        observer: None,
     };
     let mut bundle = NetRouteBundle {
         net: n1,
@@ -408,7 +409,7 @@ fn shortcutting_dogleg_length_tiebreak_and_multi_segment_via_promotion() {
         via_ids: &mut via_ids,
         trunks: &[],
     };
-    let stats = optimize_net(&mut ctx, &mut bundle);
+    let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
     assert_eq!(stats.shortcuts_accepted, 1);
     assert_eq!(tracks.len(), 2);
     let wl: f64 = tracks.iter().map(|t| t.length_nm()).sum();
@@ -483,6 +484,7 @@ fn shortcutting_dogleg_length_tiebreak_and_multi_segment_via_promotion() {
         counters: &mut counters,
         dyn_candidates: &mut dc,
         dyn_dist_calls: &mut dd,
+        observer: None,
     };
     let mut bundle2 = NetRouteBundle {
         net: n1,
@@ -492,7 +494,7 @@ fn shortcutting_dogleg_length_tiebreak_and_multi_segment_via_promotion() {
         via_ids: &mut vids2,
         trunks: &[],
     };
-    let stats2 = optimize_net(&mut ctx2, &mut bundle2);
+    let stats2 = optimize_net(&mut ctx2, &mut bundle2).unwrap();
     assert_eq!(stats2.via_pairs_promoted, 1);
     assert!(vias2.is_empty());
 }
@@ -621,6 +623,7 @@ fn trace_spreading_negative_direction_ubend_rejection_pour_rejection_and_thresho
             counters: &mut counters,
             dyn_candidates: &mut dc,
             dyn_dist_calls: &mut dd,
+            observer: None,
         };
         let mut stats = PostOptStats::default();
         run_trace_spreading(&mut ctx, n1, w, &[], &mut edges, &[], &mut stats);
@@ -746,6 +749,7 @@ fn trace_spreading_negative_direction_ubend_rejection_pour_rejection_and_thresho
             counters: &mut counters,
             dyn_candidates: &mut dc,
             dyn_dist_calls: &mut dd,
+            observer: None,
         };
         let mut stats = PostOptStats::default();
         run_trace_spreading(&mut ctx, n1, w, &[], &mut edges, &[], &mut stats);
@@ -860,6 +864,7 @@ fn trace_spreading_negative_direction_ubend_rejection_pour_rejection_and_thresho
             counters: &mut counters,
             dyn_candidates: &mut dc,
             dyn_dist_calls: &mut dd,
+            observer: None,
         };
         let mut stats = PostOptStats::default();
         run_trace_spreading(&mut ctx, n1, w, &[], &mut edges, &[], &mut stats);
@@ -944,6 +949,7 @@ fn trace_spreading_negative_direction_ubend_rejection_pour_rejection_and_thresho
             counters: &mut counters,
             dyn_candidates: &mut dc,
             dyn_dist_calls: &mut dd,
+            observer: None,
         };
         let mut stats = PostOptStats::default();
         run_trace_spreading(&mut ctx, n1, w, &[], &mut edges, &[], &mut stats);
@@ -1201,6 +1207,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut bundle = NetRouteBundle {
                 net: n1,
@@ -1210,7 +1217,7 @@ fn mutation_kill_remaining_boundaries() {
                 via_ids: &mut vids,
                 trunks: &[],
             };
-            let stats = optimize_net(&mut ctx, &mut bundle);
+            let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
             assert_eq!(stats.shortcuts_accepted, 0);
         }
 
@@ -1281,6 +1288,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut bundle = NetRouteBundle {
                 net: eq1,
@@ -1290,7 +1298,7 @@ fn mutation_kill_remaining_boundaries() {
                 via_ids: &mut vids,
                 trunks: &[],
             };
-            let stats = optimize_net(&mut ctx, &mut bundle);
+            let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
             assert_eq!(stats.shortcuts_accepted, 1);
             assert_eq!(tracks.len(), 2);
             // Equal-cost tie-break must pick diag_first midpoint (8,8), NOT ortho_first (8,4)!
@@ -1348,6 +1356,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut bundle = NetRouteBundle {
                 net: n1,
@@ -1357,7 +1366,7 @@ fn mutation_kill_remaining_boundaries() {
                 via_ids: &mut vids,
                 trunks: &[],
             };
-            let stats = optimize_net(&mut ctx, &mut bundle);
+            let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
             assert_eq!(stats.shortcuts_accepted, 1);
             assert_eq!(tracks.len(), 2);
             let total_pour: u64 = tracks
@@ -1499,6 +1508,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut bundle = NetRouteBundle {
                 net: m1,
@@ -1508,7 +1518,7 @@ fn mutation_kill_remaining_boundaries() {
                 via_ids: &mut vids,
                 trunks: &[],
             };
-            let stats = optimize_net(&mut ctx, &mut bundle);
+            let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
             assert!(
                 stats.shortcuts_accepted >= 2,
                 "expected >=2 shortcuts, got {}",
@@ -1648,6 +1658,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut bundle = NetRouteBundle {
                 net: k1,
@@ -1657,7 +1668,7 @@ fn mutation_kill_remaining_boundaries() {
                 via_ids: &mut vids,
                 trunks: &[],
             };
-            let stats = optimize_net(&mut ctx, &mut bundle);
+            let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
             assert_eq!(stats.shortcuts_accepted, 1);
             assert!(
                 tracks.iter().any(|t| (t.start == Point::mm(12.0, 12.0)
@@ -1792,6 +1803,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut bundle = NetRouteBundle {
                 net: n1,
@@ -1801,7 +1813,7 @@ fn mutation_kill_remaining_boundaries() {
                 via_ids: &mut vids,
                 trunks: &[],
             };
-            let stats = optimize_net(&mut ctx, &mut bundle);
+            let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
             assert_eq!(stats.via_pairs_promoted, 2);
             assert!(vias.is_empty());
         }
@@ -1885,6 +1897,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut bundle = NetRouteBundle {
                 net: n1,
@@ -1894,7 +1907,7 @@ fn mutation_kill_remaining_boundaries() {
                 via_ids: &mut vids,
                 trunks: &[],
             };
-            let stats = optimize_net(&mut ctx, &mut bundle);
+            let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
             assert_eq!(stats.via_pairs_promoted, 0);
             assert_eq!(vias.len(), 2);
         }
@@ -1918,6 +1931,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let (pts, _cost) = find_promoted_bridge_on_layer(
                 &mut ctx,
@@ -1927,6 +1941,7 @@ fn mutation_kill_remaining_boundaries() {
                 Point::mm(12.0, 10.0),
                 0,
             )
+            .unwrap()
             .expect("direct dogleg");
             let pour: u64 = pts
                 .windows(2)
@@ -1943,6 +1958,7 @@ fn mutation_kill_remaining_boundaries() {
                 Point::mm(26.0, 18.0),
                 0,
             )
+            .unwrap()
             .expect("equal-cost direct dogleg");
             assert_eq!(pts_eq[1], Point::mm(22.0, 18.0));
 
@@ -1985,6 +2001,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc_af,
                 dyn_dist_calls: &mut dd_af,
+                observer: None,
             };
             let res_astar = find_promoted_bridge_on_layer(
                 &mut ctx_af,
@@ -1993,7 +2010,8 @@ fn mutation_kill_remaining_boundaries() {
                 Point::mm(15.0, 10.0),
                 Point::mm(21.0, 10.0),
                 0,
-            );
+            )
+            .unwrap();
             assert!(res_astar.is_some());
             assert!(dc_af > 0 && dd_af > 0, "expected A* dynamic counters > 0");
         }
@@ -2066,17 +2084,13 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut stats = PostOptStats::default();
-            assert!(!try_promote_one_via_pair(
-                &mut ctx,
-                n1,
-                w,
-                &[],
-                &mut edges,
-                &mut ovias,
-                &mut stats
-            ));
+            assert!(
+                !try_promote_one_via_pair(&mut ctx, n1, w, &[], &mut edges, &mut ovias, &mut stats)
+                    .unwrap()
+            );
         }
     }
 
@@ -2214,6 +2228,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut stats = PostOptStats::default();
             run_trace_spreading(&mut ctx, n1, w, &[], &mut edges, &[], &mut stats);
@@ -2313,6 +2328,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut stats = PostOptStats::default();
             run_trace_spreading(&mut ctx, n1, w, &[], &mut edges, &[], &mut stats);
@@ -2393,6 +2409,7 @@ fn mutation_kill_remaining_boundaries() {
                 counters: &mut counters,
                 dyn_candidates: &mut dc,
                 dyn_dist_calls: &mut dd,
+                observer: None,
             };
             let mut stats_a = PostOptStats::default();
             run_trace_spreading(
@@ -2531,9 +2548,10 @@ fn via_minimization_requires_tht_pad_layers_coverage_and_fixed_contact_shared_la
         counters: &mut counters,
         dyn_candidates: &mut dc,
         dyn_dist_calls: &mut dd,
+        observer: None,
     };
     let mut stats = PostOptStats::default();
-    run_via_minimization(&mut ctx, n1, w, &[], &mut edges, &mut vias, &mut stats);
+    run_via_minimization(&mut ctx, n1, w, &[], &mut edges, &mut vias, &mut stats).unwrap();
 
     // Via at THT_FULL MUST be removed (pad covers L0 & L1), while via at THT_PARTIAL MUST stay
     // because THT_PARTIAL is NOT flashed on L1!
@@ -2887,6 +2905,7 @@ fn via_touched_layers_uses_copper_contact_radii_and_live_spatial_indices() {
         counters: &mut counters,
         dyn_candidates: &mut dc,
         dyn_dist_calls: &mut dd,
+        observer: None,
     };
     let mut stats = PostOptStats::default();
     run_via_minimization(
@@ -2897,7 +2916,8 @@ fn via_touched_layers_uses_copper_contact_radii_and_live_spatial_indices() {
         &mut edges,
         &mut vias,
         &mut stats,
-    );
+    )
+    .unwrap();
     assert_eq!(
         vias.len(),
         1,
@@ -3077,6 +3097,7 @@ fn try_promote_one_via_pair_excludes_live_candidate_vias_from_antipad_penalty() 
         counters: &mut counters,
         dyn_candidates: &mut dc,
         dyn_dist_calls: &mut dd,
+        observer: None,
     };
 
     // First verify the promoted F.Cu detour exists and sits strictly in (8_600_000, 9_350_000).
@@ -3088,6 +3109,7 @@ fn try_promote_one_via_pair_excludes_live_candidate_vias_from_antipad_penalty() 
         Point::mm(14.0, 10.0),
         0,
     )
+    .unwrap()
     .expect("F.Cu detour around keepout should exist");
     assert!(detour_pts.len() >= 3);
     let true_old_cost = 8_000_000 + 2 * 300_000;
@@ -3099,7 +3121,7 @@ fn try_promote_one_via_pair_excludes_live_candidate_vias_from_antipad_penalty() 
 
     let mut stats = PostOptStats::default();
     let promoted =
-        try_promote_one_via_pair(&mut ctx, sig, w, &[], &mut edges, &mut vias, &mut stats);
+        try_promote_one_via_pair(&mut ctx, sig, w, &[], &mut edges, &mut vias, &mut stats).unwrap();
     assert!(
         !promoted,
         "promotion must be rejected when live candidate vias are not self-counted"
@@ -3349,6 +3371,7 @@ fn post_opt_linear_passes_parity_collinear_spurs_and_multi_edge_spreading() {
             counters: &mut counters,
             dyn_candidates: &mut dc,
             dyn_dist_calls: &mut dd,
+            observer: None,
         };
         let mut stats = PostOptStats::default();
         run_trace_spreading(&mut ctx, n1, w, &[], &mut edges, &[], &mut stats);

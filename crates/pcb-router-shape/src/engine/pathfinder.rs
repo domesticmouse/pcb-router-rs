@@ -12,15 +12,13 @@ use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::time::ElapsedTimer;
 use pcb_core::{
     NetId, Pad, RouteError, RouteEvent, RouteObserver, RoutePhase, RouteSeed, RoutingSolution,
-    SeededComponent, Track, Via, build_net_components, resolve_layer_index,
+    SeededComponent, Track, Via, build_net_components, ordered_routable_nets, resolve_layer_index,
     resolve_via_span_indices,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ShapeEngine;
-use super::trunks::{
-    build_net_prim_order, ordered_routable_nets, prim_mst_component_order, select_start_component,
-};
+use super::trunks::{build_net_prim_order, prim_mst_component_order, select_start_component};
 use crate::congestion::{
     ConflictReport, STAGNATION_NEIGHBOR_RADIUS_NM, detect_dynamic_conflicts,
     find_stagnation_neighbor_nets, history_increment_nm,
@@ -359,7 +357,7 @@ impl ShapeEngine<'_> {
             });
         }
 
-        let max_iters = self.config.max_iterations.max(1);
+        let max_iters = self.config.max_iterations;
         let mut best: Option<BestSnapshot> = None;
         let mut best_is_current = false;
         let mut current_conflicts = ConflictReport::default();
@@ -615,8 +613,13 @@ impl ShapeEngine<'_> {
         } else if best_is_current {
             (current_conflicts, current_unrouted)
         } else {
+            let (tracks, all_vias) = self.assemble_solution(&net_states);
             return Ok(PathFinderOutcome {
-                solution: self.locked_solution(),
+                solution: RoutingSolution {
+                    tracks,
+                    vias: all_vias,
+                    zones: Vec::new(),
+                },
                 iterations: iterations_run,
                 final_conflicts: ConflictReport::default(),
                 final_unrouted: 0,
@@ -635,31 +638,7 @@ impl ShapeEngine<'_> {
 
         // Assemble canonical `RoutingSolution`: normalize newly routed tracks, preserve
         // `locked_*` and untouched verbatim `seeded_geometry` unmodified, `zones: Vec::new()`.
-        let mut newly_routed_tracks = Vec::new();
-        let mut verbatim_tracks = Vec::new();
-        let mut all_vias = Vec::new();
-
-        for ns in &net_states {
-            if let Some((st, sv)) = &ns.seeded_geometry {
-                verbatim_tracks.extend_from_slice(st);
-                all_vias.extend_from_slice(sv);
-            } else {
-                newly_routed_tracks.extend_from_slice(&ns.tracks);
-                all_vias.extend_from_slice(&ns.vias);
-            }
-        }
-        for it in self.static_idx.locked_tracks() {
-            verbatim_tracks.push(it.track.clone());
-        }
-        for iv in self.static_idx.locked_vias() {
-            all_vias.push(iv.via.clone());
-        }
-
-        let tracks = canonicalize_solution_with_verbatim(
-            &mut newly_routed_tracks,
-            &verbatim_tracks,
-            &mut all_vias,
-        );
+        let (tracks, all_vias) = self.assemble_solution(&net_states);
 
         if wants_events(&observer) {
             let (mut final_tracks_by_net, mut final_vias_by_net) = subtract_locked_copper(
@@ -732,6 +711,35 @@ impl ShapeEngine<'_> {
         Ok(())
     }
 
+    fn assemble_solution(&self, net_states: &[NetRouteState]) -> (Vec<Track>, Vec<Via>) {
+        let mut newly_routed_tracks = Vec::new();
+        let mut verbatim_tracks = Vec::new();
+        let mut all_vias = Vec::new();
+
+        for ns in net_states {
+            if let Some((st, sv)) = &ns.seeded_geometry {
+                verbatim_tracks.extend_from_slice(st);
+                all_vias.extend_from_slice(sv);
+            } else {
+                newly_routed_tracks.extend_from_slice(&ns.tracks);
+                all_vias.extend_from_slice(&ns.vias);
+            }
+        }
+        for it in self.static_idx.locked_tracks() {
+            verbatim_tracks.push(it.track.clone());
+        }
+        for iv in self.static_idx.locked_vias() {
+            all_vias.push(iv.via.clone());
+        }
+
+        let tracks = canonicalize_solution_with_verbatim(
+            &mut newly_routed_tracks,
+            &verbatim_tracks,
+            &mut all_vias,
+        );
+        (tracks, all_vias)
+    }
+
     pub(super) fn run_post_optimization(
         &mut self,
         net_states: &mut [NetRouteState],
@@ -796,6 +804,7 @@ impl ShapeEngine<'_> {
                 counters: &mut self.counters,
                 dyn_candidates: &mut self.dyn_candidates,
                 dyn_dist_calls: &mut self.dyn_dist_calls,
+                observer: observer.as_deref(),
             };
             let mut bundle = NetRouteBundle {
                 net: ns.net,
@@ -805,7 +814,7 @@ impl ShapeEngine<'_> {
                 via_ids: &mut ns.via_ids,
                 trunks: &net_trunks,
             };
-            let _ = optimize_net(&mut ctx, &mut bundle);
+            let _ = optimize_net(&mut ctx, &mut bundle)?;
 
             if let Some((before_tracks, before_vias)) = before
                 && (ns.tracks != before_tracks || ns.vias != before_vias)

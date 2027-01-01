@@ -36,10 +36,10 @@ impl Nm {
         Self(nm)
     }
 
-    /// Construct from integer micrometers.
+    /// Construct from integer micrometers (saturating on `i64` overflow).
     #[inline]
     pub const fn from_um(um: i64) -> Self {
-        Self(um * Self::NM_PER_UM)
+        Self(um.saturating_mul(Self::NM_PER_UM))
     }
 
     /// Construct from millimeters (rounded to the nearest nanometer).
@@ -66,10 +66,10 @@ impl Nm {
         self.0 as f64 / Self::NM_PER_MM as f64
     }
 
-    /// Absolute value.
+    /// Absolute value (saturating on `i64::MIN`).
     #[inline]
     pub const fn abs(self) -> Self {
-        Self(self.0.abs())
+        Self(self.0.saturating_abs())
     }
 
     /// Half of this length (integer division toward zero).
@@ -203,5 +203,14 @@ mod tests {
         assert_eq!(Nm(-3).half_ceil(), Nm(-1));
         assert_eq!(Nm(i64::MAX).half_ceil(), Nm(4_611_686_018_427_387_904));
         assert_eq!(Nm(i64::MIN).half_ceil(), Nm(-4_611_686_018_427_387_904));
+    }
+
+    #[test]
+    fn nm_from_um_and_abs_saturate_at_i64_extremes() {
+        assert_eq!(Nm::from_um(i64::MAX), Nm(i64::MAX));
+        assert_eq!(Nm::from_um(i64::MIN), Nm(i64::MIN));
+        assert_eq!(Nm(i64::MIN).abs(), Nm(i64::MAX));
+        assert_eq!(Nm(i64::MAX).abs(), Nm(i64::MAX));
+        assert_eq!(Nm(-42).abs(), Nm(42));
     }
 }

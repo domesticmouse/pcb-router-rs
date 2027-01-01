@@ -105,7 +105,7 @@ fn is_point_blocked_by_foreign_pad(
     let min_hole_clr = board.rules.effective_min_hole_clearance().0.max(0) as f64;
     let lid = board.layers[l as usize].id;
     let query_clr = active_clr.max(max_clr);
-    let q = Rect::new(pt, pt).expand_saturating(Nm(probe_w
+    let q = Rect::new(pt, pt).expand(Nm(probe_w
         .half_ceil()
         .0
         .saturating_add(query_clr.0)
@@ -177,7 +177,7 @@ fn is_point_blocked_by_copper_graphic(
         p_drill.half_f64() + min_hole_clr.0.max(0) as f64
     });
     let req = cu_req.max(hole_req);
-    let q = Rect::new(pt, pt).expand_saturating(Nm(probe_w
+    let q = Rect::new(pt, pt).expand(Nm(probe_w
         .half_ceil()
         .0
         .saturating_add(query_clr.0)

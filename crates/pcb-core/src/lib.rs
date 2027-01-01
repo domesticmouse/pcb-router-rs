@@ -39,12 +39,13 @@ pub use color::{
     stackup_layer_color,
 };
 pub use connectivity::{
-    CONTACT_EPS_NM, NetConnectivityGraph, UnionFind, build_net_connectivity, pad_connectivity_bbox,
-    pad_touches_pad, pad_touches_track, pad_touches_via, pad_touches_zone_poly, prim_mst_edges,
-    prim_mst_order, track_connectivity_bbox, track_touches_track, track_touches_via,
-    track_touches_zone_poly, via_connectivity_bbox, via_touches_via, via_touches_zone_poly,
+    CONTACT_EPS_NM, NetConnectivityGraph, UnionFind, build_net_connectivity, ordered_routable_nets,
+    pad_connectivity_bbox, pad_touches_pad, pad_touches_track, pad_touches_via,
+    pad_touches_zone_poly, prim_mst_edges, prim_mst_order, track_connectivity_bbox,
+    track_touches_track, track_touches_via, track_touches_zone_poly, via_connectivity_bbox,
+    via_touches_via, via_touches_zone_poly,
 };
-pub use geom::{Point, Polygon, Rect, Segment};
+pub use geom::{Point, Polygon, Rect, Segment, is_octilinear};
 pub use ids::{LayerId, NetId, PadId};
 pub use observe::{RouteEvent, RouteObserver, RoutePhase};
 pub use router::{PlaneTrunk, RouteError, RouteSeed, Router, SeededRouter};

@@ -4,12 +4,13 @@ use pcb_core::{Board, LayerSet, NetId, Nm, Point, Rect, Segment};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::inflation::{
-    DIRS8, OctEnvelope, OffsetSide, is_octilinear, is_polygon_convex, octilinear_distance_nm,
-    octilinear_doglegs, polygon_walkaround_vertices,
+    DIRS8, OctEnvelope, OffsetSide, is_polygon_convex, octilinear_distance_nm, octilinear_doglegs,
+    polygon_walkaround_vertices,
 };
 use crate::narrowphase::{StaticBlocker, check_segment_static_counted, check_via_static_counted};
 use crate::rails::emit_corridor_rail_hops;
 use crate::spatial::StaticIndex;
+use pcb_core::is_octilinear;
 
 use super::search::{AstarSearch, can_improve};
 use super::{

@@ -142,18 +142,21 @@ impl AstarScratch {
     }
 
     /// Current capacity of the node arena (exposed for shrink-cap testing).
+    #[cfg(test)]
     #[inline]
     pub fn nodes_capacity(&self) -> usize {
         self.nodes.capacity()
     }
 
     /// Current capacity of the open-set heap (exposed for shrink-cap testing).
+    #[cfg(test)]
     #[inline]
     pub fn open_capacity(&self) -> usize {
         self.open.capacity()
     }
 
     /// Current capacity of the `best_g` state table (exposed for shrink-cap testing).
+    #[cfg(test)]
     #[inline]
     pub fn best_g_capacity(&self) -> usize {
         self.best_g.capacity()

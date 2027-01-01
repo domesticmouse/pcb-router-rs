@@ -44,6 +44,7 @@ pub struct PadEscapeSet {
 
 impl PadEscapeSet {
     /// Returns `true` if neither full-width nor necked escapes exist for this pad.
+    #[cfg(test)]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.full_width.is_empty() && self.necked.is_empty()
@@ -323,8 +324,8 @@ mod tests {
     use pcb_core::{Board, DesignRules, LayerId, LayerSet, Nm, Point, Rect, RouteSeed};
 
     use super::*;
-    use crate::inflation::is_octilinear;
     use crate::narrowphase::is_segment_statically_legal;
+    use pcb_core::is_octilinear;
 
     fn fine_pitch_board(min_trace_width: Option<Nm>, trace_width: Nm) -> (Board, NetId) {
         let mut b =

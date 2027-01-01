@@ -10,7 +10,7 @@ use pcb_drc::check_drc;
 use super::spread::SlideGeometry;
 use super::via_min::evaluate_chain_cost_nm;
 use super::*;
-use crate::inflation::is_octilinear;
+use pcb_core::is_octilinear;
 
 fn test_rules() -> DesignRules {
     DesignRules {
@@ -210,6 +210,7 @@ fn collinear_direction_and_merge_preserves_anchors_and_width_boundaries() {
         counters: &mut counters,
         dyn_candidates: &mut dyn_cands,
         dyn_dist_calls: &mut dyn_dist,
+        observer: None,
     };
     let mut bundle = NetRouteBundle {
         net: n1,
@@ -219,7 +220,7 @@ fn collinear_direction_and_merge_preserves_anchors_and_width_boundaries() {
         via_ids: &mut via_ids,
         trunks: &[],
     };
-    let stats = optimize_net(&mut ctx, &mut bundle);
+    let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
 
     // Expect: (2,10)->(4,10) neckdown preserved, (4,10)->(10,10) merged (stopped at P2 anchor),
     // (10,10)->(22,10) merged (2 merges). Total 3 tracks, 3 merges.
@@ -348,6 +349,7 @@ fn spur_pruning_removes_unanchored_dead_ends_but_preserves_anchors_and_neckdown(
         counters: &mut counters,
         dyn_candidates: &mut dyn_cands,
         dyn_dist_calls: &mut dyn_dist,
+        observer: None,
     };
     let mut bundle = NetRouteBundle {
         net: n1,
@@ -357,7 +359,7 @@ fn spur_pruning_removes_unanchored_dead_ends_but_preserves_anchors_and_neckdown(
         via_ids: &mut via_ids,
         trunks: &trunks,
     };
-    let stats = optimize_net(&mut ctx, &mut bundle);
+    let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
 
     assert_eq!(stats.spurs_pruned, 2);
     // Remaining: P1->(12,10), (12,10)->P2, (12,10)->(12,14) trunk stub, (4,10)->(4,8) neckdown.
@@ -478,6 +480,7 @@ fn shortcutting_1seg_2seg_respects_obstacles_and_adr0011_non_regression() {
             counters: &mut counters,
             dyn_candidates: &mut dc,
             dyn_dist_calls: &mut dd,
+            observer: None,
         };
         let mut bundle = NetRouteBundle {
             net: n1,
@@ -487,7 +490,7 @@ fn shortcutting_1seg_2seg_respects_obstacles_and_adr0011_non_regression() {
             via_ids: &mut via_ids,
             trunks: &[],
         };
-        let stats = optimize_net(&mut ctx, &mut bundle);
+        let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
         assert!(stats.shortcuts_accepted >= 1);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].start, Point::mm(4.0, 4.0));
@@ -528,6 +531,7 @@ fn shortcutting_1seg_2seg_respects_obstacles_and_adr0011_non_regression() {
             counters: &mut counters,
             dyn_candidates: &mut dc,
             dyn_dist_calls: &mut dd,
+            observer: None,
         };
         let mut bundle = NetRouteBundle {
             net: n1,
@@ -537,7 +541,7 @@ fn shortcutting_1seg_2seg_respects_obstacles_and_adr0011_non_regression() {
             via_ids: &mut via_ids,
             trunks: &[],
         };
-        let stats = optimize_net(&mut ctx, &mut bundle);
+        let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
         assert!(stats.shortcuts_accepted >= 1);
         // Total pour penalty across resulting tracks must remain 0, and wirelength must
         // strictly decrease from the original 20.0 mm staircase.
@@ -660,6 +664,7 @@ fn via_minimization_dangling_coaxial_tht_and_pair_promotion_direct_and_astar() {
         counters: &mut counters,
         dyn_candidates: &mut dc,
         dyn_dist_calls: &mut dd,
+        observer: None,
     };
     let mut bundle = NetRouteBundle {
         net: n1,
@@ -669,7 +674,7 @@ fn via_minimization_dangling_coaxial_tht_and_pair_promotion_direct_and_astar() {
         via_ids: &mut via_ids,
         trunks: &[],
     };
-    let stats = optimize_net(&mut ctx, &mut bundle);
+    let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
 
     // Expect: 3 dangling/coaxial/THT vias removed AND via pair (8,10)-(20,10) promoted via
     // 500-pop single-layer A* detouring around OBS(14,10) on TOP!
@@ -844,6 +849,7 @@ fn trace_spreading_centers_z_bend_and_45deg_and_respects_threshold_and_pour() {
         counters: &mut counters,
         dyn_candidates: &mut dc,
         dyn_dist_calls: &mut dd,
+        observer: None,
     };
     let mut bundle = NetRouteBundle {
         net: n1,
@@ -853,7 +859,7 @@ fn trace_spreading_centers_z_bend_and_45deg_and_respects_threshold_and_pour() {
         via_ids: &mut via_ids,
         trunks: &[],
     };
-    let stats = optimize_net(&mut ctx, &mut bundle);
+    let stats = optimize_net(&mut ctx, &mut bundle).unwrap();
     assert!(stats.spread_moves >= 1);
 
     // Horizontal segment should have moved upward from y = 5.0mm (more headroom from OBS).
@@ -997,5 +1003,209 @@ fn evaluate_chain_cost_accounts_for_bias_power_bends_and_pour() {
     assert_eq!(
         evaluate_chain_cost_nm(&cfg, &pp, &[Point::mm(1.0, 1.0)], 0, n1),
         0
+    );
+}
+
+#[test]
+fn optimize_net_respects_cooperative_cancellation_across_stages_and_via_pairs() {
+    use pcb_core::{RouteError, RouteEvent, RouteObserver};
+    use std::cell::Cell;
+    use std::ops::ControlFlow;
+
+    struct CountdownObserver {
+        remaining: Cell<usize>,
+    }
+
+    impl RouteObserver for CountdownObserver {
+        fn on_event(&mut self, _event: RouteEvent) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+        fn wants_events(&self) -> bool {
+            false
+        }
+        fn is_cancelled(&self) -> bool {
+            let r = self.remaining.get();
+            if r == 0 {
+                true
+            } else {
+                self.remaining.set(r - 1);
+                false
+            }
+        }
+    }
+
+    let mut b = Board::builder("cancel_post_opt", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+        .layers(2)
+        .rules(test_rules());
+    let n1 = b.add_net("N1");
+    b.add_smd_rect_pad(
+        "P1",
+        Point::mm(2.0, 10.0),
+        Nm::from_um(500),
+        Nm::from_um(500),
+        LayerId::TOP,
+        Some(n1),
+    );
+    b.add_smd_rect_pad(
+        "P2",
+        Point::mm(22.0, 10.0),
+        Nm::from_um(500),
+        Nm::from_um(500),
+        LayerId::TOP,
+        Some(n1),
+    );
+    let board = b.build();
+
+    let static_idx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+    let pp = PourPenalties::new(&board, &static_idx, 0.0, Nm::ZERO);
+    let rails = EscapeRails::build(&board);
+    let routable = [0u8, 1u8];
+    let power_mask = [false, false];
+    let cfg = default_opt_cfg(&routable, &power_mask);
+    let w = board.effective_trace_width(n1);
+
+    // Build a net with a via pair so Stage 2 (via minimization) runs.
+    let run_with_countdown = |remaining: usize| -> Result<PostOptStats, RouteError> {
+        let mut grid = CoarseBinGrid::with_default_bin_size(board.outline, 2);
+        let mut tracks = vec![
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 10.0),
+                end: Point::mm(6.0, 10.0),
+                width: w,
+            },
+            Track {
+                net: n1,
+                layer: LayerId::BOTTOM,
+                start: Point::mm(6.0, 10.0),
+                end: Point::mm(16.0, 10.0),
+                width: w,
+            },
+            Track {
+                net: n1,
+                layer: LayerId::TOP,
+                start: Point::mm(16.0, 10.0),
+                end: Point::mm(22.0, 10.0),
+                width: w,
+            },
+        ];
+        let mut track_ids: Vec<_> = tracks
+            .iter()
+            .map(|t| {
+                let li = resolve_layer_index(&board, t.layer).unwrap();
+                grid.insert_track(t.segment(), t.width, li, n1)
+            })
+            .collect();
+        let mut vias = vec![
+            Via::standard(
+                n1,
+                Point::mm(6.0, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                LayerId::TOP,
+                LayerId::BOTTOM,
+            ),
+            Via::standard(
+                n1,
+                Point::mm(16.0, 10.0),
+                Nm::from_um(600),
+                Nm::from_um(300),
+                LayerId::TOP,
+                LayerId::BOTTOM,
+            ),
+        ];
+        let mut via_ids: Vec<_> = vias
+            .iter()
+            .map(|v| grid.insert_via(v.position, v.diameter, v.drill, 0, 1, n1))
+            .collect();
+
+        let obs = CountdownObserver {
+            remaining: Cell::new(remaining),
+        };
+        let mut scratch = AstarScratch::new();
+        let mut counters = AstarCounters::default();
+        let (mut dc, mut dd) = (0u64, 0u64);
+        let mut ctx = PostOptContext {
+            static_idx: &static_idx,
+            pour_penalties: &pp,
+            rails: &rails,
+            dyn_idx: &mut grid,
+            scratch: &mut scratch,
+            cfg: &cfg,
+            counters: &mut counters,
+            dyn_candidates: &mut dc,
+            dyn_dist_calls: &mut dd,
+            observer: Some(&obs),
+        };
+        let mut bundle = NetRouteBundle {
+            net: n1,
+            tracks: &mut tracks,
+            track_ids: &mut track_ids,
+            vias: &mut vias,
+            via_ids: &mut via_ids,
+            trunks: &[],
+        };
+        optimize_net(&mut ctx, &mut bundle)
+    };
+
+    // Immediate cancellation at entry.
+    assert!(matches!(run_with_countdown(0), Err(RouteError::Cancelled)));
+    // Cancellation right before Stage 2 / inside via minimization.
+    assert!(matches!(run_with_countdown(2), Err(RouteError::Cancelled)));
+    // Cancellation inside via-pair loop.
+    assert!(matches!(run_with_countdown(4), Err(RouteError::Cancelled)));
+    // Uncancelled run succeeds and promotes the via pair.
+    let stats = run_with_countdown(1_000).unwrap();
+    assert_eq!(stats.via_pairs_promoted, 1);
+
+    // Direct cancellation inside via-pair promotion A* fallback: block the direct F.Cu
+    // segment with a foreign pad so `find_promoted_bridge_on_layer` enters A*, and cancel on
+    // the 3rd `is_cancelled()` poll (inside `run_hybrid_c2_astar_with_trunks_observed`).
+    let mut b_blk = Board::builder("cancel_via_min_astar", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+        .layers(2)
+        .rules(test_rules());
+    let nb1 = b_blk.add_net("NB1");
+    b_blk.add_smd_circle_pad(
+        "BLK",
+        Point::mm(15.0, 10.0),
+        Nm::from_mm(1.5),
+        LayerId::TOP,
+        None,
+    );
+    let board_blk = b_blk.build();
+    let si_blk = StaticIndex::build(&board_blk, &RouteSeed::default()).unwrap();
+    let pp_blk = PourPenalties::new(&board_blk, &si_blk, 0.0, Nm::ZERO);
+    let rails_blk = EscapeRails::build(&board_blk);
+    let mut grid_blk = CoarseBinGrid::with_default_bin_size(board_blk.outline, 2);
+    let mut scratch_blk = AstarScratch::new();
+    let mut counters_blk = AstarCounters::default();
+    let (mut dc_blk, mut dd_blk) = (0u64, 0u64);
+    let obs_astar = CountdownObserver {
+        remaining: Cell::new(2),
+    };
+    let mut ctx_blk = PostOptContext {
+        static_idx: &si_blk,
+        pour_penalties: &pp_blk,
+        rails: &rails_blk,
+        dyn_idx: &mut grid_blk,
+        scratch: &mut scratch_blk,
+        cfg: &cfg,
+        counters: &mut counters_blk,
+        dyn_candidates: &mut dc_blk,
+        dyn_dist_calls: &mut dd_blk,
+        observer: Some(&obs_astar),
+    };
+    let res_cancel = super::via_min::find_promoted_bridge_on_layer(
+        &mut ctx_blk,
+        nb1,
+        board_blk.effective_trace_width(nb1),
+        Point::mm(10.0, 10.0),
+        Point::mm(20.0, 10.0),
+        0,
+    );
+    assert!(
+        matches!(res_cancel, Err(RouteError::Cancelled)),
+        "expected Err(RouteError::Cancelled) from via_min A* fallback, got {res_cancel:?}"
     );
 }

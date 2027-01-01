@@ -47,6 +47,7 @@ pub struct DynTrack {
 
 impl DynTrack {
     /// Returns `true` if this slot currently holds a live routed track.
+    #[cfg(test)]
     #[inline]
     pub const fn is_alive(&self) -> bool {
         self.alive
@@ -75,6 +76,7 @@ pub struct DynVia {
 
 impl DynVia {
     /// Returns `true` if this slot currently holds a live routed via.
+    #[cfg(test)]
     #[inline]
     pub const fn is_alive(&self) -> bool {
         self.alive
@@ -217,17 +219,20 @@ impl CoarseBinGrid {
     }
 
     /// Create a new [`CoarseBinGrid`] using [`DEFAULT_BIN_SIZE_NM`] (`3 mm`).
+    #[cfg(test)]
     pub fn with_default_bin_size(outline: Rect, layer_count: usize) -> Self {
         Self::new(outline, layer_count, DEFAULT_BIN_SIZE_NM)
     }
 
     /// Bin pitch in nanometers.
+    #[cfg(test)]
     #[inline]
     pub const fn bin_size_nm(&self) -> i64 {
         self.bin_size
     }
 
     /// Grid dimensions `(nx, ny)` in bins.
+    #[cfg(test)]
     #[inline]
     pub const fn grid_dims(&self) -> (usize, usize) {
         (self.nx, self.ny)
@@ -240,12 +245,14 @@ impl CoarseBinGrid {
     }
 
     /// Current length of the backing track slot table (live + recycled free slots).
+    #[cfg(test)]
     #[inline]
     pub fn track_slot_len(&self) -> usize {
         self.tracks.len()
     }
 
     /// Current length of the backing via slot table (live + recycled free slots).
+    #[cfg(test)]
     #[inline]
     pub fn via_slot_len(&self) -> usize {
         self.vias.len()
@@ -276,6 +283,7 @@ impl CoarseBinGrid {
     }
 
     /// Mark bin `(layer_idx, bx, by)` as containing at least one historical congestion entry.
+    #[cfg(test)]
     #[inline]
     pub fn mark_bin_history(&mut self, layer_idx: u8, bx: usize, by: usize) {
         if (layer_idx as usize) >= self.layer_count || bx >= self.nx || by >= self.ny {
@@ -333,6 +341,7 @@ impl CoarseBinGrid {
     }
 
     /// Clear all bits in the `has_history` bitset.
+    #[cfg(test)]
     #[inline]
     pub fn clear_history(&mut self) {
         self.has_history.fill(0);
@@ -632,8 +641,6 @@ impl DynamicSpatialIndex for CoarseBinGrid {
 pub struct LockedZoneEntry<'a> {
     /// Electrical net carried by this locked filled copper zone.
     pub net: NetId,
-    /// Stackup layer index in `board.layers`.
-    pub layer_idx: u8,
     /// Optional zone-specific clearance override.
     pub clearance: Option<Nm>,
     /// Spatially indexed hole-aware polygon of this zone island.
@@ -672,7 +679,9 @@ pub struct StaticIndex<'a> {
     uniform_clearance_nm: Option<i64>,
     net_clearances: Vec<i64>,
     net_clearances_overflow: FxHashMap<NetId, i64>,
+    #[cfg(test)]
     max_pad_drill_nm: i64,
+    #[cfg(test)]
     max_locked_via_drill_nm: i64,
 }
 
@@ -699,11 +708,15 @@ impl<'a> StaticIndex<'a> {
         //    and drilled pads (all-layer drill AABBs).
         let mut pad_entries: Vec<Vec<AabbEntry>> = vec![Vec::new(); nl];
         let mut drill_entries: Vec<AabbEntry> = Vec::new();
+        #[cfg(test)]
         let mut max_pad_drill_nm = 0i64;
         for (pi, pad) in board.pads.iter().enumerate() {
             let flashed_bb = pad.total_bbox();
-            let drill_bb = pad.drill.zip(pad.drill_bbox()).map(|(drill, dbb)| {
-                max_pad_drill_nm = max_pad_drill_nm.max(drill.max_extent().0);
+            let drill_bb = pad.drill.zip(pad.drill_bbox()).map(|(_drill, dbb)| {
+                #[cfg(test)]
+                {
+                    max_pad_drill_nm = max_pad_drill_nm.max(_drill.max_extent().0);
+                }
                 drill_entries.push(AabbEntry {
                     bbox: dbb,
                     index: pi as u32,
@@ -814,11 +827,15 @@ impl<'a> StaticIndex<'a> {
 
         let mut locked_vias: Vec<IndexedVia> = Vec::new();
         let mut lv_entries: Vec<AabbEntry> = Vec::new();
+        #[cfg(test)]
         let mut max_locked_via_drill_nm = 0i64;
         let mut push_locked_via = |v: &pcb_core::Via| -> Result<(), RouteError> {
             let (lo, hi) = resolve_via_span_indices(board, v)?;
             let idx = locked_vias.len() as u32;
-            max_locked_via_drill_nm = max_locked_via_drill_nm.max(v.drill.0);
+            #[cfg(test)]
+            {
+                max_locked_via_drill_nm = max_locked_via_drill_nm.max(v.drill.0);
+            }
             lv_entries.push(AabbEntry {
                 bbox: Rect::from_center_size(v.position, v.diameter, v.diameter),
                 index: idx,
@@ -855,7 +872,6 @@ impl<'a> StaticIndex<'a> {
                     });
                     indexed_zones.push(LockedZoneEntry {
                         net: zone.net,
-                        layer_idx: li,
                         clearance: zone.clearance,
                         poly: indexed,
                     });
@@ -958,7 +974,9 @@ impl<'a> StaticIndex<'a> {
             uniform_clearance_nm,
             net_clearances,
             net_clearances_overflow,
+            #[cfg(test)]
             max_pad_drill_nm,
+            #[cfg(test)]
             max_locked_via_drill_nm,
         })
     }
@@ -1106,12 +1124,14 @@ impl<'a> StaticIndex<'a> {
     }
 
     /// Maximum drill diameter across all drilled pads in nanometers.
+    #[cfg(test)]
     #[inline]
     pub const fn max_pad_drill_nm(&self) -> i64 {
         self.max_pad_drill_nm
     }
 
     /// Maximum drill diameter across all locked vias in nanometers.
+    #[cfg(test)]
     #[inline]
     pub const fn max_locked_via_drill_nm(&self) -> i64 {
         self.max_locked_via_drill_nm

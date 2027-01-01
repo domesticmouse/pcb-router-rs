@@ -70,24 +70,28 @@ impl LayerRails {
     }
 
     /// Next pad-center X rail strictly greater than `x`.
+    #[cfg(test)]
     #[inline]
     pub fn next_pad_x(&self, x: i64) -> Option<i64> {
         Self::next_after(&self.pad_x, x)
     }
 
     /// Previous pad-center X rail strictly less than `x`.
+    #[cfg(test)]
     #[inline]
     pub fn prev_pad_x(&self, x: i64) -> Option<i64> {
         Self::prev_before(&self.pad_x, x)
     }
 
     /// Next pad-center Y rail strictly greater than `y`.
+    #[cfg(test)]
     #[inline]
     pub fn next_pad_y(&self, y: i64) -> Option<i64> {
         Self::next_after(&self.pad_y, y)
     }
 
     /// Previous pad-center Y rail strictly less than `y`.
+    #[cfg(test)]
     #[inline]
     pub fn prev_pad_y(&self, y: i64) -> Option<i64> {
         Self::prev_before(&self.pad_y, y)
@@ -277,6 +281,7 @@ pub fn emit_corridor_rail_hops(
 
 /// Emit nearby pad-center rail hops from `pos` on `layer_rails` within `max_hop_nm`.
 #[inline]
+#[cfg(test)]
 pub fn emit_pad_rail_hops(
     layer_rails: &LayerRails,
     pos: Point,

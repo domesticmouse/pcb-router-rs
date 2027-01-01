@@ -19,10 +19,6 @@ use crate::obstacles::PadObstacleGrid;
 use crate::pour_penalties::{AntipadWebGrid, PourPenaltyGrid};
 use crate::seed::FixedCopperObstacles;
 
-/// Soft orthogonal step penalty applied on `LayerRole::Power` layers when
-/// `RouteSeed::allow_power_layer_tracks` is `true` (ADR-0009).
-const POWER_LAYER_TRACK_COST_ORTHO: u32 = 250;
-
 /// Bit flags packed into [`GridEngine::static_flags`].
 pub(crate) const STATIC_TRACK_BLOCKED: u8 = 0x01;
 pub(crate) const STATIC_VIA_BLOCKED: u8 = 0x02;
@@ -937,11 +933,12 @@ impl<'a> GridEngine<'a> {
         let mut layer_track_disallowed = [false; 256];
         let mut layer_power_penalty_ortho = [0u32; 256];
         let mut layer_power_penalty_diag = [0u32; 256];
+        let power_ortho = cfg.power_layer_track_cost;
         let power_diag = if cfg.ortho_cost > 0 {
-            ((u64::from(POWER_LAYER_TRACK_COST_ORTHO) * u64::from(cfg.diag_cost))
-                / u64::from(cfg.ortho_cost)) as u32
+            ((u64::from(power_ortho) * u64::from(cfg.diag_cost)) / u64::from(cfg.ortho_cost))
+                .min(u64::from(u32::MAX)) as u32
         } else {
-            POWER_LAYER_TRACK_COST_ORTHO
+            power_ortho
         };
         for l in 0..nl {
             match board.layers[l as usize].role {
@@ -951,7 +948,7 @@ impl<'a> GridEngine<'a> {
                 }
                 LayerRole::Power => {
                     if seed.allow_power_layer_tracks {
-                        layer_power_penalty_ortho[l as usize] = POWER_LAYER_TRACK_COST_ORTHO;
+                        layer_power_penalty_ortho[l as usize] = power_ortho;
                         layer_power_penalty_diag[l as usize] = power_diag;
                     } else {
                         layer_track_disallowed[l as usize] = true;
@@ -1402,7 +1399,7 @@ impl<'a> GridEngine<'a> {
         }
         let q = seg
             .bbox()
-            .expand_saturating(Nm(active_w.half_ceil().0.saturating_add(4)));
+            .expand(Nm(active_w.half_ceil().0.saturating_add(4)));
         self.track_keepout_trees[l as usize]
             .query_while(q, |ki| {
                 let ko = &self.board.keepouts[ki as usize];
@@ -1454,7 +1451,7 @@ impl<'a> GridEngine<'a> {
         }
         let q = seg
             .bbox()
-            .expand_saturating(Nm(active_w.half_ceil().0.saturating_add(4)));
+            .expand(Nm(active_w.half_ceil().0.saturating_add(4)));
         self.track_keepout_trees[l as usize]
             .query_while(q, |ki| {
                 let ko = &self.board.keepouts[ki as usize];
@@ -2355,25 +2352,6 @@ pub(crate) fn invert_halo(halo: &[(i32, i32)]) -> Vec<(i32, i32)> {
     halo.iter().map(|&(dx, dy)| (-dx, -dy)).collect()
 }
 
-pub(crate) fn net_bbox_perimeter(board: &Board, pad_indices: &[usize]) -> i64 {
-    let mut min_x = i64::MAX;
-    let mut max_x = i64::MIN;
-    let mut min_y = i64::MAX;
-    let mut max_y = i64::MIN;
-    for &pad_idx in pad_indices {
-        let pad = &board.pads[pad_idx];
-        min_x = min_x.min(pad.position.x.0);
-        max_x = max_x.max(pad.position.x.0);
-        min_y = min_y.min(pad.position.y.0);
-        max_y = max_y.max(pad.position.y.0);
-    }
-    if min_x > max_x {
-        0
-    } else {
-        (max_x - min_x) + (max_y - min_y)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2534,27 +2512,6 @@ mod tests {
         assert!(halo.contains(&(-2, 0)));
         assert!(halo.contains(&(0, 2)));
         assert!(!halo.contains(&(2, 1)));
-
-        // net_bbox_perimeter computes half-perimeter (dx + dy) of pad positions
-        let mut b = Board::builder("perim", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
-        let n1 = b.add_net("N1");
-        b.add_smd_circle_pad(
-            "P1",
-            Point::mm(2.0, 3.0),
-            Nm::from_mm(0.8),
-            LayerId::TOP,
-            Some(n1),
-        );
-        b.add_smd_circle_pad(
-            "P2",
-            Point::mm(10.0, 8.0),
-            Nm::from_mm(0.8),
-            LayerId::TOP,
-            Some(n1),
-        );
-        let board = b.build();
-        assert_eq!(net_bbox_perimeter(&board, &[0, 1]), 13_000_000);
-        assert_eq!(net_bbox_perimeter(&board, &[]), 0);
     }
 
     #[test]
@@ -3260,7 +3217,11 @@ mod tests {
             ..Default::default()
         };
         let engine = GridEngine::new_seeded(&board, &cfg, &seed).unwrap();
-        let expected_diag = ((u64::from(POWER_LAYER_TRACK_COST_ORTHO) * 141) / 100) as u32;
+        let expected_diag = ((u64::from(cfg.power_layer_track_cost) * 141) / 100) as u32;
+        assert_eq!(
+            engine.layer_power_penalty_ortho[1],
+            cfg.power_layer_track_cost
+        );
         assert_eq!(engine.layer_power_penalty_diag[1], expected_diag);
         assert_eq!(engine.fixed_copper.tracks.len(), 2);
         assert_eq!(engine.ripup_tracks.len(), 1);
@@ -3269,7 +3230,7 @@ mod tests {
         assert_eq!(engine.ripup_vias.len(), 1);
         assert_eq!(engine.ripup_vias[0].net, n_routable);
 
-        // ortho_cost == 0 fallback must not divide by zero and must equal POWER_LAYER_TRACK_COST_ORTHO.
+        // ortho_cost == 0 fallback must not divide by zero and must equal power_layer_track_cost.
         let cfg_zero = GridConfig {
             ortho_cost: 0,
             diag_cost: 141,
@@ -3278,8 +3239,17 @@ mod tests {
         let engine_zero = GridEngine::new_seeded(&board, &cfg_zero, &seed).unwrap();
         assert_eq!(
             engine_zero.layer_power_penalty_diag[1],
-            POWER_LAYER_TRACK_COST_ORTHO
+            cfg_zero.power_layer_track_cost
         );
+
+        // power_layer_track_cost == 0 disables the power-layer surcharge.
+        let cfg_free_power = GridConfig {
+            power_layer_track_cost: 0,
+            ..Default::default()
+        };
+        let engine_free = GridEngine::new_seeded(&board, &cfg_free_power, &seed).unwrap();
+        assert_eq!(engine_free.layer_power_penalty_ortho[1], 0);
+        assert_eq!(engine_free.layer_power_penalty_diag[1], 0);
 
         // apply_annular_net_deltas with a seeded_via on `other` and a wider/higher-clearance active netclass.
         let mut b2 =

@@ -35,8 +35,10 @@ mod via_min;
 use std::cmp::Ordering;
 
 use pcb_core::spatial::IndexedFilledPolygon;
+#[cfg(test)]
+use pcb_core::{Board, LayerId};
 use pcb_core::{
-    Board, LayerId, NetId, Nm, Point, Segment, Track, Via, resolve_layer_index,
+    NetId, Nm, Point, RouteError, RouteObserver, Segment, Track, Via, resolve_layer_index,
     resolve_via_span_indices,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -138,9 +140,20 @@ pub struct PostOptContext<'a, 'b> {
     pub dyn_candidates: &'b mut u64,
     /// Dynamic narrowphase distance-call counter.
     pub dyn_dist_calls: &'b mut u64,
+    /// Optional cooperative cancellation observer.
+    pub observer: Option<&'b dyn RouteObserver>,
 }
 
 impl PostOptContext<'_, '_> {
+    /// Return `Err(RouteError::Cancelled)` when the observer has requested cooperative cancellation.
+    #[inline]
+    pub(super) fn check_cancelled(&self) -> Result<(), RouteError> {
+        if self.observer.is_some_and(RouteObserver::is_cancelled) {
+            return Err(RouteError::Cancelled);
+        }
+        Ok(())
+    }
+
     /// Exact zero-slack legality check for a candidate track segment against BOTH static
     /// (`StaticIndex`) and dynamic (`CoarseBinGrid`) obstacles.
     fn is_segment_fully_legal(
@@ -256,10 +269,11 @@ impl DynamicCostHook for StrictPourDynamicEvaluator<'_> {
 pub fn optimize_net(
     ctx: &mut PostOptContext<'_, '_>,
     bundle: &mut NetRouteBundle<'_>,
-) -> PostOptStats {
+) -> Result<PostOptStats, RouteError> {
+    ctx.check_cancelled()?;
     let mut stats = PostOptStats::default();
     if bundle.tracks.is_empty() && bundle.vias.is_empty() {
-        return stats;
+        return Ok(stats);
     }
 
     let board = ctx.static_idx.board();
@@ -289,6 +303,7 @@ pub fn optimize_net(
     }
 
     // Stage 1: Always-on Local Geometry Cleanup.
+    ctx.check_cancelled()?;
     run_local_cleanup(
         ctx,
         net,
@@ -301,6 +316,7 @@ pub fn optimize_net(
 
     // Stage 2: Toggleable Via Minimization.
     if ctx.cfg.enable_via_minimization {
+        ctx.check_cancelled()?;
         let changed = run_via_minimization(
             ctx,
             net,
@@ -309,8 +325,9 @@ pub fn optimize_net(
             &mut edges,
             &mut vias,
             &mut stats,
-        );
+        )?;
         if changed {
+            ctx.check_cancelled()?;
             run_local_cleanup(
                 ctx,
                 net,
@@ -325,6 +342,7 @@ pub fn optimize_net(
 
     // Stage 3: Toggleable Trace Spreading / Corridor Centering.
     if ctx.cfg.enable_trace_spreading {
+        ctx.check_cancelled()?;
         run_trace_spreading(
             ctx,
             net,
@@ -354,7 +372,7 @@ pub fn optimize_net(
         }
     }
 
-    stats
+    Ok(stats)
 }
 
 /// Normalize a newly routed track's endpoints so `start <= end` lexicographically by `(x, y)`.
@@ -557,6 +575,7 @@ pub fn canonicalize_solution_with_verbatim(
 }
 
 /// Helper to build a [`Track`] on `layer` for unit tests and internal callers.
+#[cfg(test)]
 #[inline]
 pub fn make_track(net: NetId, layer: LayerId, start: Point, end: Point, width: Nm) -> Track {
     Track {
@@ -569,6 +588,7 @@ pub fn make_track(net: NetId, layer: LayerId, start: Point, end: Point, width: N
 }
 
 /// Helper to build a through [`Via`] spanning `board.layers[0]`..`board.layers[last]`.
+#[cfg(test)]
 #[inline]
 pub fn make_through_via(board: &Board, net: NetId, position: Point) -> Via {
     Via {

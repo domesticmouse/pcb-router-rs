@@ -11,7 +11,9 @@
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 use pcb_core::geom::orient2d;
-use pcb_core::{DrillShape, LayerId, Nm, Pad, PadShape, Point, Polygon, Rect, Segment};
+use pcb_core::{
+    DrillShape, LayerId, Nm, Pad, PadShape, Point, Polygon, Rect, Segment, is_octilinear,
+};
 
 /// Eight canonical octilinear unit direction vectors (E, NE, N, NW, W, SW, S, SE).
 pub const DIRS8: [(i64, i64); 8] = [
@@ -24,15 +26,6 @@ pub const DIRS8: [(i64, i64); 8] = [
     (0, -1),
     (1, -1),
 ];
-
-/// Returns `true` if segment `a -> b` is strictly octilinear (`0°`, `45°`, or `90°`),
-/// enforcing the exact integer invariant `dx == 0 || dy == 0 || dx.abs() == dy.abs()`.
-#[inline]
-pub const fn is_octilinear(a: Point, b: Point) -> bool {
-    let dx = b.x.0 - a.x.0;
-    let dy = b.y.0 - a.y.0;
-    dx == 0 || dy == 0 || dx.abs() == dy.abs()
-}
 
 /// Exact octilinear distance between `a` and `b` in nanometers (admissible A\* heuristic).
 #[inline]
@@ -410,16 +403,8 @@ impl OctEnvelope {
         out
     }
 
-    /// Axis-aligned bounding rectangle of the envelope.
-    #[inline]
-    pub const fn bbox(&self) -> Rect {
-        Rect {
-            min: Point::nm(self.x_min, self.y_min),
-            max: Point::nm(self.x_max, self.y_max),
-        }
-    }
-
     /// Returns `true` if `p` lies inside or on the boundary of this envelope.
+    #[cfg(test)]
     #[inline]
     pub const fn contains_point(&self, p: Point) -> bool {
         let x = p.x.0;

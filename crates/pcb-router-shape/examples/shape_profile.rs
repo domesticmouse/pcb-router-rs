@@ -14,12 +14,13 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
-use pcb_core::{FilledZoneKind, RouteSeed, Router, RoutingSolution};
+use pcb_core::{FilledZoneKind, Router, RoutingSolution};
 use pcb_drc::check_drc;
 use pcb_harness::with_thread_pool;
 use pcb_io::{KicadLoadOptions, load_kicad_pcb_file};
 use pcb_pour::PourPipeline;
-use pcb_router_shape::{EscapeRails, ShapeConfig, ShapeRouter, StaticIndex};
+use pcb_router_shape::bench_support::probe_setup;
+use pcb_router_shape::{ShapeConfig, ShapeRouter};
 
 fn fnv1a_u64_update(state: &mut u64, bytes: &[u8]) {
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -147,20 +148,14 @@ fn main() {
     let board = &loaded.board;
 
     // Measure static index and escape rail construction independently for phase breakdown.
-    let t_static = Instant::now();
-    let static_idx = StaticIndex::build(board, &RouteSeed::default()).unwrap_or_else(|err| {
-        eprintln!("StaticIndex::build failed: {err}");
+    let setup = probe_setup(board).unwrap_or_else(|err| {
+        eprintln!("probe_setup failed: {err}");
         process::exit(1);
     });
-    let static_ms = t_static.elapsed().as_secs_f64() * 1_000.0;
-    let static_bytes = static_idx.heap_bytes();
-
-    let t_rails = Instant::now();
-    let rails = EscapeRails::build(board);
-    let rails_ms = t_rails.elapsed().as_secs_f64() * 1_000.0;
-    let rails_bytes = rails.heap_bytes();
-    drop(static_idx);
-    drop(rails);
+    let static_ms = setup.static_ms;
+    let static_bytes = setup.static_bytes;
+    let rails_ms = setup.rails_ms;
+    let rails_bytes = setup.rails_bytes;
 
     let router = ShapeRouter::with_config(ShapeConfig {
         emit_debug_overlay: false,
