@@ -170,59 +170,82 @@ fn arb_timeline_op() -> impl Strategy<Value = TimelineOp> {
     ]
 }
 
-fn apply_op(store: &mut TimelineStore, op: &TimelineOp, zone_pool: &[Arc<FilledZone>]) {
+fn apply_op_pair(
+    bounded: &mut TimelineStore,
+    unbounded: &mut TimelineStore,
+    op: &TimelineOp,
+    zone_pool: &[Arc<FilledZone>],
+) {
     match op {
         TimelineOp::PhaseStarted(phase) => {
-            store.push(RouteEvent::PhaseStarted { phase: *phase });
+            bounded.push(RouteEvent::PhaseStarted { phase: *phase });
+            unbounded.push(RouteEvent::PhaseStarted { phase: *phase });
         }
         TimelineOp::IterationStarted {
             iteration,
             conflicting_nets,
             unrouted_nets,
         } => {
-            store.push(RouteEvent::IterationStarted {
+            let ev = RouteEvent::IterationStarted {
                 iteration: *iteration,
                 conflicting_nets: *conflicting_nets,
                 unrouted_nets: *unrouted_nets,
-            });
+            };
+            bounded.push(ev.clone());
+            unbounded.push(ev);
         }
         TimelineOp::NetRouted {
             net,
             track_seeds,
             via_seeds,
         } => {
-            let tracks = track_seeds.iter().map(|&s| make_track(*net, s)).collect();
-            let vias = via_seeds.iter().map(|&s| make_via(*net, s)).collect();
-            store.push(RouteEvent::NetRouted {
+            let tracks: Vec<Track> = track_seeds.iter().map(|&s| make_track(*net, s)).collect();
+            let vias: Vec<Via> = via_seeds.iter().map(|&s| make_via(*net, s)).collect();
+            bounded.push(RouteEvent::NetRouted {
+                net: *net,
+                tracks: tracks.clone(),
+                vias: vias.clone(),
+            });
+            unbounded.push(RouteEvent::NetRouted {
                 net: *net,
                 tracks,
                 vias,
             });
         }
         TimelineOp::NetRippedUp(net) => {
-            store.push(RouteEvent::NetRippedUp { net: *net });
+            bounded.push(RouteEvent::NetRippedUp { net: *net });
+            unbounded.push(RouteEvent::NetRippedUp { net: *net });
         }
         TimelineOp::LockedCopperAdded {
             net,
             track_seeds,
             via_seeds,
         } => {
-            let tracks = track_seeds.iter().map(|&s| make_track(*net, s)).collect();
-            let vias = via_seeds.iter().map(|&s| make_via(*net, s)).collect();
-            store.push(RouteEvent::LockedCopperAdded { tracks, vias });
+            let tracks: Vec<Track> = track_seeds.iter().map(|&s| make_track(*net, s)).collect();
+            let vias: Vec<Via> = via_seeds.iter().map(|&s| make_via(*net, s)).collect();
+            bounded.push(RouteEvent::LockedCopperAdded {
+                tracks: tracks.clone(),
+                vias: vias.clone(),
+            });
+            unbounded.push(RouteEvent::LockedCopperAdded { tracks, vias });
         }
         TimelineOp::PoursUpdated { zone_indices } => {
-            let zones = zone_indices
+            let zones: Vec<FilledZone> = zone_indices
                 .iter()
                 .map(|&idx| (*zone_pool[idx]).clone())
                 .collect();
-            store.push(RouteEvent::PoursUpdated { zones });
+            bounded.push(RouteEvent::PoursUpdated {
+                zones: zones.clone(),
+            });
+            unbounded.push(RouteEvent::PoursUpdated { zones });
         }
         TimelineOp::PushDedupedPours {
             zone_indices,
             fresh_alloc,
         } => {
-            let zones: Vec<Arc<FilledZone>> = zone_indices
+            // Allocate once when `fresh_alloc` is true so both stores observe identical
+            // `Arc` pointers (matching a real worker sharing a deduplicated pour batch).
+            let batch: Vec<Arc<FilledZone>> = zone_indices
                 .iter()
                 .map(|&idx| {
                     if *fresh_alloc {
@@ -232,7 +255,8 @@ fn apply_op(store: &mut TimelineStore, op: &TimelineOp, zone_pool: &[Arc<FilledZ
                     }
                 })
                 .collect();
-            store.push_deduped_pours(zones);
+            bounded.push_deduped_pours(batch.clone());
+            unbounded.push_deduped_pours(batch);
         }
     }
 }
@@ -266,23 +290,7 @@ proptest! {
         prop_assert_eq!(bounded.frame_at(usize::MAX), FrameSnapshot::default());
 
         for op in &ops {
-            // For PushDedupedPours with fresh_alloc=true, allocate the Arcs once so both
-            // stores receive identical Arc pointers (matching a real worker sharing a batch).
-            if let TimelineOp::PushDedupedPours {
-                zone_indices,
-                fresh_alloc: true,
-            } = op
-            {
-                let shared_batch: Vec<Arc<FilledZone>> = zone_indices
-                    .iter()
-                    .map(|&idx| Arc::new((*zone_pool[idx]).clone()))
-                    .collect();
-                bounded.push_deduped_pours(shared_batch.clone());
-                unbounded.push_deduped_pours(shared_batch);
-            } else {
-                apply_op(&mut bounded, op, &zone_pool);
-                apply_op(&mut unbounded, op, &zone_pool);
-            }
+            apply_op_pair(&mut bounded, &mut unbounded, op, &zone_pool);
 
             let evicted = bounded.evicted_count();
             prop_assert_eq!(bounded.total_events(), evicted + bounded.len());
@@ -307,10 +315,8 @@ proptest! {
                 );
             }
 
-            if !bounded.is_empty() {
-                let last_frame = bounded.frame_at(bounded.len() - 1);
-                prop_assert_eq!(bounded.frame_at(usize::MAX), last_frame);
-            }
+            let last_frame = bounded.frame_at(bounded.len() - 1);
+            prop_assert_eq!(bounded.frame_at(usize::MAX), last_frame);
         }
     }
 }

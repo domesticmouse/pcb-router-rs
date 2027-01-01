@@ -25,6 +25,10 @@ const ROTATIONS_MDEG: [i32; 6] = [0, 30_000, 45_000, 90_000, 135_000, 270_000];
 const SPARSE_NET_IDS: [NetId; 4] = [NetId(1), NetId(7), NetId(42), NetId(257)];
 const DENSE_NET_IDS: [NetId; 4] = [NetId(1), NetId(2), NetId(3), NetId(4)];
 
+fn pt_um(x_um: i64, y_um: i64) -> Point {
+    Point::nm(x_um * 1_000, y_um * 1_000)
+}
+
 fn translate_point(p: Point, dx: i64, dy: i64) -> Point {
     Point::nm(p.x.0 + dx, p.y.0 + dy)
 }
@@ -102,15 +106,47 @@ fn translate_board_and_solution(
     (tb, ts)
 }
 
+#[derive(Copy, Clone, Debug)]
+enum PadShapeKind {
+    Circle,
+    Rect,
+    Oval,
+    RoundRect,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum PadKind {
+    Smd,
+    ThtAll,
+    ThtPartial,
+    Npth,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum KeepoutLayerMode {
+    All,
+    Single,
+    InnerPair,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum ViaSpanMode {
+    Through,
+    BlindTop,
+    BuriedInner,
+    BlindBottom,
+    Microvia,
+}
+
 #[derive(Clone, Debug)]
 struct PadSpec {
     x_um: i64,
     y_um: i64,
-    shape_kind: u8,
+    shape_kind: PadShapeKind,
     w_um: i64,
     h_um: i64,
     rot_idx: usize,
-    pad_kind: u8, // 0=SMD, 1=THT(All), 2=THT(partial), 3=NPTH
+    pad_kind: PadKind,
     layer_idx: usize,
     drill_oval: bool,
     drill_um: i64,
@@ -124,7 +160,7 @@ struct KeepoutSpec {
     y_um: i64,
     w_um: i64,
     h_um: i64,
-    layer_mode: u8,
+    layer_mode: KeepoutLayerMode,
     layer_idx: usize,
     tracks: bool,
     vias: bool,
@@ -158,7 +194,7 @@ struct ViaSpec {
     net_slot: usize,
     x_um: i64,
     y_um: i64,
-    span_mode: u8, // 0=through, 1=blind top, 2=buried inner, 3=blind bottom, 4=microvia
+    span_mode: ViaSpanMode,
     diam_um: i64,
     drill_um: i64,
 }
@@ -204,15 +240,51 @@ fn arb_via_in_pad_policy() -> impl Strategy<Value = ViaInPadPolicy> {
     ]
 }
 
+fn arb_pad_shape_kind() -> impl Strategy<Value = PadShapeKind> {
+    prop_oneof![
+        Just(PadShapeKind::Circle),
+        Just(PadShapeKind::Rect),
+        Just(PadShapeKind::Oval),
+        Just(PadShapeKind::RoundRect),
+    ]
+}
+
+fn arb_pad_kind() -> impl Strategy<Value = PadKind> {
+    prop_oneof![
+        Just(PadKind::Smd),
+        Just(PadKind::ThtAll),
+        Just(PadKind::ThtPartial),
+        Just(PadKind::Npth),
+    ]
+}
+
+fn arb_keepout_layer_mode() -> impl Strategy<Value = KeepoutLayerMode> {
+    prop_oneof![
+        Just(KeepoutLayerMode::All),
+        Just(KeepoutLayerMode::Single),
+        Just(KeepoutLayerMode::InnerPair),
+    ]
+}
+
+fn arb_via_span_mode() -> impl Strategy<Value = ViaSpanMode> {
+    prop_oneof![
+        Just(ViaSpanMode::Through),
+        Just(ViaSpanMode::BlindTop),
+        Just(ViaSpanMode::BuriedInner),
+        Just(ViaSpanMode::BlindBottom),
+        Just(ViaSpanMode::Microvia),
+    ]
+}
+
 fn arb_pad_spec() -> impl Strategy<Value = PadSpec> {
     (
         1_000i64..=19_000,
         1_000i64..=19_000,
-        0u8..4,
+        arb_pad_shape_kind(),
         500i64..=1_400,
         500i64..=1_400,
         0usize..ROTATIONS_MDEG.len(),
-        0u8..4,
+        arb_pad_kind(),
         0usize..4,
         any::<bool>(),
         300i64..=700,
@@ -256,7 +328,7 @@ fn arb_keepout_spec() -> impl Strategy<Value = KeepoutSpec> {
         1_000i64..=16_000,
         1_000i64..=3_500,
         1_000i64..=3_500,
-        0u8..3,
+        arb_keepout_layer_mode(),
         0usize..4,
         any::<bool>(),
         any::<bool>(),
@@ -330,7 +402,7 @@ fn arb_via_spec() -> impl Strategy<Value = ViaSpec> {
         0usize..4,
         200i64..=19_800,
         200i64..=19_800,
-        0u8..5,
+        arb_via_span_mode(),
         100i64..=350,
         50i64..=250,
     )
@@ -444,18 +516,18 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
 
     for (pi, ps) in spec.pads.iter().enumerate() {
         let shape = match ps.shape_kind {
-            0 => PadShape::Circle {
+            PadShapeKind::Circle => PadShape::Circle {
                 diameter: Nm::from_um(ps.w_um),
             },
-            1 => PadShape::Rect {
+            PadShapeKind::Rect => PadShape::Rect {
                 width: Nm::from_um(ps.w_um),
                 height: Nm::from_um(ps.h_um),
             },
-            2 => PadShape::Oval {
+            PadShapeKind::Oval => PadShape::Oval {
                 width: Nm::from_um(ps.w_um),
                 height: Nm::from_um(ps.h_um),
             },
-            _ => {
+            PadShapeKind::RoundRect => {
                 let min_dim = ps.w_um.min(ps.h_um);
                 PadShape::RoundRect {
                     width: Nm::from_um(ps.w_um),
@@ -475,13 +547,13 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
         };
 
         let (layers, net, drill) = match ps.pad_kind {
-            0 => (
+            PadKind::Smd => (
                 LayerSet::Single(pick_layer(ps.layer_idx)),
                 ps.net_slot.map(pick_net),
                 None,
             ),
-            1 => (LayerSet::All, ps.net_slot.map(pick_net), Some(drill_shape)),
-            2 => {
+            PadKind::ThtAll => (LayerSet::All, ps.net_slot.map(pick_net), Some(drill_shape)),
+            PadKind::ThtPartial => {
                 let partial = if layer_count == 4 {
                     LayerSet::Some(vec![LayerId(0), LayerId(3)])
                 } else {
@@ -489,7 +561,7 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
                 };
                 (partial, ps.net_slot.map(pick_net), Some(drill_shape))
             }
-            _ => {
+            PadKind::Npth => {
                 // NPTH mechanical mounting hole (no copper layers, no net, drilled barrel only).
                 (LayerSet::Some(vec![]), None, Some(drill_shape))
             }
@@ -497,7 +569,7 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
 
         builder.add_pad(
             format!("P{pi}"),
-            Point::nm(ps.x_um * 1_000, ps.y_um * 1_000),
+            pt_um(ps.x_um, ps.y_um),
             shape,
             ROTATIONS_MDEG[ps.rot_idx],
             layers,
@@ -539,9 +611,9 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
 
     for (ki, ks) in spec.keepouts.iter().enumerate() {
         let layers = match ks.layer_mode {
-            0 => LayerSet::All,
-            1 => LayerSet::Single(pick_layer(ks.layer_idx)),
-            _ => {
+            KeepoutLayerMode::All => LayerSet::All,
+            KeepoutLayerMode::Single => LayerSet::Single(pick_layer(ks.layer_idx)),
+            KeepoutLayerMode::InnerPair => {
                 if layer_count == 4 {
                     LayerSet::Some(vec![LayerId(1), LayerId(2)])
                 } else {
@@ -550,8 +622,8 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
             }
         };
         let rect = Rect::new(
-            Point::nm(ks.x_um * 1_000, ks.y_um * 1_000),
-            Point::nm((ks.x_um + ks.w_um) * 1_000, (ks.y_um + ks.h_um) * 1_000),
+            pt_um(ks.x_um, ks.y_um),
+            pt_um(ks.x_um + ks.w_um, ks.y_um + ks.h_um),
         );
         board.keepouts.push(Keepout {
             name: format!("KO{ki}"),
@@ -568,17 +640,14 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
 
     for cg in &spec.copper_graphics {
         let layer = pick_layer(cg.layer_idx);
-        let p1 = Point::nm(cg.x1_um * 1_000, cg.y1_um * 1_000);
-        let p2 = Point::nm(cg.x2_um * 1_000, cg.y2_um * 1_000);
+        let p1 = pt_um(cg.x1_um, cg.y1_um);
+        let p2 = pt_um(cg.x2_um, cg.y2_um);
         if cg.is_poly {
             let x_lo = cg.x1_um.min(cg.x2_um);
             let y_lo = cg.y1_um.min(cg.y2_um);
             let x_hi = x_lo + (cg.x1_um - cg.x2_um).abs().clamp(400, 2_500);
             let y_hi = y_lo + (cg.y1_um - cg.y2_um).abs().clamp(400, 2_500);
-            let rect = Rect::new(
-                Point::nm(x_lo * 1_000, y_lo * 1_000),
-                Point::nm(x_hi * 1_000, y_hi * 1_000),
-            );
+            let rect = Rect::new(pt_um(x_lo, y_lo), pt_um(x_hi, y_hi));
             board
                 .copper_graphics
                 .push(CopperGraphic::polygon(layer, Polygon::from_rect(rect)));
@@ -598,8 +667,8 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
         .map(|ts| Track {
             net: pick_net(ts.net_slot),
             layer: pick_layer(ts.layer_idx),
-            start: Point::nm(ts.x1_um * 1_000, ts.y1_um * 1_000),
-            end: Point::nm(ts.x2_um * 1_000, ts.y2_um * 1_000),
+            start: pt_um(ts.x1_um, ts.y1_um),
+            end: pt_um(ts.x2_um, ts.y2_um),
             width: Nm::from_um(ts.width_um),
         })
         .collect();
@@ -611,23 +680,23 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
             let top = valid_layers[0];
             let bot = *valid_layers.last().unwrap();
             let (start_layer, end_layer, kind) = match vs.span_mode {
-                0 => (top, bot, ViaKind::Standard),
-                1 => (top, valid_layers[1], ViaKind::Standard),
-                2 => {
+                ViaSpanMode::Through => (top, bot, ViaKind::Standard),
+                ViaSpanMode::BlindTop => (top, valid_layers[1], ViaKind::Standard),
+                ViaSpanMode::BuriedInner => {
                     if layer_count == 4 {
                         (LayerId(1), LayerId(2), ViaKind::Standard)
                     } else {
                         (top, bot, ViaKind::Standard)
                     }
                 }
-                3 => {
+                ViaSpanMode::BlindBottom => {
                     if layer_count == 4 {
                         (LayerId(2), bot, ViaKind::Standard)
                     } else {
                         (top, bot, ViaKind::Standard)
                     }
                 }
-                _ => {
+                ViaSpanMode::Microvia => {
                     // Microvia spanning adjacent layers (or occasionally non-adjacent on 4-layer)
                     if layer_count == 4 && vs.x_um % 3 == 0 {
                         (LayerId(0), LayerId(2), ViaKind::Micro)
@@ -638,7 +707,7 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
             };
             let mut via = Via::standard(
                 pick_net(vs.net_slot),
-                Point::nm(vs.x_um * 1_000, vs.y_um * 1_000),
+                pt_um(vs.x_um, vs.y_um),
                 Nm::from_um(vs.diam_um),
                 Nm::from_um(vs.drill_um),
                 start_layer,
@@ -654,8 +723,8 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
         .iter()
         .map(|zs| {
             let rect = Rect::new(
-                Point::nm(zs.x_um * 1_000, zs.y_um * 1_000),
-                Point::nm((zs.x_um + zs.w_um) * 1_000, (zs.y_um + zs.h_um) * 1_000),
+                pt_um(zs.x_um, zs.y_um),
+                pt_um(zs.x_um + zs.w_um, zs.y_um + zs.h_um),
             );
             FilledZone {
                 net: pick_net(zs.net_slot),
@@ -685,20 +754,13 @@ fn build_board_and_solution(spec: &BoardCaseSpec) -> (Board, RoutingSolution) {
 /// `zone#1[0](N1)` -> `zone(N1)`, `copper_graphic#4` -> `copper_graphic`) so violations can be
 /// compared as a multiset across entity-order permutations.
 fn normalize_item_label(label: &str) -> String {
-    if let Some(rest) = label.strip_prefix("track#")
-        && let Some(paren) = rest.find('(')
-    {
-        return format!("track{}", &rest[paren..]);
-    }
-    if let Some(rest) = label.strip_prefix("via#")
-        && let Some(paren) = rest.find('(')
-    {
-        return format!("via{}", &rest[paren..]);
-    }
-    if let Some(rest) = label.strip_prefix("zone#")
-        && let Some(paren) = rest.find('(')
-    {
-        return format!("zone{}", &rest[paren..]);
+    for prefix in ["track", "via", "zone"] {
+        if let Some(rest) = label.strip_prefix(prefix)
+            && let Some(after_hash) = rest.strip_prefix('#')
+            && let Some(paren) = after_hash.find('(')
+        {
+            return format!("{prefix}{}", &after_hash[paren..]);
+        }
     }
     if label.starts_with("copper_graphic#") {
         return "copper_graphic".to_string();
@@ -1122,6 +1184,7 @@ proptest! {
 
         let mut perm_board = board.clone();
         let mut perm_sol = sol.clone();
+        shuffle_with_seed(&mut perm_board.nets, perm_seed ^ 0x0555);
         shuffle_with_seed(&mut perm_board.pads, perm_seed ^ 0x1111);
         shuffle_with_seed(&mut perm_board.keepouts, perm_seed ^ 0x2222);
         shuffle_with_seed(&mut perm_board.copper_graphics, perm_seed ^ 0x3333);

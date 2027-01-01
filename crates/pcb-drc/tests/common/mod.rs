@@ -20,8 +20,8 @@ use pcb_drc::{
     classify_stitching_vias,
 };
 
-pub const CLEARANCE_EPS_NM: f64 = 1.0;
-pub const ZONE_KEEPOUT_EPS_NM: f64 = 10.0;
+const CLEARANCE_EPS_NM: f64 = 1.0;
+const ZONE_KEEPOUT_EPS_NM: f64 = 10.0;
 
 /// Independent unindexed brute-force connectivity oracle (no `NetIndex`,
 /// no `AabbTree`, no `IndexedPolygon`).
