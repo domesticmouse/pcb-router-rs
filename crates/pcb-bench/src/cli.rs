@@ -94,12 +94,18 @@ pub(crate) struct CliArgs {
     pub(crate) no_svg: bool,
 
     /// Run registered routers without the copper pour pipeline.
-    #[arg(long, conflicts_with_all = ["emi_stitch", "pour_config"])]
+    #[arg(long, conflicts_with_all = ["emi_stitch", "no_emi_stitch", "pour_config"])]
     pub(crate) no_pour: bool,
 
-    /// Enable recommended EMI stitching vias in the copper pour pipeline.
-    #[arg(long, conflicts_with = "no_pour")]
+    /// Enable full recommended EMI stitching (adds Via Fence and periodic grid on top of default
+    /// Return-Path Vias and sparse-board stitching floor; overrides any `--pour-config` `emi` block).
+    #[arg(long, conflicts_with_all = ["no_pour", "no_emi_stitch"])]
     pub(crate) emi_stitch: bool,
+
+    /// Disable all Stage 3b EMI stitching passes (overrides default Return-Path Vias, sparse-board
+    /// stitching floor, and any `--pour-config` `emi` block).
+    #[arg(long, conflicts_with_all = ["emi_stitch", "no_pour"])]
+    pub(crate) no_emi_stitch: bool,
 
     /// Path to a JSON file overriding `PourPipelineConfig`.
     #[arg(
@@ -559,6 +565,7 @@ mod tests {
         let def = parse_args_from::<[&str; 0], &str>([]).unwrap();
         assert!(!def.no_pour);
         assert!(!def.emi_stitch);
+        assert!(!def.no_emi_stitch);
         assert!(def.pour_config.is_none());
 
         let no_pour = parse_args_from(["--no-pour"]).unwrap();
@@ -566,6 +573,11 @@ mod tests {
 
         let emi = parse_args_from(["--emi-stitch"]).unwrap();
         assert!(emi.emi_stitch);
+        assert!(!emi.no_emi_stitch);
+
+        let no_emi = parse_args_from(["--no-emi-stitch"]).unwrap();
+        assert!(no_emi.no_emi_stitch);
+        assert!(!no_emi.emi_stitch);
 
         let cfg = parse_args_from(["--pour-config", "pour.json"]).unwrap();
         assert_eq!(cfg.pour_config, Some(PathBuf::from("pour.json")));
@@ -573,6 +585,11 @@ mod tests {
         let both = parse_args_from(["--pour-config", "pour.json", "--emi-stitch"]).unwrap();
         assert!(both.emi_stitch);
         assert_eq!(both.pour_config, Some(PathBuf::from("pour.json")));
+
+        let both_no_emi =
+            parse_args_from(["--pour-config", "pour.json", "--no-emi-stitch"]).unwrap();
+        assert!(both_no_emi.no_emi_stitch);
+        assert_eq!(both_no_emi.pour_config, Some(PathBuf::from("pour.json")));
 
         let missing = parse_args_from(["--pour-config"]).unwrap_err();
         assert_eq!(missing.kind(), ErrorKind::InvalidValue);
@@ -585,6 +602,14 @@ mod tests {
         let conflict_emi = parse_args_from(["--no-pour", "--emi-stitch"]).unwrap_err();
         assert_eq!(conflict_emi.kind(), ErrorKind::ArgumentConflict);
         assert!(conflict_emi.to_string().contains("--no-pour"));
+
+        let conflict_no_emi = parse_args_from(["--no-pour", "--no-emi-stitch"]).unwrap_err();
+        assert_eq!(conflict_no_emi.kind(), ErrorKind::ArgumentConflict);
+        assert!(conflict_no_emi.to_string().contains("--no-pour"));
+
+        let conflict_emi_pair = parse_args_from(["--emi-stitch", "--no-emi-stitch"]).unwrap_err();
+        assert_eq!(conflict_emi_pair.kind(), ErrorKind::ArgumentConflict);
+        assert!(conflict_emi_pair.to_string().contains("--emi-stitch"));
 
         let conflict_cfg =
             parse_args_from(["--no-pour", "--pour-config", "pour.json"]).unwrap_err();
