@@ -175,7 +175,7 @@ fn compute_close_parallel_run_mm(
     }
 
     let base_clr_nm = board.rules.effective_min_clearance().0.max(0);
-    let mut max_net_clr_nm = base_clr_nm;
+    let mut max_net_clr_nm = base_clr_nm.max(ctx.net_index.clearance(None).0.max(0));
     for net in &board.nets {
         if !outline_poured_nets.contains(&net.id) {
             max_net_clr_nm = max_net_clr_nm.max(ctx.net_index.clearance(Some(net.id)).0.max(0));
@@ -284,6 +284,7 @@ fn compute_close_parallel_run_mm(
         }
     }
 
+    // Use `.fold(0.0, ...)` rather than `.sum::<f64>()`, which returns `-0.0` on an empty iterator.
     let total_nm = pair_run_nm
         .values()
         .copied()
@@ -358,26 +359,10 @@ fn adjacent_reference_mask(
     nearest
 }
 
-/// Computes `RP-001` (`return_path_coverage_pct`) and `VS-001` (`min_poured_net_stitching_vias`)
-/// sharing a single live-pour index and Through-Via **Electrical Contact** pass.
-fn compute_return_path_and_stitching_metrics(
-    ctx: &DrcContext<'_>,
-    indexed_zones: &[IndexedZonePoly<'_>],
-) -> (Option<f64>, Option<usize>) {
-    let board = ctx.board;
-    let solution = ctx.solution;
-    let layer_count = ctx.valid_layers.len();
-    let (Some(top_layer), Some(bottom_layer)) = (board.top_layer(), board.bottom_layer()) else {
-        return (None, None);
-    };
-    if layer_count < 2 {
-        return (None, None);
-    }
+type PoursByNetSlot = FxHashMap<NetId, FxHashMap<usize, Vec<usize>>>;
 
-    // 1. Index poured Filled Copper Zones (strictly `FilledZoneKind::Pour`, excluding Teardrops)
-    //    by `(net -> layer_slot -> Vec<indexed_zone_idx>)`.
-    let mut pours_by_net_slot: FxHashMap<NetId, FxHashMap<usize, Vec<usize>>> =
-        FxHashMap::default();
+fn index_poured_zones_by_net_slot(indexed_zones: &[IndexedZonePoly<'_>]) -> PoursByNetSlot {
+    let mut pours_by_net_slot: PoursByNetSlot = FxHashMap::default();
     for (idx, za) in indexed_zones.iter().enumerate() {
         if za.kind != FilledZoneKind::Pour {
             continue;
@@ -389,11 +374,12 @@ fn compute_return_path_and_stitching_metrics(
             .or_default()
             .push(idx);
     }
+    pours_by_net_slot
+}
 
-    // 2. Eligible nets for `VS-001`: nets declaring positive-area Zone Outlines on >= 2 distinct
-    //    valid layers in `board.zones`.
+fn collect_multi_layer_outline_nets(ctx: &DrcContext<'_>) -> FxHashMap<NetId, usize> {
     let mut outline_layers_by_net: FxHashMap<NetId, LayerMask> = FxHashMap::default();
-    for zo in &board.zones {
+    for zo in &ctx.board.zones {
         let l_slot = ctx.layer_slot_by_id[zo.layer.0 as usize];
         if l_slot == INVALID_LAYER_SLOT {
             continue;
@@ -405,78 +391,21 @@ fn compute_return_path_and_stitching_metrics(
                 .insert(l_slot as usize);
         }
     }
-    let mut stitch_counts: FxHashMap<NetId, usize> = FxHashMap::default();
-    for (net, mask) in outline_layers_by_net {
-        if mask.count() >= 2 {
-            stitch_counts.insert(net, 0);
-        }
-    }
+    outline_layers_by_net
+        .into_iter()
+        .filter_map(|(net, mask)| (mask.count() >= 2).then_some((net, 0)))
+        .collect()
+}
 
-    // 3. Eligible reference nets for `RP-001`: nets with actual poured copper on >= 2 distinct
-    //    valid layers in `solution.zones`.
-    let mut eligible_ref_nets: Vec<NetId> = pours_by_net_slot
-        .iter()
-        .filter_map(|(&net, slots)| (slots.len() >= 2).then_some(net))
-        .collect();
-    eligible_ref_nets.sort_unstable();
-    let eligible_ref_set: FxHashSet<NetId> = eligible_ref_nets.iter().copied().collect();
-
-    if stitch_counts.is_empty() && eligible_ref_nets.is_empty() {
-        return (None, None);
-    }
-
-    // 4. Single pass over full-stackup Through-Vias to compute live-pour Electrical Contact masks
-    //    for both `VS-001` counting and `RP-001` companion coverage.
-    let contact_eps = Nm(CONTACT_EPS_NM.ceil() as i64);
-    let mut ref_contacts_by_net: FxHashMap<NetId, Vec<(Point, LayerMask)>> = FxHashMap::default();
-
-    for via in &solution.vias {
-        if !via.is_through(top_layer, bottom_layer) {
-            continue;
-        }
-        let need_stitch = stitch_counts.contains_key(&via.net);
-        let need_ref = eligible_ref_set.contains(&via.net);
-        if !need_stitch && !need_ref {
-            continue;
-        }
-        let Some(slots) = pours_by_net_slot.get(&via.net) else {
-            continue;
-        };
-        let via_bb = via_connectivity_bbox(via, contact_eps);
-        let mut mask = LayerMask::default();
-        for (&l_slot, zone_indices) in slots {
-            let layer_id = ctx.valid_layers[l_slot];
-            if !via.spans_layer(layer_id) {
-                continue;
-            }
-            if zone_indices.iter().any(|&zi| {
-                let za = &indexed_zones[zi];
-                za.bbox.expand(contact_eps).intersects(via_bb)
-                    && via_touches_zone_poly(via, via_bb, layer_id, &za.indexed)
-            }) {
-                mask.insert(l_slot);
-            }
-        }
-        if need_stitch && mask.count() >= 2 {
-            *stitch_counts.entry(via.net).or_insert(0) += 1;
-        }
-        if need_ref && !mask.is_empty() {
-            ref_contacts_by_net
-                .entry(via.net)
-                .or_default()
-                .push((via.position, mask));
-        }
-    }
-
-    let min_poured_net_stitching_vias = stitch_counts.values().copied().min();
-
-    if eligible_ref_nets.is_empty() || solution.tracks.is_empty() || solution.vias.is_empty() {
-        return (None, min_poured_net_stitching_vias);
-    }
-
-    // 5. Add live-pour Electrical Contact masks for same-net Through-Hole Pads (THT) for `RP-001`
-    //    coverage (THT pads count for `RP-001` return-path credit, never for `VS-001` stitching).
-    for pad in &board.pads {
+fn append_tht_pour_contacts(
+    ctx: &DrcContext<'_>,
+    indexed_zones: &[IndexedZonePoly<'_>],
+    pours_by_net_slot: &PoursByNetSlot,
+    eligible_ref_set: &FxHashSet<NetId>,
+    contact_eps: Nm,
+    ref_contacts_by_net: &mut FxHashMap<NetId, Vec<(Point, LayerMask)>>,
+) {
+    for pad in &ctx.board.pads {
         if pad.drill.is_none() {
             continue;
         }
@@ -508,10 +437,20 @@ fn compute_return_path_and_stitching_metrics(
                 .push((pad.position, mask));
         }
     }
+}
 
-    // 6. Evaluate qualifying signal Through-Via transitions (`RP-001`).
+fn evaluate_return_path_coverage(
+    ctx: &DrcContext<'_>,
+    indexed_zones: &[IndexedZonePoly<'_>],
+    pours_by_net_slot: &PoursByNetSlot,
+    eligible_ref_nets: &[NetId],
+    ref_contacts_by_net: &FxHashMap<NetId, Vec<(Point, LayerMask)>>,
+    top_layer: LayerId,
+    bottom_layer: LayerId,
+) -> Option<f64> {
+    let layer_count = ctx.valid_layers.len();
     let mut tracks_by_net: FxHashMap<NetId, Vec<(usize, &Track)>> = FxHashMap::default();
-    for tr in &solution.tracks {
+    for tr in &ctx.solution.tracks {
         let l_slot = ctx.layer_slot_by_id[tr.layer.0 as usize];
         if l_slot != INVALID_LAYER_SLOT {
             tracks_by_net
@@ -527,7 +466,7 @@ fn compute_return_path_and_stitching_metrics(
     let mut covered_transitions = 0usize;
     let mut connected_slots: Vec<usize> = Vec::new();
 
-    for via in &solution.vias {
+    for via in &ctx.solution.vias {
         if !via.is_through(top_layer, bottom_layer) {
             continue;
         }
@@ -552,7 +491,7 @@ fn compute_return_path_and_stitching_metrics(
             continue;
         }
 
-        for &ref_net in &eligible_ref_nets {
+        for &ref_net in eligible_ref_nets {
             if ref_net == via.net {
                 continue;
             }
@@ -610,8 +549,101 @@ fn compute_return_path_and_stitching_metrics(
         }
     }
 
-    let return_path_coverage_pct = (total_transitions > 0)
-        .then(|| (100.0 * covered_transitions as f64 / total_transitions as f64).clamp(0.0, 100.0));
+    (total_transitions > 0)
+        .then(|| (100.0 * covered_transitions as f64 / total_transitions as f64).clamp(0.0, 100.0))
+}
+
+/// Computes `RP-001` (`return_path_coverage_pct`) and `VS-001` (`min_poured_net_stitching_vias`)
+/// sharing a single live-pour index and Through-Via **Electrical Contact** pass.
+fn compute_return_path_and_stitching_metrics(
+    ctx: &DrcContext<'_>,
+    indexed_zones: &[IndexedZonePoly<'_>],
+) -> (Option<f64>, Option<usize>) {
+    let board = ctx.board;
+    let solution = ctx.solution;
+    let (Some(top_layer), Some(bottom_layer)) = (board.top_layer(), board.bottom_layer()) else {
+        return (None, None);
+    };
+    if ctx.valid_layers.len() < 2 {
+        return (None, None);
+    }
+
+    let pours_by_net_slot = index_poured_zones_by_net_slot(indexed_zones);
+    let mut stitch_counts = collect_multi_layer_outline_nets(ctx);
+    let mut eligible_ref_nets: Vec<NetId> = pours_by_net_slot
+        .iter()
+        .filter_map(|(&net, slots)| (slots.len() >= 2).then_some(net))
+        .collect();
+    eligible_ref_nets.sort_unstable();
+    let eligible_ref_set: FxHashSet<NetId> = eligible_ref_nets.iter().copied().collect();
+
+    if stitch_counts.is_empty() && eligible_ref_nets.is_empty() {
+        return (None, None);
+    }
+
+    let contact_eps = Nm(CONTACT_EPS_NM.ceil() as i64);
+    let mut ref_contacts_by_net: FxHashMap<NetId, Vec<(Point, LayerMask)>> = FxHashMap::default();
+
+    for via in &solution.vias {
+        if !via.is_through(top_layer, bottom_layer) {
+            continue;
+        }
+        let need_stitch = stitch_counts.contains_key(&via.net);
+        let need_ref = eligible_ref_set.contains(&via.net);
+        if !need_stitch && !need_ref {
+            continue;
+        }
+        let Some(slots) = pours_by_net_slot.get(&via.net) else {
+            continue;
+        };
+        let via_bb = via_connectivity_bbox(via, contact_eps);
+        let mut mask = LayerMask::default();
+        for (&l_slot, zone_indices) in slots {
+            let layer_id = ctx.valid_layers[l_slot];
+            if !via.spans_layer(layer_id) {
+                continue;
+            }
+            if zone_indices.iter().any(|&zi| {
+                let za = &indexed_zones[zi];
+                za.bbox.expand(contact_eps).intersects(via_bb)
+                    && via_touches_zone_poly(via, via_bb, layer_id, &za.indexed)
+            }) {
+                mask.insert(l_slot);
+            }
+        }
+        if need_stitch && mask.count() >= 2 {
+            *stitch_counts.entry(via.net).or_insert(0) += 1;
+        }
+        if need_ref && !mask.is_empty() {
+            ref_contacts_by_net
+                .entry(via.net)
+                .or_default()
+                .push((via.position, mask));
+        }
+    }
+
+    let min_poured_net_stitching_vias = stitch_counts.values().copied().min();
+    if eligible_ref_nets.is_empty() || solution.tracks.is_empty() || solution.vias.is_empty() {
+        return (None, min_poured_net_stitching_vias);
+    }
+
+    append_tht_pour_contacts(
+        ctx,
+        indexed_zones,
+        &pours_by_net_slot,
+        &eligible_ref_set,
+        contact_eps,
+        &mut ref_contacts_by_net,
+    );
+    let return_path_coverage_pct = evaluate_return_path_coverage(
+        ctx,
+        indexed_zones,
+        &pours_by_net_slot,
+        &eligible_ref_nets,
+        &ref_contacts_by_net,
+        top_layer,
+        bottom_layer,
+    );
     (return_path_coverage_pct, min_poured_net_stitching_vias)
 }
 

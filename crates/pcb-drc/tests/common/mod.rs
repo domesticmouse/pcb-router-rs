@@ -2177,6 +2177,7 @@ pub fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcRe
                 *pair_run_nm.entry((a.net, net_b, a.layer)).or_insert(0.0) += merged;
             }
         }
+        // Use `.fold(0.0, ...)` rather than `.sum::<f64>()`, which returns `-0.0` on an empty iterator.
         pair_run_nm
             .values()
             .copied()
