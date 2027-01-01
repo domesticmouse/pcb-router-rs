@@ -5,7 +5,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use pcb_core::{Board, LayerId, NetId, Nm, Point, RoutingSolution, ViaKind};
+use pcb_core::{
+    Board, FilledPolygon, FilledZoneKind, LayerId, NetId, Nm, Point, Polygon, Rect,
+    RoutingSolution, ViaKind,
+};
 
 use crate::sexpr::{SExprError, line_number, skip_sexpr, skip_ws_and_comments};
 
@@ -19,6 +22,13 @@ pub struct KicadExportOptions {
     pub strip_zone_fills: bool,
     /// Strip stale top-level **Teardrop** `(zone ... (attr (teardrop ...)))` blocks.
     pub strip_teardrops: bool,
+    /// Opt-in: serialize `solution.zones` (`FilledZoneKind::Pour`) directly into matching
+    /// copper `(zone ...)` blocks as KiCad `(filled_polygon ...)` S-expressions (bridging
+    /// interior holes with exact integer **Keyhole Seams** and setting `(fill yes ...)`).
+    ///
+    /// When `false` (default), `strip_zone_fills` governs whether existing zone fills are
+    /// stripped for KiCad refill or preserved verbatim.
+    pub emit_zone_fills: bool,
 }
 
 impl Default for KicadExportOptions {
@@ -26,6 +36,7 @@ impl Default for KicadExportOptions {
         Self {
             strip_zone_fills: true,
             strip_teardrops: true,
+            emit_zone_fills: false,
         }
     }
 }
@@ -42,6 +53,11 @@ pub fn export_kicad_pcb_str(
     let emitted = serialize_routing_primitives(board, solution, metadata)?;
     let copper_layer_names: HashSet<&str> =
         metadata.layer_names.values().map(String::as_str).collect();
+    let mut zone_fill_pool = if options.emit_zone_fills {
+        Some(ZoneFillPool::build(board, solution, metadata)?)
+    } else {
+        None
+    };
 
     let trimmed = skip_ws_and_comments(source_pcb);
     if !trimmed.starts_with('(') {
@@ -107,7 +123,9 @@ pub fn export_kicad_pcb_str(
                 }
                 ZoneClass::CopperZone => {
                     out.push_str(gap);
-                    if options.strip_zone_fills {
+                    if let Some(pool) = zone_fill_pool.as_mut() {
+                        patch_zone_with_fills(source_pcb, child_slice, pool, metadata, &mut out)?;
+                    } else if options.strip_zone_fills {
                         strip_zone_for_refill(source_pcb, child_slice, &mut out)?;
                     } else {
                         out.push_str(child_slice);
@@ -288,6 +306,586 @@ fn strip_fill_yes(source_pcb: &str, fill_slice: &str, out: &mut String) -> Resul
     }
     out.push_str(fill_slice);
     Ok(())
+}
+
+fn ensure_fill_yes(source_pcb: &str, fill_slice: &str, out: &mut String) -> Result<(), KicadError> {
+    let after_tag = list_body(source_pcb, fill_slice)?;
+    let mut peek = after_tag;
+    let trimmed = skip_ws_and_comments(peek);
+    if !trimmed.is_empty()
+        && !trimmed.starts_with(')')
+        && let Ok(first_tok) = skip_sexpr(&mut peek)
+        && first_tok == "yes"
+    {
+        out.push_str(fill_slice);
+        return Ok(());
+    }
+    let tag_end = offset_in(fill_slice, after_tag);
+    out.push_str(&fill_slice[..tag_end]);
+    out.push_str(" yes");
+    out.push_str(&fill_slice[tag_end..]);
+    Ok(())
+}
+
+struct PooledPolygon<'a> {
+    poly: &'a FilledPolygon,
+    bbox: Option<Rect>,
+    consumed: bool,
+}
+
+struct ZoneFillPool<'a> {
+    /// Indexed by `(net_name, layer_name)` -> pour polygons from `solution.zones`.
+    by_net_layer: HashMap<(String, String), Vec<PooledPolygon<'a>>>,
+    /// Reverse map from KiCad integer net ID -> net name (for KiCad 6–9 `(net <id>)`).
+    net_id_to_name: HashMap<u32, &'a str>,
+    /// All copper layer names present on this board.
+    all_copper_layers: Vec<&'a str>,
+}
+
+impl<'a> ZoneFillPool<'a> {
+    fn build(
+        board: &'a Board,
+        solution: &'a RoutingSolution,
+        metadata: &'a KicadMetadata,
+    ) -> Result<Self, KicadError> {
+        let net_name_by_id: HashMap<NetId, &'a str> =
+            board.nets.iter().map(|n| (n.id, n.name.as_str())).collect();
+
+        let mut by_net_layer: HashMap<(String, String), Vec<PooledPolygon<'a>>> = HashMap::new();
+        for zone in &solution.zones {
+            if zone.kind != FilledZoneKind::Pour {
+                continue;
+            }
+            let &net_name = net_name_by_id.get(&zone.net).ok_or_else(|| {
+                KicadError::Export(format!("zone net {} not found in board.nets", zone.net))
+            })?;
+            let layer_name = resolve_layer(zone.layer, metadata)?;
+            let bucket = by_net_layer
+                .entry((net_name.to_string(), layer_name.to_string()))
+                .or_default();
+            for poly in &zone.polygons {
+                if poly.is_valid() {
+                    bucket.push(PooledPolygon {
+                        poly,
+                        bbox: poly.bbox(),
+                        consumed: false,
+                    });
+                }
+            }
+        }
+
+        let mut net_id_to_name = HashMap::new();
+        if let KicadNetEncoding::IntegerIds(map) = &metadata.net_encoding {
+            for (name, &id) in map {
+                net_id_to_name.insert(id, name.as_str());
+            }
+        }
+
+        let all_copper_layers: Vec<&'a str> =
+            metadata.layer_names.values().map(String::as_str).collect();
+
+        Ok(Self {
+            by_net_layer,
+            net_id_to_name,
+            all_copper_layers,
+        })
+    }
+
+    fn take_matching(
+        &mut self,
+        net_name: &str,
+        target_layers: &[String],
+        outline_bbox: Option<Rect>,
+    ) -> Vec<(String, &'a FilledPolygon)> {
+        let mut matched = Vec::new();
+        for layer_name in target_layers {
+            let Some(bucket) = self
+                .by_net_layer
+                .get_mut(&(net_name.to_string(), layer_name.clone()))
+            else {
+                continue;
+            };
+            for item in bucket.iter_mut() {
+                if item.consumed {
+                    continue;
+                }
+                let overlaps = match (outline_bbox, item.bbox) {
+                    (Some(zb), Some(pb)) => zb.intersects(pb),
+                    _ => true,
+                };
+                if overlaps {
+                    item.consumed = true;
+                    matched.push((layer_name.clone(), item.poly));
+                }
+            }
+        }
+        matched
+    }
+}
+
+struct ZoneHeader {
+    net_name: Option<String>,
+    target_layers: Vec<String>,
+    outline_bbox: Option<Rect>,
+}
+
+fn parse_zone_header(
+    source_pcb: &str,
+    zone_slice: &str,
+    pool: &ZoneFillPool<'_>,
+    metadata: &KicadMetadata,
+) -> Result<ZoneHeader, KicadError> {
+    let mut rest = list_body(source_pcb, zone_slice)?;
+    let mut explicit_net_name: Option<String> = None;
+    let mut net_token_name: Option<String> = None;
+    let mut target_layers: Vec<String> = Vec::new();
+    let mut outline_bbox: Option<Rect> = None;
+
+    loop {
+        let next = skip_ws_and_comments(rest);
+        if next.is_empty() || next.starts_with(')') {
+            break;
+        }
+        let child = skip_sexpr_in(source_pcb, &mut rest)?;
+        match list_tag(child) {
+            Some("net_name") => {
+                let mut inner = list_body(source_pcb, child)?;
+                if let Ok(tok) = skip_sexpr_in(source_pcb, &mut inner) {
+                    explicit_net_name = Some(unquote_simple_atom(tok).to_string());
+                }
+            }
+            Some("net") => {
+                let mut inner = list_body(source_pcb, child)?;
+                if let Ok(tok) = skip_sexpr_in(source_pcb, &mut inner) {
+                    if tok.starts_with('"') {
+                        net_token_name = Some(unquote_simple_atom(tok).to_string());
+                    } else if let Ok(id) = tok.parse::<u32>()
+                        && let Some(&name) = pool.net_id_to_name.get(&id)
+                    {
+                        net_token_name = Some(name.to_string());
+                    }
+                }
+            }
+            Some("layer" | "layers") => {
+                let mut inner = list_body(source_pcb, child)?;
+                loop {
+                    let t_next = skip_ws_and_comments(inner);
+                    if t_next.is_empty() || t_next.starts_with(')') {
+                        break;
+                    }
+                    let tok = skip_sexpr_in(source_pcb, &mut inner)?;
+                    let name = unquote_simple_atom(tok);
+                    match name {
+                        "*.Cu" => {
+                            for &l in &pool.all_copper_layers {
+                                push_unique_layer(&mut target_layers, l);
+                            }
+                        }
+                        "F&B.Cu" => {
+                            for &l in &["F.Cu", "B.Cu"] {
+                                if pool.all_copper_layers.contains(&l) {
+                                    push_unique_layer(&mut target_layers, l);
+                                }
+                            }
+                        }
+                        _ if pool.all_copper_layers.contains(&name) => {
+                            push_unique_layer(&mut target_layers, name);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("polygon") => {
+                outline_bbox = parse_polygon_bbox(source_pcb, child, metadata)?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ZoneHeader {
+        net_name: explicit_net_name.or(net_token_name),
+        target_layers,
+        outline_bbox,
+    })
+}
+
+fn push_unique_layer(target_layers: &mut Vec<String>, name: &str) {
+    if !target_layers.iter().any(|x| x == name) {
+        target_layers.push(name.to_string());
+    }
+}
+
+fn parse_polygon_bbox(
+    source_pcb: &str,
+    polygon_slice: &str,
+    metadata: &KicadMetadata,
+) -> Result<Option<Rect>, KicadError> {
+    let mut rest = list_body(source_pcb, polygon_slice)?;
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    let mut count = 0usize;
+
+    loop {
+        let next = skip_ws_and_comments(rest);
+        if next.is_empty() || next.starts_with(')') {
+            break;
+        }
+        let child = skip_sexpr_in(source_pcb, &mut rest)?;
+        if list_tag(child) == Some("pts") {
+            let mut pts_rest = list_body(source_pcb, child)?;
+            loop {
+                let p_next = skip_ws_and_comments(pts_rest);
+                if p_next.is_empty() || p_next.starts_with(')') {
+                    break;
+                }
+                let pt_expr = skip_sexpr_in(source_pcb, &mut pts_rest)?;
+                if list_tag(pt_expr) == Some("xy") {
+                    let mut xy_rest = list_body(source_pcb, pt_expr)?;
+                    if let (Ok(xs), Ok(ys)) = (
+                        skip_sexpr_in(source_pcb, &mut xy_rest),
+                        skip_sexpr_in(source_pcb, &mut xy_rest),
+                    ) && let (Ok(xmm), Ok(ymm)) = (xs.parse::<f64>(), ys.parse::<f64>())
+                    {
+                        let p = metadata.coord_transform.from_kicad_mm((xmm, ymm));
+                        min_x = min_x.min(p.x.0);
+                        min_y = min_y.min(p.y.0);
+                        max_x = max_x.max(p.x.0);
+                        max_y = max_y.max(p.y.0);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if count == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(Rect::new(
+            Point::new(Nm(min_x), Nm(min_y)),
+            Point::new(Nm(max_x), Nm(max_y)),
+        )))
+    }
+}
+
+fn patch_zone_with_fills(
+    source_pcb: &str,
+    zone_slice: &str,
+    pool: &mut ZoneFillPool<'_>,
+    metadata: &KicadMetadata,
+    out: &mut String,
+) -> Result<(), KicadError> {
+    let header = parse_zone_header(source_pcb, zone_slice, pool, metadata)?;
+    let matched = match header.net_name.as_deref() {
+        Some(net_name) => pool.take_matching(net_name, &header.target_layers, header.outline_bbox),
+        None => Vec::new(),
+    };
+    let has_fills = !matched.is_empty();
+
+    let mut rest = list_body(source_pcb, zone_slice)?;
+    let header_end = offset_in(zone_slice, rest);
+    out.push_str(&zone_slice[..header_end]);
+
+    loop {
+        let gap_start = offset_in(zone_slice, rest);
+        let next = skip_ws_and_comments(rest);
+        if next.is_empty() || next.starts_with(')') {
+            let tail = &zone_slice[gap_start..];
+            if has_fills {
+                for (layer_name, poly) in &matched {
+                    let ring = flatten_filled_polygon_keyhole(poly);
+                    if ring.len() < 3 {
+                        continue;
+                    }
+                    out.push_str("\n\t\t(filled_polygon\n\t\t\t(layer ");
+                    write_quoted_sexpr(out, layer_name);
+                    out.push_str(")\n\t\t\t(pts");
+                    for (idx, &pt) in ring.iter().enumerate() {
+                        if idx % 4 == 0 {
+                            out.push_str("\n\t\t\t\t");
+                        } else {
+                            out.push(' ');
+                        }
+                        let (xmm, ymm) = metadata.coord_transform.to_kicad_mm(pt);
+                        out.push_str("(xy ");
+                        write_mm(out, xmm);
+                        out.push(' ');
+                        write_mm(out, ymm);
+                        out.push(')');
+                    }
+                    out.push_str("\n\t\t\t)\n\t\t)");
+                }
+            }
+            out.push_str(tail);
+            return Ok(());
+        }
+        let expr_start = offset_in(zone_slice, next);
+        let child = skip_sexpr_in(source_pcb, &mut rest)?;
+        let gap = &zone_slice[gap_start..expr_start];
+
+        match list_tag(child) {
+            Some("filled_polygon") => {
+                push_gap_comments(out, gap);
+            }
+            Some("fill") => {
+                out.push_str(gap);
+                if has_fills {
+                    ensure_fill_yes(source_pcb, child, out)?;
+                } else {
+                    strip_fill_yes(source_pcb, child, out)?;
+                }
+            }
+            _ => {
+                out.push_str(gap);
+                out.push_str(child);
+            }
+        }
+    }
+}
+
+/// Flatten a hole-aware [`FilledPolygon`] (`outer \ union(holes)`) into a single closed
+/// vertex ring compatible with KiCad's `(filled_polygon (pts ...))` format by bridging each
+/// interior hole to the outer ring with a non-crossing zero-width **Keyhole Seam** using
+/// exact `i128` arithmetic (Eberly's ear-clipping hole-bridging algorithm).
+pub(crate) fn flatten_filled_polygon_keyhole(fp: &FilledPolygon) -> Vec<Point> {
+    let mut ring = clean_ring(&fp.outer.vertices);
+    if ring.len() < 3 {
+        return Vec::new();
+    }
+    // Ensure outer ring is CCW (positive signed area in mathematical +Y up).
+    if Polygon::new(ring.clone())
+        .twice_signed_area_i128()
+        .is_negative()
+    {
+        ring.reverse();
+    }
+    if fp.holes.is_empty() {
+        return ring;
+    }
+
+    // Collect valid holes oriented CW (negative signed area) and sort by rightmost vertex descending.
+    let mut holes: Vec<(Vec<Point>, usize)> = fp
+        .holes
+        .iter()
+        .filter_map(|h| {
+            let mut verts = clean_ring(&h.vertices);
+            if verts.len() < 3 {
+                return None;
+            }
+            if Polygon::new(verts.clone())
+                .twice_signed_area_i128()
+                .is_positive()
+            {
+                verts.reverse();
+            }
+            let m_idx = rightmost_vertex_index(&verts);
+            Some((verts, m_idx))
+        })
+        .collect();
+
+    holes.sort_by(|(ha, ma), (hb, mb)| {
+        let pa = ha[*ma];
+        let pb = hb[*mb];
+        pb.x.cmp(&pa.x).then_with(|| pb.y.cmp(&pa.y))
+    });
+
+    for (hole, m_idx) in holes {
+        let m = hole[m_idx];
+        let Some(p_idx) = find_bridge_vertex(&ring, m) else {
+            continue;
+        };
+        let mut merged = Vec::with_capacity(ring.len() + hole.len() + 2);
+        merged.extend_from_slice(&ring[..=p_idx]);
+        merged.extend_from_slice(&hole[m_idx..]);
+        merged.extend_from_slice(&hole[..=m_idx]);
+        merged.extend_from_slice(&ring[p_idx..]);
+        ring = merged;
+    }
+
+    ring
+}
+
+fn clean_ring(verts: &[Point]) -> Vec<Point> {
+    let mut out = Vec::with_capacity(verts.len());
+    for &p in verts {
+        if out.last().copied() != Some(p) {
+            out.push(p);
+        }
+    }
+    if out.len() > 1 && out.first() == out.last() {
+        out.pop();
+    }
+    out
+}
+
+fn rightmost_vertex_index(ring: &[Point]) -> usize {
+    ring.iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.x.cmp(&b.x).then_with(|| a.y.cmp(&b.y)))
+        .map_or(0, |(idx, _)| idx)
+}
+
+#[inline]
+fn cross_2d(ox: i128, oy: i128, ax: i128, ay: i128, bx: i128, by: i128) -> i128 {
+    (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+}
+
+#[inline]
+fn cross_pts(o: Point, a: Point, b: Point) -> i128 {
+    cross_2d(
+        i128::from(o.x.0),
+        i128::from(o.y.0),
+        i128::from(a.x.0),
+        i128::from(a.y.0),
+        i128::from(b.x.0),
+        i128::from(b.y.0),
+    )
+}
+
+fn in_interior_cone(prev: Point, curr: Point, next: Point, target: Point) -> bool {
+    let c1 = cross_pts(prev, curr, target);
+    let c2 = cross_pts(curr, next, target);
+    if cross_pts(prev, curr, next) >= 0 {
+        c1 >= 0 && c2 >= 0
+    } else {
+        c1 >= 0 || c2 >= 0
+    }
+}
+
+fn select_vertex_occurrence(ring: &[Point], target_pt: Point, m: Point, fallback: usize) -> usize {
+    let n = ring.len();
+    for (i, &pt) in ring.iter().enumerate() {
+        if pt == target_pt {
+            let prev = i.checked_sub(1).map_or(ring[n - 1], |j| ring[j]);
+            let next = if i + 1 == n { ring[0] } else { ring[i + 1] };
+            if in_interior_cone(prev, pt, next, m) {
+                return i;
+            }
+        }
+    }
+    fallback
+}
+
+fn find_bridge_vertex(ring: &[Point], m: Point) -> Option<usize> {
+    let n = ring.len();
+    let mx = i128::from(m.x.0);
+    let my = i128::from(m.y.0);
+
+    // 1. Cast +X ray from M to find closest intersection (num / den, den > 0) with any non-horizontal edge of `ring`.
+    let mut best_hit: Option<(i128, i128, usize, usize, bool)> = None;
+
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (lo_i, hi_i) = if ring[i].y <= ring[j].y {
+            (i, j)
+        } else {
+            (j, i)
+        };
+        let lo = ring[lo_i];
+        let hi = ring[hi_i];
+        let (lox, loy) = (i128::from(lo.x.0), i128::from(lo.y.0));
+        let (hix, hiy) = (i128::from(hi.x.0), i128::from(hi.y.0));
+
+        if loy == hiy || loy > my || hiy < my {
+            continue;
+        }
+
+        let dy = hiy - loy;
+        let num = lox * dy + (my - loy) * (hix - lox);
+        if num < mx * dy {
+            continue;
+        }
+        let (hit_a, hit_b, exact_v) = if loy == my {
+            (lo_i, lo_i, true)
+        } else if hiy == my {
+            (hi_i, hi_i, true)
+        } else {
+            (lo_i, hi_i, false)
+        };
+
+        let better = best_hit.is_none_or(|(bn, bd, _, _, _)| {
+            matches!((num * bd).cmp(&(bn * dy)), std::cmp::Ordering::Less)
+        });
+        if better {
+            best_hit = Some((num, dy, hit_a, hit_b, exact_v));
+        }
+    }
+
+    let (ix_num, den, a_idx, b_idx, exact_vertex) = best_hit?;
+    if exact_vertex {
+        return Some(select_vertex_occurrence(ring, ring[a_idx], m, a_idx));
+    }
+
+    // 2. Choose endpoint P of the intersected edge with larger X (tie-break: closer Y to M.y).
+    let (a, b) = (ring[a_idx], ring[b_idx]);
+    let p_idx = match a.x.cmp(&b.x) {
+        std::cmp::Ordering::Greater => a_idx,
+        std::cmp::Ordering::Less => b_idx,
+        std::cmp::Ordering::Equal => {
+            if (i128::from(a.y.0) - my).abs() <= (i128::from(b.y.0) - my).abs() {
+                a_idx
+            } else {
+                b_idx
+            }
+        }
+    };
+    let p = ring[p_idx];
+
+    // 3. Find any vertex R of `ring` inside/on triangle (M, I, P) minimizing angle to +X ray.
+    let (msx, msy) = (mx * den, my * den);
+    let (isx, isy) = (ix_num, my * den);
+    let (psx, psy) = (i128::from(p.x.0) * den, i128::from(p.y.0) * den);
+    let tri = cross_2d(msx, msy, isx, isy, psx, psy);
+
+    let mut chosen_idx = p_idx;
+    if tri != 0 {
+        let ((b1x, b1y), (b2x, b2y)) = if tri.is_positive() {
+            ((isx, isy), (psx, psy))
+        } else {
+            ((psx, psy), (isx, isy))
+        };
+        let mut best: Option<(i128, i128)> = None; // (abs_dy, dx)
+
+        for (r_idx, &r) in ring.iter().enumerate() {
+            if r == p {
+                continue;
+            }
+            let (rx, ry) = (i128::from(r.x.0), i128::from(r.y.0));
+            let (rsx, rsy) = (rx * den, ry * den);
+            if cross_2d(msx, msy, b1x, b1y, rsx, rsy).is_negative()
+                || cross_2d(b1x, b1y, b2x, b2y, rsx, rsy).is_negative()
+                || cross_2d(b2x, b2y, msx, msy, rsx, rsy).is_negative()
+            {
+                continue;
+            }
+
+            let dx = rx - mx;
+            let abs_dy = (ry - my).abs();
+            let better = match best {
+                None => true,
+                Some((b_dy, b_dx)) => match (abs_dy * b_dx).cmp(&(b_dy * dx)) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => {
+                        matches!((dx, abs_dy).cmp(&(b_dx, b_dy)), std::cmp::Ordering::Less)
+                    }
+                    std::cmp::Ordering::Greater => false,
+                },
+            };
+            if better {
+                best = Some((abs_dy, dx));
+                chosen_idx = r_idx;
+            }
+        }
+    }
+
+    Some(select_vertex_occurrence(
+        ring,
+        ring[chosen_idx],
+        m,
+        chosen_idx,
+    ))
 }
 
 fn skip_sexpr_in<'a>(source_pcb: &str, rest: &mut &'a str) -> Result<&'a str, KicadError> {
@@ -1021,5 +1619,513 @@ mod tests {
             zones: vec![],
         };
         assert!(serialize_routing_primitives(&empty_board, &via_sol, &loaded.metadata).is_err());
+    }
+
+    #[test]
+    fn ensure_fill_yes_and_zone_header_and_split_zone_bbox_matching() {
+        // ensure_fill_yes inserts `yes` when missing and preserves when already present.
+        let mut out = String::new();
+        let no_yes = "(fill (thermal_gap 0.2))";
+        ensure_fill_yes(no_yes, no_yes, &mut out).unwrap();
+        assert_eq!(out, "(fill yes (thermal_gap 0.2))");
+
+        out.clear();
+        let has_yes = "(fill yes (thermal_gap 0.2))";
+        ensure_fill_yes(has_yes, has_yes, &mut out).unwrap();
+        assert_eq!(out, "(fill yes (thermal_gap 0.2))");
+
+        out.clear();
+        let empty_fill = "(fill)";
+        ensure_fill_yes(empty_fill, empty_fill, &mut out).unwrap();
+        assert_eq!(out, "(fill yes)");
+
+        // Split zones on the same (net, layer) with KiCad 10 `(net "GND")`, `(layers "*.Cu")`,
+        // `(layers "F&B.Cu")`, and empty-fill zone stripping `yes`.
+        let k10_pcb = r#"(kicad_pcb (version 20260101) (generator pcbnew)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+  (zone (net "GND") (layers "*.Cu" "F.Cu") (fill (thermal_gap 0.2))
+    (polygon (pts (xy 0 0) (xy 15 0) (xy 15 20) (xy 0 20))))
+  (zone (net "GND") (layers "F&B.Cu" "B.Cu") (fill yes (thermal_gap 0.2))
+    (polygon (pts (xy 25 0) (xy 40 0) (xy 40 20) (xy 25 20))))
+  (zone (net "VCC") (layer "F.Cu") (fill yes (thermal_gap 0.2))
+    (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))
+)"#;
+        let loaded =
+            parse_kicad_pcb_str(k10_pcb, None, &KicadLoadOptions::default()).expect("parse k10");
+        let gnd = loaded
+            .board
+            .nets
+            .iter()
+            .find(|n| n.name == "GND")
+            .unwrap()
+            .id;
+        // 5-vertex polygon in the right zone (x in 26..38) to exercise line wrapping (idx % 4 == 0)
+        // and verify it is NOT assigned to the left zone (x in 0..15).
+        let right_poly = FilledPolygon::solid(Polygon::new(vec![
+            Point::mm(26.0, 2.0),
+            Point::mm(38.0, 2.0),
+            Point::mm(38.0, 18.0),
+            Point::mm(32.0, 19.0),
+            Point::mm(26.0, 18.0),
+        ]));
+        let sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![right_poly],
+            }],
+        };
+        let opts = KicadExportOptions {
+            emit_zone_fills: true,
+            ..KicadExportOptions::default()
+        };
+        let exported =
+            export_kicad_pcb_str(k10_pcb, &loaded.board, &sol, &loaded.metadata, &opts).unwrap();
+        // Left zone (no matching fill) must stay unfilled; right zone must have `(fill yes ...)`
+        // and 1 `(filled_polygon ...)` wrapped onto a second line; VCC zone must have `yes` stripped.
+        assert_eq!(exported.matches("(filled_polygon").count(), 1);
+        assert_eq!(exported.matches("(fill yes").count(), 1);
+        assert_eq!(exported.matches("\n\t\t\t\t(xy ").count(), 2);
+        // Verify the filled_polygon was placed inside the RIGHT zone (not the left zone).
+        let right_zone_pos = exported.find(r#"(layers "F&B.Cu""#).unwrap();
+        let filled_pos = exported.find("(filled_polygon").unwrap();
+        assert!(filled_pos > right_zone_pos);
+        let re = parse_kicad_pcb_str(&exported, None, &KicadLoadOptions::default()).unwrap();
+        assert_eq!(re.metadata.filled_polygons_count, 1);
+
+        // 3-vertex triangle filled polygon must still be emitted (kills `< 3` -> `<= 3` / `== 3`).
+        let tri_sol = RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![pcb_core::FilledZone {
+                net: gnd,
+                layer: LayerId(1),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::new(vec![
+                    Point::mm(26.0, 2.0),
+                    Point::mm(38.0, 2.0),
+                    Point::mm(32.0, 18.0),
+                ]))],
+            }],
+        };
+        let exported_tri =
+            export_kicad_pcb_str(k10_pcb, &loaded.board, &tri_sol, &loaded.metadata, &opts)
+                .unwrap();
+        assert_eq!(exported_tri.matches("(filled_polygon").count(), 1);
+
+        // KiCad 6-9 integer `(net 1)` without `(net_name ...)` and empty `(polygon)` bbox.
+        let k8_pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "GND")
+  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+  (zone (net 1) (layer "F.Cu") (fill (thermal_gap 0.2))
+    (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19))))
+)"#;
+        let l8 = parse_kicad_pcb_str(k8_pcb, None, &KicadLoadOptions::default()).unwrap();
+        let g8 = l8.board.nets.iter().find(|n| n.name == "GND").unwrap().id;
+        let s8 = RoutingSolution {
+            tracks: vec![],
+            vias: vec![],
+            zones: vec![pcb_core::FilledZone {
+                net: g8,
+                layer: LayerId(0),
+                kind: FilledZoneKind::Pour,
+                clearance: None,
+                polygons: vec![FilledPolygon::solid(Polygon::new(vec![
+                    Point::mm(2.0, 2.0),
+                    Point::mm(10.0, 2.0),
+                    Point::mm(10.0, 10.0),
+                    Point::mm(2.0, 10.0),
+                ]))],
+            }],
+        };
+        let e8 = export_kicad_pcb_str(k8_pcb, &l8.board, &s8, &l8.metadata, &opts).unwrap();
+        assert!(e8.contains("(fill yes (thermal_gap 0.2))"));
+        assert_eq!(e8.matches("(filled_polygon").count(), 1);
+
+        // Empty polygon returns None from parse_polygon_bbox; non-empty returns exact Rect.
+        let empty_poly = "(polygon (pts))";
+        assert!(
+            parse_polygon_bbox(empty_poly, empty_poly, &l8.metadata)
+                .unwrap()
+                .is_none()
+        );
+        let rect_poly = "(polygon (pts (xy 2 4) (xy 10 4) (xy 10 12) (xy 2 12)))";
+        let bbox = parse_polygon_bbox(rect_poly, rect_poly, &l8.metadata)
+            .unwrap()
+            .expect("non-empty polygon bbox");
+        assert_eq!(bbox.width(), Nm::from_mm(8.0));
+        assert_eq!(bbox.height(), Nm::from_mm(8.0));
+
+        // Direct parse_zone_header checks on a 3-layer board for `*.Cu`, `F&B.Cu`, and explicit layers.
+        let k3_pcb = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "GND")
+  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+)"#;
+        let l3 = parse_kicad_pcb_str(k3_pcb, None, &KicadLoadOptions::default()).unwrap();
+        let empty_sol = RoutingSolution::default();
+        let pool = ZoneFillPool::build(&l3.board, &empty_sol, &l3.metadata).unwrap();
+        let z_star = r#"(zone (net_name "GND") (layers "*.Cu" "F.Cu" "B.Cu"))"#;
+        let h_star = parse_zone_header(z_star, z_star, &pool, &l3.metadata).unwrap();
+        assert_eq!(h_star.net_name.as_deref(), Some("GND"));
+        assert_eq!(h_star.target_layers, vec!["F.Cu", "In1.Cu", "B.Cu"]);
+
+        let z_fb = r#"(zone (net 1) (layers "F&B.Cu" "F.Cu" "F.SilkS"))"#;
+        let h_fb = parse_zone_header(z_fb, z_fb, &pool, &l3.metadata).unwrap();
+        assert_eq!(h_fb.net_name.as_deref(), Some("GND"));
+        assert_eq!(h_fb.target_layers, vec!["F.Cu", "B.Cu"]);
+
+        let z_explicit = r#"(zone (net 1) (layers "In1.Cu" "In1.Cu" "F.SilkS"))"#;
+        let h_exp = parse_zone_header(z_explicit, z_explicit, &pool, &l3.metadata).unwrap();
+        assert_eq!(h_exp.target_layers, vec!["In1.Cu"]);
+    }
+
+    #[test]
+    fn keyhole_bridging_covers_concave_reflex_slanted_exact_and_shared_vertices() {
+        // 1. Degenerate outer & clean_ring duplicate/closing removal.
+        assert!(
+            flatten_filled_polygon_keyhole(&FilledPolygon::solid(Polygon::new(vec![
+                Point::mm(0.0, 0.0),
+                Point::mm(1.0, 0.0),
+            ])))
+            .is_empty()
+        );
+        let cleaned = clean_ring(&[
+            Point::mm(0.0, 0.0),
+            Point::mm(0.0, 0.0),
+            Point::mm(5.0, 0.0),
+            Point::mm(5.0, 5.0),
+            Point::mm(0.0, 0.0),
+        ]);
+        assert_eq!(cleaned.len(), 3);
+        assert_eq!(clean_ring(&[Point::mm(1.0, 1.0)]).len(), 1);
+        assert_eq!(
+            rightmost_vertex_index(&[
+                Point::mm(1.0, 0.0),
+                Point::mm(2.0, 5.0),
+                Point::mm(5.0, 3.0),
+            ]),
+            2
+        );
+
+        // 3-vertex triangle outer with 3-vertex triangle hole (kills `< 3` -> `<= 3` / `== 3`).
+        let tri_fp = FilledPolygon::new(
+            Polygon::new(vec![
+                Point::mm(0.0, 0.0),
+                Point::mm(20.0, 0.0),
+                Point::mm(10.0, 20.0),
+            ]),
+            vec![Polygon::new(vec![
+                Point::mm(8.0, 4.0),
+                Point::mm(10.0, 8.0),
+                Point::mm(12.0, 4.0),
+            ])],
+        );
+        let tri_ring = Polygon::new(flatten_filled_polygon_keyhole(&tri_fp));
+        assert_eq!(
+            tri_ring.twice_signed_area_i128().unsigned_abs() / 2,
+            tri_fp.area_nm2()
+        );
+
+        // 2. CW outer + CCW hole + degenerate 2-vertex hole -> reversed properly, exact net area.
+        let cw_outer = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(0.0, 20.0),
+            Point::mm(20.0, 20.0),
+            Point::mm(20.0, 0.0),
+        ]);
+        let ccw_hole = Polygon::new(vec![
+            Point::mm(5.0, 5.0),
+            Point::mm(10.0, 5.0),
+            Point::mm(10.0, 10.0),
+            Point::mm(5.0, 10.0),
+        ]);
+        let deg_hole = Polygon::new(vec![Point::mm(1.0, 1.0), Point::mm(2.0, 1.0)]);
+        let fp = FilledPolygon::new(cw_outer, vec![ccw_hole, deg_hole]);
+        let ring = flatten_filled_polygon_keyhole(&fp);
+        let poly = Polygon::new(ring);
+        assert_eq!(
+            poly.twice_signed_area_i128().unsigned_abs() / 2,
+            fp.area_nm2()
+        );
+        assert!(poly.contains_point(Point::mm(2.0, 2.0)));
+        assert!(!poly.contains_point(Point::mm(7.5, 7.5)));
+
+        // 3. Concave polygon with two reflex vertices inside triangle (M, I, P) at different angles
+        //    and two collinear reflex vertices at different distances (tests tri > 0 and tri < 0).
+        // Outer CCW polygon with a right-side slanted wall (20,0)->(24,10)->(20,20) and an inward
+        // notch creating reflex vertices at (14,12) [closer, smaller angle] and (16,14) [same angle, farther]
+        // plus (15,15) [larger angle].
+        let concave_outer = Polygon::new(vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(24.0, 10.0),
+            Point::mm(20.0, 20.0),
+            Point::mm(18.0, 20.0),
+            Point::mm(16.0, 14.0),
+            Point::mm(14.0, 12.0),
+            Point::mm(15.0, 15.0),
+            Point::mm(12.0, 20.0),
+            Point::mm(0.0, 20.0),
+        ]);
+        // Hole with rightmost vertex M = (10, 10): +X ray hits slanted edge (20,0)->(24,10) at exact vertex (24,10)
+        // and another hole with M = (10, 8) hitting interior of (20,0)->(24,10) (tri < 0),
+        // and a hole with M = (10, 11) hitting interior of (24,10)->(20,20) (tri > 0) with reflex vertices in triangle!
+        let hole_upper = Polygon::new(vec![
+            Point::mm(4.0, 11.0),
+            Point::mm(4.0, 13.0),
+            Point::mm(10.0, 13.0),
+            Point::mm(10.0, 11.0),
+        ]);
+        let hole_lower = Polygon::new(vec![
+            Point::mm(4.0, 6.0),
+            Point::mm(4.0, 8.0),
+            Point::mm(10.0, 8.0),
+            Point::mm(10.0, 6.0),
+        ]);
+        let fp_concave = FilledPolygon::new(concave_outer, vec![hole_upper, hole_lower]);
+        let ring_c = flatten_filled_polygon_keyhole(&fp_concave);
+        let poly_c = Polygon::new(ring_c.clone());
+        assert_eq!(
+            poly_c.twice_signed_area_i128().unsigned_abs() / 2,
+            fp_concave.area_nm2()
+        );
+        assert!(poly_c.contains_point(Point::mm(2.0, 10.0)));
+        assert!(!poly_c.contains_point(Point::mm(7.0, 12.0)));
+        assert!(!poly_c.contains_point(Point::mm(7.0, 7.0)));
+
+        // 4. Direct unit tests on find_bridge_vertex & in_interior_cone & select_vertex_occurrence:
+        // Horizontal edge hit on +X ray.
+        let l_shape = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(10.0, 5.0),
+            Point::mm(20.0, 5.0),
+            Point::mm(20.0, 10.0),
+            Point::mm(0.0, 10.0),
+        ];
+        // M = (4, 5) casts +X ray along horizontal edge (10,5)->(20,5), hitting (10,5) at index 2.
+        assert_eq!(find_bridge_vertex(&l_shape, Point::mm(4.0, 5.0)), Some(2));
+        // Exact vertex hit on slanted edge: M = (4, 5) in diamond -> hits (20, 5) at index 1.
+        let diamond = vec![
+            Point::mm(10.0, 0.0),
+            Point::mm(20.0, 5.0),
+            Point::mm(10.0, 10.0),
+            Point::mm(0.0, 5.0),
+        ];
+        assert_eq!(find_bridge_vertex(&diamond, Point::mm(5.0, 5.0)), Some(1));
+
+        // Reflex vertex strictly inside triangle (M, I, P) must be chosen over P.
+        let notched = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 10.0), // index 2 (P candidate for M=(5,7) hitting x=20)
+            Point::mm(12.0, 8.0),  // index 3 (reflex vertex inside triangle (5,7)-(20,7)-(20,10))
+            Point::mm(15.0, 9.0),  // index 4 (reflex vertex at larger angle)
+            Point::mm(0.0, 10.0),
+        ];
+        assert_eq!(find_bridge_vertex(&notched, Point::mm(5.0, 7.0)), Some(3));
+
+        // Two collinear reflex vertices inside triangle: closer one must win.
+        let collinear_reflex = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 10.0),
+            Point::mm(15.0, 9.0), // dx=10, dy=2 (slope 0.2, dist2=104)
+            Point::mm(10.0, 8.0), // dx=5, dy=1 (slope 0.2, dist2=26 -> closer!)
+            Point::mm(0.0, 10.0),
+        ];
+        assert_eq!(
+            find_bridge_vertex(&collinear_reflex, Point::mm(5.0, 7.0)),
+            Some(4)
+        );
+
+        // Vertical edge tie-break with non-zero Y: closer Y endpoint wins.
+        let box_ring = vec![
+            Point::mm(0.0, 10.0),
+            Point::mm(20.0, 10.0),
+            Point::mm(20.0, 20.0),
+            Point::mm(0.0, 20.0),
+        ];
+        assert_eq!(find_bridge_vertex(&box_ring, Point::mm(5.0, 12.0)), Some(1));
+        assert_eq!(find_bridge_vertex(&box_ring, Point::mm(5.0, 18.0)), Some(2));
+        // Exact vertex hit when loy == my (kills `loy > my` -> `loy >= my`).
+        assert_eq!(find_bridge_vertex(&box_ring, Point::mm(5.0, 10.0)), Some(1));
+        // Point directly ON the right vertical edge (num == mx * dy) still hits it (kills `<` -> `<=`).
+        assert_eq!(
+            find_bridge_vertex(&box_ring, Point::mm(20.0, 12.0)),
+            Some(1)
+        );
+        // Point outside to the right hits nothing -> None.
+        assert_eq!(find_bridge_vertex(&box_ring, Point::mm(30.0, 15.0)), None);
+
+        // Two competing edges with DIFFERENT dy and non-zero loy:
+        // 1) (16,2)->(22,8) has dy=6, at y=6 x=20 vs vertical (19,0)->(19,10) at x=19 (kills hiy-loy -> +).
+        let diff_dy = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(19.0, 0.0),
+            Point::mm(19.0, 10.0),
+            Point::mm(24.0, 10.0),
+            Point::mm(22.0, 8.0),
+            Point::mm(16.0, 2.0),
+            Point::mm(24.0, 2.0),
+            Point::mm(24.0, 12.0),
+            Point::mm(0.0, 12.0),
+        ];
+        assert_eq!(find_bridge_vertex(&diff_dy, Point::mm(5.0, 6.0)), Some(2));
+        // 2) (26,2)->(20,8) has at y=6 x=22 vs vertical (19,0)->(19,10) at x=19 (kills my-loy -> +).
+        let diff_loy = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(19.0, 0.0),
+            Point::mm(19.0, 10.0),
+            Point::mm(28.0, 10.0),
+            Point::mm(20.0, 8.0),
+            Point::mm(26.0, 2.0),
+            Point::mm(28.0, 2.0),
+            Point::mm(28.0, 12.0),
+            Point::mm(0.0, 12.0),
+        ];
+        assert_eq!(find_bridge_vertex(&diff_loy, Point::mm(5.0, 6.0)), Some(2));
+
+        // Slanted edge with reflex vertex strictly inside triangle (M, I, P) plus an outside vertex
+        // (6, 6) just left of M->P (kills `mx * den` -> `+` / `/`), and two reflex vertices where
+        // true slope (rx - mx) disagrees with (rx + mx) and (rx / mx).
+        let slanted_reflex = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(16.0, 0.0),
+            Point::mm(24.0, 16.0), // at y=4, x=18; P = (24,16)
+            Point::mm(14.0, 7.0), // strictly inside triangle (5,4)-(18,4)-(24,16), slope 3/9 = 0.33
+            Point::mm(6.0, 6.0), // strictly outside M->P (slope 2/1 = 2.0 > 12/19), would flip if msx shifted left
+            Point::mm(0.0, 16.0),
+        ];
+        assert_eq!(
+            find_bridge_vertex(&slanted_reflex, Point::mm(5.0, 4.0)),
+            Some(3)
+        );
+        // Decoy vertex (6,5) outside true triangle (5,4)-(18,4)-(24,16) must NOT beat P=(24,16);
+        // kills `msx = mx * den` -> `mx + den` / `mx / den`.
+        let msx_guard = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(16.0, 0.0),
+            Point::mm(24.0, 16.0),
+            Point::mm(6.0, 5.0),
+            Point::mm(0.0, 16.0),
+        ];
+        assert_eq!(find_bridge_vertex(&msx_guard, Point::mm(5.0, 4.0)), Some(2));
+
+        let slope_sub = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 11.0),
+            Point::mm(12.0, 6.8), // M=(10,6): dx=2, dy=0.8 (slope 0.4 < 0.5)
+            Point::mm(15.0, 7.5), // M=(10,6): dx=5, dy=1.5 (slope 0.3 < 0.4 -> wins!)
+            Point::mm(0.0, 11.0),
+        ];
+        assert_eq!(
+            find_bridge_vertex(&slope_sub, Point::mm(10.0, 6.0)),
+            Some(4)
+        );
+
+        // Slanted edge larger-X endpoint selection (both rising and falling edges).
+        let pentagon = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(24.0, 10.0),
+            Point::mm(20.0, 20.0),
+            Point::mm(0.0, 20.0),
+        ];
+        assert_eq!(find_bridge_vertex(&pentagon, Point::mm(5.0, 5.0)), Some(2));
+        assert_eq!(find_bridge_vertex(&pentagon, Point::mm(5.0, 15.0)), Some(2));
+
+        // select_vertex_occurrence: wrap-around at index 0 and index n-1, plus duplicated vertex.
+        let wrap_ring = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(10.0, 10.0),
+            Point::mm(0.0, 10.0),
+        ];
+        assert_eq!(
+            select_vertex_occurrence(&wrap_ring, Point::mm(0.0, 0.0), Point::mm(5.0, 5.0), 2),
+            0
+        );
+        assert_eq!(
+            select_vertex_occurrence(&wrap_ring, Point::mm(0.0, 10.0), Point::mm(5.0, 5.0), 1),
+            3
+        );
+        let bridged_ring = vec![
+            Point::mm(0.0, 0.0),
+            Point::mm(20.0, 0.0),
+            Point::mm(20.0, 10.0), // idx 2: prev=(20,0), next=(12,8) -> cone is lower-left
+            Point::mm(12.0, 8.0),
+            Point::mm(12.0, 6.0),
+            Point::mm(10.0, 6.0),
+            Point::mm(10.0, 8.0),
+            Point::mm(12.0, 8.0),
+            Point::mm(20.0, 10.0), // idx 8: prev=(12,8), next=(0,10) -> cone is upper-left
+            Point::mm(0.0, 10.0),
+        ];
+        assert_eq!(
+            select_vertex_occurrence(
+                &bridged_ring,
+                Point::mm(20.0, 10.0),
+                Point::mm(15.0, 9.5),
+                0
+            ),
+            8
+        );
+        assert_eq!(
+            select_vertex_occurrence(
+                &bridged_ring,
+                Point::mm(20.0, 10.0),
+                Point::mm(15.0, 2.0),
+                0
+            ),
+            2
+        );
+
+        // in_interior_cone: convex, straight (turn == 0), and reflex.
+        assert!(in_interior_cone(
+            Point::mm(0.0, 0.0),
+            Point::mm(5.0, 0.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(5.0, 5.0)
+        ));
+        assert!(!in_interior_cone(
+            Point::mm(0.0, 0.0),
+            Point::mm(5.0, 0.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(5.0, -5.0)
+        ));
+        assert!(in_interior_cone(
+            Point::mm(0.0, 0.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(10.0, 10.0),
+            Point::mm(5.0, 5.0)
+        ));
+        assert!(!in_interior_cone(
+            Point::mm(0.0, 0.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(10.0, 10.0),
+            Point::mm(15.0, 5.0)
+        ));
+        assert!(in_interior_cone(
+            Point::mm(10.0, 10.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(0.0, 0.0),
+            Point::mm(15.0, 5.0)
+        ));
+        assert!(!in_interior_cone(
+            Point::mm(10.0, 10.0),
+            Point::mm(10.0, 0.0),
+            Point::mm(0.0, 0.0),
+            Point::mm(5.0, 5.0)
+        ));
     }
 }

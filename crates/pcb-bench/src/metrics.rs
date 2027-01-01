@@ -435,6 +435,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
         };
         let sc = scenarios::all_scenarios()
             .into_iter()
@@ -551,6 +553,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
         };
         let sc = scenarios::all_scenarios()
             .into_iter()
@@ -623,6 +627,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
         };
         let router = PourPipeline::new(GridRouter::default());
         let report = run_suite(&router, &sc, &cfg);
@@ -687,6 +693,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
         };
         let sc = scenarios::all_scenarios()
             .into_iter()
@@ -759,6 +767,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
         };
         let sc = vec![scenarios::direct_two_pad()];
         let mut report = run_suite(&StubRouter, &sc, &cfg);
@@ -846,6 +856,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
         };
         let sc = vec![scenarios::direct_two_pad()];
         let mut report = run_suite(&StubRouter, &sc, &cfg);
@@ -896,6 +908,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
         };
         let sc = vec![scenarios::direct_two_pad()];
         let args = parse_args_from([

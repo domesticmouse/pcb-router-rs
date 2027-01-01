@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::Parser as _;
 use pcb_core::Router;
 use pcb_harness::{
-    FixtureSuiteReport, HarnessConfig, KicadFixture, Scenario, SuiteReport,
+    FixtureSuiteReport, HarnessConfig, KicadExportOptions, KicadFixture, Scenario, SuiteReport,
     load_kicad_fixtures_filtered, run_kicad_suite, run_suite, sanitize_path_segment, scenarios,
     try_write_reference_svg,
 };
@@ -292,6 +292,24 @@ fn verify_svg_outputs(
     Ok(())
 }
 
+/// Ensure every non-error KiCad fixture outcome wrote its `.kicad_pcb` export when
+/// `--export-kicad` is enabled.
+fn verify_kicad_exports(args: &CliArgs, fixture_report: &FixtureSuiteReport) -> Result<()> {
+    if args.export_kicad.is_none() {
+        return Ok(());
+    }
+    for outcome in &fixture_report.outcomes {
+        if outcome.error.is_none() && outcome.kicad_export_path.is_none() {
+            bail!(
+                "failed to export KiCad PCB for engine '{}' fixture '{}'",
+                outcome.router_name,
+                outcome.fixture_id
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = CliArgs::parse();
     args.resolve_git_metadata();
@@ -333,12 +351,22 @@ fn main() -> Result<()> {
     };
 
     let jobs = args.effective_jobs();
+    let kicad_export_dir = args.export_kicad.clone();
+    let kicad_export_options = KicadExportOptions {
+        emit_zone_fills: args.export_kicad_fills,
+        ..KicadExportOptions::default()
+    };
+    if let Some(dir) = &kicad_export_dir {
+        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    }
     let suite_cfg = if args.write_svgs() {
         let cfg = HarnessConfig {
             output_dir: Some(args.out_dir.clone()),
             svg_options: SvgOptions::default(),
             write_reference_svgs: true,
             jobs,
+            kicad_export_dir,
+            kicad_export_options,
         };
         for fx in &kicad_fixtures {
             try_write_reference_svg(fx, &cfg).with_context(|| {
@@ -355,6 +383,8 @@ fn main() -> Result<()> {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs,
+            kicad_export_dir,
+            kicad_export_options,
         }
     };
 
@@ -380,6 +410,7 @@ fn main() -> Result<()> {
         }
 
         verify_svg_outputs(&args, &report, &fixture_report)?;
+        verify_kicad_exports(&args, &fixture_report)?;
 
         if !eng.is_baseline
             && args.strict
@@ -420,6 +451,9 @@ fn main() -> Result<()> {
         "Published static evidence site to: {}",
         args.out_dir.join("index.html").display()
     );
+    if let Some(export_dir) = &args.export_kicad {
+        println!("Exported routed KiCad PCBs to: {}", export_dir.display());
+    }
 
     if args.strict && any_non_baseline_failed {
         bail!("one or more non-baseline routing engines failed DRC (--strict)");
@@ -1052,6 +1086,8 @@ pub(crate) mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
         let pour_sc = vec![scenarios::single_layer_pour_thermals()];
         let pour_ids: HashSet<&str> = scenarios::pour_scenarios().iter().map(|s| s.id).collect();

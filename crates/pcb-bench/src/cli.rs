@@ -50,8 +50,23 @@ pub(crate) struct CliArgs {
     pub(crate) fixtures: Option<PathBuf>,
 
     /// Skip KiCad `.kicad_pcb` fixture benchmarks.
-    #[arg(long, conflicts_with_all = ["fixtures", "fixture_filters"])]
+    #[arg(long, conflicts_with_all = ["fixtures", "fixture_filters", "export_kicad"])]
     pub(crate) no_fixtures: bool,
+
+    /// Export routed KiCad fixture solutions as `<DIR>/<engine>/<fixture>.kicad_pcb`
+    /// (plus sibling `.kicad_pro` when present).
+    #[arg(
+        long = "export-kicad",
+        value_name = "DIR",
+        value_parser = parse_non_empty_path,
+        conflicts_with = "no_fixtures",
+    )]
+    pub(crate) export_kicad: Option<PathBuf>,
+
+    /// Opt-in: serialize poured copper zone fills (`FilledZone`) directly into exported
+    /// `.kicad_pcb` files instead of stripping fills for KiCad refill.
+    #[arg(long = "export-kicad-fills", requires = "export_kicad")]
+    pub(crate) export_kicad_fills: bool,
 
     /// Run only the specified KiCad fixture ID(s) (repeatable).
     #[arg(
@@ -292,6 +307,34 @@ mod tests {
     #[test]
     fn cli_command_debug_assert() {
         CliArgs::command().debug_assert();
+    }
+
+    #[test]
+    fn cli_export_kicad_parses_and_conflicts_with_no_fixtures() {
+        let args = parse_args_from(["--export-kicad", "target/kicad-export"]).unwrap();
+        assert_eq!(
+            args.export_kicad,
+            Some(PathBuf::from("target/kicad-export"))
+        );
+        assert!(!args.export_kicad_fills);
+
+        let with_fills = parse_args_from([
+            "--export-kicad",
+            "target/kicad-export",
+            "--export-kicad-fills",
+        ])
+        .unwrap();
+        assert!(with_fills.export_kicad_fills);
+
+        let err = parse_args_from(["--export-kicad-fills"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+
+        let err = parse_args_from(["--export-kicad", "target/kicad-export", "--no-fixtures"])
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err = parse_args_from(["--export-kicad", "   "]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
     }
 
     #[test]

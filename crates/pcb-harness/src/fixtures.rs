@@ -7,7 +7,8 @@ use std::time::Instant;
 use pcb_core::{Board, Nm, RouteOutput, RouteStats, Router, RoutingSolution};
 use pcb_drc::{DrcReport, RouteMetrics, check_drc};
 use pcb_io::{
-    DesignRulesOverride, KicadLoadOptions, KicadMetadata, NetRuleOverride, load_kicad_pcb_file,
+    DesignRulesOverride, KicadExportOptions, KicadLoadOptions, KicadMetadata, NetRuleOverride,
+    export_kicad_pcb_str, load_kicad_pcb_file,
 };
 use pcb_svg::render_svg;
 use serde::Deserialize;
@@ -247,6 +248,9 @@ pub struct FixtureOutcome {
     /// Path to the reference KiCad routing SVG written during this run, or `None` when
     /// `cfg.output_dir` is `None` or `cfg.write_reference_svgs` is `false`.
     pub reference_svg_path: Option<PathBuf>,
+    /// Path to the exported `.kicad_pcb` written during this run, or `None` when
+    /// `cfg.kicad_export_dir` is `None` or export failed.
+    pub kicad_export_path: Option<PathBuf>,
     /// Router error string if `Router::route` returned `Err`.
     pub error: Option<String>,
 }
@@ -876,6 +880,46 @@ pub fn write_reference_svg(fixture: &KicadFixture, cfg: &HarnessConfig) -> Optio
     try_write_reference_svg(fixture, cfg).ok().flatten()
 }
 
+/// Surgically patch `fixture`'s source `.kicad_pcb` with `solution` and atomically write it to
+/// `<export_dir>/<sanitized_router_name>/<fixture.id>.kicad_pcb`.
+///
+/// If a sibling `.kicad_pro` project file exists next to `fixture.path`, it is copied alongside
+/// the exported `.kicad_pcb` so KiCad and downstream analyzers see the board's design rules.
+pub fn try_write_kicad_export(
+    fixture: &KicadFixture,
+    router_name: &str,
+    solution: &RoutingSolution,
+    export_dir: &Path,
+    options: &KicadExportOptions,
+) -> Result<PathBuf, String> {
+    let source_pcb = fs::read_to_string(&fixture.path)
+        .map_err(|e| format!("failed to read source {}: {e}", fixture.path.display()))?;
+    let patched = export_kicad_pcb_str(
+        &source_pcb,
+        &fixture.board,
+        solution,
+        &fixture.metadata,
+        options,
+    )
+    .map_err(|e| format!("failed to export {}: {e}", fixture.id))?;
+
+    let dir = export_dir.join(sanitize_path_segment(router_name));
+    let pcb_out = dir.join(format!("{}.kicad_pcb", fixture.id));
+    crate::write_file_atomic(&pcb_out, patched.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", pcb_out.display()))?;
+
+    let src_pro = fixture.path.with_extension("kicad_pro");
+    if src_pro.is_file() {
+        let pro_bytes =
+            fs::read(&src_pro).map_err(|e| format!("failed to read {}: {e}", src_pro.display()))?;
+        let pro_out = dir.join(format!("{}.kicad_pro", fixture.id));
+        crate::write_file_atomic(&pro_out, &pro_bytes)
+            .map_err(|e| format!("failed to write {}: {e}", pro_out.display()))?;
+    }
+
+    Ok(pcb_out)
+}
+
 /// Run a single `KicadFixture` on `router`, evaluate independent DRC, compare against
 /// the fixture's existing routing, and optionally emit SVGs.
 pub fn run_kicad_fixture<R: Router + ?Sized>(
@@ -1004,6 +1048,18 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
         None
     };
 
+    let kicad_export_path = match (&cfg.kicad_export_dir, &error) {
+        (Some(export_dir), None) => try_write_kicad_export(
+            fixture,
+            &router_name,
+            &output.solution,
+            export_dir,
+            &cfg.kicad_export_options,
+        )
+        .ok(),
+        _ => None,
+    };
+
     FixtureOutcome {
         fixture_id: fixture.id.clone(),
         description: fixture.description.clone(),
@@ -1017,6 +1073,7 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
         budget_violations,
         svg_path,
         reference_svg_path,
+        kicad_export_path,
         error,
     }
 }

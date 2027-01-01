@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use pcb_core::{RouteOutput, RouteStats, Router, RoutingSolution};
 use pcb_drc::{DrcReport, check_drc};
+pub use pcb_io::KicadExportOptions;
 use pcb_svg::{SvgOptions, render_svg};
 use rayon::prelude::*;
 
@@ -30,7 +31,7 @@ pub use fixtures::{
     default_synthetic_fixtures_dir, discover_synthetic_kicad_fixtures, list_manifest_fixtures,
     load_fixture_board, load_kicad_fixtures, load_kicad_fixtures_filtered,
     load_synthetic_kicad_fixture, load_synthetic_kicad_fixtures, run_kicad_fixture,
-    run_kicad_suite, try_write_reference_svg, write_reference_svg,
+    run_kicad_suite, try_write_kicad_export, try_write_reference_svg, write_reference_svg,
 };
 pub use scenarios::Scenario;
 
@@ -51,6 +52,12 @@ pub struct HarnessConfig {
     /// - `Some(1)` = strictly serial execution on the caller thread,
     /// - `Some(n)` (`n > 1`) = scoped rayon pool with `n` worker threads.
     pub jobs: Option<NonZeroUsize>,
+    /// Optional directory under which routed KiCad solutions are exported as
+    /// `<kicad_export_dir>/<router_name>/<fixture_id>.kicad_pcb` (plus sibling `.kicad_pro`
+    /// when present on disk). Set to `None` to disable `.kicad_pcb` export.
+    pub kicad_export_dir: Option<PathBuf>,
+    /// Options forwarded to `pcb_io::export_kicad_pcb_str` when `kicad_export_dir` is `Some`.
+    pub kicad_export_options: KicadExportOptions,
 }
 
 /// Parse a `PCB_HARNESS_JOBS` environment variable value into `HarnessConfig::jobs`.
@@ -100,6 +107,8 @@ impl Default for HarnessConfig {
             svg_options: SvgOptions::default(),
             write_reference_svgs: true,
             jobs,
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         }
     }
 }
@@ -809,6 +818,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: None,
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
         let out_skip = run_kicad_fixture(&StubRouter, &fixture, &cfg_skip);
         assert!(out_skip.svg_path.as_ref().unwrap().exists());
@@ -901,6 +912,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: None,
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
         let mut outcome = run_kicad_fixture(&StubRouter, &fixture, &cfg);
         outcome.drc_elapsed_ms = 2.34;
@@ -1368,6 +1381,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: None,
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
 
         // Router routing on F.Cu (Signal) has 0 warnings -> PASS despite reference_drc warnings.
@@ -1496,6 +1511,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
         let serial_report = run_suite(&serial_router, &scenarios_list, &serial_cfg);
         let serial_ids: Vec<&str> = serial_report
@@ -1526,6 +1543,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(2),
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
         let parallel_report = run_suite(&parallel_router, &scenarios_list, &parallel_cfg);
         let parallel_ids: Vec<&str> = parallel_report
@@ -1559,6 +1578,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: NonZeroUsize::new(2),
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
         let concurrent_report = run_suite(&concurrent_router, two_scenarios, &concurrent_cfg);
         assert_eq!(concurrent_report.outcomes.len(), 2);
@@ -1605,6 +1626,8 @@ mod tests {
                 svg_options: SvgOptions::default(),
                 write_reference_svgs: true,
                 jobs,
+                kicad_export_dir: None,
+                kicad_export_options: KicadExportOptions::default(),
             };
             let report = run_kicad_suite(&router, &fixtures, &cfg);
             let actual_ids: Vec<&str> = report
@@ -1806,6 +1829,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: None,
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
 
         // Against strict defaults (max_under_target=0.0, min_compliance=80.0%) -> both budgets fail.
@@ -1955,6 +1980,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: false,
             jobs: None,
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
 
         // 1. Within engine ceiling (32 MiB <= 64 MiB) -> Pass.
@@ -2150,6 +2177,8 @@ mod tests {
             svg_options: SvgOptions::default(),
             write_reference_svgs: true,
             jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: KicadExportOptions::default(),
         };
 
         let sc = vec![scenarios::direct_two_pad()];
@@ -2237,5 +2266,51 @@ mod tests {
             ..base_cfg
         };
         assert!(try_write_reference_svg(&fx, &bad_cfg).is_err());
+    }
+
+    #[test]
+    fn run_kicad_fixture_exports_pcb_and_sibling_pro() {
+        let fixture_dir = tempfile::tempdir().unwrap();
+        let src_pcb = default_fixtures_dir().join("sample_breakout.kicad_pcb");
+        let dst_pcb = fixture_dir.path().join("sample_breakout.kicad_pcb");
+        fs::copy(&src_pcb, &dst_pcb).unwrap();
+        let dst_pro = fixture_dir.path().join("sample_breakout.kicad_pro");
+        fs::write(&dst_pro, r#"{"board": {"design_settings": {}}}"#).unwrap();
+
+        let fixtures = load_kicad_fixtures(fixture_dir.path()).unwrap();
+        assert_eq!(fixtures.len(), 1);
+        let export_dir = tempfile::tempdir().unwrap();
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+            kicad_export_dir: Some(export_dir.path().to_path_buf()),
+            ..HarnessConfig::default()
+        };
+
+        let outcome = run_kicad_fixture(&StubRouter, &fixtures[0], &cfg);
+        let exported_pcb = outcome
+            .kicad_export_path
+            .expect("kicad_export_path should be populated");
+        assert_eq!(
+            exported_pcb,
+            export_dir
+                .path()
+                .join("stub-router")
+                .join("sample_breakout.kicad_pcb")
+        );
+        assert!(exported_pcb.is_file());
+        let exported_pro = exported_pcb.with_extension("kicad_pro");
+        assert!(exported_pro.is_file());
+        assert_eq!(
+            fs::read_to_string(&exported_pro).unwrap(),
+            r#"{"board": {"design_settings": {}}}"#
+        );
+
+        let reloaded =
+            pcb_io::load_kicad_pcb_file(&exported_pcb, &pcb_io::KicadLoadOptions::default())
+                .expect("exported .kicad_pcb should reload cleanly");
+        assert_eq!(reloaded.board.nets.len(), fixtures[0].board.nets.len());
     }
 }
