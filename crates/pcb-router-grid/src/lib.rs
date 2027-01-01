@@ -43,9 +43,14 @@ pub struct GridConfig {
     pub bend_cost: u32,
     /// Slight directional preference (horizontal on even layers, vertical on odd layers).
     pub layer_bias_cost: u32,
-    /// Soft penalty per orthogonal step for foreign-net tracks inside a penalized **Zone Outline**
-    /// (scaled proportionally to `diag_cost / ortho_cost` for diagonal steps; `0` disables).
+    /// Soft penalty per orthogonal step for foreign-net tracks inside a Case-2 partial-layer
+    /// penalized **Zone Outline** (scaled proportionally to `diag_cost / ortho_cost` for
+    /// diagonal steps; `0` disables; ADR-0011).
     pub pour_cross_cost: u32,
+    /// Soft penalty per orthogonal step for foreign-net tracks inside a Case-3 all-layer
+    /// dual-pour **Reference Plane** **Zone Outline** (scaled proportionally to
+    /// `diag_cost / ortho_cost` for diagonal steps; `0` disables; ADR-0011).
+    pub case3_pour_cross_cost: u32,
     /// Soft penalty per offending foreign **Anti-Pad** neighbor on a `LayerRole::Power` layer
     /// when a foreign **Through-Via** leaves less than `zone.min_thickness` of copper web
     /// (capped at `2 * antipad_web_cost`; `0` disables).
@@ -71,6 +76,7 @@ impl Default for GridConfig {
             bend_cost: 20,
             layer_bias_cost: 15,
             pour_cross_cost: 40,
+            case3_pour_cross_cost: 19,
             antipad_web_cost: 150,
             power_layer_track_cost: 250,
             max_neckdown_length: Nm::from_mm(2.0),

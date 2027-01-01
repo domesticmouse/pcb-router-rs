@@ -3,7 +3,8 @@ use std::cmp::Reverse;
 use pcb_core::distance::{point_to_pad_distance_nm, point_to_polygon_distance_nm};
 use pcb_core::spatial::IndexedPolygon;
 use pcb_core::{
-    Board, LayerRole, NetId, Nm, PadConnection, Point, Rect, Via, penalized_pour_zone_flags,
+    Board, LayerRole, NetId, Nm, PadConnection, Point, PourZonePenaltyKind, Rect, Via,
+    pour_zone_penalty_kinds,
 };
 
 use crate::GridConfig;
@@ -15,42 +16,65 @@ const NO_ZONE: u32 = u32::MAX;
 /// Precomputed `O(1)` per-cell pour-crossing penalty lookup for foreign-net tracks
 /// inside penalized **Zone Outlines** (ADR-0011).
 ///
-/// Allocates `0` bytes when `pour_cross_cost == 0` or no board zone is penalized.
+/// Allocates `0` bytes when both `pour_cross_cost == 0` and `case3_pour_cross_cost == 0`,
+/// or when no board zone has a non-zero crossing penalty.
 pub(crate) struct PourPenaltyGrid {
     /// Winning penalized `zone_index` per 3D cell `idx`, or `NO_ZONE` if unpenalized.
     /// Empty when disabled or when no zone on the board is penalized.
     penalized_zone: Vec<u32>,
-    /// Penalty per orthogonal step inside a foreign penalized zone.
-    ortho_cost: u32,
-    /// Penalty per diagonal step inside a foreign penalized zone (`~sqrt(2) * ortho_cost`).
-    diag_cost: u32,
+    /// Precomputed orthogonal step penalty indexed by `zone_index`.
+    zone_ortho_cost: Vec<u32>,
+    /// Precomputed diagonal step penalty indexed by `zone_index` (`~sqrt(2) * ortho`).
+    zone_diag_cost: Vec<u32>,
+}
+
+fn scale_diag_cost(ortho: u32, cfg: &GridConfig) -> u32 {
+    if ortho == 0 {
+        0
+    } else if cfg.ortho_cost > 0 {
+        ((u64::from(ortho) * u64::from(cfg.diag_cost)) / u64::from(cfg.ortho_cost)) as u32
+    } else {
+        ortho
+    }
 }
 
 impl PourPenaltyGrid {
     pub(crate) fn new(geom: GridGeom, board: &Board, cfg: &GridConfig) -> Self {
-        let ortho_cost = cfg.pour_cross_cost;
-        let diag_cost = if ortho_cost == 0 {
-            0
-        } else if cfg.ortho_cost > 0 {
-            ((u64::from(ortho_cost) * u64::from(cfg.diag_cost)) / u64::from(cfg.ortho_cost)) as u32
-        } else {
-            ortho_cost
-        };
+        let case2_ortho = cfg.pour_cross_cost;
+        let case3_ortho = cfg.case3_pour_cross_cost;
 
-        if ortho_cost == 0 || board.zones.is_empty() {
+        if (case2_ortho == 0 && case3_ortho == 0) || board.zones.is_empty() {
             return Self {
                 penalized_zone: Vec::new(),
-                ortho_cost,
-                diag_cost,
+                zone_ortho_cost: Vec::new(),
+                zone_diag_cost: Vec::new(),
             };
         }
 
-        let penalized_flags = penalized_pour_zone_flags(board);
-        if !penalized_flags.iter().any(|&f| f) {
+        let case2_diag = scale_diag_cost(case2_ortho, cfg);
+        let case3_diag = scale_diag_cost(case3_ortho, cfg);
+
+        let kinds = pour_zone_penalty_kinds(board);
+        let mut zone_ortho_cost = vec![0u32; board.zones.len()];
+        let mut zone_diag_cost = vec![0u32; board.zones.len()];
+        let mut any_active = false;
+        for (zi, &kind) in kinds.iter().enumerate() {
+            let (o, d) = match kind {
+                PourZonePenaltyKind::None => (0, 0),
+                PourZonePenaltyKind::PartialLayer => (case2_ortho, case2_diag),
+                PourZonePenaltyKind::AllLayerReference => (case3_ortho, case3_diag),
+            };
+            zone_ortho_cost[zi] = o;
+            zone_diag_cost[zi] = d;
+            if o > 0 {
+                any_active = true;
+            }
+        }
+        if !any_active {
             return Self {
                 penalized_zone: Vec::new(),
-                ortho_cost,
-                diag_cost,
+                zone_ortho_cost: Vec::new(),
+                zone_diag_cost: Vec::new(),
             };
         }
 
@@ -103,7 +127,7 @@ impl PourPenaltyGrid {
             let layer_offset = (l as usize) * plane;
             for xy in 0..plane {
                 let winner = layer_winner[xy];
-                if winner != NO_ZONE && penalized_flags[winner as usize] {
+                if winner != NO_ZONE && zone_ortho_cost[winner as usize] > 0 {
                     penalized_zone[layer_offset + xy] = winner;
                 }
             }
@@ -111,8 +135,8 @@ impl PourPenaltyGrid {
 
         Self {
             penalized_zone,
-            ortho_cost,
-            diag_cost,
+            zone_ortho_cost,
+            zone_diag_cost,
         }
     }
 
@@ -133,14 +157,17 @@ impl PourPenaltyGrid {
             return 0;
         }
         if is_diag {
-            self.diag_cost
+            self.zone_diag_cost[zi as usize]
         } else {
-            self.ortho_cost
+            self.zone_ortho_cost[zi as usize]
         }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.penalized_zone.capacity() * std::mem::size_of::<u32>()
+        (self.penalized_zone.capacity()
+            + self.zone_ortho_cost.capacity()
+            + self.zone_diag_cost.capacity())
+            * std::mem::size_of::<u32>()
     }
 }
 
@@ -658,7 +685,9 @@ impl AntipadWebGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcb_core::{Layer, LayerId, LayerSet, PadShape, Polygon, ZoneOutline};
+    use pcb_core::{
+        Layer, LayerId, LayerSet, PadShape, Polygon, ZoneOutline, penalized_pour_zone_flags,
+    };
 
     fn rect_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
         Polygon::from_rect(Rect::from_mm(x0, y0, x1, y1))
@@ -791,6 +820,115 @@ mod tests {
         ));
         let board3b = b3b.build();
         assert_eq!(penalized_pour_zone_flags(&board3b), vec![true, false]);
+
+        // Case 3 uses `case3_pour_cross_cost` (19 ortho / 26 diag), distinct from Case 2 (40 / 56).
+        let sig3b = NetId(99);
+        let geom3b =
+            GridGeom::try_new(board3b.outline, board3b.layers.len(), Nm::from_um(500)).unwrap();
+        let grid3b = PourPenaltyGrid::new(geom3b, &board3b, &GridConfig::default());
+        assert_eq!(
+            grid3b.step_penalty(geom3b.idx(5, 5, 0), sig3b, false, &board3b),
+            19
+        );
+        assert_eq!(
+            grid3b.step_penalty(geom3b.idx(5, 5, 0), sig3b, true, &board3b),
+            26
+        );
+        assert_eq!(
+            grid3b.step_penalty(geom3b.idx(5, 5, 1), sig3b, false, &board3b),
+            0
+        );
+
+        // Disabling `case3_pour_cross_cost` allocates 0 bytes on a Case-3-only board even when
+        // `pour_cross_cost > 0`.
+        let grid3b_off = PourPenaltyGrid::new(
+            geom3b,
+            &board3b,
+            &GridConfig {
+                case3_pour_cross_cost: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(grid3b_off.heap_bytes(), 0);
+        assert_eq!(
+            grid3b_off.step_penalty(geom3b.idx(5, 5, 0), sig3b, false, &board3b),
+            0
+        );
+
+        // Disabling `pour_cross_cost` allocates 0 bytes on a Case-2-only board even when
+        // `case3_pour_cross_cost > 0`, and disabling both allocates 0 bytes.
+        let grid2_off = PourPenaltyGrid::new(
+            geom2,
+            &board2,
+            &GridConfig {
+                pour_cross_cost: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(grid2_off.heap_bytes(), 0);
+        let grid2_both_off = PourPenaltyGrid::new(
+            geom2,
+            &board2,
+            &GridConfig {
+                pour_cross_cost: 0,
+                case3_pour_cross_cost: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(grid2_both_off.heap_bytes(), 0);
+        assert_eq!(
+            scale_diag_cost(
+                19,
+                &GridConfig {
+                    ortho_cost: 0,
+                    ..Default::default()
+                }
+            ),
+            19
+        );
+    }
+
+    #[test]
+    fn grid_engine_sets_case3_long_axis_preferred_direction_symmetrically() {
+        use crate::grid::GridEngine;
+
+        let make_tall = |smd_layer: LayerId| -> Board {
+            let mut b = Board::builder("tall_c3", Rect::from_mm(0.0, 0.0, 10.0, 30.0)).layers(2);
+            let gnd = b.add_net("GND");
+            b.add_smd_circle_pad(
+                "S1",
+                Point::mm(5.0, 5.0),
+                Nm::from_mm(1.0),
+                smd_layer,
+                Some(gnd),
+            );
+            b.add_zone_outline(ZoneOutline::new(
+                gnd,
+                LayerId(0),
+                rect_poly(0.0, 0.0, 10.0, 30.0),
+                Nm::from_um(400),
+            ));
+            b.add_zone_outline(ZoneOutline::new(
+                gnd,
+                LayerId(1),
+                rect_poly(0.0, 0.0, 10.0, 30.0),
+                Nm::from_um(400),
+            ));
+            b.build()
+        };
+
+        let cfg = GridConfig::default();
+        // Tall bottom-SMD: F.Cu penalized -> F.Cu = V (false), B.Cu = H (true).
+        let b_bot = make_tall(LayerId(1));
+        let eng_bot = GridEngine::new(&b_bot, &cfg).unwrap();
+        assert!(!eng_bot.layer_prefer_horiz[0]);
+        assert!(eng_bot.layer_prefer_horiz[1]);
+
+        // Tall top-SMD: B.Cu penalized -> F.Cu = H (true), B.Cu = V (false).
+        let b_top = make_tall(LayerId(0));
+        let eng_top = GridEngine::new(&b_top, &cfg).unwrap();
+        assert!(eng_top.layer_prefer_horiz[0]);
+        assert!(!eng_top.layer_prefer_horiz[1]);
     }
 
     #[test]

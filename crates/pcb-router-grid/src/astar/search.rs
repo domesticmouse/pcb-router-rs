@@ -239,9 +239,11 @@ impl<'a> GridEngine<'a> {
                         step_cost = step_cost.saturating_add(self.cfg.bend_cost);
                     }
 
-                    // Subtle preferred routing direction per layer (H on even, V on odd).
-                    let wrong_dir = (dx == 0 && dy != 0 && c.l.is_multiple_of(2))
-                        || (dy == 0 && dx != 0 && !c.l.is_multiple_of(2));
+                    // Subtle preferred routing direction per layer (H/V alternating by default,
+                    // or aligned with the Board Outline long axis on ADR-0011 Case-3 boards).
+                    let prefer_horiz = self.layer_prefer_horiz[c.l as usize];
+                    let wrong_dir = (dx == 0 && dy != 0 && prefer_horiz)
+                        || (dy == 0 && dx != 0 && !prefer_horiz);
                     if wrong_dir {
                         step_cost = step_cost.saturating_add(self.cfg.layer_bias_cost);
                     }

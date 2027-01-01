@@ -24,14 +24,19 @@ use std::ops::ControlFlow;
 use pcb_core::distance::{point_to_pad_distance_nm, point_to_polygon_distance_nm};
 use pcb_core::spatial::IndexedPolygon;
 use pcb_core::{
-    Board, LayerRole, NetId, Nm, PadConnection, Point, Rect, Segment, penalized_pour_zone_flags,
+    Board, LayerRole, NetId, Nm, PadConnection, Point, PourZonePenaltyKind, Rect, Segment,
+    pour_zone_penalty_kinds,
 };
 
 use crate::spatial::{CoarseBinGrid, DynViaId, DynamicSpatialIndex, StaticIndex};
 
-/// Default fractional length surcharge for foreign-net segments crossing a penalized
-/// **Zone Outline** (`0.40` = `+40%`, matching ADR-0011 / #171).
+/// Default fractional length surcharge for foreign-net segments crossing a Case-2 partial-layer
+/// penalized **Zone Outline** (`0.40` = `+40%`, matching ADR-0011 / #171).
 pub const DEFAULT_POUR_CROSS_COST_FACTOR: f64 = 0.40;
+
+/// Default fractional length surcharge for foreign-net segments crossing a Case-3 all-layer
+/// dual-pour **Reference Plane** **Zone Outline** (`0.22` = `+22%`, ADR-0011 / #417).
+pub const DEFAULT_CASE3_POUR_CROSS_COST_FACTOR: f64 = 0.22;
 
 /// Default **Anti-Pad** web-preservation penalty per offending neighbor on `LayerRole::Power`
 /// layers (`0.375 mm` = `375_000 nm`, capped at `2x = 0.75 mm`, matching ADR-0011 / #171).
@@ -62,7 +67,8 @@ impl PourCrossScratch {
 
 struct PourCrossZone<'a> {
     net: NetId,
-    penalized: bool,
+    /// Per-zone fractional length surcharge (`0.0` if unpenalized).
+    cost_factor: f64,
     bbox: Rect,
     poly: IndexedPolygon<'a>,
 }
@@ -87,7 +93,6 @@ struct PowerPlaneZones<'a> {
 ///
 /// Allocates `0` bytes when both penalties are disabled or when no board zones qualify.
 pub struct PourPenalties<'a> {
-    pour_cross_cost_factor: f64,
     /// Per-layer zone lists (indexed by stackup layer index) sorted in
     /// `(Reverse(priority), zone_index)` order. Empty when pour-crossing penalty is inactive.
     cross_layers: Vec<Vec<PourCrossZone<'a>>>,
@@ -101,40 +106,64 @@ pub struct PourPenalties<'a> {
     max_locked_via_radius_nm: i64,
 }
 
+#[inline]
+fn sanitize_pour_factor(factor: f64) -> f64 {
+    if factor.is_finite() {
+        factor.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 impl<'a> PourPenalties<'a> {
-    /// Build a continuous ADR-0011 penalty evaluator for `board` and `static_idx`.
-    ///
-    /// Pass `pour_cross_cost_factor <= 0.0` to disable pour-crossing penalties and
-    /// `antipad_web_cost <= Nm(0)` to disable antipad-web penalties.
+    /// Build a continuous ADR-0011 penalty evaluator for `board` and `static_idx`, applying the
+    /// same `pour_cross_cost_factor` to both Case-2 and Case-3 penalized **Zone Outlines**.
+    #[cfg(test)]
     pub fn new(
         board: &'a Board,
         static_idx: &StaticIndex<'a>,
         pour_cross_cost_factor: f64,
         antipad_web_cost: Nm,
     ) -> Self {
-        let factor = if pour_cross_cost_factor.is_finite() && pour_cross_cost_factor > 0.0 {
-            pour_cross_cost_factor
-        } else {
-            0.0
-        };
-        let antipad_cost_nm = antipad_web_cost.0.max(0) as u64;
+        Self::with_case3_factor(
+            board,
+            static_idx,
+            pour_cross_cost_factor,
+            pour_cross_cost_factor,
+            antipad_web_cost,
+        )
+    }
 
-        if board.zones.is_empty() || (factor == 0.0 && antipad_cost_nm == 0) {
-            return Self {
-                pour_cross_cost_factor: factor,
-                cross_layers: Vec::new(),
-                antipad_web_cost_nm: antipad_cost_nm,
-                power_planes: Vec::new(),
-                max_drilled_pad_radius_nm: 0,
-                max_locked_via_radius_nm: 0,
-            };
-        }
+    /// Build a continuous ADR-0011 penalty evaluator for `board` and `static_idx` with distinct
+    /// Case-2 partial-layer (`pour_cross_cost_factor`) and Case-3 all-layer dual-pour
+    /// (`case3_pour_cross_cost_factor`) surcharges.
+    ///
+    /// Pass `<= 0.0` for either factor to disable that tier and `antipad_web_cost <= Nm(0)` to
+    /// disable **Anti-Pad** web penalties.
+    pub fn with_case3_factor(
+        board: &'a Board,
+        static_idx: &StaticIndex<'a>,
+        pour_cross_cost_factor: f64,
+        case3_pour_cross_cost_factor: f64,
+        antipad_web_cost: Nm,
+    ) -> Self {
+        let case2_factor = sanitize_pour_factor(pour_cross_cost_factor);
+        let case3_factor = sanitize_pour_factor(case3_pour_cross_cost_factor);
+        let antipad_cost_nm = antipad_web_cost.0.max(0) as u64;
 
         // 1. Pour-crossing zones on Signal / Mixed layers.
         let mut cross_layers: Vec<Vec<PourCrossZone<'a>>> = Vec::new();
-        if factor > 0.0 {
-            let flags = penalized_pour_zone_flags(board);
-            if flags.iter().any(|&f| f) {
+        if case2_factor != 0.0 || case3_factor != 0.0 {
+            let kinds = pour_zone_penalty_kinds(board);
+            let zone_factors: Vec<f64> = kinds
+                .iter()
+                .map(|&kind| match kind {
+                    PourZonePenaltyKind::None => 0.0,
+                    PourZonePenaltyKind::PartialLayer => case2_factor,
+                    PourZonePenaltyKind::AllLayerReference => case3_factor,
+                })
+                .collect();
+            if zone_factors.iter().any(|&f| f != 0.0) {
                 cross_layers = (0..board.layers.len()).map(|_| Vec::new()).collect();
                 for (li, layer) in board.layers.iter().enumerate() {
                     if !matches!(layer.role, LayerRole::Signal | LayerRole::Mixed) {
@@ -147,7 +176,7 @@ impl<'a> PourPenalties<'a> {
                         .filter(|(_, z)| z.layer == layer.id)
                         .map(|(zi, _)| zi)
                         .collect();
-                    if !layer_zone_indices.iter().any(|&zi| flags[zi]) {
+                    if !layer_zone_indices.iter().any(|&zi| zone_factors[zi] != 0.0) {
                         continue;
                     }
                     layer_zone_indices
@@ -155,7 +184,7 @@ impl<'a> PourPenalties<'a> {
                     // Drop trailing unpenalized zones that cannot shadow any lower-priority
                     // penalized zone.
                     while let Some(&last_zi) = layer_zone_indices.last() {
-                        if !flags[last_zi] {
+                        if zone_factors[last_zi] == 0.0 {
                             layer_zone_indices.pop();
                         } else {
                             break;
@@ -169,7 +198,7 @@ impl<'a> PourPenalties<'a> {
                         };
                         entries.push(PourCrossZone {
                             net: zone.net,
-                            penalized: flags[zi],
+                            cost_factor: zone_factors[zi],
                             bbox,
                             poly: IndexedPolygon::new(&zone.outline),
                         });
@@ -249,7 +278,6 @@ impl<'a> PourPenalties<'a> {
         }
 
         Self {
-            pour_cross_cost_factor: factor,
             cross_layers,
             antipad_web_cost_nm: antipad_cost_nm,
             power_planes,
@@ -306,7 +334,7 @@ impl<'a> PourPenalties<'a> {
         let seg_bbox = seg.bbox();
 
         scratch.claimed.clear();
-        let mut penalized_t = 0.0f64;
+        let mut weighted_penalized_t = 0.0f64;
 
         for zone in zones {
             if is_full_interval(&scratch.claimed) {
@@ -324,19 +352,23 @@ impl<'a> PourPenalties<'a> {
             if scratch.seg_intervals.is_empty() {
                 continue;
             }
-            let charges_penalty = zone.penalized && zone.net != active_net;
+            let factor = if zone.net != active_net {
+                zone.cost_factor
+            } else {
+                0.0
+            };
             for &(a, b) in &scratch.seg_intervals {
-                if charges_penalty {
-                    penalized_t += uncovered_length(a, b, &scratch.claimed);
+                if factor != 0.0 {
+                    weighted_penalized_t += uncovered_length(a, b, &scratch.claimed) * factor;
                 }
                 union_interval(&mut scratch.claimed, a, b);
             }
         }
 
-        if penalized_t <= 0.0 {
+        if weighted_penalized_t <= 0.0 {
             return 0;
         }
-        (seg_len * penalized_t * self.pour_cross_cost_factor).round() as u64
+        (seg_len * weighted_penalized_t).round() as u64
     }
 
     /// Exact local **Anti-Pad** web-preservation penalty in nm-equivalent cost for placing a
@@ -793,6 +825,98 @@ mod tests {
         assert_eq!(pp.pour_cross_penalty_nm(seg, 2, gnd), 0);
         // Unpenalized F.Cu (layer 0) has 0 penalty.
         assert_eq!(pp.pour_cross_penalty_nm(seg, 0, sig), 0);
+    }
+
+    #[test]
+    fn pour_cross_distinguishes_case2_and_case3_factors_and_zero_disables() {
+        // 2-layer board with Case-3 GND (F.Cu + B.Cu, SMD on B.Cu -> F.Cu penalized at case3_factor)
+        // and Case-2 VCC (B.Cu only -> B.Cu penalized at case2_factor).
+        let mut b = Board::builder("c2_c3_shape", Rect::from_mm(0.0, 0.0, 20.0, 40.0)).layers(2);
+        let gnd = b.add_net("GND");
+        let vcc = b.add_net("VCC");
+        let sig = b.add_net("SIG");
+        b.add_smd_circle_pad(
+            "S1",
+            Point::mm(2.0, 2.0),
+            Nm::from_mm(1.0),
+            LayerId::BOTTOM,
+            Some(vcc),
+        );
+        b.add_zone_outline(ZoneOutline::new(
+            gnd,
+            LayerId::TOP,
+            rect_poly_mm(0.0, 0.0, 20.0, 40.0),
+            Nm::from_um(400),
+        ));
+        b.add_zone_outline(ZoneOutline::new(
+            gnd,
+            LayerId::BOTTOM,
+            rect_poly_mm(0.0, 0.0, 20.0, 40.0),
+            Nm::from_um(400),
+        ));
+        let mut z_vcc = ZoneOutline::new(
+            vcc,
+            LayerId::BOTTOM,
+            rect_poly_mm(0.0, 0.0, 20.0, 40.0),
+            Nm::from_um(400),
+        );
+        z_vcc.priority = 2;
+        b.add_zone_outline(z_vcc);
+        let board = b.build();
+
+        let sidx = StaticIndex::build(&board, &RouteSeed::default()).unwrap();
+        let pp = PourPenalties::with_case3_factor(
+            &board,
+            &sidx,
+            DEFAULT_POUR_CROSS_COST_FACTOR,
+            DEFAULT_CASE3_POUR_CROSS_COST_FACTOR,
+            Nm::ZERO,
+        );
+        let seg = Segment::new(Point::mm(2.0, 10.0), Point::mm(12.0, 10.0)); // 10 mm
+        // F.Cu (layer 0): Case-3 GND zone -> 10_000_000 * 0.22 = 2_200_000 nm.
+        assert_eq!(pp.pour_cross_penalty_nm(seg, 0, sig), 2_200_000);
+        // B.Cu (layer 1): Case-2 VCC zone (priority 2) -> 10_000_000 * 0.40 = 4_000_000 nm.
+        assert_eq!(pp.pour_cross_penalty_nm(seg, 1, sig), 4_000_000);
+
+        // Disabling both factors allocates 0 bytes.
+        let pp_off = PourPenalties::with_case3_factor(&board, &sidx, 0.0, 0.0, Nm::ZERO);
+        assert!(!pp_off.is_pour_cross_active());
+        assert_eq!(pp_off.heap_bytes(), 0);
+        assert_eq!(pp_off.pour_cross_penalty_nm(seg, 0, sig), 0);
+        assert_eq!(pp_off.pour_cross_penalty_nm(seg, 1, sig), 0);
+
+        // Disabling only Case-3 disables F.Cu while keeping Case-2 on B.Cu.
+        let pp_no_c3 = PourPenalties::with_case3_factor(
+            &board,
+            &sidx,
+            DEFAULT_POUR_CROSS_COST_FACTOR,
+            0.0,
+            Nm::ZERO,
+        );
+        assert_eq!(pp_no_c3.pour_cross_penalty_nm(seg, 0, sig), 0);
+        assert_eq!(pp_no_c3.pour_cross_penalty_nm(seg, 1, sig), 4_000_000);
+
+        // Disabling only Case-2 disables B.Cu while keeping Case-3 on F.Cu.
+        let pp_no_c2 = PourPenalties::with_case3_factor(
+            &board,
+            &sidx,
+            0.0,
+            DEFAULT_CASE3_POUR_CROSS_COST_FACTOR,
+            Nm::ZERO,
+        );
+        assert_eq!(pp_no_c2.pour_cross_penalty_nm(seg, 0, sig), 2_200_000);
+        assert_eq!(pp_no_c2.pour_cross_penalty_nm(seg, 1, sig), 0);
+
+        // Non-finite or negative factors sanitize to 0.0 with zero allocation.
+        for (c2, c3) in [
+            (f64::NAN, -0.5),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (-0.1, f64::NAN),
+        ] {
+            let pp_bad = PourPenalties::with_case3_factor(&board, &sidx, c2, c3, Nm::ZERO);
+            assert!(!pp_bad.is_pour_cross_active());
+            assert_eq!(pp_bad.heap_bytes(), 0);
+        }
     }
 
     #[test]

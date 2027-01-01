@@ -26,7 +26,8 @@ use crate::astar::{AstarCounters, AstarParams, AstarScratch};
 use crate::congestion::{ConflictReport, SparseHistoryMap};
 use crate::inflation::{OctEnvelope, OffsetSide, polygon_walkaround_vertices};
 use crate::pour_penalties::{
-    DEFAULT_ANTIPAD_WEB_COST_NM, DEFAULT_POUR_CROSS_COST_FACTOR, PourPenalties,
+    DEFAULT_ANTIPAD_WEB_COST_NM, DEFAULT_CASE3_POUR_CROSS_COST_FACTOR,
+    DEFAULT_POUR_CROSS_COST_FACTOR, PourPenalties,
 };
 use crate::rails::EscapeRails;
 use crate::spatial::{
@@ -67,9 +68,14 @@ pub struct ShapeConfig {
     /// Fractional soft length surcharge for tracks on `LayerRole::Power` layers when enabled
     /// (default `2.0` = `+2.0x`, i.e., `3x` total length cost; ADR-0015 / #171).
     pub power_layer_track_surcharge: f64,
-    /// Fractional length surcharge for foreign-net segments crossing penalized **Zone Outlines**
-    /// (default `0.40` = `+40%`; `0.0` disables with zero allocation; ADR-0011 / #171).
+    /// Fractional length surcharge for foreign-net segments crossing Case-2 partial-layer
+    /// penalized **Zone Outlines** (default `0.40` = `+40%`; `0.0` disables with zero
+    /// allocation; ADR-0011 / #171).
     pub pour_cross_cost_factor: f64,
+    /// Fractional length surcharge for foreign-net segments crossing Case-3 all-layer
+    /// dual-pour **Reference Plane** **Zone Outlines** (default `0.22` = `+22%`; `0.0`
+    /// disables with zero allocation; ADR-0011 / #417).
+    pub case3_pour_cross_cost_factor: f64,
     /// **Anti-Pad** web-preservation penalty per offending neighbor on `LayerRole::Power` layers
     /// (default `0.375 mm`, capped at `2x = 0.75 mm`; `0` disables with zero allocation;
     /// ADR-0011 / #171).
@@ -103,6 +109,7 @@ impl Default for ShapeConfig {
             allow_power_layer_tracks: false,
             power_layer_track_surcharge: 2.0,
             pour_cross_cost_factor: DEFAULT_POUR_CROSS_COST_FACTOR,
+            case3_pour_cross_cost_factor: DEFAULT_CASE3_POUR_CROSS_COST_FACTOR,
             antipad_web_cost: Nm(DEFAULT_ANTIPAD_WEB_COST_NM),
             enable_via_minimization: true,
             enable_trace_spreading: true,
@@ -215,6 +222,13 @@ fn validate_shape_config(board: &Board, config: &ShapeConfig) -> Result<(), Rout
         return Err(RouteError::InvalidConfig(format!(
             "pour_cross_cost_factor must be finite and >= 0.0 (got {})",
             config.pour_cross_cost_factor
+        )));
+    }
+    if !config.case3_pour_cross_cost_factor.is_finite() || config.case3_pour_cross_cost_factor < 0.0
+    {
+        return Err(RouteError::InvalidConfig(format!(
+            "case3_pour_cross_cost_factor must be finite and >= 0.0 (got {})",
+            config.case3_pour_cross_cost_factor
         )));
     }
     if !config.heuristic_weight.is_finite() || config.heuristic_weight < 1.0 {
@@ -332,10 +346,11 @@ impl<'a> ShapeEngine<'a> {
     ) -> Result<Self, RouteError> {
         validate_shape_config(board, config)?;
         let static_idx = StaticIndex::build(board, seed)?;
-        let pour_penalties = PourPenalties::new(
+        let pour_penalties = PourPenalties::with_case3_factor(
             board,
             &static_idx,
             config.pour_cross_cost_factor,
+            config.case3_pour_cross_cost_factor,
             config.antipad_web_cost,
         );
 

@@ -10,7 +10,7 @@ use pcb_core::distance::{
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedPolygon};
 use pcb_core::{
     Board, IndexedPlaneTrunk, LayerRole, NetId, Nm, Point, Rect, RouteError, RouteSeed, Segment,
-    Track, Via, resolve_layer_index,
+    Track, Via, case3_layer_prefer_horiz, resolve_layer_index,
 };
 
 use crate::GridConfig;
@@ -753,6 +753,8 @@ pub(crate) struct GridEngine<'a> {
     pub(crate) tree_epoch: u32,
     /// Per-layer track disallow mask (`LayerRole::Jumper` always; `LayerRole::Power` unless opt-in).
     pub(crate) layer_track_disallowed: [bool; 256],
+    /// Per-layer preferred horizontal-routing direction (`true` = H, `false` = V; ADR-0011).
+    pub(crate) layer_prefer_horiz: [bool; 256],
     /// Whether the board contains any NPTH oval slots (requiring exact capsule Signed Board Margin checks).
     pub(crate) has_npth_oval_slots: bool,
     /// Per-layer orthogonal/diagonal soft penalty for opt-in `LayerRole::Power` track fallback.
@@ -1004,6 +1006,17 @@ impl<'a> GridEngine<'a> {
         let fixed_copper = FixedCopperObstacles::new(geom, board, fixed_tracks, fixed_vias)?;
         let pour_penalties = PourPenaltyGrid::new(geom, board, cfg);
 
+        let mut layer_prefer_horiz = [true; 256];
+        if let Some(case3_horiz) = case3_layer_prefer_horiz(board) {
+            for (l, &prefer_h) in case3_horiz.iter().enumerate().take(256) {
+                layer_prefer_horiz[l] = prefer_h;
+            }
+        } else {
+            for l in 0..nl {
+                layer_prefer_horiz[l as usize] = l.is_multiple_of(2);
+            }
+        }
+
         let exposed_thermal_pads = board.exposed_thermal_pad_flags();
 
         let mut engine = Self {
@@ -1058,6 +1071,7 @@ impl<'a> GridEngine<'a> {
             tree_gen: vec![0; total],
             tree_epoch: 0,
             layer_track_disallowed,
+            layer_prefer_horiz,
             has_npth_oval_slots: board.pads.iter().any(pcb_core::Pad::is_npth_oval_slot),
             layer_power_penalty_ortho,
             layer_power_penalty_diag,

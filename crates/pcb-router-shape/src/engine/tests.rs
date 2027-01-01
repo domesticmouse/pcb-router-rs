@@ -3272,6 +3272,18 @@ mod slice6_engine_tests {
                 ..Default::default()
             },
             ShapeConfig {
+                case3_pour_cross_cost_factor: -0.01,
+                ..Default::default()
+            },
+            ShapeConfig {
+                case3_pour_cross_cost_factor: f64::NAN,
+                ..Default::default()
+            },
+            ShapeConfig {
+                case3_pour_cross_cost_factor: f64::INFINITY,
+                ..Default::default()
+            },
+            ShapeConfig {
                 heuristic_weight: 0.99,
                 ..Default::default()
             },
@@ -3291,6 +3303,13 @@ mod slice6_engine_tests {
                 "expected InvalidConfig for {cfg:?}, got {res:?}"
             );
         }
+        // Boundary: `case3_pour_cross_cost_factor == 0.0` is valid (disables Case-3 penalty).
+        let zero_c3 = ShapeRouter::with_config(ShapeConfig {
+            case3_pour_cross_cost_factor: 0.0,
+            ..Default::default()
+        })
+        .route(&board);
+        assert!(zero_c3.is_ok(), "0.0 must be accepted: {zero_c3:?}");
     }
 
     #[test]

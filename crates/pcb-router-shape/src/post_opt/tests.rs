@@ -1004,6 +1004,17 @@ fn evaluate_chain_cost_accounts_for_bias_power_bends_and_pour() {
         evaluate_chain_cost_nm(&cfg, &pp, &[Point::mm(1.0, 1.0)], 0, n1),
         0
     );
+
+    // Case-3 axis override: flipping layer 0 to vertical-preferred (false) swaps which 2mm leg
+    // pays the +0.15 layer_bias_factor (vertical 0%, horizontal +0.15x -> same total here, so test
+    // a single vertical segment directly).
+    use super::via_min::evaluate_chain_cost_nm_with_axis;
+    let v_pts = [Point::mm(4.0, 4.0), Point::mm(4.0, 6.0)];
+    let c0_default = evaluate_chain_cost_nm_with_axis(&cfg, &pp, None, &v_pts, 0, n1);
+    let c0_case3_vert =
+        evaluate_chain_cost_nm_with_axis(&cfg, &pp, Some(&[false, true]), &v_pts, 0, n1);
+    assert_eq!(c0_default, 3_100_000); // 2mm*(1 + 0.15 + 0.40)
+    assert_eq!(c0_case3_vert, 2_800_000); // 2mm*(1 + 0.40)
 }
 
 #[test]

@@ -679,6 +679,7 @@ pub struct StaticIndex<'a> {
     uniform_clearance_nm: Option<i64>,
     net_clearances: Vec<i64>,
     net_clearances_overflow: FxHashMap<NetId, i64>,
+    case3_layer_prefer_horiz: Option<Vec<bool>>,
     #[cfg(test)]
     max_pad_drill_nm: i64,
     #[cfg(test)]
@@ -951,6 +952,8 @@ impl<'a> StaticIndex<'a> {
             .max(board.rules.effective_min_hole_clearance().0.max(0))
             .max(board.rules.effective_min_hole_to_hole().0.max(0));
 
+        let case3_layer_prefer_horiz = pcb_core::case3_layer_prefer_horiz(board);
+
         Ok(Self {
             board,
             pad_trees,
@@ -974,6 +977,7 @@ impl<'a> StaticIndex<'a> {
             uniform_clearance_nm,
             net_clearances,
             net_clearances_overflow,
+            case3_layer_prefer_horiz,
             #[cfg(test)]
             max_pad_drill_nm,
             #[cfg(test)]
@@ -985,6 +989,12 @@ impl<'a> StaticIndex<'a> {
     #[inline]
     pub const fn board(&self) -> &'a Board {
         self.board
+    }
+
+    /// Precomputed ADR-0011 Case-3 per-layer horizontal preferred-direction override, if applicable.
+    #[inline]
+    pub fn case3_layer_prefer_horiz(&self) -> Option<&[bool]> {
+        self.case3_layer_prefer_horiz.as_deref()
     }
 
     /// Per-layer pad BVHs (indexed by stackup layer index).
