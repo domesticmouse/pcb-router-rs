@@ -1376,10 +1376,11 @@ mod tests {
             Some(n_tie_a),
         );
 
-        // SHORT has half-perimeter = 3mm.
+        // SHORT has half-perimeter = 3mm, placed at high Y (20..21mm) so `max_y + min_y`
+        // (41mm) would mis-sort it after the 10mm tie nets.
         b.add_smd_rect_pad(
             "SH1",
-            Point::mm(1.0, 1.0),
+            Point::mm(1.0, 20.0),
             Nm(100),
             Nm(100),
             LayerId::TOP,
@@ -1387,7 +1388,7 @@ mod tests {
         );
         b.add_smd_rect_pad(
             "SH2",
-            Point::mm(3.0, 2.0),
+            Point::mm(3.0, 21.0),
             Nm(100),
             Nm(100),
             LayerId::TOP,

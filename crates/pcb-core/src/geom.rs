@@ -37,17 +37,16 @@ impl Point {
         }
     }
 
-    /// Manhattan distance in nanometers (computed in `i128` and clamped to `i64::MAX`).
+    /// Manhattan distance in nanometers (computed in `u64` / `i128`-equivalent range and clamped to `i64::MAX`).
     #[inline]
     pub const fn manhattan_distance(self, other: Self) -> Nm {
-        let dx = (self.x.0 as i128 - other.x.0 as i128).abs();
-        let dy = (self.y.0 as i128 - other.y.0 as i128).abs();
-        let sum = dx + dy;
-        if sum > i64::MAX as i128 {
-            Nm(i64::MAX)
-        } else {
-            Nm(sum as i64)
-        }
+        let dx = self.x.0.abs_diff(other.x.0);
+        let dy = self.y.0.abs_diff(other.y.0);
+        let sum = dx.saturating_add(dy);
+        Nm(match sum.checked_sub(i64::MAX as u64) {
+            Some(_) => i64::MAX,
+            None => sum as i64,
+        })
     }
 
     /// Exact squared Euclidean distance in `nm²` using `i128` to prevent overflow.
@@ -86,17 +85,6 @@ pub const fn is_octilinear(a: Point, b: Point) -> bool {
     let dx = b.x.0.abs_diff(a.x.0);
     let dy = b.y.0.abs_diff(a.y.0);
     dx == 0 || dy == 0 || dx == dy
-}
-
-#[inline]
-const fn clamp_i128_to_i64(v: i128) -> i64 {
-    if v < i64::MIN as i128 {
-        i64::MIN
-    } else if v > i64::MAX as i128 {
-        i64::MAX
-    } else {
-        v as i64
-    }
 }
 
 /// An axis-aligned rectangle normalized so `min.x <= max.x` and `min.y <= max.y`.
@@ -185,7 +173,7 @@ impl Rect {
     /// arithmetic. Negative margins are clamped to `0` to preserve `min <= max`.
     #[inline]
     pub const fn expand(&self, margin: Nm) -> Self {
-        let m = if margin.0 > 0 { margin.0 } else { 0 };
+        let m = if margin.0.is_negative() { 0 } else { margin.0 };
         Self {
             min: Point::new(
                 Nm(self.min.x.0.saturating_sub(m)),
@@ -211,8 +199,14 @@ impl Rect {
             None
         } else {
             Some(Self {
-                min: Point::new(Nm(clamp_i128_to_i64(min_x)), Nm(clamp_i128_to_i64(min_y))),
-                max: Point::new(Nm(clamp_i128_to_i64(max_x)), Nm(clamp_i128_to_i64(max_y))),
+                min: Point::new(
+                    Nm(self.min.x.0.saturating_add(margin.0)),
+                    Nm(self.min.y.0.saturating_add(margin.0)),
+                ),
+                max: Point::new(
+                    Nm(self.max.x.0.saturating_sub(margin.0)),
+                    Nm(self.max.y.0.saturating_sub(margin.0)),
+                ),
             })
         }
     }
@@ -433,7 +427,10 @@ impl Polygon {
     /// If this polygon is an axis-aligned rectangle within `tol_nm`, return that `Rect`.
     /// Returns `None` when `tol_nm < 0`.
     pub fn is_axis_aligned_rect(&self, tol_nm: i64) -> Option<Rect> {
-        if tol_nm < 0 || self.vertices.len() != 4 {
+        if tol_nm < 0 {
+            return None;
+        }
+        if self.vertices.len() != 4 {
             return None;
         }
         let bbox = self.bbox()?;
@@ -464,8 +461,7 @@ impl Polygon {
             * (cross_f64(self.vertices[1], self.vertices[2])
                 + cross_f64(self.vertices[2], self.vertices[3])))
         .abs();
-        if (actual_area - expected_area).abs() <= (tol_nm as f64) * ((width + height) as f64 + 1.0)
-        {
+        if (actual_area - expected_area).abs() <= (tol_nm as f64) * ((width + height) as f64) {
             Some(bbox)
         } else {
             None
@@ -847,6 +843,41 @@ mod tests {
         let full = Rect::new(Point::nm(i64::MIN, i64::MIN), Point::nm(i64::MAX, i64::MAX));
         let full_poly = Polygon::from_rect(full);
         assert_eq!(full_poly.is_axis_aligned_rect(0), Some(full));
+
+        // 5-vertex rectangle with a collinear midpoint has rectangular edges and area,
+        // so only the `len() != 4` guard rejects it.
+        let five_vert_rect = Polygon::new(vec![
+            Point::nm(0, 0),
+            Point::nm(5, 0),
+            Point::nm(10, 0),
+            Point::nm(10, 10),
+            Point::nm(0, 10),
+        ]);
+        assert!(five_vert_rect.is_axis_aligned_rect(0).is_none());
+
+        // Zero-width 4-vertex degenerate polygon (width == 0, height > 0) must return None.
+        let zero_width = Polygon::new(vec![
+            Point::nm(5, 0),
+            Point::nm(5, 5),
+            Point::nm(5, 10),
+            Point::nm(5, 2),
+        ]);
+        assert!(zero_width.is_axis_aligned_rect(0).is_none());
+
+        // Slightly perturbed 1000x100 quad within tol_nm=10:
+        // expected_area = 100_000, actual_area = 89_100 (diff = 10_900 <= 10 * 1100 = 11_000).
+        // Distinguishes cross-product `-` vs `+` (which gives 80_100, diff = 19_900 > 11_000)
+        // and tolerance `*` vs `+` (which gives 10 + 1100 = 1110 < 10_900).
+        let perturbed = Polygon::new(vec![
+            Point::nm(0, 10),
+            Point::nm(1000, 0),
+            Point::nm(990, 100),
+            Point::nm(10, 90),
+        ]);
+        assert_eq!(
+            perturbed.is_axis_aligned_rect(10),
+            Some(Rect::new(Point::nm(0, 0), Point::nm(1000, 100)))
+        );
     }
 
     #[test]

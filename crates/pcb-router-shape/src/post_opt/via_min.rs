@@ -17,8 +17,7 @@ use super::{
     VIA_PROMOTION_ASTAR_MAX_POPS, build_adjacency, compute_net_anchors, other_endpoint,
 };
 use crate::astar::{
-    AstarEndpoint, AstarFailReason, AstarParams, AstarQuery,
-    run_hybrid_c2_astar_with_trunks_observed,
+    AstarEndpoint, AstarParams, AstarQuery, run_hybrid_c2_astar_with_trunks_observed,
 };
 use crate::inflation::octilinear_doglegs;
 use crate::narrowphase::has_same_net_tht_pad_covering_layers;
@@ -567,14 +566,16 @@ pub(super) fn find_promoted_bridge_on_layer(
     );
     *ctx.dyn_candidates += evaluator.strict.dyn_candidates;
     *ctx.dyn_dist_calls += evaluator.strict.dist_calls;
+    ctx.check_cancelled()?;
 
-    match res {
-        Ok(path) if path.vias.is_empty() && path.chain.iter().all(|&(_, l)| l == layer_a) => {
-            let pts: Vec<Point> = path.chain.into_iter().map(|(p, _)| p).collect();
-            let cost = evaluate_chain_cost_nm(ctx.cfg, ctx.pour_penalties, &pts, layer_a, net);
-            Ok(Some((pts, cost)))
-        }
-        Err(AstarFailReason::Cancelled) => Err(RouteError::Cancelled),
-        _ => Ok(None),
+    if let Ok(path) = res {
+        debug_assert!(
+            path.vias.is_empty() && path.chain.iter().all(|&(_, l)| l == layer_a),
+            "single-layer A* query must stay on layer {layer_a} with zero vias"
+        );
+        let pts: Vec<Point> = path.chain.into_iter().map(|(p, _)| p).collect();
+        let cost = evaluate_chain_cost_nm(ctx.cfg, ctx.pour_penalties, &pts, layer_a, net);
+        return Ok(Some((pts, cost)));
     }
+    Ok(None)
 }

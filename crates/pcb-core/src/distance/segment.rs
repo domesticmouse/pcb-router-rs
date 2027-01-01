@@ -86,13 +86,13 @@ pub fn segments_intersect(a: Segment, b: Segment) -> Option<Point> {
     let o3 = orient2d(b.start, b.end, a.start);
     let o4 = orient2d(b.start, b.end, a.end);
 
-    if ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)) {
+    if o1.signum() == -o2.signum() && o1 != 0 && o3.signum() == -o4.signum() && o3 != 0 {
         let ax = (a.end.x.0 as i128 - a.start.x.0 as i128) as f64;
         let ay = (a.end.y.0 as i128 - a.start.y.0 as i128) as f64;
         let bx = (b.end.x.0 as i128 - b.start.x.0 as i128) as f64;
         let by = (b.end.y.0 as i128 - b.start.y.0 as i128) as f64;
         let denom = ax * by - ay * bx;
-        if denom.abs() > 0.0 {
+        if denom != 0.0 {
             let t = (((b.start.x.0 as i128 - a.start.x.0 as i128) as f64) * by
                 - ((b.start.y.0 as i128 - a.start.y.0 as i128) as f64) * bx)
                 / denom;
@@ -303,5 +303,19 @@ mod tests {
         let b = Segment::new(Point::nm(-span, span), Point::nm(span, -span));
         let hit = segments_intersect(a, b).expect("diagonals cross at origin");
         assert_eq!(hit, Point::nm(0, 0));
+
+        // Disjoint collinear segments must return None.
+        let c1 = Segment::new(Point::nm(0, 0), Point::nm(10, 0));
+        let c2 = Segment::new(Point::nm(20, 0), Point::nm(30, 0));
+        assert!(segments_intersect(c1, c2).is_none());
+
+        // T-junction (endpoint of b lies on interior of a) returns exact endpoint.
+        let t_base = Segment::new(Point::nm(0, 0), Point::nm(10, 0));
+        let t_stem = Segment::new(Point::nm(5, 0), Point::nm(5, 10));
+        assert_eq!(segments_intersect(t_base, t_stem), Some(Point::nm(5, 0)));
+
+        // Non-intersecting T-extended (endpoint collinear with line of a, outside segment).
+        let t_miss = Segment::new(Point::nm(15, 0), Point::nm(15, 10));
+        assert!(segments_intersect(t_base, t_miss).is_none());
     }
 }

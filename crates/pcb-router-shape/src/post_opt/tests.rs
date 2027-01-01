@@ -1158,4 +1158,54 @@ fn optimize_net_respects_cooperative_cancellation_across_stages_and_via_pairs() 
     // Uncancelled run succeeds and promotes the via pair.
     let stats = run_with_countdown(1_000).unwrap();
     assert_eq!(stats.via_pairs_promoted, 1);
+
+    // Direct cancellation inside via-pair promotion A* fallback: block the direct F.Cu
+    // segment with a foreign pad so `find_promoted_bridge_on_layer` enters A*, and cancel on
+    // the 3rd `is_cancelled()` poll (inside `run_hybrid_c2_astar_with_trunks_observed`).
+    let mut b_blk = Board::builder("cancel_via_min_astar", Rect::from_mm(0.0, 0.0, 30.0, 20.0))
+        .layers(2)
+        .rules(test_rules());
+    let nb1 = b_blk.add_net("NB1");
+    b_blk.add_smd_circle_pad(
+        "BLK",
+        Point::mm(15.0, 10.0),
+        Nm::from_mm(1.5),
+        LayerId::TOP,
+        None,
+    );
+    let board_blk = b_blk.build();
+    let si_blk = StaticIndex::build(&board_blk, &RouteSeed::default()).unwrap();
+    let pp_blk = PourPenalties::new(&board_blk, &si_blk, 0.0, Nm::ZERO);
+    let rails_blk = EscapeRails::build(&board_blk);
+    let mut grid_blk = CoarseBinGrid::with_default_bin_size(board_blk.outline, 2);
+    let mut scratch_blk = AstarScratch::new();
+    let mut counters_blk = AstarCounters::default();
+    let (mut dc_blk, mut dd_blk) = (0u64, 0u64);
+    let obs_astar = CountdownObserver {
+        remaining: Cell::new(2),
+    };
+    let mut ctx_blk = PostOptContext {
+        static_idx: &si_blk,
+        pour_penalties: &pp_blk,
+        rails: &rails_blk,
+        dyn_idx: &mut grid_blk,
+        scratch: &mut scratch_blk,
+        cfg: &cfg,
+        counters: &mut counters_blk,
+        dyn_candidates: &mut dc_blk,
+        dyn_dist_calls: &mut dd_blk,
+        observer: Some(&obs_astar),
+    };
+    let res_cancel = super::via_min::find_promoted_bridge_on_layer(
+        &mut ctx_blk,
+        nb1,
+        board_blk.effective_trace_width(nb1),
+        Point::mm(10.0, 10.0),
+        Point::mm(20.0, 10.0),
+        0,
+    );
+    assert!(
+        matches!(res_cancel, Err(RouteError::Cancelled)),
+        "expected Err(RouteError::Cancelled) from via_min A* fallback, got {res_cancel:?}"
+    );
 }
