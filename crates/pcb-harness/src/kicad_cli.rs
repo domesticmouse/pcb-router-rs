@@ -67,14 +67,17 @@ impl KicadVerifyMode {
 }
 
 /// Errors produced by `pcb_harness::kicad_cli`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum KicadCliError {
     /// `PCB_KICAD_VERIFY` was set to an unrecognized value.
     InvalidVerifyMode(String),
     /// `PCB_KICAD_VERIFY=required` (or explicit override) could not locate `kicad-cli`.
     NotFound { message: String },
     /// Filesystem or process-spawn I/O failure.
-    Io { context: String, message: String },
+    Io {
+        context: String,
+        source: std::io::Error,
+    },
     /// `kicad-cli` exited with an unexpected non-zero status.
     CommandFailed {
         command: String,
@@ -96,7 +99,7 @@ impl fmt::Display for KicadCliError {
                 "invalid PCB_KICAD_VERIFY={val:?}: expected one of 'off', 'auto', or 'required'"
             ),
             Self::NotFound { message } => write!(f, "kicad-cli not found: {message}"),
-            Self::Io { context, message } => write!(f, "{context}: {message}"),
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::CommandFailed {
                 command,
                 exit_code,
@@ -130,7 +133,14 @@ impl fmt::Display for KicadCliError {
     }
 }
 
-impl std::error::Error for KicadCliError {}
+impl std::error::Error for KicadCliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 /// Single DRC item position reported by `kicad-cli pcb drc --format json`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -523,9 +533,9 @@ impl KicadCli {
         pcb_path: &Path,
         out_dir: &Path,
     ) -> Result<Vec<PathBuf>, KicadCliError> {
-        fs::create_dir_all(out_dir).map_err(|e| KicadCliError::Io {
+        fs::create_dir_all(out_dir).map_err(|source| KicadCliError::Io {
             context: format!("failed to create {kind} output dir {}", out_dir.display()),
-            message: e.to_string(),
+            source,
         })?;
         let mut cmd = Command::new(&self.binary);
         cmd.args(["pcb", "export", kind, "--output"])
@@ -558,9 +568,9 @@ impl KicadCli {
     }
 
     fn spawn_output(&self, cmd: &mut Command) -> Result<std::process::Output, KicadCliError> {
-        cmd.output().map_err(|e| KicadCliError::Io {
+        cmd.output().map_err(|source| KicadCliError::Io {
             context: format!("failed to spawn {}", self.binary.display()),
-            message: e.to_string(),
+            source,
         })
     }
 }
@@ -579,9 +589,9 @@ fn with_staged_board<T>(
     purpose: &str,
     f: impl FnOnce(&Path, &Path) -> Result<T, KicadCliError>,
 ) -> Result<T, KicadCliError> {
-    let tmp = tempfile::tempdir().map_err(|e| KicadCliError::Io {
+    let tmp = tempfile::tempdir().map_err(|source| KicadCliError::Io {
         context: format!("failed to create temp dir for kicad-cli {purpose}"),
-        message: e.to_string(),
+        source,
     })?;
     let staged_pcb = stage_source_pcb(pcb_path, &tmp.path().join("board"))?;
     f(tmp.path(), &staged_pcb)
@@ -592,13 +602,13 @@ fn with_staged_board<T>(
 /// source directory.
 pub fn stage_source_pcb(source_pcb: &Path, dest_dir: &Path) -> Result<PathBuf, KicadCliError> {
     let dest_pcb = prepare_staged_pcb_path(source_pcb, dest_dir)?;
-    fs::copy(source_pcb, &dest_pcb).map_err(|e| KicadCliError::Io {
+    fs::copy(source_pcb, &dest_pcb).map_err(|source| KicadCliError::Io {
         context: format!(
             "failed to copy source pcb {} to {}",
             source_pcb.display(),
             dest_pcb.display()
         ),
-        message: e.to_string(),
+        source,
     })?;
     copy_sibling_kicad_files(source_pcb, &dest_pcb)?;
     Ok(dest_pcb)
@@ -613,22 +623,22 @@ pub fn stage_exported_pcb(
     dest_dir: &Path,
 ) -> Result<PathBuf, KicadCliError> {
     let dest_pcb = prepare_staged_pcb_path(source_pcb, dest_dir)?;
-    fs::write(&dest_pcb, exported_pcb_content).map_err(|e| KicadCliError::Io {
+    fs::write(&dest_pcb, exported_pcb_content).map_err(|source| KicadCliError::Io {
         context: format!("failed to write staged pcb {}", dest_pcb.display()),
-        message: e.to_string(),
+        source,
     })?;
     copy_sibling_kicad_files(source_pcb, &dest_pcb)?;
     Ok(dest_pcb)
 }
 
 fn prepare_staged_pcb_path(source_pcb: &Path, dest_dir: &Path) -> Result<PathBuf, KicadCliError> {
-    fs::create_dir_all(dest_dir).map_err(|e| KicadCliError::Io {
+    fs::create_dir_all(dest_dir).map_err(|source| KicadCliError::Io {
         context: format!("failed to create staging dir {}", dest_dir.display()),
-        message: e.to_string(),
+        source,
     })?;
     let file_name = source_pcb.file_name().ok_or_else(|| KicadCliError::Io {
         context: format!("invalid source pcb path {}", source_pcb.display()),
-        message: "missing file name".to_string(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"),
     })?;
     Ok(dest_dir.join(file_name))
 }
@@ -638,13 +648,13 @@ fn copy_sibling_kicad_files(source_pcb: &Path, dest_pcb: &Path) -> Result<(), Ki
         let sibling_src = source_pcb.with_extension(ext);
         if sibling_src.is_file() {
             let sibling_dst = dest_pcb.with_extension(ext);
-            fs::copy(&sibling_src, &sibling_dst).map_err(|e| KicadCliError::Io {
+            fs::copy(&sibling_src, &sibling_dst).map_err(|source| KicadCliError::Io {
                 context: format!(
                     "failed to copy sibling {} to {}",
                     sibling_src.display(),
                     sibling_dst.display()
                 ),
-                message: e.to_string(),
+                source,
             })?;
         }
     }
@@ -653,14 +663,14 @@ fn copy_sibling_kicad_files(source_pcb: &Path, dest_pcb: &Path) -> Result<(), Ki
 
 fn collect_non_empty_files(dir: &Path, kind: &'static str) -> Result<Vec<PathBuf>, KicadCliError> {
     let mut files = Vec::new();
-    let entries = fs::read_dir(dir).map_err(|e| KicadCliError::Io {
+    let entries = fs::read_dir(dir).map_err(|source| KicadCliError::Io {
         context: format!("failed to read {kind} output dir {}", dir.display()),
-        message: e.to_string(),
+        source,
     })?;
     for entry in entries {
-        let entry = entry.map_err(|e| KicadCliError::Io {
+        let entry = entry.map_err(|source| KicadCliError::Io {
             context: format!("failed to read directory entry in {}", dir.display()),
-            message: e.to_string(),
+            source,
         })?;
         let path = entry.path();
         if path.is_file() && fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
@@ -910,5 +920,59 @@ mod tests {
             fs::read_to_string(dst_dir.join("demo.kicad_sch")).unwrap(),
             "(kicad_sch)"
         );
+    }
+
+    #[test]
+    fn kicad_cli_error_io_preserves_source_and_error_kind() {
+        use std::error::Error as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dst_dir = tmp.path().join("dst");
+
+        // 1. Missing source PCB propagates OS io::Error with ErrorKind::NotFound.
+        let missing_src = tmp.path().join("missing.kicad_pcb");
+        let err = stage_source_pcb(&missing_src, &dst_dir)
+            .expect_err("missing source pcb must return KicadCliError::Io");
+        assert!(matches!(err, KicadCliError::Io { .. }));
+        let io_source = err
+            .source()
+            .expect("KicadCliError::Io must expose Error::source()")
+            .downcast_ref::<std::io::Error>()
+            .expect("KicadCliError::Io source must downcast to std::io::Error");
+        assert_eq!(io_source.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains("failed to copy source pcb")
+                && err.to_string().contains(&io_source.to_string()),
+            "Display should format as '{{context}}: {{source}}', got: {err}"
+        );
+
+        // 2. Path with no file_name() synthesizes io::ErrorKind::InvalidInput.
+        let root_err = stage_source_pcb(Path::new("/"), &dst_dir)
+            .expect_err("path without file_name() must return KicadCliError::Io");
+        assert!(matches!(root_err, KicadCliError::Io { .. }));
+        let invalid_source = root_err
+            .source()
+            .expect("missing file_name() error must expose Error::source()")
+            .downcast_ref::<std::io::Error>()
+            .expect("missing file_name() source must downcast to std::io::Error");
+        assert_eq!(invalid_source.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(invalid_source.to_string(), "missing file name");
+        assert_eq!(
+            root_err.to_string(),
+            "invalid source pcb path /: missing file name"
+        );
+
+        // 3. Non-Io variants return None from Error::source().
+        let mode_err = KicadCliError::InvalidVerifyMode("bogus".to_string());
+        assert!(mode_err.source().is_none());
+        let not_found_err = KicadCliError::NotFound {
+            message: "missing".to_string(),
+        };
+        assert!(not_found_err.source().is_none());
+        let report_err = KicadCliError::InvalidReport {
+            path: PathBuf::from("drc.json"),
+            message: "bad json".to_string(),
+        };
+        assert!(report_err.source().is_none());
     }
 }

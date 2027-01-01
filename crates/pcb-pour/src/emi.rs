@@ -7,7 +7,7 @@
 //! 2. Outer-perimeter **Via Fence** (optionally including interior cutouts)
 //! 3. Periodic stitching grid (`GridPattern::Staggered` default, `Orthogonal` optional)
 //!
-//! Every candidate enforces exact DRC legality (with optional `extra_clearance_nm`),
+//! Every candidate enforces exact DRC legality (with optional `extra_clearance`),
 //! same-net via/THT deduplication, multi-layer same-net pour coverage, and a hard
 //! `foreign_zone.min_thickness` **Anti-Pad** web check on foreign `LayerRole::Power`
 //! layers.
@@ -264,14 +264,14 @@ fn run_stitch_grid_pass(
         legality,
         config: emi_cfg,
     } = *ctx;
-    if grid_cfg.pitch_nm <= 0 || grid_cfg.max_vias == Some(0) {
+    if grid_cfg.pitch.0 <= 0 || grid_cfg.max_vias == Some(0) {
         return;
     }
 
-    let pitch = grid_cfg.pitch_nm;
+    let pitch = grid_cfg.pitch.0;
     let half_pitch = pitch / 2;
     let dedup_r = (pitch as f64) * 0.5;
-    let extra = emi_cfg.extra_clearance_nm.max(0);
+    let extra = emi_cfg.extra_clearance.0.max(0);
 
     let ox = board.outline.min.x.0;
     let oy = board.outline.min.y.0;

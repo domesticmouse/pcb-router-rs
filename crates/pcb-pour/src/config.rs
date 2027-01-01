@@ -4,27 +4,64 @@
 use pcb_core::Nm;
 use serde::{Deserialize, Serialize};
 
+/// Serde adapter serializing [`Nm`] as a raw `i64` nanometer integer on the wire so
+/// Tier 0 `pcb-core` remains zero-dependency (ADR-0013).
+mod nm_serde {
+    use pcb_core::Nm;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(val: &Nm, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i64(val.0)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Nm, D::Error> {
+        i64::deserialize(deserializer).map(Nm)
+    }
+}
+
+/// Serde adapter serializing `Option<Nm>` as a nullable raw `i64` nanometer integer on the wire.
+mod opt_nm_serde {
+    use pcb_core::Nm;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(
+        val: &Option<Nm>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(nm) => serializer.serialize_some(&nm.0),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Nm>, D::Error> {
+        Option::<i64>::deserialize(deserializer).map(|opt| opt.map(Nm))
+    }
+}
+
 /// Default minimum padless **Dead Copper** island area to rescue and multi-stitch (`10 mm²`).
 pub const DEFAULT_MIN_RESCUE_ISLAND_AREA_NM2: u128 = 10_000_000_000_000;
 
 /// Default minimum center-to-center spacing for multi-stitching rescued islands (`5.0 mm`).
-pub const DEFAULT_ISLAND_STITCH_SPACING_NM: i64 = 5_000_000;
+pub const DEFAULT_ISLAND_STITCH_SPACING: Nm = Nm(5_000_000);
 
 /// Default maximum outer Tier 3 targeted rip-up-and-reroute iterations (`3`).
 pub const DEFAULT_MAX_RECOVERY_ITERATIONS: u32 = 3;
 
 /// Default maximum centerline distance for **Return-Path Vias** (`2.0 mm`, ADR-0010).
-pub const DEFAULT_RETURN_PATH_MAX_DISTANCE_NM: i64 = 2_000_000;
+pub const DEFAULT_RETURN_PATH_MAX_DISTANCE: Nm = Nm(2_000_000);
 
 /// Default arc-length spacing for board-edge **Via Fences** (`3.0 mm`, ADR-0010).
-pub const DEFAULT_VIA_FENCE_SPACING_NM: i64 = 3_000_000;
+pub const DEFAULT_VIA_FENCE_SPACING: Nm = Nm(3_000_000);
 
 /// Default extra inward offset beyond `max(min_edge_clearance, extra_clearance) + via_diameter / 2`
 /// for board-edge **Via Fences** (`0.25 mm`, ADR-0010).
-pub const DEFAULT_VIA_FENCE_EXTRA_INSET_NM: i64 = 250_000;
+pub const DEFAULT_VIA_FENCE_EXTRA_INSET: Nm = Nm(250_000);
 
 /// Default lattice pitch for periodic EMI stitching grids (`5.0 mm`, ADR-0010).
-pub const DEFAULT_STITCH_GRID_PITCH_NM: i64 = 5_000_000;
+pub const DEFAULT_STITCH_GRID_PITCH: Nm = Nm(5_000_000);
 
 /// Lattice geometry pattern for optional periodic EMI stitching grids (ADR-0010).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,8 +78,9 @@ pub enum GridPattern {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReturnPathStitchConfig {
-    /// Maximum **Centerline Distance** in nanometers from a qualifying signal via (`2.0 mm` default).
-    pub max_distance_nm: i64,
+    /// Maximum **Centerline Distance** from a qualifying signal via (`2.0 mm` default).
+    #[serde(rename = "max_distance_nm", with = "nm_serde")]
+    pub max_distance: Nm,
     /// Optional deterministic cap on **Return-Path Vias** placed by this pass (`None` = unlimited).
     pub max_vias: Option<usize>,
 }
@@ -50,7 +88,7 @@ pub struct ReturnPathStitchConfig {
 impl Default for ReturnPathStitchConfig {
     fn default() -> Self {
         Self {
-            max_distance_nm: DEFAULT_RETURN_PATH_MAX_DISTANCE_NM,
+            max_distance: DEFAULT_RETURN_PATH_MAX_DISTANCE,
             max_vias: None,
         }
     }
@@ -60,10 +98,12 @@ impl Default for ReturnPathStitchConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViaFenceConfig {
-    /// Arc-length spacing between fence vias in nanometers (`3.0 mm` default).
-    pub spacing_nm: i64,
-    /// Optional explicit inset from the board edge in nanometers; clamped to legal minimum.
-    pub perimeter_offset_nm: Option<i64>,
+    /// Arc-length spacing between fence vias (`3.0 mm` default).
+    #[serde(rename = "spacing_nm", with = "nm_serde")]
+    pub spacing: Nm,
+    /// Optional explicit inset from the board edge; clamped to legal minimum.
+    #[serde(rename = "perimeter_offset_nm", with = "opt_nm_serde")]
+    pub perimeter_offset: Option<Nm>,
     /// Also fence interior board cutouts when `true` (`false` default).
     pub include_cutouts: bool,
     /// Optional deterministic cap on **Via Fence** vias placed by this pass (`None` = unlimited).
@@ -73,8 +113,8 @@ pub struct ViaFenceConfig {
 impl Default for ViaFenceConfig {
     fn default() -> Self {
         Self {
-            spacing_nm: DEFAULT_VIA_FENCE_SPACING_NM,
-            perimeter_offset_nm: None,
+            spacing: DEFAULT_VIA_FENCE_SPACING,
+            perimeter_offset: None,
             include_cutouts: false,
             max_vias: None,
         }
@@ -85,8 +125,9 @@ impl Default for ViaFenceConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StitchGridConfig {
-    /// Grid lattice pitch in nanometers (`5.0 mm` default).
-    pub pitch_nm: i64,
+    /// Grid lattice pitch (`5.0 mm` default).
+    #[serde(rename = "pitch_nm", with = "nm_serde")]
+    pub pitch: Nm,
     /// Lattice pattern (`Staggered` default).
     pub pattern: GridPattern,
     /// Optional deterministic cap on periodic grid vias placed by this pass (`None` = unlimited).
@@ -96,7 +137,7 @@ pub struct StitchGridConfig {
 impl Default for StitchGridConfig {
     fn default() -> Self {
         Self {
-            pitch_nm: DEFAULT_STITCH_GRID_PITCH_NM,
+            pitch: DEFAULT_STITCH_GRID_PITCH,
             pattern: GridPattern::Staggered,
             max_vias: None,
         }
@@ -110,8 +151,9 @@ pub struct EmiStitchingConfig {
     /// Optional net-name allowlist restricting EMI stitching; `None` targets all nets with
     /// poured **Filled Copper Zones** on `>= 2` distinct layers.
     pub target_nets: Option<Vec<String>>,
-    /// Extra clearance safety margin in nanometers added on top of DRC clearances (`0` default).
-    pub extra_clearance_nm: i64,
+    /// Extra clearance safety margin added on top of DRC clearances (`0` default).
+    #[serde(rename = "extra_clearance_nm", with = "nm_serde")]
+    pub extra_clearance: Nm,
     /// Optional deterministic cap on total EMI vias placed across all enabled passes
     /// (`None` = unlimited).
     pub max_vias: Option<usize>,
@@ -134,7 +176,7 @@ impl EmiStitchingConfig {
     pub fn recommended() -> Self {
         Self {
             target_nets: None,
-            extra_clearance_nm: 0,
+            extra_clearance: Nm(0),
             max_vias: None,
             return_path: Some(ReturnPathStitchConfig::default()),
             edge_fence: Some(ViaFenceConfig::default()),
@@ -154,18 +196,21 @@ pub struct PourPipelineConfig {
     /// Defaults to `10 mm²` (`10_000_000_000_000 nm²`, ADR-0008).
     pub min_rescue_island_area_nm2: u128,
     /// Minimum center-to-center spacing between multi-stitching vias inside a rescued
-    /// **Dead Copper** island, in nanometers. Defaults to `5.0 mm` (`5_000_000 nm`, ADR-0008).
-    pub island_stitch_spacing_nm: i64,
+    /// **Dead Copper** island. Defaults to `5.0 mm` (`5_000_000 nm`, ADR-0008).
+    #[serde(rename = "island_stitch_spacing_nm", with = "nm_serde")]
+    pub island_stitch_spacing: Nm,
     /// Maximum outer Tier 3 targeted rip-up-and-reroute iterations (`3` default, ADR-0008).
     pub max_recovery_iterations: u32,
-    /// Optional maximum radial search distance for pre-route **Plane Fanout** escape vias, in
-    /// nanometers. When `None`, defaults to `2 * (via_diameter.max(track_w) + effective_clearance)`
+    /// Optional maximum radial search distance for pre-route **Plane Fanout** escape vias.
+    /// When `None`, defaults to `2 * (via_diameter.max(track_w) + effective_clearance)`
     /// capped at `(2 * (via_diameter + effective_clearance)).max(3.0 mm)` (ADR-0009, ADR-0014).
-    pub fanout_max_radius_nm: Option<i64>,
-    /// Optional maximum radial search distance for Tier 1 off-grid dog-bone fanout vias, in
-    /// nanometers. When `None`, defaults to `2 * (via_diameter.max(track_w) + effective_clearance)`
+    #[serde(rename = "fanout_max_radius_nm", with = "opt_nm_serde")]
+    pub fanout_max_radius: Option<Nm>,
+    /// Optional maximum radial search distance for Tier 1 off-grid dog-bone fanout vias.
+    /// When `None`, defaults to `2 * (via_diameter.max(track_w) + effective_clearance)`
     /// capped at `(2 * (via_diameter + effective_clearance)).max(3.0 mm)` (ADR-0014).
-    pub dogbone_max_radius_nm: Option<i64>,
+    #[serde(rename = "dogbone_max_radius_nm", with = "opt_nm_serde")]
+    pub dogbone_max_radius: Option<Nm>,
     /// Allow routing tracks on `LayerRole::Power` layers as a penalized fallback
     /// (`false` default, ADR-0009).
     pub allow_power_layer_tracks: bool,
@@ -180,10 +225,10 @@ impl Default for PourPipelineConfig {
     fn default() -> Self {
         Self {
             min_rescue_island_area_nm2: DEFAULT_MIN_RESCUE_ISLAND_AREA_NM2,
-            island_stitch_spacing_nm: DEFAULT_ISLAND_STITCH_SPACING_NM,
+            island_stitch_spacing: DEFAULT_ISLAND_STITCH_SPACING,
             max_recovery_iterations: DEFAULT_MAX_RECOVERY_ITERATIONS,
-            fanout_max_radius_nm: None,
-            dogbone_max_radius_nm: None,
+            fanout_max_radius: None,
+            dogbone_max_radius: None,
             allow_power_layer_tracks: false,
             emit_debug_overlay: true,
             emi: EmiStitchingConfig::default(),
@@ -197,13 +242,13 @@ impl Default for PourPipelineConfig {
 /// `2 * (via_diameter.max(track_w) + eff_clr)` capped at
 /// `(2 * (via_diameter + eff_clr)).max(3.0 mm)` (ADR-0014).
 pub(crate) fn resolve_escape_max_radius_nm(
-    override_nm: Option<i64>,
+    override_radius: Option<Nm>,
     via_diameter: Nm,
     track_w: Nm,
     eff_clr: Nm,
 ) -> i64 {
-    if let Some(r) = override_nm {
-        return r.max(0);
+    if let Some(r) = override_radius {
+        return r.0.max(0);
     }
     let scaled = 2_i64.saturating_mul(via_diameter.0.max(track_w.0).saturating_add(eff_clr.0));
     let cap = 2_i64
@@ -220,13 +265,15 @@ mod tests {
     fn config_defaults_match_adrs() {
         let cfg = PourPipelineConfig::default();
         assert_eq!(cfg.min_rescue_island_area_nm2, 10_000_000_000_000);
-        assert_eq!(cfg.island_stitch_spacing_nm, 5_000_000);
+        assert_eq!(cfg.island_stitch_spacing, Nm(5_000_000));
+        assert_eq!(cfg.island_stitch_spacing, DEFAULT_ISLAND_STITCH_SPACING);
         assert_eq!(cfg.max_recovery_iterations, 3);
-        assert_eq!(cfg.fanout_max_radius_nm, None);
-        assert_eq!(cfg.dogbone_max_radius_nm, None);
+        assert_eq!(cfg.fanout_max_radius, None);
+        assert_eq!(cfg.dogbone_max_radius, None);
         assert!(!cfg.allow_power_layer_tracks);
         assert!(cfg.emit_debug_overlay);
         assert_eq!(cfg.emi, EmiStitchingConfig::default());
+        assert_eq!(cfg.emi.extra_clearance, Nm(0));
         assert!(!cfg.emi.is_enabled());
         assert!(cfg.emi.return_path.is_none());
         assert!(cfg.emi.edge_fence.is_none());
@@ -237,6 +284,13 @@ mod tests {
         assert_eq!(rec.return_path, Some(ReturnPathStitchConfig::default()));
         assert_eq!(rec.edge_fence, Some(ViaFenceConfig::default()));
         assert_eq!(rec.grid, Some(StitchGridConfig::default()));
+        assert_eq!(
+            rec.return_path.unwrap().max_distance,
+            DEFAULT_RETURN_PATH_MAX_DISTANCE
+        );
+        assert_eq!(rec.edge_fence.unwrap().spacing, DEFAULT_VIA_FENCE_SPACING);
+        assert_eq!(rec.grid.unwrap().pitch, DEFAULT_STITCH_GRID_PITCH);
+        assert_eq!(DEFAULT_VIA_FENCE_EXTRA_INSET, Nm(250_000));
     }
 
     #[test]
@@ -247,9 +301,13 @@ mod tests {
         let partial: PourPipelineConfig = serde_json::from_str(
             r#"{
                 "max_recovery_iterations": 5,
+                "fanout_max_radius_nm": 1500000,
+                "dogbone_max_radius_nm": null,
                 "emit_debug_overlay": false,
                 "emi": {
+                    "extra_clearance_nm": 125000,
                     "return_path": {},
+                    "edge_fence": { "perimeter_offset_nm": 750000 },
                     "grid": { "pattern": "orthogonal" }
                 }
             }"#,
@@ -262,26 +320,92 @@ mod tests {
             partial.min_rescue_island_area_nm2,
             DEFAULT_MIN_RESCUE_ISLAND_AREA_NM2
         );
-        assert_eq!(
-            partial.island_stitch_spacing_nm,
-            DEFAULT_ISLAND_STITCH_SPACING_NM
-        );
+        assert_eq!(partial.island_stitch_spacing, DEFAULT_ISLAND_STITCH_SPACING);
+        assert_eq!(partial.fanout_max_radius, Some(Nm(1_500_000)));
+        assert_eq!(partial.dogbone_max_radius, None);
+        assert_eq!(partial.emi.extra_clearance, Nm(125_000));
         assert_eq!(
             partial.emi.return_path,
             Some(ReturnPathStitchConfig {
-                max_distance_nm: DEFAULT_RETURN_PATH_MAX_DISTANCE_NM,
+                max_distance: DEFAULT_RETURN_PATH_MAX_DISTANCE,
+                max_vias: None,
+            })
+        );
+        assert_eq!(
+            partial.emi.edge_fence,
+            Some(ViaFenceConfig {
+                spacing: DEFAULT_VIA_FENCE_SPACING,
+                perimeter_offset: Some(Nm(750_000)),
+                include_cutouts: false,
                 max_vias: None,
             })
         );
         assert_eq!(
             partial.emi.grid,
             Some(StitchGridConfig {
-                pitch_nm: DEFAULT_STITCH_GRID_PITCH_NM,
+                pitch: DEFAULT_STITCH_GRID_PITCH,
                 pattern: GridPattern::Orthogonal,
                 max_vias: None,
             })
         );
-        assert!(partial.emi.edge_fence.is_none());
+    }
+
+    #[test]
+    fn config_json_round_trip_preserves_nm_wire_keys() {
+        let cfg = PourPipelineConfig {
+            min_rescue_island_area_nm2: 12_345_678_900_000,
+            island_stitch_spacing: Nm(4_500_000),
+            max_recovery_iterations: 4,
+            fanout_max_radius: Some(Nm(1_800_000)),
+            dogbone_max_radius: None,
+            allow_power_layer_tracks: true,
+            emit_debug_overlay: false,
+            emi: EmiStitchingConfig {
+                target_nets: Some(vec!["GND".to_string()]),
+                extra_clearance: Nm(100_000),
+                max_vias: Some(64),
+                return_path: Some(ReturnPathStitchConfig {
+                    max_distance: Nm(1_750_000),
+                    max_vias: Some(12),
+                }),
+                edge_fence: Some(ViaFenceConfig {
+                    spacing: Nm(2_500_000),
+                    perimeter_offset: Some(Nm(600_000)),
+                    include_cutouts: true,
+                    max_vias: Some(24),
+                }),
+                grid: Some(StitchGridConfig {
+                    pitch: Nm(4_000_000),
+                    pattern: GridPattern::Orthogonal,
+                    max_vias: Some(32),
+                }),
+            },
+        };
+
+        let value = serde_json::to_value(&cfg).expect("serialize to json value");
+        assert_eq!(value["island_stitch_spacing_nm"], 4_500_000);
+        assert_eq!(value["fanout_max_radius_nm"], 1_800_000);
+        assert!(value["dogbone_max_radius_nm"].is_null());
+        assert_eq!(value["emi"]["extra_clearance_nm"], 100_000);
+        assert_eq!(value["emi"]["return_path"]["max_distance_nm"], 1_750_000);
+        assert_eq!(value["emi"]["edge_fence"]["spacing_nm"], 2_500_000);
+        assert_eq!(value["emi"]["edge_fence"]["perimeter_offset_nm"], 600_000);
+        assert_eq!(value["emi"]["grid"]["pitch_nm"], 4_000_000);
+
+        // Ensure old/unrenamed keys are not emitted on the wire.
+        assert!(value.get("island_stitch_spacing").is_none());
+        assert!(value.get("fanout_max_radius").is_none());
+        assert!(value.get("dogbone_max_radius").is_none());
+        assert!(value["emi"].get("extra_clearance").is_none());
+        assert!(value["emi"]["return_path"].get("max_distance").is_none());
+        assert!(value["emi"]["edge_fence"].get("spacing").is_none());
+        assert!(value["emi"]["edge_fence"].get("perimeter_offset").is_none());
+        assert!(value["emi"]["grid"].get("pitch").is_none());
+
+        let json_str = serde_json::to_string(&cfg).expect("serialize to json string");
+        let round_tripped: PourPipelineConfig =
+            serde_json::from_str(&json_str).expect("deserialize from json string");
+        assert_eq!(round_tripped, cfg);
     }
 
     #[test]
@@ -310,11 +434,16 @@ mod tests {
         );
         // Explicit Some(r) overrides verbatim.
         assert_eq!(
-            resolve_escape_max_radius_nm(Some(900_000), Nm::from_mm(0.6), Nm::from_mm(1.0), clr),
+            resolve_escape_max_radius_nm(
+                Some(Nm(900_000)),
+                Nm::from_mm(0.6),
+                Nm::from_mm(1.0),
+                clr
+            ),
             900_000
         );
         assert_eq!(
-            resolve_escape_max_radius_nm(Some(0), Nm::from_mm(0.6), Nm::from_mm(1.0), clr),
+            resolve_escape_max_radius_nm(Some(Nm(0)), Nm::from_mm(0.6), Nm::from_mm(1.0), clr),
             0
         );
     }

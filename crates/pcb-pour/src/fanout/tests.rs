@@ -326,7 +326,7 @@ fn priority3_share_via_enforces_euclidean_max_radius_not_bbox_corners() {
     board.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
     let cfg = PourPipelineConfig {
-        fanout_max_radius_nm: Some(2_000_000),
+        fanout_max_radius: Some(Nm(2_000_000)),
         ..PourPipelineConfig::default()
     };
     let res = run_plane_fanout(&board, &cfg).expect("fanout");
@@ -1181,9 +1181,9 @@ fn fanout_layer_counts_outer_power_and_radius_edge_cases() {
     assert_eq!(res_outer.plane_trunks.len(), 1);
     assert!(res_outer.plane_trunks.iter().all(|t| t.layer == LayerId(1)));
 
-    // fanout_max_radius_nm = Some(0) disables dedicated & shared fanout (becomes unfanned)
+    // fanout_max_radius = Some(Nm(0)) disables dedicated & shared fanout (becomes unfanned)
     let cfg_zero = PourPipelineConfig {
-        fanout_max_radius_nm: Some(0),
+        fanout_max_radius: Some(Nm(0)),
         ..Default::default()
     };
     let res_zero = run_plane_fanout(&board3, &cfg_zero).unwrap();
@@ -1444,7 +1444,7 @@ fn fanout_shares_nearby_fanout_via_and_enforces_share_radius_and_target_membersh
     // - G4 shares G4_THT (dist 1_414_213.562 <= 1_414_213 + 1.0, exercises max_radius + 1.0!)
     // - G5 unfanned (G5_THT_OUT is 1.0mm away but outside GND zone -> !hits_target!)
     let cfg = PourPipelineConfig {
-        fanout_max_radius_nm: Some(1_414_213),
+        fanout_max_radius: Some(Nm(1_414_213)),
         ..Default::default()
     };
     let res = run_plane_fanout(&board, &cfg).unwrap();
@@ -1599,7 +1599,7 @@ fn dynamic_max_radius_scales_for_wide_traces_and_respects_explicit_override() {
 
     // Explicit Some(1.4 mm) overrides verbatim -> cannot reach past keepout.
     let cfg_override = PourPipelineConfig {
-        fanout_max_radius_nm: Some(1_400_000),
+        fanout_max_radius: Some(Nm(1_400_000)),
         ..Default::default()
     };
     let res_override = run_plane_fanout(&board, &cfg_override).unwrap();
@@ -2036,7 +2036,7 @@ fn run_plane_fanout_incrementally_rejects_points_inside_foreign_fanout_antipad()
     board2.rules.via_in_pad = pcb_core::ViaInPadPolicy::AllowAll;
 
     let cfg2 = PourPipelineConfig {
-        fanout_max_radius_nm: Some(1_450_000),
+        fanout_max_radius: Some(Nm(1_450_000)),
         ..PourPipelineConfig::default()
     };
     let res2 = run_plane_fanout(&board2, &cfg2).expect("fanout2 ok");

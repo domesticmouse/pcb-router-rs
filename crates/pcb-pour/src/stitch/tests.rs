@@ -1160,7 +1160,7 @@ fn stitch_phase_b_rescues_large_pruned_islands_ignores_small_foreign_and_blocked
     let mut vias_only = Vec::new();
     let cfg = PourPipelineConfig {
         min_rescue_island_area_nm2: 10_000_000_000_000, // 10 mm^2
-        island_stitch_spacing_nm: 20_000_000,           // 20 mm -> 1 via per rescued island
+        island_stitch_spacing: Nm(20_000_000),          // 20 mm -> 1 via per rescued island
         ..PourPipelineConfig::default()
     };
     let out_only = stitch_net_pours(&board, gnd, &pour_large_only, &[], &mut vias_only, &cfg)

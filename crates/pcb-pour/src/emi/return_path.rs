@@ -116,7 +116,7 @@ pub(super) fn run_return_path_pass(
     }
 
     let mut tasks: Vec<ReturnPathTask> = Vec::new();
-    let max_dist = rp_cfg.max_distance_nm;
+    let max_dist = rp_cfg.max_distance.0;
 
     // Examine all baseline signal Through-Vias (before EMI vias are added).
     for via in &pass_state.vias[..pass_state.base_vias_len] {
@@ -218,7 +218,7 @@ pub(super) fn run_return_path_pass(
     // Deterministic `(x, y, net_id)` order (ADR-0010).
     tasks.sort_by_key(|t| (t.sig_pos.x, t.sig_pos.y, t.ref_net, t.sig_net));
 
-    let extra = emi_cfg.extra_clearance_nm.max(0);
+    let extra = emi_cfg.extra_clearance.0.max(0);
     let max_dist_f = max_dist as f64;
     let mut placed = 0usize;
 

@@ -491,7 +491,7 @@ fn tier1_dogbone_ring_radius_angle_union_find_and_primary_comp() {
     let mut vias = Vec::new();
     let mut stats = RecoveryStats::default();
     let cfg = PourPipelineConfig {
-        dogbone_max_radius_nm: Some(1_000_000),
+        dogbone_max_radius: Some(Nm(1_000_000)),
         ..PourPipelineConfig::default()
     };
     recover_tier1_dogbone(
@@ -2285,7 +2285,7 @@ fn tier1_dogbone_terminates_cleanly_on_i64_max_radius() {
     let mut vias = Vec::new();
     let mut stats = RecoveryStats::default();
     let cfg = PourPipelineConfig {
-        dogbone_max_radius_nm: Some(i64::MAX),
+        dogbone_max_radius: Some(Nm(i64::MAX)),
         ..PourPipelineConfig::default()
     };
 
@@ -2486,7 +2486,7 @@ fn tier1_elongated_pad_escapes_along_minor_axis_via_min_extent() {
         isolated_thermal_islands: Vec::new(),
     };
     let cfg = PourPipelineConfig {
-        dogbone_max_radius_nm: Some(800_000),
+        dogbone_max_radius: Some(Nm(800_000)),
         ..PourPipelineConfig::default()
     };
     let mut tracks = Vec::new();

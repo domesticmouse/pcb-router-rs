@@ -235,7 +235,7 @@ fn pad_routable_layers(board: &Board, pad: &Pad, allow_power_layer_tracks: bool)
 /// placement, returning the number of missing pad connections observed *before* Tier 1 ran.
 ///
 /// For each pad in a minority pad-bearing component, searches concentric off-grid rings
-/// within `dogbone_max_radius_nm` (default `2 * (via_diameter + eff_clearance)`) for the
+/// within `dogbone_max_radius` (default `2 * (via_diameter + eff_clearance)`) for the
 /// shortest DRC-legal escape stub + **Through-Via** (or direct via-in-pad when permitted,
 /// or direct same-layer stub into a live pour) that joins it to another pad-bearing component.
 pub(crate) fn recover_tier1_dogbone(
@@ -291,7 +291,7 @@ pub(crate) fn recover_tier1_dogbone(
         .hypot(board.outline.height().0.max(0) as f64)
         .ceil() as i64;
     let max_radius =
-        resolve_escape_max_radius_nm(config.dogbone_max_radius_nm, eff_via_d, track_w, eff_clr)
+        resolve_escape_max_radius_nm(config.dogbone_max_radius, eff_via_d, track_w, eff_clr)
             .min(board_diag);
 
     const RING_STEP_NM: i64 = 125_000; // 0.125 mm

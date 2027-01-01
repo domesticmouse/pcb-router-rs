@@ -11,7 +11,7 @@
 //!      same-layer pour.
 //!
 //!    Skips **Through-Hole Pads (THT)** and `PadConnection::None` pads.
-//! 3. Prefers 1 dedicated **Through-Via** per SMD pad within `fanout_max_radius_nm` (default
+//! 3. Prefers 1 dedicated **Through-Via** per SMD pad within `fanout_max_radius` (default
 //!    `2 * (via_diameter + effective_clearance)`), uses via-in-pad when `allow_via_in_pad == true`,
 //!    falls back to sharing a nearby same-net fanout via or THT pad when constrained, and leaves
 //!    un-fannable pads un-fanned without failing.
@@ -332,7 +332,7 @@ fn place_smd_fanout_vias(
         let via_d = eff_via_d.0;
         let track_w = task.track_w;
         let max_radius =
-            resolve_escape_max_radius_nm(config.fanout_max_radius_nm, eff_via_d, track_w, eff_clr);
+            resolve_escape_max_radius_nm(config.fanout_max_radius, eff_via_d, track_w, eff_clr);
 
         let pad_layer_trackable =
             layer_allows_tracks(board, pad_layer, config.allow_power_layer_tracks);
