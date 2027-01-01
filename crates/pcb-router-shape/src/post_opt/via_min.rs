@@ -154,7 +154,7 @@ pub(super) fn via_has_fixed_contact(
 
 /// Exact `u64` cost of a single-layer polyline `pts` on `layer_idx` matching Hybrid C2 A\*'s
 /// cost model (length, preferred-direction bias, `Power`-layer surcharge, bend cost, and
-/// ADR-0011 pour-crossing penalty).
+/// ADR-0011 pour-crossing penalty), using default alternating H/V preferred directions.
 #[cfg(test)]
 pub(super) fn evaluate_chain_cost_nm(
     cfg: &PostOptConfig<'_>,
@@ -166,6 +166,9 @@ pub(super) fn evaluate_chain_cost_nm(
     evaluate_chain_cost_nm_with_axis(cfg, pour_penalties, None, pts, layer_idx, net)
 }
 
+/// Exact `u64` cost of a single-layer polyline `pts` on `layer_idx` matching Hybrid C2 A\*'s
+/// cost model (length, preferred-direction bias with optional ADR-0011 Case-3 axis override,
+/// `Power`-layer surcharge, bend cost, and ADR-0011 pour-crossing penalty).
 pub(super) fn evaluate_chain_cost_nm_with_axis(
     cfg: &PostOptConfig<'_>,
     pour_penalties: &PourPenalties<'_>,

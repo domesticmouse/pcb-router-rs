@@ -220,11 +220,11 @@ fn segment_base_cost_bias_power_and_bend_boundaries() {
         let mut search =
             AstarSearch::new(&query, &[], &mut scratch, &mut hook, &mut counters, None);
         assert_eq!(search.segment_base_cost(a, v_dst, 0, 8, 2), 1_000_000);
-        search.layer_prefer_horiz[0] = false;
+        search.layer_prefer_horiz.to_mut()[0] = false;
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 8, 0), 1_000_000);
 
         // Bend cost: prev_dir == 8 (root/via) -> no bend; same dir -> no bend; diff dir -> +bend.
-        search.layer_prefer_horiz[0] = true;
+        search.layer_prefer_horiz.to_mut()[0] = true;
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 8, 0), 1_000_000);
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 0, 0), 1_000_000);
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 2, 0), 1_075_000);
@@ -319,7 +319,7 @@ fn segment_base_cost_bias_power_and_bend_boundaries() {
             params: &params,
         };
         let search = AstarSearch::new(&query, &[], &mut scratch, &mut hook, &mut counters, None);
-        assert_eq!(search.layer_prefer_horiz, vec![false, true]);
+        assert_eq!(search.layer_prefer_horiz.as_ref(), &[false, true]);
         assert_eq!(search.segment_base_cost(a, v_dst, 0, 8, 2), 1_000_000);
         assert_eq!(search.segment_base_cost(a, h_dst, 0, 8, 0), 1_250_000);
         assert_eq!(search.segment_base_cost(a, h_dst, 1, 8, 0), 1_000_000);

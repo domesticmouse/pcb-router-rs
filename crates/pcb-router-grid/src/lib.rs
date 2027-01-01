@@ -41,7 +41,9 @@ pub struct GridConfig {
     pub via_cost: u32,
     /// Slight penalty for turning/changing direction to encourage straight runs.
     pub bend_cost: u32,
-    /// Slight directional preference (horizontal on even layers, vertical on odd layers).
+    /// Slight directional preference per layer (horizontal on even layers and vertical on odd
+    /// layers by default, or aligned with the **Board Outline**'s long axis on ADR-0011 Case-3
+    /// boards).
     pub layer_bias_cost: u32,
     /// Soft penalty per orthogonal step for foreign-net tracks inside a Case-2 partial-layer
     /// penalized **Zone Outline** (scaled proportionally to `diag_cost / ortho_cost` for

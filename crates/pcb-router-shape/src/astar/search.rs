@@ -1,6 +1,8 @@
 //! Private Hybrid C2 A\* search driver: main pop loop, cooperative cancellation polling,
 //! goal detection, heuristic/cost evaluation, and path reconstruction.
 
+use std::borrow::Cow;
+
 use pcb_core::{Board, LayerSet, Nm, Point, RouteObserver};
 use rustc_hash::FxHashMap;
 
@@ -59,7 +61,7 @@ pub(super) struct AstarSearch<'a, H> {
     pub(super) via_drill: Nm,
     pub(super) multi_layer: bool,
     pub(super) tht_layers: FxHashMap<(i64, i64), LayerSet>,
-    pub(super) layer_prefer_horiz: Vec<bool>,
+    pub(super) layer_prefer_horiz: Cow<'a, [bool]>,
     pub(super) has_explicit_targets: bool,
     pub(super) source_tags: FxHashMap<StateKey, usize>,
 }
@@ -130,13 +132,13 @@ impl<'a, H: DynamicCostHook> AstarSearch<'a, H> {
         // Board Outline's long axis; all other boards alternate H/V over `routable_layers`.
         let layer_prefer_horiz =
             if let Some(case3_horiz) = query.static_idx.case3_layer_prefer_horiz() {
-                case3_horiz.to_vec()
+                Cow::Borrowed(case3_horiz)
             } else {
                 let mut flags = vec![true; num_layers];
                 for (rank, &li) in query.routable_layers.iter().enumerate() {
                     flags[li as usize] = rank % 2 == 0;
                 }
-                flags
+                Cow::Owned(flags)
             };
 
         let has_explicit_targets = !query.targets.is_empty();

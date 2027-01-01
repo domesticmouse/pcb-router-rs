@@ -106,7 +106,6 @@ pub struct PourPenalties<'a> {
     max_locked_via_radius_nm: i64,
 }
 
-#[inline]
 fn sanitize_pour_factor(factor: f64) -> f64 {
     if factor.is_finite() {
         factor.max(0.0)
