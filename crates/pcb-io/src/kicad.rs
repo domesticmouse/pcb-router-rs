@@ -648,11 +648,7 @@ impl<'a> RawBoardCollector<'a> {
             let raw_clearance_mm = find_child_in(zone, "connect_pads")
                 .and_then(|cp| find_child_in(cp, "clearance"))
                 .and_then(|c| c.get(1)?.as_f64());
-            let filled_clearance_mm = if teardrop {
-                None
-            } else {
-                raw_clearance_mm.filter(|&c| c > 0.0)
-            };
+            let filled_clearance_mm = if teardrop { None } else { raw_clearance_mm };
             if !teardrop {
                 self.copper_zones_count += 1;
 
@@ -785,8 +781,8 @@ impl<'a> RawBoardCollector<'a> {
 
         if let Some(outer) = mapped_loops.first() {
             let is_exact_rect = outer.is_axis_aligned_rect(2_000).is_some_and(|r| {
-                (r.min.x.0 - outline_rect.min.x.0).abs() <= 2_000
-                    && (r.min.y.0 - outline_rect.min.y.0).abs() <= 2_000
+                r.min.x.0.abs() <= 2_000
+                    && r.min.y.0.abs() <= 2_000
                     && (r.max.x.0 - outline_rect.max.x.0).abs() <= 2_000
                     && (r.max.y.0 - outline_rect.max.y.0).abs() <= 2_000
             });
@@ -1823,5 +1819,92 @@ mod tests {
             "expected warning for unreadable sibling .kicad_pro, got: {:?}",
             loaded.warnings
         );
+    }
+
+    #[test]
+    fn raw_board_collector_metadata_via_drill_zone_clearance_and_outline_bounds() {
+        // 1. Non-zero origin exact rect (5,7)..(15,17) with footprint, segment, arc, drill-less via,
+        //    and zero-clearance filled zone.
+        let pcb = r#"(kicad_pcb
+          (version 20240108)
+          (generator "pcbnew")
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+            (44 "Edge.Cuts" user)
+          )
+          (net 0 "")
+          (net 1 "SIG")
+          (gr_rect (start 5 7) (end 15 17) (layer "Edge.Cuts"))
+          (footprint "R_0603" (layer "F.Cu") (at 8 10)
+            (property "Reference" "R1")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG"))
+          )
+          (segment (start 8 10) (end 12 10) (width 0.25) (layer "F.Cu") (net 1))
+          (arc (start 8 12) (mid 10 13) (end 12 12) (width 0.25) (layer "F.Cu") (net 1))
+          (via (at 10 10) (size 0.8) (layers "F.Cu" "B.Cu") (net 1))
+          (zone (net 1) (net_name "SIG") (layer "F.Cu")
+            (connect_pads (clearance 0))
+            (polygon (pts (xy 6 8) (xy 14 8) (xy 14 16) (xy 6 16)))
+            (filled_polygon (layer "F.Cu") (pts (xy 6 8) (xy 14 8) (xy 14 16) (xy 6 16)))
+          )
+        )"#;
+        let loaded =
+            parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).expect("valid board");
+        assert_eq!(loaded.metadata.footprints_count, 1);
+        assert_eq!(loaded.metadata.segments_count, 1);
+        assert_eq!(loaded.metadata.arcs_count, 1);
+        assert_eq!(loaded.reference.vias.len(), 1);
+        assert_eq!(loaded.reference.vias[0].drill, Nm::from_mm(0.4));
+        assert_eq!(loaded.reference.zones.len(), 1);
+        assert_eq!(loaded.reference.zones[0].clearance, None);
+        assert_eq!(loaded.board.outline.width(), Nm::from_mm(10.0));
+        assert_eq!(loaded.board.outline.height(), Nm::from_mm(10.0));
+        assert!(loaded.board.outline_polygon.is_none());
+        assert_eq!(loaded.metadata.edge_cuts_loops, 1);
+
+        // 2. Exact 0.1mm x 0.1mm Edge.Cuts loop (area == 1e10 nm^2): must NOT expand to 10mm
+        //    and must be filtered out of edge_cuts_loops (strictly > 1e10 nm^2).
+        let boundary_pcb = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (gr_rect (start 0 0) (end 0.1 0.1) (layer "Edge.Cuts"))
+        )"#;
+        let boundary = parse_kicad_pcb_str(boundary_pcb, None, &KicadLoadOptions::default())
+            .expect("boundary board");
+        assert_eq!(boundary.board.outline.width(), Nm::from_mm(0.1));
+        assert_eq!(boundary.board.outline.height(), Nm::from_mm(0.1));
+        assert_eq!(boundary.metadata.edge_cuts_loops, 0);
+
+        // 3. Sub-0.1mm Edge.Cuts loop at non-zero origin (5,7)..(5.05,7.05) must expand to 10mm x 10mm.
+        let tiny_pcb = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (gr_rect (start 5 7) (end 5.05 7.05) (layer "Edge.Cuts"))
+        )"#;
+        let tiny =
+            parse_kicad_pcb_str(tiny_pcb, None, &KicadLoadOptions::default()).expect("tiny board");
+        assert_eq!(tiny.board.outline.width(), Nm::from_mm(10.0));
+        assert_eq!(tiny.board.outline.height(), Nm::from_mm(10.0));
+
+        // 4. Rectangular Edge.Cuts with overhanging pad expands outline_rect beyond the Edge.Cuts
+        //    loop, so outline_polygon must be preserved (kills max_y difference/division mutants).
+        let overhang_pcb = r#"(kicad_pcb
+          (version 20240108)
+          (layers (0 "F.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "")
+          (net 1 "SIG")
+          (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+          (footprint "P1" (layer "F.Cu") (at 5 -5)
+            (property "Reference" "J1")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG"))
+          )
+        )"#;
+        let overhang = parse_kicad_pcb_str(overhang_pcb, None, &KicadLoadOptions::default())
+            .expect("overhang board");
+        assert_eq!(overhang.board.outline.height(), Nm::from_mm(15.0));
+        assert!(overhang.board.outline_polygon.is_some());
     }
 }
