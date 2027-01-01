@@ -15,8 +15,8 @@ use std::ops::ControlFlow;
 
 use pcb_core::distance::segment_to_segment_distance_nm;
 use pcb_core::spatial::IndexedFilledPolygon;
-use pcb_core::{LayerRole, NetId, Nm, Point, Segment, Track, is_octilinear};
-use rustc_hash::{FxHashMap, FxHashSet};
+use pcb_core::{Board, LayerRole, NetId, Nm, Point, Segment, Track, is_octilinear};
+use rustc_hash::FxHashMap;
 
 use super::cleanup::merge_collinear_edges;
 use super::{
@@ -341,6 +341,12 @@ pub(super) fn octilinear_frame(a: Point, b: Point) -> Option<OctilinearFrame> {
     })
 }
 
+/// Returns `true` if `net` has at least one **Zone Outline** in `board.zones`.
+#[inline]
+fn is_poured_net(board: &Board, net: NetId) -> bool {
+    board.zones.iter().any(|z| z.net == net)
+}
+
 /// Visit every same-layer, different-net, non-poured parallel foreign segment overlapping
 /// `a -> b` by `>= min_overlap_nm` within the broadphase crosstalk margin.
 #[expect(
@@ -349,7 +355,6 @@ pub(super) fn octilinear_frame(a: Point, b: Point) -> Option<OctilinearFrame> {
 )]
 fn for_each_parallel_foreign_track(
     ctx: &mut PostOptContext<'_, '_>,
-    poured_nets: &FxHashSet<NetId>,
     a: Point,
     b: Point,
     width: Nm,
@@ -365,6 +370,7 @@ fn for_each_parallel_foreign_track(
         return;
     }
 
+    let board = ctx.static_idx.board();
     let seg_a = Segment::new(a, b);
     let half_w_a = width.half_f64();
     let max_clr = ctx.static_idx.max_board_clearance_nm();
@@ -378,7 +384,7 @@ fn for_each_parallel_foreign_track(
     let query_bb = seg_a.bbox().expand(query_margin);
 
     let mut inspect = |other_seg: Segment, other_width: Nm, other_net: NetId| {
-        if other_net == net || poured_nets.contains(&other_net) {
+        if other_net == net || is_poured_net(board, other_net) {
             return;
         }
         let len_b = other_seg.length_nm();
@@ -424,7 +430,6 @@ fn for_each_parallel_foreign_track(
 /// overlapping `a -> b` by `>= 2.0 mm` with **Edge-to-Edge Clearance** `< target_gap`.
 pub(super) fn find_closest_parallel_offender(
     ctx: &mut PostOptContext<'_, '_>,
-    poured_nets: &FxHashSet<NetId>,
     a: Point,
     b: Point,
     width: Nm,
@@ -432,7 +437,7 @@ pub(super) fn find_closest_parallel_offender(
     net: NetId,
 ) -> Option<ParallelOffender> {
     let board = ctx.static_idx.board();
-    if poured_nets.contains(&net)
+    if is_poured_net(board, net)
         || !matches!(
             board.layers[layer_idx as usize].role,
             LayerRole::Signal | LayerRole::Mixed
@@ -446,7 +451,6 @@ pub(super) fn find_closest_parallel_offender(
 
     for_each_parallel_foreign_track(
         ctx,
-        poured_nets,
         a,
         b,
         width,
@@ -505,13 +509,8 @@ pub(super) fn find_closest_parallel_offender(
 /// Minimum **Edge-to-Edge Clearance** from candidate segment `a -> b` to any parallel non-poured
 /// foreign segment overlapping by `>= min_overlap_nm` (returns `f64::INFINITY` if none within
 /// query range).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal parallel-clearance probe over live spatial indices"
-)]
 fn min_parallel_edge_clearance_nm(
     ctx: &mut PostOptContext<'_, '_>,
-    poured_nets: &FxHashSet<NetId>,
     a: Point,
     b: Point,
     width: Nm,
@@ -522,7 +521,6 @@ fn min_parallel_edge_clearance_nm(
     let mut min_gap = f64::INFINITY;
     for_each_parallel_foreign_track(
         ctx,
-        poured_nets,
         a,
         b,
         width,
@@ -625,7 +623,6 @@ fn is_jog_legal(
 )]
 fn try_crosstalk_local_jog(
     ctx: &mut PostOptContext<'_, '_>,
-    poured_nets: &FxHashSet<NetId>,
     pour_scratch: &mut PourCrossScratch,
     adj: &mut FxHashMap<(Point, u8), Vec<usize>>,
     edges: &mut Vec<OptEdge>,
@@ -735,7 +732,6 @@ fn try_crosstalk_local_jog(
                 let check_overlap = plateau_len.min(CROSSTALK_MIN_OVERLAP_NM);
                 min_parallel_edge_clearance_nm(
                     ctx,
-                    poured_nets,
                     pts[2],
                     pts[3],
                     target_width,
@@ -787,8 +783,8 @@ fn try_crosstalk_local_jog(
 /// Stage 3 (single pass): Toggleable trace spreading / corridor centering and targeted
 /// crosstalk-relief spreading/jogging.
 ///
-/// Builds vertex adjacency once per pass and updates moved/collapsed endpoints in place (`O(E)`
-/// per pass). Returns the number of accepted spreading moves in this pass.
+/// Builds vertex adjacency once per pass, updates moved/collapsed endpoints in place (`O(E)`
+/// per pass), and increments `stats.spread_moves` for each accepted move.
 pub(super) fn run_trace_spreading_pass(
     ctx: &mut PostOptContext<'_, '_>,
     net: NetId,
@@ -801,7 +797,6 @@ pub(super) fn run_trace_spreading_pass(
     let board = ctx.static_idx.board();
     let cap_nm = (board.rules.clearance.0.saturating_mul(2)).clamp(0, TRACE_SPREAD_MAX_CAP_NM);
     let mut pour_scratch = PourCrossScratch::new();
-    let poured_nets: FxHashSet<NetId> = board.zones.iter().map(|z| z.net).collect();
 
     let anchors = compute_net_anchors(ctx.static_idx, net, target_width, trunks, edges, vias);
     let mut adj = build_adjacency(edges);
@@ -832,8 +827,7 @@ pub(super) fn run_trace_spreading_pass(
         let b = edges[ei].track.end;
 
         // Check if this segment has a close parallel non-poured foreign track (crosstalk-relief mode).
-        let offender =
-            find_closest_parallel_offender(ctx, &poured_nets, a, b, target_width, li, net);
+        let offender = find_closest_parallel_offender(ctx, a, b, target_width, li, net);
 
         // Try 3-segment triplet slide when both endpoints are unanchored and degree 2.
         let mut triplet_applied = false;
@@ -870,6 +864,8 @@ pub(super) fn run_trace_spreading_pass(
                         is_triplet_legal(ctx, [p, a_p, b_p, q], target_width, li, net)
                     });
                     let old_pts = [p, a, b, q];
+                    let max_len = triplet_length_nm(old_pts)
+                        .saturating_add((eff_cap as u64).saturating_mul(2));
                     let old_pour = triplet_pour_penalty(
                         ctx.pour_penalties,
                         &mut pour_scratch,
@@ -888,11 +884,9 @@ pub(super) fn run_trace_spreading_pass(
                         if !is_triplet_legal(ctx, new_pts, target_width, li, net) {
                             continue;
                         }
-                        debug_assert!(
-                            triplet_length_nm(new_pts)
-                                <= triplet_length_nm(old_pts)
-                                    .saturating_add((eff_cap as u64).saturating_mul(2))
-                        );
+                        if triplet_length_nm(new_pts) > max_len {
+                            continue;
+                        }
                         let new_pour = triplet_pour_penalty(
                             ctx.pour_penalties,
                             &mut pour_scratch,
@@ -905,7 +899,6 @@ pub(super) fn run_trace_spreading_pass(
                         }
                         let new_min_gap = min_parallel_edge_clearance_nm(
                             ctx,
-                            &poured_nets,
                             a_new,
                             b_new,
                             target_width,
@@ -1025,7 +1018,6 @@ pub(super) fn run_trace_spreading_pass(
             && let Some(off) = offender
             && try_crosstalk_local_jog(
                 ctx,
-                &poured_nets,
                 &mut pour_scratch,
                 &mut adj,
                 edges,

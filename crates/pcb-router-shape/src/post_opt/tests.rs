@@ -2418,7 +2418,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     let routable = [0u8];
     let power_mask = [false, true];
     let cfg = default_opt_cfg(&routable, &power_mask);
-    let poured: FxHashSet<NetId> = board.zones.iter().map(|z| z.net).collect();
 
     let mut ctx = PostOptContext {
         static_idx: &si,
@@ -2437,7 +2436,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     assert!(
         find_closest_parallel_offender(
             &mut ctx,
-            &poured,
             Point::mm(4.0, 10.0),
             Point::mm(10.0, 10.0),
             w,
@@ -2449,7 +2447,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     assert!(
         find_closest_parallel_offender(
             &mut ctx,
-            &poured,
             Point::mm(4.0, 10.0),
             Point::mm(10.0, 10.0),
             w,
@@ -2461,7 +2458,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     assert!(
         find_closest_parallel_offender(
             &mut ctx,
-            &poured,
             Point::mm(4.0, 10.0),
             Point::mm(5.9, 10.0),
             w,
@@ -2474,7 +2470,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     // Locked foreign track above at y=10.45mm -> detected, away_sign == -1, gap = 250_000nm.
     let off_locked = find_closest_parallel_offender(
         &mut ctx,
-        &poured,
         Point::mm(4.0, 10.0),
         Point::mm(10.0, 10.0),
         w,
@@ -2491,7 +2486,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     assert!(
         find_closest_parallel_offender(
             &mut ctx,
-            &poured,
             Point::mm(4.0, 10.0),
             Point::mm(6.0, 10.0),
             w,
@@ -2503,7 +2497,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     assert!(
         find_closest_parallel_offender(
             &mut ctx,
-            &poured,
             Point::mm(8.0, 10.0),
             Point::mm(14.0, 10.0),
             w,
@@ -2515,7 +2508,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     assert!(
         find_closest_parallel_offender(
             &mut ctx,
-            &poured,
             Point::mm(8.01, 10.0),
             Point::mm(14.0, 10.0),
             w,
@@ -2534,7 +2526,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     );
     let off_tie = find_closest_parallel_offender(
         &mut ctx,
-        &poured,
         Point::mm(4.0, 10.0),
         Point::mm(10.0, 10.0),
         w,
@@ -2553,7 +2544,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     );
     let off_closer = find_closest_parallel_offender(
         &mut ctx,
-        &poured,
         Point::mm(4.0, 10.0),
         Point::mm(10.0, 10.0),
         w,
@@ -2602,7 +2592,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     };
     let off_rev = find_closest_parallel_offender(
         &mut ctx_rev,
-        &poured,
         Point::mm(4.0, 10.0),
         Point::mm(10.0, 10.0),
         w,
@@ -2624,7 +2613,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     );
     let off_diag = find_closest_parallel_offender(
         &mut ctx,
-        &poured,
         Point::mm(2.0, 2.0),
         Point::mm(12.0, 12.0),
         w,
@@ -2691,7 +2679,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     assert!(
         find_closest_parallel_offender(
             &mut ctx2,
-            &poured,
             Point::mm(4.0, 10.0),
             Point::mm(10.0, 10.0),
             w,
@@ -2704,7 +2691,6 @@ fn find_closest_parallel_offender_filters_roles_overlap_clearance_tiebreaks_and_
     assert!(
         find_closest_parallel_offender(
             &mut ctx2,
-            &poured,
             Point::mm(4.0, 8.0),
             Point::mm(4.0, 14.0),
             w,
@@ -3610,6 +3596,117 @@ fn crosstalk_relief_covers_vertical_jog_pinched_corridor_bus_centering_and_diago
         assert!(
             asym_y >= 6_150_000,
             "asymmetric triplet away_sign=+1 must use k_pos_max (400um), not k_neg_max (50um), got {asym_y}"
+        );
+
+        // 4e. Acute 45° triplet wirelength-bound gate: P=(6,4) -> A=(4,6) -> B=(14,6) -> Q=(12,4).
+        //     Sliding +y by k lengthens triplet by (2 + 2*sqrt(2))*k ~= 4.83*k.
+        //     With clearance=200um (eff_cap=400um, max delta = 800um), N2 at y=5.60mm (needed=200um):
+        //     d_away=200um gives delta=966um > 800um (REJECTED), so d_away/2=100um gives delta=483um <= 800um (ACCEPTED).
+        let mut b_acute = Board::builder("acute_triplet", Rect::from_mm(0.0, 0.0, 24.0, 14.0))
+            .layers(2)
+            .rules(test_rules());
+        let an1 = b_acute.add_net("N1");
+        let an2 = b_acute.add_net("N2");
+        b_acute.add_smd_circle_pad(
+            "P1A",
+            Point::mm(6.0, 4.0),
+            Nm::from_um(200),
+            LayerId::TOP,
+            Some(an1),
+        );
+        b_acute.add_smd_circle_pad(
+            "P1B",
+            Point::mm(12.0, 4.0),
+            Nm::from_um(200),
+            LayerId::TOP,
+            Some(an1),
+        );
+        b_acute.add_smd_circle_pad(
+            "P2A",
+            Point::mm(6.0, 5.60),
+            Nm::from_um(200),
+            LayerId::TOP,
+            Some(an2),
+        );
+        b_acute.add_smd_circle_pad(
+            "P2B",
+            Point::mm(12.0, 5.60),
+            Nm::from_um(200),
+            LayerId::TOP,
+            Some(an2),
+        );
+        let bd_acute = b_acute.build();
+        let si_a = StaticIndex::build(&bd_acute, &RouteSeed::default()).unwrap();
+        let pp_a = PourPenalties::new(&bd_acute, &si_a, 0.0, Nm::ZERO);
+        let rails_a = EscapeRails::build(&bd_acute);
+        let mut gr_a = CoarseBinGrid::with_default_bin_size(bd_acute.outline, 2);
+        let mut a1_tracks = vec![
+            make_track(
+                an1,
+                LayerId::TOP,
+                Point::mm(6.0, 4.0),
+                Point::mm(4.0, 6.0),
+                w,
+            ),
+            make_track(
+                an1,
+                LayerId::TOP,
+                Point::mm(4.0, 6.0),
+                Point::mm(14.0, 6.0),
+                w,
+            ),
+            make_track(
+                an1,
+                LayerId::TOP,
+                Point::mm(14.0, 6.0),
+                Point::mm(12.0, 4.0),
+                w,
+            ),
+        ];
+        let a2_tracks = vec![make_track(
+            an2,
+            LayerId::TOP,
+            Point::mm(6.0, 5.60),
+            Point::mm(12.0, 5.60),
+            w,
+        )];
+        let old_acute_len: u64 = a1_tracks.iter().map(|t| t.length_nm().round() as u64).sum();
+        let mut a1_tids = insert_tracks_into_grid(&bd_acute, &mut gr_a, &a1_tracks);
+        let _a2_tids = insert_tracks_into_grid(&bd_acute, &mut gr_a, &a2_tracks);
+        let mut va = Vec::new();
+        let mut va_ids = Vec::new();
+        let mut ctx_a = PostOptContext {
+            static_idx: &si_a,
+            pour_penalties: &pp_a,
+            rails: &rails_a,
+            dyn_idx: &mut gr_a,
+            scratch: &mut scratch,
+            cfg: &cfg,
+            counters: &mut counters,
+            dyn_candidates: &mut dc,
+            dyn_dist_calls: &mut dd,
+            observer: None,
+        };
+        let mut bdl_a = NetRouteBundle {
+            net: an1,
+            tracks: &mut a1_tracks,
+            track_ids: &mut a1_tids,
+            vias: &mut va,
+            via_ids: &mut va_ids,
+            trunks: &[],
+        };
+        let st_a = optimize_net_spread_pass(&mut ctx_a, &mut bdl_a).unwrap();
+        assert_eq!(st_a.spread_moves, 1);
+        assert_eq!(
+            a1_tracks.len(),
+            3,
+            "acute triplet must accept d_away/2 slide within 2*eff_cap"
+        );
+        let new_acute_len: u64 = a1_tracks.iter().map(|t| t.length_nm().round() as u64).sum();
+        assert!(
+            new_acute_len <= old_acute_len + 800_000,
+            "acute triplet wirelength delta {} must stay <= 2*eff_cap (800um)",
+            new_acute_len - old_acute_len
         );
     }
 }

@@ -30,6 +30,13 @@ use crate::post_opt::{
 };
 use crate::spatial::{DynTrackId, DynViaId, DynamicSpatialIndex};
 
+/// Phase selector for [`ShapeEngine::run_post_opt_net_step`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PostOptStep {
+    CleanupAndVias,
+    SpreadPass,
+}
+
 /// Consecutive non-improving iterations before triggering stagnation recovery (ADR-0015 / #176).
 pub(super) const STAGNATION_THRESHOLD: u32 = 3;
 
@@ -771,7 +778,7 @@ impl ShapeEngine<'_> {
         // eligible nets in ascending `NetId` order.
         for &ni in &eligible_order {
             check_cancelled(observer)?;
-            let _ = self.run_post_opt_net_step(&mut net_states[ni], observer, false)?;
+            self.run_post_opt_net_step(&mut net_states[ni], observer, PostOptStep::CleanupAndVias)?;
         }
 
         // Phase B: `TRACE_SPREAD_GLOBAL_PASSES` (2) global passes of Stage 3 trace spreading
@@ -780,7 +787,11 @@ impl ShapeEngine<'_> {
             for _pass in 0..TRACE_SPREAD_GLOBAL_PASSES {
                 for &ni in &eligible_order {
                     check_cancelled(observer)?;
-                    let _ = self.run_post_opt_net_step(&mut net_states[ni], observer, true)?;
+                    self.run_post_opt_net_step(
+                        &mut net_states[ni],
+                        observer,
+                        PostOptStep::SpreadPass,
+                    )?;
                 }
             }
         }
@@ -791,8 +802,8 @@ impl ShapeEngine<'_> {
         &mut self,
         ns: &mut NetRouteState,
         observer: &mut Option<&mut (dyn RouteObserver + '_)>,
-        spread_only: bool,
-    ) -> Result<crate::post_opt::PostOptStats, RouteError> {
+        step: PostOptStep,
+    ) -> Result<(), RouteError> {
         let opt_cfg = PostOptConfig {
             enable_via_minimization: self.config.enable_via_minimization,
             #[cfg(test)]
@@ -840,10 +851,9 @@ impl ShapeEngine<'_> {
             via_ids: &mut ns.via_ids,
             trunks: &net_trunks,
         };
-        let stats = if spread_only {
-            optimize_net_spread_pass(&mut ctx, &mut bundle)?
-        } else {
-            optimize_net_cleanup_and_vias(&mut ctx, &mut bundle)?
+        let _ = match step {
+            PostOptStep::CleanupAndVias => optimize_net_cleanup_and_vias(&mut ctx, &mut bundle)?,
+            PostOptStep::SpreadPass => optimize_net_spread_pass(&mut ctx, &mut bundle)?,
         };
 
         if let Some((before_tracks, before_vias)) = before
@@ -862,7 +872,7 @@ impl ShapeEngine<'_> {
                 )?;
             }
         }
-        Ok(stats)
+        Ok(())
     }
 
     pub(super) fn warm_start_net(
