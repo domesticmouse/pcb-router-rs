@@ -7,11 +7,11 @@ use pcb_core::{
 
 use crate::sexpr::{SExpr, children_in, find_child_in};
 
-use super::KicadNetEncoding;
 use super::geometry::{
     build_custom_pad_polygons, build_trapezoid_pad_polygon, parse_at_opt_rot, parse_pts_mm,
     parse_xy, transform_fp_point,
 };
+use super::{KicadNetEncoding, RawBoardCollector};
 
 pub(super) struct NetRegistry<'a> {
     ignored: HashSet<&'a str>,
@@ -745,22 +745,31 @@ fn parse_pad_mask_sides(layers_names: &[&str]) -> PadMaskSides {
     PadMaskSides { front, back }
 }
 
-#[expect(clippy::too_many_arguments)]
+pub(super) struct FootprintContext<'a> {
+    pub(super) refdes: &'a str,
+    pub(super) dnp_or_board_only: bool,
+    pub(super) pose: (f64, f64, f64),
+    pub(super) zone_connect: Option<PadConnection>,
+    pub(super) clearance: Option<Nm>,
+}
+
 pub(super) fn parse_raw_pad(
     pad: &[SExpr<'_>],
-    refdes: &str,
-    fp_dnp_or_board_only: bool,
-    fp_pose: (f64, f64, f64),
-    fp_zone_connect: Option<PadConnection>,
-    fp_clearance: Option<Nm>,
-    layer_map: &HashMap<String, LayerId>,
-    total_layers: usize,
-    net_registry: &mut NetRegistry<'_>,
-    arc_tol: f64,
-    arc_cap_hits: &mut usize,
-    pad_warnings: &mut usize,
-    warnings: &mut Vec<String>,
+    fp: &FootprintContext<'_>,
+    collector: &mut RawBoardCollector<'_>,
 ) -> Option<RawPad> {
+    let refdes = fp.refdes;
+    let fp_dnp_or_board_only = fp.dnp_or_board_only;
+    let fp_pose = fp.pose;
+    let fp_zone_connect = fp.zone_connect;
+    let fp_clearance = fp.clearance;
+    let layer_map = &collector.layer_map;
+    let total_layers = collector.layers.len();
+    let net_registry = &mut collector.net_registry;
+    let arc_tol = collector.arc_tol;
+    let arc_cap_hits = &mut collector.arc_cap_hits;
+    let pad_warnings = &mut collector.pad_warnings;
+    let warnings = &mut collector.warnings;
     let pad_num = pad.get(1).and_then(SExpr::as_atom).unwrap_or("");
     let pad_type = pad.get(2).and_then(SExpr::as_atom).unwrap_or("smd");
     let shape_str = pad.get(3).and_then(SExpr::as_atom).unwrap_or("rect");
@@ -1173,54 +1182,36 @@ mod tests {
     fn parse_raw_pad_npth_fallback_nonfinite_offset_and_custom_warning_cap() {
         let mut layer_map = HashMap::new();
         layer_map.insert("F.Cu".to_string(), LayerId(0));
-        let mut net_reg = NetRegistry::new(&[]);
-        let mut arc_cap_hits = 0usize;
-        let mut pad_warnings = 0usize;
-        let mut warnings = Vec::new();
+        let layers = vec![Layer::new(LayerId(0), "F.Cu")];
+        let mut collector =
+            RawBoardCollector::new(layers, layer_map, NetRegistry::new(&[]), 0.05, Vec::new());
+        let fp_u1 = FootprintContext {
+            refdes: "U1",
+            dnp_or_board_only: false,
+            pose: (0.0, 0.0, 0.0),
+            zone_connect: None,
+            clearance: None,
+        };
+        let fp_h1 = FootprintContext {
+            refdes: "H1",
+            ..fp_u1
+        };
+        let fp_u2 = FootprintContext {
+            refdes: "U2",
+            ..fp_u1
+        };
 
         // Non-finite offset (inf, 1.0) and (1.0, NaN) must fall back to Point::ORIGIN.
         let rp_inf = with_list(
             r#"(pad "1" smd rect (at 0 0) (size 1 1) (offset inf 1.0) (layers "F.Cu"))"#,
-            |p| {
-                parse_raw_pad(
-                    p,
-                    "U1",
-                    false,
-                    (0.0, 0.0, 0.0),
-                    None,
-                    None,
-                    &layer_map,
-                    1,
-                    &mut net_reg,
-                    0.05,
-                    &mut arc_cap_hits,
-                    &mut pad_warnings,
-                    &mut warnings,
-                )
-            },
+            |p| parse_raw_pad(p, &fp_u1, &mut collector),
         )
         .expect("pad should parse");
         assert_eq!(rp_inf.copper_offset, Point::ORIGIN);
 
         let rp_nan = with_list(
             r#"(pad "2" smd rect (at 0 0) (size 1 1) (offset 1.0 NaN) (layers "F.Cu"))"#,
-            |p| {
-                parse_raw_pad(
-                    p,
-                    "U1",
-                    false,
-                    (0.0, 0.0, 0.0),
-                    None,
-                    None,
-                    &layer_map,
-                    1,
-                    &mut net_reg,
-                    0.05,
-                    &mut arc_cap_hits,
-                    &mut pad_warnings,
-                    &mut warnings,
-                )
-            },
+            |p| parse_raw_pad(p, &fp_u1, &mut collector),
         )
         .expect("pad should parse");
         assert_eq!(rp_nan.copper_offset, Point::ORIGIN);
@@ -1243,24 +1234,8 @@ mod tests {
                 DrillShape::Circle(Nm::from_mm(2.0)),
             ),
         ] {
-            let rp = with_list(src, |expr| {
-                parse_raw_pad(
-                    expr,
-                    "H1",
-                    false,
-                    (0.0, 0.0, 0.0),
-                    None,
-                    None,
-                    &layer_map,
-                    1,
-                    &mut net_reg,
-                    0.05,
-                    &mut arc_cap_hits,
-                    &mut pad_warnings,
-                    &mut warnings,
-                )
-            })
-            .expect("npth should parse");
+            let rp = with_list(src, |expr| parse_raw_pad(expr, &fp_h1, &mut collector))
+                .expect("npth should parse");
             assert_eq!(rp.drill, Some(expected));
         }
 
@@ -1269,27 +1244,13 @@ mod tests {
             r#"(pad "1" smd custom (at 0 0) (size 0 0) (layers "F.Cu") (primitives))"#,
             |custom_expr| {
                 for _ in 0..(MAX_PAD_WARNINGS + 2) {
-                    let rp = parse_raw_pad(
-                        custom_expr,
-                        "U2",
-                        false,
-                        (0.0, 0.0, 0.0),
-                        None,
-                        None,
-                        &layer_map,
-                        1,
-                        &mut net_reg,
-                        0.05,
-                        &mut arc_cap_hits,
-                        &mut pad_warnings,
-                        &mut warnings,
-                    )
-                    .expect("custom pad should fall back to rect");
+                    let rp = parse_raw_pad(custom_expr, &fp_u2, &mut collector)
+                        .expect("custom pad should fall back to rect");
                     assert!(matches!(rp.shape, PadShape::Rect { .. }));
                 }
             },
         );
-        assert_eq!(pad_warnings, MAX_PAD_WARNINGS);
-        assert_eq!(warnings.len(), MAX_PAD_WARNINGS);
+        assert_eq!(collector.pad_warnings, MAX_PAD_WARNINGS);
+        assert_eq!(collector.warnings.len(), MAX_PAD_WARNINGS);
     }
 }
