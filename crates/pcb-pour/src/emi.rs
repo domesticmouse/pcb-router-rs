@@ -90,7 +90,7 @@ impl EmiStitchOutcome {
     }
 }
 
-/// Mutable state threaded through the three sequential EMI stitching passes.
+/// Mutable state threaded through the four sequential EMI stitching passes.
 struct EmiPassState {
     vias: Vec<Via>,
     base_vias_len: usize,

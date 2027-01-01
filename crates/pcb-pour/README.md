@@ -1,7 +1,7 @@
 # pcb-pour
 
 ## Overview
-Exact-integer copper pour filler and pour-aware routing pipeline crate for `pcb-router-rs` ([`Cargo.toml`](./Cargo.toml)). Provides standalone zone filling (`fill_zones`, `fill_solution_zones`), public exact-integer geometry primitives (`geom`), and `Router` wrappers (`PourPipeline`, `PostPourRouter`) that integrate pre-route inner-plane fanout, cross-layer pour stitching, 3-tier stranded-pad recovery, and optional EMI stitching.
+Exact-integer copper pour filler and pour-aware routing pipeline crate for `pcb-router-rs` ([`Cargo.toml`](./Cargo.toml)). Provides standalone zone filling (`fill_zones`, `fill_solution_zones`), public exact-integer geometry primitives (`geom`), and `Router` wrappers (`PourPipeline`, `PostPourRouter`) that integrate pre-route inner-plane fanout, cross-layer pour stitching, 3-tier stranded-pad recovery, and EMI stitching (default-on return-path vias and sparse-board stitching floor, plus opt-in via fence and periodic grid).
 
 - **Features ([`Cargo.toml`](./Cargo.toml))**: `default = ["parallel"]`, `parallel = ["dep:rayon"]` (disabling `default-features` compiles cleanly for single-threaded / `wasm32` targets without Rayon).
 - **Dependencies**: `pcb-core`, `i_overlay`, `rayon` (optional, behind `parallel`), `rustc-hash`, `serde`, `thiserror` (dev-dependencies: `pcb-drc`, `pcb-harness`, `pcb-io`, `pcb-router-grid`, `pcb-trace`, `proptest`, `serde_json`).

@@ -20,8 +20,8 @@ use crate::legality::IndexedCopperView;
 use crate::stitch::{legal_via_region_for_area, make_through_via};
 use crate::{PourError, PourResult};
 
-/// Cap on per-net candidate rejections (e.g. from `extra_clearance` or foreign power-plane
-/// anti-pad web checks) to guarantee bounded execution.
+/// Cap on per-net candidate rejections (e.g. from `extra_clearance` or foreign **Power Layer**
+/// **Anti-Pad** web checks) to guarantee bounded execution.
 const MAX_SPARSE_FLOOR_REJECTS: usize = 32;
 
 type LayerShapeList = Vec<(IntShapes<i64>, Rect)>;
