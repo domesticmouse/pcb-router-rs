@@ -2615,6 +2615,40 @@ mod tests {
         assert_eq!(vp_disjoint.secondary_layer, Some(LayerId(1)));
         assert!((vp_disjoint.secondary.hole.unwrap().actual_nm - 150_000.0).abs() < 1e-6);
 
+        // (c) Completely unflashed via vs barrel-only NPTH pad (`checked_pad_flashed == false` and
+        // `via_has_flashed_ring == false` on all layers -> kills `delete !` on `!checked_pad_flashed`).
+        let npth_pad = make_pad(
+            Point::mm(20.0, 20.0),
+            PadShape::Circle {
+                diameter: Nm(200_000),
+            },
+            Some(DrillShape::Circle(Nm(1_000_000))),
+            LayerSet::All,
+            None,
+        );
+        let mut unflashed_npth_via = make_via(
+            n1,
+            Point::mm(20.8, 20.0),
+            Nm(600_000),
+            Nm(300_000),
+            LayerId(0),
+            LayerId(1),
+        );
+        unflashed_npth_via.flashed_layers = Some(LayerSet::Single(LayerId(99)));
+        let vp_unflashed_npth = check_via_pad(
+            &unflashed_npth_via,
+            &npth_pad,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId(0)),
+            Some(LayerId(1)),
+            LegalityMargin::DRC,
+        );
+        // dist = 800k, via drill_r = 150k, npth drill_r = 500k -> actual = 150k < 300k.
+        assert_eq!(vp_unflashed_npth.primary_layer, Some(LayerId(0)));
+        assert!((vp_unflashed_npth.primary.hole.unwrap().actual_nm - 150_000.0).abs() < 1e-6);
+
         // check_track_copper_graphic with extra_clearance_nm & exact boundary (kills + -> -, - -> /).
         let cg = CopperGraphic {
             layer: LayerId(0),

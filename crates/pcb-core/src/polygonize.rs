@@ -357,9 +357,6 @@ pub fn polygonize_oval(
     clearance_nm: i64,
     mode: PolygonizeMode,
 ) -> Option<Vec<Point>> {
-    if matches!(mode, PolygonizeMode::ExactTangent { .. }) && (width <= 0 || height <= 0) {
-        return None;
-    }
     let w = width.max(0);
     let h = height.max(0);
     let cos_r = rotation_rad.cos();
