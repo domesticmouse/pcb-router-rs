@@ -495,11 +495,22 @@ mod tests {
             width: Nm::from_um(250),
         };
 
+        let warm_via = Via::standard(
+            n_warm,
+            Point::mm(4.0, 5.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+
         let seed = RouteSeed {
             locked_tracks: vec![locked_track.clone()],
             locked_vias: vec![locked_via.clone()],
             existing_tracks: vec![warm_track.clone()],
+            existing_vias: vec![warm_via.clone()],
             skip_nets: vec![n_locked],
+            allow_ripup: true,
             ..Default::default()
         };
 
@@ -513,6 +524,7 @@ mod tests {
         assert!(out.solution.tracks.contains(&locked_track));
         assert!(out.solution.vias.contains(&locked_via));
         assert!(out.solution.tracks.contains(&warm_track));
+        assert!(out.solution.vias.contains(&warm_via));
         assert!(
             out.solution.tracks.iter().all(|t| t.net != n_unrouted),
             "max_iterations == 0 must not route unseeded nets"

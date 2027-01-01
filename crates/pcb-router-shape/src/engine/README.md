@@ -2,7 +2,7 @@
 
 ## Overview
 
-Submodules implementing the decoupled PathFinder rip-up-and-reroute loop, per-net Hybrid C2 connection routing, **Plane Trunk** ordering/entry synthesis, and unit tests for `pcb-router-shape`, fronted by [`../engine.rs`](../engine.rs). Keeps public router/config types (`DEFAULT_MAX_ITERATIONS`, `ShapeConfig`, `ShapeRouter`) and `ShapeEngine` initialization, overlay emission, and canonicalization in the façade [`../engine.rs`](../engine.rs) using strictly Rust 2018+ submodules (zero `mod.rs`).
+Submodules implementing the decoupled PathFinder rip-up-and-reroute loop, per-net Hybrid C2 connection routing, **Plane Trunk** ordering/entry synthesis, and unit tests for `pcb-router-shape`, fronted by [`../engine.rs`](../engine.rs). Keeps public router/config types (`ShapeConfig`, `ShapeRouter`), crate-internal `DEFAULT_MAX_ITERATIONS`, and `ShapeEngine` initialization, overlay emission, and canonicalization in the façade [`../engine.rs`](../engine.rs) using strictly Rust 2018+ submodules (zero `mod.rs`).
 
 ## Interface
 
