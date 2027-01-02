@@ -1020,6 +1020,27 @@ pub fn check_via_via(
     outcome
 }
 
+/// Pick the first layer in `valid_layers` satisfying `pred` that maximizes
+/// `board.effective_pad_clearance_on_layer(pad, Some(via_net), l)` (first-wins on ties).
+fn strictest_pad_layer(
+    valid_layers: &[LayerId],
+    board: &Board,
+    pad: &Pad,
+    via_net: NetId,
+    mut pred: impl FnMut(LayerId) -> bool,
+) -> Option<LayerId> {
+    let mut best: Option<(LayerId, Nm)> = None;
+    for &l in valid_layers {
+        if pred(l) {
+            let clr = board.effective_pad_clearance_on_layer(pad, Some(via_net), l);
+            if best.is_none_or(|(_, best_clr)| clr > best_clr) {
+                best = Some((l, clr));
+            }
+        }
+    }
+    best.map(|(l, _)| l)
+}
+
 /// Evaluate all pairwise rules between a via and a pad: **Drill Overlap**, **Hole-to-Hole**,
 /// same-net SMD via-in-pad policy + solder-wicking risk, per-layer annular flashing,
 /// copper-to-copper clearance, and **Hole-to-Copper Clearance**.
@@ -1078,15 +1099,9 @@ pub fn check_via_pad(
     let hole_req = hole_clearance_required_nm(board, margin);
     let via_r = via.diameter.half_f64();
 
-    let both_flashed_layer = valid_layers
-        .iter()
-        .copied()
-        .filter(|&l| {
-            via_has_flashed_ring(via, l)
-                && pad.layers.contains(l)
-                && !is_barrel_only_on_layer(pad, l)
-        })
-        .max_by_key(|&l| board.effective_pad_clearance_on_layer(pad, Some(via.net), l));
+    let both_flashed_layer = strictest_pad_layer(valid_layers, board, pad, via.net, |l| {
+        via_has_flashed_ring(via, l) && pad.layers.contains(l) && !is_barrel_only_on_layer(pad, l)
+    });
 
     if let Some(shared_layer) = both_flashed_layer {
         let layer_copper_req = board
@@ -1122,13 +1137,10 @@ pub fn check_via_pad(
             }
         }
     } else {
-        let pad_flashed_via_barrel_layer = valid_layers
-            .iter()
-            .copied()
-            .filter(|&l| {
+        let pad_flashed_via_barrel_layer =
+            strictest_pad_layer(valid_layers, board, pad, via.net, |l| {
                 via.spans_layer(l) && pad.layers.contains(l) && !is_barrel_only_on_layer(pad, l)
-            })
-            .max_by_key(|&l| board.effective_pad_clearance_on_layer(pad, Some(via.net), l));
+            });
         let mut checked_pad_flashed = false;
         if let Some(shared_layer) = pad_flashed_via_barrel_layer {
             checked_pad_flashed = true;
@@ -3077,5 +3089,20 @@ mod tests {
         );
         assert_eq!(vp_strict.primary_layer, Some(LayerId::BOTTOM));
         assert!(vp_strict.primary.copper.is_some());
+
+        // Equal clearances across TOP and BOTTOM must break ties in favor of the first layer (TOP).
+        board.diff_pairs.clear();
+        let vp_tie = check_via_pad(
+            &via_near_tht,
+            &tht_flashed,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::DRC,
+        );
+        assert_eq!(vp_tie.primary_layer, Some(LayerId::TOP));
+        assert!(vp_tie.primary.copper.is_some());
     }
 }
