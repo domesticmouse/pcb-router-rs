@@ -1514,10 +1514,10 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
     board.rules.min_clearance = Some(Nm::from_mm(0.2));
     board.rules.min_resolved_spokes = Some(2);
 
-    // Pad 0: Thermal pad inside zone, completely boxed in (0 spokes).
+    // Pad 0: Thermal pad inside zone, boxed on 3 sides (1 spoke -> starved).
     board.pads.push(Pad {
         id: PadId(0),
-        name: "BOXED".into(),
+        name: "PARTIAL".into(),
         identity: None,
         property: pcb_core::PadProperty::None,
         mask_layers: pcb_core::PadMaskSides::default(),
@@ -1580,6 +1580,29 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
         remove_unused_layers: false,
         keep_end_layers: false,
     });
+    // Pad 3: Thermal pad inside zone, completely boxed on all 4 sides (0 spokes) ->
+    // excluded from `starved_thermals` to match `pcb-drc` and `kicad-cli 10.0.1` parity.
+    board.pads.push(Pad {
+        id: PadId(3),
+        name: "BOXED_ZERO".into(),
+        identity: None,
+        property: pcb_core::PadProperty::None,
+        mask_layers: pcb_core::PadMaskSides::default(),
+        position: Point::mm(6.0, 15.5),
+        copper_offset: pcb_core::Point::ORIGIN,
+        shape: PadShape::Rect {
+            width: Nm::from_mm(1.2),
+            height: Nm::from_mm(1.2),
+        },
+        rotation_mdeg: 0,
+        drill: None,
+        layers: LayerSet::Single(LayerId::TOP),
+        net: Some(gnd),
+        zone_connect: None,
+        clearance: None,
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    });
 
     let mut zone = ZoneOutline::new(
         gnd,
@@ -1592,7 +1615,8 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
     zone.thermal_bridge_width = Nm::from_mm(0.4);
     board.zones.push(zone);
 
-    // Box around BOXED (6, 10) on all 4 sides -> 0 spokes.
+    // Box PARTIAL (6, 10) on 3 sides (-X, +X, +Y) -> 1 spoke (-Y).
+    // Box BOXED_ZERO (6, 15.5) on all 4 sides -> 0 spokes (excluded).
     let tracks = vec![
         Track {
             net: sig,
@@ -1618,8 +1642,29 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
         Track {
             net: sig,
             layer: LayerId::TOP,
-            start: Point::mm(4.5, 8.5),
-            end: Point::mm(7.5, 8.5),
+            start: Point::mm(4.5, 14.0),
+            end: Point::mm(4.5, 17.0),
+            width: Nm::from_mm(0.3),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(7.5, 14.0),
+            end: Point::mm(7.5, 17.0),
+            width: Nm::from_mm(0.3),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(4.5, 17.0),
+            end: Point::mm(7.5, 17.0),
+            width: Nm::from_mm(0.3),
+        },
+        Track {
+            net: sig,
+            layer: LayerId::TOP,
+            start: Point::mm(4.5, 14.0),
+            end: Point::mm(7.5, 14.0),
             width: Nm::from_mm(0.3),
         },
     ];
@@ -1631,7 +1676,7 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
             pad: PadId(0),
             layer: LayerId::TOP,
             net: gnd,
-            resolved_spokes: 0,
+            resolved_spokes: 1,
             required_spokes: 2,
         }]
     );
@@ -2097,14 +2142,15 @@ fn grazing_spoke_tip_without_full_bridge_is_reported_as_starved_thermal() {
         None,
     );
     let mut board = b.build();
-    // Block -X, +Y, -Y; on +X, put a keepout covering ONLY the north half from x=11.18..13.0, y=9.99..12.0
-    // (with thermal_bridge_width = min_thickness = 250um so shift = 0 and tip is at (11.221, 10.0)).
-    // Then the south half of the +X spoke (y=9.875..9.99) intersects the intact south pour (`!in_pour.is_empty() == true`)
-    // while the tip (11.221, 10.0) is inside the keepout (`tip_in_pour == false`), killing `1029:52 && -> ||`!
+    // Block -X and +Y (leaving -Y open as 1 clean spoke); on +X, put a keepout covering ONLY
+    // the north half from x=11.18..13.0, y=9.99..12.0 (with thermal_bridge_width = min_thickness
+    // = 250um so shift = 0 and tip is at (11.221, 10.0)). Then the south half of the +X spoke
+    // (y=9.875..9.99) intersects the intact south pour (`!in_pour.is_empty() == true`) while the
+    // tip (11.221, 10.0) is inside the keepout (`tip_in_pour == false`), killing `&& -> ||`
+    // (which would falsely resolve 2 spokes and clear `starved_thermals`).
     for (name, min, max) in [
         ("block_west", Point::mm(8.0, 8.0), Point::mm(9.3, 12.0)),
         ("block_north", Point::mm(8.0, 10.7), Point::mm(10.8, 12.0)),
-        ("block_south", Point::mm(8.0, 8.0), Point::mm(10.8, 9.3)),
         (
             "block_east_tip_only",
             Point::mm(11.18, 9.99),
@@ -2141,8 +2187,8 @@ fn grazing_spoke_tip_without_full_bridge_is_reported_as_starved_thermal() {
         .find(|s| s.pad == p_starved && s.layer == LayerId::TOP)
         .expect("G_STARVED must be reported in starved_thermals");
     assert_eq!(
-        st.resolved_spokes, 0,
-        "expected 0 resolved spokes for grazing tip, got {}",
+        st.resolved_spokes, 1,
+        "expected 1 resolved spoke (south open, east grazing rejected), got {}",
         st.resolved_spokes
     );
 }
@@ -2369,10 +2415,12 @@ fn thermal_spoke_plus_y_only_shifted_tip_and_higher_priority_same_net() {
     //    - Higher-priority SAME-NET zone NOT overlapping P_Y must NOT suppress starved thermal.
     //    - Higher-priority SAME-NET zone overlapping P_Y MUST suppress starved thermal from lower zone.
     let mut board_hi_foreign = board.clone();
+    // Overlap P_Y's southern half (y in [9.5..9.8]) so the foreign outline intersects P_Y's core
+    // while leaving the +Y spoke (y >= 10.5) unblocked (resolved_spokes == 1).
     let mut z_vcc_hi = ZoneOutline::new(
         vcc,
         LayerId::TOP,
-        rect_poly(9.0, 9.0, 11.0, 11.0),
+        rect_poly(9.0, 8.0, 11.0, 9.8),
         Nm::from_um(200),
     );
     z_vcc_hi.priority = 5;

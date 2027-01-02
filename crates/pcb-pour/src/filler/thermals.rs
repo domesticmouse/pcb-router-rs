@@ -212,7 +212,11 @@ pub(super) fn resolve_thermal_spokes(
                 }
             }
 
-            if resolved_spokes < required_spokes {
+            // Match `pcb-drc` and `kicad-cli 10.0.1` parity: report starved thermal relief only
+            // for partially connected pads (`0 < resolved_spokes < required_spokes`). Zero-spoke
+            // pads are either intentionally connected on another layer (e.g., an inner plane) or
+            // truly isolated (handled by connectivity recovery and `ViolationKind::UnconnectedNet`).
+            if resolved_spokes > 0 && resolved_spokes < required_spokes {
                 let core = pad_core.get_or_insert_with(|| build_pad_core_shapes(pad));
                 let overlaps_outline = !intersect_shapes(core, geom.outline_shapes).is_empty();
                 let covered_by_higher_same_net =

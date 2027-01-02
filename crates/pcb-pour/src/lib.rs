@@ -78,10 +78,13 @@ pub struct DeadCopperIsland {
     pub pruned: bool,
 }
 
-/// A **Thermal Relief** pad that resolved fewer spokes than required by `min_resolved_spokes`.
+/// A partially connected **Thermal Relief** pad that resolved fewer spokes than required by
+/// `min_resolved_spokes` (`0 < resolved_spokes < required_spokes`).
 ///
 /// Exposed diagnostically in [`PourResult::starved_thermals`] without silently falling back
-/// to [`pcb_core::PadConnection::Solid`].
+/// to [`pcb_core::PadConnection::Solid`]. Matches `pcb-drc` and `kicad-cli 10.0.1` parity
+/// (0-spoke pads are excluded; isolated 0-spoke pads are handled by connectivity recovery
+/// and `UnconnectedNet`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StarvedThermalPad {
     /// Identifier of the starved pad.
@@ -90,7 +93,7 @@ pub struct StarvedThermalPad {
     pub layer: LayerId,
     /// Electrical net of the pad and zone.
     pub net: NetId,
-    /// Number of thermal relief spokes that resolved (`0..=4`).
+    /// Number of thermal relief spokes that resolved (`1..=3`, strictly `< required_spokes`).
     pub resolved_spokes: u8,
     /// Required minimum number of resolved spokes (`> resolved_spokes`).
     pub required_spokes: u8,
@@ -117,7 +120,8 @@ pub struct PourResult {
     pub zones: Vec<FilledZone>,
     /// Isolated **Dead Copper** islands detected (both pruned and retained).
     pub dead_copper: Vec<DeadCopperIsland>,
-    /// **Thermal Relief** pads that resolved fewer spokes than required by `min_resolved_spokes`.
+    /// Partially connected **Thermal Relief** pads (`0 < resolved_spokes < required_spokes`)
+    /// that resolved fewer spokes than required by `min_resolved_spokes`.
     pub starved_thermals: Vec<StarvedThermalPad>,
     /// Pre-union single-pad isolated thermal islands detected on layers enforcing
     /// `min_resolved_spokes > 0` before spoke-to-pour unioning fuses them across pads.
