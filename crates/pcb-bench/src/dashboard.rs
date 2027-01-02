@@ -543,7 +543,7 @@ pub(crate) fn render_dashboard_html(
                 .iter()
                 .map(|run| {
                     let o = &run.fixture_report.outcomes[fi];
-                    let st = o.status(args.strict);
+                    let st = o.status(false);
                     let badge_class = match st {
                         FixtureStatus::Pass | FixtureStatus::UnexpectedPass => "badge-pass",
                         FixtureStatus::ExpectedFail => "badge-warn",

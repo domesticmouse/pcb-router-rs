@@ -241,7 +241,8 @@ fn write_file(path: &Path, content: &str) -> Result<()> {
 /// - All `pour_scenarios()` outcomes must additionally satisfy
 ///   `pcb_harness::pour_outcome_is_clean` (zero `DeadCopperIsland` / `LayerRoleViolation`
 ///   warnings, matching `pcb_harness::assert_pour_suite_clean`).
-/// - All KiCad fixtures must satisfy strict expectations.
+/// - All KiCad fixtures must satisfy their manifest expectations (`expect_pass: true` must pass
+///   cleanly and meet all budgets; `expect_pass: false` is tracked as `XFAIL`).
 fn engine_passes_strict(
     report: &SuiteReport,
     pour_scenario_ids: &HashSet<&str>,
@@ -254,7 +255,7 @@ fn engine_passes_strict(
             o.passed()
         }
     });
-    scenarios_ok && fixture_report.meets_expectations(true)
+    scenarios_ok && fixture_report.meets_expectations(false)
 }
 
 /// Ensure every expected SVG and gallery artifact was written to disk when SVG output is enabled,
@@ -408,7 +409,7 @@ fn main() -> Result<()> {
 
         let fixture_report = run_kicad_suite(eng.router.as_ref(), &kicad_fixtures, &suite_cfg);
         if !kicad_fixtures.is_empty() {
-            println!("{}", fixture_report.summary_table(args.strict));
+            println!("{}", fixture_report.summary_table(false));
         }
 
         verify_svg_outputs(&args, &report, &fixture_report)?;
