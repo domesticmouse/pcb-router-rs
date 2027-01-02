@@ -2878,4 +2878,155 @@ mod tests {
         );
         assert!(vcg_z.copper.is_some() && vcg_z.hole.is_none());
     }
+
+    #[test]
+    fn check_via_via_selects_strictest_layer_clearance_and_via_pad_barrel_honors_extra_margin() {
+        use crate::board::{DiffPair, DiffPairGapRule, RuleSeverity};
+        use crate::ids::DiffPairId;
+
+        let mut b = Board::builder("dp_via_layer", Rect::from_mm(0.0, 0.0, 30.0, 30.0));
+        let n_p = b.add_net("DP_P");
+        let n_n = b.add_net("DP_N");
+        b.add_smd_circle_pad(
+            "S1",
+            Point::mm(20.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n_n),
+        );
+        b.add_tht_pad(
+            "T1",
+            Point::mm(20.0, 20.0),
+            Nm::from_mm(1.0),
+            Nm::from_um(500),
+            Some(n_n),
+        );
+        let mut board = b.build();
+        board.pads[1].layers = LayerSet::Some(vec![]);
+        board.rules.clearance = Nm::from_um(250);
+        board.rules.min_clearance = Some(Nm::from_um(100));
+        board.diff_pairs.push(DiffPair {
+            id: DiffPairId(0),
+            name: "DP".into(),
+            pos: n_p,
+            neg: n_n,
+            trace_width: Nm::from_um(200),
+            coupled_gap: Nm::from_um(150),
+            via_gap: Nm::from_um(250),
+            intra_pair_clearance: None,
+            gap_rules: vec![DiffPairGapRule {
+                name: "top_tight".into(),
+                layers: LayerSet::Single(LayerId::TOP),
+                min: Some(Nm::from_um(120)),
+                opt: None,
+                max: None,
+                severity: RuleSeverity::Error,
+            }],
+            uncoupled_rules: vec![],
+        });
+        let net_index = NetClearanceIndex::new(&board);
+        let valid_layers = vec![LayerId::TOP, LayerId::BOTTOM];
+
+        // Two through-vias (diam 0.6mm, drill 0.3mm) separated by 0.80mm center-to-center:
+        // edge-to-edge gap = 0.20mm -> passes TOP (0.12mm) but fails BOTTOM (0.25mm).
+        // Selecting strictest (ra + rb + layer_clr) must pick BOTTOM and report a violation!
+        let va = make_via(
+            n_p,
+            Point::mm(10.0, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let vb = make_via(
+            n_n,
+            Point::mm(10.8, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let vv = check_via_via(
+            &va,
+            &vb,
+            &valid_layers,
+            &board,
+            &net_index,
+            LegalityMargin::DRC,
+        );
+        assert_eq!(vv.layer, Some(LayerId::BOTTOM));
+        assert!(vv.clearance.copper.is_some());
+
+        // Barrel-only via-to-pad checks with non-zero extra_clearance_nm (`LegalityMargin::pour(250_000)`):
+        // 1. Unflashed via on TOP (drill 0.3mm -> r=0.15mm) next to TOP SMD pad (1.0mm -> r=0.5mm):
+        //    center_dist = 0.95mm -> barrel sep = 0.30mm (> 0.12mm TOP, < 0.12mm + 0.25mm = 0.37mm).
+        let mut unflashed_via = make_via(
+            n_p,
+            Point::mm(20.95, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        unflashed_via.remove_unused_layers = true;
+        unflashed_via.keep_end_layers = false;
+        unflashed_via.flashed_layers = Some(LayerSet::Single(LayerId::BOTTOM));
+        let smd_pad = &board.pads[0];
+        let vp_extra = check_via_pad(
+            &unflashed_via,
+            smd_pad,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::pour(250_000),
+        );
+        assert!(vp_extra.primary.copper.is_some());
+        let vp_no_extra = check_via_pad(
+            &unflashed_via,
+            smd_pad,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::DRC,
+        );
+        assert!(vp_no_extra.primary.copper.is_none());
+
+        // 2. Unflashed THT pad (drill 0.5mm -> r=0.25mm) next to flashed via (diam 0.6mm -> r=0.3mm):
+        //    center_dist = 0.85mm -> sep = 0.30mm (> 0.12mm TOP, < 0.12mm + 0.25mm = 0.37mm).
+        let tht_unflashed = &board.pads[1];
+        let flashed_via = make_via(
+            n_p,
+            Point::mm(20.85, 20.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let vp_tht_extra = check_via_pad(
+            &flashed_via,
+            tht_unflashed,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::pour(250_000),
+        );
+        assert!(vp_tht_extra.primary.copper.is_some());
+        let vp_tht_no_extra = check_via_pad(
+            &flashed_via,
+            tht_unflashed,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::DRC,
+        );
+        assert!(vp_tht_no_extra.primary.copper.is_none());
+    }
 }

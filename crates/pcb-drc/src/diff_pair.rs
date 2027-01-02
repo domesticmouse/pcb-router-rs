@@ -380,7 +380,7 @@ fn match_nearest_visible_intervals(
         }
 
         // Partition [0, len_a] at all candidate endpoints and pick the nearest visible partner
-        // for each elementary sub-interval, coalescing adjacent intervals with the same partner.
+        // for each elementary sub-interval (no double-counting across overlapping segments).
         breakpoints.clear();
         for c in &candidates {
             breakpoints.push(c.lo);
@@ -389,93 +389,32 @@ fn match_nearest_visible_intervals(
         breakpoints.sort_unstable_by(f64::total_cmp);
         breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-3);
 
-        let mut active_coalesced: Option<(usize, f64, f64, f64, Point)> = None;
         for win in breakpoints.windows(2) {
             let sub_lo = win[0];
             let sub_hi = win[1];
-            if sub_hi - sub_lo <= 1e-3 {
-                continue;
-            }
             let sub_mid = 0.5 * (sub_lo + sub_hi);
-            let best = candidates
+            if let Some(best_c) = candidates
                 .iter()
                 .filter(|c| c.lo <= sub_mid && sub_mid <= c.hi)
                 .min_by(|a, b| {
                     a.gap_nm
                         .total_cmp(&b.gap_nm)
                         .then_with(|| a.other_idx.cmp(&b.other_idx))
+                })
+            {
+                let (track_p_idx, track_n_idx) = if primary_is_pos {
+                    (pi, best_c.other_idx)
+                } else {
+                    (best_c.other_idx, pi)
+                };
+                out.push(MatchedInterval {
+                    track_p_idx,
+                    track_n_idx,
+                    overlap_len_nm: sub_hi - sub_lo,
+                    gap_nm: best_c.gap_nm,
+                    location: best_c.location,
                 });
-
-            match best {
-                Some(best_c) => match active_coalesced {
-                    Some((cur_other, cur_lo, cur_hi, cur_gap, cur_loc))
-                        if cur_other == best_c.other_idx && (sub_lo - cur_hi).abs() <= 1e-2 =>
-                    {
-                        active_coalesced = Some((
-                            cur_other,
-                            cur_lo,
-                            sub_hi,
-                            cur_gap.min(best_c.gap_nm),
-                            cur_loc,
-                        ));
-                    }
-                    other => {
-                        if let Some((prev_other, prev_lo, prev_hi, prev_gap, prev_loc)) = other {
-                            let (track_p_idx, track_n_idx) = if primary_is_pos {
-                                (pi, prev_other)
-                            } else {
-                                (prev_other, pi)
-                            };
-                            out.push(MatchedInterval {
-                                track_p_idx,
-                                track_n_idx,
-                                overlap_len_nm: prev_hi - prev_lo,
-                                gap_nm: prev_gap,
-                                location: prev_loc,
-                            });
-                        }
-                        active_coalesced = Some((
-                            best_c.other_idx,
-                            sub_lo,
-                            sub_hi,
-                            best_c.gap_nm,
-                            best_c.location,
-                        ));
-                    }
-                },
-                None => {
-                    if let Some((prev_other, prev_lo, prev_hi, prev_gap, prev_loc)) =
-                        active_coalesced.take()
-                    {
-                        let (track_p_idx, track_n_idx) = if primary_is_pos {
-                            (pi, prev_other)
-                        } else {
-                            (prev_other, pi)
-                        };
-                        out.push(MatchedInterval {
-                            track_p_idx,
-                            track_n_idx,
-                            overlap_len_nm: prev_hi - prev_lo,
-                            gap_nm: prev_gap,
-                            location: prev_loc,
-                        });
-                    }
-                }
             }
-        }
-        if let Some((prev_other, prev_lo, prev_hi, prev_gap, prev_loc)) = active_coalesced.take() {
-            let (track_p_idx, track_n_idx) = if primary_is_pos {
-                (pi, prev_other)
-            } else {
-                (prev_other, pi)
-            };
-            out.push(MatchedInterval {
-                track_p_idx,
-                track_n_idx,
-                overlap_len_nm: prev_hi - prev_lo,
-                gap_nm: prev_gap,
-                location: prev_loc,
-            });
         }
     }
 
@@ -543,7 +482,7 @@ fn analyze_layer_coupling(
 }
 
 /// Representative anchor location for a net on `layers` (midpoint of first matched track,
-/// falling back to first pad on `net` or board outline center).
+/// falling back to board outline center).
 fn representative_net_location(ctx: &DrcContext<'_>, net: NetId, layers: &LayerSet) -> Point {
     if let Some(track) = ctx
         .solution
@@ -555,9 +494,6 @@ fn representative_net_location(ctx: &DrcContext<'_>, net: NetId, layers: &LayerS
             track.start.x.0.midpoint(track.end.x.0),
             track.start.y.0.midpoint(track.end.y.0),
         );
-    }
-    if let Some(pad) = ctx.board.pads.iter().find(|p| p.net == Some(net)) {
-        return pad.position;
     }
     ctx.board.outline.center()
 }
@@ -658,7 +594,7 @@ pub(crate) fn check_diff_pairs_length_and_skew(
                     continue;
                 }
                 let has_uncoupled = has_active_uncoupled_rule_on_layer(dp, layer);
-                // Deduplicate per `(track_p_idx, track_n_idx)` keeping the worst violation.
+                // Deduplicate per `(track_p_idx, track_n_idx)`.
                 let mut pair_worst: FxHashMap<(usize, usize), (f64, Point)> = FxHashMap::default();
                 for iv in &per_layer[l_idx].intervals_p {
                     let too_tight = rule
@@ -671,20 +607,8 @@ pub(crate) fn check_diff_pairs_length_and_skew(
                     if !too_tight && !too_wide {
                         continue;
                     }
-                    let key = (iv.track_p_idx, iv.track_n_idx);
                     pair_worst
-                        .entry(key)
-                        .and_modify(|(cur_gap, cur_loc)| {
-                            let replace = if too_tight {
-                                iv.gap_nm < *cur_gap
-                            } else {
-                                iv.gap_nm > *cur_gap
-                            };
-                            if replace {
-                                *cur_gap = iv.gap_nm;
-                                *cur_loc = iv.location;
-                            }
-                        })
+                        .entry((iv.track_p_idx, iv.track_n_idx))
                         .or_insert((iv.gap_nm, iv.location));
                 }
 
@@ -814,10 +738,8 @@ pub(crate) fn check_diff_pairs_length_and_skew(
                 all_coupled += analysis.coupled_length_nm(lo_gap, hi_gap);
             }
             let denom = all_len_p.max(all_len_n);
-            if denom > 0.0 {
-                let pct = (100.0 * all_coupled / denom).clamp(0.0, 100.0);
-                min_coupling_pct = Some(min_coupling_pct.map_or(pct, |cur| cur.min(pct)));
-            }
+            let pct = (100.0 * all_coupled / denom).clamp(0.0, 100.0);
+            min_coupling_pct = Some(min_coupling_pct.map_or(pct, |cur| cur.min(pct)));
         }
     }
 
@@ -1635,5 +1557,468 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn xt001_exempts_diff_pair_when_pos_id_exceeds_neg_id() {
+        let mut b = Board::builder("dp_rev", Rect::from_mm(0.0, 0.0, 40.0, 20.0));
+        let n_neg = b.add_net("DP_N"); // NetId(1)
+        let n_pos = b.add_net("DP_P"); // NetId(2) -> pos > neg
+        let mut board = b.build();
+        board.rules.trace_width = Nm::from_mm(0.2);
+        board.rules.clearance = Nm::from_mm(0.25);
+        board.rules.min_clearance = Some(Nm::from_mm(0.10));
+        board.diff_pairs.push(DiffPair {
+            id: DiffPairId(0),
+            name: "DP".into(),
+            pos: n_pos,
+            neg: n_neg,
+            trace_width: Nm::from_mm(0.2),
+            coupled_gap: Nm::from_mm(0.2),
+            via_gap: Nm::from_mm(0.25),
+            intra_pair_clearance: Some(Nm::from_mm(0.15)),
+            gap_rules: vec![],
+            uncoupled_rules: vec![],
+        });
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n_pos,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(25.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_neg,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.4),
+                    end: Point::mm(25.0, 10.4),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let rep = check_drc(&board, &sol);
+        assert_eq!(rep.metrics.close_parallel_run_mm, 0.0);
+    }
+
+    #[test]
+    fn diagonal_antiparallel_partial_overlap_and_nearest_partner_shadowing() {
+        let (mut board, n_p, n_n, _) = make_dp_board();
+        board.diff_pairs[0].coupled_gap = Nm::from_mm(0.40);
+        // target_gap_tolerance_nm(0.40mm) = max(0.05, 0.25 * 0.40) = 0.10mm -> bounds [0.2995, 0.5005] mm.
+        // 45-deg diagonal tracks: P from (5,5) to (15,15) (len = 10*sqrt(2) = 14.142136 mm).
+        // N1 anti-parallel from (13.424264, 12.575736) to (7.424264, 6.575736):
+        //   perpendicular offset = 0.60mm center-to-center -> gap = 0.40mm (within [0.2995, 0.5005]),
+        //   overlap = 6*sqrt(2) = 8.485281 mm (60% of P).
+        // N2 farther parallel from (15.707107, 14.292893) to (5.707107, 4.292893):
+        //   perpendicular offset = 1.00mm -> gap = 0.80mm (outside coupled bounds).
+        //   Over the middle 60%, N1 is closer and shadows N2!
+        // Plus a perpendicular non-parallel N segment (should be ignored).
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n_p,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 5.0),
+                    end: Point::mm(15.0, 15.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_n,
+                    layer: LayerId::TOP,
+                    start: Point::mm(13.424264, 12.575736),
+                    end: Point::mm(7.424264, 6.575736),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_n,
+                    layer: LayerId::TOP,
+                    start: Point::mm(15.707107, 14.292893),
+                    end: Point::mm(5.707107, 4.292893),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_n,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.0, 12.0),
+                    end: Point::mm(12.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let rep = check_drc(&board, &sol);
+        let pct = rep.metrics.min_diff_pair_coupling_pct.unwrap();
+        // Coupled = 8.485281 mm; len_n = 8.485281 + 14.142136 + 2.828427 = 25.455844 mm -> 33.333%
+        assert!(
+            (pct - (100.0 / 3.0)).abs() < 0.2,
+            "expected ~33.33% coupling on diagonal shadowed pair, got {pct}"
+        );
+    }
+
+    #[test]
+    fn target_only_bounds_exact_500nm_tolerance_and_gap_rule_filtering() {
+        let (mut board, n_p, n_n, _) = make_dp_board();
+        // coupled_gap = 0.40 mm -> tol = 0.10 mm -> target bounds [0.2995 mm, 0.5005 mm].
+        board.diff_pairs[0].coupled_gap = Nm::from_mm(0.40);
+        // Add an IGNORED gap rule and a BOTTOM-only gap rule (neither should override TOP!).
+        board.diff_pairs[0].gap_rules.push(DiffPairGapRule {
+            name: "ignored_gap".into(),
+            layers: LayerSet::All,
+            min: Some(Nm::from_mm(0.90)),
+            opt: None,
+            max: Some(Nm::from_mm(1.00)),
+            severity: RuleSeverity::Ignore,
+        });
+        board.diff_pairs[0].gap_rules.push(DiffPairGapRule {
+            name: "bottom_only".into(),
+            layers: LayerSet::Single(LayerId::BOTTOM),
+            min: Some(Nm::from_mm(0.90)),
+            opt: None,
+            max: Some(Nm::from_mm(1.00)),
+            severity: RuleSeverity::Error,
+        });
+        // Add an IGNORED uncoupled rule and a BOTTOM-only uncoupled rule.
+        board.diff_pairs[0]
+            .uncoupled_rules
+            .push(DiffPairUncoupledRule {
+                name: "ignored_unc".into(),
+                layers: LayerSet::All,
+                max: Nm::from_mm(0.01),
+                severity: RuleSeverity::Ignore,
+            });
+        board.diff_pairs[0]
+            .uncoupled_rules
+            .push(DiffPairUncoupledRule {
+                name: "bottom_unc".into(),
+                layers: LayerSet::Single(LayerId::BOTTOM),
+                max: Nm::from_mm(0.01),
+                severity: RuleSeverity::Error,
+            });
+
+        let eval_gap_pct = |b: &Board, gap_nm: i64| -> f64 {
+            let y_n = 10_000_000 + 200_000 + gap_nm;
+            let sol = RoutingSolution {
+                tracks: vec![
+                    Track {
+                        net: n_p,
+                        layer: LayerId::TOP,
+                        start: Point::mm(5.0, 10.0),
+                        end: Point::mm(25.0, 10.0),
+                        width: Nm::from_mm(0.2),
+                    },
+                    Track {
+                        net: n_n,
+                        layer: LayerId::TOP,
+                        start: Point::nm(5_000_000, y_n),
+                        end: Point::nm(25_000_000, y_n),
+                        width: Nm::from_mm(0.2),
+                    },
+                ],
+                vias: vec![],
+                zones: vec![],
+            };
+            check_drc(b, &sol)
+                .metrics
+                .min_diff_pair_coupling_pct
+                .unwrap()
+        };
+
+        // Lower boundary: 299_500 nm -> 100%, 299_400 nm -> 0%.
+        assert_eq!(eval_gap_pct(&board, 299_500), 100.0);
+        assert_eq!(eval_gap_pct(&board, 299_400), 0.0);
+        // Upper boundary: 500_500 nm -> 100%, 500_600 nm -> 0%.
+        assert_eq!(eval_gap_pct(&board, 500_500), 100.0);
+        assert_eq!(eval_gap_pct(&board, 500_600), 0.0);
+
+        // Now add an active TOP gap rule [0.20, 0.30] -> bounds [199_500, 300_500] nm!
+        board.diff_pairs[0].gap_rules.push(DiffPairGapRule {
+            name: "top_active".into(),
+            layers: LayerSet::Single(LayerId::TOP),
+            min: Some(Nm::from_mm(0.20)),
+            opt: None,
+            max: Some(Nm::from_mm(0.30)),
+            severity: RuleSeverity::Error,
+        });
+        assert_eq!(eval_gap_pct(&board, 199_500), 100.0);
+        assert_eq!(eval_gap_pct(&board, 199_400), 0.0);
+        assert_eq!(eval_gap_pct(&board, 300_500), 100.0);
+        assert_eq!(eval_gap_pct(&board, 300_600), 0.0);
+    }
+
+    #[test]
+    fn line_of_sight_pad_polygon_graphic_and_same_pair_non_blockers() {
+        let (mut board, n_p, n_n, n_other) = make_dp_board();
+        board.diff_pairs[0].coupled_gap = Nm::from_mm(0.80);
+        let sol = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n_p,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(25.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_n,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 11.0),
+                    end: Point::mm(25.0, 11.0),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+
+        // 1. Same-pair via and same-pair zone inside corridor do NOT block line-of-sight.
+        let mut sol_same_pair = sol.clone();
+        sol_same_pair.vias.push(Via::standard(
+            n_p,
+            Point::mm(12.0, 10.5),
+            Nm::from_mm(0.4),
+            Nm::from_mm(0.2),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        ));
+        sol_same_pair.zones.push(FilledZone {
+            net: n_n,
+            layer: LayerId::TOP,
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon {
+                outer: Polygon::new(vec![
+                    Point::mm(16.0, 10.3),
+                    Point::mm(18.0, 10.3),
+                    Point::mm(18.0, 10.7),
+                    Point::mm(16.0, 10.7),
+                ]),
+                holes: vec![],
+            }],
+        });
+        // Also a foreign via that does NOT span TOP (only BOTTOM..BOTTOM) does NOT block!
+        sol_same_pair.vias.push(Via::standard(
+            n_other,
+            Point::mm(20.0, 10.5),
+            Nm::from_mm(0.4),
+            Nm::from_mm(0.2),
+            LayerId::BOTTOM,
+            LayerId::BOTTOM,
+        ));
+        assert_eq!(
+            check_drc(&board, &sol_same_pair)
+                .metrics
+                .min_diff_pair_coupling_pct,
+            Some(100.0)
+        );
+
+        // 2. Foreign SMD pad on BOTTOM at (15, 10.5) does NOT block TOP; on TOP DOES block!
+        let mut b_pad_bot = board.clone();
+        let mut fpad = b_pad_bot.pads.last().unwrap().clone();
+        fpad.id = pcb_core::PadId(99);
+        fpad.name = "FBOT".into();
+        fpad.position = Point::mm(15.0, 10.5);
+        fpad.layers = LayerSet::Single(LayerId::BOTTOM);
+        fpad.net = Some(n_other);
+        b_pad_bot.pads.push(fpad);
+        assert_eq!(
+            check_drc(&b_pad_bot, &sol)
+                .metrics
+                .min_diff_pair_coupling_pct,
+            Some(100.0)
+        );
+
+        let mut b_pad_top = b_pad_bot;
+        b_pad_top.pads.last_mut().unwrap().layers = LayerSet::Single(LayerId::TOP);
+        assert_eq!(
+            check_drc(&b_pad_top, &sol)
+                .metrics
+                .min_diff_pair_coupling_pct,
+            Some(0.0)
+        );
+
+        // 3. Polygon copper graphic inside corridor blocks; outside corridor does NOT block.
+        let mut b_cg_out = board.clone();
+        b_cg_out.copper_graphics.push(CopperGraphic {
+            layer: LayerId::TOP,
+            shape: CopperGraphicShape::Polygon(Polygon::new(vec![
+                Point::mm(12.0, 14.0),
+                Point::mm(14.0, 14.0),
+                Point::mm(14.0, 15.0),
+                Point::mm(12.0, 15.0),
+            ])),
+        });
+        assert_eq!(
+            check_drc(&b_cg_out, &sol)
+                .metrics
+                .min_diff_pair_coupling_pct,
+            Some(100.0)
+        );
+
+        let mut b_cg_in = board;
+        b_cg_in.copper_graphics.push(CopperGraphic {
+            layer: LayerId::TOP,
+            shape: CopperGraphicShape::Polygon(Polygon::new(vec![
+                Point::mm(12.0, 10.3),
+                Point::mm(14.0, 10.3),
+                Point::mm(14.0, 10.7),
+                Point::mm(12.0, 10.7),
+            ])),
+        });
+        assert_eq!(
+            check_drc(&b_cg_in, &sol).metrics.min_diff_pair_coupling_pct,
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn boundary_guards_unrouted_skips_locations_and_multilayer_uncoupled() {
+        let (mut board, n_p, n_n, n_other) = make_dp_board();
+        board.diff_pairs[0]
+            .uncoupled_rules
+            .push(DiffPairUncoupledRule {
+                name: "unc_exact".into(),
+                layers: LayerSet::All,
+                max: Nm::from_mm(5.0),
+                severity: RuleSeverity::Error,
+            });
+        board.length_rules.push(LengthRule {
+            name: "len_exact".into(),
+            nets: vec![n_p, n_n, n_other],
+            layers: LayerSet::Single(LayerId::TOP),
+            min: Some(Nm::from_mm(10.0)),
+            opt: None,
+            max: Some(Nm::from_mm(20.0)),
+            severity: RuleSeverity::Error,
+        });
+        board.skew_rules.push(SkewRule {
+            name: "intra_exact".into(),
+            scope: SkewScope::IntraPair(DiffPairId(0)),
+            layers: LayerSet::All,
+            min: Some(Nm::from_mm(1.0)),
+            opt: None,
+            max: Some(Nm::from_mm(5.0)),
+            severity: RuleSeverity::Error,
+        });
+        board.skew_rules.push(SkewRule {
+            name: "grp_exact".into(),
+            scope: SkewScope::Group(vec![n_p, n_n, n_other]),
+            layers: LayerSet::Single(LayerId::TOP),
+            min: Some(Nm::from_mm(1.0)),
+            opt: None,
+            max: Some(Nm::from_mm(5.0)),
+            severity: RuleSeverity::Error,
+        });
+
+        // 1. Only n_p routed (n_n has 0 tracks, n_other has 0 tracks):
+        //    - Uncoupled rule skipped, IntraPair skew skipped, Group skew skipped (<2 routed nets),
+        //    - Metrics for diff pair & group are None!
+        //    - Length rule checked for n_p (exact min 10.0mm -> pass!) and skipped for n_n/n_other.
+        let sol_single = RoutingSolution {
+            tracks: vec![Track {
+                net: n_p,
+                layer: LayerId::TOP,
+                start: Point::mm(5.0, 10.0),
+                end: Point::mm(15.0, 10.0),
+                width: Nm::from_mm(0.2),
+            }],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_single = check_drc(&board, &sol_single);
+        assert_eq!(r_single.metrics.max_intra_pair_skew_mm, None);
+        assert_eq!(r_single.metrics.min_diff_pair_coupling_pct, None);
+        assert_eq!(r_single.metrics.max_group_skew_mm, None);
+        assert!(!r_single.violations.iter().any(|v| matches!(
+            v.kind,
+            ViolationKind::DiffPairUncoupledLength { .. }
+                | ViolationKind::LengthOutOfRange { .. }
+                | ViolationKind::SkewOutOfRange { .. }
+        )));
+
+        // 2. Exact boundaries:
+        //    n_p: 15.0 mm on TOP + 5.0 mm on BOTTOM = 20.0 mm total (TOP = 15.0 mm)
+        //    n_n: 10.0 mm on TOP + 5.0 mm on BOTTOM = 15.0 mm total (TOP = 10.0 mm), coupled on TOP for 10.0 mm & BOTTOM for 5.0 mm
+        //    -> uncoupled = 20.0 - 15.0 = 5.0 mm == max 5.0 mm (within 1 nm guard -> PASS!)
+        //    -> intra skew = 20.0 - 15.0 = 5.0 mm == max 5.0 mm (PASS!)
+        //    -> group skew on TOP: n_p=15.0, n_n=10.0 (skew=5.0 == max -> PASS!), n_other=14.0 (skew=1.0 == min -> PASS!)
+        let sol_exact = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n_p,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(20.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_p,
+                    layer: LayerId::BOTTOM,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(10.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_n,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.4),
+                    end: Point::mm(15.0, 10.4),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_n,
+                    layer: LayerId::BOTTOM,
+                    start: Point::mm(5.0, 10.4),
+                    end: Point::mm(10.0, 10.4),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_other,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 15.0),
+                    end: Point::mm(19.0, 15.0),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_exact = check_drc(&board, &sol_exact);
+        assert!(
+            !r_exact.violations.iter().any(|v| matches!(
+                v.kind,
+                ViolationKind::DiffPairUncoupledLength { .. }
+                    | ViolationKind::LengthOutOfRange { .. }
+                    | ViolationKind::SkewOutOfRange { .. }
+            )),
+            "exact boundaries must pass: {:?}",
+            r_exact.violations
+        );
+
+        // 3. Push n_p on TOP by +2 nm (uncoupled = 5_000_002 nm > 5_000_000 + 1 nm -> FAIL!)
+        //    and push n_other on TOP to 20.001 mm (> max 20.0 mm -> LengthOutOfRange FAIL!)
+        //    Verify net_name and location are populated accurately!
+        let mut sol_over = sol_exact;
+        sol_over.tracks[0].end = Point::nm(20_000_002, 10_000_000);
+        sol_over.tracks[4].end = Point::nm(25_001_000, 15_000_000);
+        let r_over = check_drc(&board, &sol_over);
+
+        let unc_v = r_over
+            .violations
+            .iter()
+            .find(|v| matches!(v.kind, ViolationKind::DiffPairUncoupledLength { .. }))
+            .expect("uncoupled 5_000_002 nm must fail");
+        assert_eq!(unc_v.location, Point::nm(12_500_001, 10_000_000));
+
+        let len_v = r_over
+            .violations
+            .iter()
+            .find(|v| matches!(&v.kind, ViolationKind::LengthOutOfRange { net_name, .. } if net_name == "OTHER"))
+            .expect("OTHER length > 20mm must fail with net_name='OTHER'");
+        assert_eq!(len_v.location, Point::nm(15_000_500, 15_000_000));
     }
 }

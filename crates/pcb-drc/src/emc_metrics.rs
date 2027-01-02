@@ -154,16 +154,13 @@ fn compute_close_parallel_run_mm(ctx: &DrcContext<'_>, feature_trees: &LayerFeat
 
     // Exempt complementary `(pos, neg)` legs of declared Differential Pairs from XT-001 (ADR 0025).
     let mut diff_pair_mates: FxHashSet<(NetId, NetId)> = FxHashSet::default();
-    if !board.diff_pairs.is_empty() {
-        diff_pair_mates.reserve(board.diff_pairs.len());
-        for dp in &board.diff_pairs {
-            let pair = if dp.pos <= dp.neg {
-                (dp.pos, dp.neg)
-            } else {
-                (dp.neg, dp.pos)
-            };
-            diff_pair_mates.insert(pair);
-        }
+    for dp in &board.diff_pairs {
+        let pair = if dp.pos <= dp.neg {
+            (dp.pos, dp.neg)
+        } else {
+            (dp.neg, dp.pos)
+        };
+        diff_pair_mates.insert(pair);
     }
 
     let mut max_net_clr_nm = ctx.net_index.clearance(None).0.max(0);
@@ -208,8 +205,7 @@ fn compute_close_parallel_run_mm(ctx: &DrcContext<'_>, feature_trees: &LayerFeat
             if track_b.net <= track_a.net || outline_poured_nets.contains(&track_b.net) {
                 return ControlFlow::Continue(());
             }
-            if !diff_pair_mates.is_empty() && diff_pair_mates.contains(&(track_a.net, track_b.net))
-            {
+            if diff_pair_mates.contains(&(track_a.net, track_b.net)) {
                 return ControlFlow::Continue(());
             }
             let len_b = track_b.length_nm();
