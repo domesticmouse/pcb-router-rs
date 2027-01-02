@@ -2260,12 +2260,13 @@ mod tests {
                     end: Point::mm(16.691, 16.431),
                     width: Nm::from_mm(0.2),
                 },
-                // 500 nm overlap at END of P (lo ~ 7_070_568, hi ~ 7_071_068 -> hi - lo = 500 <= 1_000)
+                // 500 nm overlap at END of P (lo > 0, hi - lo = 500 <= 1_000, hi + lo > 1_000)
+                // placed at tighter gap (0.15mm < N1's 0.507mm) so if `-` -> `+` it beats N1!
                 Track {
                     net: nd,
                     layer: LayerId::TOP,
-                    start: Point::nm(15_499_650, 14_499_650),
-                    end: Point::mm(18.5, 17.5),
+                    start: Point::nm(15_247_130, 14_752_163),
+                    end: Point::mm(18.247, 17.752),
                     width: Nm::from_mm(0.2),
                 },
                 // Foreign track outside the [10,15] overlap corridor (near N's upper extension)
@@ -2410,6 +2411,35 @@ mod tests {
             (r_both.metrics.min_diff_pair_coupling_pct.unwrap() - 50.0).abs() < 1e-6,
             "expected 50.0% coupling on anti-parallel partial overlap, got {:?}",
             r_both.metrics.min_diff_pair_coupling_pct
+        );
+
+        // Also verify diagonal t0 strictly interior (kills `t0` `* ux` -> `/ ux`).
+        let sol_diag_t0 = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: pd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 5.0),
+                    end: Point::mm(15.0, 15.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: nd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(7.3, 6.7),
+                    end: Point::mm(15.3, 14.7),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_diag_t0 = check_drc(&b_diag, &sol_diag_t0);
+        // Overlap = 8*sqrt(2) / (10*sqrt(2)) = 80.0% (gap = 0.3*sqrt(2) - 0.2 = 0.224mm in [0.20, 0.30]).
+        assert!(
+            (r_diag_t0.metrics.min_diff_pair_coupling_pct.unwrap() - 80.0).abs() < 0.2,
+            "expected 80.0% coupling on diagonal interior t0, got {:?}",
+            r_diag_t0.metrics.min_diff_pair_coupling_pct
         );
     }
 }
