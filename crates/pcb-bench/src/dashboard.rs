@@ -85,6 +85,7 @@ struct ScenarioOutcomeView<'a> {
     pour_note: Option<String>,
     width_note: Option<String>,
     emc_note: Option<String>,
+    diff_pair_note: Option<String>,
     notes: Vec<&'a str>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
@@ -132,6 +133,7 @@ struct KicadReferenceView<'a> {
     pour_note: String,
     width_note: Option<String>,
     emc_note: Option<String>,
+    diff_pair_note: Option<String>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
 }
@@ -175,6 +177,7 @@ struct KicadOutcomeView<'a> {
     pour_note: Option<String>,
     width_note: Option<String>,
     emc_note: Option<String>,
+    diff_pair_note: Option<String>,
     notes: Vec<&'a str>,
     svg_rel: Option<String>,
     drc_details: Option<DrcDetailsView<'a>>,
@@ -353,6 +356,42 @@ impl EmcQualitySummary {
     }
 }
 
+struct DiffPairQualitySummary {
+    max_intra_pair_skew_mm: Option<f64>,
+    min_diff_pair_coupling_pct: Option<f64>,
+    max_group_skew_mm: Option<f64>,
+}
+
+impl From<&RouteMetrics> for DiffPairQualitySummary {
+    fn from(metrics: &RouteMetrics) -> Self {
+        Self {
+            max_intra_pair_skew_mm: metrics.max_intra_pair_skew_mm,
+            min_diff_pair_coupling_pct: metrics.min_diff_pair_coupling_pct,
+            max_group_skew_mm: metrics.max_group_skew_mm,
+        }
+    }
+}
+
+impl DiffPairQualitySummary {
+    fn format_optional_note(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(skew) = self.max_intra_pair_skew_mm {
+            parts.push(format!("skew {skew:.3}mm"));
+        }
+        if let Some(coup) = self.min_diff_pair_coupling_pct {
+            parts.push(format!("coup {coup:.1}%"));
+        }
+        if let Some(grp) = self.max_group_skew_mm {
+            parts.push(format!("grp {grp:.3}mm"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!(" · dp: {}", parts.join(" · ")))
+        }
+    }
+}
+
 fn viewer_mode_for_engine(slug: &str) -> &str {
     match slug {
         "kicad-reference" => "reference",
@@ -480,6 +519,8 @@ pub(crate) fn render_dashboard_html(
                         width_note: WidthFidelitySummary::from(&o.drc.metrics)
                             .format_optional_note(),
                         emc_note: EmcQualitySummary::from(&o.drc.metrics).format_optional_note(),
+                        diff_pair_note: DiffPairQualitySummary::from(&o.drc.metrics)
+                            .format_optional_note(),
                         notes: collect_notes(&o.stats.notes),
                         svg_rel: args
                             .write_svgs()
@@ -533,6 +574,8 @@ pub(crate) fn render_dashboard_html(
                 width_note: WidthFidelitySummary::from(&fx.reference_drc.metrics)
                     .format_optional_note(),
                 emc_note: EmcQualitySummary::from(&fx.reference_drc.metrics).format_optional_note(),
+                diff_pair_note: DiffPairQualitySummary::from(&fx.reference_drc.metrics)
+                    .format_optional_note(),
                 svg_rel: args
                     .write_svgs()
                     .then(|| format!("kicad-reference/{}.svg", fx.id)),
@@ -600,6 +643,8 @@ pub(crate) fn render_dashboard_html(
                         width_note: WidthFidelitySummary::from(&o.drc.metrics)
                             .format_optional_note(),
                         emc_note: EmcQualitySummary::from(&o.drc.metrics).format_optional_note(),
+                        diff_pair_note: DiffPairQualitySummary::from(&o.drc.metrics)
+                            .format_optional_note(),
                         notes: collect_notes(&o.stats.notes),
                         svg_rel: args
                             .write_svgs()

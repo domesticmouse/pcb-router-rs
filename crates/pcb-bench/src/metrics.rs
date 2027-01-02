@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result};
 use pcb_drc::RouteMetrics;
 use pcb_harness::{KicadFixture, Scenario};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cli::CliArgs;
 use crate::{EngineRun, validate_run_alignment};
@@ -93,6 +93,27 @@ impl From<&RouteMetrics> for MetricsEmcQuality {
     }
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct MetricsDiffPairQuality {
+    max_intra_pair_skew_mm: Option<f64>,
+    min_diff_pair_coupling_pct: Option<f64>,
+    max_group_skew_mm: Option<f64>,
+}
+
+impl From<&RouteMetrics> for MetricsDiffPairQuality {
+    fn from(metrics: &RouteMetrics) -> Self {
+        Self {
+            max_intra_pair_skew_mm: metrics
+                .max_intra_pair_skew_mm
+                .map(|mm| round_decimals(mm, 4)),
+            min_diff_pair_coupling_pct: metrics
+                .min_diff_pair_coupling_pct
+                .map(|pct| round_decimals(pct, 2)),
+            max_group_skew_mm: metrics.max_group_skew_mm.map(|mm| round_decimals(mm, 4)),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct MetricsPhaseTiming<'a> {
     name: &'a str,
@@ -112,6 +133,8 @@ struct MetricsScenarioOutcome<'a> {
     width_fidelity: MetricsWidthFidelity,
     #[serde(flatten)]
     emc_quality: MetricsEmcQuality,
+    #[serde(flatten)]
+    diff_pair_quality: MetricsDiffPairQuality,
     tracks: usize,
     vias: usize,
     signal_via_count: usize,
@@ -158,6 +181,8 @@ struct MetricsKicadReference {
     width_fidelity: MetricsWidthFidelity,
     #[serde(flatten)]
     emc_quality: MetricsEmcQuality,
+    #[serde(flatten)]
+    diff_pair_quality: MetricsDiffPairQuality,
     tracks: usize,
     vias: usize,
     signal_via_count: usize,
@@ -188,6 +213,8 @@ struct MetricsKicadResult<'a> {
     width_fidelity: MetricsWidthFidelity,
     #[serde(flatten)]
     emc_quality: MetricsEmcQuality,
+    #[serde(flatten)]
+    diff_pair_quality: MetricsDiffPairQuality,
     wirelength_delta_mm: f64,
     wirelength_ratio: Option<f64>,
     tracks: usize,
@@ -255,6 +282,7 @@ pub(crate) fn render_metrics_json(
                     ),
                     width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
                     emc_quality: MetricsEmcQuality::from(&o.drc.metrics),
+                    diff_pair_quality: MetricsDiffPairQuality::from(&o.drc.metrics),
                     tracks: o.drc.metrics.track_count,
                     vias: o.drc.metrics.via_count,
                     signal_via_count: o.drc.metrics.signal_via_count,
@@ -333,6 +361,7 @@ pub(crate) fn render_metrics_json(
                         ),
                         width_fidelity: MetricsWidthFidelity::from(&o.drc.metrics),
                         emc_quality: MetricsEmcQuality::from(&o.drc.metrics),
+                        diff_pair_quality: MetricsDiffPairQuality::from(&o.drc.metrics),
                         wirelength_delta_mm: round_decimals(o.comparison.wirelength_delta_mm, 3),
                         wirelength_ratio: o
                             .comparison
@@ -401,6 +430,7 @@ pub(crate) fn render_metrics_json(
                     ),
                     width_fidelity: MetricsWidthFidelity::from(&fx.reference_drc.metrics),
                     emc_quality: MetricsEmcQuality::from(&fx.reference_drc.metrics),
+                    diff_pair_quality: MetricsDiffPairQuality::from(&fx.reference_drc.metrics),
                     tracks: fx.reference_drc.metrics.track_count,
                     vias: fx.reference_drc.metrics.via_count,
                     signal_via_count: fx.reference_drc.metrics.signal_via_count,
@@ -1110,5 +1140,112 @@ mod tests {
             render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs).unwrap();
         assert!(html.contains("voids 1 · fill 50.0% · par 5.13mm · rp 83.3% · min_stitch 4"));
         assert!(html.contains("voids 2 · fill 81.2% · par 4.57mm · rp 66.7% · min_stitch 3"));
+    }
+
+    #[test]
+    fn render_metrics_and_html_surface_diff_pair_quality_metrics() {
+        // Direct JSON round-trip for both null and populated MetricsDiffPairQuality values.
+        let empty_dp = MetricsDiffPairQuality::from(&RouteMetrics::default());
+        let empty_json = serde_json::to_string(&empty_dp).unwrap();
+        let empty_val: serde_json::Value = serde_json::from_str(&empty_json).unwrap();
+        assert!(empty_val["max_intra_pair_skew_mm"].is_null());
+        assert!(empty_val["min_diff_pair_coupling_pct"].is_null());
+        assert!(empty_val["max_group_skew_mm"].is_null());
+        let empty_roundtrip: MetricsDiffPairQuality = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(empty_roundtrip, empty_dp);
+
+        let populated_metrics = RouteMetrics {
+            max_intra_pair_skew_mm: Some(0.01236),
+            min_diff_pair_coupling_pct: Some(98.765),
+            max_group_skew_mm: Some(0.04564),
+            ..Default::default()
+        };
+        let pop_dp = MetricsDiffPairQuality::from(&populated_metrics);
+        let pop_json = serde_json::to_string(&pop_dp).unwrap();
+        let pop_roundtrip: MetricsDiffPairQuality = serde_json::from_str(&pop_json).unwrap();
+        assert_eq!(pop_roundtrip, pop_dp);
+        assert_eq!(pop_roundtrip.max_intra_pair_skew_mm, Some(0.0124));
+        assert_eq!(pop_roundtrip.min_diff_pair_coupling_pct, Some(98.77));
+        assert_eq!(pop_roundtrip.max_group_skew_mm, Some(0.0456));
+
+        let fixtures =
+            load_kicad_fixtures_filtered(&default_fixtures_dir(), &["sample_breakout".to_string()])
+                .unwrap();
+        let mut fixture = fixtures.into_iter().next().unwrap();
+        fixture.reference_drc.metrics.max_intra_pair_skew_mm = Some(0.02512);
+        fixture.reference_drc.metrics.min_diff_pair_coupling_pct = Some(91.234);
+        fixture.reference_drc.metrics.max_group_skew_mm = Some(0.08126);
+
+        let cfg = HarnessConfig {
+            output_dir: None,
+            svg_options: SvgOptions::default(),
+            write_reference_svgs: false,
+            jobs: NonZeroUsize::new(1),
+            kicad_export_dir: None,
+            kicad_export_options: Default::default(),
+        };
+        let sc = scenarios::all_scenarios()
+            .into_iter()
+            .take(1)
+            .collect::<Vec<_>>();
+        let mut report = run_suite(&StubRouter, &sc, &cfg);
+        report.outcomes[0].drc.metrics.max_intra_pair_skew_mm = Some(0.00844);
+        report.outcomes[0].drc.metrics.min_diff_pair_coupling_pct = Some(99.126);
+        report.outcomes[0].drc.metrics.max_group_skew_mm = None;
+
+        let mut fx_report = run_kicad_suite(&StubRouter, std::slice::from_ref(&fixture), &cfg);
+        fx_report.outcomes[0].drc.metrics.max_intra_pair_skew_mm = None;
+        fx_report.outcomes[0].drc.metrics.min_diff_pair_coupling_pct = None;
+        fx_report.outcomes[0].drc.metrics.max_group_skew_mm = None;
+
+        let runs = vec![EngineRun {
+            slug: "stub-router".into(),
+            tagline: "stub",
+            is_baseline: true,
+            report,
+            fixture_report: fx_report,
+        }];
+        let args = parse_args_from([
+            "--no-svg", "--commit", "abc1234", "--ref", "main", "--repo", "o/r",
+        ])
+        .unwrap();
+        let fx_slice = std::slice::from_ref(&fixture);
+
+        let json_str =
+            render_metrics_json(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        let sc_out = &parsed["engines"][0]["outcomes"][0];
+        assert_eq!(sc_out["max_intra_pair_skew_mm"], 0.0084);
+        assert_eq!(sc_out["min_diff_pair_coupling_pct"], 99.13);
+        assert!(sc_out["max_group_skew_mm"].is_null());
+
+        let ref_out = &parsed["kicad_fixtures"][0]["reference"];
+        assert_eq!(ref_out["max_intra_pair_skew_mm"], 0.0251);
+        assert_eq!(ref_out["min_diff_pair_coupling_pct"], 91.23);
+        assert_eq!(ref_out["max_group_skew_mm"], 0.0813);
+
+        let fx_out = &parsed["kicad_fixtures"][0]["results"][0];
+        assert!(fx_out["max_intra_pair_skew_mm"].is_null());
+        assert!(fx_out["min_diff_pair_coupling_pct"].is_null());
+        assert!(fx_out["max_group_skew_mm"].is_null());
+
+        let html =
+            render_dashboard_html(&args, "2026-01-01T00:00:00Z", &sc, fx_slice, &runs).unwrap();
+        assert!(html.contains("· dp: skew 0.008mm · coup 99.1%"));
+        assert!(html.contains("· dp: skew 0.025mm · coup 91.2% · grp 0.081mm"));
+        // The KiCad engine outcome has all three None, so its card-stats must omit `dp:`.
+        let kicad_card_stats: Vec<&str> = html
+            .lines()
+            .filter(|l| l.contains(r#"<div class="card-stats">"#))
+            .collect();
+        assert_eq!(kicad_card_stats.len(), 3);
+        assert!(kicad_card_stats[0].contains("· dp: skew 0.008mm · coup 99.1%"));
+        assert!(kicad_card_stats[1].contains("· dp: skew 0.025mm · coup 91.2% · grp 0.081mm"));
+        assert!(
+            !kicad_card_stats[2].contains("dp:"),
+            "non-diff-pair outcome must omit dp badge: {}",
+            kicad_card_stats[2]
+        );
     }
 }

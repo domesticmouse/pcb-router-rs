@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 
 POUR_STAGE_PHASES = (
     "pour.stage0_fanout",
+    "pour.stage1b_tune",
     "pour.stage2_initial_fill",
     "pour.stage3_stitch_and_recovery",
     "pour.stage3b_emi",
@@ -22,6 +24,31 @@ POUR_STAGE_PHASES = (
 
 WIRELENGTH_TOL_MM = 0.001
 EXACT_WIRELENGTH_TOL_MM = 1e-6
+COUPLING_TOL_PCT = 0.1
+EXACT_COUPLING_TOL_PCT = 1e-6
+
+@dataclass(frozen=True)
+class DiffPairFieldSpec:
+    field: str
+    label: str
+    unit: str
+    decimals: int
+    higher_is_better: bool
+    normal_tol: float
+    exact_tol: float
+
+
+DIFF_PAIR_QUALITY_FIELDS: tuple[DiffPairFieldSpec, ...] = (
+    DiffPairFieldSpec(
+        "max_intra_pair_skew_mm", "skew", "mm", 4, False, WIRELENGTH_TOL_MM, EXACT_WIRELENGTH_TOL_MM
+    ),
+    DiffPairFieldSpec(
+        "min_diff_pair_coupling_pct", "coup", "%", 2, True, COUPLING_TOL_PCT, EXACT_COUPLING_TOL_PCT
+    ),
+    DiffPairFieldSpec(
+        "max_group_skew_mm", "grp", "mm", 4, False, WIRELENGTH_TOL_MM, EXACT_WIRELENGTH_TOL_MM
+    ),
+)
 
 
 def load_metrics(path: Path) -> dict[str, Any]:
@@ -153,6 +180,50 @@ def compare_metrics(
                     f"wirelength_mm regressed: {cand_wl:.3f} > {base_wl:.3f} + {WIRELENGTH_TOL_MM:.3f}"
                 )
 
+        dp_deltas: list[str] = []
+        for spec in DIFF_PAIR_QUALITY_FIELDS:
+            b_raw = base.get(spec.field)
+            c_raw = cand.get(spec.field)
+            if b_raw is None and c_raw is None:
+                continue
+            dec = spec.decimals
+            if b_raw is None:
+                c_val = float(c_raw)
+                dp_deltas.append(f"{spec.label}: n/a->{c_val:.{dec}f}{spec.unit}")
+                continue
+            b_val = float(b_raw)
+            if c_raw is None:
+                dp_deltas.append(f"{spec.label}: {b_val:.{dec}f}{spec.unit}->n/a")
+                pair_failures.append(
+                    f"{spec.field} regressed: null (was {b_val:.{dec}f}{spec.unit})"
+                )
+                continue
+            c_val = float(c_raw)
+            diff = c_val - b_val
+            if spec.unit == "%":
+                dp_deltas.append(
+                    f"{spec.label}: {b_val:.{dec}f}%->{c_val:.{dec}f}% ({diff:+.{dec}f}%)"
+                )
+            else:
+                dp_deltas.append(
+                    f"{spec.label}: {b_val:.{dec}f}->{c_val:.{dec}f} ({diff:+.{dec}f}{spec.unit})"
+                )
+            if exact:
+                if abs(diff) > spec.exact_tol:
+                    pair_failures.append(
+                        f"{spec.field} mismatch (--exact): {c_val:.6f} vs {b_val:.6f} (diff={diff:+.6f})"
+                    )
+            elif spec.higher_is_better:
+                if c_val < b_val - spec.normal_tol:
+                    pair_failures.append(
+                        f"{spec.field} regressed: {c_val:.{dec}f}{spec.unit} < {b_val:.{dec}f}{spec.unit} - {spec.normal_tol:.{dec}f}{spec.unit}"
+                    )
+            else:
+                if c_val > b_val + spec.normal_tol:
+                    pair_failures.append(
+                        f"{spec.field} regressed: {c_val:.{dec}f}{spec.unit} > {b_val:.{dec}f}{spec.unit} + {spec.normal_tol:.{dec}f}{spec.unit}"
+                    )
+
         for msg in pair_failures:
             failures.append(f"{fid}/{engine}: {msg}")
 
@@ -193,6 +264,9 @@ def compare_metrics(
                 c_val = cand_phases.get(pname, 0.0)
                 deltas.append(f"{pname}: {b_val:.2f}->{c_val:.2f} ({c_val - b_val:+.2f}ms)")
             lines.append("    phases: " + ", ".join(deltas))
+
+        if dp_deltas:
+            lines.append("    diff_pair: " + ", ".join(dp_deltas))
 
     lines.append("-" * 112)
     for engine, (b_tot, c_tot, b_p, c_p) in agg_by_engine.items():

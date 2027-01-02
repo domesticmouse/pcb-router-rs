@@ -1165,4 +1165,225 @@ pub(crate) mod tests {
         let args_no_svg = parse_args_from(["--no-svg"]).unwrap();
         assert!(verify_svg_outputs(&args_no_svg, &report, &empty_fx).is_ok());
     }
+
+    #[test]
+    fn compare_bench_baseline_script_parses_stage1b_tune_and_diffs_diff_pair_quality() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/compare_bench_baseline.py");
+        assert!(script.is_file(), "missing {}", script.display());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let run_cmp = |base_name: &str,
+                       base_val: serde_json::Value,
+                       cand_name: &str,
+                       cand_val: serde_json::Value,
+                       exact: bool| {
+            let base_path = tmp.path().join(base_name);
+            let cand_path = tmp.path().join(cand_name);
+            fs::write(&base_path, serde_json::to_string_pretty(&base_val).unwrap()).unwrap();
+            fs::write(&cand_path, serde_json::to_string_pretty(&cand_val).unwrap()).unwrap();
+            let mut cmd = Command::new("python3");
+            cmd.arg(&script).arg(&base_path).arg(&cand_path);
+            if exact {
+                cmd.arg("--exact");
+            }
+            cmd.output().expect("python3 compare_bench_baseline.py")
+        };
+
+        // 1. Legacy baseline without diff-pair fields + stage1b_tune speedup accounting.
+        let legacy_base = serde_json::json!({
+            "kicad_fixtures": [{
+                "id": "dp_fx",
+                "expect_pass": true,
+                "results": [{
+                    "engine": "shape-pathfinder",
+                    "passed": true,
+                    "routed_nets": 10,
+                    "wirelength_mm": 100.0,
+                    "vias": 5,
+                    "drc_violations": 0,
+                    "drc_warnings": 0,
+                    "elapsed_ms": 50.0,
+                    "budget_violations": [],
+                    "error": null,
+                    "phases": [
+                        { "name": "pour.stage0_fanout", "elapsed_ms": 1.0 },
+                        { "name": "pour.stage1_route", "elapsed_ms": 30.0 },
+                        { "name": "pour.stage1b_tune", "elapsed_ms": 9.0 },
+                        { "name": "pour.stage2_initial_fill", "elapsed_ms": 10.0 }
+                    ]
+                }]
+            }]
+        });
+        let cand_from_legacy = serde_json::json!({
+            "kicad_fixtures": [{
+                "id": "dp_fx",
+                "expect_pass": true,
+                "results": [{
+                    "engine": "shape-pathfinder",
+                    "passed": true,
+                    "routed_nets": 10,
+                    "wirelength_mm": 100.0,
+                    "vias": 5,
+                    "drc_violations": 0,
+                    "drc_warnings": 0,
+                    "elapsed_ms": 40.0,
+                    "budget_violations": [],
+                    "error": null,
+                    "max_intra_pair_skew_mm": 0.015,
+                    "min_diff_pair_coupling_pct": 96.5,
+                    "max_group_skew_mm": 0.04,
+                    "phases": [
+                        { "name": "pour.stage0_fanout", "elapsed_ms": 1.0 },
+                        { "name": "pour.stage1_route", "elapsed_ms": 30.0 },
+                        { "name": "pour.stage1b_tune", "elapsed_ms": 4.0 },
+                        { "name": "pour.stage2_initial_fill", "elapsed_ms": 5.0 }
+                    ]
+                }]
+            }]
+        });
+        let out_legacy = run_cmp(
+            "legacy_base.json",
+            legacy_base,
+            "cand_from_legacy.json",
+            cand_from_legacy.clone(),
+            false,
+        );
+        assert!(
+            out_legacy.status.success(),
+            "legacy baseline without diff-pair fields must pass, stderr={}",
+            String::from_utf8_lossy(&out_legacy.stderr)
+        );
+        let stdout_legacy = String::from_utf8_lossy(&out_legacy.stdout);
+        // base_pour = 1 + 9 + 10 = 20.00, cand_pour = 1 + 4 + 5 = 10.00 -> 2.00x
+        assert!(
+            stdout_legacy.contains("20.00")
+                && stdout_legacy.contains("10.00")
+                && stdout_legacy.contains("2.00x"),
+            "expected pour.stage1b_tune in pour totals, stdout={stdout_legacy}"
+        );
+        assert!(
+            stdout_legacy.contains("pour.stage1b_tune: 9.00->4.00 (-5.00ms)"),
+            "expected stage1b_tune phase delta, stdout={stdout_legacy}"
+        );
+        assert!(
+            stdout_legacy.contains("diff_pair:"),
+            "expected diff_pair summary line, stdout={stdout_legacy}"
+        );
+
+        // 2. Non-null baseline vs improved candidate passes and prints deltas.
+        let dp_improved = serde_json::json!({
+            "kicad_fixtures": [{
+                "id": "dp_fx",
+                "expect_pass": true,
+                "results": [{
+                    "engine": "shape-pathfinder",
+                    "passed": true,
+                    "routed_nets": 10,
+                    "wirelength_mm": 100.0,
+                    "vias": 5,
+                    "drc_violations": 0,
+                    "drc_warnings": 0,
+                    "elapsed_ms": 40.0,
+                    "budget_violations": [],
+                    "error": null,
+                    "max_intra_pair_skew_mm": 0.010,
+                    "min_diff_pair_coupling_pct": 98.0,
+                    "max_group_skew_mm": 0.025,
+                    "phases": []
+                }]
+            }]
+        });
+        let out_improved = run_cmp(
+            "dp_base.json",
+            cand_from_legacy.clone(),
+            "dp_improved.json",
+            dp_improved.clone(),
+            false,
+        );
+        assert!(
+            out_improved.status.success(),
+            "improved diff-pair quality must pass, stderr={}",
+            String::from_utf8_lossy(&out_improved.stderr)
+        );
+        let stdout_improved = String::from_utf8_lossy(&out_improved.stdout);
+        assert!(
+            stdout_improved.contains("skew: 0.0150->0.0100 (-0.0050mm)")
+                && stdout_improved.contains("coup: 96.50%->98.00% (+1.50%)")
+                && stdout_improved.contains("grp: 0.0400->0.0250 (-0.0150mm)"),
+            "expected diff_pair deltas, stdout={stdout_improved}"
+        );
+
+        // 3. Under --exact, even improved diff-pair quality fails parity check.
+        let out_exact = run_cmp(
+            "dp_base.json",
+            cand_from_legacy.clone(),
+            "dp_improved.json",
+            dp_improved,
+            true,
+        );
+        assert!(!out_exact.status.success());
+
+        // 4. Regressions in skew, coupling, group skew, or dropping to null fail.
+        for (name, skew, coup, grp, expected_msg) in [
+            (
+                "skew_reg.json",
+                serde_json::json!(0.020),
+                serde_json::json!(96.5),
+                serde_json::json!(0.04),
+                "max_intra_pair_skew_mm regressed",
+            ),
+            (
+                "coup_reg.json",
+                serde_json::json!(0.015),
+                serde_json::json!(95.0),
+                serde_json::json!(0.04),
+                "min_diff_pair_coupling_pct regressed",
+            ),
+            (
+                "grp_reg.json",
+                serde_json::json!(0.015),
+                serde_json::json!(96.5),
+                serde_json::json!(0.05),
+                "max_group_skew_mm regressed",
+            ),
+            (
+                "null_reg.json",
+                serde_json::Value::Null,
+                serde_json::json!(96.5),
+                serde_json::json!(0.04),
+                "max_intra_pair_skew_mm regressed",
+            ),
+        ] {
+            let cand = serde_json::json!({
+                "kicad_fixtures": [{
+                    "id": "dp_fx",
+                    "expect_pass": true,
+                    "results": [{
+                        "engine": "shape-pathfinder",
+                        "passed": true,
+                        "routed_nets": 10,
+                        "wirelength_mm": 100.0,
+                        "vias": 5,
+                        "drc_violations": 0,
+                        "drc_warnings": 0,
+                        "elapsed_ms": 40.0,
+                        "budget_violations": [],
+                        "error": null,
+                        "max_intra_pair_skew_mm": skew,
+                        "min_diff_pair_coupling_pct": coup,
+                        "max_group_skew_mm": grp,
+                        "phases": []
+                    }]
+                }]
+            });
+            let out = run_cmp("dp_base.json", cand_from_legacy.clone(), name, cand, false);
+            assert!(!out.status.success(), "{name} should fail regression gate");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(expected_msg),
+                "{name}: expected {expected_msg:?} in stderr, got: {stderr}"
+            );
+        }
+    }
 }

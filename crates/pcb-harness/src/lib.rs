@@ -356,9 +356,10 @@ impl SuiteReport {
             }
             let width_str = fixtures::format_width_fidelity_summary(&o.drc.metrics);
             let emc_str = fixtures::format_emc_quality_summary(&o.drc.metrics);
+            let dp_str = fixtures::format_diff_pair_quality_summary(&o.drc.metrics);
             let _ = writeln!(
                 out,
-                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms  drc_ms={:.2}ms{heap_str}{pour_str}{width_str}{emc_str}",
+                "  [{status}] {:<18} nets={}/{}  len={:6.2}mm  vias={:<2}  drc={:<2}  iters={:<3}  {:.2}ms  drc_ms={:.2}ms{heap_str}{pour_str}{width_str}{emc_str}{dp_str}",
                 o.scenario_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
