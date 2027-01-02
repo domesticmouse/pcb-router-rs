@@ -17,8 +17,8 @@ fn shape_router_evaluates_kicad_fixtures() {
     let report = assert_kicad_fixtures(&router);
     assert_eq!(
         report.outcomes.len(),
-        10,
-        "expected all 10 KiCad fixtures to be evaluated"
+        11,
+        "expected all 11 KiCad fixtures to be evaluated"
     );
 
     let combined_fx =

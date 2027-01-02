@@ -135,6 +135,10 @@
         }
       }
     },
+    "micropetal_uno_r3": {
+      "description": "KiCad 10 MicroPetal Uno R3 (2-layer, 68.8x53.6mm, 70 footprints, 56 nets, USB differential pair)",
+      "expect_pass": false
+    },
     "output_mixer_2": {
       "description": "KiCad 10 Konstruct-8 Output Mixer 2 (2-layer, 58.6x108.0mm, 92 footprints, 52 nets, arcs, teardrops, keepouts)",
       "expect_pass": true,

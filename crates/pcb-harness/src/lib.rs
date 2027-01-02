@@ -1180,13 +1180,13 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_kicad_reference_boards_pass_upgraded_drc_and_svg_rendering() {
+    fn all_eleven_kicad_reference_boards_pass_upgraded_drc_and_svg_rendering() {
         let dir = default_fixtures_dir();
-        let fixtures = load_kicad_fixtures(&dir).expect("load all 10 KiCad fixtures");
+        let fixtures = load_kicad_fixtures(&dir).expect("load all 11 KiCad fixtures");
         assert_eq!(
             fixtures.len(),
-            10,
-            "expected all 10 KiCad reference boards in fixtures/kicad"
+            11,
+            "expected all 11 KiCad reference boards in fixtures/kicad"
         );
 
         for fx in &fixtures {

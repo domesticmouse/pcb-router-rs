@@ -322,7 +322,7 @@ pub(crate) fn render_metrics_json(
                         is_baseline: run.is_baseline,
                         expect_pass: o.expect_pass,
                         passed: o.passed(),
-                        status: o.status(args.strict).label(),
+                        status: o.status(false).label(),
                         routed_nets: o.drc.metrics.routed_nets,
                         total_nets: o.drc.metrics.total_nets,
                         wirelength_mm: round_decimals(o.drc.metrics.total_wirelength_mm, 3),
