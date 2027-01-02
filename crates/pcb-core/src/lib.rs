@@ -16,6 +16,8 @@ pub mod geom;
 pub mod ids;
 /// Shared pairwise geometric legality predicates and `O(1)` net-clearance index.
 pub mod legality;
+/// Shared pure **Effective Net Length** calculation (with pad/via chord clipping and **Via Transition Height**).
+pub mod length;
 /// Opt-in routing observation events and cooperative cancellation traits.
 pub mod observe;
 /// Analytic shape polygonization and safe coordinate bounds for integer polygon engines.
@@ -34,9 +36,10 @@ pub mod units;
 
 pub use board::{
     Board, BoardBuilder, BoardValidationError, CopperGraphic, CopperGraphicShape, DesignRules,
-    DrillShape, IslandRemoval, Keepout, KeepoutRestrictions, Layer, LayerRole, LayerSet, Net, Pad,
-    PadConnection, PadIdentity, PadMaskSides, PadProperty, PadShape, ViaInPadPolicy, ViaProtection,
-    ZoneOutline,
+    DiffPair, DiffPairGapRule, DiffPairUncoupledRule, DrillShape, IslandRemoval, Keepout,
+    KeepoutRestrictions, Layer, LayerRole, LayerSet, LengthRule, MeanderCornerStyle,
+    MeanderProfile, Net, Pad, PadConnection, PadIdentity, PadMaskSides, PadProperty, PadShape,
+    RuleSeverity, SkewRule, SkewScope, TuningSettings, ViaInPadPolicy, ViaProtection, ZoneOutline,
 };
 pub use color::{
     LAYER_COLOR_BOTTOM, LAYER_COLOR_INNER, LAYER_COLOR_TOP, LAYER_COLOR_UNKNOWN, layer_color,
@@ -50,7 +53,7 @@ pub use connectivity::{
     via_touches_via, via_touches_zone_poly,
 };
 pub use geom::{Point, Polygon, Rect, Segment, is_octilinear};
-pub use ids::{LayerId, NetId, PadId};
+pub use ids::{DiffPairId, LayerId, NetId, PadId};
 pub use observe::{RouteEvent, RouteObserver, RoutePhase};
 pub use router::{PlaneTrunk, RouteError, RouteSeed, Router, SeededRouter};
 pub use seed::{

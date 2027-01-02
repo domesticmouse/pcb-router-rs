@@ -1,12 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
-use pcb_core::{DesignRules, Layer, Net, NetId, Nm, Track, Via, ViaKind, ViaProtection};
+use pcb_core::{
+    DesignRules, DiffPair, DiffPairGapRule, DiffPairId, DiffPairUncoupledRule, Layer, LayerId,
+    LayerSet, LengthRule, MeanderCornerStyle, MeanderProfile, Net, NetId, Nm, RuleSeverity,
+    SkewRule, SkewScope, Track, Via, ViaKind, ViaProtection,
+};
 use serde::Deserialize;
 
 use crate::sexpr::{SExpr, find_child_in};
 
+use super::dru::{DruEvalContext, apply_kicad_dru_rules, match_dp_suffix};
 use super::elements::{parse_via_protection_tokens, parse_yes_no};
-use super::{DesignRulesOverride, RuleSource};
+use super::{DesignRulesOverride, RuleSource, layer_list_to_set};
 
 #[derive(Debug, Default, Deserialize)]
 struct KicadPro {
@@ -26,6 +31,58 @@ struct KicadProBoard {
 struct KicadProDesignSettings {
     #[serde(default)]
     rules: Option<KicadProRules>,
+    #[serde(default)]
+    tuning_pattern_settings: Option<KicadProTuningPatternSettings>,
+    #[serde(default)]
+    rule_severities: Option<KicadProRuleSeverities>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProTuningPatternSettings {
+    #[serde(default)]
+    single_track_defaults: Option<KicadProMeanderProfile>,
+    #[serde(default)]
+    diff_pair_defaults: Option<KicadProMeanderProfile>,
+    #[serde(default)]
+    diff_pair_skew_defaults: Option<KicadProMeanderProfile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProMeanderProfile {
+    #[serde(default)]
+    min_amplitude: Option<f64>,
+    #[serde(default)]
+    max_amplitude: Option<f64>,
+    #[serde(default)]
+    spacing: Option<f64>,
+    #[serde(default)]
+    corner_style: Option<i32>,
+    #[serde(default)]
+    corner_radius_percentage: Option<i32>,
+    #[serde(default)]
+    single_sided: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KicadProRuleSeverities {
+    #[serde(default)]
+    diff_pair_gap_out_of_range: Option<String>,
+    #[serde(default)]
+    diff_pair_uncoupled_length_too_long: Option<String>,
+    #[serde(default)]
+    length_out_of_range: Option<String>,
+    #[serde(default)]
+    skew_out_of_range: Option<String>,
+}
+
+/// Resolved board-level default DRC severities for diff-pair, length, and skew rules
+/// (imported from `.kicad_pro` `rule_severities`, defaulting to [`RuleSeverity::Error`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RuleSeverities {
+    pub(super) diff_pair_gap_out_of_range: RuleSeverity,
+    pub(super) diff_pair_uncoupled_length_too_long: RuleSeverity,
+    pub(super) length_out_of_range: RuleSeverity,
+    pub(super) skew_out_of_range: RuleSeverity,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -56,6 +113,8 @@ struct KicadProRules {
     min_microvia_drill: Option<f64>,
     #[serde(default)]
     min_resolved_spokes: Option<i64>,
+    #[serde(default)]
+    use_height_for_length_calcs: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -83,6 +142,12 @@ struct KicadProNetClass {
     #[serde(default)]
     via_drill: Option<f64>,
     #[serde(default)]
+    diff_pair_width: Option<f64>,
+    #[serde(default)]
+    diff_pair_gap: Option<f64>,
+    #[serde(default)]
+    diff_pair_via_gap: Option<f64>,
+    #[serde(default)]
     nets: Option<Vec<String>>,
 }
 
@@ -104,6 +169,7 @@ enum KicadProNetclassAssignment {
 pub(super) struct RuleResolutionInput<'a> {
     pub(super) root: &'a SExpr<'a>,
     pub(super) kicad_pro_json: Option<&'a str>,
+    pub(super) kicad_dru_src: Option<&'a str>,
     pub(super) overrides: &'a DesignRulesOverride,
     pub(super) layers: &'a [Layer],
     pub(super) tracks: &'a [Track],
@@ -111,14 +177,39 @@ pub(super) struct RuleResolutionInput<'a> {
     pub(super) net_name_map: &'a HashMap<String, NetId>,
 }
 
+pub(super) struct ResolvedRuleSet {
+    pub(super) rules: DesignRules,
+    pub(super) source: RuleSource,
+    pub(super) diff_pairs: Vec<DiffPair>,
+    pub(super) length_rules: Vec<LengthRule>,
+    pub(super) skew_rules: Vec<SkewRule>,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct NetDiffPairTargets {
+    diff_pair_width: Option<Nm>,
+    diff_pair_gap: Option<Nm>,
+    diff_pair_via_gap: Option<Nm>,
+}
+
+#[derive(Default)]
+struct ProDiffPairContext {
+    default_dp: NetDiffPairTargets,
+    per_net_dp: HashMap<NetId, NetDiffPairTargets>,
+    net_classes: HashMap<NetId, Vec<String>>,
+    effective_class_name: HashMap<NetId, String>,
+    severities: RuleSeverities,
+}
+
 pub(super) fn resolve_design_rules(
     input: &RuleResolutionInput<'_>,
     nets: &mut [Net],
     warnings: &mut Vec<String>,
-) -> (DesignRules, RuleSource) {
+) -> ResolvedRuleSet {
     let RuleResolutionInput {
         root,
         kicad_pro_json,
+        kicad_dru_src,
         overrides,
         layers,
         tracks,
@@ -130,6 +221,7 @@ pub(super) fn resolve_design_rules(
     let mut setup_set_blind_buried = false;
     let mut setup_set_microvias = false;
     let mut pro_set_microvias = false;
+    let mut pro_dp_ctx = ProDiffPairContext::default();
 
     // 1. Legacy .kicad_pcb `(setup ...)` block.
     if let Some(setup) = root.find_child("setup") {
@@ -229,7 +321,7 @@ pub(super) fn resolve_design_rules(
                 {
                     pro_set_microvias = true;
                 }
-                if apply_kicad_pro_rules(&pro, &mut rules, nets) {
+                if apply_kicad_pro_rules(&pro, &mut rules, nets, &mut pro_dp_ctx) {
                     source = RuleSource::KicadPro;
                 }
             }
@@ -400,6 +492,10 @@ pub(super) fn resolve_design_rules(
         rules.min_resolved_spokes = Some(mrs);
         has_override = true;
     }
+    if let Some(uh) = overrides.use_height_for_length_calcs {
+        rules.use_height_for_length_calcs = uh;
+        has_override = true;
+    }
 
     // Ensure any `.kicad_pro` per-net targets remain >= an overridden board DRC floor.
     if let Some(board_floor) = rules.min_trace_width {
@@ -482,7 +578,443 @@ pub(super) fn resolve_design_rules(
         clamp_net_via_targets(net, &rules);
     }
 
-    (rules, source)
+    // 5. Auto-discover Differential Pairs via KiCad's exact MatchDpSuffix algorithm,
+    //    merge explicit DesignRulesOverride::diff_pairs / ignore_diff_pairs, evaluate
+    //    `.kicad_dru` custom rules (whole-constraint last-rule-wins), and finally overlay
+    //    explicit DesignRulesOverride diff-pair / length / skew constraints.
+    let mut diff_pairs =
+        discover_and_merge_diff_pairs(nets, net_name_map, &rules, &pro_dp_ctx, overrides, warnings);
+    let mut length_rules: Vec<LengthRule> = Vec::new();
+    let mut skew_rules: Vec<SkewRule> = Vec::new();
+
+    if let Some(dru_str) = kicad_dru_src {
+        let eval_ctx = DruEvalContext {
+            layers,
+            nets,
+            net_classes: &pro_dp_ctx.net_classes,
+            effective_class_name: &pro_dp_ctx.effective_class_name,
+            severities: pro_dp_ctx.severities,
+        };
+        apply_kicad_dru_rules(
+            dru_str,
+            &eval_ctx,
+            &mut diff_pairs,
+            &mut length_rules,
+            &mut skew_rules,
+            warnings,
+        );
+    }
+
+    // Apply explicit DesignRulesOverride constraints on top of `.kicad_dru` (highest precedence).
+    if apply_override_dp_length_skew(
+        overrides,
+        layers,
+        net_name_map,
+        &mut diff_pairs,
+        &mut length_rules,
+        &mut skew_rules,
+        warnings,
+    ) {
+        source = RuleSource::Override;
+    }
+
+    // Finalize downward-only intra_pair_clearance and ensure positive routing targets on all pairs.
+    finalize_diff_pair_clearances(nets, &rules, &mut diff_pairs);
+
+    ResolvedRuleSet {
+        rules,
+        source,
+        diff_pairs,
+        length_rules,
+        skew_rules,
+    }
+}
+
+fn discover_and_merge_diff_pairs(
+    nets: &[Net],
+    net_name_map: &HashMap<String, NetId>,
+    rules: &DesignRules,
+    pro_dp_ctx: &ProDiffPairContext,
+    overrides: &DesignRulesOverride,
+    warnings: &mut Vec<String>,
+) -> Vec<DiffPair> {
+    let ignored: HashSet<&str> = overrides
+        .ignore_diff_pairs
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut pairs: Vec<DiffPair> = Vec::new();
+    let mut claimed: HashSet<NetId> = HashSet::new();
+
+    // 5a. Auto-discover pairs using KiCad's exact MatchDpSuffix reverse-scan algorithm.
+    for net in nets {
+        if claimed.contains(&net.id) {
+            continue;
+        }
+        let Some((polarity, base_name, comp_name)) = match_dp_suffix(&net.name) else {
+            continue;
+        };
+        if polarity != 1 {
+            continue;
+        }
+        let Some(&neg_id) = net_name_map.get(comp_name.as_str()) else {
+            continue;
+        };
+        if neg_id == net.id || claimed.contains(&neg_id) {
+            continue;
+        }
+        let trimmed_base = base_name.strip_suffix('_').unwrap_or(&base_name);
+        if ignored.contains(base_name.as_str())
+            || ignored.contains(trimmed_base)
+            || ignored.contains(net.name.as_str())
+            || ignored.contains(comp_name.as_str())
+        {
+            continue;
+        }
+
+        let pos_t = pro_dp_ctx
+            .per_net_dp
+            .get(&net.id)
+            .copied()
+            .unwrap_or_default();
+        let neg_t = pro_dp_ctx
+            .per_net_dp
+            .get(&neg_id)
+            .copied()
+            .unwrap_or_default();
+        if (pos_t.diff_pair_width.is_some()
+            && neg_t.diff_pair_width.is_some()
+            && pos_t.diff_pair_width != neg_t.diff_pair_width)
+            || (pos_t.diff_pair_gap.is_some()
+                && neg_t.diff_pair_gap.is_some()
+                && pos_t.diff_pair_gap != neg_t.diff_pair_gap)
+            || (pos_t.diff_pair_via_gap.is_some()
+                && neg_t.diff_pair_via_gap.is_some()
+                && pos_t.diff_pair_via_gap != neg_t.diff_pair_via_gap)
+        {
+            warnings.push(format!(
+                "differential pair '{}' ({} / {}) has conflicting netclass diff_pair_* targets; using positive leg '{}' targets",
+                base_name, net.name, comp_name, net.name
+            ));
+        }
+
+        let (trace_width, coupled_gap, via_gap) =
+            resolve_dp_targets(pos_t, neg_t, pro_dp_ctx.default_dp, rules);
+
+        claimed.insert(net.id);
+        claimed.insert(neg_id);
+        pairs.push(DiffPair {
+            id: DiffPairId(0),
+            name: base_name,
+            pos: net.id,
+            neg: neg_id,
+            trace_width,
+            coupled_gap,
+            via_gap,
+            intra_pair_clearance: None,
+            gap_rules: Vec::new(),
+            uncoupled_rules: Vec::new(),
+        });
+    }
+
+    // 5b. Merge explicit DesignRulesOverride::diff_pairs additively, replacing any
+    //     auto-discovered pair touching either net.
+    for ov in &overrides.diff_pairs {
+        let Some(&pos_id) = net_name_map.get(ov.pos.as_str()) else {
+            warnings.push(format!(
+                "diff_pair override '{}' references unknown positive net '{}'",
+                ov.name, ov.pos
+            ));
+            continue;
+        };
+        let Some(&neg_id) = net_name_map.get(ov.neg.as_str()) else {
+            warnings.push(format!(
+                "diff_pair override '{}' references unknown negative net '{}'",
+                ov.name, ov.neg
+            ));
+            continue;
+        };
+        if pos_id == neg_id {
+            warnings.push(format!(
+                "diff_pair override '{}' has identical pos and neg net '{}'; skipping",
+                ov.name, ov.pos
+            ));
+            continue;
+        }
+        // Remove any prior pair touching pos_id or neg_id.
+        pairs.retain(|p| !p.contains_net(pos_id) && !p.contains_net(neg_id));
+
+        let pos_t = pro_dp_ctx
+            .per_net_dp
+            .get(&pos_id)
+            .copied()
+            .unwrap_or_default();
+        let neg_t = pro_dp_ctx
+            .per_net_dp
+            .get(&neg_id)
+            .copied()
+            .unwrap_or_default();
+        let (base_w, base_gap, base_via_gap) =
+            resolve_dp_targets(pos_t, neg_t, pro_dp_ctx.default_dp, rules);
+
+        let trace_width = ov.trace_width.filter(|&v| v > Nm::ZERO).unwrap_or(base_w);
+        let coupled_gap = ov.coupled_gap.filter(|&v| v > Nm::ZERO).unwrap_or(base_gap);
+        let via_gap = ov.via_gap.filter(|&v| v > Nm::ZERO).unwrap_or(base_via_gap);
+
+        pairs.push(DiffPair {
+            id: DiffPairId(0),
+            name: ov.name.clone(),
+            pos: pos_id,
+            neg: neg_id,
+            trace_width,
+            coupled_gap,
+            via_gap,
+            intra_pair_clearance: None,
+            gap_rules: Vec::new(),
+            uncoupled_rules: Vec::new(),
+        });
+    }
+
+    for (idx, dp) in pairs.iter_mut().enumerate() {
+        dp.id = DiffPairId(idx as u32 + 1);
+    }
+    pairs
+}
+
+fn resolve_dp_targets(
+    pos_t: NetDiffPairTargets,
+    neg_t: NetDiffPairTargets,
+    default_dp: NetDiffPairTargets,
+    rules: &DesignRules,
+) -> (Nm, Nm, Nm) {
+    let min_tw = rules.min_trace_width.unwrap_or(Nm::ZERO);
+    let min_clr = rules.min_clearance.unwrap_or(Nm::ZERO);
+
+    let raw_w = pos_t
+        .diff_pair_width
+        .or(neg_t.diff_pair_width)
+        .or(default_dp.diff_pair_width)
+        .unwrap_or(rules.trace_width);
+    let trace_width = raw_w.max(min_tw).max(Nm(1));
+
+    let raw_gap = pos_t
+        .diff_pair_gap
+        .or(neg_t.diff_pair_gap)
+        .or(default_dp.diff_pair_gap)
+        .unwrap_or(rules.clearance);
+    let coupled_gap = raw_gap.max(min_clr).max(Nm(1));
+
+    let raw_via_gap = pos_t
+        .diff_pair_via_gap
+        .or(neg_t.diff_pair_via_gap)
+        .or(default_dp.diff_pair_via_gap)
+        .unwrap_or(coupled_gap);
+    let via_gap = raw_via_gap.max(min_clr).max(Nm(1));
+
+    (trace_width, coupled_gap, via_gap)
+}
+
+fn apply_override_dp_length_skew(
+    overrides: &DesignRulesOverride,
+    layers: &[Layer],
+    net_name_map: &HashMap<String, NetId>,
+    diff_pairs: &mut [DiffPair],
+    length_rules: &mut Vec<LengthRule>,
+    skew_rules: &mut Vec<SkewRule>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let mut applied = !overrides.ignore_diff_pairs.is_empty();
+
+    // Re-apply explicit diff_pair targets & hard constraints on top of `.kicad_dru`.
+    for ov in &overrides.diff_pairs {
+        let Some(&pos_id) = net_name_map.get(ov.pos.as_str()) else {
+            continue;
+        };
+        let Some(&neg_id) = net_name_map.get(ov.neg.as_str()) else {
+            continue;
+        };
+        let Some(dp) = diff_pairs
+            .iter_mut()
+            .find(|p| p.pos == pos_id && p.neg == neg_id)
+        else {
+            continue;
+        };
+        applied = true;
+        if let Some(w) = ov.trace_width.filter(|&v| v > Nm::ZERO) {
+            dp.trace_width = w;
+        }
+        if let Some(g) = ov.coupled_gap.filter(|&v| v > Nm::ZERO) {
+            dp.coupled_gap = g;
+        }
+        if let Some(vg) = ov.via_gap.filter(|&v| v > Nm::ZERO) {
+            dp.via_gap = vg;
+        }
+        let sev = ov.severity.unwrap_or(RuleSeverity::Error);
+        if ov.gap_min.is_some() || ov.gap_max.is_some() {
+            dp.gap_rules.clear();
+            dp.gap_rules.push(DiffPairGapRule {
+                name: ov.name.clone(),
+                layers: LayerSet::All,
+                min: ov.gap_min,
+                opt: ov.coupled_gap,
+                max: ov.gap_max,
+                severity: sev,
+            });
+        }
+        if let Some(max_unc) = ov.max_uncoupled {
+            dp.uncoupled_rules.clear();
+            dp.uncoupled_rules.push(DiffPairUncoupledRule {
+                name: ov.name.clone(),
+                layers: LayerSet::All,
+                max: max_unc,
+                severity: sev,
+            });
+        }
+    }
+
+    // Explicit LengthRule overrides.
+    for ov in &overrides.length_rules {
+        let Some(layer_set) =
+            resolve_override_layers(ov.layers.as_deref(), layers, &ov.name, warnings)
+        else {
+            continue;
+        };
+        let mut net_ids: Vec<NetId> = Vec::with_capacity(ov.nets.len());
+        for net_name in &ov.nets {
+            if let Some(&nid) = net_name_map.get(net_name.as_str()) {
+                if !net_ids.contains(&nid) {
+                    net_ids.push(nid);
+                }
+            } else {
+                warnings.push(format!(
+                    "length_rule override '{}' references unknown net '{net_name}'",
+                    ov.name
+                ));
+            }
+        }
+        if net_ids.is_empty() {
+            continue;
+        }
+        length_rules.push(LengthRule {
+            name: ov.name.clone(),
+            nets: net_ids,
+            layers: layer_set,
+            min: ov.min,
+            opt: ov.opt,
+            max: ov.max,
+            severity: ov.severity.unwrap_or(RuleSeverity::Error),
+        });
+        applied = true;
+    }
+
+    // Explicit SkewRule overrides.
+    for ov in &overrides.skew_rules {
+        let Some(layer_set) =
+            resolve_override_layers(ov.layers.as_deref(), layers, &ov.name, warnings)
+        else {
+            continue;
+        };
+        let scope = if let Some(dp_name) = &ov.diff_pair {
+            let found = diff_pairs.iter().find(|dp| {
+                dp.name == *dp_name || dp.name.strip_suffix('_') == Some(dp_name.as_str())
+            });
+            let Some(dp) = found else {
+                warnings.push(format!(
+                    "skew_rule override '{}' references unknown differential pair '{dp_name}'",
+                    ov.name
+                ));
+                continue;
+            };
+            SkewScope::IntraPair(dp.id)
+        } else {
+            let mut net_ids: Vec<NetId> = Vec::with_capacity(ov.nets.len());
+            for net_name in &ov.nets {
+                if let Some(&nid) = net_name_map.get(net_name.as_str()) {
+                    if !net_ids.contains(&nid) {
+                        net_ids.push(nid);
+                    }
+                } else {
+                    warnings.push(format!(
+                        "skew_rule override '{}' references unknown net '{net_name}'",
+                        ov.name
+                    ));
+                }
+            }
+            if net_ids.len() < 2 {
+                warnings.push(format!(
+                    "skew_rule override '{}' group has fewer than 2 valid nets; skipping",
+                    ov.name
+                ));
+                continue;
+            }
+            SkewScope::Group(net_ids)
+        };
+        skew_rules.push(SkewRule {
+            name: ov.name.clone(),
+            scope,
+            layers: layer_set,
+            min: ov.min,
+            opt: ov.opt,
+            max: ov.max,
+            severity: ov.severity.unwrap_or(RuleSeverity::Error),
+        });
+        applied = true;
+    }
+
+    applied
+}
+
+fn resolve_override_layers(
+    names: Option<&[String]>,
+    layers: &[Layer],
+    rule_name: &str,
+    warnings: &mut Vec<String>,
+) -> Option<LayerSet> {
+    let Some(list) = names else {
+        return Some(LayerSet::All);
+    };
+    if list.is_empty() {
+        return Some(LayerSet::All);
+    }
+    let mut matched: Vec<LayerId> = Vec::new();
+    for spec in list {
+        if spec == "*" || spec == "*.Cu" {
+            return Some(LayerSet::All);
+        }
+        if let Some(layer) = layers.iter().find(|l| l.name == *spec) {
+            if !matched.contains(&layer.id) {
+                matched.push(layer.id);
+            }
+        } else {
+            warnings.push(format!(
+                "rule override '{rule_name}' references unknown copper layer '{spec}'"
+            ));
+        }
+    }
+    if matched.is_empty() {
+        None
+    } else {
+        Some(layer_list_to_set(matched, layers.len()))
+    }
+}
+
+fn finalize_diff_pair_clearances(nets: &[Net], rules: &DesignRules, diff_pairs: &mut [DiffPair]) {
+    let floor = rules.effective_min_clearance();
+    let net_clr = |id: NetId| -> Nm {
+        nets.iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.clearance)
+            .unwrap_or(rules.clearance)
+    };
+    for dp in diff_pairs.iter_mut() {
+        let standard = floor.max(net_clr(dp.pos)).max(net_clr(dp.neg));
+        if dp.coupled_gap < standard {
+            dp.intra_pair_clearance = Some(dp.coupled_gap.max(floor));
+        } else {
+            dp.intra_pair_clearance = None;
+        }
+    }
 }
 
 /// Clamp positive per-net via targets against board via **DRC Floors** (`min_via_diameter`,
@@ -610,12 +1142,86 @@ struct ParsedNetClass {
     clearance: Option<Nm>,
     via_diameter: Option<Nm>,
     via_drill: Option<Nm>,
+    diff_pair_width: Option<Nm>,
+    diff_pair_gap: Option<Nm>,
+    diff_pair_via_gap: Option<Nm>,
 }
 
-fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Net]) -> bool {
+fn parse_pro_severity(s: Option<&str>) -> RuleSeverity {
+    match s {
+        Some("warning") => RuleSeverity::Warning,
+        Some("ignore" | "exclusion") => RuleSeverity::Ignore,
+        _ => RuleSeverity::Error,
+    }
+}
+
+fn apply_meander_profile(raw: &KicadProMeanderProfile, dst: &mut MeanderProfile) {
+    if let Some(v) = raw.min_amplitude.filter(|v| v.is_finite() && *v > 0.0) {
+        dst.min_amplitude = Nm::from_mm(v);
+    }
+    if let Some(v) = raw.max_amplitude.filter(|v| v.is_finite() && *v > 0.0) {
+        dst.max_amplitude = Nm::from_mm(v);
+    }
+    if let Some(v) = raw.spacing.filter(|v| v.is_finite() && *v > 0.0) {
+        dst.spacing = Nm::from_mm(v);
+    }
+    if let Some(cs) = raw.corner_style {
+        dst.corner_style = if cs == 0 {
+            MeanderCornerStyle::Chamfer
+        } else {
+            MeanderCornerStyle::Round
+        };
+    }
+    if let Some(pct) = raw.corner_radius_percentage {
+        dst.corner_radius_pct = pct.clamp(0, 100) as u8;
+    }
+    if let Some(ss) = raw.single_sided {
+        dst.single_sided = ss;
+    }
+}
+
+fn apply_kicad_pro_rules(
+    pro: &KicadPro,
+    rules: &mut DesignRules,
+    nets: &mut [Net],
+    dp_ctx: &mut ProDiffPairContext,
+) -> bool {
     let mut applied = false;
 
     // 1. `board.design_settings.rules` -> hard DRC Floors (+ edge_clearance + KiCad 6.0 via flag).
+    if let Some(ds) = pro.board.as_ref().and_then(|b| b.design_settings.as_ref()) {
+        if let Some(dr) = ds.rules.as_ref()
+            && let Some(uh) = dr.use_height_for_length_calcs
+        {
+            rules.use_height_for_length_calcs = uh;
+            applied = true;
+        }
+        if let Some(tps) = ds.tuning_pattern_settings.as_ref() {
+            if let Some(p) = tps.single_track_defaults.as_ref() {
+                apply_meander_profile(p, &mut rules.tuning_settings.single_track);
+                applied = true;
+            }
+            if let Some(p) = tps.diff_pair_defaults.as_ref() {
+                apply_meander_profile(p, &mut rules.tuning_settings.diff_pair);
+                applied = true;
+            }
+            if let Some(p) = tps.diff_pair_skew_defaults.as_ref() {
+                apply_meander_profile(p, &mut rules.tuning_settings.diff_pair_skew);
+                applied = true;
+            }
+        }
+        if let Some(rs) = ds.rule_severities.as_ref() {
+            dp_ctx.severities.diff_pair_gap_out_of_range =
+                parse_pro_severity(rs.diff_pair_gap_out_of_range.as_deref());
+            dp_ctx.severities.diff_pair_uncoupled_length_too_long =
+                parse_pro_severity(rs.diff_pair_uncoupled_length_too_long.as_deref());
+            dp_ctx.severities.length_out_of_range =
+                parse_pro_severity(rs.length_out_of_range.as_deref());
+            dp_ctx.severities.skew_out_of_range =
+                parse_pro_severity(rs.skew_out_of_range.as_deref());
+        }
+    }
+
     if let Some(dr) = pro
         .board
         .as_ref()
@@ -722,6 +1328,15 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
             let clr = cls.clearance.filter(|&v| v >= 0.0).map(Nm::from_mm);
             let vd = cls.via_diameter.map(Nm::from_mm).filter(|&v| v > Nm::ZERO);
             let vdr = cls.via_drill.map(Nm::from_mm).filter(|&v| v > Nm::ZERO);
+            let dpw = cls
+                .diff_pair_width
+                .map(Nm::from_mm)
+                .filter(|&v| v > Nm::ZERO);
+            let dpg = cls.diff_pair_gap.map(Nm::from_mm).filter(|&v| v > Nm::ZERO);
+            let dpvg = cls
+                .diff_pair_via_gap
+                .map(Nm::from_mm)
+                .filter(|&v| v > Nm::ZERO);
 
             if name == "Default" {
                 if let Some(w) = tw {
@@ -740,6 +1355,9 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
                     rules.via_drill = dr;
                     applied = true;
                 }
+                dp_ctx.default_dp.diff_pair_width = dpw;
+                dp_ctx.default_dp.diff_pair_gap = dpg;
+                dp_ctx.default_dp.diff_pair_via_gap = dpvg;
             } else {
                 named_classes.insert(
                     name.to_string(),
@@ -749,6 +1367,9 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
                         clearance: clr,
                         via_diameter: vd,
                         via_drill: vdr,
+                        diff_pair_width: dpw,
+                        diff_pair_gap: dpg,
+                        diff_pair_via_gap: dpvg,
                     },
                 );
                 if let Some(class_nets) = &cls.nets {
@@ -852,7 +1473,12 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
                 let mut eff_clr = None;
                 let mut eff_vd = None;
                 let mut eff_vdr = None;
-                for &(_, cls) in &matched {
+                let mut eff_dpw = None;
+                let mut eff_dpg = None;
+                let mut eff_dpvg = None;
+                let mut class_names: Vec<String> = Vec::with_capacity(matched.len());
+                for &(cname, cls) in &matched {
+                    class_names.push(cname.to_string());
                     if eff_tw.is_none() {
                         eff_tw = cls.track_width;
                     }
@@ -865,11 +1491,34 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
                     if eff_vdr.is_none() {
                         eff_vdr = cls.via_drill;
                     }
+                    if eff_dpw.is_none() {
+                        eff_dpw = cls.diff_pair_width;
+                    }
+                    if eff_dpg.is_none() {
+                        eff_dpg = cls.diff_pair_gap;
+                    }
+                    if eff_dpvg.is_none() {
+                        eff_dpvg = cls.diff_pair_via_gap;
+                    }
                 }
                 net.trace_width = eff_tw.map(|w| rules.min_trace_width.map_or(w, |f| w.max(f)));
                 net.clearance = eff_clr;
                 net.via_diameter = eff_vd;
                 net.via_drill = eff_vdr;
+                if eff_dpw.is_some() || eff_dpg.is_some() || eff_dpvg.is_some() {
+                    dp_ctx.per_net_dp.insert(
+                        net.id,
+                        NetDiffPairTargets {
+                            diff_pair_width: eff_dpw,
+                            diff_pair_gap: eff_dpg,
+                            diff_pair_via_gap: eff_dpvg,
+                        },
+                    );
+                }
+                dp_ctx
+                    .effective_class_name
+                    .insert(net.id, class_names.join(","));
+                dp_ctx.net_classes.insert(net.id, class_names);
                 applied = true;
             }
         }
@@ -878,9 +1527,9 @@ fn apply_kicad_pro_rules(pro: &KicadPro, rules: &mut DesignRules, nets: &mut [Ne
     applied
 }
 
-/// Match a KiCad `netclass_patterns` wildcard pattern (`*` = 0+ chars, `?` = 1 char)
+/// Match a KiCad `netclass_patterns` / `.kicad_dru` wildcard pattern (`*` = 0+ chars, `?` = 1 char)
 /// without heap allocation.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
     let mut p = pattern.chars();
     let mut t = text.chars();
     let mut star: Option<(std::str::Chars<'_>, std::str::Chars<'_>)> = None;
@@ -1039,10 +1688,11 @@ mod tests {
 
         // (setup (uvias_allowed yes)) alone (no vias) sets allow_microvias = true and KicadPcbSetup.
         let root_yes_only = parse_sexpr("(kicad_pcb (setup (uvias_allowed yes)))").unwrap();
-        let (rules_yes_only, src_yes_only) = resolve_design_rules(
+        let res_yes_only = resolve_design_rules(
             &RuleResolutionInput {
                 root: &root_yes_only,
                 kicad_pro_json: None,
+                kicad_dru_src: None,
                 overrides: &default_ov,
                 layers: &layers,
                 tracks: &[],
@@ -1052,18 +1702,19 @@ mod tests {
             &mut nets,
             &mut warnings,
         );
-        assert!(rules_yes_only.allow_microvias);
-        assert_eq!(src_yes_only, RuleSource::KicadPcbSetup);
+        assert!(res_yes_only.rules.allow_microvias);
+        assert_eq!(res_yes_only.source, RuleSource::KicadPcbSetup);
 
         // (setup (uvias_allowed yes) (uvia_min_size 0.2) (uvia_min_drill 0.1))
         let root_yes = parse_sexpr(
             "(kicad_pcb (setup (uvias_allowed yes) (uvia_min_size 0.2) (uvia_min_drill 0.1)))",
         )
         .unwrap();
-        let (rules_yes, src_yes) = resolve_design_rules(
+        let res_yes = resolve_design_rules(
             &RuleResolutionInput {
                 root: &root_yes,
                 kicad_pro_json: None,
+                kicad_dru_src: None,
                 overrides: &default_ov,
                 layers: &layers,
                 tracks: &[],
@@ -1073,21 +1724,22 @@ mod tests {
             &mut nets,
             &mut warnings,
         );
-        assert!(rules_yes.allow_microvias);
-        assert_eq!(rules_yes.min_microvia_diameter, Some(Nm::from_mm(0.2)));
-        assert_eq!(rules_yes.min_microvia_drill, Some(Nm::from_mm(0.1)));
+        assert!(res_yes.rules.allow_microvias);
+        assert_eq!(res_yes.rules.min_microvia_diameter, Some(Nm::from_mm(0.2)));
+        assert_eq!(res_yes.rules.min_microvia_drill, Some(Nm::from_mm(0.1)));
         // Equal to effective min -> NOT inferred!
-        assert_eq!(src_yes, RuleSource::KicadPcbSetup);
+        assert_eq!(res_yes.source, RuleSource::KicadPcbSetup);
 
         // (setup (uvias_allowed no) (uvia_min_size 0) (uvia_min_drill 0)) prevents auto-enable and ignores 0.
         let root_no = parse_sexpr(
             "(kicad_pcb (setup (uvias_allowed no) (uvia_min_size 0) (uvia_min_drill 0)))",
         )
         .unwrap();
-        let (rules_no, _) = resolve_design_rules(
+        let res_no = resolve_design_rules(
             &RuleResolutionInput {
                 root: &root_no,
                 kicad_pro_json: None,
+                kicad_dru_src: None,
                 overrides: &default_ov,
                 layers: &layers,
                 tracks: &[],
@@ -1097,19 +1749,20 @@ mod tests {
             &mut nets,
             &mut warnings,
         );
-        assert!(!rules_no.allow_microvias);
-        assert_eq!(rules_no.min_microvia_diameter, None);
-        assert_eq!(rules_no.min_microvia_drill, None);
+        assert!(!res_no.rules.allow_microvias);
+        assert_eq!(res_no.rules.min_microvia_diameter, None);
+        assert_eq!(res_no.rules.min_microvia_drill, None);
 
         // Non-positive setup values (-0.1) also ignored; explicit microvia drill >= diam is clamped.
         let root_neg = parse_sexpr(
             "(kicad_pcb (setup (uvias_allowed no) (uvia_min_size -0.1) (uvia_min_drill -0.1)))",
         )
         .unwrap();
-        let (rules_neg, _) = resolve_design_rules(
+        let res_neg = resolve_design_rules(
             &RuleResolutionInput {
                 root: &root_neg,
                 kicad_pro_json: None,
+                kicad_dru_src: None,
                 overrides: &default_ov,
                 layers: &layers,
                 tracks: &[],
@@ -1119,7 +1772,7 @@ mod tests {
             &mut nets,
             &mut warnings,
         );
-        assert!(!rules_neg.allow_microvias);
+        assert!(!res_neg.rules.allow_microvias);
 
         // Clamp when effective_min_microvia_drill >= effective_min_microvia_diameter.
         let ov_clamp = DesignRulesOverride {
@@ -1128,10 +1781,11 @@ mod tests {
             ..Default::default()
         };
         let empty_root = parse_sexpr("(kicad_pcb)").unwrap();
-        let (rules_clamped, _) = resolve_design_rules(
+        let res_clamped = resolve_design_rules(
             &RuleResolutionInput {
                 root: &empty_root,
                 kicad_pro_json: None,
+                kicad_dru_src: None,
                 overrides: &ov_clamp,
                 layers: &layers,
                 tracks: &[],
@@ -1141,7 +1795,7 @@ mod tests {
             &mut nets,
             &mut warnings,
         );
-        assert_eq!(rules_clamped.min_microvia_drill, Some(Nm::from_mm(0.1)));
+        assert_eq!(res_clamped.rules.min_microvia_drill, Some(Nm::from_mm(0.1)));
     }
 
     #[test]
@@ -1193,10 +1847,11 @@ mod tests {
 
         let default_ov = DesignRulesOverride::default();
         let vias_batch = [std_via, tiny_std_via, micro_via, tiny_micro_via];
-        let (rules, src) = resolve_design_rules(
+        let res = resolve_design_rules(
             &RuleResolutionInput {
                 root: &empty_root,
                 kicad_pro_json: None,
+                kicad_dru_src: None,
                 overrides: &default_ov,
                 layers: &layers,
                 tracks: &[],
@@ -1206,12 +1861,12 @@ mod tests {
             &mut nets,
             &mut warnings,
         );
-        assert_eq!(src, RuleSource::InferredFromCopper);
-        assert_eq!(rules.via_diameter, Nm::from_mm(0.5));
-        assert_eq!(rules.via_drill, Nm::from_mm(0.25));
-        assert!(rules.allow_microvias);
-        assert_eq!(rules.min_microvia_diameter, Some(Nm::from_mm(0.18)));
-        assert_eq!(rules.min_microvia_drill, Some(Nm::from_mm(0.08)));
+        assert_eq!(res.source, RuleSource::InferredFromCopper);
+        assert_eq!(res.rules.via_diameter, Nm::from_mm(0.5));
+        assert_eq!(res.rules.via_drill, Nm::from_mm(0.25));
+        assert!(res.rules.allow_microvias);
+        assert_eq!(res.rules.min_microvia_diameter, Some(Nm::from_mm(0.18)));
+        assert_eq!(res.rules.min_microvia_drill, Some(Nm::from_mm(0.08)));
 
         // Standard via smaller than default microvia floor must NOT affect microvia inference.
         let small_std = Via {
@@ -1236,10 +1891,11 @@ mod tests {
             ..small_std.clone()
         };
         let vias_batch2 = [small_std, big_micro];
-        let (rules2, _) = resolve_design_rules(
+        let res2 = resolve_design_rules(
             &RuleResolutionInput {
                 root: &empty_root,
                 kicad_pro_json: None,
+                kicad_dru_src: None,
                 overrides: &default_ov,
                 layers: &layers,
                 tracks: &[],
@@ -1249,8 +1905,8 @@ mod tests {
             &mut nets,
             &mut warnings,
         );
-        assert_eq!(rules2.min_microvia_diameter, None);
-        assert_eq!(rules2.min_microvia_drill, None);
+        assert_eq!(res2.rules.min_microvia_diameter, None);
+        assert_eq!(res2.rules.min_microvia_drill, None);
     }
 
     #[test]
@@ -1284,7 +1940,13 @@ mod tests {
         )
         .unwrap();
         let mut r = DesignRules::default();
-        assert!(!apply_kicad_pro_rules(&pro_zero, &mut r, &mut []));
+        let mut dp_ctx = ProDiffPairContext::default();
+        assert!(!apply_kicad_pro_rules(
+            &pro_zero,
+            &mut r,
+            &mut [],
+            &mut dp_ctx
+        ));
         assert_eq!(r.min_microvia_diameter, None);
         assert_eq!(r.min_microvia_drill, None);
 
@@ -1292,7 +1954,12 @@ mod tests {
             r#"{"board":{"design_settings":{"rules":{"min_microvia_drill":-0.1}}}}"#,
         )
         .unwrap();
-        assert!(!apply_kicad_pro_rules(&pro_neg, &mut r, &mut []));
+        assert!(!apply_kicad_pro_rules(
+            &pro_neg,
+            &mut r,
+            &mut [],
+            &mut dp_ctx
+        ));
         assert_eq!(r.min_microvia_drill, None);
     }
 }

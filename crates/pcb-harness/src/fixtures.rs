@@ -7,8 +7,9 @@ use std::time::Instant;
 use pcb_core::{Board, Nm, RouteOutput, RouteStats, Router, RoutingSolution};
 use pcb_drc::{DrcReport, RouteMetrics, check_drc};
 use pcb_io::{
-    DesignRulesOverride, KicadExportOptions, KicadLoadOptions, KicadMetadata, NetRuleOverride,
-    export_kicad_pcb_str, load_kicad_pcb_file,
+    DesignRulesOverride, DiffPairOverride, KicadExportOptions, KicadLoadOptions, KicadMetadata,
+    LengthRuleOverride, NetRuleOverride, SkewRuleOverride, export_kicad_pcb_str,
+    load_kicad_pcb_file,
 };
 use pcb_svg::render_svg;
 use serde::Deserialize;
@@ -973,6 +974,15 @@ pub fn try_write_kicad_export(
             .map_err(|e| format!("failed to write {}: {e}", pro_out.display()))?;
     }
 
+    let src_dru = fixture.path.with_extension("kicad_dru");
+    if src_dru.is_file() {
+        let dru_bytes =
+            fs::read(&src_dru).map_err(|e| format!("failed to read {}: {e}", src_dru.display()))?;
+        let dru_out = dir.join(format!("{}.kicad_dru", fixture.id));
+        crate::write_file_atomic(&dru_out, &dru_bytes)
+            .map_err(|e| format!("failed to write {}: {e}", dru_out.display()))?;
+    }
+
     Ok(pcb_out)
 }
 
@@ -1420,7 +1430,90 @@ struct RawManifestRules {
     #[serde(default)]
     min_resolved_spokes: Option<u8>,
     #[serde(default)]
+    use_height_for_length_calcs: Option<bool>,
+    #[serde(default)]
+    diff_pairs: Vec<RawManifestDiffPair>,
+    #[serde(default)]
+    ignore_diff_pairs: Vec<String>,
+    #[serde(default)]
+    length_rules: Vec<RawManifestLengthRule>,
+    #[serde(default)]
+    skew_rules: Vec<RawManifestSkewRule>,
+    #[serde(default)]
     nets: BTreeMap<String, RawManifestNetRule>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawManifestDiffPair {
+    name: String,
+    pos: String,
+    neg: String,
+    #[serde(default)]
+    trace_width_mm: Option<f64>,
+    #[serde(default)]
+    coupled_gap_mm: Option<f64>,
+    #[serde(default)]
+    via_gap_mm: Option<f64>,
+    #[serde(default)]
+    gap_min_mm: Option<f64>,
+    #[serde(default)]
+    gap_max_mm: Option<f64>,
+    #[serde(default)]
+    max_uncoupled_mm: Option<f64>,
+    #[serde(default)]
+    severity: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawManifestLengthRule {
+    name: String,
+    #[serde(default)]
+    nets: Vec<String>,
+    #[serde(default)]
+    layers: Option<Vec<String>>,
+    #[serde(default)]
+    min_mm: Option<f64>,
+    #[serde(default)]
+    opt_mm: Option<f64>,
+    #[serde(default)]
+    max_mm: Option<f64>,
+    #[serde(default)]
+    severity: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawManifestSkewRule {
+    name: String,
+    #[serde(default)]
+    diff_pair: Option<String>,
+    #[serde(default)]
+    nets: Vec<String>,
+    #[serde(default)]
+    layers: Option<Vec<String>>,
+    #[serde(default)]
+    min_mm: Option<f64>,
+    #[serde(default)]
+    opt_mm: Option<f64>,
+    #[serde(default)]
+    max_mm: Option<f64>,
+    #[serde(default)]
+    severity: Option<String>,
+}
+
+fn parse_manifest_rule_severity(
+    raw: Option<String>,
+) -> Result<Option<pcb_core::RuleSeverity>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "error" => Ok(Some(pcb_core::RuleSeverity::Error)),
+        "warning" => Ok(Some(pcb_core::RuleSeverity::Warning)),
+        "ignore" | "exclusion" => Ok(Some(pcb_core::RuleSeverity::Ignore)),
+        other => Err(format!(
+            "unrecognized rule severity '{other}' (expected error|warning|ignore)"
+        )),
+    }
 }
 
 /// Accepts both new `ViaInPadPolicy` strings (`"disallow"`, `"thermal_pads_only"`,
@@ -1603,6 +1696,60 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                 min_microvia_diameter: rules_val.min_microvia_diameter_mm.map(Nm::from_mm),
                 min_microvia_drill: rules_val.min_microvia_drill_mm.map(Nm::from_mm),
                 min_resolved_spokes: rules_val.min_resolved_spokes,
+                use_height_for_length_calcs: rules_val.use_height_for_length_calcs,
+                diff_pairs: rules_val
+                    .diff_pairs
+                    .into_iter()
+                    .map(|dp| {
+                        Ok(DiffPairOverride {
+                            name: dp.name,
+                            pos: dp.pos,
+                            neg: dp.neg,
+                            trace_width: dp.trace_width_mm.map(Nm::from_mm),
+                            coupled_gap: dp.coupled_gap_mm.map(Nm::from_mm),
+                            via_gap: dp.via_gap_mm.map(Nm::from_mm),
+                            gap_min: dp.gap_min_mm.map(Nm::from_mm),
+                            gap_max: dp.gap_max_mm.map(Nm::from_mm),
+                            max_uncoupled: dp.max_uncoupled_mm.map(Nm::from_mm),
+                            severity: parse_manifest_rule_severity(dp.severity)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+                    .map_err(|e| format!("invalid manifest rules for fixture '{key}': {e}"))?,
+                ignore_diff_pairs: rules_val.ignore_diff_pairs,
+                length_rules: rules_val
+                    .length_rules
+                    .into_iter()
+                    .map(|lr| {
+                        Ok(LengthRuleOverride {
+                            name: lr.name,
+                            nets: lr.nets,
+                            layers: lr.layers,
+                            min: lr.min_mm.map(Nm::from_mm),
+                            opt: lr.opt_mm.map(Nm::from_mm),
+                            max: lr.max_mm.map(Nm::from_mm),
+                            severity: parse_manifest_rule_severity(lr.severity)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+                    .map_err(|e| format!("invalid manifest rules for fixture '{key}': {e}"))?,
+                skew_rules: rules_val
+                    .skew_rules
+                    .into_iter()
+                    .map(|sr| {
+                        Ok(SkewRuleOverride {
+                            name: sr.name,
+                            diff_pair: sr.diff_pair,
+                            nets: sr.nets,
+                            layers: sr.layers,
+                            min: sr.min_mm.map(Nm::from_mm),
+                            opt: sr.opt_mm.map(Nm::from_mm),
+                            max: sr.max_mm.map(Nm::from_mm),
+                            severity: parse_manifest_rule_severity(sr.severity)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+                    .map_err(|e| format!("invalid manifest rules for fixture '{key}': {e}"))?,
                 nets: rules_val
                     .nets
                     .into_iter()
@@ -2222,6 +2369,91 @@ mod tests {
             outcome_ok.budget_violations.is_empty(),
             "expected zero budget violations when thresholds are met: {:?}",
             outcome_ok.budget_violations
+        );
+    }
+
+    #[test]
+    fn manifest_deserializes_diff_pair_overrides_and_export_copies_sibling_dru() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pcb_path = dir.path().join("dp_board.kicad_pcb");
+        let pro_path = dir.path().join("dp_board.kicad_pro");
+        let dru_path = dir.path().join("dp_board.kicad_dru");
+        let manifest_path = dir.path().join("manifest.json");
+
+        let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Test:FP" (at 5 5) (property "Reference" "U1")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "A_P"))
+            (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net "A_N"))
+            (pad "3" smd circle (at 4 0) (size 1 1) (layers "F.Cu") (net "USB1"))
+            (pad "4" smd circle (at 6 0) (size 1 1) (layers "F.Cu") (net "USB2"))
+          )
+        )"#;
+        fs::write(&pcb_path, pcb).unwrap();
+        fs::write(&pro_path, r#"{"board":{"design_settings":{"rules":{}}}}"#).unwrap();
+        fs::write(&dru_path, "(version 1)\n").unwrap();
+        fs::write(
+            &manifest_path,
+            r#"{
+              "fixtures": {
+                "dp_board": {
+                  "rules": {
+                    "use_height_for_length_calcs": false,
+                    "ignore_diff_pairs": ["A_"],
+                    "diff_pairs": [{
+                      "name": "USB_CONN",
+                      "pos": "USB1",
+                      "neg": "USB2",
+                      "trace_width_mm": 0.2,
+                      "coupled_gap_mm": 0.15,
+                      "gap_min_mm": 0.12,
+                      "gap_max_mm": 0.25,
+                      "max_uncoupled_mm": 2.0,
+                      "severity": "warning"
+                    }],
+                    "length_rules": [{
+                      "name": "USB_LEN",
+                      "nets": ["USB1", "USB2"],
+                      "min_mm": 10.0,
+                      "max_mm": 20.0
+                    }],
+                    "skew_rules": [{
+                      "name": "USB_SKEW",
+                      "diff_pair": "USB_CONN",
+                      "max_mm": 0.1
+                    }]
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let fixtures = load_kicad_fixtures(dir.path()).expect("load fixtures");
+        assert_eq!(fixtures.len(), 1);
+        let fx = &fixtures[0];
+        assert!(!fx.board.rules.use_height_for_length_calcs);
+        assert_eq!(fx.board.diff_pairs.len(), 1);
+        assert_eq!(fx.board.diff_pairs[0].name, "USB_CONN");
+        assert_eq!(fx.board.length_rules.len(), 1);
+        assert_eq!(fx.board.skew_rules.len(), 1);
+
+        let export_dir = tempfile::TempDir::new().unwrap();
+        let out_pcb = try_write_kicad_export(
+            fx,
+            "test-router",
+            &RoutingSolution::default(),
+            export_dir.path(),
+            &KicadExportOptions::default(),
+        )
+        .expect("export with sibling pro and dru");
+        assert!(out_pcb.is_file());
+        assert!(out_pcb.with_extension("kicad_pro").is_file());
+        assert!(out_pcb.with_extension("kicad_dru").is_file());
+        assert_eq!(
+            fs::read_to_string(out_pcb.with_extension("kicad_dru")).unwrap(),
+            "(version 1)\n"
         );
     }
 }

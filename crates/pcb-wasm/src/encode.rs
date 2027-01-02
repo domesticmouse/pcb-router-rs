@@ -1126,6 +1126,7 @@ mod tests {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1148,6 +1149,7 @@ mod tests {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1170,6 +1172,7 @@ mod tests {
             drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1193,6 +1196,7 @@ mod tests {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1292,6 +1296,7 @@ mod tests {
             drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1313,6 +1318,7 @@ mod tests {
             drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.6))),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1334,6 +1340,7 @@ mod tests {
             drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(1.0))),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1355,6 +1362,7 @@ mod tests {
             drill: Some(pcb_core::DrillShape::Circle(Nm::ZERO)),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1375,6 +1383,7 @@ mod tests {
             drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.5))),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1432,6 +1441,7 @@ mod tests {
             drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.4))),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -1452,6 +1462,7 @@ mod tests {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });

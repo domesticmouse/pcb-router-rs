@@ -169,6 +169,7 @@ fn push_circle_pad(
         drill: drill.map(Nm).map(pcb_core::DrillShape::Circle),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1309,6 +1310,7 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             net: Some(gnd),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1329,6 +1331,7 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             net: Some(gnd),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1350,6 +1353,7 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             net: Some(hv),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1370,6 +1374,7 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             net: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1390,6 +1395,7 @@ fn legal_via_region_for_area_matches_unculled_legal_via_region_inside_area() {
             net: Some(sig),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1537,6 +1543,7 @@ fn make_through_via_returns_none_on_single_layer_board() {
         id: LayerId(0),
         name: "F.Cu".into(),
         role: LayerRole::Signal,
+        thickness: None,
     }];
     assert!(make_through_via(&board, NetId(0), Point::mm(5.0, 5.0)).is_none());
 

@@ -224,6 +224,7 @@ fn unflashed_tht_antipad_and_same_net_via_solid_connection() {
         drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -246,6 +247,7 @@ fn unflashed_tht_antipad_and_same_net_via_solid_connection() {
         drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });

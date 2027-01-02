@@ -2306,6 +2306,7 @@ fn narrowphase_npth_oval_slot_board_margin_boundaries_and_counters() {
         }),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -2801,6 +2802,7 @@ fn narrowphase_hole_clearance_and_h2h_across_pads_locked_prims_and_zones() {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -3195,6 +3197,7 @@ fn narrowphase_hole_clearance_and_h2h_across_pads_locked_prims_and_zones() {
             drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });

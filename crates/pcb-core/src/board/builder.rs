@@ -1,9 +1,9 @@
 use super::{
-    Board, CopperGraphic, DesignRules, DrillShape, Keepout, KeepoutRestrictions, Layer, LayerSet,
-    Net, Pad, PadMaskSides, PadProperty, PadShape, ZoneOutline,
+    Board, CopperGraphic, DesignRules, DiffPair, DrillShape, Keepout, KeepoutRestrictions, Layer,
+    LayerSet, LengthRule, Net, Pad, PadMaskSides, PadProperty, PadShape, SkewRule, ZoneOutline,
 };
 use crate::geom::{Point, Polygon, Rect};
-use crate::ids::{LayerId, NetId, PadId};
+use crate::ids::{DiffPairId, LayerId, NetId, PadId};
 use crate::units::Nm;
 
 /// Fluent builder for constructing synthetic or programmatic `Board` fixtures.
@@ -41,11 +41,16 @@ pub struct BoardBuilder {
     outline_polygon: Option<Polygon>,
     cutouts: Vec<Polygon>,
     layers: Vec<Layer>,
+    stackup_dielectrics: Vec<Nm>,
+    board_thickness: Option<Nm>,
     nets: Vec<Net>,
     pads: Vec<Pad>,
     keepouts: Vec<Keepout>,
     copper_graphics: Vec<CopperGraphic>,
     zones: Vec<ZoneOutline>,
+    diff_pairs: Vec<DiffPair>,
+    length_rules: Vec<LengthRule>,
+    skew_rules: Vec<SkewRule>,
     rules: DesignRules,
 }
 
@@ -61,11 +66,16 @@ impl BoardBuilder {
                 Layer::new(LayerId::TOP, "F.Cu"),
                 Layer::new(LayerId::BOTTOM, "B.Cu"),
             ],
+            stackup_dielectrics: Vec::new(),
+            board_thickness: None,
             nets: Vec::new(),
             pads: Vec::new(),
             keepouts: Vec::new(),
             copper_graphics: Vec::new(),
             zones: Vec::new(),
+            diff_pairs: Vec::new(),
+            length_rules: Vec::new(),
+            skew_rules: Vec::new(),
             rules: DesignRules::default(),
         }
     }
@@ -102,6 +112,18 @@ impl BoardBuilder {
     /// Replace the copper layer stackup with explicit `Layer` definitions.
     pub fn custom_layers(mut self, layers: Vec<Layer>) -> Self {
         self.layers = layers;
+        self
+    }
+
+    /// Set inter-layer dielectric thicknesses between adjacent copper layers.
+    pub fn stackup_dielectrics(mut self, dielectrics: Vec<Nm>) -> Self {
+        self.stackup_dielectrics = dielectrics;
+        self
+    }
+
+    /// Set nominal overall board thickness.
+    pub fn board_thickness(mut self, thickness: Nm) -> Self {
+        self.board_thickness = Some(thickness);
         self
     }
 
@@ -191,6 +213,7 @@ impl BoardBuilder {
             drill,
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -348,6 +371,24 @@ impl BoardBuilder {
         self.zones.push(zone);
     }
 
+    /// Add a **Differential Pair** definition, returning its assigned [`DiffPairId`].
+    pub fn add_diff_pair(&mut self, mut pair: DiffPair) -> DiffPairId {
+        let id = DiffPairId(self.diff_pairs.len() as u32 + 1);
+        pair.id = id;
+        self.diff_pairs.push(pair);
+        id
+    }
+
+    /// Add a **Effective Net Length** rule.
+    pub fn add_length_rule(&mut self, rule: LengthRule) {
+        self.length_rules.push(rule);
+    }
+
+    /// Add an **Intra-Pair Skew** or **Group Skew** rule.
+    pub fn add_skew_rule(&mut self, rule: SkewRule) {
+        self.skew_rules.push(rule);
+    }
+
     /// Consume this builder and produce the finished [`Board`].
     pub fn build(self) -> Board {
         Board {
@@ -356,12 +397,17 @@ impl BoardBuilder {
             outline_polygon: self.outline_polygon,
             cutouts: self.cutouts,
             layers: self.layers,
+            stackup_dielectrics: self.stackup_dielectrics,
+            board_thickness: self.board_thickness,
             nets: self.nets,
             pads: self.pads,
             keepouts: self.keepouts,
             copper_graphics: self.copper_graphics,
             zones: self.zones,
             teardrop_pads: Vec::new(),
+            diff_pairs: self.diff_pairs,
+            length_rules: self.length_rules,
+            skew_rules: self.skew_rules,
             rules: self.rules,
         }
     }

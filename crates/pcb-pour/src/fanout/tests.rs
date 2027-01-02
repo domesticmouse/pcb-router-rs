@@ -474,6 +474,7 @@ fn layer_allows_tracks_and_effective_pad_connection_cover_all_variants() {
         net: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -588,6 +589,7 @@ fn is_via_legal_local_exact_boundaries() {
         net: Some(net_a),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -628,6 +630,7 @@ fn is_via_legal_local_exact_boundaries() {
         net: Some(net_a),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -692,6 +695,7 @@ fn is_via_legal_local_exact_boundaries() {
         net: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -918,6 +922,7 @@ fn is_track_legal_local_exact_boundaries() {
         net: Some(net_b),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -968,6 +973,7 @@ fn is_track_legal_local_exact_boundaries() {
         net: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };

@@ -2614,6 +2614,7 @@ fn exposed_thermal_pad_flags_boundaries_and_shapes() {
         drill: None,
         zone_connect: None,
         clearance: None,
+        die_length: Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -2924,6 +2925,7 @@ fn drill_shape_via_protection_pad_transforms_and_zone_spokes() {
         drill: Some(DrillShape::Circle(Nm::from_mm(1.0))),
         zone_connect: None,
         clearance: None,
+        die_length: Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -3025,4 +3027,369 @@ fn drill_shape_via_protection_pad_transforms_and_zone_spokes() {
     assert_eq!(zone.effective_min_resolved_spokes(&rules), 2);
     zone.min_resolved_spokes = Some(3);
     assert_eq!(zone.effective_min_resolved_spokes(&rules), 3);
+}
+
+#[test]
+fn via_transition_height_covers_2l_4l_fallback_and_disabled() {
+    // 2L explicit stackup: F.Cu 0.035 + core 1.51 + B.Cu 0.035 = 1.58 mm.
+    let b2 = Board::builder("2l", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .custom_layers(vec![
+            Layer::new(LayerId(0), "F.Cu").with_thickness(Nm::from_um(35)),
+            Layer::new(LayerId(1), "B.Cu").with_thickness(Nm::from_um(35)),
+        ])
+        .stackup_dielectrics(vec![Nm::from_um(1510)])
+        .build();
+    assert_eq!(
+        b2.via_transition_height(LayerId(0), LayerId(1)),
+        Nm::from_um(1580)
+    );
+    assert_eq!(
+        b2.via_transition_height(LayerId(1), LayerId(0)),
+        Nm::from_um(1580)
+    );
+    assert_eq!(b2.via_transition_height(LayerId(0), LayerId(0)), Nm::ZERO);
+
+    // 4L explicit stackup: F.Cu 0.035, 0.20, In1.Cu 0.035, 1.00, In2.Cu 0.035, 0.20, B.Cu 0.035.
+    let b4 = Board::builder("4l", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .custom_layers(vec![
+            Layer::new(LayerId(0), "F.Cu").with_thickness(Nm::from_um(35)),
+            Layer::new(LayerId(1), "In1.Cu").with_thickness(Nm::from_um(35)),
+            Layer::new(LayerId(2), "In2.Cu").with_thickness(Nm::from_um(35)),
+            Layer::new(LayerId(3), "B.Cu").with_thickness(Nm::from_um(35)),
+        ])
+        .stackup_dielectrics(vec![Nm::from_um(200), Nm::from_um(1000), Nm::from_um(200)])
+        .build();
+    // F.Cu -> In1.Cu: 0.035 + 0.200 + 0.0175 = 0.2525 mm
+    assert_eq!(
+        b4.via_transition_height(LayerId(0), LayerId(1)),
+        Nm(252_500)
+    );
+    // In1.Cu -> In2.Cu: 0.0175 + 1.000 + 0.0175 = 1.0350 mm
+    assert_eq!(
+        b4.via_transition_height(LayerId(1), LayerId(2)),
+        Nm(1_035_000)
+    );
+    // F.Cu -> B.Cu: 0.035 + 0.200 + 0.035 + 1.000 + 0.035 + 0.200 + 0.035 = 1.5400 mm
+    assert_eq!(
+        b4.via_transition_height(LayerId(0), LayerId(3)),
+        Nm(1_540_000)
+    );
+
+    // Fallback when stackup_dielectrics is empty: uses board_thickness (default 1.6 mm).
+    let b_def = Board::builder("fb_def", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).build();
+    assert_eq!(
+        b_def.via_transition_height(LayerId(0), LayerId(1)),
+        Nm::from_mm(1.6)
+    );
+
+    let b_fb4 = Board::builder("fb_4l", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .layers(4)
+        .board_thickness(Nm::from_mm(1.2))
+        .build();
+    assert_eq!(
+        b_fb4.via_transition_height(LayerId(0), LayerId(1)),
+        Nm::from_mm(0.4)
+    );
+    assert_eq!(
+        b_fb4.via_transition_height(LayerId(0), LayerId(3)),
+        Nm::from_mm(1.2)
+    );
+
+    // Disabled via DesignRules::use_height_for_length_calcs = false => always 0.
+    let mut b_off = b4;
+    b_off.rules.use_height_for_length_calcs = false;
+    assert_eq!(
+        b_off.via_transition_height(LayerId(0), LayerId(3)),
+        Nm::ZERO
+    );
+}
+
+#[test]
+fn downward_only_intra_pair_clearance_and_pad_precedence() {
+    let mut b = Board::builder("dp_clr", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).rules(DesignRules {
+        clearance: Nm::from_um(200),
+        min_clearance: Some(Nm::from_um(100)),
+        ..DesignRules::default()
+    });
+    let dp_p = b.add_net("USB_P");
+    let dp_n = b.add_net("USB_N");
+    let other = b.add_net("SIG");
+    let pad_id = b.add_smd_circle_pad(
+        "U1.1",
+        Point::mm(5.0, 5.0),
+        Nm::from_mm(0.8),
+        LayerId::TOP,
+        Some(dp_p),
+    );
+    b.add_diff_pair(DiffPair {
+        id: DiffPairId(1),
+        name: "USB".into(),
+        pos: dp_p,
+        neg: dp_n,
+        trace_width: Nm::from_um(200),
+        coupled_gap: Nm::from_um(150),
+        via_gap: Nm::from_um(250),
+        intra_pair_clearance: Some(Nm::from_um(150)),
+        gap_rules: vec![
+            DiffPairGapRule {
+                name: "tight_top".into(),
+                layers: LayerSet::Single(LayerId::TOP),
+                min: Some(Nm::from_um(120)),
+                opt: None,
+                max: Some(Nm::from_um(200)),
+                severity: RuleSeverity::Error,
+            },
+            DiffPairGapRule {
+                name: "ignored_bottom".into(),
+                layers: LayerSet::Single(LayerId::BOTTOM),
+                min: Some(Nm::from_um(110)),
+                opt: None,
+                max: None,
+                severity: RuleSeverity::Ignore,
+            },
+        ],
+        uncoupled_rules: Vec::new(),
+    });
+    let mut board = b.build();
+
+    // Layer-agnostic: intra_pair_clearance reduces 200um -> 150um for mates only.
+    assert_eq!(
+        board.effective_clearance(Some(dp_p), Some(dp_n)),
+        Nm::from_um(150)
+    );
+    assert_eq!(
+        board.effective_clearance(Some(dp_n), Some(dp_p)),
+        Nm::from_um(150)
+    );
+    assert_eq!(
+        board.effective_clearance(Some(dp_p), Some(other)),
+        Nm::from_um(200)
+    );
+
+    // Layer-aware: TOP applies gap_rule min 120um; BOTTOM ignores RuleSeverity::Ignore and stays 150um.
+    assert_eq!(
+        board.effective_clearance_on_layer(Some(dp_p), Some(dp_n), LayerId::TOP),
+        Nm::from_um(120)
+    );
+    assert_eq!(
+        board.effective_clearance_on_layer(Some(dp_p), Some(dp_n), LayerId::BOTTOM),
+        Nm::from_um(150)
+    );
+
+    // NetClearanceIndex agrees identically.
+    let idx = crate::legality::NetClearanceIndex::new(&board);
+    assert_eq!(
+        idx.effective_clearance(Some(dp_p), Some(dp_n)),
+        Nm::from_um(150)
+    );
+    assert_eq!(
+        idx.effective_clearance_on_layer(Some(dp_p), Some(dp_n), LayerId::TOP),
+        Nm::from_um(120)
+    );
+    assert_eq!(
+        idx.effective_clearance_on_layer(Some(dp_p), Some(dp_n), LayerId::BOTTOM),
+        Nm::from_um(150)
+    );
+    assert_eq!(
+        idx.effective_clearance_on_layer(Some(dp_p), Some(other), LayerId::TOP),
+        Nm::from_um(200)
+    );
+
+    // Downward-only: larger intra_pair_clearance (300um > 200um) must NOT raise clearance.
+    board.diff_pairs[0].intra_pair_clearance = Some(Nm::from_um(300));
+    board.diff_pairs[0].gap_rules.clear();
+    assert_eq!(
+        board.effective_clearance(Some(dp_p), Some(dp_n)),
+        Nm::from_um(200)
+    );
+
+    // Floor clamp: intra_pair_clearance below min_clearance (50um < 100um) clamps to 100um.
+    board.diff_pairs[0].intra_pair_clearance = Some(Nm::from_um(50));
+    assert_eq!(
+        board.effective_clearance(Some(dp_p), Some(dp_n)),
+        Nm::from_um(100)
+    );
+
+    // ADR-0019 local Pad::clearance precedence preserved over intra-pair reduction.
+    let pad = board.pads.iter_mut().find(|p| p.id == pad_id).unwrap();
+    pad.clearance = Some(Nm::from_um(180));
+    let pad_ref = board.pads.iter().find(|p| p.id == pad_id).unwrap();
+    assert_eq!(
+        board.effective_pad_clearance(pad_ref, Some(dp_n)),
+        Nm::from_um(180)
+    );
+}
+
+#[test]
+fn validate_diff_pair_length_skew_and_stackup_invariants() {
+    let base = || {
+        let mut b = Board::builder("val", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n1 = b.add_net("DP_P");
+        let n2 = b.add_net("DP_N");
+        let n3 = b.add_net("SIG");
+        b.add_diff_pair(DiffPair {
+            id: DiffPairId(1),
+            name: "DP".into(),
+            pos: n1,
+            neg: n2,
+            trace_width: Nm::from_um(200),
+            coupled_gap: Nm::from_um(150),
+            via_gap: Nm::from_um(250),
+            intra_pair_clearance: None,
+            gap_rules: vec![DiffPairGapRule {
+                name: "gap".into(),
+                layers: LayerSet::All,
+                min: Some(Nm::from_um(120)),
+                opt: Some(Nm::from_um(150)),
+                max: Some(Nm::from_um(200)),
+                severity: RuleSeverity::Error,
+            }],
+            uncoupled_rules: vec![DiffPairUncoupledRule {
+                name: "unc".into(),
+                layers: LayerSet::All,
+                max: Nm::from_mm(2.0),
+                severity: RuleSeverity::Error,
+            }],
+        });
+        b.add_length_rule(LengthRule {
+            name: "len".into(),
+            nets: vec![n1, n2],
+            layers: LayerSet::All,
+            min: Some(Nm::from_mm(10.0)),
+            opt: Some(Nm::from_mm(12.0)),
+            max: Some(Nm::from_mm(15.0)),
+            severity: RuleSeverity::Error,
+        });
+        b.add_skew_rule(SkewRule {
+            name: "intra".into(),
+            scope: SkewScope::IntraPair(DiffPairId(1)),
+            layers: LayerSet::All,
+            min: None,
+            opt: None,
+            max: Some(Nm::from_um(100)),
+            severity: RuleSeverity::Error,
+        });
+        b.add_skew_rule(SkewRule {
+            name: "grp".into(),
+            scope: SkewScope::Group(vec![n1, n3]),
+            layers: LayerSet::All,
+            min: None,
+            opt: None,
+            max: Some(Nm::from_um(500)),
+            severity: RuleSeverity::Warning,
+        });
+        b.build()
+    };
+
+    assert!(base().validate().is_ok());
+
+    // Duplicate DiffPairId
+    let mut b = base();
+    b.diff_pairs.push(DiffPair {
+        id: DiffPairId(1),
+        name: "DUP".into(),
+        pos: NetId(3),
+        neg: NetId(1),
+        trace_width: Nm::from_um(200),
+        coupled_gap: Nm::from_um(150),
+        via_gap: Nm::from_um(250),
+        intra_pair_clearance: None,
+        gap_rules: Vec::new(),
+        uncoupled_rules: Vec::new(),
+    });
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::DuplicateDiffPairId { id: DiffPairId(1) })
+    ));
+
+    // pos == neg
+    let mut b = base();
+    b.diff_pairs[0].neg = b.diff_pairs[0].pos;
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::DiffPairSameNet { .. })
+    ));
+
+    // Unknown net in DiffPair
+    let mut b = base();
+    b.diff_pairs[0].neg = NetId(99);
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::UnknownDiffPairNet { net: NetId(99), .. })
+    ));
+
+    // Net in multiple DiffPairs
+    let mut b = base();
+    b.diff_pairs.push(DiffPair {
+        id: DiffPairId(2),
+        name: "OVERLAP".into(),
+        pos: NetId(1),
+        neg: NetId(3),
+        trace_width: Nm::from_um(200),
+        coupled_gap: Nm::from_um(150),
+        via_gap: Nm::from_um(250),
+        intra_pair_clearance: None,
+        gap_rules: Vec::new(),
+        uncoupled_rules: Vec::new(),
+    });
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::NetInMultipleDiffPairs { net: NetId(1), .. })
+    ));
+
+    // Non-positive target
+    let mut b = base();
+    b.diff_pairs[0].coupled_gap = Nm::ZERO;
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidDiffPairRule { .. })
+    ));
+
+    // min > opt on gap rule
+    let mut b = base();
+    b.diff_pairs[0].gap_rules[0].min = Some(Nm::from_um(180));
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidDiffPairRule { .. })
+    ));
+
+    // LengthRule min > max
+    let mut b = base();
+    b.length_rules[0].min = Some(Nm::from_mm(20.0));
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidLengthRuleBounds { .. })
+    ));
+
+    // SkewScope::Group with < 2 nets or duplicate nets
+    let mut b = base();
+    b.skew_rules[1].scope = SkewScope::Group(vec![NetId(1)]);
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidSkewRuleGroup { .. })
+    ));
+    b.skew_rules[1].scope = SkewScope::Group(vec![NetId(1), NetId(1)]);
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidSkewRuleGroup { .. })
+    ));
+
+    // Unknown DiffPairId in SkewScope::IntraPair
+    let mut b = base();
+    b.skew_rules[0].scope = SkewScope::IntraPair(DiffPairId(99));
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::UnknownSkewRuleDiffPair { .. })
+    ));
+
+    // stackup_dielectrics length mismatch
+    let mut b = base();
+    b.stackup_dielectrics = vec![Nm::from_mm(0.5), Nm::from_mm(0.5)];
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidStackupDielectricsLength {
+            found: 2,
+            expected: 1
+        })
+    ));
 }

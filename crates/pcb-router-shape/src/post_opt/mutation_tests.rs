@@ -3476,6 +3476,7 @@ fn compute_net_anchors_includes_both_copper_center_and_position_for_offset_pad()
         drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });

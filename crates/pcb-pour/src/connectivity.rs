@@ -362,6 +362,7 @@ mod tests {
             net: Some(net),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         }

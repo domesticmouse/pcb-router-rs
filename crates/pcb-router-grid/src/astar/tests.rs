@@ -563,6 +563,7 @@ fn layer_bbox_octile_heuristic_prim_mst_and_conflict_helpers() {
         drill: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };

@@ -795,6 +795,7 @@ fn via_fence_local_slide_recovers_blocked_station_within_quarter_spacing() {
         net: Some(sig),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1226,6 +1227,7 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1309,6 +1311,7 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1377,6 +1380,7 @@ fn is_emi_via_legal_and_dedup_exact_boundaries() {
         net: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -2165,6 +2169,7 @@ fn fence_and_grid_edge_cases_slide_direction_dedup_and_global_budget() {
         net: Some(sig),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -2398,6 +2403,7 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
         net: Some(gnd),
         zone_connect: Some(pcb_core::PadConnection::None),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -2420,6 +2426,7 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
         net: Some(gnd),
         zone_connect: Some(pcb_core::PadConnection::Solid),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -2442,6 +2449,7 @@ fn dedup_honors_pad_connection_none_via_spans_unflashed_tht_and_clipped_spokes()
         net: Some(gnd),
         zone_connect: Some(pcb_core::PadConnection::Thermal),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });

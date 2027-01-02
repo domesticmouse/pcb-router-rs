@@ -3111,6 +3111,7 @@ fn push_static_blocker_walkaround_drill_exceeds_copper_and_locked_via_hole_clr()
             drill: Some(DrillShape::Circle(Nm::from_um(drill_um))),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         };

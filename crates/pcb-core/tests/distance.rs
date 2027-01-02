@@ -22,6 +22,7 @@ fn make_pad(position: Point, shape: PadShape, rotation_mdeg: i32) -> Pad {
         drill: None,
         zone_connect: None,
         clearance: None,
+        die_length: Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     }
@@ -1309,6 +1310,7 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
             net: None,
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1330,6 +1332,7 @@ fn indexed_polygon_distance_and_board_margin_match_unindexed_bit_for_bit() {
             net: None,
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -2846,6 +2849,7 @@ fn polygonal_pad_distance_containment_and_rotation() {
         drill: None,
         zone_connect: None,
         clearance: None,
+        die_length: Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -3192,6 +3196,7 @@ fn npth_oval_slot_board_margin_edge_and_tie_cases() {
         }),
         zone_connect: None,
         clearance: None,
+        die_length: Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };

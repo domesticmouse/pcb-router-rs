@@ -2,9 +2,11 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
 
-use super::{Board, CopperGraphicShape, DrillShape, LayerSet, Pad, PadShape};
+use super::{
+    Board, CopperGraphicShape, DiffPairGapRule, DrillShape, LayerSet, Pad, PadShape, SkewScope,
+};
 use crate::geom::{Point, Polygon};
-use crate::ids::{LayerId, NetId, PadId};
+use crate::ids::{DiffPairId, LayerId, NetId, PadId};
 use crate::units::Nm;
 
 /// Validation failure for a `Board` definition.
@@ -217,6 +219,141 @@ pub enum BoardValidationError {
         /// Invalid value observed.
         value: Nm,
     },
+
+    /// Layer copper thickness is non-positive.
+    InvalidLayerThickness {
+        /// Offending layer identifier.
+        layer: LayerId,
+        /// Invalid thickness value.
+        thickness: Nm,
+    },
+    /// `Board::stackup_dielectrics` length does not match `0` or `layers.len().saturating_sub(1)`.
+    InvalidStackupDielectricsLength {
+        /// Observed dielectric entry count.
+        found: usize,
+        /// Expected non-empty dielectric entry count (`layers.len().saturating_sub(1)`).
+        expected: usize,
+    },
+    /// `Board::stackup_dielectrics` contains a negative thickness.
+    InvalidStackupDielectric {
+        /// Zero-based index in `Board::stackup_dielectrics`.
+        index: usize,
+        /// Invalid negative thickness.
+        thickness: Nm,
+    },
+    /// `Board::board_thickness` is non-positive.
+    InvalidBoardThickness {
+        /// Invalid board thickness.
+        thickness: Nm,
+    },
+    /// Pad `die_length` is negative.
+    InvalidPadDieLength {
+        /// Name of the offending pad.
+        pad: String,
+        /// Invalid negative die length.
+        die_length: Nm,
+    },
+
+    /// Two entries in `Board::diff_pairs` share the same [`DiffPairId`].
+    DuplicateDiffPairId {
+        /// Duplicated differential pair identifier.
+        id: DiffPairId,
+    },
+    /// **Differential Pair** has identical positive and negative net IDs (`pos == neg`).
+    DiffPairSameNet {
+        /// Offending differential pair identifier.
+        id: DiffPairId,
+        /// Duplicated net identifier.
+        net: NetId,
+    },
+    /// **Differential Pair** references a [`NetId`] not present in `Board::nets`.
+    UnknownDiffPairNet {
+        /// Offending differential pair identifier.
+        id: DiffPairId,
+        /// Unknown net identifier.
+        net: NetId,
+    },
+    /// A [`NetId`] belongs to more than one **Differential Pair**.
+    NetInMultipleDiffPairs {
+        /// Offending net identifier.
+        net: NetId,
+        /// First differential pair claiming the net.
+        first: DiffPairId,
+        /// Second differential pair claiming the net.
+        second: DiffPairId,
+    },
+    /// **Differential Pair** has an invalid routing target or constraint bound.
+    InvalidDiffPairRule {
+        /// Offending differential pair identifier.
+        id: DiffPairId,
+        /// Human-readable reason for the failure.
+        reason: &'static str,
+    },
+    /// **Differential Pair** rule has an empty or unknown `LayerSet`.
+    InvalidDiffPairLayer {
+        /// Offending differential pair identifier.
+        id: DiffPairId,
+        /// Unknown layer identifier (`None` when `LayerSet::Some(vec![])`).
+        layer: Option<LayerId>,
+    },
+
+    /// `LengthRule` references an unknown [`NetId`].
+    UnknownLengthRuleNet {
+        /// Rule name.
+        rule: String,
+        /// Unknown net identifier.
+        net: NetId,
+    },
+    /// `LengthRule` has an empty or unknown `LayerSet`.
+    InvalidLengthRuleLayer {
+        /// Rule name.
+        rule: String,
+        /// Unknown layer identifier (`None` when `LayerSet::Some(vec![])`).
+        layer: Option<LayerId>,
+    },
+    /// `LengthRule` has negative or misordered `min`/`opt`/`max` bounds.
+    InvalidLengthRuleBounds {
+        /// Rule name.
+        rule: String,
+        /// Human-readable reason for the failure.
+        reason: &'static str,
+    },
+
+    /// `SkewRule` references an unknown [`DiffPairId`].
+    UnknownSkewRuleDiffPair {
+        /// Rule name.
+        rule: String,
+        /// Unknown differential pair identifier.
+        diff_pair: DiffPairId,
+    },
+    /// `SkewRule` (`SkewScope::Group`) references an unknown [`NetId`].
+    UnknownSkewRuleNet {
+        /// Rule name.
+        rule: String,
+        /// Unknown net identifier.
+        net: NetId,
+    },
+    /// `SkewRule` (`SkewScope::Group`) has fewer than 2 distinct nets or duplicate net IDs.
+    InvalidSkewRuleGroup {
+        /// Rule name.
+        rule: String,
+        /// Human-readable reason for the failure.
+        reason: &'static str,
+    },
+    /// `SkewRule` has an empty or unknown `LayerSet`.
+    InvalidSkewRuleLayer {
+        /// Rule name.
+        rule: String,
+        /// Unknown layer identifier (`None` when `LayerSet::Some(vec![])`).
+        layer: Option<LayerId>,
+    },
+    /// `SkewRule` has negative or misordered `min`/`opt`/`max` bounds.
+    InvalidSkewRuleBounds {
+        /// Rule name.
+        rule: String,
+        /// Human-readable reason for the failure.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for BoardValidationError {
@@ -343,6 +480,78 @@ impl fmt::Display for BoardValidationError {
                 f,
                 "zone outline #{index} rule '{field}' has invalid value {value}"
             ),
+            Self::InvalidLayerThickness { layer, thickness } => write!(
+                f,
+                "copper layer {layer} thickness must be positive (got {thickness})"
+            ),
+            Self::InvalidStackupDielectricsLength { found, expected } => write!(
+                f,
+                "stackup_dielectrics has {found} entries; expected 0 or {expected}"
+            ),
+            Self::InvalidStackupDielectric { index, thickness } => write!(
+                f,
+                "stackup_dielectrics[{index}] must be non-negative (got {thickness})"
+            ),
+            Self::InvalidBoardThickness { thickness } => {
+                write!(f, "board_thickness must be positive (got {thickness})")
+            }
+            Self::InvalidPadDieLength { pad, die_length } => write!(
+                f,
+                "pad '{pad}' die_length must be non-negative (got {die_length})"
+            ),
+            Self::DuplicateDiffPairId { id } => {
+                write!(f, "duplicate differential pair id {id}")
+            }
+            Self::DiffPairSameNet { id, net } => {
+                write!(
+                    f,
+                    "differential pair {id} has identical pos and neg net {net}"
+                )
+            }
+            Self::UnknownDiffPairNet { id, net } => {
+                write!(f, "differential pair {id} references unknown net {net}")
+            }
+            Self::NetInMultipleDiffPairs { net, first, second } => write!(
+                f,
+                "net {net} belongs to multiple differential pairs ({first} and {second})"
+            ),
+            Self::InvalidDiffPairRule { id, reason } => {
+                write!(f, "differential pair {id} has invalid rule: {reason}")
+            }
+            Self::InvalidDiffPairLayer { id, layer } => match layer {
+                Some(l) => write!(
+                    f,
+                    "differential pair {id} rule references unknown layer {l}"
+                ),
+                None => write!(f, "differential pair {id} rule has an empty layer set"),
+            },
+            Self::UnknownLengthRuleNet { rule, net } => {
+                write!(f, "length rule '{rule}' references unknown net {net}")
+            }
+            Self::InvalidLengthRuleLayer { rule, layer } => match layer {
+                Some(l) => write!(f, "length rule '{rule}' references unknown layer {l}"),
+                None => write!(f, "length rule '{rule}' has an empty layer set"),
+            },
+            Self::InvalidLengthRuleBounds { rule, reason } => {
+                write!(f, "length rule '{rule}' has invalid bounds: {reason}")
+            }
+            Self::UnknownSkewRuleDiffPair { rule, diff_pair } => write!(
+                f,
+                "skew rule '{rule}' references unknown differential pair {diff_pair}"
+            ),
+            Self::UnknownSkewRuleNet { rule, net } => {
+                write!(f, "skew rule '{rule}' references unknown net {net}")
+            }
+            Self::InvalidSkewRuleGroup { rule, reason } => {
+                write!(f, "skew rule '{rule}' has invalid group: {reason}")
+            }
+            Self::InvalidSkewRuleLayer { rule, layer } => match layer {
+                Some(l) => write!(f, "skew rule '{rule}' references unknown layer {l}"),
+                None => write!(f, "skew rule '{rule}' has an empty layer set"),
+            },
+            Self::InvalidSkewRuleBounds { rule, reason } => {
+                write!(f, "skew rule '{rule}' has invalid bounds: {reason}")
+            }
         }
     }
 }
@@ -397,6 +606,9 @@ impl Board {
         self.validate_keepouts(&layer_ids)?;
         self.validate_zones(&layer_ids, &net_ids)?;
         self.validate_copper_graphics(&layer_ids)?;
+        let diff_pair_ids = self.validate_diff_pairs(&layer_ids, &net_ids)?;
+        self.validate_length_rules(&layer_ids, &net_ids)?;
+        self.validate_skew_rules(&layer_ids, &net_ids, &diff_pair_ids)?;
         Ok(())
     }
 
@@ -433,8 +645,35 @@ impl Board {
                     }
                 }
             }
+            if let Some(t) = layer.thickness
+                && t <= Nm::ZERO
+            {
+                return Err(BoardValidationError::InvalidLayerThickness {
+                    layer: layer.id,
+                    thickness: t,
+                });
+            }
             layer_ids.insert(layer.id);
             prev_layer = Some(layer.id);
+        }
+        let expected_dielectrics = self.layers.len().saturating_sub(1);
+        if !self.stackup_dielectrics.is_empty()
+            && self.stackup_dielectrics.len() != expected_dielectrics
+        {
+            return Err(BoardValidationError::InvalidStackupDielectricsLength {
+                found: self.stackup_dielectrics.len(),
+                expected: expected_dielectrics,
+            });
+        }
+        for (index, &thickness) in self.stackup_dielectrics.iter().enumerate() {
+            if thickness < Nm::ZERO {
+                return Err(BoardValidationError::InvalidStackupDielectric { index, thickness });
+            }
+        }
+        if let Some(thickness) = self.board_thickness
+            && thickness <= Nm::ZERO
+        {
+            return Err(BoardValidationError::InvalidBoardThickness { thickness });
         }
         Ok(layer_ids)
     }
@@ -776,6 +1015,12 @@ impl Board {
                     clearance,
                 });
             }
+            if pad.die_length < Nm::ZERO {
+                return Err(BoardValidationError::InvalidPadDieLength {
+                    pad: pad.name.clone(),
+                    die_length: pad.die_length,
+                });
+            }
         }
         Ok(())
     }
@@ -901,6 +1146,232 @@ impl Board {
         }
         Ok(())
     }
+
+    fn validate_diff_pairs(
+        &self,
+        layer_ids: &HashSet<LayerId>,
+        net_ids: &HashSet<NetId>,
+    ) -> Result<HashSet<DiffPairId>, BoardValidationError> {
+        let mut dp_ids = HashSet::with_capacity(self.diff_pairs.len());
+        let mut net_owner: std::collections::HashMap<NetId, DiffPairId> =
+            std::collections::HashMap::with_capacity(self.diff_pairs.len() * 2);
+
+        for dp in &self.diff_pairs {
+            if !dp_ids.insert(dp.id) {
+                return Err(BoardValidationError::DuplicateDiffPairId { id: dp.id });
+            }
+            if dp.pos == dp.neg {
+                return Err(BoardValidationError::DiffPairSameNet {
+                    id: dp.id,
+                    net: dp.pos,
+                });
+            }
+            for net in [dp.pos, dp.neg] {
+                if !net_ids.contains(&net) {
+                    return Err(BoardValidationError::UnknownDiffPairNet { id: dp.id, net });
+                }
+                if let Some(&first) = net_owner.get(&net) {
+                    return Err(BoardValidationError::NetInMultipleDiffPairs {
+                        net,
+                        first,
+                        second: dp.id,
+                    });
+                }
+                net_owner.insert(net, dp.id);
+            }
+            if dp.trace_width <= Nm::ZERO {
+                return Err(BoardValidationError::InvalidDiffPairRule {
+                    id: dp.id,
+                    reason: "trace_width must be positive",
+                });
+            }
+            if dp.coupled_gap <= Nm::ZERO {
+                return Err(BoardValidationError::InvalidDiffPairRule {
+                    id: dp.id,
+                    reason: "coupled_gap must be positive",
+                });
+            }
+            if dp.via_gap <= Nm::ZERO {
+                return Err(BoardValidationError::InvalidDiffPairRule {
+                    id: dp.id,
+                    reason: "via_gap must be positive",
+                });
+            }
+            if let Some(intra) = dp.intra_pair_clearance
+                && intra < Nm::ZERO
+            {
+                return Err(BoardValidationError::InvalidDiffPairRule {
+                    id: dp.id,
+                    reason: "intra_pair_clearance must be non-negative",
+                });
+            }
+            for gap_rule in &dp.gap_rules {
+                validate_diff_pair_gap_rule(dp.id, gap_rule, layer_ids)?;
+            }
+            for unc_rule in &dp.uncoupled_rules {
+                if let Err(err) = validate_layer_set(&unc_rule.layers, layer_ids) {
+                    return Err(BoardValidationError::InvalidDiffPairLayer {
+                        id: dp.id,
+                        layer: match err {
+                            LayerSetError::Empty => None,
+                            LayerSetError::Unknown(l) => Some(l),
+                        },
+                    });
+                }
+                if unc_rule.max < Nm::ZERO {
+                    return Err(BoardValidationError::InvalidDiffPairRule {
+                        id: dp.id,
+                        reason: "diff_pair_uncoupled max must be non-negative",
+                    });
+                }
+            }
+        }
+        Ok(dp_ids)
+    }
+
+    fn validate_length_rules(
+        &self,
+        layer_ids: &HashSet<LayerId>,
+        net_ids: &HashSet<NetId>,
+    ) -> Result<(), BoardValidationError> {
+        for rule in &self.length_rules {
+            if let Err(err) = validate_layer_set(&rule.layers, layer_ids) {
+                return Err(BoardValidationError::InvalidLengthRuleLayer {
+                    rule: rule.name.clone(),
+                    layer: match err {
+                        LayerSetError::Empty => None,
+                        LayerSetError::Unknown(l) => Some(l),
+                    },
+                });
+            }
+            for &net in &rule.nets {
+                if !net_ids.contains(&net) {
+                    return Err(BoardValidationError::UnknownLengthRuleNet {
+                        rule: rule.name.clone(),
+                        net,
+                    });
+                }
+            }
+            if let Err(reason) = validate_min_opt_max(rule.min, rule.opt, rule.max) {
+                return Err(BoardValidationError::InvalidLengthRuleBounds {
+                    rule: rule.name.clone(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_skew_rules(
+        &self,
+        layer_ids: &HashSet<LayerId>,
+        net_ids: &HashSet<NetId>,
+        diff_pair_ids: &HashSet<DiffPairId>,
+    ) -> Result<(), BoardValidationError> {
+        for rule in &self.skew_rules {
+            if let Err(err) = validate_layer_set(&rule.layers, layer_ids) {
+                return Err(BoardValidationError::InvalidSkewRuleLayer {
+                    rule: rule.name.clone(),
+                    layer: match err {
+                        LayerSetError::Empty => None,
+                        LayerSetError::Unknown(l) => Some(l),
+                    },
+                });
+            }
+            match &rule.scope {
+                SkewScope::IntraPair(dp_id) => {
+                    if !diff_pair_ids.contains(dp_id) {
+                        return Err(BoardValidationError::UnknownSkewRuleDiffPair {
+                            rule: rule.name.clone(),
+                            diff_pair: *dp_id,
+                        });
+                    }
+                }
+                SkewScope::Group(nets) => {
+                    if nets.len() < 2 {
+                        return Err(BoardValidationError::InvalidSkewRuleGroup {
+                            rule: rule.name.clone(),
+                            reason: "group must contain at least 2 distinct nets",
+                        });
+                    }
+                    let mut seen = HashSet::with_capacity(nets.len());
+                    for &net in nets {
+                        if !net_ids.contains(&net) {
+                            return Err(BoardValidationError::UnknownSkewRuleNet {
+                                rule: rule.name.clone(),
+                                net,
+                            });
+                        }
+                        if !seen.insert(net) {
+                            return Err(BoardValidationError::InvalidSkewRuleGroup {
+                                rule: rule.name.clone(),
+                                reason: "group contains duplicate net ids",
+                            });
+                        }
+                    }
+                }
+            }
+            if let Err(reason) = validate_min_opt_max(rule.min, rule.opt, rule.max) {
+                return Err(BoardValidationError::InvalidSkewRuleBounds {
+                    rule: rule.name.clone(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_diff_pair_gap_rule(
+    id: DiffPairId,
+    rule: &DiffPairGapRule,
+    layer_ids: &HashSet<LayerId>,
+) -> Result<(), BoardValidationError> {
+    if let Err(err) = validate_layer_set(&rule.layers, layer_ids) {
+        return Err(BoardValidationError::InvalidDiffPairLayer {
+            id,
+            layer: match err {
+                LayerSetError::Empty => None,
+                LayerSetError::Unknown(l) => Some(l),
+            },
+        });
+    }
+    if let Err(reason) = validate_min_opt_max(rule.min, rule.opt, rule.max) {
+        return Err(BoardValidationError::InvalidDiffPairRule { id, reason });
+    }
+    Ok(())
+}
+
+fn validate_min_opt_max(
+    min: Option<Nm>,
+    opt: Option<Nm>,
+    max: Option<Nm>,
+) -> Result<(), &'static str> {
+    if min.is_some_and(|v| v < Nm::ZERO) {
+        return Err("min must be non-negative");
+    }
+    if opt.is_some_and(|v| v < Nm::ZERO) {
+        return Err("opt must be non-negative");
+    }
+    if max.is_some_and(|v| v < Nm::ZERO) {
+        return Err("max must be non-negative");
+    }
+    if let (Some(lo), Some(mid)) = (min, opt)
+        && lo > mid
+    {
+        return Err("min must be <= opt");
+    }
+    if let (Some(mid), Some(hi)) = (opt, max)
+        && mid > hi
+    {
+        return Err("opt must be <= max");
+    }
+    if let (Some(lo), Some(hi)) = (min, max)
+        && lo > hi
+    {
+        return Err("min must be <= max");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

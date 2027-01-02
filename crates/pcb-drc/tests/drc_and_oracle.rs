@@ -1699,6 +1699,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1719,6 +1720,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1740,6 +1742,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -1761,6 +1764,7 @@ fn oracle_parity_on_sparse_out_of_order_net_ids_and_unknown_net() {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         },
@@ -3966,6 +3970,7 @@ fn hole_aware_drc_thermal_relief_unflashed_tht_dead_copper_layer_role_and_stitch
         drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -4293,6 +4298,7 @@ fn power_layer_role_violation_edge_cases() {
         id: LayerId(0),
         name: "PWR".to_string(),
         role: LayerRole::Power,
+        thickness: None,
     }];
     let sol1 = RoutingSolution {
         tracks: vec![Track {
@@ -4329,11 +4335,13 @@ fn power_layer_role_violation_edge_cases() {
             id: LayerId(0),
             name: "F.Cu".to_string(),
             role: LayerRole::Signal,
+            thickness: None,
         },
         Layer {
             id: LayerId(2),
             name: "In2.Cu".to_string(),
             role: LayerRole::Power,
+            thickness: None,
         },
     ];
     board2.zones.push(ZoneOutline::new(
@@ -4382,11 +4390,13 @@ fn power_layer_role_violation_edge_cases() {
             id: LayerId(0),
             name: "F.Cu".to_string(),
             role: LayerRole::Signal,
+            thickness: None,
         },
         Layer {
             id: LayerId(2),
             name: "In2.Cu".to_string(),
             role: LayerRole::Power,
+            thickness: None,
         },
     ];
     let sol3 = RoutingSolution {
@@ -4489,6 +4499,7 @@ fn unflashed_tht_drill_and_track_edge_contact_with_zone_pour() {
         net: Some(n1),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -6816,6 +6827,7 @@ fn drc_measures_unflashed_via_layers_from_drill_radius() {
         identity: None,
         property: pcb_core::PadProperty::None,
         mask_layers: pcb_core::PadMaskSides::default(),
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: true,
         keep_end_layers: false,
     });
