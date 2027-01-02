@@ -1,6 +1,7 @@
 use pcb_harness::{
     assert_kicad_fixtures, assert_suite_clean, default_fixtures_dir, load_kicad_fixtures_filtered,
 };
+use pcb_pour::PourPipeline;
 use pcb_router_grid::GridRouter;
 
 #[test]
@@ -12,7 +13,7 @@ fn grid_router_passes_all_canonical_scenarios() {
 
 #[test]
 fn grid_router_evaluates_kicad_fixtures() {
-    let router = GridRouter::default();
+    let router = PourPipeline::new(GridRouter::default());
     let report = assert_kicad_fixtures(&router);
     let combined_fx =
         load_kicad_fixtures_filtered(&default_fixtures_dir(), &["combined_unit".to_string()])
