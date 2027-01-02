@@ -124,21 +124,19 @@ struct LayerCouplingAnalysis {
     intervals_n: Vec<MatchedInterval>,
 }
 
+fn sum_coupled_intervals(intervals: &[MatchedInterval], lo_gap: f64, hi_gap: f64) -> f64 {
+    intervals
+        .iter()
+        .filter(|m| m.gap_nm >= lo_gap && m.gap_nm <= hi_gap)
+        .map(|m| m.overlap_len_nm)
+        .sum()
+}
+
 impl LayerCouplingAnalysis {
     /// Total coupled length on this layer for intervals whose `gap_nm` falls within `[lo_gap, hi_gap]`.
     fn coupled_length_nm(&self, lo_gap: f64, hi_gap: f64) -> f64 {
-        let coupled_p: f64 = self
-            .intervals_p
-            .iter()
-            .filter(|m| m.gap_nm >= lo_gap && m.gap_nm <= hi_gap)
-            .map(|m| m.overlap_len_nm)
-            .sum();
-        let coupled_n: f64 = self
-            .intervals_n
-            .iter()
-            .filter(|m| m.gap_nm >= lo_gap && m.gap_nm <= hi_gap)
-            .map(|m| m.overlap_len_nm)
-            .sum();
+        let coupled_p = sum_coupled_intervals(&self.intervals_p, lo_gap, hi_gap);
+        let coupled_n = sum_coupled_intervals(&self.intervals_n, lo_gap, hi_gap);
         coupled_p
             .min(coupled_n)
             .min(self.len_p_nm.min(self.len_n_nm))
@@ -210,10 +208,10 @@ fn has_clear_line_of_sight(
         return false;
     }
 
-    // 3. Foreign vias spanning this layer.
+    // 3. Foreign vias spanning this layer (`via_trees[layer_slot]` only indexes spanning vias).
     let via_hit = feature_trees.via_trees[layer_slot].query_while(corridor_bb, |vi_u32| {
         let via = &ctx.solution.vias[vi_u32 as usize];
-        if via.net == net_p || via.net == net_n || !via.spans_layer(layer) {
+        if via.net == net_p || via.net == net_n {
             return ControlFlow::Continue(());
         }
         let r = via.copper_diameter_on(layer).max(via.drill).half_f64();
@@ -387,11 +385,13 @@ fn match_nearest_visible_intervals(
             breakpoints.push(c.hi);
         }
         breakpoints.sort_unstable_by(f64::total_cmp);
-        breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-3);
 
         for win in breakpoints.windows(2) {
             let sub_lo = win[0];
             let sub_hi = win[1];
+            if sub_hi <= sub_lo {
+                continue;
+            }
             let sub_mid = 0.5 * (sub_lo + sub_hi);
             if let Some(best_c) = candidates
                 .iter()
@@ -436,15 +436,6 @@ fn analyze_layer_coupling(
 ) -> LayerCouplingAnalysis {
     let len_p_nm: f64 = tracks_p.iter().map(|(_, t)| t.length_nm()).sum();
     let len_n_nm: f64 = tracks_n.iter().map(|(_, t)| t.length_nm()).sum();
-
-    if tracks_p.is_empty() || tracks_n.is_empty() {
-        return LayerCouplingAnalysis {
-            len_p_nm,
-            len_n_nm,
-            intervals_p: Vec::new(),
-            intervals_n: Vec::new(),
-        };
-    }
 
     let intervals_p = match_nearest_visible_intervals(
         ctx,
@@ -1032,7 +1023,10 @@ mod tests {
 
     #[test]
     fn xt001_exempts_complementary_diff_pair_legs_but_measures_unrelated_nets() {
-        let (board, n_p, n_n, n_other) = make_dp_board();
+        let (mut board, n_p, n_n, n_other) = make_dp_board();
+        // Keep standard clearance (0.25mm) so 0.20mm gap < 1.25 * 0.25mm = 0.3125mm WOULD trigger
+        // XT-001 if complementary legs were not exempted.
+        board.diff_pairs[0].intra_pair_clearance = None;
         // DP_P at y=10.0, DP_N at y=10.4 (gap=0.20mm < 1.25 * 0.25mm) over 20mm.
         // Without XT-001 exemption this would report 20.0mm close parallel run.
         let sol_dp_only = RoutingSolution {
@@ -1114,6 +1108,16 @@ mod tests {
             check_drc(&board, &sol)
         };
 
+        // 0.1995 mm (exact min - 500 nm) -> passes!
+        let r_min_exact = run_gap(199_500);
+        assert!(
+            !r_min_exact
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::DiffPairGapOutOfRange { .. })),
+            "exact min - 500nm should pass"
+        );
+
         // 0.1996 mm (min - 400 nm) -> passes!
         let r_min_pass = run_gap(199_600);
         assert!(
@@ -1136,6 +1140,16 @@ mod tests {
                 ..
             }
         )));
+
+        // 0.3005 mm (exact max + 500 nm) -> passes!
+        let r_max_exact = run_gap(300_500);
+        assert!(
+            !r_max_exact
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::DiffPairGapOutOfRange { .. })),
+            "exact max + 500nm should pass"
+        );
 
         // 0.3004 mm (max + 400 nm) -> passes!
         let r_max_pass = run_gap(300_400);
@@ -1576,7 +1590,7 @@ mod tests {
             trace_width: Nm::from_mm(0.2),
             coupled_gap: Nm::from_mm(0.2),
             via_gap: Nm::from_mm(0.25),
-            intra_pair_clearance: Some(Nm::from_mm(0.15)),
+            intra_pair_clearance: None,
             gap_rules: vec![],
             uncoupled_rules: vec![],
         });
@@ -2020,5 +2034,258 @@ mod tests {
             .find(|v| matches!(&v.kind, ViolationKind::LengthOutOfRange { net_name, .. } if net_name == "OTHER"))
             .expect("OTHER length > 20mm must fail with net_name='OTHER'");
         assert_eq!(len_v.location, Point::nm(15_000_500, 15_000_000));
+    }
+
+    #[test]
+    fn final_mutant_killing_boundaries_and_projection_precision() {
+        let (mut board, n_p, n_n, n_other) = make_dp_board();
+
+        // 1. Exact uncoupled +1 nm guard passes, +2 nm fails; also test len_n > len_p,
+        //    only-n_n routed skip, exact LengthRule max pass, and 2-net SkewScope::Group violation.
+        board.diff_pairs[0]
+            .uncoupled_rules
+            .push(DiffPairUncoupledRule {
+                name: "unc_1nm".into(),
+                layers: LayerSet::All,
+                max: Nm::from_mm(5.0),
+                severity: RuleSeverity::Error,
+            });
+        board.length_rules.push(LengthRule {
+            name: "len_max".into(),
+            nets: vec![n_other],
+            layers: LayerSet::All,
+            min: None,
+            opt: None,
+            max: Some(Nm::from_mm(20.0)),
+            severity: RuleSeverity::Error,
+        });
+        board.skew_rules.push(SkewRule {
+            name: "grp_two".into(),
+            scope: SkewScope::Group(vec![n_p, n_other]),
+            layers: LayerSet::All,
+            min: None,
+            opt: None,
+            max: Some(Nm::from_mm(1.0)),
+            severity: RuleSeverity::Error,
+        });
+
+        // Only n_n routed (n_p has 0 tracks) -> uncoupled skipped, metrics None.
+        let sol_only_n = RoutingSolution {
+            tracks: vec![Track {
+                net: n_n,
+                layer: LayerId::TOP,
+                start: Point::mm(5.0, 10.4),
+                end: Point::mm(20.0, 10.4),
+                width: Nm::from_mm(0.2),
+            }],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_only_n = check_drc(&board, &sol_only_n);
+        assert_eq!(r_only_n.metrics.max_intra_pair_skew_mm, None);
+        assert!(
+            !r_only_n
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::DiffPairUncoupledLength { .. }))
+        );
+
+        // len_n (15_000_001 nm) > len_p (10_000_000 nm): uncoupled = 5_000_001 nm == max + 1 nm -> PASS!
+        // n_other = exact 20_000_000 nm == max -> LengthRule PASS!
+        // grp_two has exactly 2 routed nets (n_p=10mm, n_other=20mm, skew=10mm > 1mm) -> SkewOutOfRange!
+        let sol_n_longer = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: n_p,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(15.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_n,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.4),
+                    end: Point::nm(20_000_001, 10_400_000),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n_other,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 15.0),
+                    end: Point::mm(25.0, 15.0),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_n_longer = check_drc(&board, &sol_n_longer);
+        assert!(
+            !r_n_longer.violations.iter().any(|v| matches!(
+                v.kind,
+                ViolationKind::DiffPairUncoupledLength { .. }
+                    | ViolationKind::LengthOutOfRange { .. }
+            )),
+            "exact max+1nm uncoupled and exact max length must pass: {:?}",
+            r_n_longer.violations
+        );
+        assert!(r_n_longer.violations.iter().any(|v| matches!(
+            v.kind,
+            ViolationKind::SkewOutOfRange {
+                pair_id: None,
+                actual_skew_nm: 10_000_000,
+                ..
+            }
+        )));
+
+        // Push n_n by +1 nm to 15_000_002 nm -> uncoupled = 5_000_002 nm -> FAIL!
+        let mut sol_n_fail = sol_n_longer;
+        sol_n_fail.tracks[1].end = Point::nm(20_000_002, 10_400_000);
+        let r_n_fail = check_drc(&board, &sol_n_fail);
+        assert!(r_n_fail.violations.iter().any(|v| matches!(
+            v.kind,
+            ViolationKind::DiffPairUncoupledLength {
+                actual_uncoupled_nm: 5_000_002,
+                ..
+            }
+        )));
+
+        // 2. Ignored uncoupled rule on TOP does NOT suppress DiffPairGapOutOfRange on gap > max.
+        let (mut b_ign, p2, n2, _) = make_dp_board();
+        b_ign.diff_pairs[0].gap_rules.push(DiffPairGapRule {
+            name: "g_max".into(),
+            layers: LayerSet::Single(LayerId::TOP),
+            min: Some(Nm::from_mm(0.15)),
+            opt: None,
+            max: Some(Nm::from_mm(0.25)),
+            severity: RuleSeverity::Error,
+        });
+        b_ign.diff_pairs[0]
+            .uncoupled_rules
+            .push(DiffPairUncoupledRule {
+                name: "u_ign".into(),
+                layers: LayerSet::Single(LayerId::TOP),
+                max: Nm::from_mm(10.0),
+                severity: RuleSeverity::Ignore,
+            });
+        let sol_wide = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: p2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(15.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: n2,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.6),
+                    end: Point::mm(15.0, 10.6),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_ign = check_drc(&b_ign, &sol_wide);
+        assert!(
+            r_ign
+                .violations
+                .iter()
+                .any(|v| matches!(v.kind, ViolationKind::DiffPairGapOutOfRange { .. }))
+        );
+
+        // 3. Diagonal sb0/sb1 projection precision, foreign pad outside diagonal corridor (bbox
+        //    overlaps corridor_bb without touching corridor polygon), 3-deg non-parallel rejection,
+        //    and <= 1_000 nm overlap rejection.
+        let (mut b_diag, pd, nd, od) = make_dp_board();
+        b_diag.diff_pairs[0].coupled_gap = Nm::from_mm(0.40);
+        b_diag.diff_pairs[0].gap_rules.push(DiffPairGapRule {
+            name: "diag_gap".into(),
+            layers: LayerSet::Single(LayerId::TOP),
+            min: Some(Nm::from_mm(0.20)),
+            opt: None,
+            max: Some(Nm::from_mm(0.30)),
+            severity: RuleSeverity::Error,
+        });
+        // Add a foreign pad on TOP at (14.0, 6.0): inside the AABB of diagonal (5,5)->(15,15)
+        // but far outside the narrow diagonal corridor!
+        let mut fpad = b_diag.pads.last().unwrap().clone();
+        fpad.id = pcb_core::PadId(101);
+        fpad.name = "DIAG_OUT".into();
+        fpad.position = Point::mm(14.0, 6.0);
+        fpad.layers = LayerSet::Single(LayerId::TOP);
+        fpad.net = Some(od);
+        b_diag.pads.push(fpad);
+
+        // P: diagonal (5,5)->(15,15).
+        // N: diagonal (10.5, 9.5)->(19.5, 18.5) (partially overlaps P on [10, 15], perpendicular gap ~ 0.507 mm > 0.30mm).
+        // Foreign track at (16.5, 16.0)->(18.0, 17.5) sits alongside N OUTSIDE the overlap with P
+        // -> must NOT block the [10, 15] overlap!
+        // Also a 3-deg tilted N segment and a 500nm-overlap N segment (neither should match).
+        let sol_diag = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: pd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 5.0),
+                    end: Point::mm(15.0, 15.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: nd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.5, 9.5),
+                    end: Point::mm(19.5, 18.5),
+                    width: Nm::from_mm(0.2),
+                },
+                // 3-deg tilted relative to 45-deg (48 deg: cos(3 deg) = 0.9986 < 0.999)
+                Track {
+                    net: nd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(6.0, 5.0),
+                    end: Point::mm(12.691, 12.431),
+                    width: Nm::from_mm(0.2),
+                },
+                // 500 nm overlap at start of P (<= 1_000 nm -> ignored)
+                Track {
+                    net: nd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(2.5, 1.5),
+                    end: Point::nm(5_500_350, 4_500_350),
+                    width: Nm::from_mm(0.2),
+                },
+                // Foreign track outside the [10,15] overlap corridor (near N's upper extension)
+                Track {
+                    net: od,
+                    layer: LayerId::TOP,
+                    start: Point::mm(16.0, 16.0),
+                    end: Point::mm(18.0, 18.0),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_diag = check_drc(&b_diag, &sol_diag);
+        let gap_v: Vec<_> = r_diag
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, ViolationKind::DiffPairGapOutOfRange { .. }))
+            .collect();
+        assert_eq!(
+            gap_v.len(),
+            1,
+            "expected exactly 1 diagonal gap violation (tilted & 500nm-overlap ignored, outside pad/track non-blocking): {gap_v:?}"
+        );
+        // Expected midpoint of overlap [10..15] between (10,10)->(15,15) and (10.5,9.5)->(15.5,14.5) is ~(12.75, 12.25) mm.
+        assert!(
+            (gap_v[0].location.x.0 - 12_750_000).abs() < 5_000
+                && (gap_v[0].location.y.0 - 12_250_000).abs() < 5_000,
+            "unexpected diagonal gap location: {:?}",
+            gap_v[0].location
+        );
     }
 }

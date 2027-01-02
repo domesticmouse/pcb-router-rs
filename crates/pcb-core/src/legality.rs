@@ -2982,7 +2982,14 @@ mod tests {
             Some(LayerId::BOTTOM),
             LegalityMargin::pour(250_000),
         );
-        assert!(vp_extra.primary.copper.is_some());
+        assert_eq!(
+            vp_extra
+                .primary
+                .copper
+                .expect("expected violation")
+                .required_nm,
+            120_000.0 + 250_000.0
+        );
         let vp_no_extra = check_via_pad(
             &unflashed_via,
             smd_pad,
@@ -3016,7 +3023,14 @@ mod tests {
             Some(LayerId::BOTTOM),
             LegalityMargin::pour(250_000),
         );
-        assert!(vp_tht_extra.primary.copper.is_some());
+        assert_eq!(
+            vp_tht_extra
+                .primary
+                .copper
+                .expect("expected violation")
+                .required_nm,
+            120_000.0 + 250_000.0
+        );
         let vp_tht_no_extra = check_via_pad(
             &flashed_via,
             tht_unflashed,
