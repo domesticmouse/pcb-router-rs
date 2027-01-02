@@ -5,6 +5,7 @@
 mod checks;
 /// Electrical connectivity verification across pads, tracks, vias, and **Filled Copper Zones**.
 pub mod connectivity;
+mod diff_pair;
 mod emc_metrics;
 mod spatial;
 mod zones;
@@ -13,7 +14,8 @@ use rustc_hash::FxHashSet;
 
 use pcb_core::spatial::{AabbEntry, AabbTree, IndexedFilledPolygon, IndexedPolygon};
 use pcb_core::{
-    Board, CopperGraphicShape, FilledZoneKind, LayerId, NetId, Nm, Point, Rect, RoutingSolution,
+    Board, CopperGraphicShape, DiffPairId, FilledZoneKind, LayerId, NetId, Nm, Point, Rect,
+    RoutingSolution,
 };
 
 pub use crate::connectivity::classify_stitching_vias;
@@ -300,6 +302,83 @@ pub enum ViolationKind {
         /// Chord length across the sliver mouth (`|pt_after - pt_prior|`) in nanometers.
         chord_nm: i64,
     },
+    /// **Differential Pair** parallel **Coupled Gap** outside an active `DiffPairGapRule`
+    /// `[min - 500 nm, max + 500 nm]` range (ADR 0025).
+    DiffPairGapOutOfRange {
+        /// Identifier of the violating **Differential Pair**.
+        pair_id: DiffPairId,
+        /// Human-readable stem/name of the **Differential Pair**.
+        pair_name: String,
+        /// Name of the violated `DiffPairGapRule`.
+        rule_name: String,
+        /// Copper layer of the parallel segments.
+        layer: LayerId,
+        /// Measured edge-to-edge **Coupled Gap** in nanometers.
+        actual_gap_nm: i64,
+        /// Optional minimum allowed **Coupled Gap** in nanometers.
+        min_nm: Option<i64>,
+        /// Optional maximum allowed **Coupled Gap** in nanometers.
+        max_nm: Option<i64>,
+        /// Label identifying the positive-leg track.
+        item_p: String,
+        /// Label identifying the negative-leg track.
+        item_n: String,
+    },
+    /// **Differential Pair** **Uncoupled Length** exceeding an active `DiffPairUncoupledRule::max`
+    /// across its layer scope (ADR 0025).
+    DiffPairUncoupledLength {
+        /// Identifier of the violating **Differential Pair**.
+        pair_id: DiffPairId,
+        /// Human-readable stem/name of the **Differential Pair**.
+        pair_name: String,
+        /// Name of the violated `DiffPairUncoupledRule`.
+        rule_name: String,
+        /// Measured **Uncoupled Length** in nanometers.
+        actual_uncoupled_nm: i64,
+        /// Maximum allowed **Uncoupled Length** in nanometers.
+        max_nm: i64,
+    },
+    /// Net **Effective Net Length** outside an active `LengthRule` `[min, max]` range (ADR 0025).
+    LengthOutOfRange {
+        /// Identifier of the violating net.
+        net: NetId,
+        /// Human-readable name of the violating net.
+        net_name: String,
+        /// Name of the violated `LengthRule`.
+        rule_name: String,
+        /// Measured **Effective Net Length** in nanometers.
+        actual_length_nm: i64,
+        /// Optional minimum allowed **Effective Net Length** in nanometers.
+        min_nm: Option<i64>,
+        /// Optional maximum allowed **Effective Net Length** in nanometers.
+        max_nm: Option<i64>,
+    },
+    /// Net **Intra-Pair Skew** or **Group Skew** outside an active `SkewRule` `[min, max]` range
+    /// relative to the longest routed net in scope (ADR 0025).
+    SkewOutOfRange {
+        /// Identifier of the violating net.
+        net: NetId,
+        /// Human-readable name of the violating net.
+        net_name: String,
+        /// Identifier of the longest reference net in scope (lowest `NetId` on ties).
+        ref_net: NetId,
+        /// Human-readable name of the reference net.
+        ref_net_name: String,
+        /// Name of the violated `SkewRule`.
+        rule_name: String,
+        /// Present when this violation came from `SkewScope::IntraPair`, `None` for `SkewScope::Group`.
+        pair_id: Option<DiffPairId>,
+        /// Non-negative skew magnitude (`ref_length_nm - actual_length_nm`) in nanometers.
+        actual_skew_nm: i64,
+        /// Measured **Effective Net Length** of `net` in nanometers.
+        actual_length_nm: i64,
+        /// Measured **Effective Net Length** of `ref_net` in nanometers.
+        ref_length_nm: i64,
+        /// Optional minimum allowed skew magnitude in nanometers (non-reference nets only).
+        min_nm: Option<i64>,
+        /// Optional maximum allowed skew magnitude in nanometers.
+        max_nm: Option<i64>,
+    },
 }
 
 /// A single DRC diagnostic anchored at a geometric `location` for SVG callouts.
@@ -369,6 +448,15 @@ pub struct RouteMetrics {
     /// (THT)**) across all nets declaring positive-area **Zone Outlines** on `>= 2` valid layers
     /// (`VS-001`; `None` when no net declares multi-layer **Zone Outlines**).
     pub min_poured_net_stitching_vias: Option<usize>,
+    /// Maximum **Intra-Pair Skew** (in mm) across all declared **Differential Pairs** with routed
+    /// tracks on both legs (`None` when inapplicable).
+    pub max_intra_pair_skew_mm: Option<f64>,
+    /// Minimum coupled percentage (`0.0..=100.0`) across all declared **Differential Pairs** with
+    /// routed tracks on both legs (`None` when inapplicable).
+    pub min_diff_pair_coupling_pct: Option<f64>,
+    /// Maximum **Group Skew** (in mm) across all active (non-`Ignore`) `SkewScope::Group` rules
+    /// with at least two routed nets (`None` when inapplicable).
+    pub max_group_skew_mm: Option<f64>,
     /// Number of multi-pad nets that are fully electrically connected.
     pub routed_nets: usize,
     /// Total number of multi-pad nets requiring routing.
@@ -622,6 +710,15 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
     );
     zones::check_copper_slivers(&ctx, &indexed_zones, &mut violations);
 
+    // 7h. Differential pair coupling, gap, uncoupled length, net length, and skew checks (ADR 0025).
+    let dp_metrics = diff_pair::check_diff_pairs_length_and_skew(
+        &ctx,
+        &feature_trees,
+        &indexed_zones,
+        &zone_trees,
+        &mut violations,
+    );
+
     // 8. Electrical connectivity, ratsnest, and Dead Copper island detection.
     let (conn, dead_islands) = check_connectivity_and_dead_copper_with_index(
         board,
@@ -756,6 +853,9 @@ pub fn check_drc(board: &Board, solution: &RoutingSolution) -> DrcReport {
             close_parallel_run_mm: emc.close_parallel_run_mm,
             return_path_coverage_pct: emc.return_path_coverage_pct,
             min_poured_net_stitching_vias: emc.min_poured_net_stitching_vias,
+            max_intra_pair_skew_mm: dp_metrics.max_intra_pair_skew_mm,
+            min_diff_pair_coupling_pct: dp_metrics.min_diff_pair_coupling_pct,
+            max_group_skew_mm: dp_metrics.max_group_skew_mm,
             routed_nets,
             total_nets,
         },

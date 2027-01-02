@@ -152,6 +152,17 @@ fn compute_close_parallel_run_mm(ctx: &DrcContext<'_>, feature_trees: &LayerFeat
         outline_poured_nets.insert(zo.net);
     }
 
+    // Exempt complementary `(pos, neg)` legs of declared Differential Pairs from XT-001 (ADR 0025).
+    let mut diff_pair_mates: FxHashSet<(NetId, NetId)> = FxHashSet::default();
+    for dp in &board.diff_pairs {
+        let pair = if dp.pos <= dp.neg {
+            (dp.pos, dp.neg)
+        } else {
+            (dp.neg, dp.pos)
+        };
+        diff_pair_mates.insert(pair);
+    }
+
     let mut max_net_clr_nm = ctx.net_index.clearance(None).0.max(0);
     for net in &board.nets {
         max_net_clr_nm = max_net_clr_nm.max(ctx.net_index.clearance(Some(net.id)).0.max(0));
@@ -194,6 +205,9 @@ fn compute_close_parallel_run_mm(ctx: &DrcContext<'_>, feature_trees: &LayerFeat
             if track_b.net <= track_a.net || outline_poured_nets.contains(&track_b.net) {
                 return ControlFlow::Continue(());
             }
+            if diff_pair_mates.contains(&(track_a.net, track_b.net)) {
+                return ControlFlow::Continue(());
+            }
             let len_b = track_b.length_nm();
             if len_b <= 0.0 {
                 return ControlFlow::Continue(());
@@ -216,7 +230,7 @@ fn compute_close_parallel_run_mm(ctx: &DrcContext<'_>, feature_trees: &LayerFeat
 
             let pair_clr = ctx
                 .net_index
-                .effective_clearance(Some(track_a.net), Some(track_b.net))
+                .effective_clearance_on_layer(Some(track_a.net), Some(track_b.net), track_a.layer)
                 .0 as f64;
             let edge_clr = segment_to_segment_distance_nm(seg_a, track_b.segment())
                 - half_w_a
