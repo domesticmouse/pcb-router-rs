@@ -7177,3 +7177,174 @@ fn slotted_oval_drills_npth_slots_and_offset_pads_match_brute_force_oracle() {
         if item_a == "via#1(N1)" && item_b == "pad(SLOT_PTH)" && (*actual_nm - 100_000).abs() <= 1
     )), "expected slotted drill HoleToHole: {:?}", rep.violations);
 }
+
+#[test]
+fn blind_bottom_via_vs_barrel_only_tht_partial_pad_net_clearance_matches_oracle() {
+    use pcb_core::{DrillShape, Net, PadShape};
+
+    // Issue #426 (PR #422 reproducer): 4-layer board, ThtPartial circle pad (500 um) enclosed by
+    // 700 um circular drill (`copper_enclosed_by_drill() == true`), adjacent to a BlindBottom via
+    // (L2..=L3) with a 440 um net clearance override. Both L2 and L3 are barrel-only with identical
+    // via-to-drill clearance; tie-breaking must pick topmost spanned layer L2 in both DRC and oracle.
+    let mut b = Board::builder("issue426-case1", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(4);
+    b.add_pad(
+        "P0",
+        Point::nm(6_715_000, 7_213_000),
+        PadShape::Circle {
+            diameter: Nm::from_um(500),
+        },
+        0,
+        LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        None,
+        Some(DrillShape::Circle(Nm::from_um(700))),
+    );
+    let mut board = b.build();
+    let mut net = Net::new(NetId(1), "N0");
+    net.clearance = Some(Nm::from_um(440));
+    board.nets = vec![net];
+    board.rules.allow_blind_buried_vias = true;
+
+    let sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![Via::standard(
+            NetId(1),
+            Point::nm(5_703_000, 7_150_000),
+            Nm::from_um(448),
+            Nm::from_um(246),
+            LayerId(2),
+            LayerId(3),
+        )],
+        zones: vec![],
+    };
+
+    let rep = check_drc(&board, &sol);
+    let oracle = brute_force_check_drc(&board, &sol);
+    assert_eq!(rep, oracle);
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance {
+                actual_nm: 439_959,
+                required_nm: 440_000,
+                layer: LayerId(2),
+                item_a,
+                item_b,
+            } if item_a == "via#0(N1)" && item_b == "pad(P0)"
+        )),
+        "expected L2 clearance violation on PR #422 reproducer: {:?}",
+        rep.violations
+    );
+}
+
+#[test]
+fn blind_bottom_via_vs_barrel_only_tht_partial_pad_local_clearance_matches_oracle() {
+    use pcb_core::{DrillShape, Net, PadShape};
+
+    // Issue #426 (PR #424 reproducer): pad-local clearance override (301 um) with 695 um drill.
+    let mut b = Board::builder("issue426-case2", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(4);
+    b.add_pad(
+        "P0",
+        Point::nm(3_228_000, 5_659_000),
+        PadShape::Circle {
+            diameter: Nm::from_um(500),
+        },
+        0,
+        LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        None,
+        Some(DrillShape::Circle(Nm::from_um(695))),
+    );
+    let mut board = b.build();
+    board.pads[0].clearance = Some(Nm::from_um(301));
+    board.nets = vec![Net::new(NetId(1), "N0")];
+    board.rules.allow_blind_buried_vias = true;
+
+    let sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![Via::standard(
+            NetId(1),
+            Point::nm(2_305_000, 5_348_000),
+            Nm::from_um(651),
+            Nm::from_um(207),
+            LayerId(2),
+            LayerId(3),
+        )],
+        zones: vec![],
+    };
+
+    let rep = check_drc(&board, &sol);
+    let oracle = brute_force_check_drc(&board, &sol);
+    assert_eq!(rep, oracle);
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::Clearance {
+                actual_nm: 300_987,
+                required_nm: 301_000,
+                layer: LayerId(2),
+                item_a,
+                item_b,
+            } if item_a == "via#0(N1)" && item_b == "pad(P0)"
+        )),
+        "expected L2 clearance violation on PR #424 reproducer: {:?}",
+        rep.violations
+    );
+}
+
+#[test]
+fn blind_bottom_via_vs_barrel_only_oval_tht_partial_pad_hole_clearance_matches_oracle() {
+    use pcb_core::{DrillShape, Net, PadShape};
+
+    // Oval ThtPartial pad enclosed by an oval drill adjacent to a BlindBottom via (L2..=L3)
+    // with `min_hole_clearance >= copper_req` so the barrel-only path emits `HoleClearance` on L2.
+    let mut b = Board::builder("issue426-oval", Rect::from_mm(0.0, 0.0, 20.0, 20.0)).layers(4);
+    b.add_pad(
+        "P_OVAL",
+        Point::nm(10_000_000, 10_000_000),
+        PadShape::Oval {
+            width: Nm::from_um(500),
+            height: Nm::from_um(500),
+        },
+        0,
+        LayerSet::Some(vec![LayerId(0), LayerId(3)]),
+        None,
+        Some(DrillShape::Oval {
+            width: Nm::from_um(600),
+            height: Nm::from_um(750),
+        }),
+    );
+    let mut board = b.build();
+    board.nets = vec![Net::new(NetId(1), "N0")];
+    board.rules.allow_blind_buried_vias = true;
+    board.rules.min_hole_clearance = Some(Nm::from_um(350));
+
+    let sol = RoutingSolution {
+        tracks: vec![],
+        vias: vec![Via::standard(
+            NetId(1),
+            Point::nm(9_250_000, 10_000_000),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId(2),
+            LayerId(3),
+        )],
+        zones: vec![],
+    };
+
+    let rep = check_drc(&board, &sol);
+    let oracle = brute_force_check_drc(&board, &sol);
+    assert_eq!(rep, oracle);
+    assert!(
+        rep.violations.iter().any(|v| matches!(
+            &v.kind,
+            ViolationKind::HoleClearance {
+                actual_nm: 150_000,
+                required_nm: 350_000,
+                layer: LayerId(2),
+                item_a,
+                item_b,
+            } if item_a == "via#0(N1)" && item_b == "pad(P_OVAL)"
+        )),
+        "expected L2 HoleClearance violation on oval case: {:?}",
+        rep.violations
+    );
+}
