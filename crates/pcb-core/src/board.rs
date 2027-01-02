@@ -360,6 +360,23 @@ impl Board {
         }
     }
 
+    /// Layer-aware variant of [`Board::effective_pad_clearance`], additionally applying
+    /// downward-only reduction from active layer-scoped `DiffPairGapRule` `min` bounds when
+    /// `pad.clearance` is `None`.
+    #[inline]
+    pub fn effective_pad_clearance_on_layer(
+        &self,
+        pad: &Pad,
+        other_net: Option<NetId>,
+        layer: LayerId,
+    ) -> Nm {
+        if let Some(local) = pad.clearance {
+            local.max(self.rules.effective_min_clearance())
+        } else {
+            self.effective_clearance_on_layer(pad.net, other_net, layer)
+        }
+    }
+
     /// Effective **Edge-to-Edge Clearance** between two pads `a` and `b`, implementing KiCad 10
     /// tier-override precedence (ADR 0019):
     ///
@@ -397,6 +414,25 @@ impl Board {
             local.max(self.rules.effective_min_clearance())
         } else {
             self.effective_clearance(Some(zone_net), pad.net)
+                .max(zone_clearance.unwrap_or(Nm::ZERO))
+        }
+    }
+
+    /// Layer-aware variant of [`Board::effective_pad_zone_clearance`], additionally applying
+    /// downward-only reduction from active layer-scoped `DiffPairGapRule` `min` bounds when
+    /// `pad.clearance` is `None`.
+    #[inline]
+    pub fn effective_pad_zone_clearance_on_layer(
+        &self,
+        pad: &Pad,
+        zone_net: NetId,
+        zone_clearance: Option<Nm>,
+        layer: LayerId,
+    ) -> Nm {
+        if let Some(local) = pad.clearance {
+            local.max(self.rules.effective_min_clearance())
+        } else {
+            self.effective_clearance_on_layer(Some(zone_net), pad.net, layer)
                 .max(zone_clearance.unwrap_or(Nm::ZERO))
         }
     }

@@ -41,6 +41,12 @@ pub struct EngineFixtureOverride {
     pub min_return_path_coverage_pct: Option<f64>,
     /// Optional per-engine lower bound on `metrics.min_poured_net_stitching_vias`.
     pub min_poured_net_stitching_vias: Option<usize>,
+    /// Optional per-engine upper bound on `metrics.max_intra_pair_skew_mm`.
+    pub max_intra_pair_skew_mm: Option<f64>,
+    /// Optional per-engine lower bound on `metrics.min_diff_pair_coupling_pct`.
+    pub min_diff_pair_coupling_pct: Option<f64>,
+    /// Optional per-engine upper bound on `metrics.max_group_skew_mm`.
+    pub max_group_skew_mm: Option<f64>,
 }
 
 /// Per-fixture expectations and load configuration (optionally read from `manifest.json`).
@@ -80,6 +86,12 @@ pub struct FixtureExpectation {
     pub min_return_path_coverage_pct: Option<f64>,
     /// Optional lower bound on `metrics.min_poured_net_stitching_vias` (evaluated when `Some(n)`).
     pub min_poured_net_stitching_vias: Option<usize>,
+    /// Optional upper bound on `metrics.max_intra_pair_skew_mm` (evaluated when `Some(mm)`).
+    pub max_intra_pair_skew_mm: Option<f64>,
+    /// Optional lower bound on `metrics.min_diff_pair_coupling_pct` (evaluated when `Some(pct)`).
+    pub min_diff_pair_coupling_pct: Option<f64>,
+    /// Optional upper bound on `metrics.max_group_skew_mm` (evaluated when `Some(mm)`).
+    pub max_group_skew_mm: Option<f64>,
     /// Optional per-engine budget overrides keyed by `Router::name()`.
     pub engines: BTreeMap<String, EngineFixtureOverride>,
     /// Options passed to `pcb_io::load_kicad_pcb_file`.
@@ -124,6 +136,15 @@ impl FixtureExpectation {
             }
             if ov.min_poured_net_stitching_vias.is_some() {
                 resolved.min_poured_net_stitching_vias = ov.min_poured_net_stitching_vias;
+            }
+            if ov.max_intra_pair_skew_mm.is_some() {
+                resolved.max_intra_pair_skew_mm = ov.max_intra_pair_skew_mm;
+            }
+            if ov.min_diff_pair_coupling_pct.is_some() {
+                resolved.min_diff_pair_coupling_pct = ov.min_diff_pair_coupling_pct;
+            }
+            if ov.max_group_skew_mm.is_some() {
+                resolved.max_group_skew_mm = ov.max_group_skew_mm;
             }
         }
         resolved
@@ -511,6 +532,8 @@ pub struct SyntheticFixturePaths {
     pub pro_path: Option<PathBuf>,
     /// Optional path to a sibling `.kicad_sch` file.
     pub sch_path: Option<PathBuf>,
+    /// Optional path to a sibling `.kicad_dru` custom design rules file.
+    pub dru_path: Option<PathBuf>,
 }
 
 /// A synthetic KiCad fixture loaded from `fixtures/kicad/synthetic/<name>/`.
@@ -526,6 +549,8 @@ pub struct SyntheticKicadFixture {
     pub pro_path: Option<PathBuf>,
     /// Optional path to a sibling `.kicad_sch` file.
     pub sch_path: Option<PathBuf>,
+    /// Optional path to a sibling `.kicad_dru` custom design rules file.
+    pub dru_path: Option<PathBuf>,
     /// Parsed `pcb-core` board model.
     pub board: Board,
     /// Existing routed copper imported from the `.kicad_pcb`.
@@ -605,11 +630,13 @@ pub fn discover_synthetic_kicad_fixtures(
         };
         let pro_candidate = pcb_path.with_extension("kicad_pro");
         let sch_candidate = pcb_path.with_extension("kicad_sch");
+        let dru_candidate = pcb_path.with_extension("kicad_dru");
         fixtures.push(SyntheticFixturePaths {
             name,
             dir,
             pro_path: pro_candidate.is_file().then_some(pro_candidate),
             sch_path: sch_candidate.is_file().then_some(sch_candidate),
+            dru_path: dru_candidate.is_file().then_some(dru_candidate),
             pcb_path,
         });
     }
@@ -657,6 +684,7 @@ fn load_synthetic_fixture_from_paths(
         pcb_path: paths.pcb_path,
         pro_path: paths.pro_path,
         sch_path: paths.sch_path,
+        dru_path: paths.dru_path,
         board: loaded.board,
         reference: loaded.reference,
         reference_drc,
@@ -873,6 +901,9 @@ pub fn load_kicad_fixtures_filtered(
                 max_signal_via_delta: manifest.default_max_signal_via_delta,
                 min_return_path_coverage_pct: manifest.default_min_return_path_coverage_pct,
                 min_poured_net_stitching_vias: manifest.default_min_poured_net_stitching_vias,
+                max_intra_pair_skew_mm: manifest.default_max_intra_pair_skew_mm,
+                min_diff_pair_coupling_pct: manifest.default_min_diff_pair_coupling_pct,
+                max_group_skew_mm: manifest.default_max_group_skew_mm,
                 ..Default::default()
             });
 
@@ -1132,6 +1163,30 @@ pub fn run_kicad_fixture<R: Router + ?Sized>(
             "min poured-net stitching vias {actual_stitch} < min {min_stitch}"
         ));
     }
+    if let Some(max_dp_skew) = exp.max_intra_pair_skew_mm
+        && let Some(actual_dp_skew) = drc.metrics.max_intra_pair_skew_mm
+        && actual_dp_skew > max_dp_skew
+    {
+        budget_violations.push(format!(
+            "max intra-pair skew {actual_dp_skew:.4}mm > max {max_dp_skew:.4}mm"
+        ));
+    }
+    if let Some(min_dp_coupling) = exp.min_diff_pair_coupling_pct
+        && let Some(actual_dp_coupling) = drc.metrics.min_diff_pair_coupling_pct
+        && actual_dp_coupling < min_dp_coupling
+    {
+        budget_violations.push(format!(
+            "min diff-pair coupling {actual_dp_coupling:.1}% < min {min_dp_coupling:.1}%"
+        ));
+    }
+    if let Some(max_grp_skew) = exp.max_group_skew_mm
+        && let Some(actual_grp_skew) = drc.metrics.max_group_skew_mm
+        && actual_grp_skew > max_grp_skew
+    {
+        budget_violations.push(format!(
+            "max group skew {actual_grp_skew:.4}mm > max {max_grp_skew:.4}mm"
+        ));
+    }
 
     let svg_path = if let Some(base_dir) = &cfg.output_dir {
         let mut svg_opts = cfg.svg_options.clone();
@@ -1268,6 +1323,9 @@ struct FixtureManifest {
     default_max_signal_via_delta: Option<isize>,
     default_min_return_path_coverage_pct: Option<f64>,
     default_min_poured_net_stitching_vias: Option<usize>,
+    default_max_intra_pair_skew_mm: Option<f64>,
+    default_min_diff_pair_coupling_pct: Option<f64>,
+    default_max_group_skew_mm: Option<f64>,
     entries: BTreeMap<String, FixtureExpectation>,
 }
 
@@ -1305,6 +1363,12 @@ struct RawManifestDefaults {
     min_return_path_coverage_pct: Option<f64>,
     #[serde(default)]
     min_poured_net_stitching_vias: Option<usize>,
+    #[serde(default)]
+    max_intra_pair_skew_mm: Option<f64>,
+    #[serde(default)]
+    min_diff_pair_coupling_pct: Option<f64>,
+    #[serde(default)]
+    max_group_skew_mm: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1332,6 +1396,12 @@ struct RawEngineFixtureOverride {
     min_return_path_coverage_pct: Option<f64>,
     #[serde(default)]
     min_poured_net_stitching_vias: Option<usize>,
+    #[serde(default)]
+    max_intra_pair_skew_mm: Option<f64>,
+    #[serde(default)]
+    min_diff_pair_coupling_pct: Option<f64>,
+    #[serde(default)]
+    max_group_skew_mm: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1367,6 +1437,12 @@ struct RawFixtureEntry {
     min_return_path_coverage_pct: Option<f64>,
     #[serde(default)]
     min_poured_net_stitching_vias: Option<usize>,
+    #[serde(default)]
+    max_intra_pair_skew_mm: Option<f64>,
+    #[serde(default)]
+    min_diff_pair_coupling_pct: Option<f64>,
+    #[serde(default)]
+    max_group_skew_mm: Option<f64>,
     #[serde(default)]
     engines: BTreeMap<String, RawEngineFixtureOverride>,
     #[serde(default)]
@@ -1609,6 +1685,9 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
     let default_max_signal_via_delta = raw.defaults.max_signal_via_delta;
     let default_min_return_path_coverage_pct = raw.defaults.min_return_path_coverage_pct;
     let default_min_poured_net_stitching_vias = raw.defaults.min_poured_net_stitching_vias;
+    let default_max_intra_pair_skew_mm = raw.defaults.max_intra_pair_skew_mm;
+    let default_min_diff_pair_coupling_pct = raw.defaults.min_diff_pair_coupling_pct;
+    let default_max_group_skew_mm = raw.defaults.max_group_skew_mm;
     let mut entries = BTreeMap::new();
     for (key, val) in raw.fixtures {
         let engines = val
@@ -1629,6 +1708,9 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
                         max_signal_via_delta: ov.max_signal_via_delta,
                         min_return_path_coverage_pct: ov.min_return_path_coverage_pct,
                         min_poured_net_stitching_vias: ov.min_poured_net_stitching_vias,
+                        max_intra_pair_skew_mm: ov.max_intra_pair_skew_mm,
+                        min_diff_pair_coupling_pct: ov.min_diff_pair_coupling_pct,
+                        max_group_skew_mm: ov.max_group_skew_mm,
                     },
                 )
             })
@@ -1661,6 +1743,13 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
             min_poured_net_stitching_vias: val
                 .min_poured_net_stitching_vias
                 .or(default_min_poured_net_stitching_vias),
+            max_intra_pair_skew_mm: val
+                .max_intra_pair_skew_mm
+                .or(default_max_intra_pair_skew_mm),
+            min_diff_pair_coupling_pct: val
+                .min_diff_pair_coupling_pct
+                .or(default_min_diff_pair_coupling_pct),
+            max_group_skew_mm: val.max_group_skew_mm.or(default_max_group_skew_mm),
             engines,
             load_options: KicadLoadOptions {
                 ignore_nets: val.ignore_nets,
@@ -1784,6 +1873,9 @@ fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
         default_max_signal_via_delta,
         default_min_return_path_coverage_pct,
         default_min_poured_net_stitching_vias,
+        default_max_intra_pair_skew_mm,
+        default_min_diff_pair_coupling_pct,
+        default_max_group_skew_mm,
         entries,
     })
 }

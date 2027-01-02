@@ -740,7 +740,10 @@ pub fn check_track_pad(
     if pad.net == Some(net) {
         return PairClearanceOutcome::default();
     }
-    let copper_req = board.effective_pad_clearance(pad, Some(net)).0 as f64 + margin.extra_f64();
+    let copper_req = board
+        .effective_pad_clearance_on_layer(pad, Some(net), layer)
+        .0 as f64
+        + margin.extra_f64();
     let hole_req = hole_clearance_required_nm(board, margin);
 
     if is_barrel_only_on_layer(pad, layer) {
@@ -946,7 +949,7 @@ pub fn check_via_via(
     }
 
     // 2. Find worst-case shared spanned layer and per-via flashing presence.
-    let mut best_shared: Option<(LayerId, f64, f64)> = None;
+    let mut best_shared: Option<(LayerId, f64, f64, Nm)> = None;
     let mut a_flashed_any = false;
     let mut b_flashed_any = false;
     for &l in valid_layers {
@@ -965,20 +968,21 @@ pub fn check_via_via(
             } else {
                 via_b.drill.half_f64()
             };
-            if best_shared.is_none_or(|(_, ba, bb)| (ra + rb) > (ba + bb)) {
-                best_shared = Some((l, ra, rb));
+            let layer_clr =
+                net_index.effective_clearance_on_layer(Some(via_a.net), Some(via_b.net), l);
+            if best_shared.is_none_or(|(_, ba, bb, bc)| {
+                (ra + rb + layer_clr.0 as f64) > (ba + bb + bc.0 as f64)
+            }) {
+                best_shared = Some((l, ra, rb, layer_clr));
             }
         }
     }
 
-    let Some((shared_layer, best_ra, best_rb)) = best_shared else {
+    let Some((shared_layer, best_ra, best_rb, layer_clr)) = best_shared else {
         return outcome;
     };
 
-    let copper_req = net_index
-        .effective_clearance(Some(via_a.net), Some(via_b.net))
-        .0 as f64
-        + margin.extra_f64();
+    let copper_req = layer_clr.0 as f64 + margin.extra_f64();
     let hole_req = hole_clearance_required_nm(board, margin);
     let center_dist = via_a.position.distance_nm(via_b.position);
     let loc = Point::nm(
@@ -1071,8 +1075,6 @@ pub fn check_via_pad(
     }
 
     // 3. Foreign / unconnected / NPTH pad clearances.
-    let copper_req =
-        board.effective_pad_clearance(pad, Some(via.net)).0 as f64 + margin.extra_f64();
     let hole_req = hole_clearance_required_nm(board, margin);
     let via_r = via.diameter.half_f64();
 
@@ -1081,13 +1083,17 @@ pub fn check_via_pad(
     });
 
     if let Some(shared_layer) = both_flashed_layer {
+        let layer_copper_req = board
+            .effective_pad_clearance_on_layer(pad, Some(via.net), shared_layer)
+            .0 as f64
+            + margin.extra_f64();
         outcome.primary_layer = Some(shared_layer);
         let cp = point_to_pad_closest_nm(via.position, pad);
         let actual_cu = cp.distance_nm - via_r;
-        if violates_clearance(actual_cu, copper_req, margin.tolerance_nm) {
+        if violates_clearance(actual_cu, layer_copper_req, margin.tolerance_nm) {
             outcome.primary.copper = Some(ClearanceHit {
                 actual_nm: actual_cu,
-                required_nm: copper_req,
+                required_nm: layer_copper_req,
                 location: cp.midpoint(),
             });
         }
@@ -1117,10 +1123,14 @@ pub fn check_via_pad(
         if let Some(shared_layer) = pad_flashed_via_barrel_layer {
             checked_pad_flashed = true;
             outcome.primary_layer = Some(shared_layer);
+            let layer_copper_req = board
+                .effective_pad_clearance_on_layer(pad, Some(via.net), shared_layer)
+                .0 as f64
+                + margin.extra_f64();
             let cp = point_to_pad_closest_nm(via.position, pad);
             let actual = cp.distance_nm - via.drill.half_f64();
             outcome.primary =
-                evaluate_barrel_only(actual, copper_req, hole_req, cp.midpoint(), margin);
+                evaluate_barrel_only(actual, layer_copper_req, hole_req, cp.midpoint(), margin);
         }
         if let Some(report_layer) = widest_via_layer(via, valid_layers, |l| {
             !checked_pad_flashed || via_has_flashed_ring(via, l)
@@ -1129,7 +1139,11 @@ pub fn check_via_pad(
             via.copper_diameter_on(report_layer).half_f64(),
             pad,
         ) {
-            let res = evaluate_barrel_only(actual, copper_req, hole_req, loc, margin);
+            let layer_copper_req = board
+                .effective_pad_clearance_on_layer(pad, Some(via.net), report_layer)
+                .0 as f64
+                + margin.extra_f64();
+            let res = evaluate_barrel_only(actual, layer_copper_req, hole_req, loc, margin);
             if !checked_pad_flashed {
                 outcome.primary_layer = Some(report_layer);
                 outcome.primary = res;

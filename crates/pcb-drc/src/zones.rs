@@ -257,7 +257,7 @@ fn check_zone_track_clearances(
                 return;
             }
             let req = net_index
-                .effective_clearance(Some(za.net), Some(track.net))
+                .effective_clearance_on_layer(Some(za.net), Some(track.net), za.layer)
                 .max(za.clearance.unwrap_or(Nm::ZERO))
                 .0 as f64;
             let half_w = track.width.half_f64();
@@ -322,7 +322,7 @@ fn check_zone_pad_clearances(
                 return;
             }
             let copper_req = board
-                .effective_pad_zone_clearance(pad, za.net, za.clearance)
+                .effective_pad_zone_clearance_on_layer(pad, za.net, za.clearance, za.layer)
                 .0 as f64;
             if is_barrel_only_on_layer(pad, za.layer) {
                 let combined_req = copper_req.max(min_hole_clr_f64);
@@ -435,7 +435,7 @@ fn check_zone_via_clearances(
                 return;
             }
             let req = net_index
-                .effective_clearance(Some(za.net), Some(via.net))
+                .effective_clearance_on_layer(Some(za.net), Some(via.net), za.layer)
                 .max(za.clearance.unwrap_or(Nm::ZERO))
                 .0 as f64;
             let drill_r = via.drill.half_f64();
@@ -551,7 +551,7 @@ fn check_zone_zone_clearances(
                 return;
             }
             let req = net_index
-                .effective_clearance(Some(za.net), Some(zb.net))
+                .effective_clearance_on_layer(Some(za.net), Some(zb.net), za.layer)
                 .max(za.clearance.unwrap_or(Nm::ZERO))
                 .max(zb.clearance.unwrap_or(Nm::ZERO))
                 .0 as f64;

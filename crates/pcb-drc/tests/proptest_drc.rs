@@ -900,6 +900,35 @@ enum CanonicalViolation {
         angle_mdeg: u32,
         chord_nm: i64,
     },
+    DiffPairGapOutOfRange {
+        severity: u8,
+        pair_id: u32,
+        layer: u8,
+        actual_gap_nm: i64,
+        min_nm: Option<i64>,
+        max_nm: Option<i64>,
+    },
+    DiffPairUncoupledLength {
+        severity: u8,
+        pair_id: u32,
+        actual_uncoupled_nm: i64,
+        max_nm: i64,
+    },
+    LengthOutOfRange {
+        severity: u8,
+        net: u32,
+        actual_length_nm: i64,
+        min_nm: Option<i64>,
+        max_nm: Option<i64>,
+    },
+    SkewOutOfRange {
+        severity: u8,
+        net: u32,
+        ref_net: u32,
+        actual_skew_nm: i64,
+        min_nm: Option<i64>,
+        max_nm: Option<i64>,
+    },
 }
 
 fn canonicalize_violations(violations: &[DrcViolation]) -> Vec<CanonicalViolation> {
@@ -1120,6 +1149,60 @@ fn canonicalize_violations(violations: &[DrcViolation]) -> Vec<CanonicalViolatio
                     layer: layer.0,
                     angle_mdeg: *angle_mdeg,
                     chord_nm: *chord_nm,
+                },
+                ViolationKind::DiffPairGapOutOfRange {
+                    pair_id,
+                    layer,
+                    actual_gap_nm,
+                    min_nm,
+                    max_nm,
+                    ..
+                } => CanonicalViolation::DiffPairGapOutOfRange {
+                    severity: sev,
+                    pair_id: pair_id.0,
+                    layer: layer.0,
+                    actual_gap_nm: *actual_gap_nm,
+                    min_nm: *min_nm,
+                    max_nm: *max_nm,
+                },
+                ViolationKind::DiffPairUncoupledLength {
+                    pair_id,
+                    actual_uncoupled_nm,
+                    max_nm,
+                    ..
+                } => CanonicalViolation::DiffPairUncoupledLength {
+                    severity: sev,
+                    pair_id: pair_id.0,
+                    actual_uncoupled_nm: *actual_uncoupled_nm,
+                    max_nm: *max_nm,
+                },
+                ViolationKind::LengthOutOfRange {
+                    net,
+                    actual_length_nm,
+                    min_nm,
+                    max_nm,
+                    ..
+                } => CanonicalViolation::LengthOutOfRange {
+                    severity: sev,
+                    net: net.0,
+                    actual_length_nm: *actual_length_nm,
+                    min_nm: *min_nm,
+                    max_nm: *max_nm,
+                },
+                ViolationKind::SkewOutOfRange {
+                    net,
+                    ref_net,
+                    actual_skew_nm,
+                    min_nm,
+                    max_nm,
+                    ..
+                } => CanonicalViolation::SkewOutOfRange {
+                    severity: sev,
+                    net: net.0,
+                    ref_net: ref_net.0,
+                    actual_skew_nm: *actual_skew_nm,
+                    min_nm: *min_nm,
+                    max_nm: *max_nm,
                 },
             }
         })

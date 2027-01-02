@@ -1,0 +1,51 @@
+(version 1)
+
+(rule "dp_gap_bounds"
+  (condition "A.inDiffPair('DP_GAP_*')")
+  (constraint diff_pair_gap (min 0.20mm) (opt 0.25mm) (max 0.30mm))
+)
+
+(rule "dp_layer_fcu"
+  (layer "F.Cu")
+  (condition "A.inDiffPair('DP_LAYER')")
+  (constraint diff_pair_gap (min 0.20mm) (max 0.30mm))
+)
+
+(rule "dp_combo_pass"
+  (condition "A.inDiffPair('DP_COMBO_PASS')")
+  (constraint diff_pair_gap (min 0.20mm) (max 0.30mm))
+  (constraint diff_pair_uncoupled (max 2.0mm))
+)
+
+(rule "dp_combo_fail"
+  (condition "A.inDiffPair('DP_COMBO_FAIL')")
+  (constraint diff_pair_gap (min 0.20mm) (max 0.30mm))
+  (constraint diff_pair_uncoupled (max 1.0mm))
+)
+
+(rule "dp_intra_skew"
+  (condition "A.inDiffPair('DP_SKEW_*')")
+  (constraint skew (max 0.30mm) (within_diff_pairs))
+)
+
+(rule "grp_skew"
+  (condition "A.NetName == 'GRP_A' || A.NetName == 'GRP_B' || A.NetName == 'GRP_C'")
+  (constraint skew (max 0.50mm))
+)
+
+(rule "len_warn"
+  (severity warning)
+  (condition "A.NetName == 'LEN_WARN'")
+  (constraint length (min 10.0mm) (max 20.0mm))
+)
+
+(rule "len_ignore"
+  (severity ignore)
+  (condition "A.NetName == 'LEN_IGN'")
+  (constraint length (min 50.0mm))
+)
+
+(rule "len_2l_via"
+  (condition "A.NetName == 'LEN_2L_VIA'")
+  (constraint length (min 11.0mm) (max 12.0mm))
+)
