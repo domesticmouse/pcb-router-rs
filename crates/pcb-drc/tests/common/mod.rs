@@ -1033,11 +1033,9 @@ pub fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcRe
             let shared_flashed_layer = valid_layers
                 .iter()
                 .copied()
-                .find(|&l| via.spans_layer(l) && pad.layers.contains(l));
+                .find(|&l| via.spans_layer(l) && pad.layers.contains(l) && !is_barrel_only(pad, l));
 
-            if let Some(shared_layer) = shared_flashed_layer
-                && !is_barrel_only(pad, shared_layer)
-            {
+            if let Some(shared_layer) = shared_flashed_layer {
                 let cp = point_to_pad_closest_nm(via.position, pad);
                 let actual_cu = cp.distance_nm - via_r;
                 if actual_cu + CLEARANCE_EPS_NM < copper_req {
@@ -1110,8 +1108,8 @@ pub fn brute_force_check_drc(board: &Board, solution: &RoutingSolution) -> DrcRe
                     }
                 }
             } else if let Some(pad_drill) = pad.drill
-                && let Some(report_layer) = shared_flashed_layer
-                    .or_else(|| valid_layers.iter().copied().find(|&l| via.spans_layer(l)))
+                && let Some(report_layer) =
+                    valid_layers.iter().copied().find(|&l| via.spans_layer(l))
             {
                 let (actual, loc) = match pad_drill {
                     pcb_core::DrillShape::Circle(d) => (
