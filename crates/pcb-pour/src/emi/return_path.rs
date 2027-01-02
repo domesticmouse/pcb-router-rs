@@ -95,6 +95,7 @@ pub(super) fn run_return_path_pass(
         power_web_index,
         legality,
         config: emi_cfg,
+        ..
     } = *ctx;
     if rp_cfg.max_distance.0 <= 0 {
         return;

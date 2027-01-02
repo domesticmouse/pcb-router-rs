@@ -158,6 +158,8 @@ fn load_pour_config(args: &CliArgs) -> Result<Option<PourPipelineConfig>> {
     };
     if args.emi_stitch {
         cfg.emi = EmiStitchingConfig::recommended();
+    } else if args.no_emi_stitch {
+        cfg.emi = EmiStitchingConfig::disabled();
     }
     Ok(Some(cfg))
 }
@@ -568,30 +570,47 @@ pub(crate) mod tests {
         let default_args = parse_args_from::<[&str; 0], &str>([]).unwrap();
         let default_cfg = load_pour_config(&default_args).unwrap().unwrap();
         assert_eq!(default_cfg, PourPipelineConfig::default());
-        assert!(!default_cfg.emi.is_enabled());
+        assert!(default_cfg.emi.is_enabled());
+        assert!(default_cfg.emi.return_path.is_some());
+        assert!(default_cfg.emi.sparse_floor.is_some());
+        assert!(default_cfg.emi.edge_fence.is_none());
+        assert!(default_cfg.emi.grid.is_none());
 
         let emi_args = parse_args_from(["--emi-stitch"]).unwrap();
         let emi_cfg = load_pour_config(&emi_args).unwrap().unwrap();
         assert_eq!(emi_cfg.emi, EmiStitchingConfig::recommended());
 
+        let no_emi_args = parse_args_from(["--no-emi-stitch"]).unwrap();
+        let no_emi_cfg = load_pour_config(&no_emi_args).unwrap().unwrap();
+        assert_eq!(no_emi_cfg.emi, EmiStitchingConfig::disabled());
+        assert!(!no_emi_cfg.emi.is_enabled());
+
         let tmp_dir = tempfile::TempDir::new().unwrap();
         let tmp = tmp_dir.path().join("pour_config.json");
         fs::write(
             &tmp,
-            r#"{ "max_recovery_iterations": 5, "emit_debug_overlay": false }"#,
+            r#"{ "max_recovery_iterations": 5, "emit_debug_overlay": false, "emi": { "edge_fence": {} } }"#,
         )
         .unwrap();
         let cfg_args = parse_args_from(["--pour-config", tmp.to_str().unwrap()]).unwrap();
         let loaded = load_pour_config(&cfg_args).unwrap().unwrap();
         assert_eq!(loaded.max_recovery_iterations, 5);
         assert!(!loaded.emit_debug_overlay);
-        assert!(!loaded.emi.is_enabled());
+        assert!(loaded.emi.is_enabled());
+        assert!(loaded.emi.edge_fence.is_some());
 
         let cfg_emi_args =
             parse_args_from(["--pour-config", tmp.to_str().unwrap(), "--emi-stitch"]).unwrap();
         let loaded_emi = load_pour_config(&cfg_emi_args).unwrap().unwrap();
         assert_eq!(loaded_emi.max_recovery_iterations, 5);
         assert_eq!(loaded_emi.emi, EmiStitchingConfig::recommended());
+
+        let cfg_no_emi_args =
+            parse_args_from(["--pour-config", tmp.to_str().unwrap(), "--no-emi-stitch"]).unwrap();
+        let loaded_no_emi = load_pour_config(&cfg_no_emi_args).unwrap().unwrap();
+        assert_eq!(loaded_no_emi.max_recovery_iterations, 5);
+        assert_eq!(loaded_no_emi.emi, EmiStitchingConfig::disabled());
+        assert!(!loaded_no_emi.emi.is_enabled());
 
         let bad_args =
             parse_args_from(["--pour-config", "/nonexistent/pour_config_129.json"]).unwrap();

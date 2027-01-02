@@ -174,6 +174,7 @@ impl<R: Router> Router for PostPourRouter<R> {
                 &vias,
                 &self.config.emi,
                 &ctx.legality,
+                &ctx.via_substrate,
             )
             .map_err(pour_err_to_route_err)?;
             let mut no_observer: Option<&mut (dyn RouteObserver + '_)> = None;
@@ -205,12 +206,13 @@ impl<R: Router> Router for PostPourRouter<R> {
         let zone_count = pour.zones.len();
 
         notes.push(format!(
-            "post-pour: stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} tier1_tracks={} tier1_vias={} zones={} dead_copper={} fill_calls={}",
+            "post-pour: stitch_vias={} rescued_islands={} emi_return={} emi_fence={} emi_grid={} emi_sparse={} tier1_tracks={} tier1_vias={} zones={} dead_copper={} fill_calls={}",
             total_stitch_vias,
             total_rescued_islands,
             emi_out.return_path_vias,
             emi_out.fence_vias,
             emi_out.grid_vias,
+            emi_out.sparse_floor_vias,
             total_tier1_tracks,
             total_tier1_vias,
             zone_count,

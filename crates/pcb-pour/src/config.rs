@@ -63,6 +63,13 @@ pub const DEFAULT_VIA_FENCE_EXTRA_INSET: Nm = Nm(250_000);
 /// Default lattice pitch for periodic EMI stitching grids (`5.0 mm`, ADR-0010).
 pub const DEFAULT_STITCH_GRID_PITCH: Nm = Nm(5_000_000);
 
+/// Default minimum cross-layer **Stitching Via** floor per eligible poured net (`4`, ADR-0010).
+pub const DEFAULT_SPARSE_FLOOR_MIN_VIAS: usize = 4;
+
+/// Default preferred minimum **Centerline Distance** between sparse-board floor vias
+/// (`5.0 mm`, ADR-0010).
+pub const DEFAULT_SPARSE_FLOOR_MIN_SPACING: Nm = Nm(5_000_000);
+
 /// Lattice geometry pattern for optional periodic EMI stitching grids (ADR-0010).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,8 +151,40 @@ impl Default for StitchGridConfig {
     }
 }
 
-/// Optional EMI and return-path **Stitching Via** policies (all disabled by default per ADR-0010).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Optional sparse-board **Stitching Via** floor policy (ADR-0010, Stage 3b Pass 4).
+///
+/// Ensures every eligible multi-layer poured net has at least `min_vias` cross-layer
+/// **Through-Vias** contacting `>= 2` poured layers (excluding **Through-Hole Pads (THT)**),
+/// adding `0` vias on dense boards that already meet the floor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SparseStitchFloorConfig {
+    /// Minimum number of cross-layer same-net **Through-Vias** contacting `>= 2` poured layers
+    /// (`4` default; `0` disables placement).
+    pub min_vias: usize,
+    /// Preferred minimum **Centerline Distance** between floor vias and existing cross-layer
+    /// same-net vias (`5.0 mm` default; relaxed to `min_spacing / 2` and then unconstrained
+    /// legal overlap on small boards).
+    #[serde(rename = "min_spacing_nm", with = "nm_serde")]
+    pub min_spacing: Nm,
+}
+
+impl Default for SparseStitchFloorConfig {
+    fn default() -> Self {
+        Self {
+            min_vias: DEFAULT_SPARSE_FLOOR_MIN_VIAS,
+            min_spacing: DEFAULT_SPARSE_FLOOR_MIN_SPACING,
+        }
+    }
+}
+
+/// EMI and return-path **Stitching Via** policies (ADR-0010).
+///
+/// By default (`EmiStitchingConfig::default()`), lightweight **Return-Path Vias** and the
+/// sparse-board stitching floor (`sparse_floor`) are enabled while board-edge **Via Fences**
+/// and periodic stitching grids remain opt-in (`None`). Use [`EmiStitchingConfig::disabled`]
+/// to disable all Stage 3b passes or [`EmiStitchingConfig::recommended`] for full shielding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmiStitchingConfig {
     /// Optional net-name allowlist restricting EMI stitching; `None` targets all nets with
@@ -157,22 +196,54 @@ pub struct EmiStitchingConfig {
     /// Optional deterministic cap on total EMI vias placed across all enabled passes
     /// (`None` = unlimited).
     pub max_vias: Option<usize>,
-    /// Optional **Return-Path Via** placement policy (`None` = disabled).
+    /// **Return-Path Via** placement policy (`Some(default)` by default; `None` = disabled).
     pub return_path: Option<ReturnPathStitchConfig>,
     /// Optional board-edge **Via Fence** policy (`None` = disabled).
     pub edge_fence: Option<ViaFenceConfig>,
     /// Optional periodic stitching grid policy (`None` = disabled).
     pub grid: Option<StitchGridConfig>,
+    /// Sparse-board **Stitching Via** floor policy (`Some(default)` by default; `None` = disabled).
+    pub sparse_floor: Option<SparseStitchFloorConfig>,
+}
+
+impl Default for EmiStitchingConfig {
+    fn default() -> Self {
+        Self {
+            target_nets: None,
+            extra_clearance: Nm(0),
+            max_vias: None,
+            return_path: Some(ReturnPathStitchConfig::default()),
+            edge_fence: None,
+            grid: None,
+            sparse_floor: Some(SparseStitchFloorConfig::default()),
+        }
+    }
 }
 
 impl EmiStitchingConfig {
-    /// Returns `true` if at least one optional EMI stitching sub-policy is enabled.
+    /// Returns `true` if at least one EMI stitching sub-policy is enabled.
     pub const fn is_enabled(&self) -> bool {
-        self.return_path.is_some() || self.edge_fence.is_some() || self.grid.is_some()
+        self.return_path.is_some()
+            || self.edge_fence.is_some()
+            || self.grid.is_some()
+            || self.sparse_floor.is_some()
     }
 
-    /// Convenience preset enabling **Return-Path Vias**, outer-perimeter **Via Fence**, and
-    /// periodic staggered stitching grid with ADR-0010 defaults.
+    /// Preset disabling all four Stage 3b EMI stitching sub-policies (`is_enabled() == false`).
+    pub const fn disabled() -> Self {
+        Self {
+            target_nets: None,
+            extra_clearance: Nm(0),
+            max_vias: None,
+            return_path: None,
+            edge_fence: None,
+            grid: None,
+            sparse_floor: None,
+        }
+    }
+
+    /// Opt-in full-shielding preset enabling **Return-Path Vias**, outer-perimeter **Via Fence**,
+    /// periodic staggered stitching grid, and sparse-board stitching floor with ADR-0010 defaults.
     pub fn recommended() -> Self {
         Self {
             target_nets: None,
@@ -181,6 +252,7 @@ impl EmiStitchingConfig {
             return_path: Some(ReturnPathStitchConfig::default()),
             edge_fence: Some(ViaFenceConfig::default()),
             grid: Some(StitchGridConfig::default()),
+            sparse_floor: Some(SparseStitchFloorConfig::default()),
         }
     }
 }
@@ -217,7 +289,8 @@ pub struct PourPipelineConfig {
     /// Emit merged inner + pipeline [`DebugOverlay`](pcb_core::DebugOverlay) layers
     /// (`true` default, ADR-0012).
     pub emit_debug_overlay: bool,
-    /// Optional EMI and return-path **Stitching Via** policies (ADR-0010; all `None` by default).
+    /// EMI and return-path **Stitching Via** policies (ADR-0010; `return_path` and `sparse_floor`
+    /// enabled by default, `edge_fence` and `grid` opt-in).
     pub emi: EmiStitchingConfig,
 }
 
@@ -274,16 +347,45 @@ mod tests {
         assert!(cfg.emit_debug_overlay);
         assert_eq!(cfg.emi, EmiStitchingConfig::default());
         assert_eq!(cfg.emi.extra_clearance, Nm(0));
-        assert!(!cfg.emi.is_enabled());
-        assert!(cfg.emi.return_path.is_none());
+        assert!(cfg.emi.is_enabled());
+        assert_eq!(cfg.emi.return_path, Some(ReturnPathStitchConfig::default()));
         assert!(cfg.emi.edge_fence.is_none());
         assert!(cfg.emi.grid.is_none());
+        assert_eq!(
+            cfg.emi.sparse_floor,
+            Some(SparseStitchFloorConfig::default())
+        );
+        assert_eq!(
+            cfg.emi.sparse_floor.as_ref().unwrap().min_vias,
+            DEFAULT_SPARSE_FLOOR_MIN_VIAS
+        );
+        assert_eq!(
+            cfg.emi.sparse_floor.as_ref().unwrap().min_spacing,
+            DEFAULT_SPARSE_FLOOR_MIN_SPACING
+        );
+
+        let dis = EmiStitchingConfig::disabled();
+        assert!(!dis.is_enabled());
+        assert!(dis.target_nets.is_none());
+        assert_eq!(dis.extra_clearance, Nm(0));
+        assert!(dis.max_vias.is_none());
+        assert!(dis.return_path.is_none());
+        assert!(dis.edge_fence.is_none());
+        assert!(dis.grid.is_none());
+        assert!(dis.sparse_floor.is_none());
+
+        let only_sparse = EmiStitchingConfig {
+            sparse_floor: Some(SparseStitchFloorConfig::default()),
+            ..EmiStitchingConfig::disabled()
+        };
+        assert!(only_sparse.is_enabled());
 
         let rec = EmiStitchingConfig::recommended();
         assert!(rec.is_enabled());
         assert_eq!(rec.return_path, Some(ReturnPathStitchConfig::default()));
         assert_eq!(rec.edge_fence, Some(ViaFenceConfig::default()));
         assert_eq!(rec.grid, Some(StitchGridConfig::default()));
+        assert_eq!(rec.sparse_floor, Some(SparseStitchFloorConfig::default()));
         assert_eq!(
             rec.return_path.unwrap().max_distance,
             DEFAULT_RETURN_PATH_MAX_DISTANCE
@@ -291,6 +393,8 @@ mod tests {
         assert_eq!(rec.edge_fence.unwrap().spacing, DEFAULT_VIA_FENCE_SPACING);
         assert_eq!(rec.grid.unwrap().pitch, DEFAULT_STITCH_GRID_PITCH);
         assert_eq!(DEFAULT_VIA_FENCE_EXTRA_INSET, Nm(250_000));
+        assert_eq!(DEFAULT_SPARSE_FLOOR_MIN_VIAS, 4);
+        assert_eq!(DEFAULT_SPARSE_FLOOR_MIN_SPACING, Nm(5_000_000));
     }
 
     #[test]
@@ -308,7 +412,8 @@ mod tests {
                     "extra_clearance_nm": 125000,
                     "return_path": {},
                     "edge_fence": { "perimeter_offset_nm": 750000 },
-                    "grid": { "pattern": "orthogonal" }
+                    "grid": { "pattern": "orthogonal" },
+                    "sparse_floor": { "min_vias": 6 }
                 }
             }"#,
         )
@@ -348,6 +453,19 @@ mod tests {
                 max_vias: None,
             })
         );
+        assert_eq!(
+            partial.emi.sparse_floor,
+            Some(SparseStitchFloorConfig {
+                min_vias: 6,
+                min_spacing: DEFAULT_SPARSE_FLOOR_MIN_SPACING,
+            })
+        );
+
+        let explicitly_disabled: PourPipelineConfig =
+            serde_json::from_str(r#"{ "emi": { "return_path": null, "sparse_floor": null } }"#)
+                .expect("explicit null disables defaults");
+        assert!(!explicitly_disabled.emi.is_enabled());
+        assert_eq!(explicitly_disabled.emi, EmiStitchingConfig::disabled());
     }
 
     #[test]
@@ -379,6 +497,10 @@ mod tests {
                     pattern: GridPattern::Orthogonal,
                     max_vias: Some(32),
                 }),
+                sparse_floor: Some(SparseStitchFloorConfig {
+                    min_vias: 6,
+                    min_spacing: Nm(3_500_000),
+                }),
             },
         };
 
@@ -391,6 +513,8 @@ mod tests {
         assert_eq!(value["emi"]["edge_fence"]["spacing_nm"], 2_500_000);
         assert_eq!(value["emi"]["edge_fence"]["perimeter_offset_nm"], 600_000);
         assert_eq!(value["emi"]["grid"]["pitch_nm"], 4_000_000);
+        assert_eq!(value["emi"]["sparse_floor"]["min_vias"], 6);
+        assert_eq!(value["emi"]["sparse_floor"]["min_spacing_nm"], 3_500_000);
 
         // Ensure old/unrenamed keys are not emitted on the wire.
         assert!(value.get("island_stitch_spacing").is_none());
@@ -401,6 +525,7 @@ mod tests {
         assert!(value["emi"]["edge_fence"].get("spacing").is_none());
         assert!(value["emi"]["edge_fence"].get("perimeter_offset").is_none());
         assert!(value["emi"]["grid"].get("pitch").is_none());
+        assert!(value["emi"]["sparse_floor"].get("min_spacing").is_none());
 
         let json_str = serde_json::to_string(&cfg).expect("serialize to json string");
         let round_tripped: PourPipelineConfig =
