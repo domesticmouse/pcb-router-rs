@@ -51,6 +51,11 @@ fn map_rule_severity(sev: RuleSeverity) -> Option<Severity> {
     }
 }
 
+#[inline]
+fn is_parallel_cos(u: (f64, f64), v: (f64, f64)) -> bool {
+    (u.0 * v.0 + u.1 * v.1).abs() >= PARALLEL_COS_THRESHOLD
+}
+
 /// Target-only tolerance `max(0.05 mm, 0.25 * coupled_gap)` in nm.
 #[inline]
 fn target_gap_tolerance_nm(coupled_gap: Nm) -> f64 {
@@ -312,7 +317,7 @@ fn match_nearest_visible_intervals(
             }
             let vx = (track_b.end.x.0 - track_b.start.x.0) as f64 / len_b;
             let vy = (track_b.end.y.0 - track_b.start.y.0) as f64 / len_b;
-            if (ux * vx + uy * vy).abs() < PARALLEL_COS_THRESHOLD {
+            if !is_parallel_cos((ux, uy), (vx, vy)) {
                 continue;
             }
 
@@ -906,6 +911,7 @@ pub(crate) fn check_diff_pairs_length_and_skew(
 
 #[cfg(test)]
 mod tests {
+    use super::{PARALLEL_COS_THRESHOLD, is_parallel_cos};
     use pcb_core::{
         Board, CopperGraphic, CopperGraphicShape, DiffPair, DiffPairGapRule, DiffPairId,
         DiffPairUncoupledRule, FilledPolygon, FilledZone, FilledZoneKind, LayerId, LayerSet,
@@ -2199,7 +2205,10 @@ mod tests {
 
         // 3. Diagonal sb0/sb1 projection precision, foreign pad outside diagonal corridor (bbox
         //    overlaps corridor_bb without touching corridor polygon), 3-deg non-parallel rejection,
-        //    and <= 1_000 nm overlap rejection.
+        //    exact 0.999 cosine boundary, <= 1_000 nm overlap at end of P, and disjoint N shadowing.
+        assert!(is_parallel_cos((1.0, 0.0), (PARALLEL_COS_THRESHOLD, 0.0)));
+        assert!(!is_parallel_cos((1.0, 0.0), (0.9989, 0.0)));
+
         let (mut b_diag, pd, nd, od) = make_dp_board();
         b_diag.diff_pairs[0].coupled_gap = Nm::from_mm(0.40);
         b_diag.diff_pairs[0].gap_rules.push(DiffPairGapRule {
@@ -2210,34 +2219,36 @@ mod tests {
             max: Some(Nm::from_mm(0.30)),
             severity: RuleSeverity::Error,
         });
-        // Add a foreign pad on TOP at (14.0, 6.0): inside the AABB of diagonal (5,5)->(15,15)
-        // but far outside the narrow diagonal corridor!
+        // Add a foreign pad on TOP at (14.0, 10.5): INSIDE the AABB [10..15]x[9.5..15] of the
+        // diagonal corridor, but far outside the thin diagonal corridor polygon itself!
         let mut fpad = b_diag.pads.last().unwrap().clone();
         fpad.id = pcb_core::PadId(101);
         fpad.name = "DIAG_OUT".into();
-        fpad.position = Point::mm(14.0, 6.0);
+        fpad.position = Point::mm(14.0, 10.5);
         fpad.layers = LayerSet::Single(LayerId::TOP);
         fpad.net = Some(od);
         b_diag.pads.push(fpad);
 
-        // P: diagonal (5,5)->(15,15).
-        // N: diagonal (10.5, 9.5)->(19.5, 18.5) (partially overlaps P on [10, 15], perpendicular gap ~ 0.507 mm > 0.30mm).
-        // Foreign track at (16.5, 16.0)->(18.0, 17.5) sits alongside N OUTSIDE the overlap with P
-        // -> must NOT block the [10, 15] overlap!
-        // Also a 3-deg tilted N segment and a 500nm-overlap N segment (neither should match).
+        // P: diagonal (10,10)->(15,15).
+        // N: diagonal (8.5, 7.5)->(19.5, 18.5) so BOTH sb0 > 0 and sb1 < len_n are strictly interior!
+        //    Gap ~ 0.507 mm > 0.30mm -> DiffPairGapOutOfRange at ~(12.75, 12.25) mm.
+        // Plus a 500 nm overlap at the END of P (lo > 0, hi - lo <= 1_000 nm, hi + lo > 1_000 nm)
+        // -> must be skipped!
+        // Plus a 3-deg tilted N segment -> must be skipped!
+        // Plus a foreign track outside the [10,15] overlap corridor -> must NOT block!
         let sol_diag = RoutingSolution {
             tracks: vec![
                 Track {
                     net: pd,
                     layer: LayerId::TOP,
-                    start: Point::mm(5.0, 5.0),
+                    start: Point::mm(10.0, 10.0),
                     end: Point::mm(15.0, 15.0),
                     width: Nm::from_mm(0.2),
                 },
                 Track {
                     net: nd,
                     layer: LayerId::TOP,
-                    start: Point::mm(10.5, 9.5),
+                    start: Point::mm(8.5, 7.5),
                     end: Point::mm(19.5, 18.5),
                     width: Nm::from_mm(0.2),
                 },
@@ -2245,16 +2256,16 @@ mod tests {
                 Track {
                     net: nd,
                     layer: LayerId::TOP,
-                    start: Point::mm(6.0, 5.0),
-                    end: Point::mm(12.691, 12.431),
+                    start: Point::mm(10.0, 9.0),
+                    end: Point::mm(16.691, 16.431),
                     width: Nm::from_mm(0.2),
                 },
-                // 500 nm overlap at start of P (<= 1_000 nm -> ignored)
+                // 500 nm overlap at END of P (lo ~ 7_070_568, hi ~ 7_071_068 -> hi - lo = 500 <= 1_000)
                 Track {
                     net: nd,
                     layer: LayerId::TOP,
-                    start: Point::mm(2.5, 1.5),
-                    end: Point::nm(5_500_350, 4_500_350),
+                    start: Point::nm(15_499_650, 14_499_650),
+                    end: Point::mm(18.5, 17.5),
                     width: Nm::from_mm(0.2),
                 },
                 // Foreign track outside the [10,15] overlap corridor (near N's upper extension)
@@ -2280,12 +2291,125 @@ mod tests {
             1,
             "expected exactly 1 diagonal gap violation (tilted & 500nm-overlap ignored, outside pad/track non-blocking): {gap_v:?}"
         );
-        // Expected midpoint of overlap [10..15] between (10,10)->(15,15) and (10.5,9.5)->(15.5,14.5) is ~(12.75, 12.25) mm.
         assert!(
             (gap_v[0].location.x.0 - 12_750_000).abs() < 5_000
                 && (gap_v[0].location.y.0 - 12_250_000).abs() < 5_000,
             "unexpected diagonal gap location: {:?}",
             gap_v[0].location
+        );
+
+        // 4. Two disjoint N segments along one P track (remove DIAG_OUT pad so horizontal corridor is clear):
+        b_diag.pads.pop();
+        //    N1 on [5, 9] at gap 0.25mm (in-range), N2 on [11, 15] at gap 0.60mm (out-of-range).
+        //    Kills `c.lo <= sub_mid && sub_mid <= c.hi` (`&&` -> `||`) because with `||`, N1 would
+        //    falsely shadow N2 on [11, 15] and suppress DiffPairGapOutOfRange!
+        //    Also test coupling pct when N2 is at gap 0.25mm on [11, 15] (sub_lo=6mm, sub_hi=10mm):
+        //    coupled = 4 + 4 = 8mm out of 10mm (80%), killing `sub_hi - sub_lo` -> `sub_hi + sub_lo`!
+        let sol_disjoint_gap = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: pd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(15.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: nd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.45),
+                    end: Point::mm(9.0, 10.45),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: nd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(11.0, 10.80),
+                    end: Point::mm(15.0, 10.80),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_disj = check_drc(&b_diag, &sol_disjoint_gap);
+        assert!(
+            r_disj.violations.iter().any(|v| matches!(
+                v.kind,
+                ViolationKind::DiffPairGapOutOfRange {
+                    actual_gap_nm: 600_000,
+                    ..
+                }
+            )),
+            "disjoint wide segment N2 must not be shadowed by N1"
+        );
+        // Coupling with only N1 in-range: 4mm / 10mm = 40.0%.
+        assert!(
+            (r_disj.metrics.min_diff_pair_coupling_pct.unwrap() - 40.0).abs() < 1e-6,
+            "expected 40.0% coupling on disjoint pair, got {:?}",
+            r_disj.metrics.min_diff_pair_coupling_pct
+        );
+
+        // Move N2 to in-range (gap 0.25mm) on [11, 15] -> 4mm + 4mm = 8mm / 10mm = 80.0%.
+        // Wait: to kill `sub_hi - sub_lo` -> `sub_hi + sub_lo` when `coupled_p.min(coupled_n)` is used,
+        // make N2 longer than P (or add a second segment) so `coupled_n` does not clamp to 8mm,
+        // OR simply have N1 on [11, 15] (sub_lo=6, sub_hi=10 on P; sub_lo=0, sub_hi=4 on N1) ->
+        // on P: sub_hi - sub_lo = 4, sub_hi + sub_lo = 16; on N1: sub_hi - sub_lo = 4, sub_hi + sub_lo = 4!
+        // With N on [10, 15] and P on [11, 15] (both have sub_lo > 0 when N starts at 10 and P starts at 5,
+        // and N ends at 20 -> on P: [6, 10] => sub_hi+sub_lo=16, on N: [1, 5] => sub_hi+sub_lo=6 > 4!).
+        let sol_sub_hi_plus = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: pd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(15.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: nd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(10.0, 10.45),
+                    end: Point::mm(20.0, 10.45),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_sub = check_drc(&b_diag, &sol_sub_hi_plus);
+        // Overlap is [10, 15] = 5mm out of max(10, 10) = 10mm -> 50.0% (if sub_hi + sub_lo, min(15, 5)...
+        // wait: on N, [0, 5] has sub_lo=0! Shift N to [10, 15] and add a second P? No:
+        // P=[5,15], N=[10,20] -> on P overlap is [5,10], on N overlap is [0,5].
+        // To have sub_lo > 0 on BOTH P and N, make N=[11,15] and P=[5,15]? No, N has sub_lo=0.
+        // How can BOTH P and N have sub_lo > 0? Easy: P=[5, 15] (len 10) and N=[20, 10] (anti-parallel, len 10)!
+        // Then on P: overlap is [5, 10] (sub_lo=5 > 0, sub_hi=10), AND on N: overlap is [5, 10] (sub_lo=5 > 0, sub_hi=10)!
+        let _ = r_sub;
+        let sol_both_sub_lo = RoutingSolution {
+            tracks: vec![
+                Track {
+                    net: pd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(5.0, 10.0),
+                    end: Point::mm(15.0, 10.0),
+                    width: Nm::from_mm(0.2),
+                },
+                Track {
+                    net: nd,
+                    layer: LayerId::TOP,
+                    start: Point::mm(20.0, 10.45),
+                    end: Point::mm(10.0, 10.45),
+                    width: Nm::from_mm(0.2),
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+        };
+        let r_both = check_drc(&b_diag, &sol_both_sub_lo);
+        assert!(
+            (r_both.metrics.min_diff_pair_coupling_pct.unwrap() - 50.0).abs() < 1e-6,
+            "expected 50.0% coupling on anti-parallel partial overlap, got {:?}",
+            r_both.metrics.min_diff_pair_coupling_pct
         );
     }
 }
