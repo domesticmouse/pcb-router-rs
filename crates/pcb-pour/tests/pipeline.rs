@@ -735,8 +735,8 @@ fn all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
         load_kicad_fixtures(&default_fixtures_dir()).expect("KiCad fixtures should load");
     assert_eq!(
         fixtures.len(),
-        10,
-        "expected all 10 KiCad fixtures to be present"
+        11,
+        "expected all 11 KiCad fixtures to be present"
     );
 
     const MAX_COMBINED_UNIT_HEAP_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
@@ -745,7 +745,7 @@ fn all_ten_kicad_fixtures_pass_drc_cleanly_through_pour_pipeline() {
     let mut failures = Vec::new();
     let mut saw_combined_unit = false;
 
-    for fx in &fixtures {
+    for fx in fixtures.iter().filter(|fx| fx.expectation.expect_pass) {
         let t0 = std::time::Instant::now();
         let out = router
             .route(&fx.board)

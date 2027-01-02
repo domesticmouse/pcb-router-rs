@@ -760,7 +760,7 @@ fn kicad_cli_thermal_starved_spokes_and_real_fixtures_parity() {
         "kicad-cli must not flag TP_CIRCLE_45, TP_RECT_2, or TP_SOLID, got items: {item_descs:?}"
     );
 
-    // 2. All 9 real `.kicad_pro` fixtures match `kicad-cli 10.0.1` on `starved_thermal` count (0).
+    // 2. All 10 real `.kicad_pro` fixtures match `kicad-cli 10.0.1` on `starved_thermal` count (0).
     let fixtures = load_kicad_fixtures(&default_fixtures_dir()).expect("load fixtures/kicad");
     let pro_fixtures: Vec<_> = fixtures
         .into_iter()
@@ -768,8 +768,8 @@ fn kicad_cli_thermal_starved_spokes_and_real_fixtures_parity() {
         .collect();
     assert_eq!(
         pro_fixtures.len(),
-        9,
-        "expected all 9 real .kicad_pro fixtures to load min_resolved_spokes"
+        10,
+        "expected all 10 real .kicad_pro fixtures to load min_resolved_spokes"
     );
     with_thread_pool(None, || {
         pro_fixtures.par_iter().for_each(|rfx| {
@@ -805,8 +805,8 @@ fn kicad_cli_local_pad_clearance_real_fixtures_parity() {
         .collect();
     assert_eq!(
         local_clr_fixtures.len(),
-        8,
-        "expected exactly 8 real fixtures with local pad clearances, got: {:?}",
+        9,
+        "expected exactly 9 real fixtures with local pad clearances, got: {:?}",
         local_clr_fixtures.iter().map(|f| &f.id).collect::<Vec<_>>()
     );
 
@@ -2187,13 +2187,17 @@ fn kicad_cli_all_ten_real_fixtures_routed_poured_parity_and_fab_exports() {
     let fixtures = load_kicad_fixtures(&default_fixtures_dir()).expect("load fixtures/kicad");
     assert_eq!(
         fixtures.len(),
-        10,
-        "expected all 10 real KiCad fixtures in {}",
+        11,
+        "expected all 11 real KiCad fixtures in {}",
         default_fixtures_dir().display()
     );
+    let passing_fixtures: Vec<_> = fixtures
+        .into_iter()
+        .filter(|fx| fx.expectation.expect_pass)
+        .collect();
 
     let failures: Vec<String> = with_thread_pool(None, || {
-        fixtures
+        passing_fixtures
             .par_iter()
             .flat_map_iter(|fx| {
                 let source = fs::read_to_string(&fx.path)
