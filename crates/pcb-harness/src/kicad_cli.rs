@@ -206,6 +206,120 @@ impl KicadDrcViolation {
     pub fn is_error(&self) -> bool {
         self.severity.eq_ignore_ascii_case("error")
     }
+
+    /// Extract structured length / skew measurements from `length_out_of_range` or
+    /// `skew_out_of_range` descriptions reported by `kicad-cli pcb drc --format json`.
+    ///
+    /// Parses:
+    /// - `length_out_of_range`: `"... (rule '<name>' ...; actual <val> mm)"`
+    /// - `skew_out_of_range`: `"... (rule '<name>' ...; actual <skew> mm; target net length <target> mm ...; actual <len> mm)"`
+    /// - Net name from the first bracketed `[NET]` token in `self.items`.
+    pub fn parse_length_or_skew(&self) -> Option<KicadLengthSkewMeasurement> {
+        if self.kind != "length_out_of_range" && self.kind != "skew_out_of_range" {
+            return None;
+        }
+        let actuals = extract_all_mm_values_after(&self.description, "actual ");
+        if actuals.is_empty() {
+            return None;
+        }
+        let (actual_mm, actual_skew_mm) = if self.kind == "skew_out_of_range" && actuals.len() >= 2
+        {
+            (*actuals.last()?, Some(actuals[0]))
+        } else {
+            (actuals[0], None)
+        };
+        let target_mm = extract_all_mm_values_after(&self.description, "target net length ")
+            .into_iter()
+            .next();
+        let rule_name = extract_single_quoted_after(&self.description, "rule ");
+        let net_name = self
+            .items
+            .iter()
+            .find_map(|item| extract_bracketed_net_name(&item.description));
+
+        Some(KicadLengthSkewMeasurement {
+            kind: self.kind.clone(),
+            severity: self.severity.clone(),
+            net_name,
+            rule_name,
+            actual_mm,
+            actual_skew_mm,
+            target_mm,
+        })
+    }
+}
+
+/// Typed measurement extracted from a `kicad-cli` `length_out_of_range` or `skew_out_of_range`
+/// violation description.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KicadLengthSkewMeasurement {
+    /// KiCad DRC rule type (`"length_out_of_range"` or `"skew_out_of_range"`).
+    pub kind: String,
+    /// Reported severity (e.g. `"error"`, `"warning"`).
+    pub severity: String,
+    /// Net name extracted from the involved item description (`[NET_NAME]`), if present.
+    pub net_name: Option<String>,
+    /// Rule name extracted from `rule '<name>'`, if present.
+    pub rule_name: Option<String>,
+    /// Measured net length in millimeters (`actual <val> mm`).
+    pub actual_mm: f64,
+    /// Signed skew in millimeters (`actual <skew> mm`) for `skew_out_of_range` violations.
+    pub actual_skew_mm: Option<f64>,
+    /// Reference/target net length in millimeters (`target net length <val> mm`) for skew violations.
+    pub target_mm: Option<f64>,
+}
+
+/// Parse leading `major.minor` integers from a KiCad version string (e.g. `"10.0.9"` -> `Some((10, 0))`).
+pub fn parse_kicad_version_major_minor(version: &str) -> Option<(u32, u32)> {
+    let trimmed = version.trim();
+    let mut parts = trimmed.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if minor_digits.is_empty() {
+        return None;
+    }
+    let minor: u32 = minor_digits.parse().ok()?;
+    Some((major, minor))
+}
+
+fn extract_all_mm_values_after(text: &str, prefix: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let num_end = after
+            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
+            .unwrap_or(after.len());
+        let num_str = &after[..num_end];
+        let trailing = after[num_end..].trim_start();
+        if trailing.starts_with("mm")
+            && let Ok(val) = num_str.parse::<f64>()
+        {
+            out.push(val);
+        }
+        rest = after;
+    }
+    out
+}
+
+fn extract_single_quoted_after(text: &str, prefix: &str) -> Option<String> {
+    let pos = text.find(prefix)?;
+    let after = &text[pos + prefix.len()..];
+    let after_quote = after.strip_prefix('\'')?;
+    let end = after_quote.find('\'')?;
+    Some(after_quote[..end].to_string())
+}
+
+fn extract_bracketed_net_name(desc: &str) -> Option<String> {
+    let start = desc.find('[')?;
+    let rest = &desc[start + 1..];
+    let end = rest.find(']')?;
+    let name = &rest[..end];
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 #[derive(Deserialize)]
@@ -272,6 +386,27 @@ impl KicadDrcReport {
         self.error_count() == 0
             && self.unconnected_items.is_empty()
             && self.schematic_parity.is_empty()
+    }
+
+    /// Parse `(major, minor)` from [`Self::kicad_version`] (e.g. `"10.0.9"` -> `Some((10, 0))`).
+    pub fn kicad_version_major_minor(&self) -> Option<(u32, u32)> {
+        parse_kicad_version_major_minor(&self.kicad_version)
+    }
+
+    /// Returns `true` iff the reported KiCad version is `>= 9.0` (the first version supporting
+    /// `(within_diff_pairs)` on `.kicad_dru` `skew` constraints).
+    pub fn supports_within_diff_pairs(&self) -> bool {
+        self.kicad_version_major_minor()
+            .is_some_and(|(major, _)| major >= 9)
+    }
+
+    /// Extract typed length and skew measurements from all `length_out_of_range` and
+    /// `skew_out_of_range` violations in this report.
+    pub fn length_and_skew_measurements(&self) -> Vec<KicadLengthSkewMeasurement> {
+        self.violations
+            .iter()
+            .filter_map(KicadDrcViolation::parse_length_or_skew)
+            .collect()
     }
 
     /// Human-readable summary of errors, unconnected items, schematic parity issues, and warnings.
@@ -1011,5 +1146,73 @@ mod tests {
             message: "bad json".to_string(),
         };
         assert!(report_err.source().is_none());
+    }
+
+    #[test]
+    fn parse_kicad_version_major_minor_handles_release_and_prerelease_strings() {
+        assert_eq!(parse_kicad_version_major_minor("10.0.9"), Some((10, 0)));
+        assert_eq!(parse_kicad_version_major_minor("9.0.1-rc1"), Some((9, 0)));
+        assert_eq!(parse_kicad_version_major_minor("8.0.7"), Some((8, 0)));
+        assert_eq!(parse_kicad_version_major_minor("invalid"), None);
+
+        let mut rep = KicadDrcReport {
+            kicad_version: "9.0.0".to_string(),
+            ..Default::default()
+        };
+        assert!(rep.supports_within_diff_pairs());
+        rep.kicad_version = "8.0.9".to_string();
+        assert!(!rep.supports_within_diff_pairs());
+    }
+
+    #[test]
+    fn parse_length_and_skew_measurements_from_drc_report() {
+        let json = r#"{
+            "kicad_version": "10.0.9",
+            "source": "test.kicad_pcb",
+            "coordinate_units": "mm",
+            "violations": [
+                {
+                    "type": "length_out_of_range",
+                    "severity": "error",
+                    "description": "Track length out of range (rule 'all_len' min length 500.0000 mm; actual 7.8512 mm)",
+                    "items": [
+                        { "description": "Track (arc) [ARC_NET] on F.Cu, length 7.8540 mm" }
+                    ]
+                },
+                {
+                    "type": "skew_out_of_range",
+                    "severity": "warning",
+                    "description": "Skew between tracks out of range (rule 'intra_skew' max skew 0.3000 mm; actual -0.5000 mm; target net length 10.5000 mm (from PAIR1_N); actual 10.0000 mm)",
+                    "items": [
+                        { "description": "Track [PAIR1_P] on F.Cu, length 10.0000 mm" }
+                    ]
+                },
+                {
+                    "type": "clearance",
+                    "severity": "error",
+                    "description": "Clearance violation",
+                    "items": []
+                }
+            ],
+            "unconnected_items": [],
+            "schematic_parity": []
+        }"#;
+        let report = parse_drc_report_json(json, false).unwrap();
+        assert!(report.supports_within_diff_pairs());
+        let meas = report.length_and_skew_measurements();
+        assert_eq!(meas.len(), 2);
+        assert_eq!(meas[0].kind, "length_out_of_range");
+        assert_eq!(meas[0].net_name.as_deref(), Some("ARC_NET"));
+        assert_eq!(meas[0].rule_name.as_deref(), Some("all_len"));
+        assert!((meas[0].actual_mm - 7.8512).abs() < 1e-6);
+        assert_eq!(meas[0].actual_skew_mm, None);
+
+        assert_eq!(meas[1].kind, "skew_out_of_range");
+        assert_eq!(meas[1].severity, "warning");
+        assert_eq!(meas[1].net_name.as_deref(), Some("PAIR1_P"));
+        assert_eq!(meas[1].rule_name.as_deref(), Some("intra_skew"));
+        assert!((meas[1].actual_mm - 10.0).abs() < 1e-6);
+        assert!((meas[1].actual_skew_mm.unwrap() - (-0.5)).abs() < 1e-6);
+        assert!((meas[1].target_mm.unwrap() - 10.5).abs() < 1e-6);
     }
 }

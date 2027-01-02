@@ -1,51 +1,23 @@
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
 
+use common::{export_stage_and_verify, kicad_cli_or_skip};
 use rayon::prelude::*;
 
 use pcb_core::{Board, LayerId, NetId, Nm, Router, RoutingSolution, ViaInPadPolicy, ViaProtection};
 use pcb_drc::{Severity, ViaInPadReason, ViolationKind, check_drc};
-use pcb_harness::kicad_cli::{KicadBoardVerification, KicadCli, stage_exported_pcb};
+use pcb_harness::kicad_cli::stage_exported_pcb;
 use pcb_harness::{
     default_fixtures_dir, default_synthetic_fixtures_dir, discover_synthetic_kicad_fixtures,
     load_kicad_fixtures, load_kicad_fixtures_filtered, load_synthetic_kicad_fixture,
     with_thread_pool,
 };
-use pcb_io::{
-    KicadExportOptions, KicadLoadOptions, KicadMetadata, export_kicad_pcb_str, parse_kicad_pcb_str,
-};
+use pcb_io::{KicadExportOptions, KicadLoadOptions, export_kicad_pcb_str, parse_kicad_pcb_str};
 use pcb_pour::{PourPipeline, fill_zones};
 use pcb_router_grid::GridRouter;
 use pcb_router_shape::ShapeRouter;
-
-fn kicad_cli_or_skip() -> Option<KicadCli> {
-    KicadCli::from_env().expect("invalid PCB_KICAD_VERIFY or missing kicad-cli")
-}
-
-fn export_stage_and_verify(
-    cli: &KicadCli,
-    pcb_path: &Path,
-    source: &str,
-    board: &Board,
-    solution: &RoutingSolution,
-    metadata: &KicadMetadata,
-    label: &str,
-) -> KicadBoardVerification {
-    let exported = export_kicad_pcb_str(
-        source,
-        board,
-        solution,
-        metadata,
-        &KicadExportOptions::default(),
-    )
-    .unwrap_or_else(|e| panic!("export failed for {label}: {e}"));
-    let stage_dir = tempfile::tempdir().expect("tempdir for staged export");
-    let staged_pcb = stage_exported_pcb(pcb_path, &exported, stage_dir.path())
-        .unwrap_or_else(|e| panic!("staging failed for {label}: {e}"));
-    cli.verify_board(&staged_pcb)
-        .unwrap_or_else(|e| panic!("kicad-cli verify failed for {label}: {e}"))
-}
 
 #[test]
 fn roundtrip_sch_parity_kicad_free_zero_nm_roundtrip() {

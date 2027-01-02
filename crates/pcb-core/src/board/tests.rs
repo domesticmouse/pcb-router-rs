@@ -3298,6 +3298,51 @@ fn downward_only_intra_pair_clearance_and_pad_precedence() {
         board.effective_pad_clearance(pad_ref, Some(dp_n)),
         Nm::from_um(180)
     );
+    assert_eq!(
+        board.effective_pad_clearance_on_layer(pad_ref, Some(dp_n), LayerId::TOP),
+        Nm::from_um(180)
+    );
+    assert_eq!(
+        board.effective_pad_zone_clearance_on_layer(
+            pad_ref,
+            dp_n,
+            Some(Nm::from_um(220)),
+            LayerId::TOP
+        ),
+        Nm::from_um(180)
+    );
+
+    // Without local Pad::clearance, effective_pad_zone_clearance_on_layer applies layer-scoped
+    // intra-pair clearance reduction and maxes with zone_clearance.
+    let pad_mut = board.pads.iter_mut().find(|p| p.id == pad_id).unwrap();
+    pad_mut.clearance = None;
+    board.diff_pairs[0].intra_pair_clearance = None;
+    board.diff_pairs[0].gap_rules = vec![DiffPairGapRule {
+        name: "top_only".into(),
+        layers: LayerSet::Single(LayerId::TOP),
+        min: Some(Nm::from_um(140)),
+        opt: None,
+        max: None,
+        severity: RuleSeverity::Error,
+    }];
+    let pad_ref = board.pads.iter().find(|p| p.id == pad_id).unwrap();
+    assert_eq!(
+        board.effective_pad_zone_clearance_on_layer(pad_ref, dp_n, None, LayerId::TOP),
+        Nm::from_um(140)
+    );
+    assert_eq!(
+        board.effective_pad_zone_clearance_on_layer(
+            pad_ref,
+            dp_n,
+            Some(Nm::from_um(160)),
+            LayerId::TOP
+        ),
+        Nm::from_um(160)
+    );
+    assert_eq!(
+        board.effective_pad_zone_clearance_on_layer(pad_ref, dp_n, None, LayerId::BOTTOM),
+        Nm::from_um(200)
+    );
 }
 
 #[test]

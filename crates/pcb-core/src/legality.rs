@@ -740,7 +740,10 @@ pub fn check_track_pad(
     if pad.net == Some(net) {
         return PairClearanceOutcome::default();
     }
-    let copper_req = board.effective_pad_clearance(pad, Some(net)).0 as f64 + margin.extra_f64();
+    let copper_req = board
+        .effective_pad_clearance_on_layer(pad, Some(net), layer)
+        .0 as f64
+        + margin.extra_f64();
     let hole_req = hole_clearance_required_nm(board, margin);
 
     if is_barrel_only_on_layer(pad, layer) {
@@ -946,7 +949,7 @@ pub fn check_via_via(
     }
 
     // 2. Find worst-case shared spanned layer and per-via flashing presence.
-    let mut best_shared: Option<(LayerId, f64, f64)> = None;
+    let mut best_shared: Option<(LayerId, f64, f64, Nm)> = None;
     let mut a_flashed_any = false;
     let mut b_flashed_any = false;
     for &l in valid_layers {
@@ -965,20 +968,21 @@ pub fn check_via_via(
             } else {
                 via_b.drill.half_f64()
             };
-            if best_shared.is_none_or(|(_, ba, bb)| (ra + rb) > (ba + bb)) {
-                best_shared = Some((l, ra, rb));
+            let layer_clr =
+                net_index.effective_clearance_on_layer(Some(via_a.net), Some(via_b.net), l);
+            if best_shared.is_none_or(|(_, ba, bb, bc)| {
+                (ra + rb + layer_clr.0 as f64) > (ba + bb + bc.0 as f64)
+            }) {
+                best_shared = Some((l, ra, rb, layer_clr));
             }
         }
     }
 
-    let Some((shared_layer, best_ra, best_rb)) = best_shared else {
+    let Some((shared_layer, best_ra, best_rb, layer_clr)) = best_shared else {
         return outcome;
     };
 
-    let copper_req = net_index
-        .effective_clearance(Some(via_a.net), Some(via_b.net))
-        .0 as f64
-        + margin.extra_f64();
+    let copper_req = layer_clr.0 as f64 + margin.extra_f64();
     let hole_req = hole_clearance_required_nm(board, margin);
     let center_dist = via_a.position.distance_nm(via_b.position);
     let loc = Point::nm(
@@ -1014,6 +1018,27 @@ pub fn check_via_via(
     }
 
     outcome
+}
+
+/// Pick the first layer in `valid_layers` satisfying `pred` that maximizes
+/// `board.effective_pad_clearance_on_layer(pad, Some(via_net), l)` (first-wins on ties).
+fn strictest_pad_layer(
+    valid_layers: &[LayerId],
+    board: &Board,
+    pad: &Pad,
+    via_net: NetId,
+    mut pred: impl FnMut(LayerId) -> bool,
+) -> Option<LayerId> {
+    let mut best: Option<(LayerId, Nm)> = None;
+    for &l in valid_layers {
+        if pred(l) {
+            let clr = board.effective_pad_clearance_on_layer(pad, Some(via_net), l);
+            if best.is_none_or(|(_, best_clr)| clr > best_clr) {
+                best = Some((l, clr));
+            }
+        }
+    }
+    best.map(|(l, _)| l)
 }
 
 /// Evaluate all pairwise rules between a via and a pad: **Drill Overlap**, **Hole-to-Hole**,
@@ -1071,23 +1096,25 @@ pub fn check_via_pad(
     }
 
     // 3. Foreign / unconnected / NPTH pad clearances.
-    let copper_req =
-        board.effective_pad_clearance(pad, Some(via.net)).0 as f64 + margin.extra_f64();
     let hole_req = hole_clearance_required_nm(board, margin);
     let via_r = via.diameter.half_f64();
 
-    let both_flashed_layer = valid_layers.iter().copied().find(|&l| {
+    let both_flashed_layer = strictest_pad_layer(valid_layers, board, pad, via.net, |l| {
         via_has_flashed_ring(via, l) && pad.layers.contains(l) && !is_barrel_only_on_layer(pad, l)
     });
 
     if let Some(shared_layer) = both_flashed_layer {
+        let layer_copper_req = board
+            .effective_pad_clearance_on_layer(pad, Some(via.net), shared_layer)
+            .0 as f64
+            + margin.extra_f64();
         outcome.primary_layer = Some(shared_layer);
         let cp = point_to_pad_closest_nm(via.position, pad);
         let actual_cu = cp.distance_nm - via_r;
-        if violates_clearance(actual_cu, copper_req, margin.tolerance_nm) {
+        if violates_clearance(actual_cu, layer_copper_req, margin.tolerance_nm) {
             outcome.primary.copper = Some(ClearanceHit {
                 actual_nm: actual_cu,
-                required_nm: copper_req,
+                required_nm: layer_copper_req,
                 location: cp.midpoint(),
             });
         }
@@ -1110,17 +1137,22 @@ pub fn check_via_pad(
             }
         }
     } else {
-        let pad_flashed_via_barrel_layer = valid_layers.iter().copied().find(|&l| {
-            via.spans_layer(l) && pad.layers.contains(l) && !is_barrel_only_on_layer(pad, l)
-        });
+        let pad_flashed_via_barrel_layer =
+            strictest_pad_layer(valid_layers, board, pad, via.net, |l| {
+                via.spans_layer(l) && pad.layers.contains(l) && !is_barrel_only_on_layer(pad, l)
+            });
         let mut checked_pad_flashed = false;
         if let Some(shared_layer) = pad_flashed_via_barrel_layer {
             checked_pad_flashed = true;
             outcome.primary_layer = Some(shared_layer);
+            let layer_copper_req = board
+                .effective_pad_clearance_on_layer(pad, Some(via.net), shared_layer)
+                .0 as f64
+                + margin.extra_f64();
             let cp = point_to_pad_closest_nm(via.position, pad);
             let actual = cp.distance_nm - via.drill.half_f64();
             outcome.primary =
-                evaluate_barrel_only(actual, copper_req, hole_req, cp.midpoint(), margin);
+                evaluate_barrel_only(actual, layer_copper_req, hole_req, cp.midpoint(), margin);
         }
         if let Some(report_layer) = widest_via_layer(via, valid_layers, |l| {
             !checked_pad_flashed || via_has_flashed_ring(via, l)
@@ -1129,7 +1161,11 @@ pub fn check_via_pad(
             via.copper_diameter_on(report_layer).half_f64(),
             pad,
         ) {
-            let res = evaluate_barrel_only(actual, copper_req, hole_req, loc, margin);
+            let layer_copper_req = board
+                .effective_pad_clearance_on_layer(pad, Some(via.net), report_layer)
+                .0 as f64
+                + margin.extra_f64();
+            let res = evaluate_barrel_only(actual, layer_copper_req, hole_req, loc, margin);
             if !checked_pad_flashed {
                 outcome.primary_layer = Some(report_layer);
                 outcome.primary = res;
@@ -2863,5 +2899,210 @@ mod tests {
             LegalityMargin::DRC,
         );
         assert!(vcg_z.copper.is_some() && vcg_z.hole.is_none());
+    }
+
+    #[test]
+    fn check_via_via_selects_strictest_layer_clearance_and_via_pad_barrel_honors_extra_margin() {
+        use crate::board::{DiffPair, DiffPairGapRule, RuleSeverity};
+        use crate::ids::DiffPairId;
+
+        let mut b = Board::builder("dp_via_layer", Rect::from_mm(0.0, 0.0, 30.0, 30.0));
+        let n_p = b.add_net("DP_P");
+        let n_n = b.add_net("DP_N");
+        b.add_smd_circle_pad(
+            "S1",
+            Point::mm(20.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(n_n),
+        );
+        b.add_tht_pad(
+            "T1",
+            Point::mm(20.0, 20.0),
+            Nm::from_mm(1.0),
+            Nm::from_um(500),
+            Some(n_n),
+        );
+        let mut board = b.build();
+        board.pads[1].layers = LayerSet::Some(vec![]);
+        board.rules.clearance = Nm::from_um(250);
+        board.rules.min_clearance = Some(Nm::from_um(100));
+        board.diff_pairs.push(DiffPair {
+            id: DiffPairId(0),
+            name: "DP".into(),
+            pos: n_p,
+            neg: n_n,
+            trace_width: Nm::from_um(200),
+            coupled_gap: Nm::from_um(150),
+            via_gap: Nm::from_um(250),
+            intra_pair_clearance: None,
+            gap_rules: vec![DiffPairGapRule {
+                name: "top_tight".into(),
+                layers: LayerSet::Single(LayerId::TOP),
+                min: Some(Nm::from_um(120)),
+                opt: None,
+                max: None,
+                severity: RuleSeverity::Error,
+            }],
+            uncoupled_rules: vec![],
+        });
+        let net_index = NetClearanceIndex::new(&board);
+        let valid_layers = vec![LayerId::TOP, LayerId::BOTTOM];
+
+        // Two through-vias (diam 0.6mm, drill 0.3mm) separated by 0.80mm center-to-center:
+        // edge-to-edge gap = 0.20mm -> passes TOP (0.12mm) but fails BOTTOM (0.25mm).
+        // Selecting strictest (ra + rb + layer_clr) must pick BOTTOM and report a violation!
+        let va = make_via(
+            n_p,
+            Point::mm(10.0, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let vb = make_via(
+            n_n,
+            Point::mm(10.8, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let vv = check_via_via(
+            &va,
+            &vb,
+            &valid_layers,
+            &board,
+            &net_index,
+            LegalityMargin::DRC,
+        );
+        assert_eq!(vv.layer, Some(LayerId::BOTTOM));
+        assert!(vv.clearance.copper.is_some());
+
+        // Barrel-only via-to-pad checks with non-zero extra_clearance_nm (`LegalityMargin::pour(250_000)`):
+        // 1. Unflashed via on TOP (drill 0.3mm -> r=0.15mm) next to TOP SMD pad (1.0mm -> r=0.5mm):
+        //    center_dist = 0.95mm -> barrel sep = 0.30mm (> 0.12mm TOP, < 0.12mm + 0.25mm = 0.37mm).
+        let mut unflashed_via = make_via(
+            n_p,
+            Point::mm(20.95, 10.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        unflashed_via.remove_unused_layers = true;
+        unflashed_via.keep_end_layers = false;
+        unflashed_via.flashed_layers = Some(LayerSet::Single(LayerId::BOTTOM));
+        let smd_pad = &board.pads[0];
+        let vp_extra = check_via_pad(
+            &unflashed_via,
+            smd_pad,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::pour(250_000),
+        );
+        assert_eq!(
+            vp_extra
+                .primary
+                .copper
+                .expect("expected violation")
+                .required_nm,
+            120_000.0 + 250_000.0
+        );
+        let vp_no_extra = check_via_pad(
+            &unflashed_via,
+            smd_pad,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::DRC,
+        );
+        assert!(vp_no_extra.primary.copper.is_none());
+
+        // 2. Unflashed THT pad (drill 0.5mm -> r=0.25mm) next to flashed via (diam 0.6mm -> r=0.3mm):
+        //    center_dist = 0.85mm -> sep = 0.30mm (> 0.12mm TOP, < 0.12mm + 0.25mm = 0.37mm).
+        let tht_unflashed = &board.pads[1];
+        let flashed_via = make_via(
+            n_p,
+            Point::mm(20.85, 20.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let vp_tht_extra = check_via_pad(
+            &flashed_via,
+            tht_unflashed,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::pour(250_000),
+        );
+        assert_eq!(
+            vp_tht_extra
+                .primary
+                .copper
+                .expect("expected violation")
+                .required_nm,
+            120_000.0 + 250_000.0
+        );
+        let vp_tht_no_extra = check_via_pad(
+            &flashed_via,
+            tht_unflashed,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::DRC,
+        );
+        assert!(vp_tht_no_extra.primary.copper.is_none());
+
+        // 3. Both-flashed through-via + THT pad picks strictest shared layer (BOTTOM 0.25mm > TOP 0.12mm):
+        //    pad r=0.5mm, via r=0.3mm, center_dist=1.0mm -> gap=0.20mm -> passes TOP, fails BOTTOM!
+        let mut tht_flashed = board.pads[1].clone();
+        tht_flashed.layers = LayerSet::All;
+        let via_near_tht = make_via(
+            n_p,
+            Point::mm(21.0, 20.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let vp_strict = check_via_pad(
+            &via_near_tht,
+            &tht_flashed,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::DRC,
+        );
+        assert_eq!(vp_strict.primary_layer, Some(LayerId::BOTTOM));
+        assert!(vp_strict.primary.copper.is_some());
+
+        // Equal clearances across TOP and BOTTOM must break ties in favor of the first layer (TOP).
+        board.diff_pairs.clear();
+        let vp_tie = check_via_pad(
+            &via_near_tht,
+            &tht_flashed,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::DRC,
+        );
+        assert_eq!(vp_tie.primary_layer, Some(LayerId::TOP));
+        assert!(vp_tie.primary.copper.is_some());
     }
 }
