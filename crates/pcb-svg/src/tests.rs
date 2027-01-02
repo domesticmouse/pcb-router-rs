@@ -966,3 +966,135 @@ fn renders_polygonal_trapezoid_and_custom_pads() {
         "expected 2 <polygon> elements for 2-primitive custom pad"
     );
 }
+
+#[test]
+fn emits_data_diff_pair_on_diff_pair_tracks_and_vias_only() {
+    use pcb_core::{DiffPair, DiffPairId, Via};
+
+    let mut b = Board::builder("dp_svg", Rect::from_mm(0.0, 0.0, 20.0, 12.0)).layers(2);
+    let usb_p = b.add_net("USB_D+");
+    let usb_n = b.add_net("USB_D-");
+    let sig = b.add_net("SIG");
+    let mut board = b.build();
+    board.diff_pairs.push(DiffPair {
+        id: DiffPairId(0),
+        name: "USB&<D>".into(),
+        pos: usb_p,
+        neg: usb_n,
+        trace_width: Nm::from_mm(0.25),
+        coupled_gap: Nm::from_mm(0.15),
+        via_gap: Nm::from_mm(0.25),
+        intra_pair_clearance: None,
+        gap_rules: Vec::new(),
+        uncoupled_rules: Vec::new(),
+    });
+
+    let sol = RoutingSolution {
+        tracks: vec![
+            // Standard-width diff-pair positive track
+            Track {
+                net: usb_p,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 4.0),
+                end: Point::mm(10.0, 4.0),
+                width: board.rules.trace_width,
+            },
+            // Neckdown diff-pair negative track
+            Track {
+                net: usb_n,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 4.5),
+                end: Point::mm(10.0, 4.5),
+                width: Nm::from_mm(0.15),
+            },
+            // Single-ended track (must NOT get data-diff-pair)
+            Track {
+                net: sig,
+                layer: LayerId::TOP,
+                start: Point::mm(2.0, 8.0),
+                end: Point::mm(10.0, 8.0),
+                width: board.rules.trace_width,
+            },
+        ],
+        vias: vec![
+            Via::standard(
+                usb_p,
+                Point::mm(10.0, 4.0),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.3),
+                LayerId::TOP,
+                LayerId(1),
+            ),
+            Via::standard(
+                sig,
+                Point::mm(10.0, 8.0),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.3),
+                LayerId::TOP,
+                LayerId(1),
+            ),
+        ],
+        zones: vec![],
+    };
+
+    let svg = render_svg(&board, Some(&sol), None, None, &SvgOptions::default());
+
+    let tracks_group = svg
+        .split_once(r#"<g id="tracks-F.Cu""#)
+        .and_then(|(_, rest)| rest.split_once("</g>"))
+        .map(|(g, _)| g)
+        .expect("missing tracks-F.Cu group");
+    let lines: Vec<&str> = tracks_group
+        .lines()
+        .filter(|l| l.contains("<line "))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines[0].contains(r#"data-diff-pair="USB&amp;&lt;D&gt;""#),
+        "expected XML-escaped data-diff-pair on pos track: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(r#"data-neckdown="true""#)
+            && lines[1].contains(r#"data-diff-pair="USB&amp;&lt;D&gt;""#),
+        "expected data-diff-pair alongside data-neckdown on neg track: {}",
+        lines[1]
+    );
+    assert!(
+        !lines[2].contains("data-diff-pair"),
+        "single-ended track must omit data-diff-pair: {}",
+        lines[2]
+    );
+
+    let vias_group = svg
+        .split_once(r#"<g id="vias">"#)
+        .and_then(|(_, rest)| rest.split_once("</g>"))
+        .map(|(g, _)| g)
+        .expect("missing vias group");
+    let via_circles: Vec<&str> = vias_group
+        .lines()
+        .filter(|l| l.contains("<circle "))
+        .collect();
+    // 2 vias * 2 circles each (outer ring + inner drill) = 4 circles
+    assert_eq!(via_circles.len(), 4);
+    assert!(
+        via_circles[0].contains(r#"data-diff-pair="USB&amp;&lt;D&gt;""#),
+        "expected data-diff-pair on diff-pair via outer circle: {}",
+        via_circles[0]
+    );
+    assert!(
+        !via_circles[1].contains("data-diff-pair"),
+        "inner drill circle must omit data-diff-pair: {}",
+        via_circles[1]
+    );
+    assert!(
+        !via_circles[2].contains("data-diff-pair"),
+        "single-ended via must omit data-diff-pair: {}",
+        via_circles[2]
+    );
+    assert!(
+        !via_circles[3].contains("data-diff-pair"),
+        "single-ended via drill must omit data-diff-pair: {}",
+        via_circles[3]
+    );
+}

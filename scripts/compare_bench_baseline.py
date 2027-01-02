@@ -15,6 +15,7 @@ from typing import Any
 
 POUR_STAGE_PHASES = (
     "pour.stage0_fanout",
+    "pour.stage1b_tune",
     "pour.stage2_initial_fill",
     "pour.stage3_stitch_and_recovery",
     "pour.stage3b_emi",
@@ -22,6 +23,15 @@ POUR_STAGE_PHASES = (
 
 WIRELENGTH_TOL_MM = 0.001
 EXACT_WIRELENGTH_TOL_MM = 1e-6
+COUPLING_TOL_PCT = 0.1
+EXACT_COUPLING_TOL_PCT = 1e-6
+
+# (json_key, short_label, unit, decimals, higher_is_better, normal_tol, exact_tol)
+DIFF_PAIR_QUALITY_FIELDS: tuple[tuple[str, str, str, int, bool, float, float], ...] = (
+    ("max_intra_pair_skew_mm", "skew", "mm", 4, False, WIRELENGTH_TOL_MM, EXACT_WIRELENGTH_TOL_MM),
+    ("min_diff_pair_coupling_pct", "coup", "%", 2, True, COUPLING_TOL_PCT, EXACT_COUPLING_TOL_PCT),
+    ("max_group_skew_mm", "grp", "mm", 4, False, WIRELENGTH_TOL_MM, EXACT_WIRELENGTH_TOL_MM),
+)
 
 
 def load_metrics(path: Path) -> dict[str, Any]:
@@ -153,6 +163,43 @@ def compare_metrics(
                     f"wirelength_mm regressed: {cand_wl:.3f} > {base_wl:.3f} + {WIRELENGTH_TOL_MM:.3f}"
                 )
 
+        dp_deltas: list[str] = []
+        for field, label, unit, dec, higher_is_better, norm_tol, exact_tol in DIFF_PAIR_QUALITY_FIELDS:
+            b_raw = base.get(field)
+            c_raw = cand.get(field)
+            if b_raw is None and c_raw is None:
+                continue
+            if b_raw is None:
+                c_val = float(c_raw)
+                dp_deltas.append(f"{label}: n/a->{c_val:.{dec}f}{unit}")
+                continue
+            b_val = float(b_raw)
+            if c_raw is None:
+                dp_deltas.append(f"{label}: {b_val:.{dec}f}{unit}->n/a")
+                pair_failures.append(f"{field} regressed: null (was {b_val:.{dec}f}{unit})")
+                continue
+            c_val = float(c_raw)
+            diff = c_val - b_val
+            if unit == "%":
+                dp_deltas.append(f"{label}: {b_val:.{dec}f}%->{c_val:.{dec}f}% ({diff:+.{dec}f}%)")
+            else:
+                dp_deltas.append(f"{label}: {b_val:.{dec}f}->{c_val:.{dec}f} ({diff:+.{dec}f}{unit})")
+            if exact:
+                if abs(diff) > exact_tol:
+                    pair_failures.append(
+                        f"{field} mismatch (--exact): {c_val:.6f} vs {b_val:.6f} (diff={diff:+.6f})"
+                    )
+            elif higher_is_better:
+                if c_val < b_val - norm_tol:
+                    pair_failures.append(
+                        f"{field} regressed: {c_val:.{dec}f}{unit} < {b_val:.{dec}f}{unit} - {norm_tol:.{dec}f}{unit}"
+                    )
+            else:
+                if c_val > b_val + norm_tol:
+                    pair_failures.append(
+                        f"{field} regressed: {c_val:.{dec}f}{unit} > {b_val:.{dec}f}{unit} + {norm_tol:.{dec}f}{unit}"
+                    )
+
         for msg in pair_failures:
             failures.append(f"{fid}/{engine}: {msg}")
 
@@ -193,6 +240,9 @@ def compare_metrics(
                 c_val = cand_phases.get(pname, 0.0)
                 deltas.append(f"{pname}: {b_val:.2f}->{c_val:.2f} ({c_val - b_val:+.2f}ms)")
             lines.append("    phases: " + ", ".join(deltas))
+
+        if dp_deltas:
+            lines.append("    diff_pair: " + ", ".join(dp_deltas))
 
     lines.append("-" * 112)
     for engine, (b_tot, c_tot, b_p, c_p) in agg_by_engine.items():

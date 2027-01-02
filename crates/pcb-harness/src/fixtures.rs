@@ -432,9 +432,10 @@ impl FixtureSuiteReport {
             }
             let width_str = format_width_fidelity_summary(&o.drc.metrics);
             let emc_str = format_emc_quality_summary(&o.drc.metrics);
+            let dp_str = format_diff_pair_quality_summary(&o.drc.metrics);
             let _ = writeln!(
                 out,
-                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}{pour_str}{width_str}{emc_str}",
+                "  [{st:<5}] {:<22} nets={}/{}  len={:7.2}mm (ref {:7.2}mm, {:>6})  vias={:<3} (ref {:<3}, {:>3})  drc={:<3} (ref {:<2} {ref_status})  {:.2}ms  drc_ms={:.2}ms (ref {:.2}ms){heap_str}{pour_str}{width_str}{emc_str}{dp_str}",
                 o.fixture_id,
                 o.drc.metrics.routed_nets,
                 o.drc.metrics.total_nets,
@@ -1664,6 +1665,24 @@ pub(crate) fn format_emc_quality_summary(m: &RouteMetrics) -> String {
     }
 }
 
+pub(crate) fn format_diff_pair_quality_summary(m: &RouteMetrics) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(skew) = m.max_intra_pair_skew_mm {
+        parts.push(format!("skew={skew:.3}mm"));
+    }
+    if let Some(coup) = m.min_diff_pair_coupling_pct {
+        parts.push(format!("coup={coup:.1}%"));
+    }
+    if let Some(grp) = m.max_group_skew_mm {
+        parts.push(format!("grp={grp:.3}mm"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("  [dp: {}]", parts.join(" "))
+    }
+}
+
 fn load_manifest(dir: &Path) -> Result<FixtureManifest, String> {
     let manifest_path = dir.join("manifest.json");
     if !manifest_path.exists() {
@@ -2546,6 +2565,108 @@ mod tests {
         assert_eq!(
             fs::read_to_string(out_pcb.with_extension("kicad_dru")).unwrap(),
             "(version 1)\n"
+        );
+    }
+
+    #[test]
+    fn summary_tables_emit_conditional_diff_pair_suffix_and_omit_when_none() {
+        let mut drc_empty = DrcReport::default();
+        drc_empty.metrics.routed_nets = 2;
+        drc_empty.metrics.total_nets = 2;
+
+        let mut drc_full = drc_empty.clone();
+        drc_full.metrics.max_intra_pair_skew_mm = Some(0.0124);
+        drc_full.metrics.min_diff_pair_coupling_pct = Some(98.54);
+        drc_full.metrics.max_group_skew_mm = Some(0.0456);
+
+        let mut drc_partial = drc_empty.clone();
+        drc_partial.metrics.max_intra_pair_skew_mm = Some(0.005);
+
+        let make_fx_outcome = |id: &str, drc: DrcReport| FixtureOutcome {
+            fixture_id: id.into(),
+            description: "desc".into(),
+            router_name: "test-router".into(),
+            comparison: ReferenceComparison::compute(&DrcReport::default(), &drc, 0),
+            drc,
+            drc_elapsed_ms: 0.5,
+            reference_drc_elapsed_ms: 0.2,
+            stats: RouteStats::default(),
+            expect_pass: true,
+            budget_violations: Vec::new(),
+            svg_path: None,
+            reference_svg_path: None,
+            kicad_export_path: None,
+            error: None,
+        };
+
+        let fx_report = FixtureSuiteReport {
+            router_name: "test-router".into(),
+            outcomes: vec![
+                make_fx_outcome("plain_board", drc_empty.clone()),
+                make_fx_outcome("dp_full", drc_full.clone()),
+                make_fx_outcome("dp_partial", drc_partial.clone()),
+            ],
+        };
+        let fx_table = fx_report.summary_table(false);
+        let plain_line = fx_table
+            .lines()
+            .find(|l| l.contains("plain_board"))
+            .expect("plain_board line");
+        assert!(
+            !plain_line.contains("[dp:"),
+            "non-diff-pair fixture must omit [dp: ...] suffix: {plain_line}"
+        );
+        let full_line = fx_table
+            .lines()
+            .find(|l| l.contains("dp_full"))
+            .expect("dp_full line");
+        assert!(
+            full_line.contains("[dp: skew=0.012mm coup=98.5% grp=0.046mm]"),
+            "expected full diff-pair suffix: {full_line}"
+        );
+        let partial_line = fx_table
+            .lines()
+            .find(|l| l.contains("dp_partial"))
+            .expect("dp_partial line");
+        assert!(
+            partial_line.contains("[dp: skew=0.005mm]"),
+            "expected partial diff-pair suffix: {partial_line}"
+        );
+
+        let make_sc_outcome = |id: &str, drc: DrcReport| crate::ScenarioOutcome {
+            scenario_id: id.into(),
+            description: "desc".into(),
+            router_name: "test-router".into(),
+            drc,
+            drc_elapsed_ms: 0.5,
+            stats: RouteStats::default(),
+            svg_path: None,
+            error: None,
+        };
+        let sc_report = crate::SuiteReport {
+            router_name: "test-router".into(),
+            outcomes: vec![
+                make_sc_outcome("sc_plain", drc_empty),
+                make_sc_outcome("sc_full", drc_full),
+            ],
+            gallery_path: None,
+        };
+        let sc_table = sc_report.summary_table();
+        let sc_plain = sc_table
+            .lines()
+            .find(|l| l.contains("sc_plain"))
+            .expect("sc_plain line");
+        assert!(
+            !sc_plain.contains("[dp:"),
+            "non-diff-pair scenario must omit [dp: ...] suffix: {sc_plain}"
+        );
+        let sc_full = sc_table
+            .lines()
+            .find(|l| l.contains("sc_full"))
+            .expect("sc_full line");
+        assert!(
+            sc_full.contains("[dp: skew=0.012mm coup=98.5% grp=0.046mm]"),
+            "expected full diff-pair suffix on scenario table: {sc_full}"
         );
     }
 }

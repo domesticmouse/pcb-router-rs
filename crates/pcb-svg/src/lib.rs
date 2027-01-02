@@ -638,6 +638,13 @@ fn write_keepouts(svg: &mut String, board: &Board, vp: &SvgViewport) {
     let _ = writeln!(svg, "  </g>");
 }
 
+fn diff_pair_attr(board: &Board, net: pcb_core::NetId) -> String {
+    match board.diff_pair_for_net(net) {
+        Some(dp) => format!(r#" data-diff-pair="{}""#, escape_xml(&dp.name)),
+        None => String::new(),
+    }
+}
+
 fn write_copper_layers(
     svg: &mut String,
     board: &Board,
@@ -685,10 +692,11 @@ fn write_copper_layers(
                 let (x2, y2) = vp.map_pt(track.end);
                 let sw = (track.width.as_mm() * vp.scale).max(1.0);
                 let target_width = board.effective_trace_width(track.net);
+                let dp_attr = diff_pair_attr(board, track.net);
                 if track.width < target_width {
                     let _ = writeln!(
                         svg,
-                        r#"    <line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke-width="{sw:.2}" data-neckdown="true"><title>{} on {} ({:.3}mm / target {:.3}mm, neckdown)</title></line>"#,
+                        r#"    <line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke-width="{sw:.2}" data-neckdown="true"{dp_attr}><title>{} on {} ({:.3}mm / target {:.3}mm, neckdown)</title></line>"#,
                         track.net,
                         escape_xml(&layer.name),
                         track.width.as_mm(),
@@ -697,7 +705,7 @@ fn write_copper_layers(
                 } else {
                     let _ = writeln!(
                         svg,
-                        r#"    <line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke-width="{sw:.2}"><title>{} on {} ({:.3}mm)</title></line>"#,
+                        r#"    <line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke-width="{sw:.2}"{dp_attr}><title>{} on {} ({:.3}mm)</title></line>"#,
                         track.net,
                         escape_xml(&layer.name),
                         track.width.as_mm()
@@ -820,16 +828,17 @@ fn write_vias(svg: &mut String, board: &Board, sol: &RoutingSolution, vp: &SvgVi
         let (cx, cy) = vp.map_pt(via.position);
         let outer_r = (via.diameter.as_mm() * vp.scale) / 2.0;
         let inner_r = (via.drill.as_mm() * vp.scale) / 2.0;
+        let dp_attr = diff_pair_attr(board, via.net);
         if stitching_flags.get(vi).copied().unwrap_or(false) {
             let _ = writeln!(
                 svg,
-                r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{outer_r:.2}" fill="#2dd4bf" stroke="#0f172a" stroke-width="0.7" data-via-kind="stitching"><title>Stitching Via {} ({}..={})</title></circle>"##,
+                r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{outer_r:.2}" fill="#2dd4bf" stroke="#0f172a" stroke-width="0.7" data-via-kind="stitching"{dp_attr}><title>Stitching Via {} ({}..={})</title></circle>"##,
                 via.net, via.start_layer, via.end_layer
             );
         } else {
             let _ = writeln!(
                 svg,
-                r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{outer_r:.2}" fill="#e2e8f0" stroke="#0f172a" stroke-width="0.7" data-via-kind="signal"><title>Via {} ({}..={})</title></circle>"##,
+                r##"    <circle cx="{cx:.2}" cy="{cy:.2}" r="{outer_r:.2}" fill="#e2e8f0" stroke="#0f172a" stroke-width="0.7" data-via-kind="signal"{dp_attr}><title>Via {} ({}..={})</title></circle>"##,
                 via.net, via.start_layer, via.end_layer
             );
         }
