@@ -599,7 +599,7 @@ pub(super) fn parse_stackup_thicknesses(
     }
 
     let expected = layers.len().saturating_sub(1);
-    if layers.len() >= 2 && dielectrics.len() == expected {
+    if dielectrics.len() == expected {
         (dielectrics, board_thickness)
     } else {
         (Vec::new(), board_thickness)
@@ -1049,8 +1049,8 @@ pub(super) fn parse_raw_pad(
         .unwrap_or(false);
     let die_length = find_child_in(pad, "die_length")
         .and_then(|dl| dl.get(1)?.as_f64())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(Nm::from_mm)
+        .filter(|v| v.is_finite())
+        .map(|v| Nm::from_mm(v.max(0.0)))
         .unwrap_or(Nm::ZERO);
 
     Some(RawPad {

@@ -661,7 +661,7 @@ fn discover_and_merge_diff_pairs(
         let Some(&neg_id) = net_name_map.get(comp_name.as_str()) else {
             continue;
         };
-        if neg_id == net.id || claimed.contains(&neg_id) {
+        if claimed.contains(&neg_id) {
             continue;
         }
         let trimmed_base = base_name.strip_suffix('_').unwrap_or(&base_name);
@@ -683,15 +683,11 @@ fn discover_and_merge_diff_pairs(
             .get(&neg_id)
             .copied()
             .unwrap_or_default();
-        if (pos_t.diff_pair_width.is_some()
-            && neg_t.diff_pair_width.is_some()
-            && pos_t.diff_pair_width != neg_t.diff_pair_width)
-            || (pos_t.diff_pair_gap.is_some()
-                && neg_t.diff_pair_gap.is_some()
-                && pos_t.diff_pair_gap != neg_t.diff_pair_gap)
-            || (pos_t.diff_pair_via_gap.is_some()
-                && neg_t.diff_pair_via_gap.is_some()
-                && pos_t.diff_pair_via_gap != neg_t.diff_pair_via_gap)
+        let conflict =
+            |a: Option<Nm>, b: Option<Nm>| matches!((a, b), (Some(x), Some(y)) if x != y);
+        if conflict(pos_t.diff_pair_width, neg_t.diff_pair_width)
+            || conflict(pos_t.diff_pair_gap, neg_t.diff_pair_gap)
+            || conflict(pos_t.diff_pair_via_gap, neg_t.diff_pair_via_gap)
         {
             warnings.push(format!(
                 "differential pair '{}' ({} / {}) has conflicting netclass diff_pair_* targets; using positive leg '{}' targets",
@@ -759,7 +755,6 @@ fn discover_and_merge_diff_pairs(
             resolve_dp_targets(pos_t, neg_t, pro_dp_ctx.default_dp, rules);
 
         let trace_width = ov.trace_width.filter(|&v| v > Nm::ZERO).unwrap_or(base_w);
-        let coupled_gap = ov.coupled_gap.filter(|&v| v > Nm::ZERO).unwrap_or(base_gap);
         let via_gap = ov.via_gap.filter(|&v| v > Nm::ZERO).unwrap_or(base_via_gap);
 
         pairs.push(DiffPair {
@@ -768,7 +763,7 @@ fn discover_and_merge_diff_pairs(
             pos: pos_id,
             neg: neg_id,
             trace_width,
-            coupled_gap,
+            coupled_gap: base_gap,
             via_gap,
             intra_pair_clearance: None,
             gap_rules: Vec::new(),
@@ -831,24 +826,12 @@ fn apply_override_dp_length_skew(
         let Some(&pos_id) = net_name_map.get(ov.pos.as_str()) else {
             continue;
         };
-        let Some(&neg_id) = net_name_map.get(ov.neg.as_str()) else {
-            continue;
-        };
-        let Some(dp) = diff_pairs
-            .iter_mut()
-            .find(|p| p.pos == pos_id && p.neg == neg_id)
-        else {
+        let Some(dp) = diff_pairs.iter_mut().find(|p| p.pos == pos_id) else {
             continue;
         };
         applied = true;
-        if let Some(w) = ov.trace_width.filter(|&v| v > Nm::ZERO) {
-            dp.trace_width = w;
-        }
         if let Some(g) = ov.coupled_gap.filter(|&v| v > Nm::ZERO) {
             dp.coupled_gap = g;
-        }
-        if let Some(vg) = ov.via_gap.filter(|&v| v > Nm::ZERO) {
-            dp.via_gap = vg;
         }
         let sev = ov.severity.unwrap_or(RuleSeverity::Error);
         if ov.gap_min.is_some() || ov.gap_max.is_some() {
@@ -1155,15 +1138,19 @@ fn parse_pro_severity(s: Option<&str>) -> RuleSeverity {
     }
 }
 
+fn positive_mm(v: Option<f64>) -> Option<Nm> {
+    v.filter(|v| v.is_finite() && *v > 0.0).map(Nm::from_mm)
+}
+
 fn apply_meander_profile(raw: &KicadProMeanderProfile, dst: &mut MeanderProfile) {
-    if let Some(v) = raw.min_amplitude.filter(|v| v.is_finite() && *v > 0.0) {
-        dst.min_amplitude = Nm::from_mm(v);
+    if let Some(v) = positive_mm(raw.min_amplitude) {
+        dst.min_amplitude = v;
     }
-    if let Some(v) = raw.max_amplitude.filter(|v| v.is_finite() && *v > 0.0) {
-        dst.max_amplitude = Nm::from_mm(v);
+    if let Some(v) = positive_mm(raw.max_amplitude) {
+        dst.max_amplitude = v;
     }
-    if let Some(v) = raw.spacing.filter(|v| v.is_finite() && *v > 0.0) {
-        dst.spacing = Nm::from_mm(v);
+    if let Some(v) = positive_mm(raw.spacing) {
+        dst.spacing = v;
     }
     if let Some(cs) = raw.corner_style {
         dst.corner_style = if cs == 0 {
@@ -1961,5 +1948,252 @@ mod tests {
             &mut dp_ctx
         ));
         assert_eq!(r.min_microvia_drill, None);
+    }
+
+    #[test]
+    fn diff_pair_discovery_conflicts_overrides_and_pro_edge_cases() {
+        use crate::kicad::{DiffPairOverride, LengthRuleOverride, SkewRuleOverride};
+        use crate::sexpr::parse_sexpr;
+        use pcb_core::{Layer, LayerId, LayerSet, NetId, RuleSeverity};
+
+        // parse_pro_severity covers ignore & exclusion
+        assert_eq!(parse_pro_severity(Some("ignore")), RuleSeverity::Ignore);
+        assert_eq!(parse_pro_severity(Some("exclusion")), RuleSeverity::Ignore);
+        assert_eq!(parse_pro_severity(Some("warning")), RuleSeverity::Warning);
+        assert_eq!(parse_pro_severity(None), RuleSeverity::Error);
+
+        // apply_meander_profile ignores 0 / negative / NaN values
+        let mut prof = MeanderProfile::DEFAULT_SINGLE;
+        apply_meander_profile(
+            &KicadProMeanderProfile {
+                min_amplitude: Some(0.0),
+                max_amplitude: Some(0.0),
+                spacing: Some(f64::NAN),
+                corner_style: None,
+                corner_radius_percentage: None,
+                single_sided: None,
+            },
+            &mut prof,
+        );
+        assert_eq!(prof, MeanderProfile::DEFAULT_SINGLE);
+        apply_meander_profile(
+            &KicadProMeanderProfile {
+                min_amplitude: Some(-1.0),
+                max_amplitude: Some(f64::INFINITY),
+                spacing: Some(0.0),
+                corner_style: None,
+                corner_radius_percentage: None,
+                single_sided: None,
+            },
+            &mut prof,
+        );
+        assert_eq!(prof, MeanderProfile::DEFAULT_SINGLE);
+
+        // Board with multiple pairs, conflicting netclasses, ignore_diff_pairs by pos/neg/base/trimmed,
+        // override replacing auto pair, zero target overrides, gap_max-only, skew group <2 & dedup,
+        // layer wildcard "*" and "*.Cu", and coupled_gap == standard -> intra_pair_clearance == None.
+        let layers = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(1), "B.Cu"),
+        ];
+        let mut nets = vec![
+            Net::new(NetId(1), "W_P"),
+            Net::new(NetId(2), "W_N"),
+            Net::new(NetId(3), "G_P"),
+            Net::new(NetId(4), "G_N"),
+            Net::new(NetId(5), "V_P"),
+            Net::new(NetId(6), "V_N"),
+            Net::new(NetId(7), "OK_P"),
+            Net::new(NetId(8), "OK_N"),
+            Net::new(NetId(9), "B_P"),
+            Net::new(NetId(10), "B_N"),
+            Net::new(NetId(11), "C_P"),
+            Net::new(NetId(12), "C_N"),
+            Net::new(NetId(13), "D_P"),
+            Net::new(NetId(14), "D_N"),
+            Net::new(NetId(15), "FREE1"),
+            Net::new(NetId(16), "FREE2"),
+            Net::new(NetId(17), "T_P"),
+            Net::new(NetId(18), "T_N"),
+            Net::new(NetId(19), "PIGN_P"),
+            Net::new(NetId(20), "PIGN_N"),
+            Net::new(NetId(21), "ONE_P"),
+            Net::new(NetId(22), "ONE_N"),
+        ];
+        let net_map: HashMap<String, NetId> = nets.iter().map(|n| (n.name.clone(), n.id)).collect();
+        let pro_json = r#"{
+          "board": {
+            "design_settings": {
+              "rules": {
+                "min_clearance": 0.10
+              }
+            }
+          },
+          "net_settings": {
+            "classes": [
+              { "name": "Default", "track_width": 0.20, "clearance": 0.20, "diff_pair_width": 0.0, "diff_pair_gap": 0.0, "diff_pair_via_gap": 0.0 },
+              { "name": "CW1", "priority": 1, "diff_pair_width": 0.18 },
+              { "name": "CW2", "priority": 1, "diff_pair_width": 0.22 },
+              { "name": "CG1", "priority": 1, "diff_pair_gap": 0.15 },
+              { "name": "CG2", "priority": 1, "diff_pair_gap": 0.25 },
+              { "name": "CV1", "priority": 1, "diff_pair_via_gap": 0.30 },
+              { "name": "CV2", "priority": 1, "diff_pair_via_gap": 0.40 },
+              { "name": "WIDE_CLR", "priority": 1, "clearance": 0.30 }
+            ],
+            "netclass_assignments": {
+              "W_P": "CW1",
+              "W_N": "CW2",
+              "G_P": "CG1",
+              "G_N": "CG2",
+              "V_P": "CV1",
+              "V_N": "CV2",
+              "OK_P": "CW1",
+              "OK_N": "CW1",
+              "ONE_P": "CW1",
+              "FREE1": "WIDE_CLR"
+            }
+          }
+        }"#;
+        let ov = DesignRulesOverride {
+            ignore_diff_pairs: vec!["B_".into(), "T".into(), "PIGN_P".into(), "C_N".into()],
+            diff_pairs: vec![
+                DiffPairOverride {
+                    name: "D_REPL".into(),
+                    pos: "D_P".into(),
+                    neg: "FREE1".into(), // overlaps only pos of auto D_P/D_N; FREE1 has clearance 0.30mm
+                    trace_width: Some(Nm::from_um(250)),
+                    coupled_gap: Some(Nm::from_um(220)), // > board 0.20mm, < FREE1 0.30mm
+                    via_gap: Some(Nm::from_um(350)),
+                    gap_min: None,
+                    gap_max: Some(Nm::from_um(300)),
+                    max_uncoupled: None,
+                    severity: None,
+                },
+                DiffPairOverride {
+                    name: "E_ZERO".into(),
+                    pos: "D_N".into(),
+                    neg: "FREE2".into(),
+                    trace_width: Some(Nm::ZERO),
+                    coupled_gap: Some(Nm::ZERO),
+                    via_gap: Some(Nm::ZERO),
+                    gap_min: None,
+                    gap_max: None,
+                    max_uncoupled: None,
+                    severity: None,
+                },
+            ],
+            length_rules: vec![LengthRuleOverride {
+                name: "L_BOT".into(),
+                nets: vec!["W_P".into()],
+                layers: Some(vec!["B.Cu".into()]),
+                min: Some(Nm::from_mm(1.0)),
+                opt: None,
+                max: None,
+                severity: None,
+            }],
+            skew_rules: vec![
+                SkewRuleOverride {
+                    name: "SK_TRIM".into(),
+                    diff_pair: Some("W".into()), // matches "W_" via strip_suffix('_')
+                    nets: Vec::new(),
+                    layers: Some(vec!["*".into()]),
+                    min: None,
+                    opt: None,
+                    max: Some(Nm::from_um(100)),
+                    severity: None,
+                },
+                SkewRuleOverride {
+                    name: "SK_EXACT".into(),
+                    diff_pair: Some("D_REPL".into()), // exact name match
+                    nets: Vec::new(),
+                    layers: Some(vec!["*.Cu".into()]),
+                    min: None,
+                    opt: None,
+                    max: Some(Nm::from_um(100)),
+                    severity: None,
+                },
+                SkewRuleOverride {
+                    name: "SK_TOO_SMALL".into(),
+                    diff_pair: None,
+                    nets: vec!["W_P".into(), "W_P".into()], // dedups to 1 net -> skipped with warning
+                    layers: None,
+                    min: None,
+                    opt: None,
+                    max: Some(Nm::from_um(100)),
+                    severity: None,
+                },
+                SkewRuleOverride {
+                    name: "SK_GRP".into(),
+                    diff_pair: None,
+                    nets: vec!["W_P".into(), "B_P".into(), "W_P".into()], // dedups to 2 nets
+                    layers: Some(vec!["F.Cu".into(), "B.Cu".into()]),
+                    min: None,
+                    opt: None,
+                    max: Some(Nm::from_um(200)),
+                    severity: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let empty_root = parse_sexpr("(kicad_pcb)").unwrap();
+        let mut warnings = Vec::new();
+        let res = resolve_design_rules(
+            &RuleResolutionInput {
+                root: &empty_root,
+                kicad_pro_json: Some(pro_json),
+                kicad_dru_src: None,
+                overrides: &ov,
+                layers: &layers,
+                tracks: &[],
+                vias: &[],
+                net_name_map: &net_map,
+            },
+            &mut nets,
+            &mut warnings,
+        );
+
+        // W, G, V, OK, ONE, D_REPL, E_ZERO remain (B, T, PIGN, C ignored; auto D replaced by D_REPL).
+        assert_eq!(res.diff_pairs.len(), 7);
+        assert_eq!(res.diff_pairs[0].id, DiffPairId(1));
+        assert_eq!(res.diff_pairs[1].id, DiffPairId(2));
+        let w_dp = res.diff_pairs.iter().find(|d| d.name == "W_").unwrap();
+        let d_repl = res.diff_pairs.iter().find(|d| d.name == "D_REPL").unwrap();
+        assert_eq!(d_repl.trace_width, Nm::from_um(250));
+        assert_eq!(d_repl.coupled_gap, Nm::from_um(220));
+        assert_eq!(d_repl.via_gap, Nm::from_um(350));
+        // FREE1 has clearance 0.30 mm > 0.22 mm (while board clearance is 0.20 mm) => Some(220um).
+        assert_eq!(d_repl.intra_pair_clearance, Some(Nm::from_um(220)));
+        assert_eq!(d_repl.gap_rules.len(), 1);
+        assert_eq!(d_repl.gap_rules[0].max, Some(Nm::from_um(300)));
+
+        let e_zero = res.diff_pairs.iter().find(|d| d.name == "E_ZERO").unwrap();
+        assert_eq!(e_zero.trace_width, Nm::from_um(200));
+        assert_eq!(e_zero.coupled_gap, Nm::from_um(200));
+        assert_eq!(e_zero.via_gap, Nm::from_um(200));
+        // coupled_gap == standard clearance => intra_pair_clearance == None.
+        assert_eq!(e_zero.intra_pair_clearance, None);
+
+        // Exactly 3 conflict warnings (W, G, V; NOT OK or ONE!).
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains("conflicting netclass"))
+                .count(),
+            3
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("fewer than 2 valid nets"))
+        );
+
+        assert_eq!(res.length_rules[0].layers, LayerSet::Single(LayerId(1)));
+        assert_eq!(res.skew_rules.len(), 3);
+        assert_eq!(res.skew_rules[0].name, "SK_TRIM");
+        assert_eq!(res.skew_rules[0].scope, SkewScope::IntraPair(w_dp.id));
+        assert_eq!(res.skew_rules[1].name, "SK_EXACT");
+        assert_eq!(res.skew_rules[1].scope, SkewScope::IntraPair(d_repl.id));
+        assert_eq!(res.skew_rules[2].name, "SK_GRP");
+        assert_eq!(res.skew_rules[2].layers, LayerSet::All);
     }
 }

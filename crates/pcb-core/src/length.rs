@@ -61,18 +61,15 @@ pub fn effective_net_length(
         total_nm += layer_track_length_with_clipping(board, layer_tracks, vias, net, *layer);
     }
 
-    // 2. Per-via signal-transition height (only when enabled on DesignRules and board has >= 2 layers).
-    if board.rules.use_height_for_length_calcs && board.layers.len() >= 2 {
+    // 2. Per-via signal-transition height (only when enabled on DesignRules).
+    if board.rules.use_height_for_length_calcs {
         total_nm += via_transition_height_sum(board, tracks, vias, zones, net, layers) as f64;
     }
 
     // 3. Pad die_length on matched layers.
     for pad in &board.pads {
-        if pad.net == Some(net)
-            && pad.die_length > Nm::ZERO
-            && pad.layers.intersects(layers, &board.layers)
-        {
-            total_nm += pad.die_length.0 as f64;
+        if pad.net == Some(net) && pad.layers.intersects(layers, &board.layers) {
+            total_nm += pad.die_length.0.max(0) as f64;
         }
     }
 
@@ -136,29 +133,25 @@ fn layer_track_length_with_clipping(
         adj.entry(tr.end).or_default().push(idx);
     }
 
-    // Collect pad and via anchors on this (net, layer) that have at least one track endpoint
-    // at exact `Point` equality with their center.
+    // Collect pad and via anchors on this (net, layer).
     let mut anchors: Vec<Anchor<'_>> = Vec::new();
     for pad in &board.pads {
-        if pad.net == Some(net) && pad.layers.contains(layer) && adj.contains_key(&pad.position) {
+        if pad.net == Some(net) && pad.layers.contains(layer) {
             anchors.push(Anchor::Pad(pad));
         }
     }
     for via in vias {
-        if via.net == net && via.spans_layer(layer) && adj.contains_key(&via.position) {
+        if via.net == net && via.spans_layer(layer) {
             let radius_nm = via.copper_diameter_on(layer).half_f64();
-            if radius_nm > 0.0 {
-                anchors.push(Anchor::Via {
-                    center: via.position,
-                    radius_nm,
-                });
-            }
+            anchors.push(Anchor::Via {
+                center: via.position,
+                radius_nm,
+            });
         }
     }
 
     let mut consumed = vec![false; n];
-    let mut trim_start = vec![0.0_f64; n];
-    let mut trim_end = vec![1.0_f64; n];
+    let mut trimmed_frac = vec![0.0_f64; n];
     let mut chord_sum = 0.0_f64;
 
     for anchor in &anchors {
@@ -183,12 +176,7 @@ fn layer_track_length_with_clipping(
                     for &s in &visited_interior {
                         consumed[s] = true;
                     }
-                    let tr = layer_tracks[curr_seg];
-                    if prev_pt == tr.start {
-                        trim_start[curr_seg] = trim_start[curr_seg].max(t);
-                    } else {
-                        trim_end[curr_seg] = trim_end[curr_seg].min(1.0 - t);
-                    }
+                    trimmed_frac[curr_seg] += t;
                     chord_sum += (exit_x - center.x.0 as f64).hypot(exit_y - center.y.0 as f64);
                     break;
                 }
@@ -212,7 +200,7 @@ fn layer_track_length_with_clipping(
                 } else {
                     neighbors[0]
                 };
-                if consumed[next_seg] || visited_interior.contains(&next_seg) {
+                if visited_interior.contains(&next_seg) {
                     for &s in &visited_interior {
                         consumed[s] = true;
                     }
@@ -230,10 +218,8 @@ fn layer_track_length_with_clipping(
         if consumed[idx] {
             continue;
         }
-        let frac = trim_end[idx] - trim_start[idx];
-        if frac > 0.0 {
-            total += frac * tr.start.distance_nm(tr.end);
-        }
+        let frac = (1.0 - trimmed_frac[idx]).max(0.0);
+        total += frac * tr.start.distance_nm(tr.end);
     }
     total
 }
@@ -333,9 +319,7 @@ fn via_transition_height_sum(
             }
         }
 
-        if let (Some(lo), Some(hi)) = (first_idx, last_idx)
-            && lo < hi
-        {
+        if let (Some(lo), Some(hi)) = (first_idx, last_idx) {
             let span_intersects = (lo..=hi).any(|i| layers.contains(board.layers[i].id));
             if span_intersects {
                 let h = board.via_transition_height(board.layers[lo].id, board.layers[hi].id);
@@ -521,6 +505,14 @@ mod tests {
                 end: Point::mm(5.0, 10.0),
                 width: Nm::from_mm(0.2),
             },
+            // Foreign-net track on B.Cu at the same coordinate must NOT expand `net`'s via transition span.
+            Track {
+                net: NetId(99),
+                layer: LayerId(3),
+                start: Point::mm(10.0, 10.0),
+                end: Point::mm(12.0, 10.0),
+                width: Nm::from_mm(0.2),
+            },
         ];
 
         let with_height = effective_net_length(
@@ -544,12 +536,101 @@ mod tests {
         );
         assert_eq!(with_height.0 - without_height.0, 252_500);
 
-        // Verify via-detour clipping shortened the raw F.Cu polyline (0.7071 + 4.5277 = 5.2348 mm).
-        let raw_fcu_plus_in1 = 5_234_800 + 5_000_000;
+        // Exact analytical clipped length for via detour (10,10)->(10.5,10.5)->(15,10) in R=1mm via:
+        // Solve (0.5+4.5t)^2 + (0.5-0.5t)^2 = 1 => t = (-4 + sqrt(57))/41 = 0.0865813...
+        // chord = 1.000000 mm, exterior = hypot(4.110384, 0.456709) = 4.135679 mm,
+        // plus 5.000000 mm on In1.Cu => 10.135679 mm (~10_135_679 nm).
         assert!(
-            without_height.0 < raw_fcu_plus_in1,
-            "expected via detour clipping to shorten track (got {})",
+            (without_height.0 - 10_135_679).abs() <= 1_000,
+            "expected ~10.135679 mm, got {}",
             without_height
+        );
+
+        // Foreign-net via or blind via not spanning F.Cu must not clip or add height.
+        let other = NetId(99);
+        let foreign_via = Via::standard(
+            other,
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(4.0),
+            Nm::from_mm(0.4),
+            LayerId(0),
+            LayerId(3),
+        );
+        let blind_other_layer = Via::standard(
+            net,
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(4.0),
+            Nm::from_mm(0.4),
+            LayerId(2),
+            LayerId(3),
+        );
+        let unclipped_fcu = effective_net_length(
+            &board_no_h,
+            &tracks[..2],
+            &[foreign_via, blind_other_layer],
+            &[],
+            net,
+            &LayerSet::Single(LayerId(0)),
+        );
+        // Raw polyline (10,10)->(10.5,10.5)->(15,10) = hypot(0.5,0.5) + hypot(4.5,0.5) = 5.234799 mm.
+        assert!(
+            (unclipped_fcu.0 - 5_234_799).abs() <= 1_000,
+            "foreign/off-layer vias must not clip F.Cu track, got {unclipped_fcu}"
+        );
+
+        // Single track connecting two pad centers (trimmed from both ends on the same segment):
+        // verifies trim_start vs trim_end distinction.
+        let mut b_two = BoardBuilder::new("two_pads", Rect::from_mm(0.0, 0.0, 30.0, 20.0));
+        let n_two = b_two.add_net("N");
+        b_two.add_smd_rect_pad(
+            "P1",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(2.0),
+            Nm::from_mm(2.0),
+            LayerId::TOP,
+            Some(n_two),
+        );
+        b_two.add_smd_rect_pad(
+            "P2",
+            Point::mm(14.0, 10.0),
+            Nm::from_mm(2.0),
+            Nm::from_mm(2.0),
+            LayerId::TOP,
+            Some(n_two),
+        );
+        let board_two = b_two.build();
+        let seg_two = Track {
+            net: n_two,
+            layer: LayerId::TOP,
+            start: Point::mm(10.0, 10.0),
+            end: Point::mm(14.0, 10.0),
+            width: Nm::from_mm(0.2),
+        };
+        assert_eq!(
+            effective_net_length(&board_two, &[seg_two], &[], &[], n_two, &LayerSet::All),
+            Nm::from_mm(4.0)
+        );
+
+        // Foreign-net via with use_height_for_length_calcs = true must not add transition height.
+        let foreign_only = effective_net_length(
+            &board,
+            &tracks,
+            &[Via::standard(
+                other,
+                Point::mm(10.0, 10.0),
+                Nm::from_mm(0.6),
+                Nm::from_mm(0.3),
+                LayerId(0),
+                LayerId(3),
+            )],
+            &[],
+            net,
+            &LayerSet::All,
+        );
+        // Raw F.Cu (5.234799 mm) + In1.Cu (5.000000 mm) = 10.234799 mm, no via height added.
+        assert!(
+            (foreign_only.0 - 10_234_799).abs() <= 1_000,
+            "foreign-net via must not add transition height, got {foreign_only}"
         );
 
         // Layer filtering: In2.Cu only -> no tracks on In2.Cu, and signal transition span [0, 1]
@@ -563,6 +644,124 @@ mod tests {
                 net,
                 &LayerSet::Single(LayerId(2))
             ),
+            Nm::ZERO
+        );
+    }
+
+    #[test]
+    fn off_layer_pad_and_closed_loop_and_same_layer_zone_handled_exactly() {
+        let mut b = BoardBuilder::new("edge_cases", Rect::from_mm(0.0, 0.0, 30.0, 30.0))
+            .board_thickness(Nm::from_mm(1.6));
+        let net = b.add_net("SIG");
+        let other = b.add_net("OTHER");
+        // Pad on BOTTOM at (10, 10) must NOT clip a TOP track at (10, 10).
+        b.add_smd_rect_pad(
+            "U1.B",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(4.0),
+            Nm::from_mm(4.0),
+            LayerId::BOTTOM,
+            Some(net),
+        );
+        // Pad on TOP for OTHER net at (10, 10) must NOT clip `net`'s track.
+        b.add_smd_rect_pad(
+            "U1.O",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(4.0),
+            Nm::from_mm(4.0),
+            LayerId::TOP,
+            Some(other),
+        );
+        let board = b.build();
+
+        let detour = vec![
+            Track {
+                net,
+                layer: LayerId::TOP,
+                start: Point::mm(10.0, 10.0),
+                end: Point::mm(10.5, 10.5),
+                width: Nm::from_mm(0.2),
+            },
+            Track {
+                net,
+                layer: LayerId::TOP,
+                start: Point::mm(10.5, 10.5),
+                end: Point::mm(15.0, 10.0),
+                width: Nm::from_mm(0.2),
+            },
+        ];
+        // No TOP pad for `net`, so raw polyline = 5.234799 mm.
+        let raw_len = effective_net_length(&board, &detour, &[], &[], net, &LayerSet::All);
+        assert!((raw_len.0 - 5_234_799).abs() <= 1_000, "got {raw_len}");
+
+        // Same-layer zone on TOP with track on TOP and via at (15, 10) (away from U1.B on BOTTOM)
+        // spanning TOP..BOTTOM => only TOP has contact => no transition height.
+        let via = Via::standard(
+            net,
+            Point::mm(15.0, 10.0),
+            Nm::from_mm(0.6),
+            Nm::from_mm(0.3),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let top_zone = FilledZone {
+            net,
+            layer: LayerId::TOP,
+            kind: FilledZoneKind::Pour,
+            clearance: None,
+            polygons: vec![FilledPolygon::solid(Polygon::from_rect(Rect::from_mm(
+                2.0, 2.0, 28.0, 28.0,
+            )))],
+        };
+        let straight = vec![Track {
+            net,
+            layer: LayerId::TOP,
+            start: Point::mm(10.0, 10.0),
+            end: Point::mm(15.0, 10.0),
+            width: Nm::from_mm(0.2),
+        }];
+        assert_eq!(
+            effective_net_length(&board, &straight, &[via], &[top_zone], net, &LayerSet::All),
+            Nm::from_mm(5.0)
+        );
+
+        // Closed loop wholly inside a TOP pad contributes 0.
+        let mut b2 = BoardBuilder::new("loop", Rect::from_mm(0.0, 0.0, 20.0, 20.0));
+        let n2 = b2.add_net("L");
+        b2.add_smd_rect_pad(
+            "P1",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(4.0),
+            Nm::from_mm(4.0),
+            LayerId::TOP,
+            Some(n2),
+        );
+        let board2 = b2.build();
+        let loop_tracks = vec![
+            Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(10.0, 10.0),
+                end: Point::mm(10.5, 10.0),
+                width: Nm::from_mm(0.2),
+            },
+            Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(10.5, 10.0),
+                end: Point::mm(10.5, 10.5),
+                width: Nm::from_mm(0.2),
+            },
+            Track {
+                net: n2,
+                layer: LayerId::TOP,
+                start: Point::mm(10.5, 10.5),
+                end: Point::mm(10.0, 10.0),
+                width: Nm::from_mm(0.2),
+            },
+        ];
+        assert_eq!(
+            effective_net_length(&board2, &loop_tracks, &[], &[], n2, &LayerSet::All),
             Nm::ZERO
         );
     }
@@ -700,7 +899,41 @@ mod tests {
         };
 
         // Track on TOP + zone on BOTTOM => via spans TOP..BOTTOM => +1.6 mm transition height.
-        let len = effective_net_length(&board, &[track], &[via], &[zone], net, &LayerSet::All);
+        let len = effective_net_length(
+            &board,
+            std::slice::from_ref(&track),
+            std::slice::from_ref(&via),
+            &[zone],
+            net,
+            &LayerSet::All,
+        );
         assert_eq!(len, Nm::from_mm(6.6));
+
+        // Same-net pad on BOTTOM at via center establishes BOTTOM contact (+1.6 mm);
+        // foreign-net pad on TOP does not provide BOTTOM contact.
+        let mut b_pad = BoardBuilder::new("pad_via", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+            .rules(DesignRules::default())
+            .board_thickness(Nm::from_mm(1.6));
+        let p_net = b_pad.add_net("GND");
+        let f_net = b_pad.add_net("OTHER");
+        b_pad.add_smd_circle_pad(
+            "P_BOT",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::BOTTOM,
+            Some(p_net),
+        );
+        b_pad.add_smd_circle_pad(
+            "P_FOREIGN",
+            Point::mm(10.0, 10.0),
+            Nm::from_mm(1.0),
+            LayerId::TOP,
+            Some(f_net),
+        );
+        let board_pad = b_pad.build();
+        assert_eq!(
+            effective_net_length(&board_pad, &[track], &[via], &[], p_net, &LayerSet::All),
+            Nm::from_mm(6.6)
+        );
     }
 }

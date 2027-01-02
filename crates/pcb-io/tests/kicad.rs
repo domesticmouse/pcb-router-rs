@@ -3445,7 +3445,7 @@ fn parses_pad_teardrops_enabled_into_board_teardrop_pads() {
 }
 
 #[test]
-fn match_dp_suffix_edge_cases_and_zero_false_positives_across_all_11_fixtures() {
+fn match_dp_suffix_edge_cases() {
     let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
       (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
       (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
@@ -3499,7 +3499,10 @@ fn match_dp_suffix_edge_cases_and_zero_false_positives_across_all_11_fixtures() 
             ("", "P", "N"),
         ]
     );
+}
 
+#[test]
+fn all_eleven_kicad_fixtures_have_zero_false_positive_diff_pairs() {
     // Empirically verify 0 false-positive auto-discovered DiffPairs across all 11 real KiCad fixtures.
     let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -3656,6 +3659,28 @@ fn parses_pro_dru_override_precedence_last_rule_wins_stackup_and_die_length() {
 
     // .kicad_pro tuning settings & use_height_for_length_calcs
     assert!(!loaded.board.rules.use_height_for_length_calcs);
+    assert_eq!(
+        loaded
+            .board
+            .rules
+            .tuning_settings
+            .single_track
+            .min_amplitude,
+        Nm::from_um(250)
+    );
+    assert_eq!(
+        loaded
+            .board
+            .rules
+            .tuning_settings
+            .single_track
+            .max_amplitude,
+        Nm::from_um(1200)
+    );
+    assert_eq!(
+        loaded.board.rules.tuning_settings.single_track.spacing,
+        Nm::from_um(700)
+    );
     assert_eq!(
         loaded.board.rules.tuning_settings.single_track.corner_style,
         MeanderCornerStyle::Chamfer
@@ -3893,4 +3918,83 @@ fn export_skips_zero_length_tracks_and_strips_tuning_pattern_generators() {
     );
     // Only the non-degenerate segment is emitted.
     assert_eq!(exported.matches("(segment ").count(), 1);
+
+    // Empty `(generator)` and `(generator (type))` are preserved (not mistaken for tuning_pattern).
+    let edge_gen_pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+      (generator)
+      (generator (type))
+    )"#;
+    let loaded_eg = parse_kicad_pcb_str(edge_gen_pcb, None, &KicadLoadOptions::default()).unwrap();
+    let exp_eg = export_kicad_pcb_str(
+        edge_gen_pcb,
+        &loaded_eg.board,
+        &RoutingSolution::default(),
+        &loaded_eg.metadata,
+        &KicadExportOptions::default(),
+    )
+    .unwrap();
+    assert!(exp_eg.contains("(generator)"));
+    assert!(exp_eg.contains("(generator (type))"));
+}
+
+#[test]
+fn stackup_die_length_and_unreadable_dru_edge_cases() {
+    // 1. (general (thickness 0)), copper (thickness 0), distinct B.Cu thickness 0.070,
+    //    mask/silk/paste layers placed after F.Cu ignored, and pad die_length 0 / negative -> 0.
+    let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (general (thickness 0))
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (setup
+        (stackup
+          (layer "F.Cu" (type "copper") (thickness 0))
+          (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))
+          (layer "B.SilkS" (type "Bottom Silk Screen") (thickness 0.02))
+          (layer "B.Paste" (type "Bottom Solder Paste") (thickness 0.03))
+          (layer "dielectric 1" (type "core") (thickness 1.50))
+          (layer "B.Cu" (type "copper") (thickness 0.070))
+        )
+      )
+      (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "Test:FP" (at 5 5) (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "SIG") (die_length 0))
+        (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net "SIG") (die_length -1.5))
+      )
+    )"#;
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded.board.board_thickness, None);
+    assert_eq!(loaded.board.layers[0].thickness, None);
+    assert_eq!(loaded.board.layers[1].thickness, Some(Nm::from_um(70)));
+    assert_eq!(loaded.board.stackup_dielectrics, vec![Nm::from_mm(1.50)]);
+    assert_eq!(loaded.board.pads[0].die_length, Nm::ZERO);
+    assert_eq!(loaded.board.pads[1].die_length, Nm::ZERO);
+
+    // 2. Single-layer board stackup -> stackup_dielectrics stays empty.
+    let pcb_1l = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (layers (0 "F.Cu" signal) (25 "Edge.Cuts" user))
+      (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035))))
+      (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+    )"#;
+    let loaded_1l = parse_kicad_pcb_str(pcb_1l, None, &KicadLoadOptions::default()).unwrap();
+    assert!(loaded_1l.board.stackup_dielectrics.is_empty());
+
+    // 3. Unreadable sibling .kicad_dru (directory instead of file) emits a non-fatal read warning.
+    let dir = std::env::temp_dir().join(format!("pcb_io_unreadable_dru_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcb_path = dir.join("board.kicad_pcb");
+    let dru_dir = dir.join("board.kicad_dru");
+    std::fs::write(&pcb_path, pcb_1l).unwrap();
+    std::fs::create_dir(&dru_dir).unwrap();
+    let loaded_dir = load_kicad_pcb_file(&pcb_path, &KicadLoadOptions::default()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        loaded_dir
+            .warnings
+            .iter()
+            .any(|w| w.contains("failed to read sibling") && w.contains(".kicad_dru")),
+        "expected non-fatal read warning for directory .kicad_dru, got: {:?}",
+        loaded_dir.warnings
+    );
 }

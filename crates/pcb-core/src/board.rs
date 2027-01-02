@@ -131,7 +131,7 @@ impl Board {
     /// Return the [`DiffPair`] if `a` and `b` are complementary legs of the same pair.
     #[inline]
     pub fn diff_pair_for_mates(&self, a: NetId, b: NetId) -> Option<&DiffPair> {
-        if self.diff_pairs.is_empty() || a == b {
+        if self.diff_pairs.is_empty() {
             return None;
         }
         self.diff_pairs.iter().find(|dp| dp.is_pair(a, b))

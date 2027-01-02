@@ -3091,8 +3091,22 @@ fn via_transition_height_covers_2l_4l_fallback_and_disabled() {
         Nm::from_mm(0.4)
     );
     assert_eq!(
+        b_fb4.via_transition_height(LayerId(1), LayerId(2)),
+        Nm::from_mm(0.4)
+    );
+    assert_eq!(
         b_fb4.via_transition_height(LayerId(0), LayerId(3)),
         Nm::from_mm(1.2)
+    );
+
+    // Partial stackup (dielectrics present, but copper thickness missing) must fall back to board_thickness.
+    let b_partial = Board::builder("fb_partial", Rect::from_mm(0.0, 0.0, 20.0, 20.0))
+        .stackup_dielectrics(vec![Nm::from_mm(0.5)])
+        .board_thickness(Nm::from_mm(1.6))
+        .build();
+    assert_eq!(
+        b_partial.via_transition_height(LayerId(0), LayerId(1)),
+        Nm::from_mm(1.6)
     );
 
     // Disabled via DesignRules::use_height_for_length_calcs = false => always 0.
@@ -3164,6 +3178,72 @@ fn downward_only_intra_pair_clearance_and_pad_precedence() {
     assert_eq!(
         board.effective_clearance(Some(dp_p), Some(other)),
         Nm::from_um(200)
+    );
+    assert_eq!(
+        board.effective_clearance(Some(other), Some(dp_p)),
+        Nm::from_um(200)
+    );
+    assert_eq!(
+        board.effective_clearance(Some(dp_n), Some(other)),
+        Nm::from_um(200)
+    );
+
+    // Direct DiffPair lookup & helper methods (dense, sparse, missing).
+    let dp = board.diff_pair(DiffPairId(1)).expect("dense lookup");
+    assert!(dp.contains_net(dp_p));
+    assert!(dp.contains_net(dp_n));
+    assert!(!dp.contains_net(other));
+    assert_eq!(dp.mate(dp_p), Some(dp_n));
+    assert_eq!(dp.mate(dp_n), Some(dp_p));
+    assert_eq!(dp.mate(other), None);
+    assert!(dp.is_pair(dp_p, dp_n));
+    assert!(dp.is_pair(dp_n, dp_p));
+    assert!(!dp.is_pair(other, dp_p));
+    assert!(!dp.is_pair(dp_n, other));
+    assert_eq!(board.diff_pair(DiffPairId(99)), None);
+    assert_eq!(
+        board.diff_pair_for_net(dp_p).map(|d| d.id),
+        Some(DiffPairId(1))
+    );
+    assert_eq!(
+        board.diff_pair_for_net(dp_n).map(|d| d.id),
+        Some(DiffPairId(1))
+    );
+    assert_eq!(board.diff_pair_for_net(other), None);
+
+    // Sparse / non-contiguous DiffPairId exercises fallback `.find()` path.
+    let mut b_sparse = board.clone();
+    b_sparse.diff_pairs[0].id = DiffPairId(5);
+    assert_eq!(
+        b_sparse.diff_pair(DiffPairId(5)).map(|d| d.id),
+        Some(DiffPairId(5))
+    );
+    assert_eq!(b_sparse.diff_pair(DiffPairId(1)), None);
+
+    // LayerSet::All gap_rule: Error reduces effective_clearance; Ignore does NOT.
+    let mut b_all_gap = board.clone();
+    b_all_gap.diff_pairs[0].intra_pair_clearance = None;
+    b_all_gap.diff_pairs[0].gap_rules = vec![
+        DiffPairGapRule {
+            name: "all_err".into(),
+            layers: LayerSet::All,
+            min: Some(Nm::from_um(140)),
+            opt: None,
+            max: None,
+            severity: RuleSeverity::Error,
+        },
+        DiffPairGapRule {
+            name: "all_ign".into(),
+            layers: LayerSet::All,
+            min: Some(Nm::from_um(110)),
+            opt: None,
+            max: None,
+            severity: RuleSeverity::Ignore,
+        },
+    ];
+    assert_eq!(
+        b_all_gap.effective_clearance(Some(dp_p), Some(dp_n)),
+        Nm::from_um(140)
     );
 
     // Layer-aware: TOP applies gap_rule min 120um; BOTTOM ignores RuleSeverity::Ignore and stays 150um.
@@ -3392,4 +3472,105 @@ fn validate_diff_pair_length_skew_and_stackup_invariants() {
             expected: 1
         })
     ));
+
+    // Boundary tests for layer thickness, dielectrics, board_thickness, pad die_length,
+    // intra_pair_clearance, uncoupled max, and validate_min_opt_max.
+    let mut b = base();
+    b.layers[0].thickness = Some(Nm::from_um(35));
+    b.stackup_dielectrics = vec![Nm::ZERO];
+    b.board_thickness = Some(Nm::from_mm(1.6));
+    b.diff_pairs[0].intra_pair_clearance = Some(Nm::ZERO);
+    b.diff_pairs[0].uncoupled_rules[0].max = Nm::ZERO;
+    b.diff_pairs[0].gap_rules[0].min = Some(Nm::ZERO);
+    b.diff_pairs[0].gap_rules[0].opt = Some(Nm::ZERO);
+    b.diff_pairs[0].gap_rules[0].max = Some(Nm::ZERO);
+    assert!(b.validate().is_ok());
+
+    b.layers[0].thickness = Some(Nm::ZERO);
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidLayerThickness { .. })
+    ));
+
+    let mut b = base();
+    b.stackup_dielectrics = vec![Nm(-1)];
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidStackupDielectric { .. })
+    ));
+
+    let mut b = base();
+    b.board_thickness = Some(Nm::ZERO);
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidBoardThickness { .. })
+    ));
+
+    let mut b = base();
+    b.pads.push(Pad {
+        id: PadId(1),
+        name: "P1".into(),
+        identity: None,
+        property: PadProperty::None,
+        mask_layers: PadMaskSides::default(),
+        position: Point::mm(5.0, 5.0),
+        copper_offset: Point::ORIGIN,
+        shape: PadShape::Circle {
+            diameter: Nm::from_mm(1.0),
+        },
+        rotation_mdeg: 0,
+        layers: LayerSet::Single(LayerId::TOP),
+        net: Some(NetId(1)),
+        drill: None,
+        zone_connect: None,
+        clearance: None,
+        die_length: Nm(-1),
+        remove_unused_layers: false,
+        keep_end_layers: false,
+    });
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidPadDieLength { .. })
+    ));
+
+    let mut b = base();
+    b.diff_pairs[0].intra_pair_clearance = Some(Nm(-1));
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidDiffPairRule { .. })
+    ));
+
+    let mut b = base();
+    b.diff_pairs[0].uncoupled_rules[0].max = Nm(-1);
+    assert!(matches!(
+        b.validate(),
+        Err(BoardValidationError::InvalidDiffPairRule { .. })
+    ));
+
+    // validate_min_opt_max negative and ordering boundaries
+    for (min, opt, max) in [
+        (Some(Nm(-1)), None, None),
+        (None, Some(Nm(-1)), None),
+        (None, None, Some(Nm(-1))),
+        (None, Some(Nm(200)), Some(Nm(100))),
+        (Some(Nm(200)), None, Some(Nm(100))),
+    ] {
+        let mut b = base();
+        b.length_rules[0].min = min;
+        b.length_rules[0].opt = opt;
+        b.length_rules[0].max = max;
+        assert!(
+            matches!(
+                b.validate(),
+                Err(BoardValidationError::InvalidLengthRuleBounds { .. })
+            ),
+            "expected InvalidLengthRuleBounds for ({min:?}, {opt:?}, {max:?})"
+        );
+    }
+    // Equal min == opt == max > 0 is valid
+    let mut b = base();
+    b.length_rules[0].min = Some(Nm(100));
+    b.length_rules[0].opt = Some(Nm(100));
+    b.length_rules[0].max = Some(Nm(100));
+    assert!(b.validate().is_ok());
 }

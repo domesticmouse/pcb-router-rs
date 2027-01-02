@@ -881,85 +881,78 @@ enum Tok {
 
 fn tokenize_cond(input: &str) -> Result<Vec<Tok>, String> {
     let mut toks = Vec::new();
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
+    let mut s = input;
+    while !s.is_empty() {
+        s = s.trim_start();
+        if s.is_empty() {
+            break;
         }
-        match b {
-            b'(' => {
-                toks.push(Tok::LParen);
-                i += 1;
-            }
-            b')' => {
-                toks.push(Tok::RParen);
-                i += 1;
-            }
-            b'.' => {
-                toks.push(Tok::Dot);
-                i += 1;
-            }
-            b',' => {
-                toks.push(Tok::Comma);
-                i += 1;
-            }
-            b'&' if bytes.get(i + 1) == Some(&b'&') => {
-                toks.push(Tok::And);
-                i += 2;
-            }
-            b'|' if bytes.get(i + 1) == Some(&b'|') => {
-                toks.push(Tok::Or);
-                i += 2;
-            }
-            b'=' if bytes.get(i + 1) == Some(&b'=') => {
-                toks.push(Tok::Eq);
-                i += 2;
-            }
-            b'!' if bytes.get(i + 1) == Some(&b'=') => {
-                toks.push(Tok::Ne);
-                i += 2;
-            }
-            b'!' => {
-                toks.push(Tok::Not);
-                i += 1;
-            }
-            b'\'' | b'"' => {
-                let quote = b;
-                i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        s.push(bytes[i + 1] as char);
-                        i += 2;
-                    } else if bytes[i] == quote {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        let ch = input[i..].chars().next().unwrap();
-                        s.push(ch);
-                        i += ch.len_utf8();
+        if let Some(rest) = s.strip_prefix("&&") {
+            toks.push(Tok::And);
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("||") {
+            toks.push(Tok::Or);
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("==") {
+            toks.push(Tok::Eq);
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("!=") {
+            toks.push(Tok::Ne);
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('(') {
+            toks.push(Tok::LParen);
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix(')') {
+            toks.push(Tok::RParen);
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('.') {
+            toks.push(Tok::Dot);
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix(',') {
+            toks.push(Tok::Comma);
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('!') {
+            toks.push(Tok::Not);
+            s = rest;
+        } else if s.starts_with('\'') || s.starts_with('"') {
+            let quote = s.as_bytes()[0] as char;
+            let mut chars = s[1..].chars();
+            let mut out = String::new();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
                     }
+                } else if ch == quote {
+                    closed = true;
+                    break;
+                } else {
+                    out.push(ch);
                 }
-                if !closed {
-                    return Err("unterminated string literal".into());
-                }
-                toks.push(Tok::Str(s));
             }
-            _ if b.is_ascii_alphabetic() || b == b'_' => {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                toks.push(Tok::Ident(input[start..i].to_string()));
+            if !closed {
+                return Err("unterminated string literal".into());
             }
-            _ => {
-                return Err(format!("unexpected character '{}'", b as char));
+            toks.push(Tok::Str(out));
+            s = chars.as_str();
+        } else if s
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let end = s
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if end == 0 {
+                return Err("expected identifier".into());
             }
+            toks.push(Tok::Ident(s[..end].to_string()));
+            s = &s[end..];
+        } else {
+            let bad = s.chars().next().unwrap();
+            return Err(format!("unexpected character '{bad}'"));
         }
     }
     Ok(toks)
@@ -1070,7 +1063,6 @@ impl<'a> CondParser<'a> {
                     }
                     Ok(CondExpr::HasNetclass(args.remove(0)))
                 }
-                ("A", "fromTo") => Err("A.fromTo(...) is not supported".into()),
                 _ => Err(format!("unknown predicate '{obj}.{member}(...)'")),
             }
         } else {
@@ -1112,4 +1104,312 @@ fn parse_condition_expr(input: &str) -> Result<CondExpr, String> {
         return Err("unexpected trailing tokens in condition".into());
     }
     Ok(expr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcb_core::DiffPairId;
+
+    #[test]
+    fn match_dp_suffix_handles_both_polarities_and_digits() {
+        assert_eq!(
+            match_dp_suffix("USB_P"),
+            Some((1, "USB_".into(), "USB_N".into()))
+        );
+        assert_eq!(
+            match_dp_suffix("USB_N"),
+            Some((-1, "USB_".into(), "USB_P".into()))
+        );
+        assert_eq!(
+            match_dp_suffix("SIG+"),
+            Some((1, "SIG".into(), "SIG-".into()))
+        );
+        assert_eq!(
+            match_dp_suffix("SIG-"),
+            Some((-1, "SIG".into(), "SIG+".into()))
+        );
+        assert_eq!(
+            match_dp_suffix("LVDS_N0"),
+            Some((-1, "LVDS_".into(), "LVDS_P0".into()))
+        );
+        assert_eq!(match_dp_suffix("GND"), None);
+    }
+
+    #[test]
+    fn dru_parser_conditions_layers_constraints_and_units_edge_cases() {
+        // parse_dru_distance boundaries: bare 0 succeeds, bare 1 fails, negative fails on constraint.
+        assert_eq!(parse_dru_distance("0"), Ok(Nm::ZERO));
+        assert!(parse_dru_distance("1").is_err());
+        assert_eq!(parse_dru_distance("10um"), Ok(Nm(10_000)));
+        assert_eq!(parse_dru_distance("10mil"), Ok(Nm(254_000)));
+        assert_eq!(parse_dru_distance("1in"), Ok(Nm(25_400_000)));
+        assert!(parse_dru_distance("100ps").is_err());
+        assert!(parse_dru_distance("1ns").is_err());
+
+        // tokenize_cond & parse_condition_expr: !, !=, ==, &&, ||, (), escaped strings, errors.
+        assert!(parse_condition_expr("!(A.NetName == 'X') && A.NetClass != 'DDR'").is_ok());
+        assert!(parse_condition_expr("A.NetName != 'a\\'b' || A.NetClass == \"DDR\"").is_ok());
+        assert!(parse_condition_expr("A.inDiffPair('a', 'b')").is_err());
+        assert!(parse_condition_expr("A.hasNetclass('a', 'b')").is_err());
+        assert!(parse_condition_expr("A.inDiffPair('')").is_err());
+        assert!(parse_condition_expr("A.fromTo('U1.1', 'U2.1')").is_err());
+        assert!(parse_condition_expr("A.NetName == 'unterminated").is_err());
+        assert!(
+            parse_condition_expr("A.NetName == 'x' @")
+                .unwrap_err()
+                .contains("unexpected character '@'")
+        );
+        assert!(parse_condition_expr("A.NetName == 'x' A.NetName == 'y'").is_err());
+        assert!(
+            parse_condition_expr("(_foo.bar())")
+                .unwrap_err()
+                .contains("unknown predicate")
+        );
+
+        // resolve_dru_layer_spec: outer on 1L/2L/4L, inner on 2L (None) vs 4L (In1, In2).
+        let l1 = vec![Layer::new(LayerId(0), "F.Cu")];
+        let l2 = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(1), "B.Cu"),
+        ];
+        let l4 = vec![
+            Layer::new(LayerId(0), "F.Cu"),
+            Layer::new(LayerId(1), "In1.Cu"),
+            Layer::new(LayerId(2), "In2.Cu"),
+            Layer::new(LayerId(3), "B.Cu"),
+        ];
+        assert_eq!(resolve_dru_layer_spec("outer", &l1), Some(LayerSet::All));
+        assert_eq!(resolve_dru_layer_spec("outer", &l2), Some(LayerSet::All));
+        assert_eq!(
+            resolve_dru_layer_spec("outer", &l4),
+            Some(LayerSet::Some(vec![LayerId(0), LayerId(3)]))
+        );
+        assert_eq!(resolve_dru_layer_spec("inner", &l2), None);
+        assert_eq!(
+            resolve_dru_layer_spec("inner", &l4),
+            Some(LayerSet::Some(vec![LayerId(1), LayerId(2)]))
+        );
+
+        // Full apply_kicad_dru_rules exercise:
+        // - neg-only condition matches DP
+        // - opt > 0 updates coupled_gap while Ignore rule with opt does not
+        // - != and ! and && false branch and NetClass == / !=
+        // - same LengthRule on different layers stays separate
+        // - invalid bounds (negative min/opt/max, min>opt, opt>max, min>max), empty constraints,
+        //   within_diff_pairs on non-skew, diff_pair_uncoupled without max, skip_rule with valid constraint.
+        let nets = vec![
+            Net::new(NetId(1), "USB_P"),
+            Net::new(NetId(2), "USB_N"),
+            Net::new(NetId(3), "DQ0"),
+            Net::new(NetId(4), "DQ1"),
+        ];
+        let mut diff_pairs = vec![DiffPair {
+            id: DiffPairId(1),
+            name: "USB_".into(),
+            pos: NetId(1),
+            neg: NetId(2),
+            trace_width: Nm::from_um(200),
+            coupled_gap: Nm::from_um(150),
+            via_gap: Nm::from_um(250),
+            intra_pair_clearance: None,
+            gap_rules: Vec::new(),
+            uncoupled_rules: Vec::new(),
+        }];
+        let net_classes = HashMap::from([(NetId(3), vec!["DDR".to_string()])]);
+        let effective_class_name = HashMap::from([(NetId(3), "DDR".to_string())]);
+        let ctx = DruEvalContext {
+            layers: &l4,
+            nets: &nets,
+            net_classes: &net_classes,
+            effective_class_name: &effective_class_name,
+            severities: RuleSeverities::default(),
+        };
+
+        let dru = r#"
+          (version 1)
+          (rule "NegOnlyOpt"
+            (condition "A.NetName == 'USB_N'")
+            (constraint diff_pair_gap (min 0mm) (opt 0.18mm) (max 0.25mm))
+          )
+          (rule "ZeroOptNoOverwrite"
+            (layer "F.Cu")
+            (condition "A.inDiffPair('USB')")
+            (constraint diff_pair_gap (min 0mm) (opt 0mm) (max 0.25mm))
+          )
+          (rule "IgnoredOpt"
+            (layer "B.Cu")
+            (severity ignore)
+            (condition "A.inDiffPair('USB')")
+            (constraint diff_pair_gap (min 0.10mm) (opt 0.99mm) (max 0.99mm))
+          )
+          (rule "LenAll"
+            (condition "A.NetClass == 'DDR' || (A.NetClass != 'DDR' && !A.inDiffPair('USB') && A.NetName != 'USB_P')")
+            (constraint length (min 0mm) (opt 0mm) (max 10mm))
+          )
+          (rule "LenOverrideDQ0Top"
+            (layer "F.Cu")
+            (condition "A.NetName == 'DQ0'")
+            (constraint length (min 5mm) (max 15mm))
+          )
+          (rule "BadCondWithValidConstraint"
+            (constraint length (min 1mm))
+            (condition "A.fromTo('a', 'b')")
+          )
+          (rule "ZeroMaxSkew"
+            (condition "A.inDiffPair('USB')")
+            (constraint skew (max 0mm) (within_diff_pairs))
+          )
+          (rule "EqOptMax"
+            (layer "In1.Cu")
+            (condition "A.NetName == 'DQ0'")
+            (constraint length (opt 5mm) (max 5mm))
+          )
+          (rule "EqMinMax"
+            (layer "In2.Cu")
+            (condition "A.NetName == 'DQ1'")
+            (constraint length (min 5mm) (max 5mm))
+          )
+        "#;
+
+        let mut length_rules = Vec::new();
+        let mut skew_rules = Vec::new();
+        let mut warnings = Vec::new();
+        assert!(apply_kicad_dru_rules(
+            dru,
+            &ctx,
+            &mut diff_pairs,
+            &mut length_rules,
+            &mut skew_rules,
+            &mut warnings
+        ));
+
+        // NegOnlyOpt updated coupled_gap to 0.18 mm (ZeroOptNoOverwrite with opt=0mm and
+        // IgnoredOpt with severity=ignore did NOT overwrite it).
+        assert_eq!(diff_pairs[0].coupled_gap, Nm::from_um(180));
+
+        // LenAll matched ONLY DQ0 (NetId 3) and DQ1 (NetId 4), NOT USB_P/USB_N.
+        // DQ0 was overridden on F.Cu so DQ0 keeps B.Cu while DQ1 has All -> 2 distinct rules.
+        let len_all_rules: Vec<_> = length_rules.iter().filter(|r| r.name == "LenAll").collect();
+        assert_eq!(len_all_rules.len(), 2);
+        let len_all_nets: Vec<NetId> = len_all_rules
+            .iter()
+            .flat_map(|r| r.nets.iter().copied())
+            .collect();
+        assert_eq!(len_all_nets, vec![NetId(3), NetId(4)]);
+        assert!(
+            !length_rules
+                .iter()
+                .any(|r| r.name == "BadCondWithValidConstraint")
+        );
+        assert!(warnings.iter().any(|w| w.contains("A.fromTo")));
+        assert!(skew_rules.iter().any(|r| r.name == "ZeroMaxSkew"));
+        assert!(length_rules.iter().any(|r| r.name == "EqOptMax"));
+        assert!(length_rules.iter().any(|r| r.name == "EqMinMax"));
+
+        // Verify single-bound diff_pair_gap rules (min-only, opt-only, max-only) are all accepted.
+        let mut single_bound_dps = vec![DiffPair {
+            id: DiffPairId(1),
+            name: "USB_".into(),
+            pos: NetId(1),
+            neg: NetId(2),
+            trace_width: Nm::from_um(200),
+            coupled_gap: Nm::from_um(150),
+            via_gap: Nm::from_um(250),
+            intra_pair_clearance: None,
+            gap_rules: Vec::new(),
+            uncoupled_rules: Vec::new(),
+        }];
+        let single_gap_dru = r#"
+          (version 1)
+          (rule "GapMinOnly"
+            (layer "In1.Cu")
+            (condition "A.inDiffPair('USB')")
+            (constraint diff_pair_gap (min 0.12mm))
+          )
+          (rule "GapOptOnly"
+            (layer "In2.Cu")
+            (condition "A.inDiffPair('USB')")
+            (constraint diff_pair_gap (opt 0.18mm))
+          )
+          (rule "GapMaxOnly"
+            (layer "F.Cu")
+            (condition "A.inDiffPair('USB')")
+            (constraint diff_pair_gap (max 0.25mm))
+          )
+        "#;
+        let mut sg_len = Vec::new();
+        let mut sg_skew = Vec::new();
+        let mut sg_warn = Vec::new();
+        apply_kicad_dru_rules(
+            single_gap_dru,
+            &ctx,
+            &mut single_bound_dps,
+            &mut sg_len,
+            &mut sg_skew,
+            &mut sg_warn,
+        );
+        assert!(
+            single_bound_dps[0]
+                .gap_rules
+                .iter()
+                .any(|r| r.name == "GapMinOnly")
+        );
+        assert!(
+            single_bound_dps[0]
+                .gap_rules
+                .iter()
+                .any(|r| r.name == "GapOptOnly")
+        );
+        assert!(
+            single_bound_dps[0]
+                .gap_rules
+                .iter()
+                .any(|r| r.name == "GapMaxOnly")
+        );
+
+        // Verify all invalid-bound, empty-constraint, and bad-arg cases emit warnings and produce 0 rules.
+        let bad_dru = r#"
+          (version 1)
+          (rule "BadBoundsAndArgs"
+            (constraint length (min -1mm))
+            (constraint length (opt -1mm))
+            (constraint length (max -1mm))
+            (constraint length (min 5mm) (opt 3mm))
+            (constraint length (opt 5mm) (max 3mm))
+            (constraint length (min 5mm) (max 3mm))
+            (constraint diff_pair_gap)
+            (constraint length)
+            (constraint skew)
+            (constraint diff_pair_uncoupled (min 1mm))
+          )
+          (rule "WithinDpOnLen"
+            (condition "A.NetName == 'DQ0'")
+            (constraint length (min 1mm) (within_diff_pairs))
+          )
+        "#;
+        let mut bad_len = Vec::new();
+        let mut bad_skew = Vec::new();
+        let mut bad_warn = Vec::new();
+        apply_kicad_dru_rules(
+            bad_dru,
+            &ctx,
+            &mut diff_pairs,
+            &mut bad_len,
+            &mut bad_skew,
+            &mut bad_warn,
+        );
+        assert_eq!(bad_len.len(), 1); // only WithinDpOnLen
+        assert_eq!(bad_len[0].name, "WithinDpOnLen");
+        assert!(bad_skew.is_empty());
+        assert_eq!(
+            bad_warn
+                .iter()
+                .filter(|w| w.contains("invalid negative or misordered bounds"))
+                .count(),
+            6
+        );
+        assert!(bad_warn.iter().any(|w| w.contains("within_diff_pairs")));
+        assert!(bad_warn.iter().any(|w| w.contains("requires (max")));
+    }
 }
