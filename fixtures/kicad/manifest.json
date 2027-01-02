@@ -1,7 +1,9 @@
 {
   "defaults": {
     "expect_pass": false,
-    "max_under_target_wirelength_mm": 0.0
+    "max_under_target_wirelength_mm": 0.0,
+    "max_close_parallel_run_mm": 0.0,
+    "min_poured_net_stitching_vias": 4
   },
   "fixtures": {
     "sample_breakout": {
@@ -10,29 +12,46 @@
       "max_wirelength_ratio": 1.45,
       "max_via_delta": 0,
       "max_signal_via_delta": 0,
-      "max_elapsed_ms": 2000
+      "max_elapsed_ms": 2000,
+      "max_reference_plane_voids": 4,
+      "min_zone_fill_ratio": 0.90
     },
     "envelope_follower": {
       "description": "KiCad 10 Eurorack Envelope Follower (2-layer, 30.0x108.0mm, 83 footprints, 48 nets, oval drills, footprint keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 1.05,
-      "max_via_delta": 30,
-      "max_signal_via_delta": -5,
-      "max_elapsed_ms": 20000
+      "max_via_delta": 25,
+      "max_signal_via_delta": -15,
+      "max_elapsed_ms": 20000,
+      "max_reference_plane_voids": 105,
+      "min_zone_fill_ratio": 0.60,
+      "min_return_path_coverage_pct": 76.0,
+      "engines": {
+        "shape-pathfinder": {
+          "max_reference_plane_voids": 72,
+          "min_return_path_coverage_pct": 87.0
+        }
+      }
     },
     "combined_unit": {
       "description": "KiCad 10 Konstruct-8 Combined Unit 54 HP (4-layer, 270.0x108.0mm, 564 footprints, 312 nets, arcs, teardrops, keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 1.05,
-      "max_via_delta": -30,
-      "max_signal_via_delta": -100,
+      "max_via_delta": -40,
+      "max_signal_via_delta": -110,
       "max_elapsed_ms": 600000,
+      "max_reference_plane_voids": 95,
+      "min_zone_fill_ratio": 0.68,
+      "min_return_path_coverage_pct": 92.0,
       "engines": {
         "grid-pathfinder": {
-          "max_heap_mib": 512
+          "max_heap_mib": 512,
+          "max_close_parallel_run_mm": 8.0
         },
         "shape-pathfinder": {
-          "max_heap_mib": 96
+          "max_heap_mib": 96,
+          "max_reference_plane_voids": 32,
+          "min_return_path_coverage_pct": 95.0
         }
       }
     },
@@ -40,12 +59,17 @@
       "description": "KiCad 10 Konstruct-8 Sequencer (2-layer, 170.4x108.0mm, 264 footprints, 188 nets, arcs, teardrop zones, keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 0.98,
-      "max_via_delta": -30,
-      "max_signal_via_delta": -90,
+      "max_via_delta": -45,
+      "max_signal_via_delta": -200,
       "max_elapsed_ms": 180000,
+      "max_reference_plane_voids": 160,
+      "min_zone_fill_ratio": 0.70,
+      "min_return_path_coverage_pct": 85.0,
       "engines": {
         "shape-pathfinder": {
-          "max_heap_mib": 64
+          "max_heap_mib": 64,
+          "max_reference_plane_voids": 125,
+          "min_return_path_coverage_pct": 94.0
         }
       }
     },
@@ -53,49 +77,97 @@
       "description": "KiCad 10 Konstruct-8 Sequencer MX Riser (2-layer, 97.8x27.6mm, 10 footprints, 11 nets, arcs, NPTH, keepout)",
       "expect_pass": true,
       "max_wirelength_ratio": 1.15,
-      "max_via_delta": -5,
+      "max_via_delta": -8,
       "max_signal_via_delta": 0,
-      "max_elapsed_ms": 1000
+      "max_elapsed_ms": 1000,
+      "max_reference_plane_voids": 2,
+      "min_zone_fill_ratio": 0.78,
+      "min_return_path_coverage_pct": 95.0
     },
     "fm_drum": {
       "description": "KiCad 10 Konstruct-8 FM Drum (2-layer, 78.9x108.0mm, 163 footprints, 93 nets, arcs, teardrops, keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 1.05,
-      "max_via_delta": 20,
-      "max_signal_via_delta": -40,
-      "max_elapsed_ms": 35000
+      "max_via_delta": 15,
+      "max_signal_via_delta": -75,
+      "max_elapsed_ms": 35000,
+      "max_reference_plane_voids": 130,
+      "min_zone_fill_ratio": 0.68,
+      "min_return_path_coverage_pct": 88.0,
+      "engines": {
+        "shape-pathfinder": {
+          "max_reference_plane_voids": 45,
+          "min_return_path_coverage_pct": 94.0
+        }
+      }
     },
     "hi_hat": {
       "description": "KiCad 10 Konstruct-8 Hi-Hat (2-layer, 38.3x108.0mm, 126 footprints, 70 nets, arcs, teardrops, keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 0.98,
-      "max_via_delta": 20,
-      "max_signal_via_delta": -50,
-      "max_elapsed_ms": 40000
+      "max_via_delta": 15,
+      "max_signal_via_delta": -75,
+      "max_elapsed_ms": 40000,
+      "max_reference_plane_voids": 120,
+      "min_zone_fill_ratio": 0.55,
+      "min_return_path_coverage_pct": 82.0,
+      "engines": {
+        "shape-pathfinder": {
+          "max_reference_plane_voids": 92,
+          "min_return_path_coverage_pct": 91.0
+        }
+      }
     },
     "kick_drum": {
       "description": "KiCad 10 Konstruct-8 Kick Drum (2-layer, 48.5x108.0mm, 99 footprints, 52 nets, arcs, teardrops, keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 1.10,
-      "max_via_delta": 25,
-      "max_signal_via_delta": -5,
-      "max_elapsed_ms": 20000
+      "max_via_delta": 20,
+      "max_signal_via_delta": -25,
+      "max_elapsed_ms": 20000,
+      "max_reference_plane_voids": 52,
+      "min_zone_fill_ratio": 0.66,
+      "min_return_path_coverage_pct": 85.0,
+      "engines": {
+        "shape-pathfinder": {
+          "max_reference_plane_voids": 44,
+          "min_return_path_coverage_pct": 95.0
+        }
+      }
     },
     "output_mixer_2": {
       "description": "KiCad 10 Konstruct-8 Output Mixer 2 (2-layer, 58.6x108.0mm, 92 footprints, 52 nets, arcs, teardrops, keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 1.05,
-      "max_via_delta": -15,
-      "max_signal_via_delta": -20,
-      "max_elapsed_ms": 25000
+      "max_via_delta": -25,
+      "max_signal_via_delta": -35,
+      "max_elapsed_ms": 25000,
+      "max_reference_plane_voids": 56,
+      "min_zone_fill_ratio": 0.70,
+      "min_return_path_coverage_pct": 88.0,
+      "engines": {
+        "shape-pathfinder": {
+          "max_reference_plane_voids": 42,
+          "min_return_path_coverage_pct": 93.0
+        }
+      }
     },
     "snare_drum": {
       "description": "KiCad 10 Konstruct-8 Snare Drum (2-layer, 48.5x108.0mm, 118 footprints, 64 nets, arcs, teardrops, keepouts)",
       "expect_pass": true,
       "max_wirelength_ratio": 1.02,
-      "max_via_delta": 0,
-      "max_signal_via_delta": -25,
-      "max_elapsed_ms": 30000
+      "max_via_delta": -5,
+      "max_signal_via_delta": -60,
+      "max_elapsed_ms": 30000,
+      "max_reference_plane_voids": 100,
+      "min_zone_fill_ratio": 0.65,
+      "min_return_path_coverage_pct": 81.0,
+      "engines": {
+        "shape-pathfinder": {
+          "max_reference_plane_voids": 55,
+          "min_return_path_coverage_pct": 90.0
+        }
+      }
     }
   }
 }
