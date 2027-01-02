@@ -743,6 +743,7 @@ mod tests {
             net: Some(crate::ids::NetId(1)),
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         }

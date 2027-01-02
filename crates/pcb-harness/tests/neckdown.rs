@@ -47,6 +47,7 @@ fn synthetic_fine_pitch_pad_entry_neckdown_preserves_full_width_trunk() {
             min_microvia_diameter: None,
             min_microvia_drill: None,
             min_resolved_spokes: None,
+            ..DesignRules::default()
         },
     );
 
@@ -216,6 +217,7 @@ fn synthetic_plane_fanout_escape_stub_neckdown_uses_ladder_width() {
             min_microvia_diameter: None,
             min_microvia_drill: None,
             min_resolved_spokes: None,
+            ..DesignRules::default()
         });
 
     let vcc = b.add_net("VCC_PWR");

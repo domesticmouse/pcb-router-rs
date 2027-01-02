@@ -469,6 +469,7 @@ mod tests {
             net: None,
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         }

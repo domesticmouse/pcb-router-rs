@@ -149,6 +149,7 @@ fn circumscribed_pad_halos_satisfy_exact_euclidean_clearance_for_all_shapes_and_
                 drill: None,
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             };

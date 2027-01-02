@@ -918,7 +918,11 @@ mod tests {
         let pcb_path = dir.path().join("custom.kicad_pcb");
         let dru_path = dir.path().join("custom.kicad_dru");
         fs::copy(&src_pcb, &pcb_path).expect("copy kicad_pcb");
-        fs::write(&dru_path, "(version 1)\n").expect("write kicad_dru");
+        fs::write(
+            &dru_path,
+            "(version 1)\n(rule \"Unsupported\" (constraint clearance (min 0.2mm)))\n",
+        )
+        .expect("write kicad_dru");
 
         let loaded = load_kicad_file(&pcb_path).expect("load with sibling .kicad_dru");
         assert!(

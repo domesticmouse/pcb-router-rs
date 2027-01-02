@@ -108,6 +108,9 @@ pub fn export_kicad_pcb_str(
             Some("segment" | "arc" | "via") => {
                 push_gap_comments(&mut out, gap);
             }
+            Some("generator") if is_tuning_pattern_generator(source_pcb, child_slice)? => {
+                push_gap_comments(&mut out, gap);
+            }
             Some("zone") => match classify_zone(source_pcb, child_slice, &copper_layer_names)? {
                 ZoneClass::Keepout | ZoneClass::NonCopper => {
                     out.push_str(gap);
@@ -251,6 +254,36 @@ fn attr_has_teardrop(source_pcb: &str, attr_slice: &str) -> Result<bool, KicadEr
         }
     }
     Ok(false)
+}
+
+/// Returns `true` when a top-level `(generator ...)` block is a KiCad tuning-pattern generator
+/// (supporting both KiCad 8/9 `(generator "tuning_pattern" ...)` and KiCad 10
+/// `(generator (type "tuning_pattern") ...)`), which must be stripped during surgical patching so
+/// replaced tracks never leave dangling UUID references.
+fn is_tuning_pattern_generator(source_pcb: &str, gen_slice: &str) -> Result<bool, KicadError> {
+    let mut rest = list_body(source_pcb, gen_slice)?;
+    let mut is_first = true;
+    loop {
+        let next = skip_ws_and_comments(rest);
+        if next.is_empty() || next.starts_with(')') {
+            return Ok(false);
+        }
+        let child = skip_sexpr_in(source_pcb, &mut rest)?;
+        if is_first && !child.starts_with('(') {
+            return Ok(unquote_simple_atom(child) == "tuning_pattern");
+        }
+        is_first = false;
+        if list_tag(child) == Some("type") {
+            let mut inner = list_body(source_pcb, child)?;
+            let inner_next = skip_ws_and_comments(inner);
+            if !inner_next.is_empty() && !inner_next.starts_with(')') {
+                let val = skip_sexpr_in(source_pcb, &mut inner)?;
+                if unquote_simple_atom(val) == "tuning_pattern" {
+                    return Ok(true);
+                }
+            }
+        }
+    }
 }
 
 fn strip_zone_for_refill(
@@ -960,6 +993,9 @@ fn serialize_routing_primitives(
     let mut via_dups: HashMap<ViaKey<'_>, u32> = HashMap::new();
 
     for track in &solution.tracks {
+        if track.start == track.end {
+            continue;
+        }
         let (net_name, net_token) =
             resolve_net(track.net, &net_name_by_id, &metadata.net_encoding)?;
         let layer_name = resolve_layer(track.layer, metadata)?;
@@ -1588,12 +1624,17 @@ mod tests {
             outline_polygon: None,
             cutouts: vec![],
             layers: vec![],
+            stackup_dielectrics: vec![],
+            board_thickness: None,
             nets: loaded.board.nets.clone(),
             pads: vec![],
             keepouts: vec![],
             copper_graphics: vec![],
             zones: vec![],
             teardrop_pads: vec![],
+            diff_pairs: vec![],
+            length_rules: vec![],
+            skew_rules: vec![],
             rules: DesignRules::default(),
         };
         let empty_sol = RoutingSolution::default();

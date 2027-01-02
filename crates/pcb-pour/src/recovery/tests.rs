@@ -162,19 +162,26 @@ fn two_layer_board(nets: Vec<Net>, pads: Vec<Pad>) -> Board {
                 id: LayerId(0),
                 name: "F.Cu".into(),
                 role: LayerRole::Signal,
+                thickness: None,
             },
             Layer {
                 id: LayerId(1),
                 name: "B.Cu".into(),
                 role: LayerRole::Signal,
+                thickness: None,
             },
         ],
+        stackup_dielectrics: Vec::new(),
+        board_thickness: None,
         nets,
         pads,
         keepouts: Vec::new(),
         copper_graphics: Vec::new(),
         zones: Vec::new(),
         teardrop_pads: Vec::new(),
+        diff_pairs: Vec::new(),
+        length_rules: Vec::new(),
+        skew_rules: Vec::new(),
         rules: DesignRules {
             trace_width: Nm(200_000),
             clearance: Nm(200_000),
@@ -204,6 +211,7 @@ fn smd_pad(id: u32, net: NetId, layer: LayerId, x: i64, y: i64, d: i64) -> Pad {
         drill: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     }
@@ -225,6 +233,7 @@ fn tht_pad(id: u32, net: NetId, x: i64, y: i64, d: i64) -> Pad {
         drill: Some(pcb_core::DrillShape::Circle(Nm(d / 2))),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     }
@@ -339,21 +348,25 @@ fn pad_routable_layers_respects_roles_and_pad_layers() {
             id: LayerId(0),
             name: "L0".into(),
             role: LayerRole::Signal,
+            thickness: None,
         },
         Layer {
             id: LayerId(1),
             name: "L1".into(),
             role: LayerRole::Power,
+            thickness: None,
         },
         Layer {
             id: LayerId(2),
             name: "L2".into(),
             role: LayerRole::Jumper,
+            thickness: None,
         },
         Layer {
             id: LayerId(3),
             name: "L3".into(),
             role: LayerRole::Mixed,
+            thickness: None,
         },
     ];
     let p_mixed = smd_pad(0, NetId(0), LayerId(3), 5_000_000, 5_000_000, 400_000);
@@ -1217,6 +1230,7 @@ fn tier3_seed_partitioning_blocker_accounting_wirelength_tiebreak_and_stitch_rep
             id: LayerId(2),
             name: "In1.Cu".into(),
             role: LayerRole::Signal,
+            thickness: None,
         });
         board_st.pads.push(smd_pad(
             2,
@@ -1470,6 +1484,7 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
         drill: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -1491,6 +1506,7 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
         drill: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -1512,6 +1528,7 @@ fn tier1_dogbone_necks_down_wide_net_for_flanked_stranded_smd_pad() {
         drill: None,
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -2466,6 +2483,7 @@ fn tier1_elongated_pad_escapes_along_minor_axis_via_min_extent() {
                 drill: None,
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             },
@@ -3431,6 +3449,7 @@ fn count_thermal_relief_issues_and_thermal_spoke_corridors_exact() {
         net: Some(NetId(0)),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };

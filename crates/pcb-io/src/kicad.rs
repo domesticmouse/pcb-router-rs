@@ -1,5 +1,6 @@
 //! KiCad 6/7/8/9/10 `.kicad_pcb` + `.kicad_pro` importer and surgical `.kicad_pcb` exporter.
 
+mod dru;
 mod elements;
 mod export;
 mod geometry;
@@ -17,9 +18,9 @@ use pcb_core::spatial::IndexedFilledPolygon;
 use pcb_core::{
     Board, BoardValidationError, CONTACT_EPS_NM, CopperGraphic, FilledPolygon, FilledZone, Keepout,
     Layer, LayerId, LayerSet, Nm, Pad, PadConnection, PadId, Point, Polygon, Rect, RoutingSolution,
-    Track, Via, ViaInPadPolicy, ZoneOutline, pad_connectivity_bbox, pad_touches_track,
-    pad_touches_via, pad_touches_zone_poly, track_touches_via, via_connectivity_bbox,
-    via_touches_via, via_touches_zone_poly,
+    RuleSeverity, Track, Via, ViaInPadPolicy, ZoneOutline, pad_connectivity_bbox,
+    pad_touches_track, pad_touches_via, pad_touches_zone_poly, track_touches_via,
+    via_connectivity_bbox, via_touches_via, via_touches_zone_poly,
 };
 
 use crate::sexpr::{SExpr, SExprError, children_in, find_child_in, parse_sexpr};
@@ -28,8 +29,8 @@ use self::elements::{
     FootprintContext, NetRegistry, RawFilledZone, RawKeepout, RawPad, RawTrack, RawVia,
     RawZoneOutline, extract_footprint_ref, is_teardrop_zone, parse_copper_layers,
     parse_footprint_dnp_or_board_only, parse_keepout_zone, parse_kicad_bool_flag, parse_raw_pad,
-    parse_via_kind, parse_via_layers, parse_via_protection_override, parse_zone_connect_override,
-    parse_zone_layers, parse_zone_pour_rules,
+    parse_stackup_thicknesses, parse_via_kind, parse_via_layers, parse_via_protection_override,
+    parse_zone_connect_override, parse_zone_layers, parse_zone_pour_rules,
 };
 use self::geometry::{
     CopperGraphicCollector, DEFAULT_ARC_TOL_MM, MAX_ARC_STEPS, RawCopperGraphic,
@@ -93,6 +94,72 @@ impl NetRuleOverride {
     }
 }
 
+/// Explicit **Differential Pair** declaration or override (additive on top of `MatchDpSuffix`,
+/// replacing any auto-discovered pair touching `pos` or `neg`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffPairOverride {
+    /// Human-readable differential pair name.
+    pub name: String,
+    /// Positive leg net name.
+    pub pos: String,
+    /// Negative leg net name.
+    pub neg: String,
+    /// Optional **Routing Target** trace width override.
+    pub trace_width: Option<Nm>,
+    /// Optional **Routing Target** **Coupled Gap** override.
+    pub coupled_gap: Option<Nm>,
+    /// Optional **Routing Target** via gap override.
+    pub via_gap: Option<Nm>,
+    /// Optional hard minimum **Coupled Gap** (`DiffPairGapRule::min`).
+    pub gap_min: Option<Nm>,
+    /// Optional hard maximum **Coupled Gap** (`DiffPairGapRule::max`).
+    pub gap_max: Option<Nm>,
+    /// Optional hard maximum **Uncoupled Length** (`DiffPairUncoupledRule::max`).
+    pub max_uncoupled: Option<Nm>,
+    /// Optional DRC severity override (defaults to [`RuleSeverity::Error`]).
+    pub severity: Option<RuleSeverity>,
+}
+
+/// Explicit **Effective Net Length** constraint override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LengthRuleOverride {
+    /// Human-readable rule name.
+    pub name: String,
+    /// Net names governed by this length rule.
+    pub nets: Vec<String>,
+    /// Optional copper layer names (`None` = all layers).
+    pub layers: Option<Vec<String>>,
+    /// Optional minimum **Effective Net Length**.
+    pub min: Option<Nm>,
+    /// Optional target **Effective Net Length**.
+    pub opt: Option<Nm>,
+    /// Optional maximum **Effective Net Length**.
+    pub max: Option<Nm>,
+    /// Optional DRC severity override (defaults to [`RuleSeverity::Error`]).
+    pub severity: Option<RuleSeverity>,
+}
+
+/// Explicit **Intra-Pair Skew** or **Group Skew** constraint override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkewRuleOverride {
+    /// Human-readable rule name.
+    pub name: String,
+    /// Target **Differential Pair** name for **Intra-Pair Skew** (`None` = **Group Skew** via `nets`).
+    pub diff_pair: Option<String>,
+    /// Net names for **Group Skew** (when `diff_pair` is `None`).
+    pub nets: Vec<String>,
+    /// Optional copper layer names (`None` = all layers).
+    pub layers: Option<Vec<String>>,
+    /// Optional minimum skew magnitude.
+    pub min: Option<Nm>,
+    /// Optional target skew magnitude.
+    pub opt: Option<Nm>,
+    /// Optional maximum skew magnitude.
+    pub max: Option<Nm>,
+    /// Optional DRC severity override (defaults to [`RuleSeverity::Error`]).
+    pub severity: Option<RuleSeverity>,
+}
+
 /// Optional per-rule overrides when loading a KiCad board.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesignRulesOverride {
@@ -132,6 +199,16 @@ pub struct DesignRulesOverride {
     pub min_microvia_drill: Option<Nm>,
     /// Override for board-wide minimum resolved **Thermal Relief** spokes (`Some(0)` disables).
     pub min_resolved_spokes: Option<u8>,
+    /// Override for whether **Via Transition Height** is included in **Effective Net Length**.
+    pub use_height_for_length_calcs: Option<bool>,
+    /// Explicit **Differential Pair** declarations / overrides (highest precedence).
+    pub diff_pairs: Vec<DiffPairOverride>,
+    /// Auto-discovered pair names or net names to exclude from differential-pair pairing.
+    pub ignore_diff_pairs: Vec<String>,
+    /// Explicit **Effective Net Length** rule overrides.
+    pub length_rules: Vec<LengthRuleOverride>,
+    /// Explicit **Intra-Pair Skew** / **Group Skew** rule overrides.
+    pub skew_rules: Vec<SkewRuleOverride>,
     /// Per-net rule overrides keyed by KiCad net name, merged field-by-field on top of `.kicad_pro`.
     pub nets: BTreeMap<String, NetRuleOverride>,
 }
@@ -158,6 +235,11 @@ impl DesignRulesOverride {
             && self.min_microvia_diameter.is_none()
             && self.min_microvia_drill.is_none()
             && self.min_resolved_spokes.is_none()
+            && self.use_height_for_length_calcs.is_none()
+            && self.diff_pairs.is_empty()
+            && self.ignore_diff_pairs.is_empty()
+            && self.length_rules.is_empty()
+            && self.skew_rules.is_empty()
             && self.nets.is_empty()
     }
 }
@@ -332,6 +414,20 @@ pub fn load_kicad_pcb_file(
         }
     };
 
+    let dru_path = path.with_extension("kicad_dru");
+    let mut dru_read_warning: Option<ParseWarning> = None;
+    let dru_src = match fs::read_to_string(&dru_path) {
+        Ok(src) => Some(src),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            dru_read_warning = Some(format!(
+                "failed to read sibling {}: {e}; .kicad_dru rules were not applied",
+                dru_path.display()
+            ));
+            None
+        }
+    };
+
     let mut opts = options.clone();
     if opts.name.is_none() {
         opts.name = path
@@ -340,18 +436,14 @@ pub fn load_kicad_pcb_file(
             .map(ToOwned::to_owned);
     }
 
-    let mut loaded = parse_kicad_pcb_str(&pcb_src, pro_src.as_deref(), &opts)?;
+    let mut loaded =
+        parse_kicad_pcb_str_with_dru(&pcb_src, pro_src.as_deref(), dru_src.as_deref(), &opts)?;
 
     if let Some(warning) = pro_read_warning {
         loaded.warnings.push(warning);
     }
-
-    let dru_path = path.with_extension("kicad_dru");
-    if dru_path.exists() {
-        loaded.warnings.push(format!(
-            "sibling {} found; custom .kicad_dru rules were not applied",
-            dru_path.display()
-        ));
+    if let Some(warning) = dru_read_warning {
+        loaded.warnings.push(warning);
     }
 
     Ok(loaded)
@@ -812,6 +904,7 @@ impl<'a> RawBoardCollector<'a> {
         mut self,
         root: &SExpr<'_>,
         kicad_pro_json: Option<&str>,
+        kicad_dru_src: Option<&str>,
         options: &KicadLoadOptions,
         outline: ResolvedOutline,
     ) -> Result<LoadedKicadBoard, KicadError> {
@@ -862,6 +955,7 @@ impl<'a> RawBoardCollector<'a> {
                     drill: rp.drill,
                     zone_connect: rp.zone_connect,
                     clearance: rp.clearance,
+                    die_length: rp.die_length,
                     remove_unused_layers: rp.remove_unused_layers,
                     keep_end_layers: rp.keep_end_layers,
                 }
@@ -986,11 +1080,16 @@ impl<'a> RawBoardCollector<'a> {
             &filled_zones,
         );
 
-        // Determine design rules (override > .kicad_pro > .kicad_pcb setup > inferred > default).
-        let (rules, rule_source) = resolve_design_rules(
+        // Parse board stackup copper & dielectric thicknesses and nominal board thickness.
+        let (stackup_dielectrics, board_thickness) =
+            parse_stackup_thicknesses(root, &mut self.layers, &self.layer_map);
+
+        // Determine design rules (override > .kicad_dru > .kicad_pro > .kicad_pcb setup > inferred > default).
+        let resolved_rules = resolve_design_rules(
             &RuleResolutionInput {
                 root,
                 kicad_pro_json,
+                kicad_dru_src,
                 overrides: &options.rules_override,
                 layers: &self.layers,
                 tracks: &tracks,
@@ -1000,6 +1099,8 @@ impl<'a> RawBoardCollector<'a> {
             &mut nets,
             &mut self.warnings,
         );
+        let rules = resolved_rules.rules;
+        let rule_source = resolved_rules.source;
 
         // Resolve per-via protection overrides against the board's finalized default `via_protection`.
         for (via, rv) in vias.iter_mut().zip(self.raw_vias.iter()) {
@@ -1043,12 +1144,17 @@ impl<'a> RawBoardCollector<'a> {
             outline_polygon: outline.outline_polygon,
             cutouts: outline.cutouts,
             layers: self.layers,
+            stackup_dielectrics,
+            board_thickness,
             nets,
             pads,
             keepouts,
             copper_graphics,
             zones,
             teardrop_pads,
+            diff_pairs: resolved_rules.diff_pairs,
+            length_rules: resolved_rules.length_rules,
+            skew_rules: resolved_rules.skew_rules,
             rules,
         };
 
@@ -1123,6 +1229,17 @@ pub fn parse_kicad_pcb_str(
     kicad_pro_json: Option<&str>,
     options: &KicadLoadOptions,
 ) -> Result<LoadedKicadBoard, KicadError> {
+    parse_kicad_pcb_str_with_dru(pcb_src, kicad_pro_json, None, options)
+}
+
+/// Parse a `.kicad_pcb` string together with optional sibling `.kicad_pro` JSON and
+/// `.kicad_dru` custom-rules S-expression text into a `Board` + reference `RoutingSolution`.
+pub fn parse_kicad_pcb_str_with_dru(
+    pcb_src: &str,
+    kicad_pro_json: Option<&str>,
+    kicad_dru_src: Option<&str>,
+    options: &KicadLoadOptions,
+) -> Result<LoadedKicadBoard, KicadError> {
     let root = parse_sexpr(pcb_src)?;
     if root.tag() != Some("kicad_pcb") {
         return Err(KicadError::InvalidFormat(format!(
@@ -1173,11 +1290,19 @@ pub fn parse_kicad_pcb_str(
     let outline = collector.resolve_board_outline_and_transform();
 
     // 5. Convert collected primitives into canonical `Nm`, resolve rules, and validate.
-    collector.materialize_board_and_reference(&root, kicad_pro_json, options, outline)
+    collector.materialize_board_and_reference(
+        &root,
+        kicad_pro_json,
+        kicad_dru_src,
+        options,
+        outline,
+    )
 }
 
 /// Convert a sorted, deduplicated layer list into the most compact [`LayerSet`].
-fn layer_list_to_set(kept: Vec<LayerId>, total_layers: usize) -> LayerSet {
+pub(super) fn layer_list_to_set(mut kept: Vec<LayerId>, total_layers: usize) -> LayerSet {
+    kept.sort_unstable();
+    kept.dedup();
     if total_layers > 0 && kept.len() == total_layers {
         LayerSet::All
     } else if kept.len() == 1 {
@@ -1489,6 +1614,7 @@ mod tests {
             drill: Some(pcb_core::DrillShape::Circle(Nm::from_mm(0.8))),
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: true,
             keep_end_layers,
         }

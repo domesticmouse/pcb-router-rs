@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 
-use crate::board::{Board, CopperGraphic, DrillShape, Keepout, Pad, ViaInPadPolicy};
+use crate::board::{
+    Board, CopperGraphic, DrillShape, Keepout, LayerSet, Pad, RuleSeverity, ViaInPadPolicy,
+};
 use crate::distance::{
     point_to_copper_graphic_distance_nm, point_to_keepout_closest_nm, point_to_pad_closest_nm,
     point_to_pad_drill_closest_nm, point_to_segment_closest_nm,
@@ -100,6 +102,19 @@ pub struct NetClearanceIndex {
     base_clearance: Nm,
     /// Clearance for unconnected copper and nets without a per-net clearance override.
     default_clearance: Nm,
+    /// Downward-only intra-pair clearance overrides for declared **Differential Pairs**
+    /// (empty when `board.diff_pairs.is_empty()` for a zero-overhead fast path).
+    diff_pair_clearances: Vec<DiffPairClearanceEntry>,
+}
+
+struct DiffPairClearanceEntry {
+    /// Canonical ordered net pair `(min(pos, neg), max(pos, neg))`.
+    net_a: NetId,
+    net_b: NetId,
+    /// Layer-agnostic downward-only intra-pair clearance override.
+    intra_pair_clearance: Option<Nm>,
+    /// Active layer-scoped `DiffPairGapRule::min` overrides.
+    layer_min_gaps: Vec<(LayerSet, Nm)>,
 }
 
 enum NetSlotMap {
@@ -152,6 +167,33 @@ impl NetClearanceIndex {
             );
         }
 
+        let mut diff_pair_clearances = Vec::new();
+        if !board.diff_pairs.is_empty() {
+            diff_pair_clearances.reserve(board.diff_pairs.len());
+            for dp in &board.diff_pairs {
+                let (net_a, net_b) = if dp.pos <= dp.neg {
+                    (dp.pos, dp.neg)
+                } else {
+                    (dp.neg, dp.pos)
+                };
+                let all_layers_intra = dp.intra_pair_clearance_all_layers();
+                let layer_min_gaps: Vec<(LayerSet, Nm)> = dp
+                    .gap_rules
+                    .iter()
+                    .filter(|r| r.severity != RuleSeverity::Ignore)
+                    .filter_map(|r| r.min.map(|m| (r.layers.clone(), m)))
+                    .collect();
+                if all_layers_intra.is_some() || !layer_min_gaps.is_empty() {
+                    diff_pair_clearances.push(DiffPairClearanceEntry {
+                        net_a,
+                        net_b,
+                        intra_pair_clearance: all_layers_intra,
+                        layer_min_gaps,
+                    });
+                }
+            }
+        }
+
         Self {
             slots,
             trace_widths,
@@ -161,6 +203,7 @@ impl NetClearanceIndex {
             base_target_trace_width,
             base_clearance,
             default_clearance,
+            diff_pair_clearances,
         }
     }
 
@@ -198,10 +241,61 @@ impl NetClearanceIndex {
             .map_or(self.default_clearance, |s| self.clearances[s])
     }
 
-    /// Maximum required clearance between two features on nets `a` and `b`.
+    /// Maximum required clearance between two features on nets `a` and `b`, applying
+    /// downward-only intra-pair clearance reduction when `(a, b)` are complementary legs of a
+    /// **Differential Pair** (zero-overhead fast path when `board.diff_pairs.is_empty()`).
     #[inline]
     pub fn effective_clearance(&self, a: Option<NetId>, b: Option<NetId>) -> Nm {
-        self.clearance(a).max(self.clearance(b))
+        self.effective_clearance_impl(a, b, None)
+    }
+
+    /// Layer-aware required clearance between two features on nets `a` and `b` on `layer`,
+    /// additionally applying downward-only reduction from active layer-scoped `DiffPairGapRule`
+    /// `min` bounds (zero-overhead fast path when `board.diff_pairs.is_empty()`).
+    #[inline]
+    pub fn effective_clearance_on_layer(
+        &self,
+        a: Option<NetId>,
+        b: Option<NetId>,
+        layer: LayerId,
+    ) -> Nm {
+        self.effective_clearance_impl(a, b, Some(layer))
+    }
+
+    #[inline]
+    fn effective_clearance_impl(
+        &self,
+        a: Option<NetId>,
+        b: Option<NetId>,
+        layer: Option<LayerId>,
+    ) -> Nm {
+        let standard = self.clearance(a).max(self.clearance(b));
+        if self.diff_pair_clearances.is_empty() {
+            return standard;
+        }
+        if let (Some(na), Some(nb)) = (a, b)
+            && na != nb
+        {
+            let (lo, hi) = if na <= nb { (na, nb) } else { (nb, na) };
+            if let Some(entry) = self
+                .diff_pair_clearances
+                .iter()
+                .find(|e| e.net_a == lo && e.net_b == hi)
+            {
+                let mut best = entry.intra_pair_clearance;
+                if let Some(l) = layer {
+                    for (layers, min_gap) in &entry.layer_min_gaps {
+                        if layers.contains(l) {
+                            best = Some(best.map_or(*min_gap, |cur| cur.min(*min_gap)));
+                        }
+                    }
+                }
+                if let Some(intra) = best {
+                    return standard.min(intra).max(self.base_clearance);
+                }
+            }
+        }
+        standard
     }
 
     /// Excess clearance above `board.rules.effective_min_clearance()` (always `>= 0`).
@@ -236,7 +330,13 @@ impl NetClearanceIndex {
                 map.capacity() * (size_of::<NetId>() + size_of::<usize>() + 1)
             }
         };
-        vec_bytes + map_bytes
+        let dp_bytes = self.diff_pair_clearances.capacity() * size_of::<DiffPairClearanceEntry>()
+            + self
+                .diff_pair_clearances
+                .iter()
+                .map(|e| e.layer_min_gaps.capacity() * size_of::<(LayerSet, Nm)>())
+                .sum::<usize>();
+        vec_bytes + map_bytes + dp_bytes
     }
 }
 
@@ -601,7 +701,7 @@ pub fn check_track_track(
         return None;
     }
     let req = net_index
-        .effective_clearance(Some(net_a), Some(track_b.net))
+        .effective_clearance_on_layer(Some(net_a), Some(track_b.net), layer_a)
         .0 as f64
         + margin.extra_f64();
     let cp = segment_to_segment_closest_nm(seg_a, track_b.segment());
@@ -691,8 +791,10 @@ pub fn check_track_via(
     if !via.spans_layer(layer) || via.net == net {
         return PairClearanceOutcome::default();
     }
-    let copper_req =
-        net_index.effective_clearance(Some(net), Some(via.net)).0 as f64 + margin.extra_f64();
+    let copper_req = net_index
+        .effective_clearance_on_layer(Some(net), Some(via.net), layer)
+        .0 as f64
+        + margin.extra_f64();
     let hole_req = hole_clearance_required_nm(board, margin);
 
     let cp = point_to_segment_closest_nm(via.position, seg);
@@ -1191,6 +1293,7 @@ mod tests {
             net,
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         }

@@ -1,5 +1,5 @@
 use crate::geom::{Point, Polygon, Rect};
-use crate::ids::{LayerId, NetId, PadId};
+use crate::ids::{DiffPairId, LayerId, NetId, PadId};
 use crate::units::Nm;
 
 /// Advisory copper **Layer Role** declared in the board stackup (KiCad `(layers ...)` metadata).
@@ -29,6 +29,8 @@ pub struct Layer {
     pub name: String,
     /// Advisory **Layer Role** (defaults to [`LayerRole::Signal`]).
     pub role: LayerRole,
+    /// Optional copper foil thickness from the board stackup (e.g., `0.035 mm` = 1 oz).
+    pub thickness: Option<Nm>,
 }
 
 impl Layer {
@@ -38,6 +40,7 @@ impl Layer {
             id,
             name: name.into(),
             role: LayerRole::Signal,
+            thickness: None,
         }
     }
 
@@ -47,7 +50,15 @@ impl Layer {
             id,
             name: name.into(),
             role,
+            thickness: None,
         }
+    }
+
+    /// Attach a copper foil thickness to this layer definition.
+    #[must_use]
+    pub const fn with_thickness(mut self, thickness: Nm) -> Self {
+        self.thickness = Some(thickness);
+        self
     }
 }
 
@@ -558,6 +569,9 @@ pub struct Pad {
     /// Optional local **Edge-to-Edge Clearance** override (flattened from positive pad/footprint
     /// `(clearance ...)` in KiCad; `None` inherits netclass and zone clearance rules).
     pub clearance: Option<Nm>,
+    /// Internal package bond-wire / pin-to-die propagation length (`(die_length ...)` in KiCad),
+    /// added to **Effective Net Length** (defaults to `Nm::ZERO`).
+    pub die_length: Nm,
     /// Preserved KiCad `(remove_unused_layers yes|no)` padstack flag for surgical round-trip export.
     pub remove_unused_layers: bool,
     /// Preserved KiCad `(keep_end_layers yes|no)` padstack flag for surgical round-trip export.
@@ -978,6 +992,256 @@ impl ZoneOutline {
     }
 }
 
+/// Configured DRC severity for a resolved differential-pair, length, or skew constraint.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RuleSeverity {
+    /// Emit as a hard DRC error (default).
+    #[default]
+    Error,
+    /// Emit as an advisory DRC warning.
+    Warning,
+    /// Suppress violation emission (also used for KiCad `.kicad_dru` `exclusion`).
+    Ignore,
+}
+
+/// Corner geometry style for **Meander** detours (from `.kicad_pro` `tuning_pattern_settings`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MeanderCornerStyle {
+    /// 45° mitered/chamfered corners (`corner_style == 0` in KiCad).
+    Chamfer,
+    /// Arc-rounded corners (`corner_style != 0` in KiCad; default).
+    #[default]
+    Round,
+}
+
+/// Default geometry parameters for a single **Meander** tuning category.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MeanderProfile {
+    /// Minimum meander wave amplitude (KiCad default: `0.2 mm`).
+    pub min_amplitude: Nm,
+    /// Maximum meander wave amplitude (KiCad default: `1.0 mm`).
+    pub max_amplitude: Nm,
+    /// Center-to-center pitch between adjacent meander loops (KiCad default: `0.6 mm` single/skew, `1.0 mm` diff pair).
+    pub spacing: Nm,
+    /// Corner style (`Chamfer` or `Round`).
+    pub corner_style: MeanderCornerStyle,
+    /// Corner rounding radius percentage (`0..=100`, KiCad default: `80`).
+    pub corner_radius_pct: u8,
+    /// `false` = alternating symmetric meanders; `true` = one-sided meanders.
+    pub single_sided: bool,
+}
+
+impl MeanderProfile {
+    /// KiCad default profile for single-ended tracks and **Intra-Pair Skew** bumps.
+    pub const DEFAULT_SINGLE: Self = Self {
+        min_amplitude: Nm::from_um(200),
+        max_amplitude: Nm::from_um(1_000),
+        spacing: Nm::from_um(600),
+        corner_style: MeanderCornerStyle::Round,
+        corner_radius_pct: 80,
+        single_sided: false,
+    };
+
+    /// KiCad default profile for coupled differential-pair length meanders (`spacing = 1.0 mm`).
+    pub const DEFAULT_DIFF_PAIR: Self = Self {
+        min_amplitude: Nm::from_um(200),
+        max_amplitude: Nm::from_um(1_000),
+        spacing: Nm::from_um(1_000),
+        corner_style: MeanderCornerStyle::Round,
+        corner_radius_pct: 80,
+        single_sided: false,
+    };
+}
+
+impl Default for MeanderProfile {
+    fn default() -> Self {
+        Self::DEFAULT_SINGLE
+    }
+}
+
+/// Board-wide default **Meander** tuning profiles imported from `.kicad_pro` `tuning_pattern_settings`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TuningSettings {
+    /// Defaults for single-ended track length tuning (`single_track_defaults`).
+    pub single_track: MeanderProfile,
+    /// Defaults for coupled **Differential Pair** length tuning (`diff_pair_defaults`).
+    pub diff_pair: MeanderProfile,
+    /// Defaults for **Intra-Pair Skew** phase-bump tuning (`diff_pair_skew_defaults`).
+    pub diff_pair_skew: MeanderProfile,
+}
+
+impl Default for TuningSettings {
+    fn default() -> Self {
+        Self {
+            single_track: MeanderProfile::DEFAULT_SINGLE,
+            diff_pair: MeanderProfile::DEFAULT_DIFF_PAIR,
+            diff_pair_skew: MeanderProfile::DEFAULT_SINGLE,
+        }
+    }
+}
+
+/// Layer-scoped **Coupled Gap** constraint for a [`DiffPair`] (from `.kicad_dru` `diff_pair_gap`
+/// or `manifest.json` overrides).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffPairGapRule {
+    /// Human-readable rule name (e.g., `.kicad_dru` rule name).
+    pub name: String,
+    /// Copper layers on which this constraint applies.
+    pub layers: LayerSet,
+    /// Optional minimum allowed **Coupled Gap**.
+    pub min: Option<Nm>,
+    /// Optional preferred **Coupled Gap** target.
+    pub opt: Option<Nm>,
+    /// Optional maximum allowed **Coupled Gap**.
+    pub max: Option<Nm>,
+    /// Configured DRC severity for violations of this rule.
+    pub severity: RuleSeverity,
+}
+
+/// Layer-scoped **Uncoupled Length** constraint for a [`DiffPair`] (from `.kicad_dru`
+/// `diff_pair_uncoupled` or `manifest.json` overrides).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffPairUncoupledRule {
+    /// Human-readable rule name (e.g., `.kicad_dru` rule name).
+    pub name: String,
+    /// Copper layers on which this constraint applies.
+    pub layers: LayerSet,
+    /// Maximum allowed **Uncoupled Length** across `layers`.
+    pub max: Nm,
+    /// Configured DRC severity for violations of this rule.
+    pub severity: RuleSeverity,
+}
+
+/// Resolved **Differential Pair** definition on a [`crate::Board`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffPair {
+    /// Unique pair identifier on the board.
+    pub id: DiffPairId,
+    /// Human-readable pair stem/name (e.g., `"/USB_D"` or `"USB_CONN"`).
+    pub name: String,
+    /// Positive (`+` / `P`) electrical net.
+    pub pos: NetId,
+    /// Negative (`-` / `N`) electrical net.
+    pub neg: NetId,
+    /// Preferred **Routing Target** trace width for both coupled legs.
+    pub trace_width: Nm,
+    /// Preferred **Routing Target** **Coupled Gap** between the positive and negative legs.
+    pub coupled_gap: Nm,
+    /// Preferred **Routing Target** edge-to-edge gap between **Matched Via Pair** copper rings.
+    pub via_gap: Nm,
+    /// Optional downward-only implicit intra-pair clearance reduction (e.g., when `.kicad_pro`
+    /// `diff_pair_gap < clearance`), never raising clearance above standard netclass spacing.
+    pub intra_pair_clearance: Option<Nm>,
+    /// Layer-scoped hard **Coupled Gap** constraints.
+    pub gap_rules: Vec<DiffPairGapRule>,
+    /// Layer-scoped hard **Uncoupled Length** constraints.
+    pub uncoupled_rules: Vec<DiffPairUncoupledRule>,
+}
+
+impl DiffPair {
+    /// Returns `true` if `net` is either the positive or negative leg of this pair.
+    #[inline]
+    pub const fn contains_net(&self, net: NetId) -> bool {
+        self.pos.0 == net.0 || self.neg.0 == net.0
+    }
+
+    /// Returns the complementary leg for `net`, or `None` if `net` is not in this pair.
+    #[inline]
+    pub const fn mate(&self, net: NetId) -> Option<NetId> {
+        if self.pos.0 == net.0 {
+            Some(self.neg)
+        } else if self.neg.0 == net.0 {
+            Some(self.pos)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if `a` and `b` are the complementary positive and negative legs of this pair.
+    #[inline]
+    pub const fn is_pair(&self, a: NetId, b: NetId) -> bool {
+        (self.pos.0 == a.0 && self.neg.0 == b.0) || (self.pos.0 == b.0 && self.neg.0 == a.0)
+    }
+
+    /// Returns the layer-agnostic downward-only intra-pair clearance candidate, considering both
+    /// `intra_pair_clearance` and any active (non-ignored) `LayerSet::All` `gap_rules` `min` bounds.
+    pub fn intra_pair_clearance_all_layers(&self) -> Option<Nm> {
+        let mut best = self.intra_pair_clearance;
+        for rule in &self.gap_rules {
+            if rule.severity == RuleSeverity::Ignore || rule.layers != LayerSet::All {
+                continue;
+            }
+            if let Some(min_gap) = rule.min {
+                best = Some(best.map_or(min_gap, |cur| cur.min(min_gap)));
+            }
+        }
+        best
+    }
+
+    /// Returns the downward-only intra-pair clearance candidate on `layer`, considering both
+    /// `intra_pair_clearance` and any active (non-ignored) `gap_rules` with a `min` bound on `layer`.
+    pub fn intra_pair_clearance_on_layer(&self, layer: LayerId) -> Option<Nm> {
+        let mut best = self.intra_pair_clearance;
+        for rule in &self.gap_rules {
+            if rule.severity == RuleSeverity::Ignore || !rule.layers.contains(layer) {
+                continue;
+            }
+            if let Some(min_gap) = rule.min {
+                best = Some(best.map_or(min_gap, |cur| cur.min(min_gap)));
+            }
+        }
+        best
+    }
+}
+
+/// Resolved **Effective Net Length** constraint on one or more nets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LengthRule {
+    /// Human-readable rule name.
+    pub name: String,
+    /// Electrical nets governed by this length rule.
+    pub nets: Vec<NetId>,
+    /// Copper layers included when measuring **Effective Net Length**.
+    pub layers: LayerSet,
+    /// Optional minimum **Effective Net Length**.
+    pub min: Option<Nm>,
+    /// Optional target **Effective Net Length**.
+    pub opt: Option<Nm>,
+    /// Optional maximum **Effective Net Length**.
+    pub max: Option<Nm>,
+    /// Configured DRC severity for violations of this rule.
+    pub severity: RuleSeverity,
+}
+
+/// Target scope of a [`SkewRule`]: either **Intra-Pair Skew** on a single [`DiffPair`] or
+/// **Group Skew** across a **Length-Match Group** of `>= 2` distinct nets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkewScope {
+    /// **Intra-Pair Skew** between the positive and negative legs of a single [`DiffPair`].
+    IntraPair(DiffPairId),
+    /// **Group Skew** across a **Length-Match Group** of `>= 2` distinct nets.
+    Group(Vec<NetId>),
+}
+
+/// Resolved **Intra-Pair Skew** or **Group Skew** constraint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkewRule {
+    /// Human-readable rule name.
+    pub name: String,
+    /// Pair or net-group scope of this skew constraint.
+    pub scope: SkewScope,
+    /// Copper layers included when measuring **Effective Net Length**.
+    pub layers: LayerSet,
+    /// Optional minimum non-negative skew magnitude (for non-reference nets).
+    pub min: Option<Nm>,
+    /// Optional target skew magnitude.
+    pub opt: Option<Nm>,
+    /// Optional maximum allowed skew magnitude.
+    pub max: Option<Nm>,
+    /// Configured DRC severity for violations of this rule.
+    pub severity: RuleSeverity,
+}
+
 /// Global PCB manufacturing / routing design rules.
 ///
 /// Separates preferred **Routing Targets** (`trace_width`, `clearance`,
@@ -1035,6 +1299,11 @@ pub struct DesignRules {
     /// Optional board-wide minimum number of resolved **Thermal Relief** spokes per pad
     /// (`None` or `Some(0)` disables starved-thermal checking; KiCad `.kicad_pro` typically loads `Some(2)`).
     pub min_resolved_spokes: Option<u8>,
+    /// Whether **Via Transition Height** is added to **Effective Net Length** calculations
+    /// (KiCad `use_height_for_length_calcs`, default `true`).
+    pub use_height_for_length_calcs: bool,
+    /// Board-wide default **Meander** tuning profiles (`tuning_pattern_settings`).
+    pub tuning_settings: TuningSettings,
 }
 
 impl DesignRules {
@@ -1151,6 +1420,8 @@ impl Default for DesignRules {
             min_microvia_diameter: None,
             min_microvia_drill: None,
             min_resolved_spokes: None,
+            use_height_for_length_calcs: true,
+            tuning_settings: TuningSettings::default(),
         }
     }
 }

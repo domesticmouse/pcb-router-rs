@@ -97,6 +97,7 @@ fn fill_candidate_zones_boundary_validation() {
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -190,6 +191,7 @@ fn drill_barrel_cutout_radii_are_exact_for_all_pad_modes() {
         net: Some(gnd),
         zone_connect: Some(PadConnection::None),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -217,6 +219,7 @@ fn drill_barrel_cutout_radii_are_exact_for_all_pad_modes() {
         net: Some(gnd),
         zone_connect: Some(PadConnection::None),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -240,6 +243,7 @@ fn drill_barrel_cutout_radii_are_exact_for_all_pad_modes() {
         net: Some(sig),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -339,6 +343,7 @@ fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
             net: Some(gnd),
             zone_connect: None,
             clearance: None,
+            die_length: pcb_core::Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         });
@@ -439,6 +444,7 @@ fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
                 net: Some(gnd),
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             },
@@ -459,6 +465,7 @@ fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
                 net: Some(vcc),
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             },
@@ -519,6 +526,7 @@ fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
                 net: Some(gnd),
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             },
@@ -539,6 +547,7 @@ fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
                 net: Some(gnd),
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             },
@@ -616,6 +625,7 @@ fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
                 net: Some(gnd),
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             },
@@ -636,6 +646,7 @@ fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
                 net: Some(vcc),
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             },
@@ -656,6 +667,7 @@ fn pour_context_refill_for_changes_matches_uncached_fill_zones() {
                 net: Some(v33),
                 zone_connect: None,
                 clearance: None,
+                die_length: pcb_core::Nm::ZERO,
                 remove_unused_layers: false,
                 keep_end_layers: false,
             },
@@ -765,6 +777,7 @@ fn thermal_spoke_preserves_enclosed_interior_holes() {
         net: Some(gnd),
         zone_connect: Some(PadConnection::Thermal),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -785,6 +798,7 @@ fn thermal_spoke_preserves_enclosed_interior_holes() {
         net: Some(gnd),
         zone_connect: Some(PadConnection::Solid),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -920,6 +934,7 @@ fn flashed_tht_pad_with_drill_larger_than_shape_uses_union_for_void_spokes_and_c
         net: Some(gnd),
         zone_connect: Some(PadConnection::Thermal),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -940,6 +955,7 @@ fn flashed_tht_pad_with_drill_larger_than_shape_uses_union_for_void_spokes_and_c
         net: Some(gnd),
         zone_connect: Some(PadConnection::Solid),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1090,6 +1106,7 @@ fn refill_for_changes_shares_clean_layers_via_arc_without_cloning() {
         net: Some(gnd),
         zone_connect: Some(PadConnection::Solid),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1261,6 +1278,7 @@ fn circle_pad_uses_45_degree_spokes_and_rect_reports_starved_without_solid_fallb
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1281,6 +1299,7 @@ fn circle_pad_uses_45_degree_spokes_and_rect_reports_starved_without_solid_fallb
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1399,6 +1418,7 @@ fn clipped_spoke_morphological_opening_rejects_pinched_spoke_and_keeps_exact_min
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1420,6 +1440,7 @@ fn clipped_spoke_morphological_opening_rejects_pinched_spoke_and_keeps_exact_min
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1442,6 +1463,7 @@ fn clipped_spoke_morphological_opening_rejects_pinched_spoke_and_keeps_exact_min
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1533,6 +1555,7 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1555,6 +1578,7 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
         net: Some(gnd),
         zone_connect: Some(PadConnection::Solid),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1577,6 +1601,7 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -1600,6 +1625,7 @@ fn starved_thermals_honors_zone_override_solid_exemption_and_outside_outline_pad
         net: Some(gnd),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -2635,6 +2661,7 @@ fn collect_isolated_thermal_islands_filters_and_non_isolated_spoke_threshold() {
         net: Some(gnd),
         zone_connect: Some(PadConnection::Solid),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -2705,6 +2732,7 @@ fn collect_isolated_thermal_islands_filters_and_non_isolated_spoke_threshold() {
         net: Some(gnd),
         zone_connect: Some(PadConnection::Solid),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });
@@ -2747,6 +2775,7 @@ fn collect_isolated_thermal_islands_filters_and_non_isolated_spoke_threshold() {
         net: Some(gnd),
         zone_connect: Some(PadConnection::Solid),
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     });

@@ -3443,3 +3443,558 @@ fn parses_pad_teardrops_enabled_into_board_teardrop_pads() {
     assert!(!loaded.board.pad_has_teardrops(p3.id));
     assert_eq!(loaded.board.teardrop_pads, vec![p1.id]);
 }
+
+#[test]
+fn match_dp_suffix_edge_cases() {
+    let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+      (footprint "Test:FP" (at 10 10) (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "USB_P"))
+        (pad "2" smd circle (at 1 0) (size 1 1) (layers "F.Cu") (net "USB_N"))
+        (pad "3" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net "SIG+"))
+        (pad "4" smd circle (at 3 0) (size 1 1) (layers "F.Cu") (net "SIG-"))
+        (pad "5" smd circle (at 4 0) (size 1 1) (layers "F.Cu") (net "/USB_D+"))
+        (pad "6" smd circle (at 5 0) (size 1 1) (layers "F.Cu") (net "/USB_D-"))
+        (pad "7" smd circle (at 6 0) (size 1 1) (layers "F.Cu") (net "/S1/CLK_P"))
+        (pad "8" smd circle (at 7 0) (size 1 1) (layers "F.Cu") (net "/S2/CLK_N"))
+        (pad "9" smd circle (at 8 0) (size 1 1) (layers "F.Cu") (net "lower_p"))
+        (pad "10" smd circle (at 9 0) (size 1 1) (layers "F.Cu") (net "lower_n"))
+        (pad "11" smd circle (at 10 0) (size 1 1) (layers "F.Cu") (net "LVDS_P0"))
+        (pad "12" smd circle (at 11 0) (size 1 1) (layers "F.Cu") (net "LVDS_N0"))
+        (pad "13" smd circle (at 12 0) (size 1 1) (layers "F.Cu") (net "DP"))
+        (pad "14" smd circle (at 13 0) (size 1 1) (layers "F.Cu") (net "DN"))
+        (pad "15" smd circle (at 14 0) (size 1 1) (layers "F.Cu") (net "P"))
+        (pad "16" smd circle (at 15 0) (size 1 1) (layers "F.Cu") (net "N"))
+        (pad "17" smd circle (at 16 0) (size 1 1) (layers "F.Cu") (net "MIX+"))
+        (pad "18" smd circle (at 17 0) (size 1 1) (layers "F.Cu") (net "MIX_N"))
+        (pad "19" smd circle (at 18 0) (size 1 1) (layers "F.Cu") (net "SOLO_P"))
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default())
+        .expect("MatchDpSuffix edge-case board must parse");
+    assert_eq!(loaded.board.validate(), Ok(()));
+
+    let pairs: Vec<(&str, &str, &str)> = loaded
+        .board
+        .diff_pairs
+        .iter()
+        .map(|dp| {
+            (
+                dp.name.as_str(),
+                loaded.board.net(dp.pos).unwrap().name.as_str(),
+                loaded.board.net(dp.neg).unwrap().name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("USB_", "USB_P", "USB_N"),
+            ("SIG", "SIG+", "SIG-"),
+            ("/USB_D", "/USB_D+", "/USB_D-"),
+            ("LVDS_", "LVDS_P0", "LVDS_N0"),
+            ("D", "DP", "DN"),
+            ("", "P", "N"),
+        ]
+    );
+}
+
+#[test]
+fn all_eleven_kicad_fixtures_have_zero_false_positive_diff_pairs() {
+    // Empirically verify 0 false-positive auto-discovered DiffPairs across all 11 real KiCad fixtures.
+    let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fixtures")
+        .join("kicad");
+    let mut pcb_files: Vec<std::path::PathBuf> = std::fs::read_dir(&fixtures_dir)
+        .expect("read fixtures/kicad")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "kicad_pcb"))
+        .collect();
+    pcb_files.sort();
+    assert_eq!(
+        pcb_files.len(),
+        11,
+        "expected 11 real KiCad fixtures in fixtures/kicad/"
+    );
+    for path in &pcb_files {
+        let fx = load_kicad_pcb_file(path, &KicadLoadOptions::default())
+            .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
+        assert!(
+            fx.board.diff_pairs.is_empty(),
+            "expected 0 auto-discovered DiffPairs on {}, got {:?}",
+            path.display(),
+            fx.board
+                .diff_pairs
+                .iter()
+                .map(|dp| &dp.name)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn parses_pro_dru_override_precedence_last_rule_wins_stackup_and_die_length() {
+    use pcb_core::{LayerId, LayerSet, MeanderCornerStyle, Nm, RuleSeverity, SkewScope};
+    use pcb_io::{
+        DiffPairOverride, LengthRuleOverride, SkewRuleOverride, parse_kicad_pcb_str_with_dru,
+    };
+
+    let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (general (thickness 1.6))
+      (layers
+        (0 "F.Cu" signal)
+        (4 "In1.Cu" power)
+        (6 "In2.Cu" power)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (setup
+        (stackup
+          (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))
+          (layer "F.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 1" (type "prepreg") (thickness 0.20))
+          (layer "In1.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 2" (type "core") (thickness 1.00))
+          (layer "In2.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 3" (type "prepreg") (thickness 0.20))
+          (layer "B.Cu" (type "copper") (thickness 0.035))
+          (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))
+        )
+      )
+      (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+      (footprint "Test:FP" (at 10 10) (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "/USB_D+") (die_length 1.25))
+        (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net "/USB_D-") (die_length 0.75))
+        (pad "3" smd circle (at 4 0) (size 1 1) (layers "F.Cu") (net "DQ0"))
+        (pad "4" smd circle (at 6 0) (size 1 1) (layers "F.Cu") (net "DQ1"))
+        (pad "5" smd circle (at 8 0) (size 1 1) (layers "F.Cu") (net "CUSTOM_A"))
+        (pad "6" smd circle (at 10 0) (size 1 1) (layers "F.Cu") (net "CUSTOM_B"))
+      )
+    )"#;
+
+    let pro = r#"{
+      "board": {
+        "design_settings": {
+          "rules": {
+            "min_clearance": 0.10,
+            "use_height_for_length_calcs": false
+          },
+          "rule_severities": {
+            "diff_pair_gap_out_of_range": "warning",
+            "length_out_of_range": "error",
+            "skew_out_of_range": "warning"
+          },
+          "tuning_pattern_settings": {
+            "single_track_defaults": {
+              "min_amplitude": 0.25,
+              "max_amplitude": 1.2,
+              "spacing": 0.7,
+              "corner_style": 0,
+              "corner_radius_percentage": 60,
+              "single_sided": true
+            }
+          }
+        }
+      },
+      "net_settings": {
+        "classes": [
+          { "name": "Default", "track_width": 0.2, "clearance": 0.20, "diff_pair_width": 0.18, "diff_pair_gap": 0.15, "diff_pair_via_gap": 0.25 },
+          { "name": "DDR", "priority": 1, "track_width": 0.15, "clearance": 0.15 }
+        ],
+        "netclass_assignments": {
+          "DQ0": "DDR",
+          "DQ1": "DDR"
+        }
+      }
+    }"#;
+
+    let dru = r#"
+      (version 1)
+      (rule "USB_Gap_Early"
+        (layer "F.Cu")
+        (condition "A.inDiffPair('/USB_D')")
+        (constraint diff_pair_gap (min 0.12mm) (opt 0.18mm) (max 0.22mm))
+        (constraint diff_pair_uncoupled (max 100mil))
+      )
+      (rule "USB_Gap_Later_Wins"
+        (layer "F.Cu")
+        (condition "A.inDiffPair('/USB*') && AB.isCoupledDiffPair()")
+        (constraint diff_pair_gap (min 150um) (max 0.25mm))
+      )
+      (rule "USB_Intra_Skew"
+        (severity error)
+        (condition "A.inDiffPair('/USB_D')")
+        (constraint skew (max 0.1mm) (within_diff_pairs))
+        (constraint length (min 1in) (max 30mm))
+      )
+      (rule "DDR_Group_Skew"
+        (condition "A.hasNetclass('DDR') || A.NetName == 'DQ1'")
+        (constraint skew (max 0.5mm))
+      )
+    "#;
+
+    let loaded =
+        parse_kicad_pcb_str_with_dru(pcb, Some(pro), Some(dru), &KicadLoadOptions::default())
+            .expect("pro + dru board must parse");
+    assert_eq!(loaded.board.validate(), Ok(()));
+    assert!(
+        loaded.warnings.is_empty(),
+        "fully-supported .kicad_dru must emit 0 warnings (no legacy blanket warning): {:?}",
+        loaded.warnings
+    );
+
+    // Stackup & die_length
+    assert_eq!(loaded.board.board_thickness, Some(Nm::from_mm(1.6)));
+    assert_eq!(
+        loaded.board.stackup_dielectrics,
+        vec![Nm::from_um(200), Nm::from_um(1000), Nm::from_um(200)]
+    );
+    assert_eq!(loaded.board.layers[0].thickness, Some(Nm::from_um(35)));
+    assert_eq!(loaded.board.pads[0].die_length, Nm::from_mm(1.25));
+    assert_eq!(loaded.board.pads[1].die_length, Nm::from_mm(0.75));
+
+    // .kicad_pro tuning settings & use_height_for_length_calcs
+    assert!(!loaded.board.rules.use_height_for_length_calcs);
+    assert_eq!(
+        loaded
+            .board
+            .rules
+            .tuning_settings
+            .single_track
+            .min_amplitude,
+        Nm::from_um(250)
+    );
+    assert_eq!(
+        loaded
+            .board
+            .rules
+            .tuning_settings
+            .single_track
+            .max_amplitude,
+        Nm::from_um(1200)
+    );
+    assert_eq!(
+        loaded.board.rules.tuning_settings.single_track.spacing,
+        Nm::from_um(700)
+    );
+    assert_eq!(
+        loaded.board.rules.tuning_settings.single_track.corner_style,
+        MeanderCornerStyle::Chamfer
+    );
+    assert_eq!(
+        loaded
+            .board
+            .rules
+            .tuning_settings
+            .single_track
+            .corner_radius_pct,
+        60
+    );
+    assert!(loaded.board.rules.tuning_settings.single_track.single_sided);
+
+    // Whole-constraint last-rule-wins: USB_Gap_Later_Wins replaced USB_Gap_Early as a whole
+    // (dropping early opt=0.18mm, so coupled_gap retains .kicad_pro fallback 0.15mm), while
+    // diff_pair_uncoupled (100 mil = 2.54 mm) survived from USB_Gap_Early.
+    assert_eq!(loaded.board.diff_pairs.len(), 1);
+    let dp = &loaded.board.diff_pairs[0];
+    assert_eq!(dp.name, "/USB_D");
+    assert_eq!(dp.trace_width, Nm::from_um(180));
+    assert_eq!(dp.coupled_gap, Nm::from_um(150));
+    assert_eq!(dp.intra_pair_clearance, Some(Nm::from_um(150)));
+    assert_eq!(dp.gap_rules.len(), 1);
+    assert_eq!(dp.gap_rules[0].name, "USB_Gap_Later_Wins");
+    assert_eq!(dp.gap_rules[0].layers, LayerSet::Single(LayerId(0)));
+    assert_eq!(dp.gap_rules[0].min, Some(Nm::from_um(150)));
+    assert_eq!(dp.gap_rules[0].opt, None);
+    assert_eq!(dp.gap_rules[0].max, Some(Nm::from_um(250)));
+    assert_eq!(dp.gap_rules[0].severity, RuleSeverity::Warning); // inherited from .kicad_pro rule_severities
+    assert_eq!(dp.uncoupled_rules.len(), 1);
+    assert_eq!(dp.uncoupled_rules[0].max, Nm::from_mm(2.54));
+
+    // Length rule (1 in = 25.4 mm, max 30 mm) and Skew rules (intra-pair + DDR group).
+    assert_eq!(loaded.board.length_rules.len(), 1);
+    assert_eq!(loaded.board.length_rules[0].min, Some(Nm::from_mm(25.4)));
+    assert_eq!(loaded.board.length_rules[0].max, Some(Nm::from_mm(30.0)));
+    assert_eq!(loaded.board.skew_rules.len(), 2);
+    assert!(loaded.board.skew_rules.iter().any(|r| {
+        matches!(r.scope, SkewScope::IntraPair(id) if id == dp.id)
+            && r.max == Some(Nm::from_um(100))
+            && r.severity == RuleSeverity::Error
+    }));
+    assert!(loaded.board.skew_rules.iter().any(|r| {
+        matches!(&r.scope, SkewScope::Group(nets) if nets.len() == 2)
+            && r.max == Some(Nm::from_um(500))
+            && r.severity == RuleSeverity::Warning
+    }));
+
+    // DesignRulesOverride beats both .kicad_pro and .kicad_dru.
+    let opts = KicadLoadOptions {
+        rules_override: DesignRulesOverride {
+            use_height_for_length_calcs: Some(true),
+            ignore_diff_pairs: vec!["/USB_D".into()],
+            diff_pairs: vec![DiffPairOverride {
+                name: "CUSTOM".into(),
+                pos: "CUSTOM_A".into(),
+                neg: "CUSTOM_B".into(),
+                trace_width: Some(Nm::from_um(220)),
+                coupled_gap: Some(Nm::from_um(160)),
+                via_gap: Some(Nm::from_um(250)),
+                gap_min: Some(Nm::from_um(140)),
+                gap_max: Some(Nm::from_um(180)),
+                max_uncoupled: Some(Nm::from_mm(1.5)),
+                severity: Some(RuleSeverity::Error),
+            }],
+            length_rules: vec![LengthRuleOverride {
+                name: "OV_LEN".into(),
+                nets: vec!["DQ0".into()],
+                layers: Some(vec!["F.Cu".into()]),
+                min: Some(Nm::from_mm(5.0)),
+                opt: None,
+                max: Some(Nm::from_mm(10.0)),
+                severity: Some(RuleSeverity::Warning),
+            }],
+            skew_rules: vec![SkewRuleOverride {
+                name: "OV_SKEW".into(),
+                diff_pair: Some("CUSTOM".into()),
+                nets: Vec::new(),
+                layers: None,
+                min: None,
+                opt: None,
+                max: Some(Nm::from_um(50)),
+                severity: Some(RuleSeverity::Error),
+            }],
+            ..DesignRulesOverride::default()
+        },
+        ..KicadLoadOptions::default()
+    };
+    let ov_loaded =
+        parse_kicad_pcb_str_with_dru(pcb, Some(pro), Some(dru), &opts).expect("override parse");
+    assert_eq!(ov_loaded.board.validate(), Ok(()));
+    assert_eq!(ov_loaded.metadata.rule_source, RuleSource::Override);
+    assert!(ov_loaded.board.rules.use_height_for_length_calcs);
+    assert_eq!(ov_loaded.board.diff_pairs.len(), 1);
+    assert_eq!(ov_loaded.board.diff_pairs[0].name, "CUSTOM");
+    assert_eq!(
+        ov_loaded.board.diff_pairs[0].gap_rules[0].min,
+        Some(Nm::from_um(140))
+    );
+    assert_eq!(
+        ov_loaded.board.diff_pairs[0].uncoupled_rules[0].max,
+        Nm::from_mm(1.5)
+    );
+    assert!(
+        ov_loaded
+            .board
+            .length_rules
+            .iter()
+            .any(|r| r.name == "OV_LEN")
+    );
+    assert!(
+        ov_loaded
+            .board
+            .skew_rules
+            .iter()
+            .any(|r| r.name == "OV_SKEW")
+    );
+}
+
+#[test]
+fn unsupported_dru_clauses_emit_non_fatal_parse_warnings() {
+    use pcb_io::parse_kicad_pcb_str_with_dru;
+
+    let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "Test:FP" (at 5 5) (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "USB_P"))
+        (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net "USB_N"))
+      )
+    )"#;
+
+    // 1. Unsupported clauses inside (version 1) emit per-rule warnings without failing load.
+    let dru = r#"
+      (version 1)
+      (rule "FromToRule"
+        (condition "A.fromTo('U1-1', 'U2-1')")
+        (constraint length (min 10mm))
+      )
+      (rule "TimeDomainPs"
+        (condition "A.inDiffPair('USB')")
+        (constraint length (min 100ps) (max 200ns))
+      )
+      (rule "UnknownPred"
+        (condition "A.MagicFutureFn('x')")
+        (constraint skew (max 0.1mm) (within_diff_pairs))
+      )
+      (rule "NonDpConstraint"
+        (condition "A.inDiffPair('USB')")
+        (constraint clearance (min 0.2mm))
+      )
+    "#;
+    let loaded = parse_kicad_pcb_str_with_dru(pcb, None, Some(dru), &KicadLoadOptions::default())
+        .expect("unsupported dru clauses must be non-fatal");
+    assert!(loaded.warnings.iter().any(|w| w.contains("A.fromTo")));
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("ps") || w.contains("ns"))
+    );
+    assert!(loaded.warnings.iter().any(|w| w.contains("MagicFutureFn")));
+    assert!(loaded.warnings.iter().any(|w| w.contains("clearance")));
+
+    // 2. Unsupported .kicad_dru version emits a non-fatal warning.
+    let bad_ver = "(version 2)\n(rule \"R\" (constraint length (min 1mm)))";
+    let loaded_v2 =
+        parse_kicad_pcb_str_with_dru(pcb, None, Some(bad_ver), &KicadLoadOptions::default())
+            .expect("unsupported dru version must be non-fatal");
+    assert!(loaded_v2.warnings.iter().any(|w| w.contains("version '2'")));
+}
+
+#[test]
+fn export_skips_zero_length_tracks_and_strips_tuning_pattern_generators() {
+    use pcb_core::{LayerId, Nm, Point, RoutingSolution, Track};
+    use pcb_io::{KicadExportOptions, export_kicad_pcb_str};
+
+    let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "Test:FP" (at 5 5) (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "SIG"))
+      )
+      (generator "tuning_pattern"
+        (uuid "11111111-1111-1111-1111-111111111111")
+        (members "22222222-2222-2222-2222-222222222222")
+      )
+      (generator
+        (type "tuning_pattern")
+        (uuid "33333333-3333-3333-3333-333333333333")
+      )
+    )"#;
+
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+    let net = loaded.board.nets[0].id;
+    let sol = RoutingSolution {
+        tracks: vec![
+            // Degenerate zero-length track: must be skipped.
+            Track {
+                net,
+                layer: LayerId::TOP,
+                start: Point::mm(5.0, 5.0),
+                end: Point::mm(5.0, 5.0),
+                width: Nm::from_mm(0.2),
+            },
+            // Normal track: must be emitted.
+            Track {
+                net,
+                layer: LayerId::TOP,
+                start: Point::mm(5.0, 5.0),
+                end: Point::mm(10.0, 5.0),
+                width: Nm::from_mm(0.2),
+            },
+        ],
+        vias: Vec::new(),
+        zones: Vec::new(),
+    };
+
+    let exported = export_kicad_pcb_str(
+        pcb,
+        &loaded.board,
+        &sol,
+        &loaded.metadata,
+        &KicadExportOptions::default(),
+    )
+    .expect("export must succeed");
+
+    // Root `(generator "pcbnew")` preserved; both tuning_pattern generator blocks stripped.
+    assert!(exported.contains(r#"(generator "pcbnew")"#));
+    assert!(
+        !exported.contains("tuning_pattern"),
+        "tuning_pattern generator blocks must be stripped:\n{exported}"
+    );
+    // Only the non-degenerate segment is emitted.
+    assert_eq!(exported.matches("(segment ").count(), 1);
+
+    // Empty `(generator)` and `(generator (type))` are preserved (not mistaken for tuning_pattern).
+    let edge_gen_pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+      (generator)
+      (generator (type))
+    )"#;
+    let loaded_eg = parse_kicad_pcb_str(edge_gen_pcb, None, &KicadLoadOptions::default()).unwrap();
+    let exp_eg = export_kicad_pcb_str(
+        edge_gen_pcb,
+        &loaded_eg.board,
+        &RoutingSolution::default(),
+        &loaded_eg.metadata,
+        &KicadExportOptions::default(),
+    )
+    .unwrap();
+    assert!(exp_eg.contains("(generator)"));
+    assert!(exp_eg.contains("(generator (type))"));
+}
+
+#[test]
+fn stackup_die_length_and_unreadable_dru_edge_cases() {
+    // 1. (general (thickness 0)), copper (thickness 0), distinct B.Cu thickness 0.070,
+    //    mask/silk/paste layers placed after F.Cu ignored, and pad die_length 0 / negative -> 0.
+    let pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (general (thickness 0))
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (setup
+        (stackup
+          (layer "F.Cu" (type "copper") (thickness 0))
+          (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))
+          (layer "B.SilkS" (type "Bottom Silk Screen") (thickness 0.02))
+          (layer "B.Paste" (type "Bottom Solder Paste") (thickness 0.03))
+          (layer "dielectric 1" (type "core") (thickness 1.50))
+          (layer "B.Cu" (type "copper") (thickness 0.070))
+        )
+      )
+      (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "Test:FP" (at 5 5) (property "Reference" "U1")
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "SIG") (die_length 0))
+        (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu") (net "SIG") (die_length -1.5))
+      )
+    )"#;
+    let loaded = parse_kicad_pcb_str(pcb, None, &KicadLoadOptions::default()).unwrap();
+    assert_eq!(loaded.board.board_thickness, None);
+    assert_eq!(loaded.board.layers[0].thickness, None);
+    assert_eq!(loaded.board.layers[1].thickness, Some(Nm::from_um(70)));
+    assert_eq!(loaded.board.stackup_dielectrics, vec![Nm::from_mm(1.50)]);
+    assert_eq!(loaded.board.pads[0].die_length, Nm::ZERO);
+    assert_eq!(loaded.board.pads[1].die_length, Nm::ZERO);
+
+    // 2. Single-layer board stackup -> stackup_dielectrics stays empty.
+    let pcb_1l = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+      (layers (0 "F.Cu" signal) (25 "Edge.Cuts" user))
+      (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035))))
+      (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+    )"#;
+    let loaded_1l = parse_kicad_pcb_str(pcb_1l, None, &KicadLoadOptions::default()).unwrap();
+    assert!(loaded_1l.board.stackup_dielectrics.is_empty());
+
+    // 3. Unreadable sibling .kicad_dru (directory instead of file) emits a non-fatal read warning.
+    let dir = std::env::temp_dir().join(format!("pcb_io_unreadable_dru_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcb_path = dir.join("board.kicad_pcb");
+    let dru_dir = dir.join("board.kicad_dru");
+    std::fs::write(&pcb_path, pcb_1l).unwrap();
+    std::fs::create_dir(&dru_dir).unwrap();
+    let loaded_dir = load_kicad_pcb_file(&pcb_path, &KicadLoadOptions::default()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        loaded_dir
+            .warnings
+            .iter()
+            .any(|w| w.contains("failed to read sibling") && w.contains(".kicad_dru")),
+        "expected non-fatal read warning for directory .kicad_dru, got: {:?}",
+        loaded_dir.warnings
+    );
+}

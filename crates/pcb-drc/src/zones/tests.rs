@@ -3146,6 +3146,7 @@ fn reference_plane_same_net_tht_antipad_exemption_and_non_exemptions() {
         drill: Some(DrillShape::Circle(Nm::from_mm(0.6))),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };
@@ -3207,6 +3208,7 @@ fn reference_plane_same_net_tht_antipad_exemption_and_non_exemptions() {
         drill: Some(DrillShape::Circle(Nm::from_mm(0.8))),
         zone_connect: None,
         clearance: None,
+        die_length: pcb_core::Nm::ZERO,
         remove_unused_layers: false,
         keep_end_layers: false,
     };

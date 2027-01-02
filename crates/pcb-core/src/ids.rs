@@ -46,6 +46,16 @@ impl fmt::Display for PadId {
     }
 }
 
+/// Unique **Differential Pair** identifier within a `Board`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DiffPairId(pub u32);
+
+impl fmt::Display for DiffPairId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DP{}", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,5 +66,6 @@ mod tests {
         assert_eq!(format!("{}", LayerId(3)), "L3");
         assert_eq!(format!("{}", NetId(42)), "N42");
         assert_eq!(format!("{}", PadId(7)), "P7");
+        assert_eq!(format!("{}", DiffPairId(1)), "DP1");
     }
 }

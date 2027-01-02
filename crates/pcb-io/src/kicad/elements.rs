@@ -171,6 +171,7 @@ pub(super) struct RawPad {
     pub(super) is_plated_tht: bool,
     pub(super) zone_connect: Option<PadConnection>,
     pub(super) clearance: Option<Nm>,
+    pub(super) die_length: Nm,
     pub(super) remove_unused_layers: bool,
     pub(super) keep_end_layers: bool,
     pub(super) teardrops_enabled: bool,
@@ -527,6 +528,84 @@ pub(super) fn parse_copper_layers(
     (layers, map)
 }
 
+/// Parse `(general (thickness <mm>))` and `(setup (stackup ...))` copper + inter-layer
+/// dielectric thicknesses (ignoring outer solder mask, silkscreen, and paste).
+pub(super) fn parse_stackup_thicknesses(
+    root: &SExpr<'_>,
+    layers: &mut [Layer],
+    layer_map: &HashMap<String, LayerId>,
+) -> (Vec<Nm>, Option<Nm>) {
+    let board_thickness = root
+        .find_child("general")
+        .and_then(|g| find_child_in(g, "thickness"))
+        .and_then(|t| t.get(1)?.as_f64())
+        .map(Nm::from_mm)
+        .filter(|&t| t > Nm::ZERO);
+
+    let Some(setup) = root.find_child("setup") else {
+        return (Vec::new(), board_thickness);
+    };
+    let Some(stackup) = find_child_in(setup, "stackup") else {
+        return (Vec::new(), board_thickness);
+    };
+
+    let mut seen_first_copper = false;
+    let mut dielectric_acc: i64 = 0;
+    let mut dielectrics: Vec<Nm> = Vec::new();
+
+    for layer_expr in children_in(stackup, "layer") {
+        let Some(name) = layer_expr.get(1).and_then(SExpr::as_atom) else {
+            continue;
+        };
+        let layer_type = find_child_in(layer_expr, "type")
+            .and_then(|t| t.get(1)?.as_atom())
+            .unwrap_or("");
+        // Sum all `(thickness <mm>)` children (KiCad dielectric layers can have multiple sublayers).
+        let mut thickness_nm: i64 = 0;
+        let mut has_thickness = false;
+        for t_expr in children_in(layer_expr, "thickness") {
+            if let Some(v) = t_expr.get(1).and_then(SExpr::as_f64)
+                && v.is_finite()
+                && v >= 0.0
+            {
+                thickness_nm = thickness_nm.saturating_add(Nm::from_mm(v).0);
+                has_thickness = true;
+            }
+        }
+
+        if let Some(&lid) = layer_map.get(name) {
+            if let Some(layer) = layers.iter_mut().find(|l| l.id == lid)
+                && has_thickness
+                && thickness_nm > 0
+            {
+                layer.thickness = Some(Nm(thickness_nm));
+            }
+            if seen_first_copper {
+                dielectrics.push(Nm(dielectric_acc));
+                dielectric_acc = 0;
+            } else {
+                seen_first_copper = true;
+            }
+        } else if seen_first_copper {
+            // Ignore outer mask/silk/paste if somehow placed after copper; accumulate core/prepreg/dielectric.
+            let lower_type = layer_type.to_ascii_lowercase();
+            let is_outer_non_dielectric = lower_type.contains("mask")
+                || lower_type.contains("silk")
+                || lower_type.contains("paste");
+            if !is_outer_non_dielectric && has_thickness {
+                dielectric_acc = dielectric_acc.saturating_add(thickness_nm);
+            }
+        }
+    }
+
+    let expected = layers.len().saturating_sub(1);
+    if dielectrics.len() == expected {
+        (dielectrics, board_thickness)
+    } else {
+        (Vec::new(), board_thickness)
+    }
+}
+
 fn parse_layer_names_to_set(
     names: &[&str],
     layer_map: &HashMap<String, LayerId>,
@@ -843,6 +922,7 @@ pub(super) fn parse_raw_pad(
             is_plated_tht: false,
             zone_connect: None,
             clearance,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
             teardrops_enabled: false,
@@ -967,6 +1047,11 @@ pub(super) fn parse_raw_pad(
     let teardrops_enabled = find_child_in(pad, "teardrops")
         .and_then(|td| parse_kicad_bool_flag(td, "enabled"))
         .unwrap_or(false);
+    let die_length = find_child_in(pad, "die_length")
+        .and_then(|dl| dl.get(1)?.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| Nm::from_mm(v.max(0.0)))
+        .unwrap_or(Nm::ZERO);
 
     Some(RawPad {
         name,
@@ -983,6 +1068,7 @@ pub(super) fn parse_raw_pad(
         is_plated_tht,
         zone_connect,
         clearance,
+        die_length,
         remove_unused_layers,
         keep_end_layers,
         teardrops_enabled,

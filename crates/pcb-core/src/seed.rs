@@ -536,6 +536,7 @@ mod tests {
             drill: None,
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         }
@@ -557,6 +558,7 @@ mod tests {
             drill: Some(crate::board::DrillShape::Circle(Nm(diam.0 / 2))),
             zone_connect: None,
             clearance: None,
+            die_length: Nm::ZERO,
             remove_unused_layers: false,
             keep_end_layers: false,
         }
