@@ -9,6 +9,9 @@ pub mod color;
 /// Canonical single-net **Electrical Contact** engine, disjoint-set union (`UnionFind`),
 /// and minimum spanning tree (`Prim`) graph primitives.
 pub mod connectivity;
+/// Shared **Differential Pair** corridor geometry, exact integer octilinear dual-track expansion,
+/// multi-pad clustering, and parallel coupled-run matching kernel (ADR 0025, ADR 0026, ADR 0027).
+pub mod diff_pair;
 pub mod distance;
 /// 2D integer geometry primitives (`Point`, `Rect`, `Segment`, `Polygon`).
 pub mod geom;
