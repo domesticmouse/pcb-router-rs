@@ -130,7 +130,7 @@
       "min_return_path_coverage_pct": 85.0,
       "engines": {
         "shape-pathfinder": {
-          "max_reference_plane_voids": 44,
+          "max_reference_plane_voids": 40,
           "min_return_path_coverage_pct": 95.0
         }
       }
@@ -164,7 +164,7 @@
       "min_return_path_coverage_pct": 81.0,
       "engines": {
         "shape-pathfinder": {
-          "max_reference_plane_voids": 55,
+          "max_reference_plane_voids": 52,
           "min_return_path_coverage_pct": 90.0
         }
       }
