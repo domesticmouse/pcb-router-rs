@@ -200,6 +200,10 @@ _Avoid_: Wirelength (reserved for raw 2D track length), trace length
 The vertical stackup distance traversed by a signal through a via barrel between its first and last connected copper layers (counting full outer copper thickness and half inner copper thickness), added to **Effective Net Length** when height-inclusive length calculation is enabled.
 _Avoid_: Via drill length, board thickness, via depth
 
+**Matched Via Pair**:
+A symmetric pair of layer-transition vias for a **Differential Pair**'s positive and negative legs, placed perpendicular to the coupled run with equal flare and taper geometry so layer changes introduce zero **Intra-Pair Skew**.
+_Avoid_: Diff-pair vias, twin vias, companion vias
+
 **Intra-Pair Skew**:
 The difference in **Effective Net Length** between the positive and negative legs of a single **Differential Pair**.
 _Avoid_: Phase mismatch, pair delta, length skew (when ambiguous with **Group Skew**)
