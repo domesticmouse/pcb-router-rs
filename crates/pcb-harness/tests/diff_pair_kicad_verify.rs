@@ -386,6 +386,48 @@ fn kicad_cli_diff_pair_drc_violations_parity() {
         "isolated-rule parity mismatch vs kicad-cli {}",
         kicad_drc.kicad_version
     );
+
+    // Quantitative length/skew parity (within ±0.001 mm) via `length_and_skew_measurements()`.
+    let meas_by_net: BTreeMap<String, _> = kicad_drc
+        .length_and_skew_measurements()
+        .into_iter()
+        .filter_map(|m| m.net_name.clone().map(|n| (n, m)))
+        .collect();
+    let expected_meas: &[(&str, f64, Option<f64>)] = &[
+        ("DP_SKEW_FAIL_P", 10.0, Some(-0.5)),
+        ("GRP_A", 10.0, Some(-1.2)),
+        ("GRP_B", 10.4, Some(-0.8)),
+        ("LEN_WARN", 8.0, None),
+    ];
+    for &(net_name, exp_len_mm, exp_skew_mm) in expected_meas {
+        let m = meas_by_net
+            .get(net_name)
+            .unwrap_or_else(|| panic!("missing kicad-cli measurement for '{net_name}'"));
+        let rust_len_mm = effective_net_length(
+            &fx.board,
+            &fx.reference.tracks,
+            &fx.reference.vias,
+            &fx.reference.zones,
+            net_id_by_name(&fx.board, net_name),
+            &LayerSet::All,
+        )
+        .0 as f64
+            / 1e6;
+        assert!(
+            (rust_len_mm - m.actual_mm).abs() <= 0.001 && (m.actual_mm - exp_len_mm).abs() <= 0.001,
+            "length parity mismatch on '{net_name}': rust={rust_len_mm:.6} kicad={:.6} exp={exp_len_mm:.6}",
+            m.actual_mm
+        );
+        if let Some(exp_sk) = exp_skew_mm {
+            let kicad_sk = m
+                .actual_skew_mm
+                .unwrap_or_else(|| panic!("expected actual_skew_mm for '{net_name}'"));
+            assert!(
+                (kicad_sk - exp_sk).abs() <= 0.001,
+                "skew parity mismatch on '{net_name}': kicad={kicad_sk:.6} exp={exp_sk:.6}"
+            );
+        }
+    }
 }
 
 #[test]

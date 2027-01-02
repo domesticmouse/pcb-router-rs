@@ -1078,9 +1078,15 @@ pub fn check_via_pad(
     let hole_req = hole_clearance_required_nm(board, margin);
     let via_r = via.diameter.half_f64();
 
-    let both_flashed_layer = valid_layers.iter().copied().find(|&l| {
-        via_has_flashed_ring(via, l) && pad.layers.contains(l) && !is_barrel_only_on_layer(pad, l)
-    });
+    let both_flashed_layer = valid_layers
+        .iter()
+        .copied()
+        .filter(|&l| {
+            via_has_flashed_ring(via, l)
+                && pad.layers.contains(l)
+                && !is_barrel_only_on_layer(pad, l)
+        })
+        .max_by_key(|&l| board.effective_pad_clearance_on_layer(pad, Some(via.net), l));
 
     if let Some(shared_layer) = both_flashed_layer {
         let layer_copper_req = board
@@ -1116,9 +1122,13 @@ pub fn check_via_pad(
             }
         }
     } else {
-        let pad_flashed_via_barrel_layer = valid_layers.iter().copied().find(|&l| {
-            via.spans_layer(l) && pad.layers.contains(l) && !is_barrel_only_on_layer(pad, l)
-        });
+        let pad_flashed_via_barrel_layer = valid_layers
+            .iter()
+            .copied()
+            .filter(|&l| {
+                via.spans_layer(l) && pad.layers.contains(l) && !is_barrel_only_on_layer(pad, l)
+            })
+            .max_by_key(|&l| board.effective_pad_clearance_on_layer(pad, Some(via.net), l));
         let mut checked_pad_flashed = false;
         if let Some(shared_layer) = pad_flashed_via_barrel_layer {
             checked_pad_flashed = true;
@@ -3042,5 +3052,30 @@ mod tests {
             LegalityMargin::DRC,
         );
         assert!(vp_tht_no_extra.primary.copper.is_none());
+
+        // 3. Both-flashed through-via + THT pad picks strictest shared layer (BOTTOM 0.25mm > TOP 0.12mm):
+        //    pad r=0.5mm, via r=0.3mm, center_dist=1.0mm -> gap=0.20mm -> passes TOP, fails BOTTOM!
+        let mut tht_flashed = board.pads[1].clone();
+        tht_flashed.layers = LayerSet::All;
+        let via_near_tht = make_via(
+            n_p,
+            Point::mm(21.0, 20.0),
+            Nm::from_um(600),
+            Nm::from_um(300),
+            LayerId::TOP,
+            LayerId::BOTTOM,
+        );
+        let vp_strict = check_via_pad(
+            &via_near_tht,
+            &tht_flashed,
+            false,
+            &valid_layers,
+            &board,
+            Some(LayerId::TOP),
+            Some(LayerId::BOTTOM),
+            LegalityMargin::DRC,
+        );
+        assert_eq!(vp_strict.primary_layer, Some(LayerId::BOTTOM));
+        assert!(vp_strict.primary.copper.is_some());
     }
 }
