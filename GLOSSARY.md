@@ -177,3 +177,41 @@ _Avoid_: Hard minimum, DRC minimum
 **Neckdown**:
 A localized reduction in a trace's width below its net's **Routing Target** — bounded below by its **DRC Floor** — used on a short pad-entry or **Plane Fanout** escape stub when full target width cannot clear nearby copper, **Keepouts**, or board edges.
 _Avoid_: Trace thinning, tapered trace, corridor narrowing
+
+### Differential Pairs and Length Matching
+
+**Differential Pair**:
+A coupled pair of complementary electrical nets (positive and negative legs) routed in parallel with controlled trace width, **Coupled Gap**, and **Intra-Pair Skew**.
+_Avoid_: Diff pair, net pair, paired signal
+
+**Coupled Gap**:
+The **Edge-to-Edge Clearance** between the parallel copper tracks of a **Differential Pair**'s positive and negative legs.
+_Avoid_: Pair spacing, intra-pair clearance, trace gap
+
+**Uncoupled Length**:
+The portion of a **Differential Pair**'s longer leg that does not run parallel to its complement within the allowed **Coupled Gap** bounds, typically occurring at pad breakouts, gather regions, or obstacle splits.
+_Avoid_: Breakout length, skew gap, uncoupled stub
+
+**Effective Net Length**:
+The total electrical propagation length of a net's routed copper, summing track and arc centerline lengths (with in-pad and in-via chord clipping), optional **Via Transition Height**, and pad die length.
+_Avoid_: Wirelength (reserved for raw 2D track length), trace length
+
+**Via Transition Height**:
+The vertical stackup distance traversed by a signal through a via barrel between its first and last connected copper layers (counting full outer copper thickness and half inner copper thickness), added to **Effective Net Length** when height-inclusive length calculation is enabled.
+_Avoid_: Via drill length, board thickness, via depth
+
+**Intra-Pair Skew**:
+The difference in **Effective Net Length** between the positive and negative legs of a single **Differential Pair**.
+_Avoid_: Phase mismatch, pair delta, length skew (when ambiguous with **Group Skew**)
+
+**Length-Match Group**:
+A set of two or more nets constrained to share a bounded **Effective Net Length** spread relative to the longest net in the group.
+_Avoid_: Match group, skew group, bus group
+
+**Group Skew**:
+The difference in **Effective Net Length** between a net in a **Length-Match Group** and the longest net in that group.
+_Avoid_: Bus skew, net skew, skew (when unqualified between **Intra-Pair Skew** and **Group Skew**)
+
+**Meander**:
+A deliberate serpentine copper detour inserted along a net or **Differential Pair** to add **Effective Net Length** and satisfy **Length-Match Group** or **Intra-Pair Skew** constraints.
+_Avoid_: Trombone, serpentine, squiggle, tuning pattern
